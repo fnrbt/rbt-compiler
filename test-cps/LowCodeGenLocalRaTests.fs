@@ -712,8 +712,10 @@ let private testStringPredicateRaxBoolBranchShrinks () =
             runLowProgram (name + "-off") (stringPredicateBranchProgram ()))
     requireEq (name + "-on") 111L enabled.Result
     requireEq (name + "-off") 111L disabled.Result
-    require (enabled.CodeBytes <= 245)
-        (sprintf "%s: expected direct string-literal predicate branch, got code=%d" name enabled.CodeBytes)
+    // Absolute budget in x64 bytes; every target checks on < off below.
+    if Js.Asm.Target.current = Js.Asm.Target.X64 then
+        require (enabled.CodeBytes <= 245)
+            (sprintf "%s: expected direct string-literal predicate branch, got code=%d" name enabled.CodeBytes)
     require (enabled.CodeBytes < disabled.CodeBytes)
         (sprintf "%s: expected string predicate raw-bool RAX branch to shrink code, on=%d off=%d" name enabled.CodeBytes disabled.CodeBytes)
     printfn

@@ -264,7 +264,9 @@ module Barrier =
     let storeBarrier (slot: Reg) (value: Reg) (tmp: Reg) : StructuredAsm.S = StructuredAsm.Instr(bytes slot value tmp)
     let storeBarrierWide (slot: Reg) (tmp: Reg) : StructuredAsm.S = StructuredAsm.Instr(wideBytes slot tmp)
 
-// --- section: fsharp ---
+// ============================================================================
+// Strings and storage blocks
+// ============================================================================
 
 /// Strings (docs/HEAP-LAYOUTS.md): header word [tag:8][length:24], then the
 /// UTF-16 code units from +4.
@@ -298,6 +300,8 @@ module Block =
 
     /// Element `index` (a register) of `elemBytes`-wide elements.
     let elem (absReg: Reg) (index: Reg) (elemBytes: int) : Mem = Mem.idx absReg index elemBytes dataOffset
+
+// --- section: fsharp ---
 
 module Ref =
     /// When `value` holds a heap reference, replace it by the reference of the

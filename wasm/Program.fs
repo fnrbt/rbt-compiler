@@ -5230,12 +5230,17 @@ let private testCompilerStack depth =
         match body with HL.Return [value] -> value | _ -> malformed "unchecked function return"
     let checkedBody bytes =
         let program = WasmEngine.ToIR.translateValidatedUnit (cold bytes) 0
-        let binding = function HL.Let(_, _, body) -> body | _ -> malformed "binding"
-        let success = function HL.IfRawBool(_, yes, _) -> yes | _ -> malformed "entry guard"
-        let after = function HL.Seq(_, next) -> next | _ -> malformed "budget debit"
+        let caseName (e: HL.Expr) =
+            (Microsoft.FSharp.Reflection.FSharpValue.GetUnionFields(e, typeof<HL.Expr>) |> fst).Name
+        let unexpected what (e: HL.Expr) = malformed (sprintf "%s (found %s)" what (caseName e))
+        let binding = function HL.Let(_, _, body) -> body | e -> unexpected "binding" e
+        let success = function HL.IfRawBool(_, yes, _) -> yes | e -> unexpected "entry guard" e
+        let after = function HL.Seq(_, next) -> next | e -> unexpected "budget debit" e
         match program.Main |> binding |> binding with
         | HL.LetRec([_, _, _, guard], _) ->
-            guard |> success |> binding |> success |> after |> binding |> success |> after
+            // depth check, work debit (load, test, store), then the fuel
+            // charge: a fused `wasm_charge_fuel` branch whose success arm is the body.
+            guard |> success |> binding |> success |> after |> success
         | _ -> malformed "checked function unit"
     let finalValue = function
         | HL.Return [HL.Lit(HL.LInt 42L)] -> ()
@@ -5363,11 +5368,11 @@ let private testCompilerStack depth =
                 finalValue tail
                 match restart, scope with
                 | false, HL.Block resumed -> checkSuffix resumed
-                | true, HL.Let(_, _, HL.Loop(HL.IfRawBool(_, HL.Seq(_, resumed),
-                                                           HL.Let(_, _, HL.IfRawBool(_, HL.Seq(_, full), _))))) ->
+                // The full iteration starts with the fused `wasm_charge_fuel` branch.
+                | true, HL.Let(_, _, HL.Loop(HL.IfRawBool(_, HL.Seq(_, resumed), HL.IfRawBool(_, full, _)))) ->
                     checkSuffix resumed
                     checkSuffix full
-                | _ -> malformed "side entry restart selection"
+                | _ -> malformed (sprintf "side entry restart selection (restart=%b)" restart)
             | _ -> malformed "side entry reconstructed ancestors"
         | _ -> malformed "side entry unit"
     boundary "osr-restart/fallthrough"

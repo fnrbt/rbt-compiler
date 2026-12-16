@@ -868,11 +868,6 @@ let private smallArrayHeader (length: int) =
 
 let heapRecordTag = int Js.QuoteLang.TypedPtr.Offsets.HeapRecordTag
 let heapRecordDataOffset = int Js.QuoteLang.TypedPtr.Offsets.HeapRecordData
-/// The storage primitives (Js.QuoteLang.TypedPtr.Offsets): the length (capacity) at +4, the elements at +8.
-let heapSlotsTag = int Js.QuoteLang.TypedPtr.Offsets.SlotsBlockTag
-let heapBytesTag = int Js.QuoteLang.TypedPtr.Offsets.BytesBlockTag
-let heapBlockLengthOffset = int Js.QuoteLang.TypedPtr.Offsets.BlockLength
-let heapBlockDataOffset = int Js.QuoteLang.TypedPtr.Offsets.BlockData
 
 let private heapRecordHeaderWith (magic: int) (fieldCount: int) =
     let gcSlotCount = fieldCount + 1
@@ -916,14 +911,14 @@ let private heapRecordLayout (record: HeapRecord) (operandCount: int) =
         mask,
         4
     | BuiltinMetadata.SlotsBlock ->
-        align8 (heapBlockDataOffset + operandCount * 4),
+        align8 (Block.dataOffset + operandCount * 4),
         Js.QuoteLang.TypedPtr.Offsets.SlotsBlockHeader,
         int64 operandCount,
         4
     | BuiltinMetadata.BytesBlock width ->
         if width <> 1 && width <> 4 then
             failwithf "constant bytes block of element width %d: only 1 and 4 are stored inline" width
-        align8 (heapBlockDataOffset + operandCount * width),
+        align8 (Block.dataOffset + operandCount * width),
         Js.QuoteLang.TypedPtr.Offsets.bytesBlockHeader (int64 width),
         int64 operandCount,
         width
@@ -1675,8 +1670,7 @@ let private heapRecordInitCode (ctx: AllocCtx) (record: HeapRecord) (elems: Atom
                       rest <- tail
                   | elem :: tail ->
                       yield loadAtomTo ctx elem Reg.R1
-                      yield Instr(Mc.mov Reg.R0 Reg.R2)
-                      yield Instr(Mc.addImm Reg.R0 (int offset))
+                      yield Instr(Masm.alu Add Machine.W64 Reg.R0 Reg.R2 (Imm(int64 offset)))
                       yield Instr(Mc.st8 Reg.R0 0 Reg.R1)
                       offset <- offset + 1
                       rest <- tail
@@ -1701,8 +1695,7 @@ let private allocationRecheckNeeded (allocationBytes: int) =
 let private allocationRecheckAfterCollection (allocationBytes: int) (lblOk: string) (lblFull: string) : S =
     if allocationRecheckNeeded allocationBytes then
         seqList [
-            Instr(Mc.mov Reg.R1 allocPtrReg)
-            Instr(Mc.addImm Reg.R1 (int allocationBytes))
+            Instr(Masm.alu Add Machine.W64 Reg.R1 allocPtrReg (Imm(int64 allocationBytes)))
             loadContextField Reg.R2 Context.YoungFromBase
             Instr(Mc.sub Reg.R1 Reg.R2)
             loadContextField Reg.R2 Context.YoungSize
@@ -1738,8 +1731,7 @@ let private structuredGcCheckForAllocation (ctx: AllocCtx) (callerSavedRegs: Reg
         let saves =
             [ Instr(Mc.push (Reg.R3 :: callerSavedRegs)) ]
         seqList [
-            Instr(Mc.mov Reg.R1 allocPtrReg)
-            Instr(Mc.addImm Reg.R1 (int allocationBytes))
+            Instr(Masm.alu Add Machine.W64 Reg.R1 allocPtrReg (Imm(int64 allocationBytes)))
             loadContextField Reg.R2 Context.AllocEnd
             LabelBlock [
                 yield (lblGcCheck, Br(Cond.CLess(Reg.R1, Reg.R2), lblGcOk, lblGcTrig))
@@ -1940,7 +1932,7 @@ let private restoreEntryExnChain (ctx: AllocCtx) : S =
     | Some slot ->
         seqList [
             loadStackSlotToReg slot Reg.R2
-            storeContextField 112 Reg.R2
+            storeContextField Context.ExceptionHandlerChain Reg.R2
         ]
     | None -> Nil
 
@@ -3152,8 +3144,7 @@ let private icAccessorCall (builtins: BuiltinRegistry) (pushedBefore: int) (prox
             storeContextField Context.ProxyTarget Reg.R1
             // argsArray = [target, propKey, receiver]
             callInJsOpFrame arrAllocAddr [ Imm 25L ]   // Smi 3
-            Instr(Mc.mov Reg.R2 Reg.R0)
-            Heap.addBase Reg.R2
+            Instr(Masm.alu Add Machine.W64 Reg.R2 Reg.R0 (Rg heapBaseReg))
             loadJsOpSlot Reg.R1 2
             Instr(Mc.st32 Reg.R2 8 Reg.R1)
             loadJsOpSlot Reg.R1 3
@@ -3451,8 +3442,8 @@ let private asciiPredicatePartBranch part successLabel nextLabel =
         Br(Cond.CEqualImm32(Reg.R0, int32 code), successLabel, nextLabel)
     | AsciiRange(lo, hi) ->
         seqList [
-            Instr(Mc.mov Reg.R2 Reg.R0)
-            Instr(Mc.subImm Reg.R2 (int lo))
+            // R2 := R0 - lo in one op (R0 stays for the next part).
+            Instr(Masm.alu Sub Machine.W64 Reg.R2 Reg.R0 (Imm(int64 lo)))
             Br(Cond.CAboveImm32(Reg.R2, int32 (hi - lo)), nextLabel, successLabel)
         ]
 
@@ -3596,8 +3587,7 @@ let private genBranchTest ctx test thenLabel elseLabel =
                     Br(Cond.CZero Reg.R0, fail, nonZero)
                 ]
                 nonZero, seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                     Br(Cond.CNotZero Reg.R2, fail, deref)
                 ]
                 deref, seqList [
@@ -4754,27 +4744,79 @@ let private checkedDivRem (signed: bool) (w: Machine.Width) (rem: bool) : byte[]
         a.Emit(Mc.zero Reg.R0)
         a.Bind fin)
 
-let private selectAdd (ctx: AllocCtx) width a b =
-    match width, a, b with
-    | W32, Lit n, value | W32, value, Lit n ->
-        struct (value, ValueNone, Mc.addImm32 Reg.R0 (int (int32 (n &&& 0xFFFFFFFFL))))
-    | W64, value, Lit n when n >= int64 System.Int32.MinValue && n <= int64 System.Int32.MaxValue ->
-        struct (value, ValueNone, Mc.addImm Reg.R0 (int (int32 n)))
-    | W64, Lit n, value when n >= int64 System.Int32.MinValue && n <= int64 System.Int32.MaxValue ->
-        struct (value, ValueNone, Mc.addImm Reg.R0 (int (int32 n)))
-    | _ ->
-        match tryAtomInOtherReg ctx b with
-        | Some reg ->
-            let bytes = if width = W32 then Mc.add32 Reg.R0 reg else Mc.add Reg.R0 reg
-            struct (a, ValueNone, bytes)
-        | None ->
-            match tryAtomInOtherReg ctx a with
-            | Some reg ->
-                let bytes = if width = W32 then Mc.add32 Reg.R0 reg else Mc.add Reg.R0 reg
-                struct (b, ValueNone, bytes)
+let private aluIntoHomeEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_ALU_INTO_HOME") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+
+/// dst := a op b for a plain integer ALU primop, as one 3-operand Masm op.
+/// No two-address staging: an operand already in a register is used in place,
+/// and a literal or spilled lhs is loaded straight into dst (x64's Masm adds
+/// the `mov dst, a` itself when it needs one). Scratch: R1 for a non-immediate
+/// rhs that is not in a register (always for a shift/rotate count, which x64
+/// wants in CL), R0 for the lhs only when dst holds the rhs. None for any
+/// other primop.
+let private tryAluInto (ctx: AllocCtx) (dst: Reg) (primop: Primop) (args: Atom list) : S option =
+    let spec =
+        if dst <> Reg.R0 && not (aluIntoHomeEnabled ()) then None else
+        match primop with
+        | LowOp(IAdd w) -> Some(Add, w, true, false)
+        | LowOp(ISub w) -> Some(Sub, w, false, false)
+        | LowOp(IMul w) -> Some(Mul, w, true, false)
+        | LowOp(IAnd w) -> Some(And, w, true, false)
+        | LowOp(IOr w) -> Some(Or, w, true, false)
+        | LowOp(IXor w) -> Some(Xor, w, true, false)
+        | LowOp(IShl w) -> Some(Shl, w, false, true)
+        | LowOp(IShr w) -> Some(Sar, w, false, true)
+        | LowOp(IShrU w) -> Some(Shr, w, false, true)
+        | LowIntrinsic(IRotl w) -> Some(Rol, w, false, true)
+        | LowIntrinsic(IRotr w) -> Some(Ror, w, false, true)
+        | _ -> None
+    match spec, args with
+    | Some(op, w, commut, shift), [a; b] ->
+        let mw = if w = W32 then Machine.W32 else Machine.W64
+        let inReg atom =
+            match atom with
+            | Vreg vr ->
+                match ctx.VRegLoc.TryGetValue vr with
+                | true, InReg r -> Some r
+                | _ -> None
+            | Lit _ -> None
+        let immOf atom =
+            match atom with
+            | Lit n when shift -> Some(int64 (shiftCountImm n))
+            | Lit n when w = W32 -> Some(int64 (int32 (n &&& 0xFFFFFFFFL)))
+            | Lit n -> tryImm32 n |> Option.map int64
+            | Vreg _ -> None
+        // A register rhs is used in place; never R0 (the lhs may be loaded
+        // there), and for shifts only the count register.
+        let rhsReg atom =
+            match inReg atom with
+            | Some r when r <> Reg.R0 && (not shift || r = Reg.R1) -> Some r
+            | _ -> None
+        // Commutative: an immediate goes right; so does a register operand when
+        // the other one must be loaded anyway (load it into dst, not R1).
+        let a, b =
+            if commut
+               && Option.isNone (immOf b)
+               && (Option.isSome (immOf a) || (Option.isNone (rhsReg b) && Option.isSome (rhsReg a))) then
+                b, a
+            else a, b
+        let rhs, rhsLoad =
+            match immOf b with
+            | Some i -> Imm i, Nil
             | None ->
-                let bytes = if width = W32 then Mc.add32 Reg.R0 Reg.R1 else Mc.add Reg.R0 Reg.R1
-                struct (a, ValueSome b, bytes)
+                match rhsReg b with
+                | Some r -> Rg r, Nil
+                | None -> Rg Reg.R1, loadAtomTo ctx b Reg.R1
+        let lhs, lhsLoad =
+            match inReg a with
+            | Some r when not (r = Reg.R1 && rhsLoad <> Nil) -> r, Nil
+            | _ ->
+                let into = if rhs = Rg dst then Reg.R0 else dst
+                into, loadAtomTo ctx a into
+        Some(seqList [ lhsLoad; rhsLoad; Instr(Masm.alu op mw dst lhs rhs) ])
+    | _ -> None
 
 /// Compile Low IR to machine code
 /// Generate primop code (helper for compile)
@@ -4792,19 +4834,12 @@ let rec private genPrimopWithCallerSaved
         | None ->
             scratchRegs
 
-    let pushScratchRegs regs =
-        regs |> List.map (fun reg -> Instr(Mc.push [reg]))
-
-    let popScratchRegs regs =
-        regs |> List.rev |> List.map (fun reg -> Instr(Mc.pop [reg]))
-
     // Normalize bool/null to Smi before arithmetic: true(5)→Smi(1), false(4)→Smi(0), null(2)→Smi(0)
     // Returns a LabelBlock that normalizes RAX and RCX, then falls through to nextLabel.
     let jsArithNorm (nextLabel: string) : (string * S) list =
         let normOne pfx (reg: Reg) (doneLabel: string) = [
             (pfx + "_chk", seqList [
-                Instr(Mc.mov Reg.R2 reg)
-                Instr(Mc.andImm Reg.R2 (int 0xFE))
+                Instr(Masm.alu And Machine.W64 Reg.R2 reg (Imm(int64 0xFE)))
                 Instr(Mc.subImm Reg.R2 (int 4))
                 Br(Cond.CZero(Reg.R2), pfx + "_bool", pfx + "_null")
             ])
@@ -4815,8 +4850,7 @@ let rec private genPrimopWithCallerSaved
                 Goto doneLabel
             ])
             (pfx + "_null", seqList [
-                Instr(Mc.mov Reg.R2 reg)
-                Instr(Mc.subImm Reg.R2 (int 2))
+                Instr(Masm.alu Sub Machine.W64 Reg.R2 reg (Imm(int64 2)))
                 Br(Cond.CZero(Reg.R2), pfx + "_zero", doneLabel)
             ])
             (pfx + "_zero", seqList [
@@ -4850,14 +4884,12 @@ let rec private genPrimopWithCallerSaved
             loadAtomTo ctx a Reg.R0
             loadAtomTo ctx b Reg.R1
             // Both-SMI check: verify both tags are exactly 1 (not 3=undefined or 5=true)
-            Instr(Mc.mov Reg.R2 Reg.R0)
-            Instr(Mc.andImm Reg.R2 (int 7))
+            Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
             Instr(Mc.subImm Reg.R2 (int 1))
             LabelBlock [
                 ("smi_chkA", Br(Cond.CZero(Reg.R2), "smi_chkB", "not_both_smi"))
                 ("smi_chkB", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R1)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
                     Instr(Mc.subImm Reg.R2 (int 1))
                     Br(Cond.CZero(Reg.R2), "smi", "not_both_smi")
                 ])
@@ -4871,8 +4903,7 @@ let rec private genPrimopWithCallerSaved
                 ("not_both_smi", seqList [
                     Instr(Mc.push [Reg.R0; Reg.R1])  // save original a, b
                     // Classify A: check low 3-bit tag (0=heap, 1=smi, 2+=null/undef/bool → slow)
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                     Br(Cond.CZero(Reg.R2), "chk_a_heap", "chk_a_smi_or_special")
                 ])
                 ("chk_a_smi_or_special", seqList [
@@ -4883,30 +4914,24 @@ let rec private genPrimopWithCallerSaved
                 // A is SMI: check if B is a heap number → fast float path
                 ("a_is_smi", seqList [
                     // B could be heap, null, undefined, bool — check tag
-                    Instr(Mc.mov Reg.R2 Reg.R1)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
                     Br(Cond.CZero(Reg.R2), "a_smi_b_heap", "cmp_slow")
                 ])
                 ("a_smi_b_heap", seqList [
                     // B is heap: check heap tag for HeapNumber
-                    Instr(Mc.mov Reg.R2 Reg.R1)
-                    Heap.addBase Reg.R2
-                    Instr(Mc.ld8 Reg.R2 Reg.R2 0)
+                    Instr(Mc.ld8x Reg.R2 heapBaseReg Reg.R1 1 0)
                     // HeapTag 0 = Number → float fast path
                     Br(Cond.CZero(Reg.R2), "float_a_smi", "cmp_slow")
                 ])
                 // A is heap: check heap tag
                 ("chk_a_heap", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Heap.addBase Reg.R2
-                    Instr(Mc.ld8 Reg.R2 Reg.R2 0)
+                    Instr(Mc.ld8x Reg.R2 heapBaseReg Reg.R0 1 0)
                     // 0=Number, 1=String, other=slow
                     Br(Cond.CZero(Reg.R2), "a_is_num", "chk_a_str")
                 ])
                 // A is HeapNumber: check B type (tag & 7)
                 ("a_is_num", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R1)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
                     Br(Cond.CZero(Reg.R2), "chk_b_for_anum", "chk_b_smi_for_anum")
                 ])
                 ("chk_b_smi_for_anum", seqList [
@@ -4915,9 +4940,7 @@ let rec private genPrimopWithCallerSaved
                 ])
                 ("chk_b_for_anum", seqList [
                     // B is heap: check if HeapNumber
-                    Instr(Mc.mov Reg.R2 Reg.R1)
-                    Heap.addBase Reg.R2
-                    Instr(Mc.ld8 Reg.R2 Reg.R2 0)
+                    Instr(Mc.ld8x Reg.R2 heapBaseReg Reg.R1 1 0)
                     Br(Cond.CZero(Reg.R2), "float_both_heap", "cmp_slow")
                 ])
                 // A has HeapTag != 0: check if string
@@ -4927,14 +4950,11 @@ let rec private genPrimopWithCallerSaved
                 ])
                 // A is string: check if B is also a string (check tag & 7 first)
                 ("a_is_str", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R1)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
                     Br(Cond.CZero(Reg.R2), "chk_b_str_tag", "cmp_slow")
                 ])
                 ("chk_b_str_tag", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R1)
-                    Heap.addBase Reg.R2
-                    Instr(Mc.ld8 Reg.R2 Reg.R2 0)
+                    Instr(Mc.ld8x Reg.R2 heapBaseReg Reg.R1 1 0)
                     Instr(Mc.subImm Reg.R2 (int 1))
                     Br(Cond.CZero(Reg.R2), "str_cmp", "cmp_slow")
                 ])
@@ -5034,53 +5054,10 @@ let rec private genPrimopWithCallerSaved
             ]
         ]
 
-    let emitBinaryRaxRhs (a: Atom) (b: Atom) (opRaxReg: Reg -> byte[]) =
-        match tryAtomInOtherReg ctx b with
-        | Some reg -> seqList [ loadAtomTo ctx a Reg.R0; Instr(opRaxReg reg) ]
-        | None -> seqList [ loadAtomTo ctx a Reg.R0; loadAtomTo ctx b Reg.R1; Instr(opRaxReg Reg.R1) ]
-
-    let emitCommutativeRax (a: Atom) (b: Atom) (opRaxReg: Reg -> byte[]) =
-        match tryAtomInOtherReg ctx b with
-        | Some reg -> seqList [ loadAtomTo ctx a Reg.R0; Instr(opRaxReg reg) ]
-        | None ->
-            match tryAtomInOtherReg ctx a with
-            | Some reg -> seqList [ loadAtomTo ctx b Reg.R0; Instr(opRaxReg reg) ]
-            | None -> seqList [ loadAtomTo ctx a Reg.R0; loadAtomTo ctx b Reg.R1; Instr(opRaxReg Reg.R1) ]
-
+    match tryAluInto ctx Reg.R0 primop args with
+    | Some code -> code
+    | None ->
     match primop, args with
-    // Sized arithmetic operations
-    // W32 operations use only the low word of a literal. The instruction itself
-    // must still execute for zero immediates, to clear the upper half of RAX.
-    | LowOp((IMul W32 | IAnd W32 | IOr W32 | IXor W32) as op), [Lit n; value]
-    | LowOp((IMul W32 | IAnd W32 | IOr W32 | IXor W32 | ISub W32) as op), [value; Lit n] ->
-        let imm = int32 (n &&& 0xFFFFFFFFL)
-        let instruction =
-            match op with
-            | IOr _ -> Masm.alu Or Machine.W32 Reg.R0 Reg.R0 (Imm(int64 imm))
-            | IAnd _ -> Masm.alu And Machine.W32 Reg.R0 Reg.R0 (Imm(int64 imm))
-            | ISub _ -> Masm.alu Sub Machine.W32 Reg.R0 Reg.R0 (Imm(int64 imm))
-            | IXor _ -> Masm.alu Xor Machine.W32 Reg.R0 Reg.R0 (Imm(int64 imm))
-            | IMul _ -> Masm.alu Mul Machine.W32 Reg.R0 Reg.R0 (Imm(int64 imm))
-            | _ -> failwith "unreachable W32 immediate operation"
-        seqList [loadAtomTo ctx value Reg.R0; Instr instruction]
-    | LowOp(IAdd width), [a; b] ->
-        let struct (left, right, bytes) = selectAdd ctx width a b
-        seqList [loadAtomTo ctx left Reg.R0
-                 match right with ValueSome v -> loadAtomTo ctx v Reg.R1 | ValueNone -> ()
-                 Instr bytes]
-    | LowOp(ISub W64), [a; Lit n] when tryImm32 n |> Option.isSome ->
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            Instr(Mc.subImm Reg.R0 (int (tryImm32 n |> Option.get)))
-        ]
-    | LowOp(ISub W32), [a; b] ->
-        emitBinaryRaxRhs a b (Mc.sub32 Reg.R0)
-    | LowOp(ISub _), [a; b] ->
-        emitBinaryRaxRhs a b (Mc.sub Reg.R0)
-    | LowOp(IMul W32), [a; b] ->
-        emitCommutativeRax a b (Mc.mul32 Reg.R0)
-    | LowOp(IMul _), [a; b] ->
-        emitCommutativeRax a b (Mc.mul Reg.R0)
     | LowOp(IDiv W32), [a; b] ->
         seqList [
             loadAtomTo ctx a Reg.R0
@@ -5105,127 +5082,34 @@ let rec private genPrimopWithCallerSaved
             loadAtomTo ctx b Reg.R1
             Instr(checkedDivRem true Machine.W64 true)
         ]
-    // Bitwise operations
-    | LowOp(IAnd W64), [a; Lit n] when tryImm32 n |> Option.isSome ->
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            Instr(Mc.andImm Reg.R0 (int (tryImm32 n |> Option.get)))
-        ]
-    | LowOp(IAnd W64), [Lit n; b] when tryImm32 n |> Option.isSome ->
-        seqList [
-            loadAtomTo ctx b Reg.R0
-            Instr(Mc.andImm Reg.R0 (int (tryImm32 n |> Option.get)))
-        ]
-    | LowOp(IAnd W32), [a; b] ->
-        emitCommutativeRax a b (Mc.and32 Reg.R0)
-    | LowOp(IAnd _), [a; b] ->
-        emitCommutativeRax a b (Mc.andR Reg.R0)
-    | LowOp(IOr W64), [a; Lit n] when tryImm32 n |> Option.isSome ->
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            Instr(Mc.orImm Reg.R0 (int (tryImm32 n |> Option.get)))
-        ]
-    | LowOp(IOr W64), [Lit n; b] when tryImm32 n |> Option.isSome ->
-        seqList [
-            loadAtomTo ctx b Reg.R0
-            Instr(Mc.orImm Reg.R0 (int (tryImm32 n |> Option.get)))
-        ]
-    | LowOp(IOr W32), [a; b] ->
-        emitCommutativeRax a b (Mc.or32 Reg.R0)
-    | LowOp(IOr _), [a; b] ->
-        emitCommutativeRax a b (Mc.orR Reg.R0)
-    | LowOp(IXor W32), [a; b] ->
-        emitCommutativeRax a b (Mc.xor32 Reg.R0)
-    | LowOp(IXor _), [a; b] ->
-        emitCommutativeRax a b (Mc.xorR Reg.R0)
-    | LowOp(IShl W32), [a; Lit n] ->
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            Instr(Mc.shlImm32 Reg.R0 (int (shiftCountImm n)))
-        ]
-    | LowOp(IShl W32), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            loadAtomTo ctx b Reg.R1
-            Instr(Masm.alu Shl Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
-        ]
-    | LowOp(IShl _), [a; Lit n] ->
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            Instr(Mc.shlImm Reg.R0 (int (shiftCountImm n)))
-        ]
-    | LowOp(IShl _), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            loadAtomTo ctx b Reg.R1
-            Instr(Masm.alu Shl Machine.W64 Reg.R0 Reg.R0 (Rg Reg.R1))
-        ]
-    | LowOp(IShr W32), [a; Lit n] ->
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            Instr(Mc.sarImm32 Reg.R0 (int (shiftCountImm n)))
-        ]
-    | LowOp(IShr W32), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            loadAtomTo ctx b Reg.R1
-            Instr(Masm.alu Sar Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
-        ]
-    | LowOp(IShr _), [a; Lit n] ->
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            Instr(Mc.sarImm Reg.R0 (int (shiftCountImm n)))
-        ]
-    | LowOp(IShr _), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            loadAtomTo ctx b Reg.R1
-            Instr(Masm.alu Sar Machine.W64 Reg.R0 Reg.R0 (Rg Reg.R1))
-        ]
-    | LowOp(IShrU W32), [a; Lit n] ->
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            Instr(Mc.shrImm32 Reg.R0 (int (shiftCountImm n)))
-        ]
-    | LowOp(IShrU W32), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            loadAtomTo ctx b Reg.R1
-            Instr(Masm.alu Shr Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
-        ]
-    | LowOp(IShrU _), [a; Lit n] ->
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            Instr(Mc.shrImm Reg.R0 (int (shiftCountImm n)))
-        ]
-    | LowOp(IShrU _), [a; b] ->
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            loadAtomTo ctx b Reg.R1
-            Instr(Masm.alu Shr Machine.W64 Reg.R0 Reg.R0 (Rg Reg.R1))
-        ]
     // Comparison operations
-    | LowOp(ICmp(W32, cmpOp)), [a; Lit n]
-    | LowOp(ICmpU(W32, cmpOp)), [a; Lit n] ->
+    | LowOp(ICmp(w, cmpOp)), [a; b]
+    | LowOp(ICmpU(w, cmpOp)), [a; b] ->
+        // Compare the operands where they are; only the 0/1 result lands in R0.
+        let mw = if w = W32 then Machine.W32 else Machine.W64
+        let inReg atom =
+            match atom with
+            | Vreg vr ->
+                match ctx.VRegLoc.TryGetValue vr with
+                | true, InReg r -> Some r
+                | _ -> None
+            | Lit _ -> None
+        let rhs, rhsLoad =
+            match b with
+            | Lit n when w = W32 -> Imm(int64 (int32 (n &&& 0xFFFFFFFFL))), Nil
+            | Lit n when Option.isSome (tryImm32 n) -> Imm n, Nil
+            | _ ->
+                match inReg b with
+                | Some r when r <> Reg.R0 -> Rg r, Nil // R0 may receive the lhs
+                | _ -> Rg Reg.R1, loadAtomTo ctx b Reg.R1
+        let lhs, lhsLoad =
+            match inReg a with
+            | Some r when not (r = Reg.R1 && rhsLoad <> Nil) -> r, Nil
+            | _ -> Reg.R0, loadAtomTo ctx a Reg.R0
         seqList [
-            loadAtomTo ctx a Reg.R0
-            Instr(Mc.setCond (CCmp(machineCmp primop cmpOp, Machine.W32, Reg.R0, Imm(int64 (int32 (n &&& 0xFFFFFFFFL))))) Reg.R0)
-        ]
-    | LowOp(ICmp(W32, cmpOp)), [a; b]
-    | LowOp(ICmpU(W32, cmpOp)), [a; b] ->
-        seqList [
-            emitBinaryRaxRhs a b (fun rhs -> Mc.setCond (CCmp(machineCmp primop cmpOp, Machine.W32, Reg.R0, Rg rhs)) Reg.R0)
-        ]
-    | LowOp(ICmp(_, cmpOp)), [a; Lit n]
-    | LowOp(ICmpU(_, cmpOp)), [a; Lit n] when tryImm32 n |> Option.isSome ->
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            Instr(Mc.setCond (CCmp(machineCmp primop cmpOp, Machine.W64, Reg.R0, Imm(int64 (tryImm32 n |> Option.get)))) Reg.R0)
-        ]
-    | LowOp(ICmp(_, cmpOp)), [a; b]
-    | LowOp(ICmpU(_, cmpOp)), [a; b] ->
-        seqList [
-            emitBinaryRaxRhs a b (fun rhs -> Mc.setCond (CCmp(machineCmp primop cmpOp, Machine.W64, Reg.R0, Rg rhs)) Reg.R0)
+            lhsLoad
+            rhsLoad
+            Instr(Mc.setCond (CCmp(machineCmp primop cmpOp, mw, lhs, rhs)) Reg.R0)
         ]
     // CPU-level intrinsics
     | LowIntrinsic(MemBarrier), [] ->
@@ -5526,43 +5410,6 @@ let rec private genPrimopWithCallerSaved
             Instr(Masm.unary Popcnt Machine.W64 Reg.R0 Reg.R0)
         ]
 
-    // ROL/ROR
-    | LowIntrinsic(IRotl W32), [a; b] ->
-        seqList [
-            loadAtomTo ctx b Reg.R1
-            loadAtomTo ctx a Reg.R0
-            Instr(Masm.alu Rol Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
-        ]
-    | LowIntrinsic(IRotl W64), [a; b] ->
-        seqList [
-            loadAtomTo ctx b Reg.R1
-            loadAtomTo ctx a Reg.R0
-            Instr(Masm.alu Rol Machine.W64 Reg.R0 Reg.R0 (Rg Reg.R1))
-        ]
-    | LowIntrinsic(IRotl _), [a; b] ->
-        seqList [
-            loadAtomTo ctx b Reg.R1
-            loadAtomTo ctx a Reg.R0
-            Instr(Masm.alu Rol Machine.W64 Reg.R0 Reg.R0 (Rg Reg.R1))
-        ]
-    | LowIntrinsic(IRotr W32), [a; b] ->
-        seqList [
-            loadAtomTo ctx b Reg.R1
-            loadAtomTo ctx a Reg.R0
-            Instr(Masm.alu Ror Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
-        ]
-    | LowIntrinsic(IRotr W64), [a; b] ->
-        seqList [
-            loadAtomTo ctx b Reg.R1
-            loadAtomTo ctx a Reg.R0
-            Instr(Masm.alu Ror Machine.W64 Reg.R0 Reg.R0 (Rg Reg.R1))
-        ]
-    | LowIntrinsic(IRotr _), [a; b] ->
-        seqList [
-            loadAtomTo ctx b Reg.R1
-            loadAtomTo ctx a Reg.R0
-            Instr(Masm.alu Ror Machine.W64 Reg.R0 Reg.R0 (Rg Reg.R1))
-        ]
     | LowIntrinsic(IClz _), [a] ->
         // Fallback for other widths
         seqList [
@@ -5677,6 +5524,9 @@ let rec private genPrimopWithCallerSaved
         let allocateFromCurrent =
             seqList [
                 loadAtomTo ctx byteLen Reg.R2
+                // R7 is saved, not swapped for a free register: x64's fill is
+                // `rep stosb`, which needs the pointer in R7 (RDI) and would
+                // save it internally anyway.
                 Instr(Mc.push [Reg.R7])
                 Instr(Mc.mov Reg.R7 allocPtrReg)
                 Instr(Mc.mov Reg.R1 Reg.R2)
@@ -5700,8 +5550,7 @@ let rec private genPrimopWithCallerSaved
                 [ Instr(Mc.push (Reg.R3 :: allocatedCallerSaved)) ]
             seqList [
                 loadAtomTo ctx byteLen Reg.R2
-                Instr(Mc.mov Reg.R1 allocPtrReg)
-                Instr(Mc.add Reg.R1 Reg.R2)
+                Instr(Masm.alu Add Machine.W64 Reg.R1 allocPtrReg (Rg Reg.R2))
                 loadContextField Reg.R0 Context.AllocEnd
                 LabelBlock [
                     (lblGcCheck, Br(Cond.CLess(Reg.R1, Reg.R0), lblGcOk, lblGcTrig))
@@ -5728,8 +5577,7 @@ let rec private genPrimopWithCallerSaved
                         // size that still does not fit must not be written.
                         if heapExhaustedAddr <> 0L then
                             yield loadAtomTo ctx byteLen Reg.R2
-                            yield Instr(Mc.mov Reg.R1 allocPtrReg)
-                            yield Instr(Mc.add Reg.R1 Reg.R2)
+                            yield Instr(Masm.alu Add Machine.W64 Reg.R1 allocPtrReg (Rg Reg.R2))
                             yield loadContextField Reg.R0 Context.YoungFromBase
                             yield loadContextField Reg.R2 Context.YoungSize
                             yield Instr(Mc.add Reg.R0 Reg.R2)
@@ -5915,8 +5763,7 @@ let rec private genPrimopWithCallerSaved
     | LowBuiltin("CtxPtr"), [] ->
         // Return (R14 - contextSize) in RAX
         seqList [
-            Instr(Mc.mov Reg.R0 heapBaseReg)
-            Instr(Mc.subImm Reg.R0 (int contextSize))
+            Instr(Masm.alu Sub Machine.W64 Reg.R0 heapBaseReg (Imm(int64 contextSize)))
         ]
 
     | LowBuiltin("MemCopy"), [dst; src; byteLen] ->
@@ -6036,15 +5883,13 @@ let rec private genPrimopWithCallerSaved
             LabelBlock [
                 // Strict Smi check for a: (a & 7) == 1
                 ("smi_chkA", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                     Instr(Mc.subImm Reg.R2 (int 1))
                     Br(Cond.CNotZero(Reg.R2), "slow", "smi_chkB")
                 ])
                 // Strict Smi check for b: (b & 7) == 1
                 ("smi_chkB", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R1)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
                     Instr(Mc.subImm Reg.R2 (int 1))
                     Br(Cond.CNotZero(Reg.R2), "slow", "smi")
                 ])
@@ -6058,8 +5903,7 @@ let rec private genPrimopWithCallerSaved
                     Instr(Mc.add Reg.R0 Reg.R1)
                     Instr(Mc.subImm Reg.R0 (int 1))
                     // Check overflow: does result fit in signed 32 bits?
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.sext32 Reg.R2 Reg.R2)
+                    Instr(Mc.sext32 Reg.R2 Reg.R0)
                     Br(Cond.CNotEqual(Reg.R0, Reg.R2), "add_overflow", "add_ok")
                 ])
                 ("add_ok", seqList [
@@ -6083,14 +5927,12 @@ let rec private genPrimopWithCallerSaved
             loadAtomTo ctx b Reg.R1
             LabelBlock [
                 ("smi_chkA", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                     Instr(Mc.subImm Reg.R2 (int 1))
                     Br(Cond.CNotZero(Reg.R2), "slow", "smi_chkB")
                 ])
                 ("smi_chkB", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R1)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
                     Instr(Mc.subImm Reg.R2 (int 1))
                     Br(Cond.CNotZero(Reg.R2), "slow", "smi")
                 ])
@@ -6103,8 +5945,7 @@ let rec private genPrimopWithCallerSaved
                     Instr(Mc.sub Reg.R0 Reg.R1)
                     Instr(Mc.addImm Reg.R0 (int 1))
                     // Check overflow: does result fit in signed 32 bits?
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.sext32 Reg.R2 Reg.R2)
+                    Instr(Mc.sext32 Reg.R2 Reg.R0)
                     Br(Cond.CNotEqual(Reg.R0, Reg.R2), "sub_overflow", "sub_ok")
                 ])
                 ("sub_ok", seqList [
@@ -6128,14 +5969,12 @@ let rec private genPrimopWithCallerSaved
             loadAtomTo ctx b Reg.R1
             LabelBlock [
                 ("smi_chkA", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                     Instr(Mc.subImm Reg.R2 (int 1))
                     Br(Cond.CNotZero(Reg.R2), "slow", "smi_chkB")
                 ])
                 ("smi_chkB", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R1)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
                     Instr(Mc.subImm Reg.R2 (int 1))
                     Br(Cond.CNotZero(Reg.R2), "slow", "smi")
                 ])
@@ -6155,8 +5994,7 @@ let rec private genPrimopWithCallerSaved
                     Instr(Mc.shlImm Reg.R0 3)
                     Instr(Mc.orImm Reg.R0 (int 1))
                     // Check if tagged result fits in signed 32-bit range
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.sext32 Reg.R2 Reg.R2)
+                    Instr(Mc.sext32 Reg.R2 Reg.R0)
                     Br(Cond.CNotEqual(Reg.R0, Reg.R2), "mul_overflow", "mul_ok")
                 ])
                 ("mul_ok", seqList [
@@ -6180,14 +6018,12 @@ let rec private genPrimopWithCallerSaved
             loadAtomTo ctx b Reg.R1
             LabelBlock [
                 ("smi_chkA", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                     Instr(Mc.subImm Reg.R2 (int 1))
                     Br(Cond.CNotZero(Reg.R2), "slow", "smi_chkB")
                 ])
                 ("smi_chkB", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R1)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
                     Instr(Mc.subImm Reg.R2 (int 1))
                     Br(Cond.CNotZero(Reg.R2), "slow", "smi")
                 ])
@@ -6280,14 +6116,12 @@ let rec private genPrimopWithCallerSaved
             loadAtomTo ctx b Reg.R1
             LabelBlock [
                 ("smi_chkA", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                     Instr(Mc.subImm Reg.R2 (int 1))
                     Br(Cond.CNotZero(Reg.R2), "slow", "smi_chkB")
                 ])
                 ("smi_chkB", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R1)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
                     Instr(Mc.subImm Reg.R2 (int 1))
                     Br(Cond.CNotZero(Reg.R2), "slow", "smi")
                 ])
@@ -6329,8 +6163,7 @@ let rec private genPrimopWithCallerSaved
                     Goto "slow"
                 ])
                 ("rem_tag", seqList [
-                    Instr(Mc.mov Reg.R0 Reg.R2)
-                    Instr(Mc.shlImm Reg.R0 3)
+                    Instr(Masm.alu Shl Machine.W64 Reg.R0 Reg.R2 (Imm(int64 3)))
                     Instr(Mc.orImm Reg.R0 (int 1))
                     Instr(Mc.mov32 Reg.R0 Reg.R0)
                     Goto "done"
@@ -6359,28 +6192,23 @@ let rec private genPrimopWithCallerSaved
             LabelBlock [
                 ("entry", Br(Cond.CEqual(Reg.R0, Reg.R1), "same_tag", "differ"))
                 ("same_tag", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                     Br(Cond.CNotZero(Reg.R2), "true", "same_zero")
                 ])
                 ("same_zero", Br(Cond.CZero(Reg.R0), "true", "same_heap"))
                 ("same_heap", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Heap.addBase Reg.R2
-                    Instr(Mc.ld8 Reg.R2 Reg.R2 0)
+                    Instr(Mc.ld8x Reg.R2 heapBaseReg Reg.R0 1 0)
                     // Heap tag 0 is a number (NaN is not equal to itself).
                     Br(Cond.CNotZero(Reg.R2), "true", "slow")
                 ])
                 ("differ", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.orR Reg.R2 Reg.R1)
+                    Instr(Masm.alu Or Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
                     Instr(Mc.andImm Reg.R2 (int 6))
                     Br(Cond.CNotZero(Reg.R2), "false", "differ_smi")
                 ])
                 // Both tags are 0 or 1: two small integers are unequal.
                 ("differ_smi", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.andR Reg.R2 Reg.R1)
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
                     Instr(Mc.andImm Reg.R2 (int 1))
                     Br(Cond.CNotZero(Reg.R2), "false", "slow")
                 ])
@@ -6417,43 +6245,36 @@ let rec private genPrimopWithCallerSaved
                 // of the heap as a double: `null == null` was false whenever those bytes
                 // happened to be a NaN pattern - e.g. after JS_GC_POISON filled them.)
                 ("eq_bit_eq_nan", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                 ])
                 ("eq_bit_eq_tag", Br(Cond.CNotZero(Reg.R2), "eq_true", "eq_bit_eq_zero"))
                 ("eq_bit_eq_zero", Br(Cond.CZero(Reg.R0), "eq_true", "eq_bit_eq_heap"))
                 ("eq_bit_eq_heap", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Heap.addBase Reg.R2
-                    Instr(Mc.ld8 Reg.R2 Reg.R2 0)
+                    Instr(Mc.ld8x Reg.R2 heapBaseReg Reg.R0 1 0)
                 ])
                 // HeapTag.Number = 0; if not number, equal
                 ("eq_bit_eq_numchk", Br(Cond.CNotZero(Reg.R2), "eq_true", "eq_bit_eq_nantest"))
                 ("eq_bit_eq_nantest", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Heap.addBase Reg.R2
+                    Instr(Masm.alu Add Machine.W64 Reg.R2 Reg.R0 (Rg heapBaseReg))
                     Instr(Masm.fLoad Machine.Double FReg.F0 (Mem.at Reg.R2 4))
                     Instr(Mc.setCond (CFloat(FUnordered, Machine.Double, FReg.F0, FReg.F0)) Reg.R2)   // 1 if NaN
                 ])
                 ("eq_bit_eq_result", Br(Cond.CNotZero(Reg.R2), "eq_false", "eq_true"))
                 // Both Smi (tag & 7 == 1): different values means not equal
                 ("eq_smi_chk", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.orR Reg.R2 Reg.R1)
+                    Instr(Masm.alu Or Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
                     Instr(Mc.andImm Reg.R2 (int 1))
                 ])
                 ("eq_smi_chk2", Br(Cond.CNotZero(Reg.R2), "eq_pre_slow", "eq_nul_a"))
                 // Check if a is null/undefined: (a & ~1) - 2 == 0
                 ("eq_nul_a", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.andImm Reg.R2 (int -2))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 -2)))
                     Instr(Mc.subImm Reg.R2 (int 2))
                 ])
                 ("eq_nul_a2", Br(Cond.CNotZero(Reg.R2), "eq_pre_slow", "eq_nul_b"))
                 // Check if b is null/undefined
                 ("eq_nul_b", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R1)
-                    Instr(Mc.andImm Reg.R2 (int -2))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 -2)))
                     Instr(Mc.subImm Reg.R2 (int 2))
                 ])
                 ("eq_nul_b2", Br(Cond.CNotZero(Reg.R2), "eq_false", "eq_true"))
@@ -6493,41 +6314,34 @@ let rec private genPrimopWithCallerSaved
                 // Bit-equal: check for NaN (NaN != NaN must be true)
                 // (Any non-zero tag and the zero word are immediates: see JsEq.)
                 ("ne_bit_eq_nan", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                 ])
                 ("ne_bit_eq_tag", Br(Cond.CNotZero(Reg.R2), "ne_false", "ne_bit_eq_zero"))
                 ("ne_bit_eq_zero", Br(Cond.CZero(Reg.R0), "ne_false", "ne_bit_eq_heap"))
                 ("ne_bit_eq_heap", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Heap.addBase Reg.R2
-                    Instr(Mc.ld8 Reg.R2 Reg.R2 0)
+                    Instr(Mc.ld8x Reg.R2 heapBaseReg Reg.R0 1 0)
                 ])
                 // HeapTag.Number = 0; if not number, not-equal is false (they're equal)
                 ("ne_bit_eq_numchk", Br(Cond.CNotZero(Reg.R2), "ne_false", "ne_bit_eq_nantest"))
                 ("ne_bit_eq_nantest", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Heap.addBase Reg.R2
+                    Instr(Masm.alu Add Machine.W64 Reg.R2 Reg.R0 (Rg heapBaseReg))
                     Instr(Masm.fLoad Machine.Double FReg.F0 (Mem.at Reg.R2 4))
                     Instr(Mc.setCond (CFloat(FUnordered, Machine.Double, FReg.F0, FReg.F0)) Reg.R2)   // 1 if NaN
                 ])
                 ("ne_bit_eq_result", Br(Cond.CNotZero(Reg.R2), "ne_true", "ne_false"))
                 // Both Smi: different values means not equal
                 ("ne_smi_chk", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.orR Reg.R2 Reg.R1)
+                    Instr(Masm.alu Or Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
                     Instr(Mc.andImm Reg.R2 (int 1))
                 ])
                 ("ne_smi_chk2", Br(Cond.CNotZero(Reg.R2), "ne_pre_slow", "ne_nul_a"))
                 ("ne_nul_a", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.andImm Reg.R2 (int -2))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 -2)))
                     Instr(Mc.subImm Reg.R2 (int 2))
                 ])
                 ("ne_nul_a2", Br(Cond.CNotZero(Reg.R2), "ne_pre_slow", "ne_nul_b"))
                 ("ne_nul_b", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R1)
-                    Instr(Mc.andImm Reg.R2 (int -2))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 -2)))
                     Instr(Mc.subImm Reg.R2 (int 2))
                 ])
                 ("ne_nul_b2", Br(Cond.CNotZero(Reg.R2), "ne_true", "ne_false"))
@@ -6579,20 +6393,17 @@ let rec private genPrimopWithCallerSaved
             loadAtomTo ctx a Reg.R0
             LabelBlock [
                 ("smi_chk", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                     Instr(Mc.subImm Reg.R2 (int 1))
                     Br(Cond.CNotZero(Reg.R2), "slow", "smi_zero")
                 ])
                 ("smi_zero", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.mov32 Reg.R2 Reg.R2)
+                    Instr(Mc.mov32 Reg.R2 Reg.R0)
                     Instr(Mc.subImm Reg.R2 (int 1))
                     Br(Cond.CZero(Reg.R2), "slow", "smi_min")
                 ])
                 ("smi_min", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.mov32 Reg.R2 Reg.R2)
+                    Instr(Mc.mov32 Reg.R2 Reg.R0)
                     Instr(Mc.movImm Reg.R1 (int64 smiMin))
                     Br(Cond.CEqual(Reg.R2, Reg.R1), "slow", "smi")
                 ])
@@ -6626,8 +6437,7 @@ let rec private genPrimopWithCallerSaved
             Instr(Mc.mov32 Reg.R0 Reg.R0)
             LabelBlock [
                 ("not_tag", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R0)
-                    Instr(Mc.andImm Reg.R2 (int 7))
+                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                     Br(Cond.CNotZero(Reg.R2), "not_imm", "not_zero")
                 ])
                 ("not_zero", Br(Cond.CZero(Reg.R0), "not_imm", "not_heap"))
@@ -6719,15 +6529,13 @@ let rec private genPrimopWithCallerSaved
         LabelBlock [
             (entry, seqList [
                 Instr(Mc.ld32 Reg.R0 heapBaseReg disp)
-                Instr(Mc.mov Reg.R2 Reg.R0)
-                Instr(Mc.andImm Reg.R2 (int 7))
+                Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                 Br(Cond.CNotZero Reg.R2, doneLabel, checkNonNull)
             ])
             (checkNonNull,
                 Br(Cond.CZero Reg.R0, doneLabel, checkForward))
             (checkForward, seqList [
-                Instr(Mc.mov Reg.R1 Reg.R0)
-                Instr(Mc.add Reg.R1 heapBaseReg)
+                Instr(Masm.alu Add Machine.W64 Reg.R1 Reg.R0 (Rg heapBaseReg))
                 Instr(Mc.ld8 Reg.R2 Reg.R1 0)
                 Instr(Mc.subImm Reg.R2 (int 7))
                 Br(Cond.CZero Reg.R2, forwarded, doneLabel)
@@ -6763,8 +6571,7 @@ let rec private genPrimopWithCallerSaved
                 Br(Cond.CZero Reg.R0, zero, nonZero)
             ])
             (nonZero, seqList [
-                Instr(Mc.mov Reg.R2 Reg.R0)
-                Instr(Mc.andImm Reg.R2 (int 7))
+                Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                 Br(Cond.CNotZero Reg.R2, zero, deref)
             ])
             (deref, seqList [
@@ -6817,8 +6624,7 @@ let rec private genPrimopWithCallerSaved
                 Br(Cond.CZero Reg.R0, zero, nonZero)
             ])
             (nonZero, seqList [
-                Instr(Mc.mov Reg.R2 Reg.R0)
-                Instr(Mc.andImm Reg.R2 (int 7))
+                Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                 Br(Cond.CNotZero Reg.R2, zero, deref)
             ])
             (deref, seqList [
@@ -6996,9 +6802,13 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 | _ -> false
             let loc = if forward then InReg Reg.R0 else allocate ctx vr
             setKnownFactsFromPrim ctx vr primop args
-            let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
-            acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
-            if forward then bindForwardedRax ctx vr else acc.Add(storeTo ctx loc)
+            // A plain ALU result goes straight to its home register.
+            match (match loc with InReg home when not forward -> tryAluInto ctx home primop args | _ -> None) with
+            | Some code -> acc.Add code
+            | None ->
+                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
+                acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
+                if forward then bindForwardedRax ctx vr else acc.Add(storeTo ctx loc)
             advance body args
         | LetLoad(vr, width, ptr, body) ->
             let forward = canForwardRaxResult ctx vr body
@@ -7055,8 +6865,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 acc.Add(LabelBlock [
                     (lblChk, seqList [
                         loadAtomTo ctx ptr Reg.R0
-                        Instr(Mc.mov Reg.R2 Reg.R0)
-                        Instr(Mc.andImm Reg.R2 (int 7))
+                        Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                         Br(Cond.CNotZero(Reg.R2), lblBad, lblOk)
                     ])
                     (lblBad, seqList [
@@ -7090,8 +6899,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 acc.Add(LabelBlock [
                     (lblChk, seqList [
                         loadAtomTo ctx ptr Reg.R0
-                        Instr(Mc.mov Reg.R2 Reg.R0)
-                        Instr(Mc.andImm Reg.R2 (int 7))
+                        Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                         Br(Cond.CNotZero(Reg.R2), lblBad, lblOk)
                     ])
                     (lblBad, seqList [
@@ -7135,8 +6943,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 acc.Add(LabelBlock [
                     (lblChk, seqList [
                         loadAtomTo ctx ptr Reg.R0
-                        Instr(Mc.mov Reg.R2 Reg.R0)
-                        Instr(Mc.andImm Reg.R2 (int 7))
+                        Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                         Br(Cond.CNotZero(Reg.R2), lblDone, lblOk)
                     ])
                     (lblOk, seqList [
@@ -7165,8 +6972,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 acc.Add(LabelBlock [
                     (lblChk, seqList [
                         loadAtomTo ctx ptr Reg.R0
-                        Instr(Mc.mov Reg.R2 Reg.R0)
-                        Instr(Mc.andImm Reg.R2 (int 7))
+                        Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
                         Br(Cond.CNotZero(Reg.R2), lblDone, lblOk)
                     ])
                     (lblOk, seqList [
@@ -7250,8 +7056,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
         | LetArgsBase(vr, body) ->
             let loc = allocate ctx vr
             // lea RAX, [RBP+32]
-            acc.Add(Instr(Mc.mov Reg.R0 framePtr))
-            acc.Add(Instr(Mc.addImm Reg.R0 (int 32)))
+            acc.Add(Instr(Masm.alu Add Machine.W64 Reg.R0 framePtr (Imm(int64 32))))
             acc.Add(storeTo ctx loc)
             current <- body
         | LetJsNewArray(vr, elems, body) ->
@@ -7276,8 +7081,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 acc.Add(seqList [
                     Instr(Mc.addImm allocPtrReg (int allocationBytes))
                     (Context.syncAllocPtr ())
-                    Instr(Mc.mov Reg.R0 Reg.R2)
-                    Instr(Mc.sub Reg.R0 heapBaseReg)
+                    Instr(Masm.alu Sub Machine.W64 Reg.R0 Reg.R2 (Rg heapBaseReg))
                     storeTo ctx loc
                 ])
                 setKnownAllocPtr ctx vr false
@@ -7310,8 +7114,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             acc.Add(seqList [
                 Instr(Mc.addImm allocPtrReg (int allocationBytes))
                 (Context.syncAllocPtr ())
-                Instr(Mc.mov Reg.R0 Reg.R2)
-                Instr(Mc.sub Reg.R0 heapBaseReg)
+                Instr(Masm.alu Sub Machine.W64 Reg.R0 Reg.R2 (Rg heapBaseReg))
                 storeTo ctx loc
             ])
             setKnownAllocPtr ctx vr false
@@ -7665,8 +7468,7 @@ let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRoo
             Br(Cond.CZero Reg.R0, lbl "slow", lbl "f_tag")
         ])
         (lbl "f_tag", seqList [
-            Instr(Mc.mov Reg.R2 Reg.R0)
-            Instr(Mc.andImm Reg.R2 (int 7))
+            Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
             Br(Cond.CNotZero Reg.R2, lbl "slow", lbl "f_htag")
         ])
         (lbl "f_htag", seqList [
@@ -7707,8 +7509,7 @@ let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRoo
             Goto (lbl "chk")
         ])
         (lbl "chk", seqList [
-            Instr(Mc.mov Reg.R2 Reg.R0)
-            Instr(Mc.andImm Reg.R2 (int 7))
+            Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
             Instr(Mc.subImm Reg.R2 (int 7))
             Br(Cond.CZero Reg.R2, lbl "accessor", lbl "plain")
         ])
@@ -7900,7 +7701,9 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
                     Instr(Mc.movImmFixed Reg.R2 (uint64 siteId))
                     Instr(Mc.st64 Reg.R1 0 Reg.R2)  // store site ID
                     Instr(Mc.pop [Reg.R1; Reg.R2])
-                    Instr(Mc.push [Reg.R0])
+                    // The exception value goes to the context now (R0 keeps it too):
+                    // both paths below need it there, and nothing below clobbers R0.
+                    storeContextField Context.ExceptionValue Reg.R0
                     loadContextField Reg.R2 exnChainOffset
                     Br(Cond.CZero Reg.R2, "throw_abort", "throw_unwind")
                 ])
@@ -7909,8 +7712,6 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
                     CatchFrame.loadFrom framePtr Reg.R2 CatchFrame.savedFramePtrSlot
                     Instr(Mc.ld64 Reg.R9 Reg.R2 0)
                     storeContextField exnChainOffset Reg.R9
-                    Instr(Mc.pop [Reg.R0])
-                    storeContextField Context.ExceptionValue Reg.R0  // Store exception value to context.ExceptionValue
                     Instr(Mc.mov Reg.SP Reg.R2)
                     Instr(Mc.jumpReg Reg.R8)
                 ])
@@ -7920,8 +7721,6 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
                     // when one is active. Protected/runtime callback calls deliberately clear
                     // EntryRBP; in that case return through the current function frame so the
                     // caller can observe Context.ExceptionValue instead of dereferencing null.
-                    Instr(Mc.pop [Reg.R0])
-                    storeContextField Context.ExceptionValue Reg.R0
                     restoreEntryExnChain ctx
                     loadContextField Reg.R7 Context.EntryRBP  // EntryRBP from context
                     (Context.syncAllocPtr ())   // sync alloc ptr before escaping
@@ -9023,8 +8822,7 @@ let private jitGcCheckForAllocation (ctx: AllocCtx) (cfg: JitCfg) (block: int) (
         let lblGcOk = jitNewBlock cfg
         let stackMap = consumeAllocSafepointStackMap ctx "jit-inline-alloc"
         let mutable cur = block
-        cur <- jitFlattenS cfg cur (Instr(Mc.mov Reg.R1 allocPtrReg))
-        cur <- jitFlattenS cfg cur (Instr(Mc.addImm Reg.R1 (int allocationBytes)))
+        cur <- jitFlattenS cfg cur (Instr(Masm.alu Add Machine.W64 Reg.R1 allocPtrReg (Imm(int64 allocationBytes))))
         cur <- jitFlattenS cfg cur (loadContextField Reg.R2 Context.AllocEnd)
         jitTerm cfg cur (CJcc(Cond.CLess(Reg.R1, Reg.R2), lblGcOk, lblGcTrig))
 
@@ -9041,8 +8839,7 @@ let private jitGcCheckForAllocation (ctx: AllocCtx) (cfg: JitCfg) (block: int) (
             // As allocationRecheckAfterCollection / allocationDoesNotFitNursery.
             let lblGcFull = jitNewBlock cfg
             let mutable trig = lblGcTrig
-            trig <- jitFlattenS cfg trig (Instr(Mc.mov Reg.R1 allocPtrReg))
-            trig <- jitFlattenS cfg trig (Instr(Mc.addImm Reg.R1 (int allocationBytes)))
+            trig <- jitFlattenS cfg trig (Instr(Masm.alu Add Machine.W64 Reg.R1 allocPtrReg (Imm(int64 allocationBytes))))
             trig <- jitFlattenS cfg trig (loadContextField Reg.R2 Context.YoungFromBase)
             trig <- jitFlattenS cfg trig (Instr(Mc.sub Reg.R1 Reg.R2))
             trig <- jitFlattenS cfg trig (loadContextField Reg.R2 Context.YoungSize)
@@ -9119,8 +8916,8 @@ let private jitEmitBranchTest (ctx: AllocCtx) (cfg: JitCfg) (block: int) test th
                     | AsciiEq code ->
                         jitTerm cfg cur (CJcc(Cond.CEqualImm32(Reg.R0, int32 code), successBlock, nextBlock))
                     | AsciiRange(lo, hi) ->
-                        jitEmit cfg cur (CRaw (Mc.mov Reg.R2 Reg.R0))
-                        jitEmit cfg cur (CRaw (Mc.subImm Reg.R2 (int lo)))
+                        // R2 := R0 - lo in one op (R0 stays for the next part).
+                        jitEmit cfg cur (CRaw (Masm.alu Sub Machine.W64 Reg.R2 Reg.R0 (Imm(int64 lo))))
                         jitTerm cfg cur (CJcc(Cond.CAboveImm32(Reg.R2, int32 (hi - lo)), nextBlock, successBlock))
                     cur <- nextBlock
     | BranchFSharpStringLitPredicate(name, value, length, chars) ->
@@ -9140,8 +8937,7 @@ let private jitEmitBranchTest (ctx: AllocCtx) (cfg: JitCfg) (block: int) test th
             jitLoadAtomTo ctx cfg cur value Reg.R0
             jitTerm cfg cur (CJcc(Cond.CZero Reg.R0, fail, nonZero))
 
-            jitEmit cfg nonZero (CRaw (Mc.mov Reg.R2 Reg.R0))
-            jitEmit cfg nonZero (CRaw (Mc.andImm Reg.R2 (int 7)))
+            jitEmit cfg nonZero (CRaw (Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7))))
             jitTerm cfg nonZero (CJcc(Cond.CNotZero Reg.R2, fail, deref))
 
             jitEmit cfg deref (CRaw (Mc.leax Reg.R0 heapBaseReg Reg.R0 1 0))
@@ -9257,16 +9053,13 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 | _ -> false
             let loc = if forward then InReg Reg.R0 else allocate ctx vr
             setKnownFactsFromPrim ctx vr primop args
-            match primop, args with
-            | LowOp(IAdd width), [a; b] ->
-                let struct (left, right, bytes) = selectAdd ctx width a b
-                jitLoadAtomTo ctx cfg block left Reg.R0
-                match right with ValueSome v -> jitLoadAtomTo ctx cfg block v Reg.R1 | ValueNone -> ()
-                jitEmit cfg block (CRaw bytes)
-            | _ ->
+            // A plain ALU result goes straight to its home register.
+            match (match loc with InReg home when not forward -> tryAluInto ctx home primop args | _ -> None) with
+            | Some code -> block <- jitFlattenS cfg block code
+            | None ->
                 let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
-            if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
+                if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
             advance body args
         | LetLoad(vr, width, ptr, body) ->
             let forward = canForwardRaxResult ctx vr body
@@ -9444,8 +9237,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             current <- body
         | LetArgsBase(vr, body) ->
             let loc = allocate ctx vr
-            jitEmit cfg block (CRaw (Mc.mov Reg.R0 framePtr))
-            jitEmit cfg block (CRaw (Mc.addImm Reg.R0 (int 32)))
+            jitEmit cfg block (CRaw (Masm.alu Add Machine.W64 Reg.R0 framePtr (Imm(int64 32))))
             jitStoreResult cfg block loc
             current <- body
         | LetJsNewArray(vr, elems, body) ->
@@ -9470,8 +9262,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitFlattenS cfg block (seqList [
                     Instr(Mc.addImm allocPtrReg (int allocationBytes))
                     (Context.syncAllocPtr ())
-                    Instr(Mc.mov Reg.R0 Reg.R2)
-                    Instr(Mc.sub Reg.R0 heapBaseReg)
+                    Instr(Masm.alu Sub Machine.W64 Reg.R0 Reg.R2 (Rg heapBaseReg))
                     storeTo ctx loc
                 ])
                 setKnownAllocPtr ctx vr false
@@ -9504,8 +9295,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             block <- jitFlattenS cfg block (seqList [
                 Instr(Mc.addImm allocPtrReg (int allocationBytes))
                 (Context.syncAllocPtr ())
-                Instr(Mc.mov Reg.R0 Reg.R2)
-                Instr(Mc.sub Reg.R0 heapBaseReg)
+                Instr(Masm.alu Sub Machine.W64 Reg.R0 Reg.R2 (Rg heapBaseReg))
                 storeTo ctx loc
             ])
             setKnownAllocPtr ctx vr false
@@ -9935,13 +9725,15 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R2 (uint64 siteId)))
                     jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R1 0 Reg.R2))
                     jitEmit cfg curBlock (CRaw (Mc.pop [Reg.R1; Reg.R2]))
-                    jitEmit cfg curBlock (CRaw (Mc.push [Reg.R0]))
+                    // The exception value goes to the context now (R0 keeps it too):
+                    // both paths below need it there, and nothing below clobbers R0.
+                    jitFlattenS cfg curBlock (storeContextField Context.ExceptionValue Reg.R0) |> ignore
                     jitFlattenS cfg curBlock (loadContextField Reg.R2 exnChainOffset) |> ignore
                     let twuChainAddr = uint64 (int64 throwWithUnwindCountPtr + 32L)
-                    jitEmit cfg curBlock (CRaw (Mc.push [Reg.R1]))
-                    jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R1 twuChainAddr))
-                    jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R1 0 Reg.R2))
-                    jitEmit cfg curBlock (CRaw (Mc.pop [Reg.R1]))
+                    // R9 as the address temp: no throw target reads it (the unwind
+                    // path below overwrites it; R9 is not preserved across calls).
+                    jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R9 twuChainAddr))
+                    jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R9 0 Reg.R2))
                     let abortBlock = jitNewBlock cfg
                     let unwindBlock = jitNewBlock cfg
                     jitTerm cfg curBlock (CJcc(Cond.CZero Reg.R2, abortBlock, unwindBlock))
@@ -9949,15 +9741,11 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     jitEmit cfg unwindBlock (CRaw (CatchFrame.loadFromBytes framePtr Reg.R2 CatchFrame.savedFramePtrSlot))
                     jitEmit cfg unwindBlock (CRaw (Mc.ld64 Reg.R9 Reg.R2 0))
                     jitFlattenS cfg unwindBlock (storeContextField exnChainOffset Reg.R9) |> ignore
-                    jitEmit cfg unwindBlock (CRaw (Mc.pop [Reg.R0]))
-                    jitFlattenS cfg unwindBlock (storeContextField Context.ExceptionValue Reg.R0) |> ignore
                     jitEmit cfg unwindBlock (CRaw (Mc.mov Reg.SP Reg.R2))
                     jitEmit cfg unwindBlock (CRaw (Mc.jumpReg Reg.R8))
                     jitTerm cfg unwindBlock CRet
                     let twuAbortAddr = uint64 (int64 throwWithUnwindCountPtr + 40L)
                     jitEmit cfg abortBlock (CRaw (atomicIncQwordBytes twuAbortAddr))
-                    jitEmit cfg abortBlock (CRaw (Mc.pop [Reg.R0]))
-                    jitFlattenS cfg abortBlock (storeContextField Context.ExceptionValue Reg.R0) |> ignore
                     jitFlattenS cfg abortBlock (restoreEntryExnChain ctx) |> ignore
                     jitFlattenS cfg abortBlock (loadContextField Reg.R7 Context.EntryRBP) |> ignore
                     jitFlattenS cfg abortBlock ((Context.syncAllocPtr ())) |> ignore
