@@ -313,6 +313,6 @@ let pack : Backend.LanguagePack =
             [ for b in builtins -> facts b.Name ]
             @ [ facts "call_closure0"; facts "call_closure1"
                 // Runtime builtins (NativeHostRuntime), called, not inline.
-                facts "rt_copy_graph"; facts "rt_heap_window_init" ]
+                facts "rt_copy_graph"; facts "rt_heap_window_init"; facts "gc_collect"; facts "rt_gc_collect" ]
         CoreLowering = coreLowering
         InlineBuiltins = builtins }

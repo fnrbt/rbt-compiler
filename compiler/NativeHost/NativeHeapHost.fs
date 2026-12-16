@@ -82,36 +82,40 @@ type NativeHeap(semispaceBytes: int, ?permBytes: int, ?cleanerCap: int, ?rootCou
 type private EntryDelegate = delegate of nativeint -> int64
 
 /// Compile `prog` (lowered with `table` installed, NativeFuncTable.withLoweringHooks) with the
-/// direct native ABI and GcPolicy.semispaceCheney, put it and the native-host stubs (`extra`
-/// adds runtime builtins compiled elsewhere, by name) in one JIT, and run `<main>` on `heap`.
-let run
-    (heap: NativeHeap)
-    (table: Js.Runtime.NativeFuncTable.NativeFuncTable)
-    (collector: int64 option)
-    (extra: Map<string, int64>)
-    (prog: LowIR.Program)
-    : int64 =
+/// direct native ABI and GcPolicy.semispaceCheney, put it, the native-host stubs and (when
+/// `collect`) the native-host runtime (rt_gc_collect behind rt_gc, gc_collect, rt_copy_graph,
+/// rt_heap_window_init) in one JIT, and run `<main>` on `heap`. Without `collect`, rt_gc traps.
+let run (heap: NativeHeap) (table: Js.Runtime.NativeFuncTable.NativeFuncTable) (collect: bool) (prog: LowIR.Program) : int64 =
     let target = { Arch = Js.Asm.Target.current; Gc = GcPolicy.semispaceCheney; Link = JitAbsolute }
     use jit = new Js.Asm.Jit.JitCompiler(4 * 1024 * 1024)
-    let stubs =
-        let funcTable = Stubs.Absolute table.BaseAddress
-        [ "rt_proc_entry", Stubs.procEntry funcTable
-          "rt_closure_entry", Stubs.closureEntry funcTable
-          "rt_oom", Stubs.oomStub ]
-        @ (match collector with
-           | Some addr -> [ "rt_gc", Stubs.gcGlue (Stubs.Absolute addr) ]
-           | None -> [])
-        |> Stubs.compileJit jit
-    let addresses = Map.fold (fun acc k v -> Map.add k v acc) extra stubs
-    let registry = BuiltinRegistry.fromMap addresses
     let savedGc = LowCodeGen.getGcTrampoline ()
     let savedExhausted = LowCodeGen.getHeapExhaustedHandler ()
     CompileTarget.withTarget target (fun () ->
         try
-            LowCodeGen.setGcTrampoline (defaultArg (Map.tryFind "rt_gc" addresses) 0L)
-            LowCodeGen.setHeapExhaustedHandler (Map.find "rt_oom" addresses)
-            let code, sites, labels =
-                LowCodeGen.compileProgramToBytesWithSites (Js.Asm.Backend.current ()) registry prog false
+            let backend = Js.Asm.Backend.current ()
+            let funcTable = Stubs.Absolute table.BaseAddress
+            let early =
+                [ "rt_proc_entry", Stubs.procEntry funcTable
+                  "rt_closure_entry", Stubs.closureEntry funcTable
+                  "rt_oom", Stubs.oomStub ]
+                |> Stubs.compileJit jit
+            LowCodeGen.setHeapExhaustedHandler (Map.find "rt_oom" early)
+            LowCodeGen.setGcTrampoline 0L
+            let baseRegistry = BuiltinRegistry.fromMap early
+            let registry, gc =
+                if collect then
+                    let reg = Js.Runtime.NativeBuiltins.compileJitPacks [ Runtime.pack ] backend jit baseRegistry
+                    let collector =
+                        match reg.TryGetAddress "rt_gc_collect" with
+                        | Some a -> a
+                        | None -> failwith "NativeHeapHost: rt_gc_collect missing"
+                    let glue = Stubs.compileJit jit [ "rt_gc", Stubs.gcGlue (Stubs.Absolute collector) ]
+                    reg, Map.find "rt_gc" glue
+                else
+                    let glue = Stubs.compileJit jit [ "rt_gc", Js.Asm.StructuredAsm.Instr(Js.Asm.Masm.trap Stubs.HeapExhaustedTrap) ]
+                    baseRegistry, Map.find "rt_gc" glue
+            LowCodeGen.setGcTrampoline gc
+            let code, sites, labels = LowCodeGen.compileProgramToBytesWithSites backend registry prog false
             let baseAddr = jit.WriteCodeWithSites(code, sites)
             Js.Runtime.NativeFuncTable.patchFromLabels table (int64 baseAddr) labels |> ignore
             let main = baseAddr + nativeint (Map.find "<main>" labels)

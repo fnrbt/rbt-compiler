@@ -15,6 +15,7 @@
   <ItemGroup>
     <Compile Include="NativeHostPack.fs" />
     <Compile Include="NativeHostStubs.fs" />
+    <Compile Include="NativeHostRuntime.fs" />
     <Compile Include="NativeHeapHost.fs" />
   </ItemGroup>
 

@@ -7,14 +7,17 @@ module TestNative.NativeHostTests
 open System
 open System.IO
 open System.Runtime.InteropServices
+open Microsoft.FSharp.NativeInterop
 open Js.IR
 open Js.IR.Types
+open Js.IR.CompileTarget
 open Js.Runtime
 
 module HL = Js.IR.HighLang
 module TL = Rbt.Compiler.FSharpFrontend.TypedLower
 module Stubs = Js.NativeHostBackend.Stubs
 module Host = Js.NativeHostBackend.NativeHeapHost
+module NH = Js.Runtime.NativeHostLayout.NativeHost
 
 /// The stubs of the F# test sources: the native-host builtins under their names.
 let intrinsicDecls =
@@ -54,6 +57,14 @@ let intrinsicDecls =
           "    let rootClear (idx: int64) (zero: int64) : unit = ()"
           "    [<CompilerIntrinsic(\"cleaner_add\")>]"
           "    let cleanerAdd (o: int list) (cookie: int64) : int64 = 0L"
+          "    [<CompilerIntrinsic(\"cleaner_add\")>]"
+          "    let cleanerAddL (o: int64 list) (cookie: int64) : int64 = 0L"
+          "    [<CompilerIntrinsic(\"rt_copy_graph\")>]"
+          "    let rtCopyGraph (f: unit -> unit) (dstCtx: int64) : int64 = 0L"
+          "    [<CompilerIntrinsic(\"rt_heap_window_init\")>]"
+          "    let rtHeapWindowInit (start: int64) (total: int64) (permSrc: int64) (permBytes: int64) (cap: int64) (roots: int64) : int64 = 0L"
+          "    [<CompilerIntrinsic(\"gc_collect\")>]"
+          "    let gcCollect () : int64 = 0L"
           "    [<CompilerIntrinsic(\"proc_entry_addr\")>]"
           "    let procEntryAddr () : int64 = 0L"
           "    // Raw memory through the context word access (the machine pack has ptr_* proper)."
@@ -81,7 +92,13 @@ let lowerSource (label: string) (source: string) (arg: int64) (table: NativeFunc
 let runOn (heap: Host.NativeHeap) (label: string) (source: string) (arg: int64) : int64 =
     use table = new NativeFuncTable.NativeFuncTable(1024)
     let low = lowerSource label source arg table
-    Host.run heap table None Map.empty low
+    Host.run heap table false low
+
+/// `runOn` with the native-host runtime (collector) in the JIT.
+let runOnWithGc (heap: Host.NativeHeap) (label: string) (source: string) (arg: int64) : int64 =
+    use table = new NativeFuncTable.NativeFuncTable(1024)
+    let low = lowerSource label source arg table
+    Host.run heap table true low
 
 let runWithStubs (label: string) (source: string) (arg: int64) : int64 =
     use heap = new Host.NativeHeap(1 <<< 20)
@@ -184,6 +201,52 @@ let private entryCase =
           "        0L"
           "" ]
 
+/// Gate S2: two native procs, each with its own heap (window, collector, cleaners), switching
+/// between each other. The worker closure is built in heap A and copied into heap B.
+let private twoHeapsCase =
+    String.concat "\n"
+        [ "namespace NH4"
+          intrinsicDecls
+          "module M ="
+          "    open Native"
+          "    let rec build (n: int64) (acc: int64 list) = if n = 0L then acc else build (n - 1L) (n :: acc)"
+          "    let rec sum (l: int64 list) (acc: int64) = match l with [] -> acc | h :: t -> sum t (acc + h)"
+          "    // x = native memory: [x] <- heap B's context, [x+8] = top of B's stack, [x+16] = B's window (192 KiB used), save areas, results."
+          "    let main (x: int64) : int64 ="
+          "        let ctxA = ctxSelfAddr ()"
+          "        // Heap B: a window laid out by the runtime in raw memory ([x+16], 1 MiB)."
+          "        let ctxB = rtHeapWindowInit (read64 (x + 16L)) 196608L 0L 0L 64L 16L"
+          "        write64 x ctxB"
+          "        let areaA = x + 64L"
+          "        let areaB = x + 96L"
+          "        let out = x + 128L"
+          "        let worker () ="
+          "            let rec loop (round: int64) ="
+          "                let l = build (2000L + round) []"
+          "                cleanerAddL [ round; 2L ] (1000L + round) |> ignore"
+          "                write64 (out + round * 8L) (sum l 0L)"
+          "                processSwitch areaB areaA ctxA"
+          "                loop (round + 1L)"
+          "            loop 0L"
+          "        let wref = rtCopyGraph worker ctxB"
+          "        let top = read64 (x + 8L)"
+          "        write64 top (procEntryAddr ())"
+          "        write64 (top + 8L) 0L"
+          "        write64 areaB top"
+          "        write64 (areaB + 8L) 0L"
+          "        write64 (areaB + 16L) (ctxB + 1568L + wref)"
+          "        let mutable total = 0L"
+          "        let mutable r = 0L"
+          "        while r < 12L do"
+          "            let l = build 2000L []"
+          "            cleanerAddL [ r; 3L ] (2000L + r) |> ignore"
+          "            total <- total + sum l 0L"
+          "            processSwitch areaA areaB ctxB"
+          "            r <- r + 1L"
+          "        let live = gcCollect ()"
+          "        total + (if wref = 0L then -1000000L else 0L) + (if live >= 0L then 0L else -2000000L)"
+          "" ]
+
 let private check name expected (run: unit -> int64) =
     try
         let got = run ()
@@ -220,7 +283,52 @@ let runAll () : int =
                 let exported = m.Symbols |> Array.filter (fun s -> s.IsExported) |> Array.map (fun s -> s.Name) |> Set.ofArray
                 let refs = m.Relocations |> Array.map (fun r -> r.Symbol) |> Set.ofArray
                 let allowed = set [ "__rbt_functable"; "__rbt_heap_literals"; "__rbt_heap_literals_size" ]
-                if Set.isSubset refs allowed && m.Text.Length > 0 then int64 (Set.intersect exported wanted).Count else -1L)
+                // osimg's rule: every symbol's offset is a multiple of its alignment.
+                let aligned = m.Symbols |> Array.forall (fun s -> s.Align <= 1 || s.Offset % s.Align = 0)
+                if aligned && Set.isSubset refs allowed && m.Text.Length > 0 then int64 (Set.intersect exported wanted).Count else -1L)
+        + check "S2: two procs, two heaps (B by rt_heap_window_init), collections and cleaners in both (rt_copy_graph, gc_collect)" 1L
+            (fun () ->
+                use heapA = new Host.NativeHeap(64 * 1024)
+                let stackB = Marshal.AllocHGlobal(4 <<< 20)
+                let windowB = NativeMemory.AlignedAlloc(unativeint (1 <<< 20), 4096un)
+                Marshal.WriteInt64(scratch + 16n, int64 (NativePtr.toNativeInt (NativePtr.ofVoidPtr<byte> windowB)))
+                Marshal.WriteInt64(scratch + 8n, (int64 stackB + (4L <<< 20) - 64L) &&& ~~~15L)
+                let r = runOnWithGc heapA "s2" twoHeapsCase (int64 scratch)
+                Marshal.FreeHGlobal stackB
+                let ctxB = Marshal.ReadInt64 scratch
+                let hostB (f: int) = Marshal.ReadInt64(nativeint (ctxB + int64 f))
+                let firedB = [ for i in 0L .. hostB NH.FiredCount - 1L -> Marshal.ReadInt64(nativeint (hostB NH.FiredBase + i * 8L)) ]
+                let gcB = hostB NH.GcCount
+                let cleanersB = int (hostB NH.CleanerCount)
+                let magicB = hostB NH.Magic
+                NativeMemory.AlignedFree windowB
+                let outB = [ for i in 0L .. 11L -> Marshal.ReadInt64(scratch + nativeint (128L + i * 8L)) ]
+                let expectedB = [ for i in 0L .. 11L -> (2000L + i) * (2001L + i) / 2L ]
+                let firedA = heapA.Fired
+                printfn "    A: result %d, %d collections, live %d, fired %A" r heapA.GcCount (heapA.Read Js.Runtime.NativeHostLayout.NativeHost.LiveBytes) firedA
+                printfn "    B: %d collections, fired %A" gcB firedB
+                let ok =
+                    r = 12L * 2001000L && outB = expectedB
+                    && heapA.GcCount > 2L && gcB > 1L && magicB = NH.MagicValue
+                    && not firedA.IsEmpty && firedA |> List.forall (fun c -> c >= 2000L && c < 2012L)
+                    && not firedB.IsEmpty && firedB |> List.forall (fun c -> c >= 1000L && c < 1012L)
+                    && heapA.CleanerCount + firedA.Length = 12 && cleanersB + firedB.Length = 12
+                if not ok then printfn "    B results %A (expected %A)" outB expectedB
+                if ok then 1L else -1L)
+        + check "native-host runtime AOT module exports the collector and its builtins" 4L
+            (fun () ->
+                let opts : LowCodeGen.AotCompileOptions =
+                    { Target = { Arch = Js.Asm.Target.current; Gc = GcPolicy.semispaceCheney; Link = AotSymbolic }
+                      ExportedSymbols = Set.empty
+                      ExternalBuiltinSymbols = Map.empty
+                      GcTrampolineSymbol = Some "rt_gc"
+                      HeapExhaustedSymbol = Some "rt_oom"
+                      OldAllocSymbol = None
+                      DropUnreachableFunctions = false }
+                let m = Js.NativeHostBackend.Runtime.aotModule opts
+                let exported = m.Symbols |> Array.filter (fun s -> s.IsExported) |> Array.map (fun s -> s.Name) |> Set.ofArray
+                let wanted = set [ "rt_gc_collect"; "gc_collect"; "rt_heap_window_init"; "rt_copy_graph" ]
+                int64 (Set.intersect exported wanted).Count)
         + check "process_switch between two stacks of one heap (rt_proc_entry)" 1056L
             (fun () -> runWithStubs "switch" switchCase (int64 scratch))
     finally

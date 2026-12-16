@@ -754,3 +754,36 @@ ping-pong between two stacks; `rt_closure_entry` reached through `call_raw3` wit
 `cleaner_add`; `runtimeModule` exports and references. Run: `rbt_native.sh` (test-native ALL 18 GROUPS PASSED).
 
 **Risk.** None for JS/wasm: a separate project; nothing in the shared code paths changed.
+
+## 26. Native-host runtime: the Cheney collector with cleaners, heap windows, graph copy (`Js.NativeHostBackend.Runtime`)
+
+**What.** `compiler/NativeHost/NativeHostRuntime.fs`, a `NativeBuiltins` pack (QuoteLang, all NoGc except
+`gc_collect`):
+- `rt_gc_collect fp sp`: the collector of the current heap (R14), behind the `rt_gc` stub. Cheney copy; roots are
+  the context root words (ExceptionValue, EmbedderStateRoot, EmbedderModuleRoot), the linked root frames of
+  compiled code (GcRootSpillBase: bitmap frames and argument-area frames) and the host's strong root table. Scan
+  rules and object sizes are SemispaceRuntime's. Only references into the current from-space move, so the
+  permanent literal area is never copied. Then the cleaner pass: a survivor's entry gets the new reference; a dead
+  object's entry is dropped and its cookie appended to the fired list (no code runs in the GC; the embedder drains
+  the list at safe points, e.g. the OS's bufDrainReleases). Writes GcCount, LiveBytes, the semispace swap, and
+  AllocPtr last. To-space overflow records OomReason 0x101 / unknown heap tag 0x102 in the host block.
+- `gc_collect ()`: collect now from compiled code (a safepoint call); returns the live bytes.
+- `rt_heap_window_init start total permSrc permBytes cleanerCap rootCount`: lay out a heap window in caller-owned
+  memory (start 4 KiB aligned): host block and context in the first page, permanent area copied to heap offset 8,
+  tables at the end, two semispaces between; returns the context address. Same layout as rt_kernel_start.
+- `rt_copy_graph ref dstCtx`: copy the graph reachable from `ref` (current heap) into the current semispace of the
+  idle heap `dstCtx`; returns the reference in the destination heap (0 when it does not fit). The source is not
+  modified; the destination's other semispace serves as the forwarding hash table. For spawning a proc: its
+  closure is built in the parent's heap and copied into the child's.
+- `Runtime.aotModule options`: the pack as its own AOT module ("native-host-runtime"), to link with
+  `Stubs.runtimeModule window (Some "rt_gc_collect")`.
+
+`NativeHeapHost.run heap table collect prog` now puts the runtime in the JIT when `collect` (rt_gc -> rt_gc_collect).
+
+**Tests.** test-native `NativeHostTests`: gate S2 in-process. Two procs, each with its own heap (A by the host, B
+laid out by `rt_heap_window_init` from F#), the worker closure copied from A into B with `rt_copy_graph`, 12 rounds of
+`process_switch` ping-pong, each round allocating 2000-element lists in both heaps: 6 collections in A, 5 in B,
+every result right, cleaners fire in both heaps (cookies of the right heap only), `gc_collect` at the end. Also the
+runtime AOT module's exports. Run: `rbt_native.sh` (test-native ALL 19 GROUPS PASSED, 300 PASS lines).
+
+**Risk.** None for JS/wasm: the native-host project only.
