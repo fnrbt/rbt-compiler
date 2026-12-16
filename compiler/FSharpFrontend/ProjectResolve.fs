@@ -55,11 +55,9 @@ type SourcePackage =
       /// Its sources, in the compile order of the project file it ships.
       Sources: string list }
 
-/// The packages the VM runs from source: the rendering engine's own family, when the restored
-/// package ships its sources.
-let private isVmSourcePackage (id: string) (directory: string) =
-    id.StartsWith("Rbt.", StringComparison.Ordinal)
-    && Directory.Exists(packageSourcesFolder directory)
+/// Whether a restored package ships F# sources (`fable/*.fsproj`).
+let private hasPackageSources (directory: string) =
+    Directory.Exists(packageSourcesFolder directory)
     && not (Seq.isEmpty (Directory.EnumerateFiles(packageSourcesFolder directory, "*.fsproj")))
 
 /// The compile list of the project file a package ships. Its conditional items are not
@@ -101,7 +99,7 @@ let private assemblyPinnedPackages (packages: IDictionary<string, RestoredPackag
     let pinned = HashSet<string>(StringComparer.OrdinalIgnoreCase)
     for id in reachable do
         match packages.TryGetValue id with
-        | true, pkg when not (isVmSourcePackage id pkg.Directory) -> addClosure pinned pkg.Dependencies
+        | true, pkg when not (hasPackageSources pkg.Directory) -> addClosure pinned pkg.Dependencies
         | _ -> ()
     pinned
 
@@ -118,7 +116,7 @@ let private sourcePackageClosure (packages: IDictionary<string, RestoredPackage>
             result.Add { Id = id; Directory = pkg.Directory; Sources = packageCompileItems pkg.Directory }
         | id, None ->
             match packages.TryGetValue id with
-            | true, pkg when isVmSourcePackage id pkg.Directory && visited.Add id ->
+            | true, pkg when hasPackageSources pkg.Directory && visited.Add id ->
                 if pinned.Contains id then
                     eprintfn "[project-resolve] warning: %s ships sources but is referenced as its assembly: a package of this compilation that ships no sources depends on it (its types would differ from the source build's)" id
                 else
@@ -134,7 +132,7 @@ let checkPackageStack depth directory =
     Directory.CreateDirectory folder |> ignore
     File.WriteAllText(Path.Combine(folder, "Package.fsproj"), "<Project><ItemGroup><Compile Include='Component.fs'/></ItemGroup></Project>")
     File.WriteAllText(Path.Combine(folder, "Component.fs"), "module StackPackage.Component\n")
-    let ids = Array.init depth (sprintf "Rbt.Stack.%d")
+    let ids = Array.init depth (sprintf "Test.Stack.%d")
     let graph = Dictionary<string, RestoredPackage>(StringComparer.OrdinalIgnoreCase)
     for i = 0 to depth - 1 do
         let next = ids[(i + 1) % depth]
@@ -225,6 +223,8 @@ type ResolvedProject =
       ProjectPath: string
       /// This project's own output assembly. NEVER referenced when it is built from source.
       TargetPath: string
+      /// This project's reference assembly, if ProduceReferenceAssembly=true. Also excluded from References.
+      TargetRefPath: string
       /// Absolute source paths, in compile order. Excludes AppEntryPoint (see below).
       Sources: string list
       /// An Exe project's application entry-point file, if it has an implicit module.
@@ -259,6 +259,7 @@ let private runMsbuild (projectPath: string) =
               "-getItem:Compile"
               "-getItem:ReferencePath"
               "-getProperty:TargetPath"
+              "-getProperty:TargetRefPath"
               "-getProperty:OutputType"
               "-getProperty:ProjectAssetsFile"
               "-getResultOutputFile:" + resultFile
@@ -333,6 +334,7 @@ let resolve (projectPath: string) : ResolvedProject =
                 | _ -> ""
             | _ -> ""
         let targetPath = property "TargetPath"
+        let targetRefPath = property "TargetRefPath"
         let outputType = property "OutputType"
         // Compile identities are relative to the project directory; references are absolute.
         let absolute (p: string) =
@@ -357,16 +359,11 @@ let resolve (projectPath: string) : ResolvedProject =
         let sources, appEntryPoint =
             if isAppEntryPoint then allSources |> List.take (allSources.Length - 1), Some last
             else allSources, None
-        let assetsFile = property "ProjectAssetsFile"
-        let sourcePackages =
-            if String.IsNullOrWhiteSpace assetsFile || not (File.Exists assetsFile) then []
-            else
-                let packages, direct = restoredFromAssets assetsFile
-                sourcePackageClosure packages direct
         let resolved =
-            { SourcePackages = sourcePackages
+            { SourcePackages = []
               ProjectPath = full
               TargetPath = (if String.IsNullOrWhiteSpace targetPath then "" else Path.GetFullPath targetPath)
+              TargetRefPath = (if String.IsNullOrWhiteSpace targetRefPath then "" else Path.GetFullPath targetRefPath)
               Sources = sources
               AppEntryPoint = appEntryPoint
               References = references }
@@ -388,7 +385,7 @@ let hasInputProjects () = inputProjects.Count > 0
 let corpusReferences () : string list =
     let selfOutputs =
         inputProjects
-        |> Seq.map (fun p -> p.TargetPath)
+        |> Seq.collect (fun p -> [ p.TargetPath; p.TargetRefPath ])
         |> Seq.filter (String.IsNullOrWhiteSpace >> not)
         |> fun xs -> HashSet<string>(xs, StringComparer.OrdinalIgnoreCase)
     let fromSourcePackage (r: string) =
