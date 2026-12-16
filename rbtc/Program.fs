@@ -75,10 +75,11 @@ let main argv =
                     printfn "rbtc: %s: %s text=%d symbols=%d" p what r.Text.Length r.Symbols.Length
                     [ r ]
                 | None -> []
+            let stubs = if kernel then Some (AotFrontDoor.kernelRuntime ()) else None
             let companions =
                 companion ".crypto.rbo" "crypto routines" (AotFrontDoor.cryptoRoutinesFor m)
-                @ companion ".runtime.rbo" "F# runtime builtins" (AotFrontDoor.runtimeBuiltinsFor opts m)
-                @ companion ".kernel.rbo" "kernel runtime stubs" (if kernel then Some (AotFrontDoor.kernelRuntime ()) else None)
+                @ companion ".kernel.rbo" "kernel runtime stubs" stubs
+                @ companion ".runtime.rbo" "runtime builtins" (AotFrontDoor.runtimeBuiltinsForAll opts (m :: Option.toList stubs))
             let provided = (m :: companions) |> Seq.collect (fun r -> r.Symbols) |> Seq.map (fun s -> s.Name) |> Set.ofSeq
             let undefined =
                 (m :: companions) |> List.collect AotFrontDoor.undefinedSymbols

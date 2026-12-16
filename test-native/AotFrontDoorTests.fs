@@ -94,10 +94,11 @@ let runAll () : int =
                 "" ])
             let kopts = { AotFrontDoor.defaultOptions [ kpath ] "main" with EntryArgs = [ 1L ] }
             let km = AotFrontDoor.compile kopts
-            let mods = km :: (Option.toList (AotFrontDoor.runtimeBuiltinsFor kopts km)) @ [ AotFrontDoor.kernelRuntime () ]
+            let kstubs = AotFrontDoor.kernelRuntime ()
+            let mods = [ km; kstubs ] @ Option.toList (AotFrontDoor.runtimeBuiltinsForAll kopts [ km; kstubs ])
             let klinked = linkStatic mods [ AotFrontDoor.EntrySymbol; AotFrontDoor.FunctionTableSymbol; "rt_kernel_start" ]
             let kleft = AotFrontDoor.undefinedSymbols klinked
-            check "kernel image modules (program + runtime builtins + kernel stubs) link with nothing undefined"
+            check "kernel image modules (program + kernel stubs + runtime builtins incl. the collector) link with nothing undefined"
                 (kleft.IsEmpty && klinked.Symbols |> Array.exists (fun s -> s.Name = "rt_kernel_start")) (String.concat "," kleft)
             check "default literal encoder is the heap string layout"
                 (AotFrontDoor.stringLiteralEncoder |> Option.exists (fun e -> e "hé!" = Js.QuoteLang.TypedPtr.StringObject.encode "hé!")) "encoder"

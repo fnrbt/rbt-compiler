@@ -923,3 +923,16 @@ never reaches the child (the child heap holds 144 bytes after spawn). ALL 20 GRO
 declared (`int`/`int64`; unit results are ignored). With no stated kind LowerToLowIR rejected 20 of the 68 OS
 files ("the result of a call of closure ... has no stated kind", ipc.fs gcPinCall0/1, gcRunAllCleaners, ...).
 Test: a unit closure through `call_closure0` in the context case.
+
+## 33. `rbtc --kernel` links the collector: kernel stubs call `rt_gc_collect`; one runtime module for program + stubs
+
+`AotFrontDoor.installPacks` installs the native-host runtime pack (`Js.NativeHostBackend.Runtime.pack`)
+with NativeBuiltins. `kernelRuntime ()` builds the stubs with the collector `rt_gc_collect`.
+`runtimeBuiltinsForAll opts mods` roots one runtime module at the undefined symbols of all of `mods`
+that an installed pack defines. For a kernel that is `[program; stubs]`, so the collector,
+`gc_collect` and the F# runtime builtins come out together, with no duplicates. `rbtc --kernel` writes
+OUT.kernel.rbo and OUT.runtime.rbo that way. rbtc's "undefined:" list is filtered against every module
+it writes, including OUT.rbo itself.
+
+test-native: ALL 20 GROUPS PASSED (304 PASS lines). The `rbtc --kernel` smoke leaves nothing
+undefined (runtime module 6,963 bytes of text with the collector).

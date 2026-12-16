@@ -98,6 +98,7 @@ let installPacks () =
     Backend.install Js.CryptoBackend.Pack.pack
     Backend.install Js.NativeHostBackend.Pack.pack
     Js.FSharpBackend.NativeRuntime.register ()
+    Js.Runtime.NativeBuiltins.install Js.NativeHostBackend.Runtime.pack
 
 /// Lower with a link-time function table: indices are handed out by counting, the table base is
 /// `FunctionTableSymbol`. Restores LowerToLowIR's hooks afterwards. Returns the lowered program and
@@ -247,16 +248,24 @@ let cryptoRoutinesFor (m: AotModule) : AotModule option =
     | [] -> None
     | roots -> Some (Js.CryptoBackend.Pack.routinesModule roots)
 
-/// The F# runtime builtins `m` calls (its undefined symbols an installed runtime pack defines, with
-/// their callees) as a module of their own, to be linked next to `m`; None when `m` calls none.
-let runtimeBuiltinsFor (opts: Options) (m: AotModule) : AotModule option =
+/// The runtime builtins `mods` call (their undefined symbols an installed runtime pack defines:
+/// the F# runtime, and the native-host runtime with the collector), with their callees, as one module
+/// to be linked next to them; None when they call none.
+let runtimeBuiltinsForAll (opts: Options) (mods: AotModule list) : AotModule option =
     installPacks ()
-    match undefinedSymbols m |> List.filter Js.Runtime.NativeBuiltins.isDefined with
+    let defined = mods |> Seq.collect (fun m -> m.Symbols) |> Seq.map (fun s -> s.Name) |> Set.ofSeq
+    match mods |> List.collect undefinedSymbols |> List.distinct
+                |> List.filter (fun s -> not (defined.Contains s) && Js.Runtime.NativeBuiltins.isDefined s) with
     | [] -> None
     | roots -> Some (Js.Runtime.NativeBuiltins.compileAotRoots (Set.ofList roots) "fsharp-runtime" (aotOptions opts))
 
+/// `runtimeBuiltinsForAll` of one module.
+let runtimeBuiltinsFor (opts: Options) (m: AotModule) : AotModule option =
+    runtimeBuiltinsForAll opts [ m ]
+
 /// The native-host runtime stubs for a kernel image (rt_kernel_start, rt_closure_entry, rt_proc_entry,
-/// rt_gc glue, rt_oom) over the standard boot heap window, as a module of their own.
+/// rt_gc glue calling the collector `rt_gc_collect`, rt_oom), as a module of their own. The collector
+/// and the rest of the native-host runtime come from `runtimeBuiltinsForAll` over [program; stubs].
 let kernelRuntime () : AotModule =
-    Js.NativeHostBackend.Stubs.runtimeModule Js.NativeHostBackend.Stubs.KernelWindow.standard None
+    Js.NativeHostBackend.Stubs.runtimeModule Js.NativeHostBackend.Stubs.KernelWindow.standard (Some "rt_gc_collect")
 
