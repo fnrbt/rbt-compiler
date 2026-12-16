@@ -19,6 +19,11 @@ open Js.Asm.AotObject
 module HL = Js.IR.HighLang
 module TL = Rbt.Compiler.FSharpFrontend.TypedLower
 
+/// Data symbol of the static scalar area (module-level integer scalars) in modules this front
+/// door emits: 8 bytes per scalar, initialised in `.data`, never moved, never traced or copied.
+[<Literal>]
+let StaticsSymbol = "__rbt_statics"
+
 /// Data symbol of the function table in modules this front door emits.
 [<Literal>]
 let FunctionTableSymbol = "__rbt_functable"
@@ -89,7 +94,10 @@ let defaultOptions sources entry =
 type Lowered =
     { Program: LowIR.Program
       Table: string[]
-      Literals: byte[] }
+      Literals: byte[]
+      /// The static scalar area (`StaticsSymbol`): module-level integer scalars, shared by every
+      /// heap and CPU, outside every GC (TypedLower STATIC SCALAR GLOBALS).
+      Statics: TL.StaticsLayout }
 
 /// Install the language packs a freestanding F# program needs (idempotent).
 let installPacks () =
@@ -174,10 +182,17 @@ let lowerSources (opts: Options) : Lowered =
     installPacks ()
     TL.setSourcePaths opts.Sources
     let savedDefines = Rbt.Compiler.FSharpFrontend.TypedFrontend.defines
+    let savedStatics, savedStaticsSymbol = TL.staticScalarGlobals, TL.staticsSymbol
     Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- opts.Defines
+    TL.staticScalarGlobals <- true
+    TL.staticsSymbol <- StaticsSymbol
     let main =
         try TL.buildEntryMain opts.Entry (opts.EntryArgs |> List.map (fun n -> HL.Lit(HL.LInt n)))
-        finally Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- savedDefines
+        finally
+            Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- savedDefines
+            TL.staticScalarGlobals <- savedStatics
+            TL.staticsSymbol <- savedStaticsSymbol
+    let statics = TL.lastStaticsLayout ()
     let pool =
         lazy
             (match stringLiteralEncoder with
@@ -191,7 +206,8 @@ let lowerSources (opts: Options) : Lowered =
                 LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false))
     { Program = low
       Table = table
-      Literals = if pool.IsValueCreated then pool.Value.Bytes else [||] }
+      Literals = if pool.IsValueCreated then pool.Value.Bytes else [||]
+      Statics = statics }
 
 /// Append the heap-literal blob and its size to `.rodata` (both symbols, even when the blob is empty,
 /// so the runtime links the same way for every program).
@@ -208,6 +224,18 @@ let appendHeapLiterals (m: AotModule) (blob: byte[]) : AotModule =
     { m with
         Rodata = rodata
         Symbols = Array.append m.Symbols [| sym HeapLiteralsSizeSymbol sizeOff 8; sym HeapLiteralsSymbol blobOff blob.Length |] }
+
+/// Append the static scalar area to `.data` as exported symbol `StaticsSymbol` (8-aligned, its
+/// initial values; at least 8 bytes so the symbol always exists).
+let appendStatics (m: AotModule) (statics: TL.StaticsLayout) : AotModule =
+    let baseOff = (m.Data.Length + 7) &&& ~~~7
+    let bytes = if statics.Size = 0 then Array.zeroCreate 8 else statics.Bytes
+    let data = Array.zeroCreate<byte> (baseOff + bytes.Length)
+    Array.blit m.Data 0 data 0 m.Data.Length
+    Array.blit bytes 0 data baseOff bytes.Length
+    { m with
+        Data = data
+        Symbols = Array.append m.Symbols [| { Name = StaticsSymbol; Section = ".data"; Offset = baseOff; Size = bytes.Length; IsExported = true; Align = 8 } |] }
 
 /// AOT code generation options for `opts` (symbolic link, runtime symbols, unreachable code dropped).
 let aotOptions (opts: Options) : LowCodeGen.AotCompileOptions =
@@ -226,7 +254,7 @@ let compileLowered (opts: Options) (lowered: Lowered) : AotModule =
     let exported = Set.ofArray table |> Set.remove "" |> Set.add EntrySymbol
     let aotOpts = { aotOptions opts with ExportedSymbols = exported }
     let m = LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty low false aotOpts
-    appendHeapLiterals (appendFunctionTable m table) lowered.Literals
+    appendStatics (appendHeapLiterals (appendFunctionTable m table) lowered.Literals) lowered.Statics
 
 /// Sources -> AotModule.
 let compile (opts: Options) : AotModule =

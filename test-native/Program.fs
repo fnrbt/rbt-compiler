@@ -35,6 +35,7 @@ let main _ =
           "FrontendLanguageTests", TestNative.FrontendLanguageTests.runAll
           "NativeHostTests", TestNative.NativeHostTests.runAll
           "NativeBuiltinsTests", TestNative.NativeBuiltinsTests.runAll
+          "StaticScalarGlobalsTests", TestNative.StaticScalarGlobalsTests.runAll
           "NativeBuiltinsTests", TestNative.NativeBuiltinsTests.runAll
           "NativeHostTests", TestNative.NativeHostTests.runAll
           "OsPreludeProbeTests", TestNative.OsPreludeProbeTests.runAll ]

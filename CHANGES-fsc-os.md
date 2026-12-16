@@ -994,3 +994,21 @@ The front end now records which functions carry `[<NoAlloc>]`. The check itself 
 - a marked function that calls the allocating one, which the pass blames.
 
 test-native: ALL 21 GROUPS PASSED (307 PASS lines).
+
+## 36. Typed front end: static scalar globals (`TypedLower.staticScalarGlobals`, `__rbt_statics`) (branch fsc-os-w7b)
+
+Option, off by default (the JS/wasm path is unchanged); the AOT front door turns it on. Module-level
+integer scalars - mutable ones, and immutable ones with a computed initialiser - no longer live in
+one-field cells in the module record. They live in one static, non-moving data area, 8 bytes each,
+at `__rbt_statics + 8*i`, read and written with W64 Load/Store at `Intrinsic.SymbolAddress` +
+offset. The area belongs to no heap: every heap and CPU running the code sees the same words, and
+no collector or graph copy (`rt_copy_graph`) touches it. A value with an integer-literal
+initialiser starts with that value in the area; any other is written by its initialiser in file
+order. Immutable literal constants stay inlined; floats and references keep module-record slots.
+
+- `TypedLower.lastStaticsLayout ()` returns the layout (`Slots`: name, offset, initial value;
+  `Size`; `Bytes`). `AotFrontDoor.Lowered.Statics` carries it; `compileLowered` appends it to
+  `.data` as exported symbol `AotFrontDoor.StaticsSymbol` (8-aligned, at least 8 bytes).
+- JIT: the host gives the area an address through `LowCodeGen.setJitSymbolResolver`.
+- test-native `StaticScalarGlobalsTests`: option off; JIT with a host block (writes land in it);
+  AOT symbol in `.data` with the literal initial values and relocations to it.

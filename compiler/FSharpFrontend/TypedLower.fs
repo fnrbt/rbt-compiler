@@ -1096,6 +1096,42 @@ let mutable private structural = newStructuralState ()
 /// negative pseudo-slot `TopValues` gives them.
 let private topConstantBodies = Dictionary<int, FSharpExpr>()
 
+/// STATIC SCALAR GLOBALS (option, off by default; the AOT front door turns it on). Module-level
+/// integer scalars (mutable, or immutable with a computed initialiser) live in one static,
+/// non-moving data area instead of one-field cells in the module record: 8 bytes each, at
+/// `<staticsSymbol> + 8*i`, addressed absolutely (`Intrinsic.SymbolAddress`). The area is not
+/// part of any heap: it is shared by every heap and CPU that runs the code, and no collector or
+/// heap copy sees it. A value whose initialiser is an integer literal starts with that value
+/// (`StaticsLayout.Initial`); any other is written by its initialiser. Floats and references keep
+/// their module-record slots.
+let mutable staticScalarGlobals = false
+/// Link-time symbol of the static scalar area.
+let mutable staticsSymbol = "__rbt_statics"
+
+/// One static scalar: its binding, its byte offset in the area, and its initial value.
+type StaticScalar = { Name: string; Offset: int; Initial: int64 }
+
+/// The static scalar area of the last `buildEntryMain` (empty when the option is off).
+type StaticsLayout =
+    { Slots: StaticScalar list }
+    member this.Size = 8 * this.Slots.Length
+    /// The area's initial bytes (little-endian 64-bit words).
+    member this.Bytes =
+        let b = Array.zeroCreate<byte> this.Size
+        for slot in this.Slots do
+            BitConverter.GetBytes(slot.Initial).CopyTo(b, slot.Offset)
+        b
+
+let mutable private lastStatics : StaticsLayout = { Slots = [] }
+let lastStaticsLayout () = lastStatics
+
+/// `TopValues` slots at or above this are static scalars: (slot - base) is the index in the area.
+let private staticSlotBase = 1 <<< 30
+let private isStaticSlot (slot: int) = slot >= staticSlotBase
+
+let private staticAddress (slot: int) : HL.Expr =
+    HL.Op(IAdd W64, [ HL.Intrinsic(SymbolAddress staticsSymbol, []); HL.Lit(HL.LInt(int64 (8 * (slot - staticSlotBase)))) ])
+
 /// Is this the shape of a raw scalar (no reference, no tag)?
 let private isRawScalarShape (shape: ValueShape) = isRawIntegerShape shape || shape = RawFloat64Value
 
@@ -4420,6 +4456,9 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
             // A module-level `let mutable` lives in TopValues (reads already resolve there); the
             // write is the same Set against the same ident.
             match env.TopValues.TryGetValue(topKey v) with
+            | true, slot when isStaticSlot slot ->
+                let! lowered = lower env value
+                return HL.Seq(HL.Store(W64, staticAddress slot, lowered), unitLit)
             | true, slot ->
                 let shape = shapeOfIn env v.FullType
                 if isRawScalarShape shape then
@@ -5328,6 +5367,7 @@ and private moduleSlotSet (env: Env) (slot: int) (value: HL.Expr) : HL.Expr =
 and private topValueRead (env: Env) (v: FSharpMemberOrFunctionOrValue) (slot: int) : Lowering<HL.Expr> =
     if slot < 0 then lower env topConstantBodies[slot] else
     let shape = shapeOfIn env v.FullType
+    if isStaticSlot slot then Lowering.result (HL.Load(W64, LoadKind.stated (shapeValueKind shape), staticAddress slot)) else
     Lowering.result (if isRawScalarShape shape then cellGetWith v.IsMutable [ shape ] 0 (moduleSlotGet env slot)
                      else moduleSlotGet env slot)
 
@@ -9533,6 +9573,28 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     |> List.iteri (fun i (mfv, _, body) ->
         env.TopValues[topKey mfv] <- -1 - i
         topConstantBodies[-1 - i] <- body)
+    // STATIC SCALAR GLOBALS: integer scalars go to the static area instead of the record.
+    let staticValues, liveValues =
+        if staticScalarGlobals then
+            liveValues |> List.partition (fun (mfv, _, _) -> isRawIntegerShape (shapeOfFSharpType mfv.FullType))
+        else [], liveValues
+    let staticInitial (body: FSharpExpr) =
+        match stripWrappers body with
+        | Const(value, ty) when not (isNull value) && isRawIntegerShape (shapeOfFSharpType ty) ->
+            (match value with
+             | :? int64 as x -> Some x | :? int32 as x -> Some(int64 x) | :? int16 as x -> Some(int64 x)
+             | :? sbyte as x -> Some(int64 x) | :? byte as x -> Some(int64 x) | :? uint16 as x -> Some(int64 x)
+             | :? uint32 as x -> Some(int64 x) | :? uint64 as x -> Some(int64 x) | :? bool as x -> Some(if x then 1L else 0L)
+             | :? char as x -> Some(int64 x) | :? nativeint as x -> Some(int64 x) | _ -> None)
+        | _ -> None
+    lastStatics <-
+        { Slots =
+            staticValues
+            |> List.mapi (fun i (mfv, _, body) ->
+                env.TopValues[topKey mfv] <- staticSlotBase + i
+                { Name = mfv.FullName; Offset = 8 * i; Initial = defaultArg (staticInitial body) 0L }) }
+    let staticWithLiteral =
+        HashSet<TopKey>(staticValues |> Seq.filter (fun (_, _, body) -> (staticInitial body).IsSome) |> Seq.map (fun (mfv, _, _) -> topKey mfv), HashIdentity.Structural)
     liveValues |> List.iteri (fun i (mfv, _, _) -> env.TopValues[topKey mfv] <- i)
 
     // The values are lowered under the empty instantiation (they are monomorphic by
@@ -9559,6 +9621,13 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         initOrder
         |> Seq.choose (fun (fileIndex, item) ->
             match item with
+            // A static scalar with a literal initialiser starts with it in the area; any other
+            // static scalar is written by its initialiser, in file order.
+            | InitValue mfv when env.TopValues.ContainsKey(topKey mfv) && isStaticSlot env.TopValues[topKey mfv] ->
+                if staticWithLiteral.Contains(topKey mfv) then None
+                else
+                    let (_, _, body) = valueByKey[topKey mfv]
+                    Some(HL.Seq(HL.Store(W64, staticAddress env.TopValues[topKey mfv], lowerWithCells body), unitLit))
             | InitValue mfv when storedValues.Contains(topKey mfv) ->
                 let (_, _, body) = valueByKey[topKey mfv]
                 let shape = shapeOfIn env mfv.FullType
@@ -9741,6 +9810,7 @@ and buildEntryMainWith (persistentModule: bool) (entryName: string) (args: HL.Ex
     jsInteropUsed <- false
     nominalTypes.Clear()
     topConstantBodies.Clear()
+    lastStatics <- { Slots = [] }
     gaps.Clear()
     structural <- newStructuralState ()
     customEqualityCall <- equalityOutsideLowering
