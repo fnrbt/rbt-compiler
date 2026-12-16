@@ -29,6 +29,10 @@ type S =
     | CallAddr of int64    // Direct call to absolute address
     | MovAddrSlot of Reg * int64  // Fixed-size movabs slot, optionally rewritten to RIP-relative LEA
     | LeaLabel of Reg * string  // Load address of label into register (LEA with RIP-relative)
+    | CallExternalSym of string
+    | LeaExternalSym of Reg * string
+    | MovSymAddr of Reg * string
+    | SafepointMark of int
 
 /// Encode the JIT's RBP-relative spill accesses at the point of emission.
 let spillLoadBytes (dst: Reg) (offset: int) = Masm.load W64 false dst (Mem.at Reg.FP offset)
@@ -58,6 +62,10 @@ type CInstr =
     | CCallAddr of int64    // Direct call to absolute address
     | CMovAddrSlot of Reg * int64  // Fixed-size movabs slot, optionally rewritten to RIP-relative LEA
     | CLeaLabel of Reg * int  // LEA reg, [rip + block] (resolved during lowering)
+    | CCallExternalSym of string
+    | CLeaExternalSym of Reg * string
+    | CMovSymAddr of Reg * string
+    | CSafepointMark of int
 
 type CTerm =
     | CJmp of int               // Jump to block index
@@ -241,6 +249,10 @@ let private lowerStmt (ctx: LowerCtx) (stmt: S) (cur: int) : int =
             | CallAddr addr -> appendInstr ctx c (CCallAddr addr)
             | MovAddrSlot(reg, addr) -> appendInstr ctx c (CMovAddrSlot(reg, addr))
             | LeaLabel(reg, label) -> appendInstr ctx c (CLeaLabel(reg, resolveLabel ctx label))
+            | CallExternalSym sym -> appendInstr ctx c (CCallExternalSym sym)
+            | LeaExternalSym(reg, sym) -> appendInstr ctx c (CLeaExternalSym(reg, sym))
+            | MovSymAddr(reg, sym) -> appendInstr ctx c (CMovSymAddr(reg, sym))
+            | SafepointMark id -> appendInstr ctx c (CSafepointMark id)
             | Ret ->
                 setTerm ctx c CRet
                 c <- newDeadBlock ctx
@@ -292,7 +304,8 @@ let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : 
     while countStack.Count > 0 do
         sNodeCount <- sNodeCount + 1
         match countStack.Pop() with
-        | Nil | Instr _ | SpillLoad _ | SpillStore _ | Goto _ | Ret | CallSym _ | CallLabel _ | CallLeaf _ | CallAddr _ | MovAddrSlot _ | LeaLabel _ -> ()
+        | Nil | Instr _ | SpillLoad _ | SpillStore _ | Goto _ | Ret | CallSym _ | CallLabel _ | CallLeaf _ | CallAddr _ | MovAddrSlot _ | LeaLabel _
+        | CallExternalSym _ | LeaExternalSym _ | MovSymAddr _ | SafepointMark _ -> ()
         | Br _ -> ()
         | Seq(a, b) -> countStack.Push(a); countStack.Push(b)
         | LabelBlock items ->
@@ -493,6 +506,10 @@ let private instrSize (masm: IMasm) instr =
     | CCallAddr _ -> (fst (masm.MovImm64Fixed(callAddrReg, 0UL))).Length + (masm.CallReg callAddrReg).Length
     | CMovAddrSlot(reg, _) -> (fst (masm.MovImm64Fixed(reg, 0UL))).Length
     | CLeaLabel(reg, _) -> (fst (masm.LeaRel reg)).Length
+    | CCallExternalSym _ -> (fst (masm.CallRel())).Length
+    | CLeaExternalSym(reg, _) -> (fst (masm.LeaRel reg)).Length
+    | CMovSymAddr(reg, _) -> (fst (masm.MovImm64Fixed(reg, 0UL))).Length
+    | CSafepointMark _ -> 0
 
 let private blockInsnSize (masm: IMasm) (block: CBlock) =
     let mutable size = 0
@@ -597,7 +614,7 @@ let private jumpRelaxation (forms: Forms) (func: CFunc) (ordering: BlockOrder) (
 // Emitter - CFG → bytes through the current target's IMasm
 // ============================================================================
 
-let private emitCore (backend: IBackend) (func: CFunc) : byte[] * ResizeArray<Masm.ExternalSite> * Map<string, int> =
+let private emitCore (backend: IBackend) (func: CFunc) : byte[] * ResizeArray<Masm.ExternalSite> * ResizeArray<AotObject.SymbolReloc> * Map<string, int> * Map<int, int> =
     let masm = Backend.masmOf backend
     // Run optimization passes
     let sw = System.Diagnostics.Stopwatch.StartNew()
@@ -624,6 +641,8 @@ let private emitCore (backend: IBackend) (func: CFunc) : byte[] * ResizeArray<Ma
     let jumpSizes = jumpRelaxation forms func ordering bodySizes
     let blockOffsets, estimatedCodeSize = computeBlockOffsets forms func ordering jumpSizes bodySizes
     let externals = ResizeArray<Masm.ExternalSite>()
+    let relocs = ResizeArray<AotObject.SymbolReloc>()
+    let safepointOffsets = Dictionary<int, int>()
 
     let t1 = sw.ElapsedMilliseconds
     let code = Array.zeroCreate<byte> estimatedCodeSize
@@ -651,6 +670,9 @@ let private emitCore (backend: IBackend) (func: CFunc) : byte[] * ResizeArray<Ma
         let start = appendBytes bytes
         externals.Add({ Site = { site with Pos = start + site.Pos }; Target = target } : Masm.ExternalSite)
         start
+    let placeReloc (bytes: byte[], site: Site) (kind: AotObject.RelocKind) (symbol: string) =
+        let start = appendBytes bytes
+        relocs.Add({ Offset = start; Site = { site with Pos = start + site.Pos }; Kind = kind; Symbol = symbol; Addend = 0L } : AotObject.SymbolReloc)
     let place (enc: Encoded) target = placeTo (enc.Bytes, enc.Site) target
 
     // Emit blocks in optimized order
@@ -675,6 +697,10 @@ let private emitCore (backend: IBackend) (func: CFunc) : byte[] * ResizeArray<Ma
             | CMovAddrSlot(reg, addr) ->
                 placeExternal (masm.MovImm64Fixed(reg, uint64 addr)) addr |> ignore
             | CLeaLabel(reg, blockIdx) -> placeTo (masm.LeaRel reg) blockIdx
+            | CCallExternalSym sym -> placeReloc (masm.CallRel()) AotObject.CallRel sym
+            | CLeaExternalSym(reg, sym) -> placeReloc (masm.LeaRel reg) AotObject.LeaRel sym
+            | CMovSymAddr(reg, sym) -> placeReloc (masm.MovImm64Fixed(reg, 0UL)) AotObject.Abs64 sym
+            | CSafepointMark id -> safepointOffsets.[id] <- cursor
 
         // Emit terminator
         let canFallThrough = i < ordering.Order.Length - 1
@@ -707,16 +733,28 @@ let private emitCore (backend: IBackend) (func: CFunc) : byte[] * ResizeArray<Ma
         func.LabelMap
         |> Seq.map (fun kv -> kv.Key, blockOffsets.[kv.Value])
         |> Map.ofSeq
-    (code, externals, labelOffsets)
+    let safepoints =
+        safepointOffsets
+        |> Seq.map (fun kv -> kv.Key, kv.Value)
+        |> Map.ofSeq
+    (code, externals, relocs, labelOffsets, safepoints)
+
+/// Emit a CFG with symbolic relocations and safepoint code offsets in addition to external sites.
+let emitWithRelocations
+    (backend: IBackend)
+    (func: CFunc)
+    : byte[] * Masm.ExternalSite list * AotObject.SymbolReloc list * Map<string, int> * Map<int, int> =
+    let code, externals, relocs, labels, safepoints = emitCore backend func
+    code, List.ofSeq externals, List.ofSeq relocs, labels, safepoints
 
 /// Emit a CFG: code, its out-of-buffer sites (absolute call targets and
 /// address slots; write with `JitCompiler.WriteCodeWithSites`), label offsets.
 let emitWithSites (backend: IBackend) (func: CFunc) : byte[] * Masm.ExternalSite list * Map<string, int> =
-    let code, externals, labels = emitCore backend func
+    let code, externals, _, labels, _ = emitCore backend func
     code, List.ofSeq externals, labels
 
 let emit (backend: IBackend) (func: CFunc) : byte[] =
-    let (code, _, _) = emitCore backend func
+    let (code, _, _, _, _) = emitCore backend func
     code
 
 // ============================================================================

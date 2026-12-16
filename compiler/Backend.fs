@@ -46,6 +46,8 @@ type LanguagePack = {
     LowIrPassesAfterCse: LowIROptimize.FunctionPass list
     /// Rules embedded in the generic LowIR CSE walk that only act on pack IR.
     LowIrRules: LowIROptimize.PackRules
+    /// Static LowIR verification passes run on request via IrVerify.
+    LowIrVerifyPasses: IrVerify.LowIrVerifyPass list
 }
 
 /// The generic backend: no pack builtins, no pack passes.
@@ -60,7 +62,8 @@ let generic : LanguagePack =
       LinearPasses = []
       LowIrPassesBeforeCse = []
       LowIrPassesAfterCse = []
-      LowIrRules = { CseBuiltinRules = [] } }
+      LowIrRules = { CseBuiltinRules = [] }
+      LowIrVerifyPasses = [] }
 
 let mutable private installed : LanguagePack list = []
 let private installGate = obj()
@@ -85,7 +88,8 @@ let private combined (packs: LanguagePack list) : LanguagePack =
           LowIrPassesAfterCse = packs |> List.collect _.LowIrPassesAfterCse
           LowIrRules =
             { CseBuiltinRules =
-                packs |> List.collect _.LowIrRules.CseBuiltinRules } }
+                packs |> List.collect _.LowIrRules.CseBuiltinRules }
+          LowIrVerifyPasses = packs |> List.collect _.LowIrVerifyPasses }
 
 /// The installed configuration (`generic` until a front-end installs a pack).
 let current () : LanguagePack = combined (System.Threading.Volatile.Read(&installed))
@@ -107,6 +111,7 @@ let install (pack: LanguagePack) : unit =
                 LowIROptimize.packPassesBeforeCse <- all.LowIrPassesBeforeCse
                 LowIROptimize.packPassesAfterCse <- all.LowIrPassesAfterCse
                 LowIROptimize.packRules <- all.LowIrRules
+                IrVerify.packPasses <- all.LowIrVerifyPasses
                 // A concurrent first use must not return before its emitters and
                 // metadata are ready. Only registration is serialized here.
                 System.Threading.Volatile.Write(&installed, next))

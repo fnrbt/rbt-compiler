@@ -31,7 +31,8 @@ let private runTests () =
     let funConvFailures = guard "FunConvTests" TestCps.FunConvTests.runAll
     let masmFailures = guard "MasmTests" TestCps.MasmTests.runAll
     let arm64EncodingFailures = guard "Arm64EncodingTests" TestCps.Arm64EncodingTests.runAll
-    if cpsEmitFailures = 0 && cfgAssemblyFailures = 0 && structuredAsmFailures = 0 && gcBitmapFailures = 0 && safepointPassFailures = 0 && stringBuiltinFailures = 0 && fsharpAggregateFailures = 0 && arrayBuiltinFailures = 0 && localRaFailures = 0 && highLangScopeFailures = 0 && highLangOptimizeFailures = 0 && lowIROptimizeFailures = 0 && cpsOptimizeFailures = 0 && linearCpsOptimizeFailures = 0 && ssaFailures = 0 && rawFloatBoxFailures = 0 && funConvFailures = 0 && masmFailures = 0 && arm64EncodingFailures = 0 then 0 else 1
+    let generalizationFailures = guard "GeneralizationTests" TestCps.GeneralizationTests.runAll
+    if cpsEmitFailures = 0 && cfgAssemblyFailures = 0 && structuredAsmFailures = 0 && gcBitmapFailures = 0 && safepointPassFailures = 0 && stringBuiltinFailures = 0 && fsharpAggregateFailures = 0 && arrayBuiltinFailures = 0 && localRaFailures = 0 && highLangScopeFailures = 0 && highLangOptimizeFailures = 0 && lowIROptimizeFailures = 0 && cpsOptimizeFailures = 0 && linearCpsOptimizeFailures = 0 && ssaFailures = 0 && rawFloatBoxFailures = 0 && funConvFailures = 0 && masmFailures = 0 && arm64EncodingFailures = 0 && generalizationFailures = 0 then 0 else 1
 
 [<EntryPoint>]
 let main args =

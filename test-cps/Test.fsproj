@@ -40,6 +40,7 @@
     <Compile Include="CompilerStackTests.fs" />
     <Compile Include="MasmTests.fs" />
     <Compile Include="Arm64EncodingTests.fs" />
+    <Compile Include="GeneralizationTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

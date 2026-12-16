@@ -10,7 +10,9 @@
   <ItemGroup>
     <!-- IR: Shared intermediate representations -->
     <Compile Include="IR\Types.fs" />
+    <Compile Include="IR\CompileTarget.fs" />
     <Compile Include="IR\Ident.fs" />
+    <Compile Include="IR\SymbolName.fs" />
     <Compile Include="IR\StructLayout.fs" />
     <Compile Include="IR\SemanticDomains.fs" />
     <Compile Include="IR\BuiltinMetadata.fs" />
@@ -32,6 +34,7 @@
     <Compile Include="IR\Linearity.fs" />
     <Compile Include="IR\LowIR.fs" />
     <Compile Include="IR\LowIROptimize.fs" />
+    <Compile Include="IR\IrVerify.fs" />
     <Compile Include="IR\RuntimeContextLayout.fs" />
     <Compile Include="IR\LowerToLowIR.fs" />
 
@@ -43,6 +46,9 @@
     <Compile Include="CodeGen\JitConvention.fs" />
     <Compile Include="CodeGen\HeapCodegen.fs" />
     <Compile Include="CodeGen\LowCodeGen.fs" />
+
+    <!-- Standalone semispace GC runtime -->
+    <Compile Include="Runtime\SemispaceRuntime.fs" />
 
     <!-- QuoteLang: F# quotations support -->
     <Compile Include="QuoteLang\QuoteLang.fs" />

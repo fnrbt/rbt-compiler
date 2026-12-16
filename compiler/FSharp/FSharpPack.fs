@@ -19,4 +19,5 @@ let pack : Backend.LanguagePack =
       LinearPasses = LinearPasses.programPasses
       LowIrPassesBeforeCse = LowIRPasses.beforeCse
       LowIrPassesAfterCse = LowIRPasses.afterCse
-      LowIrRules = { CseBuiltinRules = LowIRPasses.cseBuiltinRules } }
+      LowIrRules = { CseBuiltinRules = LowIRPasses.cseBuiltinRules }
+      LowIrVerifyPasses = [] }

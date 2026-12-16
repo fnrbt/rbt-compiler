@@ -241,28 +241,48 @@ module Barrier =
 
     /// Barrier for a 32-bit (single reference) store.
     let emit (a: Asm) (slot: Reg) (value: Reg) (tmp: Reg) =
-        let skip = a.NewLabel()
-        skipUnlessOldSlot a slot skip
-        a.Branch(CCmpMem(GeU, Machine.W64, value, Context.mem Context.YoungLimit), skip, false)
-        a.Branch(CTest(false, Machine.W64, value, Imm Value.tagMask), skip, false)
-        // From here the value is no longer needed: tmp may be the value register.
-        markCards a slot tmp
-        a.Bind skip
+        if (Js.IR.CompileTarget.GcPolicy.current ()).WriteBarrier = Js.IR.CompileTarget.NoBarrier then
+            ()
+        else
+            let skip = a.NewLabel()
+            skipUnlessOldSlot a slot skip
+            a.Branch(CCmpMem(GeU, Machine.W64, value, Context.mem Context.YoungLimit), skip, false)
+            a.Branch(CTest(false, Machine.W64, value, Imm Value.tagMask), skip, false)
+            // From here the value is no longer needed: tmp may be the value register.
+            markCards a slot tmp
+            a.Bind skip
 
     /// Barrier for a 64-bit store: it can hold two slots, or anything, so only
     /// the target is tested.
     let emitWide (a: Asm) (slot: Reg) (tmp: Reg) =
-        let skip = a.NewLabel()
-        skipUnlessOldSlot a slot skip
-        markCards a slot tmp
-        a.Bind skip
+        if (Js.IR.CompileTarget.GcPolicy.current ()).WriteBarrier = Js.IR.CompileTarget.NoBarrier then
+            ()
+        else
+            let skip = a.NewLabel()
+            skipUnlessOldSlot a slot skip
+            markCards a slot tmp
+            a.Bind skip
 
-    let bytes (slot: Reg) (value: Reg) (tmp: Reg) : byte[] = asmBytes (fun a -> emit a slot value tmp)
-    let wideBytes (slot: Reg) (tmp: Reg) : byte[] = asmBytes (fun a -> emitWide a slot tmp)
+    let bytes (slot: Reg) (value: Reg) (tmp: Reg) : byte[] =
+        if (Js.IR.CompileTarget.GcPolicy.current ()).WriteBarrier = Js.IR.CompileTarget.NoBarrier then
+            [||]
+        else
+            asmBytes (fun a -> emit a slot value tmp)
+
+    let wideBytes (slot: Reg) (tmp: Reg) : byte[] =
+        if (Js.IR.CompileTarget.GcPolicy.current ()).WriteBarrier = Js.IR.CompileTarget.NoBarrier then
+            [||]
+        else
+            asmBytes (fun a -> emitWide a slot tmp)
 
     /// S form of `bytes`.
-    let storeBarrier (slot: Reg) (value: Reg) (tmp: Reg) : StructuredAsm.S = StructuredAsm.Instr(bytes slot value tmp)
-    let storeBarrierWide (slot: Reg) (tmp: Reg) : StructuredAsm.S = StructuredAsm.Instr(wideBytes slot tmp)
+    let storeBarrier (slot: Reg) (value: Reg) (tmp: Reg) : StructuredAsm.S =
+        let b = bytes slot value tmp
+        if b.Length = 0 then StructuredAsm.Nil else StructuredAsm.Instr b
+
+    let storeBarrierWide (slot: Reg) (tmp: Reg) : StructuredAsm.S =
+        let b = wideBytes slot tmp
+        if b.Length = 0 then StructuredAsm.Nil else StructuredAsm.Instr b
 
 // ============================================================================
 // Strings and storage blocks

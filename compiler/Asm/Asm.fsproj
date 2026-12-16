@@ -18,6 +18,7 @@
     <Compile Include="Arm64Masm.fs" />
     <Compile Include="Masm.fs" />
     <Compile Include="Backend.fs" />
+    <Compile Include="AotObject.fs" />
     <Compile Include="StructuredAsm.fs" />
     <Compile Include="Memory.fs" />
     <Compile Include="LinuxIpc.fs" />

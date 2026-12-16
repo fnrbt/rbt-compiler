@@ -5,6 +5,7 @@ module Js.IR.LowCodeGen
 open Js.Asm
 open Js.Asm.Machine
 open Js.IR.Types
+open Js.IR.CompileTarget
 open Js.IR.LowIR
 open Js.IR.JitConvention
 open Js.IR.HeapCodegen
@@ -393,8 +394,10 @@ type SpillColors = {
 type AllocCtx = {
     mutable FreeRegs: Reg list
     mutable FreeStackSlots: int list
+    mutable FreeRootStackSlots: int list
     mutable SpillColors: SpillColors option
     LocalRaEnabled: bool
+    ZeroDeadRefSlots: bool
     DirectCompareBranchEnabled: bool
     DirectCompareBranchW32Enabled: bool
     DirectPrimBranchEnabled: bool
@@ -507,10 +510,14 @@ let private insertFreeReg (ctx: AllocCtx) (reg: Reg) =
                 |> List.tryFindIndex ((=) r)
                 |> Option.defaultValue System.Int32.MaxValue)
 
-let private insertFreeStackSlot (ctx: AllocCtx) (offset: int) =
-    if not (List.contains offset ctx.FreeStackSlots) then
-        // Prefer near-RBP slots first; those usually encode with shorter disp8 forms.
-        ctx.FreeStackSlots <- (offset :: ctx.FreeStackSlots) |> List.sortDescending
+let private insertFreeStackSlot (ctx: AllocCtx) (isRoot: bool) (offset: int) =
+    if ctx.ZeroDeadRefSlots && isRoot then
+        if not (List.contains offset ctx.FreeRootStackSlots) then
+            ctx.FreeRootStackSlots <- (offset :: ctx.FreeRootStackSlots) |> List.sortDescending
+    else
+        if not (List.contains offset ctx.FreeStackSlots) then
+            // Prefer near-RBP slots first; those usually encode with shorter disp8 forms.
+            ctx.FreeStackSlots <- (offset :: ctx.FreeStackSlots) |> List.sortDescending
 
 let private noteLocBinding (ctx: AllocCtx) (loc: Location) =
     match ctx.LocUsers.TryGetValue loc with
@@ -538,14 +545,15 @@ let private releaseVReg (ctx: AllocCtx) (vr: VReg) =
                 ctx.VRegLoc.Remove vr |> ignore
                 ctx.KnownAllocPtrs.Remove vr |> ignore
                 ctx.KnownFreshHeapRefs.Remove vr |> ignore
+                let isRoot = isRootReg vr
                 if not (releaseLocBinding ctx loc) then
                     match loc with
                     | InReg reg -> insertFreeReg ctx reg
-                    | Stack offset -> insertFreeStackSlot ctx offset
+                    | Stack offset -> insertFreeStackSlot ctx isRoot offset
                 match ctx.GcHomes.TryGetValue vr with
                 | true, home ->
                     ctx.GcHomes.Remove vr |> ignore
-                    insertFreeStackSlot ctx home
+                    insertFreeStackSlot ctx true home
                 | false, _ -> ()
                 ctx.LocalRaReleases <- ctx.LocalRaReleases + 1
                 LocalRaDiag.Releases <- LocalRaDiag.Releases + 1
@@ -574,6 +582,30 @@ let allocPtrReg = allocPtr
 let heapBaseReg = heapBase
 
 let contextSize = Context.size
+
+/// Options controlling relocatable AOT compilation via `compileProgramToAotModule`.
+type AotCompileOptions = {
+    Target: CompileTarget
+    ExportedSymbols: Set<string>
+    ExternalBuiltinSymbols: Map<string, string>
+    GcTrampolineSymbol: string option
+    HeapExhaustedSymbol: string option
+    OldAllocSymbol: string option
+    DropUnreachableFunctions: bool
+}
+
+type private AotSafepointEntry = {
+    Id: int
+    FuncName: string
+    Map: GcStackMap
+}
+
+type private AotEmitState = {
+    Options: AotCompileOptions
+    mutable NextSafepointId: int
+    Safepoints: System.Collections.Generic.List<AotSafepointEntry>
+    FuncFrameSizes: System.Collections.Generic.Dictionary<string, int>
+}
 
 /// Optional guard range for indirect call targets [start, end).
 /// When unset (start >= end), indirect calls are emitted without range checks.
@@ -622,6 +654,8 @@ type private CodegenThread =
     static val mutable private currentCompileFuncName: string
     [<System.ThreadStatic; DefaultValue>]
     static val mutable private currentRootTraceFilter: string option
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private aotState: AotEmitState option
     static member GuardLabelCounter with get () = CodegenThread.guardLabelCounter and set v = CodegenThread.guardLabelCounter <- v
     static member IcGetCounter with get () = CodegenThread.icGetCounter and set v = CodegenThread.icGetCounter <- v
     static member TwuSiteCounter with get () = CodegenThread.twuSiteCounter and set v = CodegenThread.twuSiteCounter <- v
@@ -637,6 +671,7 @@ type private CodegenThread =
         with get () = match CodegenThread.currentCompileFuncName with null -> "" | name -> name
         and set (v: string) = CodegenThread.currentCompileFuncName <- v
     static member CurrentRootTraceFilter with get () = CodegenThread.currentRootTraceFilter and set v = CodegenThread.currentRootTraceFilter <- v
+    static member AotState with get () = CodegenThread.aotState and set v = CodegenThread.aotState <- v
 
 /// Raise `cell` to at least `value` (diagnostic maxima shared by all compiling threads).
 let private atomicMax (cell: byref<int>, value: int) =
@@ -731,9 +766,11 @@ let mutable private heapExhaustedAddr : int64 = 0L
 /// gc_old_alloc: a block larger than the nursery. 0 until the collector is compiled.
 let mutable private oldAllocAddr = 0L
 let setOldAllocHandler (addr: int64) = oldAllocAddr <- addr
+let getOldAllocHandler () = oldAllocAddr
 let mutable private exhaustedObjectAddr = 0L
 let setExhaustedObjectAddr (addr: int64) = exhaustedObjectAddr <- addr
 let setHeapExhaustedHandler (addr: int64) = heapExhaustedAddr <- addr
+let getHeapExhaustedHandler () = heapExhaustedAddr
 
 /// IC slow path function address (compiled native code) - monomorphic
 /// Set by calling setICSlowPath after compiling the slow path intrinsic
@@ -1064,12 +1101,23 @@ let allocate (ctx: AllocCtx) (vr: VReg) : Location =
                         ctx.StackOffset <- fresh - 8
                         plan.Offsets.[color] <- fresh
                         fresh
-                | _ when not ctx.FreeStackSlots.IsEmpty ->
-                    let slot, rest = ctx.FreeStackSlots.Head, ctx.FreeStackSlots.Tail
-                    ctx.FreeStackSlots <- rest
+                | _ when ctx.ZeroDeadRefSlots && isRootReg vr && not ctx.FreeRootStackSlots.IsEmpty ->
+                    let slot, rest = ctx.FreeRootStackSlots.Head, ctx.FreeRootStackSlots.Tail
+                    ctx.FreeRootStackSlots <- rest
                     ctx.LocalRaStackReuses <- ctx.LocalRaStackReuses + 1
                     LocalRaDiag.StackReuses <- LocalRaDiag.StackReuses + 1
                     slot
+                | _ when not ctx.ZeroDeadRefSlots || not (isRootReg vr) ->
+                    match ctx.FreeStackSlots with
+                    | slot :: rest ->
+                        ctx.FreeStackSlots <- rest
+                        ctx.LocalRaStackReuses <- ctx.LocalRaStackReuses + 1
+                        LocalRaDiag.StackReuses <- LocalRaDiag.StackReuses + 1
+                        slot
+                    | [] ->
+                        let fresh = ctx.StackOffset
+                        ctx.StackOffset <- ctx.StackOffset - 8
+                        fresh
                 | _ ->
                     let fresh = ctx.StackOffset
                     ctx.StackOffset <- ctx.StackOffset - 8
@@ -1351,13 +1399,41 @@ let private gcBitmapFrameHeaderWords = 6
 let private gcArgsAreaFrameWords = 4
 let private gcArgsAreaFrameBytes = 32
 
+let private hasGcTrampoline () =
+    gcTrampolineAddr <> 0L
+    || (CodegenThread.AotState |> Option.exists (fun a -> a.Options.GcTrampolineSymbol.IsSome))
+
+let private hasHeapExhausted () =
+    heapExhaustedAddr <> 0L
+    || (CodegenThread.AotState |> Option.exists (fun a -> a.Options.HeapExhaustedSymbol.IsSome))
+
+let private hasOldAlloc () =
+    oldAllocAddr <> 0L
+    || (CodegenThread.AotState |> Option.exists (fun a -> a.Options.OldAllocSymbol.IsSome))
+
+let private emitGcTrampolineCall () =
+    match CodegenThread.AotState |> Option.bind (fun a -> a.Options.GcTrampolineSymbol) with
+    | Some sym -> CallExternalSym sym
+    | None -> CallAddr gcTrampolineAddr
+
+let private emitHeapExhaustedCall () =
+    match CodegenThread.AotState |> Option.bind (fun a -> a.Options.HeapExhaustedSymbol) with
+    | Some sym -> CallExternalSym sym
+    | None -> CallAddr heapExhaustedAddr
+
+let private emitOldAllocCall () =
+    match CodegenThread.AotState |> Option.bind (fun a -> a.Options.OldAllocSymbol) with
+    | Some sym -> CallExternalSym sym
+    | None -> CallAddr oldAllocAddr
+
 let private gcBitmapOnlyFrameBytes (map: GcStackMap) =
-    if map.RootSlotCount = 0 then 0
+    if (GcPolicy.current ()).SafepointMode = StaticStackMapTable || map.RootSlotCount = 0 then 0
     else Js.Asm.Abi.pushSize (gcBitmapFrameHeaderWords + map.BitmapWords.Length)
 
 /// Bytes of root frames pushed at a safepoint with this map.
 let private gcBitmapFrameBytes (map: GcStackMap) =
-    gcBitmapOnlyFrameBytes map + (if map.ArgsArea then gcArgsAreaFrameBytes else 0)
+    if (GcPolicy.current ()).SafepointMode = StaticStackMapTable then 0
+    else gcBitmapOnlyFrameBytes map + (if map.ArgsArea then gcArgsAreaFrameBytes else 0)
 
 let private storeRootHomes (map: GcStackMap) =
     map.RootHomes
@@ -1403,40 +1479,70 @@ let private popGcArgsAreaRootFrame () : S =
     ]
 
 let private pushGcBitmapRootFrame (map: GcStackMap) =
-    let frameBytes = gcBitmapOnlyFrameBytes map
-    seqList [
-        // The argument-area frame goes first (deeper), the bitmap frame links to it.
-        if map.ArgsArea then yield (pushGcArgsAreaRootFrame ())
-        if frameBytes <> 0 then
-            // One batch of words, last listed at [SP] (see the layout above).
-            yield loadContextField Reg.R2 Context.GcRootSpillBase
-            yield Instr(pushWords [
-                for i = map.BitmapWords.Length - 1 downto 0 do
-                    yield Imm(int64 map.BitmapWords.[i])
-                yield Imm(int64 map.BitmapWords.Length)
-                yield Imm(int64 map.SlotCount)
-                yield Imm(int64 map.BaseOffset)
-                yield Rg framePtr
-                yield Imm -1L
-                yield Rg Reg.R2 ])
-            yield Instr(Mc.mov Reg.R2 Reg.SP)
-            yield storeContextField Context.GcRootSpillBase Reg.R2
-            // Bitmap frames carry their root count in the frame header sentinel.
-            // Keep GcRootSpillCount as legacy/baseline compatibility state.
-    ]
+    if (GcPolicy.current ()).SafepointMode = StaticStackMapTable then
+        Nil
+    else
+        let frameBytes = gcBitmapOnlyFrameBytes map
+        seqList [
+            // The argument-area frame goes first (deeper), the bitmap frame links to it.
+            if map.ArgsArea then yield (pushGcArgsAreaRootFrame ())
+            if frameBytes <> 0 then
+                // One batch of words, last listed at [SP] (see the layout above).
+                yield loadContextField Reg.R2 Context.GcRootSpillBase
+                yield Instr(pushWords [
+                    for i = map.BitmapWords.Length - 1 downto 0 do
+                        yield Imm(int64 map.BitmapWords.[i])
+                    yield Imm(int64 map.BitmapWords.Length)
+                    yield Imm(int64 map.SlotCount)
+                    yield Imm(int64 map.BaseOffset)
+                    yield Rg framePtr
+                    yield Imm -1L
+                    yield Rg Reg.R2 ])
+                yield Instr(Mc.mov Reg.R2 Reg.SP)
+                yield storeContextField Context.GcRootSpillBase Reg.R2
+                // Bitmap frames carry their root count in the frame header sentinel.
+                // Keep GcRootSpillCount as legacy/baseline compatibility state.
+        ]
 
 let private popGcBitmapRootFrame (map: GcStackMap) =
-    let frameBytes = gcBitmapOnlyFrameBytes map
-    seqList [
-        if frameBytes <> 0 then
-            yield Instr(Mc.ld64 Reg.R2 Reg.SP 0)
-            yield storeContextField Context.GcRootSpillBase Reg.R2
-            yield Instr(Mc.adjustSp frameBytes)
-        if map.ArgsArea then yield (popGcArgsAreaRootFrame ())
-        if frameBytes <> 0 || map.ArgsArea then
-            yield Instr(Mc.zero Reg.R2)
-            yield storeContextField Context.GcRootSpillCount Reg.R2
-    ]
+    if (GcPolicy.current ()).SafepointMode = StaticStackMapTable then
+        Nil
+    else
+        let frameBytes = gcBitmapOnlyFrameBytes map
+        seqList [
+            if frameBytes <> 0 then
+                yield Instr(Mc.ld64 Reg.R2 Reg.SP 0)
+                yield storeContextField Context.GcRootSpillBase Reg.R2
+                yield Instr(Mc.adjustSp frameBytes)
+            if map.ArgsArea then yield (popGcArgsAreaRootFrame ())
+            if frameBytes <> 0 || map.ArgsArea then
+                yield Instr(Mc.zero Reg.R2)
+                yield storeContextField Context.GcRootSpillCount Reg.R2
+        ]
+
+let private emptyGcStackMap (ctx: AllocCtx) : GcStackMap =
+    { RootHomes = [||]
+      BaseOffset = 0
+      SlotCount = 0
+      BitmapWords = [||]
+      RootSlotCount = 0
+      ArgsArea = ctx.ArgsAreaRoot }
+
+let private maybeSafepointMark (map: GcStackMap) : S =
+    match CodegenThread.AotState with
+    | None -> Nil
+    | Some aot ->
+        let id = aot.NextSafepointId
+        aot.NextSafepointId <- id + 1
+        let fnName =
+            let cur = CodegenThread.CurrentCompileFuncName
+            if System.String.IsNullOrEmpty cur then "<runtime>" else cur
+        aot.Safepoints.Add({ Id = id; FuncName = fnName; Map = map })
+        SafepointMark id
+
+let private maybeCallSafepointMark (ctx: AllocCtx) (maySafepoint: bool) (mapOpt: GcStackMap option) : S =
+    if not maySafepoint then Nil
+    else maybeSafepointMark (defaultArg mapOpt (emptyGcStackMap ctx))
 
 /// The node the code generator is compiling (SafepointRootTable.KeyOf), set by
 /// the linear loops before each node.
@@ -1690,7 +1796,7 @@ let private heapRecordInitCode (ctx: AllocCtx) (record: HeapRecord) (elems: Atom
 /// nurseryPostCollectionFitBytes is checked against the real end of the nursery (the limit checked
 /// before is lower: the reserve, or the stress limit), RCX and RDX clobbered.
 let private allocationRecheckNeeded (allocationBytes: int) =
-    allocationBytes > nurseryPostCollectionFitBytes && heapExhaustedAddr <> 0L
+    allocationBytes > nurseryPostCollectionFitBytes && hasHeapExhausted ()
 
 let private allocationRecheckAfterCollection (allocationBytes: int) (lblOk: string) (lblFull: string) : S =
     if allocationRecheckNeeded allocationBytes then
@@ -1707,34 +1813,38 @@ let private allocationRecheckAfterCollection (allocationBytes: int) (lblOk: stri
 /// An inline allocation of constant size that does not fit even an empty nursery: the process
 /// ends with the heap-exhausted message (nothing has been written).
 let private allocationDoesNotFitNursery (lblOk: string) : S =
-    if heapExhaustedAddr <> 0L then
+    if hasHeapExhausted () then
         seqList [
             Instr(Mc.alignSp ())
             Instr(pushWords [ Imm 2L; Imm 2L ])
-            CallAddr heapExhaustedAddr
+            emitHeapExhaustedCall ()
             Goto lblOk
         ]
     else
         Goto lblOk
 
 let private structuredGcCheckForAllocation (ctx: AllocCtx) (callerSavedRegs: Reg list) (allocationBytes: int) : S =
-    if gcTrampolineAddr = 0L then
+    if not (hasGcTrampoline ()) then
         Nil
     else
+        let gcPolicy = GcPolicy.current ()
         System.Threading.Interlocked.Increment(&gcCheckCount) |> ignore
         let lblGcCheck = freshGuardLabel "gc_alloc_c"
         let lblGcTrig = freshGuardLabel "gc_alloc_trig"
         let lblGcOk = freshGuardLabel "gc_alloc_ok"
         let lblGcFull = freshGuardLabel "gc_alloc_full"
         let stackMap = consumeAllocSafepointStackMap ctx "jit-inline-alloc"
-        let rootFrameBytes = gcBitmapFrameBytes stackMap
         let saves =
             [ Instr(Mc.push (Reg.R3 :: callerSavedRegs)) ]
         seqList [
-            Instr(Masm.alu Add Machine.W64 Reg.R1 allocPtrReg (Imm(int64 allocationBytes)))
-            loadContextField Reg.R2 Context.AllocEnd
-            LabelBlock [
-                yield (lblGcCheck, Br(Cond.CLess(Reg.R1, Reg.R2), lblGcOk, lblGcTrig))
+            if not gcPolicy.StressCollect then
+                yield Instr(Masm.alu Add Machine.W64 Reg.R1 allocPtrReg (Imm(int64 allocationBytes)))
+                yield loadContextField Reg.R2 Context.AllocEnd
+            yield LabelBlock [
+                if gcPolicy.StressCollect then
+                    yield (lblGcCheck, Goto lblGcTrig)
+                else
+                    yield (lblGcCheck, Br(Cond.CLess(Reg.R1, Reg.R2), lblGcOk, lblGcTrig))
                 yield (lblGcTrig, seqList [
                     yield (Context.syncAllocPtr ())
                     yield! saves
@@ -1744,7 +1854,8 @@ let private structuredGcCheckForAllocation (ctx: AllocCtx) (callerSavedRegs: Reg
                     yield Instr(Mc.mov (Js.Asm.Abi.arg 0) framePtr)
                     yield Instr(Mc.mov (Js.Asm.Abi.arg 1) Reg.R3)
                     yield Instr(Mc.alignSp ())
-                    yield CallAddr gcTrampolineAddr
+                    yield emitGcTrampolineCall ()
+                    yield maybeSafepointMark stackMap
                     yield Instr(Mc.mov Reg.SP Reg.R3)
                     yield popGcBitmapRootFrame stackMap
                     yield Instr(Mc.pop (Reg.R3 :: callerSavedRegs))
@@ -4503,23 +4614,29 @@ let declareNoStoreBarrier (name: string) = noStoreBarrierBuiltins.Add name |> ig
 // Leaves are interned by reference: one body per target, built on first use.
 let private perTarget (make: unit -> 'T) =
     let cache = System.Collections.Concurrent.ConcurrentDictionary<Js.Asm.Target.Arch, Lazy<'T>>()
-    fun () -> cache.GetOrAdd(Js.Asm.Target.current, fun _ -> lazy (make ())).Value
+    fun () ->
+        cache.GetOrAdd(
+            Js.Asm.Target.current,
+            fun _ -> lazy (GcPolicy.withPolicy GcPolicy.generational make)).Value
 let private narrowStoreBarrierCall = perTarget (fun () -> CallLeaf(storeBarrierBytes Reg.R0 Reg.R1 Reg.R1))
 let private wideStoreBarrierCall = perTarget (fun () -> CallLeaf(storeBarrierWideBytes Reg.R0 Reg.R1))
 
 /// The barrier of a store just emitted: RAX = the slot, RCX = the value (clobbered).
 let private storeBarrierAfter (ctx: AllocCtx) (width: Width) (ptr: Atom) (value: Atom) : S =
-    let provablyNoReference =
-        (match width with W8 | W16 -> true | _ -> false)
-        || (match value with Lit _ -> true | _ -> false)
-        || (match ptr with Lit _ -> true | _ -> false)
-        || atomIsKnownAllocPtr ctx ptr
-        // Only the low word is proven. A wide write can cover a second traced
-        // slot, regardless of the tag in its low word.
-        || (width = W32 && (match value with Vreg v -> ctx.NonReferenceWords.Contains v | _ -> false))
-    if provablyNoReference || noStoreBarrierBuiltins.Contains (builtinNameOfFunction CodegenThread.CurrentCompileFuncName) then Nil
-    elif width = W64 then wideStoreBarrierCall ()
-    else narrowStoreBarrierCall ()
+    if (GcPolicy.current ()).WriteBarrier = NoBarrier then
+        Nil
+    else
+        let provablyNoReference =
+            (match width with W8 | W16 -> true | _ -> false)
+            || (match value with Lit _ -> true | _ -> false)
+            || (match ptr with Lit _ -> true | _ -> false)
+            || atomIsKnownAllocPtr ctx ptr
+            // Only the low word is proven. A wide write can cover a second traced
+            // slot, regardless of the tag in its low word.
+            || (width = W32 && (match value with Vreg v -> ctx.NonReferenceWords.Contains v | _ -> false))
+        if provablyNoReference || noStoreBarrierBuiltins.Contains (builtinNameOfFunction CodegenThread.CurrentCompileFuncName) then Nil
+        elif width = W64 then wideStoreBarrierCall ()
+        else narrowStoreBarrierCall ()
 
 let private arrayHoleBits = 7L
 
@@ -4607,7 +4724,17 @@ let private storeNativeArg (n: int) (i: int) (reg: Reg) = Instr(Mc.st64 Reg.SP (
 let private loadNativeRegArg (n: int) (i: int) = Instr(Mc.ld64 (Js.Asm.Abi.arg i) Reg.SP (nativeArgOffset n i))
 
 let private genRegisteredBuiltinCall (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSavedRegs: Reg list option) (name: string) (args: Atom list) =
-    let addr = BuiltinRegistry.getAddress builtins name
+    let callTargetS =
+        match builtins.TryGetAddress name with
+        | Some addr -> CallAddr addr
+        | None ->
+            match CodegenThread.AotState with
+            | Some aot ->
+                let sym =
+                    Map.tryFind name aot.Options.ExternalBuiltinSymbols
+                    |> Option.defaultValue name
+                CallExternalSym sym
+            | None -> failwithf "Unknown builtin: %s" name
     let allocatedCallerSaved = defaultArg callerSavedRegs allocatableRegs
     let storeArgs =
         args |> List.mapi (fun i arg -> seqList [ loadCallValueTo ctx arg Reg.R1; storeOutgoingWord i Reg.R1 ])
@@ -4626,7 +4753,8 @@ let private genRegisteredBuiltinCall (ctx: AllocCtx) (builtins: BuiltinRegistry)
             yield pushGcBitmapRootFrame stackMap
             yield reserveOutgoing reserve
             yield! storeArgs
-            yield CallAddr addr
+            yield callTargetS
+            yield maybeSafepointMark stackMap
             yield releaseOutgoing reserve
             yield popGcBitmapRootFrame stackMap
             yield Instr(Mc.pop allocatedCallerSaved)
@@ -4645,7 +4773,7 @@ let private genRegisteredBuiltinCall (ctx: AllocCtx) (builtins: BuiltinRegistry)
             yield Instr(Mc.push allocatedCallerSaved)
             yield reserveOutgoing reserve
             yield! storeArgs
-            yield CallAddr addr
+            yield callTargetS
             yield releaseOutgoing reserve
             yield Instr(Mc.pop allocatedCallerSaved)
             yield (Context.reloadAllocPtr ())
@@ -5538,7 +5666,8 @@ let rec private genPrimopWithCallerSaved
                 Instr(Mc.add allocPtrReg Reg.R2)
                 (Context.syncAllocPtr ())
             ]
-        if gcTrampolineAddr <> 0L then
+        if hasGcTrampoline () then
+            let gcPolicy = GcPolicy.current ()
             System.Threading.Interlocked.Increment(&gcCheckCount) |> ignore
             let lblGcCheck = freshGuardLabel "gc_alloc_bytes_c"
             let lblGcTrig = freshGuardLabel "gc_alloc_bytes_trig"
@@ -5550,15 +5679,20 @@ let rec private genPrimopWithCallerSaved
             let saves =
                 [ Instr(Mc.push (Reg.R3 :: allocatedCallerSaved)) ]
             seqList [
-                loadAtomTo ctx byteLen Reg.R2
-                Instr(Masm.alu Add Machine.W64 Reg.R1 allocPtrReg (Rg Reg.R2))
-                loadContextField Reg.R0 Context.AllocEnd
+                if not gcPolicy.StressCollect then
+                    loadAtomTo ctx byteLen Reg.R2
+                    Instr(Masm.alu Add Machine.W64 Reg.R1 allocPtrReg (Rg Reg.R2))
+                    loadContextField Reg.R0 Context.AllocEnd
                 LabelBlock [
-                    (lblGcCheck, Br(Cond.CLess(Reg.R1, Reg.R0), lblGcOk, lblGcTrig))
+                    (lblGcCheck,
+                     if gcPolicy.StressCollect then Goto lblGcTrig
+                     else Br(Cond.CLess(Reg.R1, Reg.R0), lblGcOk, lblGcTrig))
                     (lblGcTrig, seqList [
                         // A block that may go to old space after this collection counts
                         // when the collector decides whether old space needs collecting.
-                        yield storeContextField Context.GcPendingLarge Reg.R2
+                        if gcPolicy.LargeAlloc = OldGenOverflow then
+                            yield loadAtomTo ctx byteLen Reg.R2
+                            yield storeContextField Context.GcPendingLarge Reg.R2
                         yield (Context.syncAllocPtr ())
                         yield! saves
                         yield storeRootHomes stackMap
@@ -5567,7 +5701,8 @@ let rec private genPrimopWithCallerSaved
                         yield Instr(Mc.mov (Js.Asm.Abi.arg 0) framePtr)
                         yield Instr(Mc.mov (Js.Asm.Abi.arg 1) Reg.R3)
                         yield Instr(Mc.alignSp ())
-                        yield CallAddr gcTrampolineAddr
+                        yield emitGcTrampolineCall ()
+                        yield maybeSafepointMark stackMap
                         yield Instr(Mc.mov Reg.SP Reg.R3)
                         yield popGcBitmapRootFrame stackMap
                         yield Instr(Mc.pop (Reg.R3 :: allocatedCallerSaved))
@@ -5576,7 +5711,7 @@ let rec private genPrimopWithCallerSaved
                         // The second check, against the real end of the semispace
                         // (the limit may be the stress limit): a block of unbounded
                         // size that still does not fit must not be written.
-                        if heapExhaustedAddr <> 0L then
+                        if hasHeapExhausted () then
                             yield loadAtomTo ctx byteLen Reg.R2
                             yield Instr(Masm.alu Add Machine.W64 Reg.R1 allocPtrReg (Rg Reg.R2))
                             yield loadContextField Reg.R0 Context.YoungFromBase
@@ -5587,25 +5722,17 @@ let rec private genPrimopWithCallerSaved
                             yield Goto lblGcOk
                     ])
                     (lblGcFull, seqList [
-                        // Larger than the nursery: it goes straight to old space.
-                        if oldAllocAddr <> 0L then
+                        // Larger than the nursery: it goes straight to old space when supported.
+                        if gcPolicy.LargeAlloc = OldGenOverflow && hasOldAlloc () then
                             yield! saves
                             yield Instr(Mc.mov Reg.R3 Reg.SP)
                             yield loadAtomTo ctx byteLen Reg.R2
                             yield Instr(Mc.alignSp ())
                             yield Instr(pushWords [ Imm 0L; Rg Reg.R2 ])
-                            yield CallAddr oldAllocAddr
+                            yield emitOldAllocCall ()
+                            yield maybeSafepointMark stackMap
                             yield Instr(Mc.mov Reg.SP Reg.R3)
                             yield Instr(Mc.pop (Reg.R3 :: allocatedCallerSaved))
-                            // `saves` holds only the live caller-saved registers that are NOT
-                            // roots: a root in a register is restored from its GC home
-                            // (reloadRootHomes), and gc_old_alloc clobbers registers like any
-                            // call. Reached only from lblGcTrig, whose homes are current (the
-                            // block is placed without a collection), so they are reloaded
-                            // here too. Without this a root kept in R8 came back as the
-                            // block size gc_old_alloc had loaded into it (a runtime builtin's
-                            // parameter, read again after allocating a block larger than the
-                            // nursery).
                             yield reloadRootHomes stackMap
                             yield (Context.reloadAllocPtr ())
                             yield Br(Cond.CNotZero Reg.R0, lblOldDone, lblNoRoom)
@@ -5613,18 +5740,11 @@ let rec private genPrimopWithCallerSaved
                             yield Goto lblNoRoom
                     ])
                     (lblNoRoom, seqList [
-                        // Nothing has been written and the heap is consistent (the
-                        // collection is over): the request is simply larger than the
-                        // heap can hold, which is the program's error, not the
-                        // engine's end. Throw the RangeError (`new Array(1.4e8)`, a
-                        // string of 300 MB). Only where the thrower does not exist yet
-                        // (runtime start-up) or finds nobody to unwind to does the
-                        // process end.
                         if BuiltinRegistry.isRegistered builtins failureThrower then
                             CallAddr (BuiltinRegistry.getAddress builtins failureThrower)
                         Instr(Mc.alignSp ())
                         Instr(pushWords [ Imm 2L; Imm 2L ])
-                        CallAddr heapExhaustedAddr
+                        emitHeapExhaustedCall ()
                         Goto lblGcOk
                     ])
                     (lblGcOk, seqList [ allocateFromCurrent; Goto lblOldDone ])
@@ -5635,15 +5755,8 @@ let rec private genPrimopWithCallerSaved
             allocateFromCurrent
 
     | LowBuiltin("AllocPtr"), guards ->
-        // GC pre-check: if R12 >= AllocEnd, collect before allocating.
-        //
-        // `guards` (rematerializeAddressesAcrossSafepoints) are the object addresses
-        // live across this read. One that is at or past the allocation pointer is an
-        // allocation still in progress - `let p = allocPtr()` followed, before the
-        // bump that commits it, by another `allocPtr()` - and a collection now would
-        // lose it (nothing refers to it and it is not inside the allocated part of
-        // the space). The read then returns the pointer without collecting.
-        if gcTrampolineAddr <> 0L then
+        if hasGcTrampoline () then
+            let gcPolicy = GcPolicy.current ()
             System.Threading.Interlocked.Increment(&gcCheckCount) |> ignore
             let stackMap = consumeAllocSafepointStackMap ctx "alloc-ptr"
             // Save live caller-saved regs plus RBX, then realign RSP before the reverse P/Invoke.
@@ -5660,9 +5773,13 @@ let rec private genPrimopWithCallerSaved
                         Br(Cond.CLess(Reg.R0, allocPtrReg), next, "gc_ok")
                     ]))
             seqList [
-                loadContextField Reg.R1 Context.AllocEnd  // AllocEnd at ctx offset 8
+                if not gcPolicy.StressCollect then
+                    loadContextField Reg.R1 Context.AllocEnd  // AllocEnd at ctx offset 8
                 LabelBlock [
-                    yield ("gc_c", Br(Cond.CLess(allocPtrReg, Reg.R1), "gc_ok", firstTrigLabel))
+                    if gcPolicy.StressCollect then
+                        yield ("gc_c", Goto firstTrigLabel)
+                    else
+                        yield ("gc_c", Br(Cond.CLess(allocPtrReg, Reg.R1), "gc_ok", firstTrigLabel))
                     yield! guardBlocks
                     yield ("gc_trig", seqList [
                         (Context.syncAllocPtr ())  // Write R12 to ctx.AllocPtr so GC sees real frontier
@@ -5674,7 +5791,8 @@ let rec private genPrimopWithCallerSaved
                         Instr(Mc.mov (Js.Asm.Abi.arg 0) framePtr)
                         Instr(Mc.mov (Js.Asm.Abi.arg 1) Reg.R3)
                         Instr(Mc.alignSp ())
-                        CallAddr gcTrampolineAddr
+                        emitGcTrampolineCall ()
+                        maybeSafepointMark stackMap
                         Instr(Mc.mov Reg.SP Reg.R3)
                         popGcBitmapRootFrame stackMap
                         Instr(Mc.pop (Reg.R3 :: allocatableRegs))
@@ -5690,22 +5808,7 @@ let rec private genPrimopWithCallerSaved
             Instr(Mc.mov Reg.R0 allocPtrReg)
 
     | LowBuiltin("AllocPtrSet"), [newValue] ->
-        // The allocation pointer only moves forward. Every use is "the end of the
-        // object I just built" (object address + size). That is the frontier as long
-        // as the object is the last one allocated; once a collection has moved the
-        // object it sits in the middle of the copied objects, and setting the
-        // pointer to its end would hand the memory after it - live objects - to the
-        // next allocation. A value behind the frontier is therefore ignored.
-        //
-        // An object built at the allocation pointer without a size check (a long
-        // string, a grown property array) may have run past the end of the
-        // semispace by the time its end is committed here. That cannot be undone;
-        // it is at least not survived: a new allocation pointer beyond the limit is
-        // compared with the real end, and beyond that the heap is exhausted.
-        //
-        // The end of an object in old space (allocated there because it did not fit the
-        // nursery, or an old array that grew in place) is above the nursery, which lies
-        // at the bottom of the heap: it is not the frontier either, and is ignored too.
+        let gcPolicy = GcPolicy.current ()
         let p = freshGuardLabel "alloc_set"
         let entry = p + "_entry"
         let notOld = p + "_not_old"
@@ -5716,13 +5819,15 @@ let rec private genPrimopWithCallerSaved
         LabelBlock [
             yield (entry, seqList [
                 loadAtomTo ctx newValue Reg.R0
-                Br(Cond.CLess(Reg.R0, allocPtrReg), doneLabel, notOld)
+                let aboveTarget = if gcPolicy.LargeAlloc = SemispaceOnly then forward else notOld
+                Br(Cond.CLess(Reg.R0, allocPtrReg), doneLabel, aboveTarget)
             ])
-            yield (notOld, seqList [
-                loadContextField Reg.R1 Context.OldGenBase
-                Br(Cond.CBelow(Reg.R0, Reg.R1), forward, doneLabel)
-            ])
-            if heapExhaustedAddr <> 0L then
+            if gcPolicy.LargeAlloc = OldGenOverflow then
+                yield (notOld, seqList [
+                    loadContextField Reg.R1 Context.OldGenBase
+                    Br(Cond.CBelow(Reg.R0, Reg.R1), forward, doneLabel)
+                ])
+            if hasHeapExhausted () then
                 yield (forward, seqList [
                     Instr(Mc.mov allocPtrReg Reg.R0)
                     (Context.syncAllocPtr ())
@@ -5742,7 +5847,7 @@ let rec private genPrimopWithCallerSaved
                         Instr(Mc.st64 Reg.R1 0 Reg.R0)
                     Instr(Mc.alignSp ())
                     Instr(pushWords [ Imm 3L; Imm 3L ])
-                    CallAddr heapExhaustedAddr
+                    emitHeapExhaustedCall ()
                     Goto doneLabel
                 ])
             else
@@ -6697,9 +6802,9 @@ let rec private genPrimopWithCallerSaved
     | LowBuiltin("method_arr_push"), [arr; value] when BuiltinRegistry.isRegistered builtins "method_arr_push" ->
         genArrPushFastPath ctx builtins callerSavedRegs arr value
 
-    // Pre-compiled builtins - look up address and generate call
-    // Must save/restore caller-saved registers (R8-R11, RDX) since builtins clobber them
-    | LowBuiltin(name), _ when BuiltinRegistry.isRegistered builtins name ->
+    // Pre-compiled builtins - look up address or symbolic external name and generate call.
+    // Must save/restore caller-saved registers since builtins clobber them.
+    | LowBuiltin(name), _ when BuiltinRegistry.isRegistered builtins name || (CodegenThread.AotState.IsSome && not (isHeapRecordConstructorName name)) ->
         genRegisteredBuiltinCall ctx builtins callerSavedRegs name args
 
     | _ -> failwithf "Invalid primop: %A with %d args" primop (List.length args)
@@ -6999,20 +7104,23 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             setKnownAllocPtr ctx vr true
             setKnownFreshHeapRef ctx vr false
             // GC pre-check: if R12 >= AllocEnd, collect before allocating
-            if gcTrampolineAddr <> 0L then
+            if hasGcTrampoline () then
+                let gcPolicy = GcPolicy.current ()
                 System.Threading.Interlocked.Increment(&gcCheckCount) |> ignore
                 let lblGcCheck = freshGuardLabel "gc_c"
                 let lblGcTrig = freshGuardLabel "gc_trig"
                 let lblGcOk = freshGuardLabel "gc_ok"
                 let stackMap = consumeAllocSafepointStackMap ctx "let-alloc-ptr"
-                let rootFrameBytes = gcBitmapFrameBytes stackMap
                 // Save live caller-saved regs plus RBX, then realign RSP before the reverse P/Invoke.
                 let callerSaved = callerSavedRegsForAllocSlowPath ctx vr body
                 let saves =
                     [ Instr(Mc.push (Reg.R3 :: callerSaved)) ]
-                acc.Add(loadContextField Reg.R1 Context.AllocEnd)  // AllocEnd at ctx offset 8
+                if not gcPolicy.StressCollect then
+                    acc.Add(loadContextField Reg.R1 Context.AllocEnd)  // AllocEnd at ctx offset 8
                 acc.Add(LabelBlock [
-                    (lblGcCheck, Br(Cond.CLess(allocPtrReg, Reg.R1), lblGcOk, lblGcTrig))
+                    (lblGcCheck,
+                     if gcPolicy.StressCollect then Goto lblGcTrig
+                     else Br(Cond.CLess(allocPtrReg, Reg.R1), lblGcOk, lblGcTrig))
                     (lblGcTrig, seqList [
                         yield (Context.syncAllocPtr ())  // Write R12 to ctx.AllocPtr so GC sees real frontier
                         yield! saves
@@ -7022,7 +7130,8 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                         yield Instr(Mc.mov (Js.Asm.Abi.arg 0) framePtr)
                         yield Instr(Mc.mov (Js.Asm.Abi.arg 1) Reg.R3)
                         yield Instr(Mc.alignSp ())
-                        yield CallAddr gcTrampolineAddr
+                        yield emitGcTrampolineCall ()
+                        yield maybeSafepointMark stackMap
                         yield Instr(Mc.mov Reg.SP Reg.R3)
                         yield popGcBitmapRootFrame stackMap
                         yield Instr(Mc.pop (Reg.R3 :: callerSaved))
@@ -7150,6 +7259,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 acc.Add(loadAtomTo ctx arg Reg.R1)
                 acc.Add(storeOutgoingWord i Reg.R1)
             acc.Add(CallLabel funcName)
+            acc.Add(maybeCallSafepointMark ctx maySafepoint callRootFrame)
             acc.Add(releaseOutgoing reserve)
             acc.Add(Instr(Mc.pop allocatedCallerSaved))
             callRootFrame |> Option.iter (fun map ->
@@ -7214,6 +7324,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     (okLbl, Goto okCallLbl)
                     (okCallLbl, seqList [
                         Instr(Mc.callReg Reg.R0)
+                        maybeCallSafepointMark ctx true callRootFrame
                         Goto contLbl
                     ])
                     (contLbl, Nil)
@@ -7246,6 +7357,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     ])
                     (okLbl, seqList [
                         Instr(Mc.callReg Reg.R0)
+                        maybeCallSafepointMark ctx true callRootFrame
                         Goto contLbl
                     ])
                     (contLbl, Nil)
@@ -7302,6 +7414,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             acc.Add(loadCallValueTo ctx thisArg Reg.R0)
             acc.Add(storeOutgoingWord 0 Reg.R0)
             acc.Add(CallLabel funcName)
+            acc.Add(maybeCallSafepointMark ctx (directCallMaySafepoint ctx funcName) callRootFrame)
             acc.Add(releaseOutgoing reserve)
             acc.Add(Instr(Mc.pop allocatedCallerSaved))
             callRootFrame |> Option.iter (fun map ->
@@ -7371,6 +7484,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     (okLbl, Goto okCallLbl)
                     (okCallLbl, seqList [
                         Instr(Mc.callReg Reg.R1)
+                        maybeCallSafepointMark ctx true callRootFrame
                         Goto contLbl
                     ])
                     (contLbl, Nil)
@@ -7829,10 +7943,41 @@ let genStackAlloc (ownerName: string) (frameSize: int) : S =
             eprintfn "[genStackAlloc] func='%s' frameSize=%d pages=%d items=%d" ownerName frameSize pages items.Count
         seqList (items |> Seq.toList)
 
-/// Frame slots are not proactively cleared. Exact GC stack maps publish only
-/// live roots at safepoints, and non-root temporaries may contain arbitrary bits.
-let genFrameInit (_ctx: AllocCtx) (_initialStackOffset: int) (_frameSize: int) : S =
-    Nil
+/// Initialize frame spill slots with a non-pointer tagged sentinel (`Tag.Undefined`)
+/// when `ZeroDeadRefSlots` is enabled so compact collectors never observe stale
+/// words; otherwise a no-op since exact stack maps publish only live roots.
+let genFrameInit (ctx: AllocCtx) (initialStackOffset: int) (_frameSize: int) : S =
+    if not ctx.ZeroDeadRefSlots then
+        Nil
+    else
+        let lowOffset = ctx.StackOffset + 8
+        if lowOffset > initialStackOffset then
+            Nil
+        else
+            let slots =
+                [ for off in initialStackOffset .. -8 .. lowOffset do
+                    if ctx.ExnChainSlot <> Some off then yield off ]
+            if slots.IsEmpty then
+                Nil
+            elif slots.Length <= 32 then
+                seqList [
+                    yield Instr(Mc.movImm Reg.R2 3L)
+                    for off in slots do
+                        yield Instr(Mc.st64 framePtr off Reg.R2)
+                ]
+            else
+                // Only R0 and R2 are guaranteed free across all prologues; save/restore R3 as loop bound.
+                Instr(asmBytes (fun a ->
+                    let loop = a.NewLabel()
+                    a.Emit(Mc.push [ Reg.R3 ])
+                    a.Emit(Mc.movImm Reg.R2 3L)
+                    a.Emit(Mc.lea Reg.R0 framePtr lowOffset)
+                    a.Emit(Mc.lea Reg.R3 framePtr (initialStackOffset + 8))
+                    a.Bind loop
+                    a.Emit(Mc.st64 Reg.R0 0 Reg.R2)
+                    a.Emit(Mc.addImm Reg.R0 8)
+                    a.Branch(CCmp(LtU, Machine.W64, Reg.R0, Rg Reg.R3), loop, false)
+                    a.Emit(Mc.pop [ Reg.R3 ])))
 
 // ---------------------------------------------------------------------------
 // Value kinds (JS_GC_KIND_CHECK=1, and with JS_GC_VERIFY)
@@ -8008,11 +8153,14 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
     let labelLiveIns = labelLiveInsForEdges true func.Body
     let labelLiveInsFreeVRegs = functionFreeVRegs labelLiveIns func.Body
     let struct (bindCounts, nonRefs) = bindingFacts labelLiveIns.Registers func.Params func.Body
+    let zeroDeadRefSlots = (GcPolicy.current ()).ZeroDeadRefSlots
     let ctx = {
         FreeRegs = allocatableRegs
         FreeStackSlots = []
+        FreeRootStackSlots = []
         SpillColors = None
         LocalRaEnabled = localRaEnabled()
+        ZeroDeadRefSlots = zeroDeadRefSlots
         DirectCompareBranchEnabled = directCompareBranchEnabled()
         DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
         DirectPrimBranchEnabled = directPrimBranchEnabled()
@@ -8273,11 +8421,14 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
             let labelLiveIns = labelLiveInsForEdges true func.Body
             let labelLiveInsFreeVRegs = functionFreeVRegs labelLiveIns func.Body
             let struct (bindCounts, nonRefs) = bindingFacts labelLiveIns.Registers func.Params func.Body
+            let zeroDeadRefSlots = (GcPolicy.current ()).ZeroDeadRefSlots
             let ctx = {
                 FreeRegs = allocatableRegs
                 FreeStackSlots = []
+                FreeRootStackSlots = []
                 SpillColors = None
                 LocalRaEnabled = localRaEnabled()
+                ZeroDeadRefSlots = zeroDeadRefSlots
                 DirectCompareBranchEnabled = directCompareBranchEnabled()
                 DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
                 DirectPrimBranchEnabled = directPrimBranch
@@ -8363,11 +8514,14 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
     let mainLabelLiveIns2 = labelLiveInsForEdges true prog.Main
     let mainLabelLiveIns2FreeVRegs = functionFreeVRegs mainLabelLiveIns2 prog.Main
     let struct (bindCounts, nonRefs) = bindingFacts mainLabelLiveIns2.Registers [] prog.Main
+    let zeroDeadRefSlots = (GcPolicy.current ()).ZeroDeadRefSlots
     let mainCtx = {
         FreeRegs = allocatableRegs
         FreeStackSlots = []
+        FreeRootStackSlots = []
         SpillColors = None
         LocalRaEnabled = localRaEnabled()
+        ZeroDeadRefSlots = zeroDeadRefSlots
         DirectCompareBranchEnabled = directCompareBranchEnabled()
         DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
         DirectPrimBranchEnabled = directPrimBranch
@@ -8617,6 +8771,22 @@ let private jitRootLabel (cfg: JitCfg) (name: string) : int =
 
 let private jitGcTrampolineHelperLabel = "__cps_gc_trampoline_call"
 
+let private emitJitSafepointMark (cfg: JitCfg) (block: int) (map: GcStackMap) =
+    match CodegenThread.AotState with
+    | None -> ()
+    | Some aot ->
+        let id = aot.NextSafepointId
+        aot.NextSafepointId <- id + 1
+        let fnName =
+            let cur = CodegenThread.CurrentCompileFuncName
+            if System.String.IsNullOrEmpty cur then "<runtime>" else cur
+        aot.Safepoints.Add({ Id = id; FuncName = fnName; Map = map })
+        jitEmit cfg block (CSafepointMark id)
+
+let private emitJitCallSafepointMark (ctx: AllocCtx) (cfg: JitCfg) (block: int) (maySafepoint: bool) (mapOpt: GcStackMap option) =
+    if maySafepoint then
+        emitJitSafepointMark cfg block (defaultArg mapOpt (emptyGcStackMap ctx))
+
 let private jitEnsureGcTrampolineHelper (cfg: JitCfg) : int =
     match cfg.GcTrampolineHelper with
     | Some idx -> idx
@@ -8631,7 +8801,28 @@ let private jitEnsureGcTrampolineHelper (cfg: JitCfg) : int =
         jitEmit cfg idx (CRaw (Mc.lea (Js.Asm.Abi.arg 1) framePtr (Frame.callerSlot 0)))
         jitEmit cfg idx (CRaw (loadContextFieldBytes (Js.Asm.Abi.arg 0) Context.EntryRBP))
         jitEmit cfg idx (CRaw (Mc.alignSp ()))
-        jitEmit cfg idx (CCallAddr gcTrampolineAddr)
+        let callInstr =
+            match CodegenThread.AotState |> Option.bind (fun a -> a.Options.GcTrampolineSymbol) with
+            | Some sym -> CCallExternalSym sym
+            | None -> CCallAddr gcTrampolineAddr
+        jitEmit cfg idx callInstr
+        match CodegenThread.AotState with
+        | Some aot ->
+            let id = aot.NextSafepointId
+            aot.NextSafepointId <- id + 1
+            aot.Safepoints.Add(
+                { Id = id
+                  FuncName = jitGcTrampolineHelperLabel
+                  Map =
+                    { RootHomes = [||]
+                      BaseOffset = 0
+                      SlotCount = 0
+                      BitmapWords = [||]
+                      RootSlotCount = 0
+                      ArgsArea = false } })
+            aot.FuncFrameSizes.[jitGcTrampolineHelperLabel] <- 0
+            jitEmit cfg idx (CSafepointMark id)
+        | None -> ()
         jitEmit cfg idx (CRaw (Masm.leaveFrame ()))
         jitTerm cfg idx CRet
         idx
@@ -8685,11 +8876,16 @@ let private jitLowerS (cfg: JitCfg) (block: int) (s: S) : int =
             | SpillLoad(reg, offset) -> jitEmitSpillLoad cfg cur reg offset
             | SpillStore(offset, reg) -> jitEmitSpillStore cfg cur offset reg
             | Seq(a, b) -> work.Push(LowerStatement b); work.Push(LowerStatement a)
+            | CallSym sym -> jitEmit cfg cur (CCallSym sym)
             | CallAddr addr -> jitEmit cfg cur (CCallAddr addr)
             | MovAddrSlot(reg, addr) -> jitEmit cfg cur (CMovAddrSlot(reg, addr))
             | CallLabel label -> jitEmit cfg cur (CCallLabel (jitResolveLabelScoped cfg scopes label))
             | CallLeaf body -> jitEmit cfg cur (cfg.Leaves.Call(cfg.Blocks, body))
             | LeaLabel(reg, label) -> jitEmit cfg cur (CLeaLabel(reg, jitResolveLabelScoped cfg scopes label))
+            | CallExternalSym sym -> jitEmit cfg cur (CCallExternalSym sym)
+            | LeaExternalSym(reg, sym) -> jitEmit cfg cur (CLeaExternalSym(reg, sym))
+            | MovSymAddr(reg, sym) -> jitEmit cfg cur (CMovSymAddr(reg, sym))
+            | SafepointMark id -> jitEmit cfg cur (CSafepointMark id)
             | Ret ->
                 jitTerm cfg cur CRet
                 cur <- jitNewBlock cfg
@@ -8732,6 +8928,10 @@ let private jitFlattenLeaf (cfg: JitCfg) block s =
     | CallLabel label -> jitEmit cfg block (CCallLabel (jitLabel cfg label)); block
     | CallLeaf body -> jitEmit cfg block (cfg.Leaves.Call(cfg.Blocks, body)); block
     | LeaLabel(reg, label) -> jitEmit cfg block (CLeaLabel(reg, jitLabel cfg label)); block
+    | CallExternalSym sym -> jitEmit cfg block (CCallExternalSym sym); block
+    | LeaExternalSym(reg, sym) -> jitEmit cfg block (CLeaExternalSym(reg, sym)); block
+    | MovSymAddr(reg, sym) -> jitEmit cfg block (CMovSymAddr(reg, sym)); block
+    | SafepointMark id -> jitEmit cfg block (CSafepointMark id); block
     | other ->
         CodegenThread.DiagFlattenSFallback <- CodegenThread.DiagFlattenSFallback + 1
         jitLowerS cfg block other
@@ -8819,23 +9019,28 @@ let private jitLoadDirectCallRegisterArgs (ctx: AllocCtx) (cfg: JitCfg) (block: 
     cur
 
 let private jitGcCheckForAllocation (ctx: AllocCtx) (cfg: JitCfg) (block: int) (callerSavedRegs: Reg list) (allocationBytes: int) : int =
-    if gcTrampolineAddr = 0L then
+    if not (hasGcTrampoline ()) then
         block
     else
+        let gcPolicy = GcPolicy.current ()
         System.Threading.Interlocked.Increment(&gcCheckCount) |> ignore
         let lblGcTrig = jitNewBlock cfg
         let lblGcOk = jitNewBlock cfg
         let stackMap = consumeAllocSafepointStackMap ctx "jit-inline-alloc"
         let mutable cur = block
-        cur <- jitFlattenS cfg cur (Instr(Masm.alu Add Machine.W64 Reg.R1 allocPtrReg (Imm(int64 allocationBytes))))
-        cur <- jitFlattenS cfg cur (loadContextField Reg.R2 Context.AllocEnd)
-        jitTerm cfg cur (CJcc(Cond.CLess(Reg.R1, Reg.R2), lblGcOk, lblGcTrig))
+        if gcPolicy.StressCollect then
+            jitTerm cfg cur (CJmp lblGcTrig)
+        else
+            cur <- jitFlattenS cfg cur (Instr(Masm.alu Add Machine.W64 Reg.R1 allocPtrReg (Imm(int64 allocationBytes))))
+            cur <- jitFlattenS cfg cur (loadContextField Reg.R2 Context.AllocEnd)
+            jitTerm cfg cur (CJcc(Cond.CLess(Reg.R1, Reg.R2), lblGcOk, lblGcTrig))
 
         jitFlattenS cfg lblGcTrig ((Context.syncAllocPtr ())) |> ignore
         jitEmit cfg lblGcTrig (CRaw (Mc.push callerSavedRegs))
         jitFlattenS cfg lblGcTrig (storeRootHomes stackMap) |> ignore
         jitFlattenS cfg lblGcTrig (pushGcBitmapRootFrame stackMap) |> ignore
         jitEmit cfg lblGcTrig (CCallLabel (jitEnsureGcTrampolineHelper cfg))
+        emitJitSafepointMark cfg lblGcTrig stackMap
         jitFlattenS cfg lblGcTrig (popGcBitmapRootFrame stackMap) |> ignore
         jitEmit cfg lblGcTrig (CRaw (Mc.pop callerSavedRegs))
         jitFlattenS cfg lblGcTrig (reloadRootHomes stackMap) |> ignore
@@ -8852,7 +9057,7 @@ let private jitGcCheckForAllocation (ctx: AllocCtx) (cfg: JitCfg) (block: int) (
             let mutable full = lblGcFull
             full <- jitFlattenS cfg full (Instr(Mc.alignSp ()))
             full <- jitFlattenS cfg full (Instr(pushWords [ Imm 2L; Imm 2L ]))
-            full <- jitFlattenS cfg full (CallAddr heapExhaustedAddr)
+            full <- jitFlattenS cfg full (emitHeapExhaustedCall ())
             jitTerm cfg full (CJmp lblGcOk)
         else
             jitTerm cfg lblGcTrig (CJmp lblGcOk)
@@ -9192,20 +9397,25 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             setKnownAllocPtr ctx vr true
             setKnownFreshHeapRef ctx vr false
             // GC pre-check — direct block emission
-            if gcTrampolineAddr <> 0L then
+            if hasGcTrampoline () then
+                let gcPolicy = GcPolicy.current ()
                 System.Threading.Interlocked.Increment(&gcCheckCount) |> ignore
                 let lblGcTrig = jitNewBlock cfg
                 let lblGcOk = jitNewBlock cfg
                 let stackMap = consumeAllocSafepointStackMap ctx "let-alloc-ptr"
                 let callerSaved = callerSavedRegsForAllocSlowPath ctx vr body
-                block <- jitFlattenS cfg block (loadContextField Reg.R1 Context.AllocEnd)  // AllocEnd
-                jitTerm cfg block (CJcc(Cond.CLess(allocPtrReg, Reg.R1), lblGcOk, lblGcTrig))
+                if gcPolicy.StressCollect then
+                    jitTerm cfg block (CJmp lblGcTrig)
+                else
+                    block <- jitFlattenS cfg block (loadContextField Reg.R1 Context.AllocEnd)  // AllocEnd
+                    jitTerm cfg block (CJcc(Cond.CLess(allocPtrReg, Reg.R1), lblGcOk, lblGcTrig))
                 // Trig: save, GC call, restore
                 jitFlattenS cfg lblGcTrig ((Context.syncAllocPtr ())) |> ignore
                 jitEmit cfg lblGcTrig (CRaw (Mc.push callerSaved))
                 jitFlattenS cfg lblGcTrig (storeRootHomes stackMap) |> ignore
                 jitFlattenS cfg lblGcTrig (pushGcBitmapRootFrame stackMap) |> ignore
                 jitEmit cfg lblGcTrig (CCallLabel (jitEnsureGcTrampolineHelper cfg))
+                emitJitSafepointMark cfg lblGcTrig stackMap
                 jitFlattenS cfg lblGcTrig (popGcBitmapRootFrame stackMap) |> ignore
                 jitEmit cfg lblGcTrig (CRaw (Mc.pop callerSaved))
                 jitFlattenS cfg lblGcTrig (reloadRootHomes stackMap) |> ignore
@@ -9336,6 +9546,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                     jitEmit cfg block (CRaw (Mc.st64 Reg.SP (8 * i) Reg.R1))
             let funcIdx = jitLabel cfg funcName
             jitEmit cfg block (CCallLabel funcIdx)
+            emitJitCallSafepointMark ctx cfg block maySafepoint callRootFrame
             if reserve > 0 then jitEmit cfg block (CRaw (Mc.adjustSp reserve))
             jitEmit cfg block (CRaw (Mc.pop allocatedCallerSaved))
             callRootFrame |> Option.iter (fun map ->
@@ -9371,6 +9582,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             // the vreg backing `addr`.  Keep using the already validated target
             // in RAX instead of reloading it from a possibly clobbered home.
             jitEmit cfg okCallLbl (CRaw (Mc.callReg Reg.R0))
+            emitJitCallSafepointMark ctx cfg okCallLbl true callRootFrame
             jitTerm cfg okCallLbl (CJmp contLbl)
             block <- contLbl
             jitEmit cfg block (CRaw (Mc.adjustSp reserve))
@@ -9423,6 +9635,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitEmit cfg block (CRaw (Mc.st64 Reg.SP 0 Reg.R0))
             let funcIdx = jitLabel cfg funcName
             jitEmit cfg block (CCallLabel funcIdx)
+            emitJitCallSafepointMark ctx cfg block (directCallMaySafepoint ctx funcName) callRootFrame
             jitEmit cfg block (CRaw (Mc.adjustSp reserve))
             jitEmit cfg block (CRaw (Mc.pop allocatedCallerSaved))
             callRootFrame |> Option.iter (fun map ->
@@ -9463,6 +9676,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             // the vreg backing `addr`.  Keep using the already validated target
             // in RCX instead of reloading it from a possibly clobbered home.
             jitEmit cfg okCallLbl (CRaw (Mc.callReg Reg.R1))
+            emitJitCallSafepointMark ctx cfg okCallLbl true callRootFrame
             jitTerm cfg okCallLbl (CJmp contLbl)
             block <- contLbl
             jitEmit cfg block (CRaw (Mc.adjustSp reserve))
@@ -9887,11 +10101,14 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         let tAllocRoots = markFunc ()
         let jsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins labelLiveIns (freeOfCache labelLiveIns labelLiveInsFreeVRegs) func.Body
         let tCallRoots = markFunc ()
+        let zeroDeadRefSlots = (GcPolicy.current ()).ZeroDeadRefSlots
         let ctx = {
             FreeRegs = allocatableRegs
             FreeStackSlots = []
+            FreeRootStackSlots = []
             SpillColors = None
             LocalRaEnabled = localRaEnabled()
+            ZeroDeadRefSlots = zeroDeadRefSlots
             DirectCompareBranchEnabled = directCompareBranchEnabled()
             DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
             DirectPrimBranchEnabled = directPrimBranch
@@ -9978,6 +10195,9 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             eprintfn "  flattenS calls=%d fallbacks=%d" (CodegenThread.DiagFlattenSCalls-flatBefore) (CodegenThread.DiagFlattenSFallback-flatFallBefore)
         // Step 3: compute frame size
         let frameSize = computeFrameSize ctx initialStackOffset
+        match CodegenThread.AotState with
+        | Some aot -> aot.FuncFrameSizes.[func.Name] <- frameSize
+        | None -> ()
         reportSpillColors codegenPhaseTrace func.Name ctx frameSize
         reportNativeFrame frameObserver frameSize false
         match vregMapFuncSetting () with
@@ -10043,11 +10263,14 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     let mainLabelLiveIns = labelLiveInsForEdges true prog.Main
     let mainLabelLiveInsFreeVRegs = functionFreeVRegs mainLabelLiveIns prog.Main
     let struct (bindCounts, nonRefs) = bindingFacts mainLabelLiveIns.Registers [] prog.Main
+    let zeroDeadRefSlots = (GcPolicy.current ()).ZeroDeadRefSlots
     let mainCtx = {
         FreeRegs = allocatableRegs
         FreeStackSlots = []
+        FreeRootStackSlots = []
         SpillColors = None
         LocalRaEnabled = localRaEnabled()
+        ZeroDeadRefSlots = zeroDeadRefSlots
         DirectCompareBranchEnabled = directCompareBranchEnabled()
         DirectCompareBranchW32Enabled = directCompareBranchW32Enabled()
         DirectPrimBranchEnabled = directPrimBranch
@@ -10098,6 +10321,9 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     CodegenThread.CurrentCompileFuncName <- ""
     let tMainCompile = swMain.ElapsedMilliseconds
     let mainFrameSize = computeFrameSize mainCtx mainInitialStackOffset + mainSaveAlignPad ()
+    match CodegenThread.AotState with
+    | Some aot -> aot.FuncFrameSizes.["<main>"] <- mainFrameSize
+    | None -> ()
     reportSpillColors codegenPhaseTrace "<main>" mainCtx mainFrameSize
     reportNativeFrame frameObserver mainFrameSize true
     match vregMapFuncSetting () with
@@ -10161,3 +10387,145 @@ let compileProgramToBytesWithSitesAndFrameSizes (backend: IBackend) (builtins: B
 
 let compileProgramToBytesWithSites (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] * Js.Asm.Masm.ExternalSite list * Map<string, int> =
     compileProgramToBytesWithSitesAndFrameSizes backend builtins prog jsCallConvention ValueNone
+
+let private collectDirectRefs (expr: Expr) : string list =
+    let refs = ResizeArray<string>()
+    let seen = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+    let work = System.Collections.Generic.Stack<Expr>()
+    work.Push expr
+    let addRef name =
+        if seen.Add name then refs.Add name
+    while work.Count > 0 do
+        let node = work.Pop()
+        match node with
+        | Call(_, target, _, _)
+        | JsCall(_, target, _, _, _)
+        | LetFuncAddr(_, target, _) ->
+            addRef target
+        | _ -> ()
+        iterExprSteps work.Push node
+    List.ofSeq refs
+
+/// Remove functions not transitively reachable from `<main>` or `exportedSymbols`.
+let pruneUnreachableFunctions (prog: Program) (exportedSymbols: Set<string>) : Program =
+    let funcMap = System.Collections.Generic.Dictionary<string, FunDef>(System.StringComparer.Ordinal)
+    for f in prog.Functions do
+        funcMap.[f.Name] <- f
+    let reachable = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+    let queue = System.Collections.Generic.Queue<string>()
+    for r in collectDirectRefs prog.Main do
+        if reachable.Add r then queue.Enqueue r
+    for sym in exportedSymbols do
+        if reachable.Add sym then queue.Enqueue sym
+    while queue.Count > 0 do
+        let fn = queue.Dequeue()
+        match funcMap.TryGetValue fn with
+        | true, f ->
+            for dep in collectDirectRefs f.Body do
+                if reachable.Add dep then queue.Enqueue dep
+        | false, _ -> ()
+    { prog with Functions = prog.Functions |> List.filter (fun f -> reachable.Contains f.Name) }
+
+/// Compile a LowIR program to a relocatable AOT module (`Text`, `Symbols`,
+/// symbolic `Relocations`, and static sorted `GcTable`) under `options`.
+let compileProgramToAotModule
+    (builtins: BuiltinRegistry)
+    (prog: Program)
+    (jsCallConvention: bool)
+    (options: AotCompileOptions)
+    : Js.Asm.AotObject.AotModule =
+    let target = { options.Target with Link = AotSymbolic }
+    let prog =
+        if options.DropUnreachableFunctions then
+            pruneUnreachableFunctions prog options.ExportedSymbols
+        else
+            prog
+    CompileTarget.withTarget target (fun () ->
+        let backend = Js.Asm.Backend.current ()
+        let aotState : AotEmitState =
+            { Options = options
+              NextSafepointId = 0
+              Safepoints = System.Collections.Generic.List<AotSafepointEntry>()
+              FuncFrameSizes = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal) }
+        let saved = CodegenThread.AotState
+        CodegenThread.AotState <- Some aotState
+        try
+            let cfunc : Js.Asm.StructuredAsm.CFunc = compileProgramToCfg builtins prog jsCallConvention ValueNone
+            let code, _sites, relocs, labelOffsets, safepointPcOffsets =
+                Js.Asm.StructuredAsm.emitWithRelocations backend cfunc
+
+            let rootNames =
+                seq {
+                    yield "<main>"
+                    for f in prog.Functions do
+                        yield f.Name
+                    if Map.containsKey jitGcTrampolineHelperLabel labelOffsets then
+                        yield jitGcTrampolineHelperLabel
+                }
+                |> Seq.distinct
+                |> Seq.choose (fun name ->
+                    match Map.tryFind name labelOffsets with
+                    | Some off when off >= 0 -> Some (name, off)
+                    | _ -> None)
+                |> Seq.sortBy snd
+                |> Seq.toArray
+
+            let spsByFunc = System.Collections.Generic.Dictionary<string, ResizeArray<Js.Asm.AotObject.SafepointRecord>>(System.StringComparer.Ordinal)
+            for sp in aotState.Safepoints do
+                match Map.tryFind sp.Id safepointPcOffsets with
+                | Some pcOff ->
+                    let frameSize =
+                        match aotState.FuncFrameSizes.TryGetValue sp.FuncName with
+                        | true, fs -> fs
+                        | false, _ -> 0
+                    let list =
+                        match spsByFunc.TryGetValue sp.FuncName with
+                        | true, l -> l
+                        | false, _ ->
+                            let l = ResizeArray<Js.Asm.AotObject.SafepointRecord>()
+                            spsByFunc.[sp.FuncName] <- l
+                            l
+                    list.Add(
+                        { CodeOffset = pcOff
+                          FrameSize = frameSize
+                          BaseOffset = sp.Map.BaseOffset
+                          SlotCount = sp.Map.SlotCount
+                          BitmapWords = Array.copy sp.Map.BitmapWords
+                          ArgsArea = sp.Map.ArgsArea } : Js.Asm.AotObject.SafepointRecord)
+                | None -> ()
+
+            let symbols = Array.zeroCreate<Js.Asm.AotObject.SymbolDef> rootNames.Length
+            let gcEntries = ResizeArray<Js.Asm.AotObject.FuncGcTableEntry>(rootNames.Length)
+            for i = 0 to rootNames.Length - 1 do
+                let name, startOff = rootNames.[i]
+                let endOff = if i + 1 < rootNames.Length then snd rootNames.[i + 1] else code.Length
+                let size = max 0 (endOff - startOff)
+                symbols.[i] <-
+                    { Name = name
+                      Section = ".text"
+                      Offset = startOff
+                      Size = size
+                      IsExported = (name = "<main>" || options.ExportedSymbols.Contains name) }
+                let frameSize =
+                    match aotState.FuncFrameSizes.TryGetValue name with
+                    | true, fs -> fs
+                    | false, _ -> 0
+                let sps =
+                    match spsByFunc.TryGetValue name with
+                    | true, l -> l.ToArray() |> Array.sortBy (fun s -> s.CodeOffset)
+                    | false, _ -> [||]
+                gcEntries.Add(
+                    { Name = name
+                      CodeOffset = startOff
+                      CodeSize = size
+                      FrameSize = frameSize
+                      Safepoints = sps })
+
+            { Arch = target.Arch
+              Text = code
+              Rodata = [||]
+              Symbols = symbols
+              Relocations = Array.ofList relocs
+              GcTable = gcEntries.ToArray() }
+        finally
+            CodegenThread.AotState <- saved)
