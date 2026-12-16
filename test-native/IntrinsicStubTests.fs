@@ -54,6 +54,11 @@ let private source =
           "    let patternByte () : byte = 0uy"
           "    [<CompilerIntrinsic(\"test_pattern\")>]"
           "    let patternU32 () : uint32 = 0u"
+          "    // 32-bit arguments reach the builtin as the 64-bit value of their declared type."
+          "    [<CompilerIntrinsic(\"test_mul_add\")>]"
+          "    let mulAddI (a: int) (b: int) (c: int) : int64 = 0L"
+          "    [<CompilerIntrinsic(\"test_mul_add\")>]"
+          "    let mulAddU (a: uint32) (b: uint32) (c: uint32) : int64 = 0L"
           "    [<CompilerIntrinsic(\"test_sink\")>]"
           "    let sink (x: int64) : unit = ()"
           "    let twice f (x: int64) : int64 = f (f x)"
@@ -61,7 +66,10 @@ let private source =
           "        sink x"
           "        let p = pattern ()"
           "        let viaValue = twice (fun v -> mulAdd v 2L 1L) x"
-          "        mulAdd x 3L 4L + int64 p + int64 (patternByte ()) + int64 (patternU32 ()) + viaValue"
+          "        // Wraps through Int32.MinValue at run time (x >>> 62 = 0), so it cannot be folded."
+          "        let k = int (x >>> 62) + 0x7FFFFFFF + 9"
+          "        let widened = if mulAddI k 1 0 = -2147483640L && mulAddU (uint32 k) 1u 0u = 2147483656L then 0L else 1000000L"
+          "        mulAdd x 3L 4L + int64 p + int64 (patternByte ()) + int64 (patternU32 ()) + viaValue + widened"
           "" ]
 
 let runAll () : int =

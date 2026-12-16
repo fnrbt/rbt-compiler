@@ -800,3 +800,18 @@ runtime builtins module and the kernel stubs (roots `<main>`, the function table
 leaves nothing undefined.
 
 test-native: ALL 19 GROUPS PASSED (299 PASS lines).
+
+## 27. Intrinsic stub arguments are passed as the 64-bit value of their declared type
+
+**What.** `lowerIntrinsicCall` (change 4) widens each argument with `coerceIntExpr W64`: a 32-bit `int` is
+sign-extended, a `uint32` zero-extended (narrower integers are already canonical). Before this, arguments went
+"in their own representation", and the register of a 32-bit int may hold anything above bit 31.
+
+**Why.** It was a real bug. In `ptrRead32Off base o` with `o` computed by int arithmetic that wraps through
+`Int32.MinValue` and cannot be folded, the offset register kept the carry. The address was then 4 GiB off, and the
+OS prelude probe (change 28) segfaulted. Constant-folded ints hid it. Every machine-x64 and crypto-x64 builtin wants the
+canonical value or only the low bits (RB2 checked): `_off`/`_idx` offsets, indexes and scales, VMCS field encodings,
+the invept type, port numbers and crypto lengths. Behaviour changes only for int arguments of intrinsic stubs.
+
+**Checked.** IntrinsicStubTests gains a case: a wrapped, non-folded `int` and its `uint32` passed to a raw
+multiply-add builtin must arrive as -2147483640 and 2147483656. test-native: ALL 17 GROUPS PASSED.

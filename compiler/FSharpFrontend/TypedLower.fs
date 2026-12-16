@@ -5304,8 +5304,10 @@ and private tryDocumentWorldNative (mfv: FSharpMemberOrFunctionOrValue) : string
     | _ -> None
 
 /// A call of an intrinsic stub (see `tryIntrinsicBuiltin`). The stub's declared F# types are the
-/// contract: arguments are passed in their own representation (no widening here; the source
-/// converts explicitly), unit arguments are dropped, and the builtin's raw 64-bit result is
+/// contract: each argument is passed as the 64-bit value of its declared type (a 32-bit `int` is
+/// sign-extended, a `uint32` zero-extended: a 32-bit value's register may hold anything above bit
+/// 31, and a builtin that adds an `int` offset to an address uses all 64 bits), unit arguments are
+/// dropped, and the builtin's raw 64-bit result is
 /// brought into the representation of the declared result type (a 32-bit `int` result is
 /// sign-extended from its low 32 bits, a `byte` one masked, ...). A unit result is discarded.
 and private lowerIntrinsicCall env (e: FSharpExpr) (builtin: string) (args: FSharpExpr list) : Lowering<HL.Expr> =
@@ -5318,7 +5320,7 @@ and private lowerIntrinsicCall env (e: FSharpExpr) (builtin: string) (args: FSha
             args
             |> List.filter (fun a -> not (isUnitExpr a))
             |> Lowering.mapList (valueOf env)
-        let call = HL.semanticBuiltin domain builtin (values |> List.map _.Expr)
+        let call = HL.semanticBuiltin domain builtin (values |> List.map (fun v -> coerceIntExpr W64 v.Expr v.Shape))
         if isUnitType e.Type then
             return HL.Seq(call, unitLit)
         else
