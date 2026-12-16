@@ -943,3 +943,29 @@ pre-rebase head plus f4c09c08.
 f4c09c08 does not affect this branch. The AOT front door and rbtc pass source files directly
 (`TypedLower.setSourcePaths`) and declare no input projects, so `ProjectResolve` (prefix sniffing,
 package harvest, `package:<id>`) is never consulted. No `package:<id>` opt-in is needed.
+
+## 42. Typed front end: heap-entry roots, per-root slot sets, hidden slot-set arguments (branch fsc-os-w7b)
+
+RC.md 9.3. Option `TypedLower.heapEntryCheck` ("off" by default; the AOT front door takes
+`Options.HeapEntryCheck`, default "report" until the OS marks its roots, "error" from S2).
+- A HEAP-ENTRY PARAMETER is a function-typed parameter carrying an attribute named in
+  `heapEntryAttributeNames` (default `HeapEntryAttribute`, the OS's `RcAttrs`), or any
+  function-typed parameter of a function in `heapEntryFunctions` (`Options.HeapEntryFunctions`).
+  A function passing its own parameter on to one makes that parameter one too.
+- Each call site passing anything else is a ROOT. Its reach is the module values the closure names,
+  closed over the functions it calls and function-typed values. A reached module-level heap value
+  that is mutable (`let mutable` non-scalar, an array, a record with a mutable field, a BCL
+  collection) without `[<PerProc>]`/`[<Immutable>]` (settable name sets) is a violation; "error"
+  fails the compile naming the binding and the root site.
+- `TypedLower.lastHeapEntryRoots ()` / `AotFrontDoor.Lowered.Roots`: per root, the site, the
+  module-record slots it reaches (static scalars excluded) and the violations. `compileLowered`
+  emits each slot set in `.rodata` as `__rbt_slots$i`: `u64 wordCount; u64 bits[wordCount]`, bit j
+  = module-record field j (the format RB3's `rt_copy_graph root dst moduleRec slotSet` reads).
+- HIDDEN SLOT-SET ARGUMENTS: every heap-entry parameter adds a hidden trailing parameter; a root
+  call passes `&__rbt_slots$i`, a pass-through forwards its own, and inside the API
+  `[<CompilerIntrinsic("heap_entry_slots")>] f` reads it (0 when the analysis is off = copy all).
+  A heap-entry function used as a first-class value is an error.
+- test-native `HeapEntryRootsTests` (attributes declared in a module `RcAttrs`): root found through a
+  pass-through, slot set = exactly the reached heap values, the .rodata bitmap, the relocation at the
+  call, JIT `heap_entry_slots` returns the resolved address, error for an unmarked mutable array,
+  `HeapEntryFunctions` by name.

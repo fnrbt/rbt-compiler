@@ -34,6 +34,7 @@ let main _ =
           "CryptoPackTests", TestNative.CryptoPackTests.runAll
           "FrontendLanguageTests", TestNative.FrontendLanguageTests.runAll
           "StaticScalarGlobalsTests", TestNative.StaticScalarGlobalsTests.runAll
+          "HeapEntryRootsTests", TestNative.HeapEntryRootsTests.runAll
           "NativeBuiltinsTests", TestNative.NativeBuiltinsTests.runAll
           "NativeHostTests", TestNative.NativeHostTests.runAll
           "OsPreludeProbeTests", TestNative.OsPreludeProbeTests.runAll ]

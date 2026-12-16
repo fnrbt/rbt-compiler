@@ -1123,6 +1123,52 @@ type StaticsLayout =
         b
 
 let mutable private lastStatics : StaticsLayout = { Slots = [] }
+
+/// HEAP-ENTRY ROOTS (option, off by default). A heap-entry root is a closure that starts running
+/// on another heap (a spawned process, another CPU): it is passed to a HEAP-ENTRY PARAMETER, a
+/// function-typed parameter carrying `[<HeapEntry>]` (any attribute of that name) or any
+/// function-typed parameter of a function named in `heapEntryFunctions`. A function that passes
+/// its own parameter on to a heap-entry parameter makes that parameter one too, so only the
+/// innermost API needs marking. For each root (each call site whose argument is not such a
+/// pass-through), the module values the closure can reach - through the functions it calls,
+/// transitively - are computed. Such a heap cannot see another heap's objects, so a reached
+/// module-level heap value that is MUTABLE (`let mutable` of a non-scalar, an array, a record
+/// with a mutable field) is an error unless the binding carries `[<PerProc>]` (each heap gets its
+/// own copy) or `[<Immutable>]` (filled by its initialiser, never written after). Each root's
+/// module-record slot set (`HeapEntryRoot.Slots`) is what the runtime copies into the new heap.
+let mutable heapEntryFunctions : Set<string> = Set.empty
+/// Short type names (`CompiledName`) of the attributes the analysis recognises; settable, so a
+/// host can use its own (the fsc OS declares these in `RcAttrs`).
+let mutable heapEntryAttributeNames : Set<string> = Set.ofList [ "HeapEntryAttribute" ]
+let mutable perProcAttributeNames : Set<string> = Set.ofList [ "PerProcAttribute" ]
+let mutable immutableAttributeNames : Set<string> = Set.ofList [ "ImmutableAttribute" ]
+/// "off" (default), "report" (record roots and violations), or "error" (a violation fails).
+let mutable heapEntryCheck = "off"
+
+/// One heap-entry root of the last `buildEntryMain`: where it is, the module-record slots it
+/// reaches, and the violations (mutable module heap values reached without an attribute).
+type HeapEntryRoot = { Site: string; Owner: string; Slots: int list; Violations: string list }
+
+let mutable private lastRoots : HeapEntryRoot list = []
+
+/// Store the module record in the context root `EmbedderModuleRoot` when it is built, in the
+/// non-persistent mode too (off by default; the AOT front door turns it on: the runtime's
+/// `rt_copy_graph` reads the record from there).
+let mutable publishModuleRecord = false
+
+/// Symbol of root i's slot set (the AOT front door emits it).
+let mutable slotSetSymbol : int -> string = sprintf "__rbt_slots$%d"
+/// HIDDEN SLOT-SET ARGUMENTS. Every heap-entry parameter of a function gets a hidden extra
+/// parameter after the declared ones: the address of the slot set of the root passed to it. A
+/// root call site passes `slotSetSymbol i`; a pass-through call forwards its own hidden value;
+/// `[<CompilerIntrinsic("heap_entry_slots")>] f` reads it inside the API (0 = copy everything).
+let private heapEntryHidden = Dictionary<TopKey, int list>(HashIdentity.Structural)
+let private rootSiteIndex = Dictionary<string, int>()
+let private hiddenOfParam = Dictionary<FSharpMemberOrFunctionOrValue, Ident.Ident>(HashIdentity.Structural)
+let private siteKey (callee: FSharpMemberOrFunctionOrValue) (i: int) (a: FSharpExpr) =
+    let r = a.Range
+    sprintf "%s|%d|%d|%d|%d|%s|%d" r.FileName r.StartLine r.StartColumn r.EndLine r.EndColumn callee.FullName i
+let lastHeapEntryRoots () = lastRoots
 let lastStaticsLayout () = lastStatics
 
 /// `TopValues` slots at or above this are static scalars: (slot - base) is the index in the area.
@@ -4939,6 +4985,26 @@ and private corpusCallArgs env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
                 remaining <- remaining.Tail
                 lower env arg)
 
+/// The hidden slot-set argument for heap-entry parameter `index` of `callee` (see HIDDEN SLOT-SET
+/// ARGUMENTS): forwarded from the caller's own heap-entry parameter, the root's slot set, or 0.
+and private hiddenSlotArg (callee: FSharpMemberOrFunctionOrValue) (declared: FSharpMemberOrFunctionOrValue list) (args: FSharpExpr list) (index: int) : HL.Expr =
+    let aligned =
+        if declared.Length = args.Length then List.tryItem index args
+        else
+            // unit parameters may have no argument (see corpusCallArgs)
+            let realArgs = args |> List.filter (isUnitExpr >> not)
+            let pos = declared |> List.take (min index declared.Length) |> List.filter (fun p -> not (isUnitType p.FullType)) |> List.length
+            List.tryItem pos realArgs
+    match aligned with
+    | Some a ->
+        match stripWrappers a with
+        | Value p when hiddenOfParam.ContainsKey p -> HL.Var hiddenOfParam[p]
+        | _ ->
+            match rootSiteIndex.TryGetValue(siteKey callee index a) with
+            | true, i -> HL.Intrinsic(SymbolAddress(slotSetSymbol i), [])
+            | _ -> HL.Lit(HL.LInt 0L)
+    | None -> HL.Lit(HL.LInt 0L)
+
 /// Lower a recognised `for loopVar in source do body`. The source's EXACT shape decides the
 /// iteration - cons-walk for a list, indexed load for an array/ResizeArray, char scan for a
 /// string - reusing the same SHARED emitters the legacy `lowerForEach` uses, so the two
@@ -6420,6 +6486,12 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
         | Some lowered -> return lowered.Expr
         | None ->
           match tryIntrinsicBuiltin mfv with
+          | Some "heap_entry_slots" ->
+                match args |> List.map stripWrappers with
+                | [ Value p ] when hiddenOfParam.ContainsKey p -> return HL.Var hiddenOfParam[p]
+                | _ ->
+                    return failwithf "typed-lower: %s(%d): heap_entry_slots takes a heap-entry parameter of the enclosing function"
+                        e.Range.FileName e.Range.StartLine
           | Some builtin -> return! lowerIntrinsicCall env e builtin (Option.toList objOpt @ args)
           | None ->
             match tryUnicodeUcdBuiltin mfv with
@@ -6463,6 +6535,10 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
                             let id = specializationIdent env e mfv typeArgs
                             let ps, _ = env.TopFunctions[topKey mfv]
                             let! callArgs = corpusCallArgs env e mfv (List.concat ps) (Option.toList objOpt @ args)
+                            let callArgs =
+                                match heapEntryHidden.TryGetValue(topKey mfv) with
+                                | true, idx -> callArgs @ (idx |> List.map (hiddenSlotArg mfv (List.concat ps) (Option.toList objOpt @ args)))
+                                | _ -> callArgs
                             return HL.PlainClosureCall(HL.Var id, callArgs)
                         | _ ->
                             let entity =
@@ -9597,6 +9673,130 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         HashSet<TopKey>(staticValues |> Seq.filter (fun (_, _, body) -> (staticInitial body).IsSome) |> Seq.map (fun (mfv, _, _) -> topKey mfv), HashIdentity.Structural)
     liveValues |> List.iteri (fun i (mfv, _, _) -> env.TopValues[topKey mfv] <- i)
 
+    // HEAP-ENTRY ROOTS (see `heapEntryCheck`).
+    if heapEntryCheck <> "off" then
+        let attrNamed (names: Set<string>) (attrs: seq<FSharpAttribute>) =
+            attrs |> Seq.exists (fun a -> names.Contains(try a.AttributeType.CompiledName with _ -> ""))
+        let isFnType (t: FSharpType) = try t.StripAbbreviations().IsFunctionType with _ -> false
+        let paramsOf (mfv: FSharpMemberOrFunctionOrValue, ps: FSharpMemberOrFunctionOrValue list list, _) = ps |> List.collect id
+        // heap-entry parameter indices (flattened curried parameters) per function
+        let entryParams = Dictionary<TopKey, HashSet<int>>(HashIdentity.Structural)
+        let mark (k: TopKey) (i: int) =
+            if not (entryParams.ContainsKey k) then entryParams[k] <- HashSet<int>()
+            entryParams[k].Add i
+        for ((mfv, _, _) as b) in functionBindings do
+            let named = heapEntryFunctions.Contains mfv.DisplayName || heapEntryFunctions.Contains mfv.CompiledName
+            let groups = try mfv.CurriedParameterGroups |> Seq.collect id |> Array.ofSeq with _ -> [||]
+            paramsOf b |> List.iteri (fun i p ->
+                let attributed = i < groups.Length && attrNamed heapEntryAttributeNames groups[i].Attributes
+                if isFnType p.FullType && (named || attributed) then mark (topKey mfv) i |> ignore)
+        // the calls in `body` that pass something to a heap-entry parameter
+        let entryCalls (body: FSharpExpr) =
+            let found = ResizeArray<FSharpMemberOrFunctionOrValue * int * FSharpExpr>()
+            tryPickExpr id (fun e ->
+                match e with
+                | Call(_, m, _, _, args) ->
+                    match entryParams.TryGetValue(topKey m) with
+                    | true, idx -> args |> List.iteri (fun i a -> if idx.Contains i then found.Add(m, i, a))
+                    | _ -> ()
+                    None
+                | _ -> None) body |> ignore
+            found
+        // pass-through: a function handing its own parameter to a heap-entry parameter
+        let mutable grew = true
+        while grew do
+            grew <- false
+            for ((mfv, _, body) as b) in functionBindings do
+                let ps = paramsOf b
+                for (_, _, a) in entryCalls body do
+                    match stripWrappers a with
+                    | Value v ->
+                        match ps |> List.tryFindIndex (fun p -> p = v) with
+                        | Some i -> if mark (topKey mfv) i then grew <- true
+                        | None -> ()
+                    | _ -> ()
+        let isParam (owner: FSharpMemberOrFunctionOrValue list) (a: FSharpExpr) =
+            match stripWrappers a with
+            | Value v -> owner |> List.contains v
+            | _ -> false
+        // what a root runs: the tops its expression names, closed over function bodies and
+        // function-typed values (their lambdas run too)
+        let reachFrom (start: seq<TopKey>) =
+            let seen = HashSet<TopKey>(HashIdentity.Structural)
+            let work = Stack<TopKey>(start)
+            while work.Count <> 0 do
+                let k = work.Pop()
+                if seen.Add k then
+                    let follow =
+                        env.TopFunctions.ContainsKey k
+                        || (match valueByKey.TryGetValue k with
+                            | true, (v, _, _) -> isFnType v.FullType
+                            | _ -> false)
+                    if follow then
+                        match deps.TryGetValue k with
+                        | true, ds -> for d in ds do work.Push d
+                        | _ -> ()
+            seen
+        let isMutableHeapValue (mfv: FSharpMemberOrFunctionOrValue) =
+            let t = mfv.FullType.StripAbbreviations()
+            let shape = shapeOfFSharpType mfv.FullType
+            if isRawScalarShape shape || isFnType t && not mfv.IsMutable then false
+            elif mfv.IsMutable then true
+            elif t.HasTypeDefinition then
+                let e = t.TypeDefinition
+                e.IsArrayType
+                || (e.IsFSharpRecord && (e.FSharpFields |> Seq.exists (fun f -> f.IsMutable)))
+                || (try e.FullName.StartsWith "System.Collections.Generic." with _ -> false)
+            else false
+        let roots = ResizeArray<HeapEntryRoot>()
+        let fileNames = results.AssemblyContents.ImplementationFiles |> Seq.map (fun f -> f.FileName) |> Array.ofSeq
+        let scan (ownerName: string) (ownerParams: FSharpMemberOrFunctionOrValue list) (body: FSharpExpr) =
+            for (callee, argIndex, a) in entryCalls body do
+                if not (isParam ownerParams a) then
+                    let reach = reachFrom (referencedTops topSymbols a)
+                    let r = a.Range
+                    let site = sprintf "%s:%d (%s, argument of %s)" (IO.Path.GetFileName r.FileName) r.StartLine ownerName callee.DisplayName
+                    let reachedValues = reach |> Seq.filter valueByKey.ContainsKey |> Seq.map (fun k -> valueByKey[k]) |> List.ofSeq
+                    let violations =
+                        reachedValues
+                        |> List.filter (fun (v, _, _) ->
+                            isMutableHeapValue v && not (attrNamed perProcAttributeNames v.Attributes) && not (attrNamed immutableAttributeNames v.Attributes))
+                        |> List.map (fun (v, _, _) ->
+                            let d = v.DeclarationLocation
+                            sprintf "%s (%s:%d)" v.FullName (IO.Path.GetFileName d.FileName) d.StartLine)
+                    let slots =
+                        reachedValues
+                        |> List.choose (fun (v, _, _) ->
+                            match env.TopValues.TryGetValue(topKey v) with
+                            | true, slot when slot >= 0 && not (isStaticSlot slot) -> Some slot
+                            | _ -> None)
+                        |> List.sort
+                    rootSiteIndex[siteKey callee argIndex a] <- roots.Count
+                    roots.Add { Site = site; Owner = ownerName; Slots = slots; Violations = violations }
+        for ((mfv, _, body) as b) in tops do scan mfv.DisplayName (paramsOf b) body
+        for (fileIndex, item) in initOrder do
+            match item with
+            | InitDo e -> scan (sprintf "do in %s" (IO.Path.GetFileName fileNames[fileIndex])) [] e
+            | _ -> ()
+        lastRoots <- List.ofSeq roots
+        for KeyValue(k, idx) in entryParams do heapEntryHidden[k] <- List.sort (List.ofSeq idx)
+        // A heap-entry API takes hidden arguments, so it can only be called, never passed as a value.
+        for (mfv, _, body) in tops do
+            tryPickExpr id (fun e ->
+                match e with
+                | Value v when entryParams.ContainsKey(topKey v) ->
+                    failwithf "typed-lower: %s(%d): heap-entry function %s is used as a value; only direct calls can pass its hidden slot-set argument"
+                        e.Range.FileName e.Range.StartLine v.DisplayName
+                | _ -> None) body |> ignore
+        if heapEntryCheck = "error" then
+            let bad = roots |> Seq.filter (fun r -> not r.Violations.IsEmpty) |> List.ofSeq
+            if not bad.IsEmpty then
+                let lines =
+                    bad |> List.collect (fun r ->
+                        r.Violations |> List.map (fun v ->
+                            sprintf "  heap-entry root %s reaches mutable module value %s: mark it [<PerProc>] or [<Immutable>], or keep it in raw memory" r.Site v))
+                failwithf "typed-lower: %d heap-entry root violation(s):\n%s" lines.Length (String.concat "\n" (List.truncate 50 lines))
+
     // The values are lowered under the empty instantiation (they are monomorphic by
     // construction). Lowering them may reach generic functions, which queues specializations.
     // Lower one body. If the pass finds a mutable local captured by a closure value, the local
@@ -9665,6 +9865,16 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
             else
                 env.This <- None
                 paramIds
+        // HIDDEN SLOT-SET ARGUMENTS: one extra parameter per heap-entry parameter, last.
+        let paramIds =
+            match heapEntryHidden.TryGetValue(topKey spec.Mfv) with
+            | true, idx ->
+                let flat = spec.Params |> List.collect id
+                paramIds @ (idx |> List.map (fun i ->
+                    let h = freshIdent "heap_entry_slots" |> Ident.withKind ValueKind.Int
+                    hiddenOfParam[flat[i]] <- h
+                    h))
+            | _ -> paramIds
         env.KnownTypes.Clear()
         let flatParams = spec.Params |> List.collect id
         for (i, t) in spec.KnownParams do env.KnownTypes[flatParams[i]] <- t
@@ -9714,10 +9924,18 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     // slot nothing reads the record, and it is not built.
     if slotCount = 0 && not persistentModule then HL.LetRec(fns, initialiseThen entryCall) else
     if not persistentModule then
+        // `publishModuleRecord`: the record goes to the context root as soon as it exists, so
+        // the runtime finds it (rt_copy_graph's moduleRec 0) and the collector traces it.
+        let body = HL.LetRec(fns, tableInit (initialiseThen entryCall))
+        let body =
+            if publishModuleRecord then
+                let rootSlot = HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit Js.IR.RuntimeContextLayout.EmbedderModuleRoot ])
+                HL.Seq(HL.Store(W64, rootSlot, HL.Var env.Globals), body)
+            else body
         HL.Let(
             [ env.Globals ],
             fsharpRecordNewNamed "__FSharpModule" (List.replicate slotCount (intLit 0L)) (List.replicate slotCount true),
-            HL.LetRec(fns, tableInit (initialiseThen entryCall)))
+            body)
     else
     // PERSISTENT MODULE STATE. As in .NET, where a module's values live for the process, the
     // module record lives for the WORLD: it is kept in a context root (`EmbedderModuleRoot`, traced
@@ -9811,6 +10029,10 @@ and buildEntryMainWith (persistentModule: bool) (entryName: string) (args: HL.Ex
     nominalTypes.Clear()
     topConstantBodies.Clear()
     lastStatics <- { Slots = [] }
+    lastRoots <- []
+    heapEntryHidden.Clear()
+    rootSiteIndex.Clear()
+    hiddenOfParam.Clear()
     gaps.Clear()
     structural <- newStructuralState ()
     customEqualityCall <- equalityOutsideLowering

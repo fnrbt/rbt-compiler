@@ -38,6 +38,7 @@
     <Compile Include="NativeBuiltinsTests.fs" />
     <Compile Include="NativeHostTests.fs" />
     <Compile Include="StaticScalarGlobalsTests.fs" />
+    <Compile Include="HeapEntryRootsTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

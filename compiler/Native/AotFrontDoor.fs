@@ -24,6 +24,10 @@ module TL = Rbt.Compiler.FSharpFrontend.TypedLower
 [<Literal>]
 let StaticsSymbol = "__rbt_statics"
 
+/// Symbol of heap-entry root `i`'s slot set in .rodata: `u64 wordCount; u64 bits[wordCount]`,
+/// bit j (word j/64, bit j%64) set = module-record field j is copied into the new heap.
+let SlotSetSymbol (i: int) = sprintf "__rbt_slots$%d" i
+
 /// Data symbol of the function table in modules this front door emits.
 [<Literal>]
 let FunctionTableSymbol = "__rbt_functable"
@@ -84,7 +88,15 @@ type Options =
       GcTrampolineSymbol: string
       HeapExhaustedSymbol: string
       /// Heap offset where the runtime places the heap-literal blob (positive, 8-aligned).
-      LiteralAreaOffset: int64 }
+      LiteralAreaOffset: int64
+      /// Functions whose function-typed parameters are heap-entry parameters, besides parameters
+      /// marked `[<HeapEntry>]` (TypedLower HEAP-ENTRY ROOTS).
+      HeapEntryFunctions: string list
+      /// "error": a heap-entry root reaching a mutable module-level heap value without
+      /// `[<PerProc>]`/`[<Immutable>]` fails the compile; "report" (default until the OS marks its
+      /// roots, RC.md 9.3 S2): roots and violations are only
+      /// returned (`Lowered.Roots`); "off".
+      HeapEntryCheck: string }
 
 let defaultOptions sources entry =
     { Sources = sources
@@ -93,7 +105,9 @@ let defaultOptions sources entry =
       Defines = []
       GcTrampolineSymbol = "rt_gc"
       HeapExhaustedSymbol = "rt_oom"
-      LiteralAreaOffset = 8L }
+      LiteralAreaOffset = 8L
+      HeapEntryFunctions = []
+      HeapEntryCheck = "report" }
 
 /// A lowered program: LowIR, the function table (function name per index) and the heap-literal blob.
 type Lowered =
@@ -102,7 +116,9 @@ type Lowered =
       Literals: byte[]
       /// The static scalar area (`StaticsSymbol`): module-level integer scalars, shared by every
       /// heap and CPU, outside every GC (TypedLower STATIC SCALAR GLOBALS).
-      Statics: TL.StaticsLayout }
+      Statics: TL.StaticsLayout
+      /// The heap-entry roots and their module-record slot sets (`SlotSetSymbol i` in .rodata).
+      Roots: TL.HeapEntryRoot list }
 
 /// Install the language packs a freestanding F# program needs (idempotent).
 let installPacks () =
@@ -221,13 +237,22 @@ let lowerSources (opts: Options) : Lowered =
     Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- CompilerDefine :: opts.Defines
     TL.staticScalarGlobals <- true
     TL.staticsSymbol <- StaticsSymbol
+    let savedEntryFns, savedEntryCheck = TL.heapEntryFunctions, TL.heapEntryCheck
+    TL.heapEntryFunctions <- Set.ofList opts.HeapEntryFunctions
+    TL.heapEntryCheck <- opts.HeapEntryCheck
+    let savedPublish = TL.publishModuleRecord
+    TL.publishModuleRecord <- true
     let main =
         try TL.buildEntryMain opts.Entry (opts.EntryArgs |> List.map (fun n -> HL.Lit(HL.LInt n)))
         finally
             Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- savedDefines
             TL.staticScalarGlobals <- savedStatics
             TL.staticsSymbol <- savedStaticsSymbol
+            TL.heapEntryFunctions <- savedEntryFns
+            TL.heapEntryCheck <- savedEntryCheck
+            TL.publishModuleRecord <- savedPublish
     let statics = TL.lastStaticsLayout ()
+    let roots = TL.lastHeapEntryRoots ()
     let pool =
         lazy
             (match stringLiteralEncoder with
@@ -243,7 +268,8 @@ let lowerSources (opts: Options) : Lowered =
     { Program = low
       Table = table
       Literals = if pool.IsValueCreated then pool.Value.Bytes else [||]
-      Statics = statics }
+      Statics = statics
+      Roots = roots }
 
 /// Append the heap-literal blob and its size to `.rodata` (both symbols, even when the blob is empty,
 /// so the runtime links the same way for every program).
@@ -273,6 +299,21 @@ let appendStatics (m: AotModule) (statics: TL.StaticsLayout) : AotModule =
         Data = data
         Symbols = Array.append m.Symbols [| { Name = StaticsSymbol; Section = ".data"; Offset = baseOff; Size = bytes.Length; IsExported = true; Align = 8 } |] }
 
+/// Append each heap-entry root's slot set to `.rodata` as `SlotSetSymbol i` (8-aligned).
+let appendSlotSets (m: AotModule) (roots: TL.HeapEntryRoot list) : AotModule =
+    let blob = ResizeArray<byte>(m.Rodata)
+    let symbols = ResizeArray<_>()
+    roots |> List.iteri (fun i r ->
+        while blob.Count % 8 <> 0 do blob.Add 0uy
+        let words = if r.Slots.IsEmpty then 0 else List.max r.Slots / 64 + 1
+        let bits = Array.zeroCreate<uint64> words
+        for s in r.Slots do bits[s / 64] <- bits[s / 64] ||| (1UL <<< (s % 64))
+        let off = blob.Count
+        blob.AddRange(System.BitConverter.GetBytes(uint64 words))
+        for w in bits do blob.AddRange(System.BitConverter.GetBytes w)
+        symbols.Add { Name = SlotSetSymbol i; Section = ".rodata"; Offset = off; Size = 8 * (words + 1); IsExported = true; Align = 8 })
+    { m with Rodata = blob.ToArray(); Symbols = Array.append m.Symbols (symbols.ToArray()) }
+
 /// AOT code generation options for `opts` (symbolic link, runtime symbols, unreachable code dropped).
 let aotOptions (opts: Options) : LowCodeGen.AotCompileOptions =
     { Target = { Arch = Target.current; Gc = GcPolicy.semispaceCheney; Link = AotSymbolic }
@@ -290,7 +331,7 @@ let compileLowered (opts: Options) (lowered: Lowered) : AotModule =
     let exported = Set.ofArray table |> Set.remove "" |> Set.add EntrySymbol
     let aotOpts = { aotOptions opts with ExportedSymbols = exported }
     let m = LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty low false aotOpts
-    appendStatics (appendHeapLiterals (appendFunctionTable m table) lowered.Literals) lowered.Statics
+    appendSlotSets (appendStatics (appendHeapLiterals (appendFunctionTable m table) lowered.Literals) lowered.Statics) lowered.Roots
 
 /// Sources -> AotModule.
 let compile (opts: Options) : AotModule =
