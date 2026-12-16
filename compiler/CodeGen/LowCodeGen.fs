@@ -12262,8 +12262,10 @@ let compileProgramToAotModule
             { Arch = target.Arch
               Text = code
               Rodata = [||]
+              Data = [||]
               Symbols = symbols
               Relocations = Array.ofList relocs
+              DataRelocations = [||]
               GcTable = gcEntries.ToArray() }
         finally
             CodegenThread.AotState <- saved)

@@ -235,3 +235,26 @@ language pack; a pack that also provides `struct_at` (identity) is never reached
   test_struct and test_bitfield, sign/zero extension per type, RMW keeping neighbouring bits with too-wide values
   masked, overflow into the next word, 32-bit and uint32 bitfields, bool/float fields, overlays as function
   arguments and through a generic wrapper, an ordinary struct record unchanged, and the dialect knob.
+
+## 8. AOT modules: a writable `.data` section and absolute data relocations
+
+**What.**
+- `AotModule` gains `Data: byte[]` (writable initialized data, `.data` symbols) and
+  `DataRelocations: DataReloc[]`. A `DataReloc` = `{ Section (".rodata" | ".data"); Offset; Symbol; Addend }` is
+  always an 8-byte absolute address (`address(Symbol) + Addend`) stored at `Offset` of that section.
+  `Relocations` stays `.text`-only and unchanged.
+- `emptyModule arch` builds a module with no contents.
+- `linkStatic` lays out reachable `.data` symbols like `.rodata` ones, rebases their `DataRelocations`, and
+  follows data relocations for reachability. A function table therefore keeps every function it names.
+- Existing producers (`compileProgramToAotModule`, the tests) set `Data = [||]` and `DataRelocations = [||]`.
+
+**Why.** A freestanding image (the fsc OS) needs module globals and the relocatable function table
+`__rbt_functable` as writable data whose slots hold absolute code addresses. Those slots have no patch site
+and no PC-relative kind, so they get their own relocation record instead of fake `Site` fields.
+
+**Behaviour.** No change for the JIT/JS path: it never builds an `AotModule`. AOT output for programs with
+no data is the same bytes.
+
+**Checked.** test-native: ALL 11 GROUPS PASSED. New GeneralizationTests case (X64 and Arm64): a `.data`
+table of two Abs64 slots keeps both target functions, drops an unreferenced data symbol, and rebases the
+slots. Tested together with change 5 (one build); this commit alone differs only by that change.
