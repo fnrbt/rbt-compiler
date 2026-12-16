@@ -136,8 +136,11 @@ module private Native =
     // on the stack, so the variadic argument is declared as a 9th integer argument
     // after six unused register arguments: x0..x7 carry the fixed arguments and the
     // padding, and the 9th lands in the first 8-byte stack slot, where the callee's
-    // va_arg reads it. (On x86-64 macOS variadic arguments are passed like fixed
-    // ones; the declared 3rd..8th arguments are then ignored registers / stack.)
+    // va_arg reads it. On macOS x86-64 variadic arguments are passed in registers like
+    // fixed ones, so shm_open_mac/fcntl pass it in the 3rd integer argument instead.
+    [<DllImport("libc", EntryPoint = "shm_open", SetLastError = true)>]
+    extern int shm_open_mac(string name, int oflag, int mode)
+
     [<DllImport("libc", EntryPoint = "shm_open", SetLastError = true)>]
     extern int shm_open_va(string name, int oflag, int64 p2, int64 p3, int64 p4, int64 p5, int64 p6, int64 p7, int64 mode)
 
@@ -176,6 +179,7 @@ module private Native =
     let OS_CLOCK_MACH_ABSOLUTE_TIME = 32u
 
 let private isMacOS = OperatingSystem.IsMacOS()
+let private isMacArm64 = isMacOS && RuntimeInformation.ProcessArchitecture = Architecture.Arm64
 
 let private notOnMacOS (what: string) =
     raise (PlatformNotSupportedException(sprintf "%s: AF_UNIX SOCK_SEQPACKET with SCM_RIGHTS is Linux-only (not available on macOS)" what))
@@ -205,10 +209,17 @@ let createMemfd (name: string) (size: int64) : int =
             let rec attempt tries =
                 let n = Threading.Interlocked.Increment(&shmCounter)
                 let shmName = sprintf "/rbt.%d.%d" Environment.ProcessId n
-                let fd = Native.shm_open_va(shmName, Native.MAC_O_RDWR ||| Native.MAC_O_CREAT ||| Native.MAC_O_EXCL, 0L, 0L, 0L, 0L, 0L, 0L, 0o600L)
+                let fd =
+                    if isMacArm64 then
+                        Native.shm_open_va(shmName, Native.MAC_O_RDWR ||| Native.MAC_O_CREAT ||| Native.MAC_O_EXCL, 0L, 0L, 0L, 0L, 0L, 0L, 0o600L)
+                    else
+                        Native.shm_open_mac(shmName, Native.MAC_O_RDWR ||| Native.MAC_O_CREAT ||| Native.MAC_O_EXCL, 0o600)
                 if fd >= 0 then
                     Native.shm_unlink(shmName) |> ignore
-                    Native.fcntl_va(fd, Native.MAC_F_SETFD, 0L, 0L, 0L, 0L, 0L, 0L, int64 Native.MAC_FD_CLOEXEC) |> ignore
+                    if isMacArm64 then
+                        Native.fcntl_va(fd, Native.MAC_F_SETFD, 0L, 0L, 0L, 0L, 0L, 0L, int64 Native.MAC_FD_CLOEXEC) |> ignore
+                    else
+                        Native.fcntl(fd, Native.MAC_F_SETFD, Native.MAC_FD_CLOEXEC) |> ignore
                     fd
                 elif Marshal.GetLastPInvokeError() = Native.MAC_EEXIST && tries < 16 then attempt (tries + 1)
                 else fd
@@ -227,7 +238,8 @@ let createMemfd (name: string) (size: int64) : int =
 /// Duplicate a file descriptor with F_DUPFD_CLOEXEC.
 let dupFd (fd: int) : int =
     let newFd =
-        if isMacOS then Native.fcntl_va(fd, Native.MAC_F_DUPFD_CLOEXEC, 0L, 0L, 0L, 0L, 0L, 0L, 0L)
+        if isMacArm64 then Native.fcntl_va(fd, Native.MAC_F_DUPFD_CLOEXEC, 0L, 0L, 0L, 0L, 0L, 0L, 0L)
+        elif isMacOS then Native.fcntl(fd, Native.MAC_F_DUPFD_CLOEXEC, 0)
         else Native.fcntl(fd, Native.F_DUPFD_CLOEXEC, 0)
     if newFd < 0 then
         failIpc "fcntl(F_DUPFD_CLOEXEC)"

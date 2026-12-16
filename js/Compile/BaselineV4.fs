@@ -3362,7 +3362,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.PatchTo(jeUndefinedPatch, throwPos)
     buf.PatchTo(jeNullPatch, throwPos)
     emitTypeErrorDiagFromICSlot buf 1L
-    emitCallWithStackArgs buf [ Reg.R7 ] (fun () -> buf.MovImm(Reg.R0, int64 ((uint64 typeErrorThrowAddr))); buf.CallReg(Reg.R0))
+    emitCallWithStackArgs buf [ Reg.R7 ] (fun () -> buf.MovAddr(Reg.R0, typeErrorThrowAddr); buf.CallReg(Reg.R0))
     buf.MovImm(Reg.R0, int64 ((uint64 Js.Value.Tagged.jsUndefined)))
     buf.Store(evalSp, 0, Reg.R0)
     buf.Add(evalSp, 8)
@@ -3847,7 +3847,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.PatchTo(jeUndefinedPatch, throwPos)
     buf.PatchTo(jeNullPatch, throwPos)
     emitTypeErrorDiagFromICSlot buf 2L
-    emitCallWithStackArgs buf [ Reg.R7 ] (fun () -> buf.MovImm(Reg.R0, int64 ((uint64 typeErrorThrowAddr))); buf.CallReg(Reg.R0))
+    emitCallWithStackArgs buf [ Reg.R7 ] (fun () -> buf.MovAddr(Reg.R0, typeErrorThrowAddr); buf.CallReg(Reg.R0))
     buf.MovImm(Reg.R0, int64 ((uint64 Js.Value.Tagged.jsUndefined)))
     emitResultWithReceiver ()
     writePerfMappedBuffer jit "b4_compileMethodNamedReadICWord" buf
@@ -4692,7 +4692,7 @@ let private compilePropertyDeleteKeyWord (jit: JitCompiler) =
     buf.Store(Reg.R2, 0, Reg.R1)
     buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagAuxAddr))
     buf.Store(Reg.R2, 0, Reg.R7)
-    emitCallWithStackArgs buf [ Reg.R7 ] (fun () -> buf.MovImm(Reg.R0, int64 ((uint64 (Js.IR.LowCodeGen.getTypeErrorThrow())))); buf.CallReg(Reg.R0))
+    emitCallWithStackArgs buf [ Reg.R7 ] (fun () -> buf.MovAddr(Reg.R0, Js.IR.LowCodeGen.getTypeErrorThrow()); buf.CallReg(Reg.R0))
     buf.MovImm(Reg.R0, int64 ((uint64 Js.Value.Tagged.jsUndefined)))
     buf.Store(evalSp, 0, Reg.R0)
     buf.Add(evalSp, 8)
@@ -5130,7 +5130,7 @@ let private compilePropertyReadWordCore (jit: JitCompiler) (depth: int) =
     buf.Store(Reg.R2, 0, Reg.R1)
     buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagAuxAddr))
     buf.Store(Reg.R2, 0, Reg.R7)
-    emitCallWithStackArgs buf [ Reg.R7 ] (fun () -> buf.MovImm(Reg.R0, int64 ((uint64 (Js.IR.LowCodeGen.getTypeErrorThrow())))); buf.CallReg(Reg.R0))
+    emitCallWithStackArgs buf [ Reg.R7 ] (fun () -> buf.MovAddr(Reg.R0, Js.IR.LowCodeGen.getTypeErrorThrow()); buf.CallReg(Reg.R0))
     buf.MovImm(Reg.R0, int64 ((uint64 Js.Value.Tagged.jsUndefined)))
     if depth = 0 then
         buf.Store(evalSp, 0, Reg.R0)
@@ -5472,7 +5472,7 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     buf.Store(Reg.R2, 0, Reg.R1)
     buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagAuxAddr))
     buf.Store(Reg.R2, 0, Reg.R7)
-    emitCallWithStackArgs buf [ Reg.R7 ] (fun () -> buf.MovImm(Reg.R0, int64 ((uint64 (Js.IR.LowCodeGen.getTypeErrorThrow())))); buf.CallReg(Reg.R0))
+    emitCallWithStackArgs buf [ Reg.R7 ] (fun () -> buf.MovAddr(Reg.R0, Js.IR.LowCodeGen.getTypeErrorThrow()); buf.CallReg(Reg.R0))
     if not voidResult then
         buf.MovImm(Reg.R0, int64 ((uint64 Js.Value.Tagged.jsUndefined)))
         if depth = 0 then

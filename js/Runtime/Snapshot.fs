@@ -180,9 +180,11 @@ let private computeSnapshotKey () : byte[] =
     // The image's references depend on where old space starts.
     let geometry =
         Encoding.UTF8.GetBytes(
-            sprintf "heap=%s nursery=%s"
+            sprintf "heap=%s nursery=%s arch=%A page=%d"
                 (Environment.GetEnvironmentVariable "JS_HEAP_SIZE_MB")
-                (Environment.GetEnvironmentVariable "JS_GC_NURSERY_KB"))
+                (Environment.GetEnvironmentVariable "JS_GC_NURSERY_KB")
+                Js.Asm.Target.current
+                Environment.SystemPageSize)
     ms.Write(geometry, 0, geometry.Length)
     sha.ComputeHash(ms.ToArray())
 
@@ -242,8 +244,7 @@ let private captureCodeRange (execBase: nativeint, usedBytes: int) =
 let private captureJitSegments (jit: Js.Asm.Jit.JitCompiler) =
     jit.CodeRanges |> Array.map captureCodeRange
 
-[<Literal>]
-let private PageSize = 4096L
+let private PageSize = int64 (max 4096 Environment.SystemPageSize)
 
 let private pageAlign (n: int64) = (n + PageSize - 1L) &&& ~~~(PageSize - 1L)
 
@@ -1334,15 +1335,23 @@ let validateForPublication (path: string) (requiredThunkLabels: string[]) : unit
     if codeEnd > fs.Length then invalid "truncated JIT code"
     fs.Seek(codeEnd, SeekOrigin.Begin) |> ignore
     if not (Array.exists (fun size -> size > 0UL) segments) then invalid "missing JIT code"
-    for _ = 1 to count 24L do
+    for _ = 1 to count 26L do
+        let kind = readU8 r
+        let siteKind = readU8 r
+        if kind <> 0uy && kind <> 1uy then invalid "invalid JIT relocation kind"
+        if siteKind > 3uy then invalid "invalid JIT relocation site kind"
         let source = readU32 r
         let sourceOffset = readU64 r
-        let target = readU32 r
+        let target = readI32 r
         let targetOffset = readU64 r
         checkLocation segments source sourceOffset
-        if segments.[int source] - sourceOffset < 8UL then
+        let minWidth = if kind = 0uy then 8UL elif Js.Asm.Target.isArm64 () then 4UL else 1UL
+        if segments.[int source] - sourceOffset < minWidth then
             invalid "truncated JIT relocation location"
-        checkLocation segments target targetOffset
+        if target >= 0 then
+            checkLocation segments (uint32 target) targetOffset
+        elif target <> -1 then
+            invalid "invalid JIT relocation target segment"
     let importSlots = count 8L
     for i = 0 to importSlots - 1 do
         skipString ()

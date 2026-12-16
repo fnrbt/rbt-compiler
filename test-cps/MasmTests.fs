@@ -605,7 +605,7 @@ let floatCases =
         let two n = 2.0 ** float n
         let edge =
             [ nan; infinity; -infinity; 0.0; -0.0; 0.9; -0.5; -0.9; -1.0; 1.5; 2.0 ** 31.0 - 0.5; two 31; two 31 - 1.0; -(two 31); -(two 31) - 1.0
-              two 32 - 1.0; two 32; two 63; two 63 - 1024.0; -(two 63); two 64; two 64 - 4096.0; 1e300; -1e300 ]
+              two 32 - 1.0; two 32; two 63; two 63 - 1024.0; -(two 63); two 64; two 64 - 4096.0; two 87 + two 64; two 116 + two 64; 1e300; -1e300 ]
         for mode in [ Saturate; MinOnInvalid ] do
           for signed in [ false; true ] do
             for w in [ W32; W64 ] do

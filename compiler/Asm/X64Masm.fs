@@ -659,8 +659,10 @@ let private floatToInt (e: E) (mode: TruncMode) (signed: bool) (w: Width) (p: Pr
         let big = e.NewLabel()
         let over = e.NewLabel()
         let two63 = Rm.M(Mem.at RSP 0)
+        let savedSrc = Rm.M(Mem.at RSP 8)
         if p = Double then movabs e dst 0x43E0000000000000UL else movImm e W32 dst 0x5F000000L
-        push e dst
+        push e dst // [rsp+8]: scratch for saving src
+        push e dst // [rsp+0]: 2^63
         sse e (if p = Double then 0x66 else 0) false [ 0x2E ] (int src) two63 // ucomis src, [rsp]
         e.Jcc8(0xA, nan)
         e.Jcc8(0x3, big) // jae: src >= 2^63
@@ -669,9 +671,10 @@ let private floatToInt (e: E) (mode: TruncMode) (signed: bool) (w: Width) (p: Pr
         e.Jcc8(0x9, fin) // jns: valid
         e.Jmp8 nan // negative
         e.Bind big
-        sse e (scalarPfx p) false [ 0x5C ] (int src) two63 // src -= 2^63 (exact)
+        sse e (scalarPfx p) false [ 0x11 ] (int src) savedSrc // save src (subtracting/adding 2^63 loses low mantissa bits if ULP > 2^63)
+        sse e (scalarPfx p) false [ 0x5C ] (int src) two63 // src -= 2^63
         cvtt2si e p true dst src
-        sse e (scalarPfx p) false [ 0x58 ] (int src) two63 // src += 2^63 (exact: restores src)
+        sse e (scalarPfx p) false [ 0x10 ] (int src) savedSrc // restore src
         ins e [] true [ 0x85 ] (ri dst) (Rm.R(ri dst))
         e.Jcc8(0x8, over)
         ins e [] true [ 0x0F; 0xBA ] 7 (Rm.R(ri dst)) // btc dst, 63
@@ -683,7 +686,7 @@ let private floatToInt (e: E) (mode: TruncMode) (signed: bool) (w: Width) (p: Pr
         e.Bind nan
         if mode = Saturate then xor32 e dst else min64 e dst
         e.Bind fin
-        aluRI e W64 0 (Rm.R(ri RSP)) 8L
+        aluRI e W64 0 (Rm.R(ri RSP)) 16L
 
 // ============================================================================
 // Memory, atomics

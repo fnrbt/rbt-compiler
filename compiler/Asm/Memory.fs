@@ -535,6 +535,12 @@ type DualMappedRegion(size: int, desiredExecBase: nativeint) =
             failwithf "DualMappedRegion write [%d, +%d) outside the %d-byte region" offset length size
         if singleMapJit then
             JitWrite.copyToCode code srcOffset (execPtr + nativeint offset) length
+        elif JitWrite.needsICacheFlush && (offset &&& 3) = 0 && (length &&& 3) = 0 then
+            let mutable i = 0
+            while i < length do
+                Marshal.WriteInt32(writePtr + nativeint (offset + i), BitConverter.ToInt32(code, srcOffset + i))
+                i <- i + 4
+            JitWrite.flushICache (execPtr + nativeint offset) length
         else
             Marshal.Copy(code, srcOffset, writePtr + nativeint offset, length)
             JitWrite.flushICache (execPtr + nativeint offset) length

@@ -280,13 +280,21 @@ let private blockAt (pc: int64) =
 /// a `call r11` ends 4 to 16 bytes before it.
 let private followsCall (block: CodePositions) (pc: int64) =
     let off = pc - block.Start
-    let b (k: int64) = Marshal.ReadByte(nativeint (pc - k))
-    let callR11At (k: int64) = off >= k + 3L && b (k + 3L) = 0x41uy && b (k + 2L) = 0xFFuy && b (k + 1L) = 0xD3uy
-    (off >= 5L && b 5L = 0xE8uy)
-    || (off >= 2L && b 2L = 0xFFuy && (b 1L &&& 0xF8uy) = 0xD0uy)
-    || (off >= 3L && b 3L = 0x41uy && b 2L = 0xFFuy && (b 1L &&& 0xF8uy) = 0xD0uy)
-    || (off >= 6L && b 6L = 0xFFuy && b 5L = 0x15uy)
-    || callR11At 4L || callR11At 8L || callR11At 12L || callR11At 16L
+    if Js.Asm.Target.isArm64 () then
+        if (pc &&& 3L) <> 0L || off < 4L then false
+        else
+            let w = uint32 (Marshal.ReadInt32(nativeint (pc - 4L)))
+            // BL imm26 (0x94000000..0x97FFFFFF) or BLR Xn (0xD63F0000 | Rn<<5)
+            (w &&& 0xFC000000u) = 0x94000000u
+            || (w &&& 0xFFFFFC1Fu) = 0xD63F0000u
+    else
+        let b (k: int64) = Marshal.ReadByte(nativeint (pc - k))
+        let callR11At (k: int64) = off >= k + 3L && b (k + 3L) = 0x41uy && b (k + 2L) = 0xFFuy && b (k + 1L) = 0xD3uy
+        (off >= 5L && b 5L = 0xE8uy)
+        || (off >= 2L && b 2L = 0xFFuy && (b 1L &&& 0xF8uy) = 0xD0uy)
+        || (off >= 3L && b 3L = 0x41uy && b 2L = 0xFFuy && (b 1L &&& 0xF8uy) = 0xD0uy)
+        || (off >= 6L && b 6L = 0xFFuy && b 5L = 0x15uy)
+        || callR11At 4L || callR11At 8L || callR11At 12L || callR11At 16L
 
 /// The frames of the JS code that is running, innermost first, at most `limit`, as the
 /// lines of an Error's `stack` ("\n    at name (url:line:col)"): every return address into
