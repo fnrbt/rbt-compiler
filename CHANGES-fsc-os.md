@@ -936,3 +936,12 @@ it writes, including OUT.rbo itself.
 
 test-native: ALL 20 GROUPS PASSED (304 PASS lines). The `rbtc --kernel` smoke leaves nothing
 undefined (runtime module 6,963 bytes of text with the collector).
+
+## W3a-4. `NativeBuiltins.isDefined` computes the defined names once
+
+**What.** `isDefined` caches the set of names the installed packs define, keyed by the installed pack names
+(defining a pack compiles its quotations; rbtc calls `isDefined` for every relocation symbol).
+
+**Behaviour.** Same answers; a new `install` invalidates the cache.
+
+**Checked.** test-native: ALL 18 GROUPS PASSED with W3a-5/6 (299 PASS lines).

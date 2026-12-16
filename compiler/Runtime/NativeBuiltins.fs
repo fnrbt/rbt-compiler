@@ -131,6 +131,7 @@ let defineGroupNoGc (batch: Batch) (quotation: Expr) =
 
 let private installed = ResizeArray<Pack>()
 let private installLock = obj ()
+let mutable private definedNamesCache : (string list * Set<string>) option = None
 
 /// Add a pack to the process-wide list `compileJit` / `compileAot` compile by default. A pack of
 /// the same name is installed once.
@@ -272,8 +273,19 @@ let compileAotRoots (roots: Set<string>) (moduleName: string) (options: LowCodeG
 
 /// Whether an installed pack defines builtin `name` (e.g. to tell which undefined symbols of a
 /// program module a runtime module resolves).
+/// The names are computed once per set of installed packs (defining a pack compiles its quotations).
 let isDefined (name: string) : bool =
-    definitionsOf (installedPacks ()) |> List.exists (fun d -> d.Name = name)
+    let packs = installedPacks ()
+    let key = packs |> List.map (fun p -> p.Name)
+    let names =
+        lock installLock (fun () ->
+            match definedNamesCache with
+            | Some (k, names) when k = key -> names
+            | _ ->
+                let names = definitionsOf packs |> List.map (fun d -> d.Name) |> Set.ofList
+                definedNamesCache <- Some (key, names)
+                names)
+    names.Contains name
 
 /// The reason code the native allocators pass to the heap-exhausted handler for a block size no
 /// block can have (negative, or past TypedPtr.Offsets.MaxBlockPayloadBytes); the JS runtime throws
