@@ -80,6 +80,25 @@ let runAll () : int =
                 check "runtime builtins module: linked program needs only rt_* symbols"
                     (left |> List.forall (fun s -> s.StartsWith "rt_")) (String.concat "," left)
             check "no runtime module for a program without runtime calls" (AotFrontDoor.runtimeBuiltinsFor (AotFrontDoor.defaultOptions [ path ] "main") m).IsNone "unexpected runtime module"
+            // OS intrinsics from the native-host pack, and the kernel runtime stubs that resolve rt_*.
+            let kpath = Path.Combine(dir, "kernel.fs")
+            File.WriteAllText(kpath, String.concat "\n" [
+                "module A5"
+                "type CompilerIntrinsicAttribute(name: string) ="
+                "    inherit System.Attribute()"
+                "[<CompilerIntrinsic(\"ctx_self_addr\")>]"
+                "let ctxSelfAddr () : int64 = 0L"
+                "let main (x: int) : int ="
+                "    let a : int[] = Array.zeroCreate (x + 2)"
+                "    if ctxSelfAddr () = 0L then 0 else a.Length"
+                "" ])
+            let kopts = { AotFrontDoor.defaultOptions [ kpath ] "main" with EntryArgs = [ 1L ] }
+            let km = AotFrontDoor.compile kopts
+            let mods = km :: (Option.toList (AotFrontDoor.runtimeBuiltinsFor kopts km)) @ [ AotFrontDoor.kernelRuntime () ]
+            let klinked = linkStatic mods [ AotFrontDoor.EntrySymbol; AotFrontDoor.FunctionTableSymbol; "rt_kernel_start" ]
+            let kleft = AotFrontDoor.undefinedSymbols klinked
+            check "kernel image modules (program + runtime builtins + kernel stubs) link with nothing undefined"
+                (kleft.IsEmpty && klinked.Symbols |> Array.exists (fun s -> s.Name = "rt_kernel_start")) (String.concat "," kleft)
             check "default literal encoder is the heap string layout"
                 (AotFrontDoor.stringLiteralEncoder |> Option.exists (fun e -> e "hé!" = Js.QuoteLang.TypedPtr.StringObject.encode "hé!")) "encoder"
             // String literals: pooled by content into .rodata __rbt_heap_literals (+ size), 8-aligned objects

@@ -96,6 +96,7 @@ let installPacks () =
     Backend.install Js.FSharpBackend.Pack.pack
     Backend.install Js.MachineBackend.Pack.pack
     Backend.install Js.CryptoBackend.Pack.pack
+    Backend.install Js.NativeHostBackend.Pack.pack
     Js.FSharpBackend.NativeRuntime.register ()
 
 /// Lower with a link-time function table: indices are handed out by counting, the table base is
@@ -253,4 +254,9 @@ let runtimeBuiltinsFor (opts: Options) (m: AotModule) : AotModule option =
     match undefinedSymbols m |> List.filter Js.Runtime.NativeBuiltins.isDefined with
     | [] -> None
     | roots -> Some (Js.Runtime.NativeBuiltins.compileAotRoots (Set.ofList roots) "fsharp-runtime" (aotOptions opts))
+
+/// The native-host runtime stubs for a kernel image (rt_kernel_start, rt_closure_entry, rt_proc_entry,
+/// rt_gc glue, rt_oom) over the standard boot heap window, as a module of their own.
+let kernelRuntime () : AotModule =
+    Js.NativeHostBackend.Stubs.runtimeModule Js.NativeHostBackend.Stubs.KernelWindow.standard None
 

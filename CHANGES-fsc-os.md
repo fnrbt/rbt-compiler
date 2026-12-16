@@ -787,3 +787,16 @@ every result right, cleaners fire in both heaps (cookies of the right heap only)
 runtime AOT module's exports. Run: `rbt_native.sh` (test-native ALL 19 GROUPS PASSED, 300 PASS lines).
 
 **Risk.** None for JS/wasm: the native-host project only.
+
+## 27. AOT front door installs the native-host pack; `rbtc --kernel` writes the kernel runtime stubs
+
+`AotFrontDoor.installPacks` adds `Js.NativeHostBackend.Pack.pack`, so OS intrinsics such as obj_addr,
+ctx_*, process_switch, call_closure*, call_raw* and root_* compile through rbtc.
+`AotFrontDoor.kernelRuntime ()` is `Stubs.runtimeModule KernelWindow.standard None`.
+`rbtc --kernel` writes it to `OUT.kernel.rbo`, so its rt_* symbols drop out of the "undefined:" list.
+
+Test (AotFrontDoorTests): a program calling `ctx_self_addr` and allocating an array, linked with its
+runtime builtins module and the kernel stubs (roots `<main>`, the function table, rt_kernel_start),
+leaves nothing undefined.
+
+test-native: ALL 19 GROUPS PASSED (299 PASS lines).

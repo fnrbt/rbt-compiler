@@ -1,9 +1,11 @@
 /// rbtc: compile freestanding F# sources to a relocatable module file (RBTAOTM1, `.rbo`).
 ///
-///   rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--sources-from LIST] FILE...
+///   rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--sources-from LIST] FILE...
 ///
 /// Crypto routines the program calls go to OUT with extension ".crypto.rbo", the F# runtime builtins
-/// it calls to ".runtime.rbo" (companion modules, linked with OUT).
+/// it calls to ".runtime.rbo" (companion modules, linked with OUT). --kernel also writes the
+/// native-host kernel runtime stubs (rt_kernel_start, rt_closure_entry, rt_gc glue, ...; standard
+/// boot heap window) to ".kernel.rbo".
 /// The module exports `<main>` (module initialisers in file order, then NAME args) and the
 /// function table `__rbt_functable`. Undefined symbols (runtime and builtins the linker must
 /// supply) are printed one per line after "undefined:". Exit code 0 on success, 1 on a compile
@@ -15,7 +17,7 @@ open System.IO
 open Js.Native
 
 let private usage () =
-    eprintfn "usage: rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--sources-from LISTFILE] FILE..."
+    eprintfn "usage: rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--sources-from LISTFILE] FILE..."
     2
 
 [<EntryPoint>]
@@ -26,6 +28,7 @@ let main argv =
     let files = ResizeArray<string>()
     let defines = ResizeArray<string>()
     let mutable bad = false
+    let mutable kernel = false
     let mutable i = 0
     let next () =
         i <- i + 1
@@ -39,6 +42,7 @@ let main argv =
             | true, n -> args.Add n
             | _ -> bad <- true
         | "--define" | "-d" -> defines.Add(next ())
+        | "--kernel" -> kernel <- true
         | "--sources-from" ->
             // One path per line; blank lines and lines starting with '#' are ignored.
             let list = next ()
@@ -74,6 +78,7 @@ let main argv =
             let companions =
                 companion ".crypto.rbo" "crypto routines" (AotFrontDoor.cryptoRoutinesFor m)
                 @ companion ".runtime.rbo" "F# runtime builtins" (AotFrontDoor.runtimeBuiltinsFor opts m)
+                @ companion ".kernel.rbo" "kernel runtime stubs" (if kernel then Some (AotFrontDoor.kernelRuntime ()) else None)
             let provided = companions |> Seq.collect (fun r -> r.Symbols) |> Seq.map (fun s -> s.Name) |> Set.ofSeq
             let undefined =
                 (m :: companions) |> List.collect AotFrontDoor.undefinedSymbols

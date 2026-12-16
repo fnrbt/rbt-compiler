@@ -18,6 +18,7 @@
     <ProjectReference Include="..\FSharpFrontend\Core\Compiler.FSharpFrontend.Core.fsproj" />
     <ProjectReference Include="..\Machine\Compiler.Machine.fsproj" />
     <ProjectReference Include="..\Crypto\Compiler.Crypto.fsproj" />
+    <ProjectReference Include="..\NativeHost\Compiler.NativeHost.fsproj" />
   </ItemGroup>
 
   <ItemGroup>
