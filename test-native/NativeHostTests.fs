@@ -333,6 +333,43 @@ let private slotSetCase =
           "        total + big.[0]"
           "" ]
 
+/// [<NoAlloc>] through the AOT front door: a kernel-style function using native-host builtins
+/// compiles; one that allocates (directly or through a callee) fails with the call chain.
+let private noAllocAot () : int64 =
+    let dir = Path.Combine(AppContext.BaseDirectory, sprintf "nativehost-noalloc-%d" Environment.ProcessId)
+    Directory.CreateDirectory dir |> ignore
+    try
+        let write name (body: string list) =
+            let path = Path.Combine(dir, name)
+            File.WriteAllText(path, String.concat "\n" ([ "namespace NA"; intrinsicDecls; "type NoAllocAttribute() ="; "    inherit System.Attribute()"; "module M =" ; "    open Native" ] @ body @ [ "" ]))
+            path
+        let good =
+            write "good.fs"
+                [ "    [<NoAlloc>]"
+                  "    let rec tick (n: int64) : int64 ="
+                  "        if n <= 0L then ctxRead64 -24L"
+                  "        else"
+                  "            ctxWrite64 -24L (ctxRead64 -24L + 1L)"
+                  "            tick (n - 1L)"
+                  "    let main (x: int64) : int64 = tick x + int64 (List.length [ x ])" ]
+        let bad =
+            write "bad.fs"
+                [ "    let rec helper (n: int64) : int64 = if n > 100L then helper (n - 1L) else List.sum [ n; n ]"
+                  "    [<NoAlloc>]"
+                  "    let rec isr (n: int64) : int64 = if n > 100L then isr (n - 1L) else helper n + ctxRead64 -24L"
+                  "    let main (x: int64) : int64 = isr x" ]
+        let compiles path =
+            try
+                Js.Native.AotFrontDoor.compile { Js.Native.AotFrontDoor.defaultOptions [ path ] "main" with EntryArgs = [ 3L ] } |> ignore
+                "ok"
+            with ex -> ex.Message
+        let g = compiles good
+        let b = compiles bad
+        printfn "    good: %s; bad: %s" (g.Split('\n').[0]) (b.Replace("\n", " | "))
+        if g = "ok" && b.StartsWith "[<NoAlloc>] violated" && b.Contains "helper" then 1L else -1L
+    finally
+        try Directory.Delete(dir, true) with _ -> ()
+
 let private check name expected (run: unit -> int64) =
     try
         let got = run ()
@@ -434,6 +471,7 @@ let runAll () : int =
                 printfn "    A: %d; big's slot %d; B after spawn %d bytes; B results %A" r bigSlot bytesB outB
                 // A: mine 5 = 1005 every round (B's assignments do not reach it), big.[0] = 1.
                 if r = 6L * 1005L + 1L && outB = expectedB && bigSlot >= 0L && bytesB < 8000L then 1L else -1L)
+        + check "[<NoAlloc>] checked by the AOT front door (clean kernel function compiles, allocating callee fails)" 1L noAllocAot
         + check "process_switch between two stacks of one heap (rt_proc_entry)" 1056L
             (fun () -> runWithStubs "switch" switchCase (int64 scratch))
     finally

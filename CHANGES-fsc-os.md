@@ -1021,3 +1021,45 @@ too). Test (AotFrontDoorTests): a program whose `#else` branch does not type-che
 any Defines.
 
 test-native: ALL 22 GROUPS PASSED (318 PASS lines).
+
+
+
+## 38. Spawn copy with a module slot set (RC.md 9.3): `rt_copy_graph root dstCtx moduleRec slotSet`
+
+**What.** `rt_copy_graph` takes the module record (`moduleRec`, 0 = the current heap's ctx EmbedderModuleRoot)
+and a slot set: 0 = every slot, else the address of `{ u64 wordCount; u64 bits[wordCount] }`, bit i = module
+record field i is copied. The record is copied first and its unselected fields are zeroed before the scan, so
+nothing reachable only through them reaches the child; the copy becomes the destination's EmbedderModuleRoot.
+Values outside the current from-space (literal area, `__rbt_statics`, raw memory) are never copied, so module
+scalars under StaticScalarGlobals stay shared. The front end (RB6) passes a heap-entry root's slot set through a
+hidden argument (`heap_entry_slots f`). Host block: CopyModule -176, CopySlots -184 (copy scratch).
+`NativeHeapHost.run` also compiles every installed NativeBuiltins pack (the F# runtime's allocators) after the
+collector.
+
+**Tests.** test-native `NativeHostTests`, S2 9.3 cases (a), (d), (f) in-process: a proc's closure in a per-proc
+module global survives its collections and is called after them; the two procs' globals stay independent (A
+reads its own closure every round while B reassigns its copy); a 4000-element module array outside the slot set
+never reaches the child (the child heap holds 144 bytes after spawn). ALL 20 GROUPS PASSED.
+
+## 39. native-host: `call_closure0/1` state their result kind (Int)
+
+**What.** The closure calls `call_closure0/1` lower to now state their result as a raw Int, as the intrinsics are
+declared (`int`/`int64`; unit results are ignored). With no stated kind LowerToLowIR rejected 20 of the 68 OS
+files ("the result of a call of closure ... has no stated kind", ipc.fs gcPinCall0/1, gcRunAllCleaners, ...).
+Test: a unit closure through `call_closure0` in the context case.
+
+## 40. AOT front door checks `[<NoAlloc>]` (`AotFrontDoor.verifyNoAlloc`)
+
+**What.** After lowering, when the program marks any function `[<NoAlloc>]` (TypedLower.isNoAllocLabel),
+`IrVerify.noAllocationPass` runs over the LowIR program with `AotFrontDoor.builtinEffects ()`: the installed
+NativeBuiltins packs' effects, and the installed inline builtins (NeverSafepoints -> NoSafepoint, Allocates ->
+MaySafepoint). Indirect calls are not allowed. A violation fails the compile with each call chain. For the
+kernel (PID 0 never allocates) and ISR / closure-entry code under the native entry contract.
+
+**Known limits.** Builtins with no stated effect count as violations (for example the F# pack's
+`fsharp_list_head`, which does not allocate). HL optimisation can inline a small non-recursive marked function
+into an unmarked caller, so the check never sees it as a root (RB2's note). Kernel entry points are reached
+indirectly, so they stay roots.
+
+**Tests.** test-native `NativeHostTests`: a recursive NoAlloc function using native-host builtins compiles through
+the AOT front door; a NoAlloc function whose callee allocates a list fails, naming the chain. ALL 22 GROUPS PASSED.

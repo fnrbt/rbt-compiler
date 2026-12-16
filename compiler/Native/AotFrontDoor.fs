@@ -182,6 +182,34 @@ let private lowerWithLiteralPool (pool: Lazy<LiteralPool>) (lower: unit -> 'a) :
         CpsEmit.allocPermanentString <- savedCps
         CpsEmit.allocPermanentNumber <- savedNum
 
+/// The safepoint effects the AOT program's builtins have: the installed NativeBuiltins packs' (by
+/// definition) and the installed language packs' inline builtins (NeverSafepoints -> NoSafepoint,
+/// Allocates -> MaySafepoint). Unknown names have none.
+let builtinEffects () : BuiltinRegistry =
+    let packEffects = Js.Runtime.NativeBuiltins.effectsOf (Js.Runtime.NativeBuiltins.installedPacks ())
+    { TryGetAddress = fun _ -> None
+      TryGetEffect = fun name ->
+        match Map.tryFind name packEffects with
+        | Some effect -> Some effect
+        | None ->
+            match LowCodeGen.tryPackInlineBuiltin name with
+            | Some entry when entry.Allocates -> Some BuiltinCallEffect.MaySafepoint
+            | Some entry when entry.NeverSafepoints -> Some BuiltinCallEffect.NoSafepoint
+            | _ -> None }
+
+/// `[<NoAlloc>]` (TypedLower.isNoAllocLabel): every marked function, and everything it calls, must
+/// not allocate, reach a safepoint or call what the check cannot see (an indirect or unknown call).
+/// Fails with the call chain of each violation.
+let verifyNoAlloc (low: LowIR.Program) : unit =
+    if not (TL.noAllocFunctions ()).IsEmpty then
+        let pass = IrVerify.noAllocationPass "no-alloc" (builtinEffects ()) TL.isNoAllocLabel false
+        match IrVerify.verifyProgram [ pass ] low with
+        | [] -> ()
+        | diags ->
+            let lines =
+                diags |> List.map (fun d -> sprintf "  %s: %s (via %s)" d.Function d.Message (String.concat " -> " d.CallChain))
+            failwithf "[<NoAlloc>] violated:\n%s" (String.concat "\n" lines)
+
 /// Front end -> HighLang -> CPS -> LowIR, with the symbolic function table and the literal pool.
 let lowerSources (opts: Options) : Lowered =
     installPacks ()
@@ -209,6 +237,7 @@ let lowerSources (opts: Options) : Lowered =
                 let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
                 let cps = Pipeline.compile m
                 LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false))
+    verifyNoAlloc low
     { Program = low
       Table = table
       Literals = if pool.IsValueCreated then pool.Value.Bytes else [||]
