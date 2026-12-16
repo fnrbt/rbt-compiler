@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <PackageId>Rbt.Compiler.FSharpFrontend</PackageId>
-    <Description>FSharp.Compiler.Service (FCS) typed F# front-end and HighLang lowering for the Rbt compiler.</Description>
+    <Description>FSharp.Compiler.Service (FCS) typed F# front-end for the Rbt compiler: the JIT snapshot entry over Rbt.Compiler.FSharpFrontend.Core.</Description>
     <TargetFramework>net10.0</TargetFramework>
     <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
   </PropertyGroup>
@@ -10,6 +10,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Compiler.fsproj" />
     <ProjectReference Include="..\FSharp\Compiler.FSharp.fsproj" />
+    <ProjectReference Include="Core\Compiler.FSharpFrontend.Core.fsproj" />
     <ProjectReference Include="..\..\js\Js.fsproj" />
     <ProjectReference Include="..\..\js\FSharpRuntime\Js.FSharpRuntime.fsproj" />
   </ItemGroup>
@@ -20,14 +21,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="SharedObjectSchema.fs" />
-    <Compile Include="ProjectResolve.fs" />
-    <Compile Include="LayoutShapes.fs" />
-    <Compile Include="LayoutEmit.fs" />
-    <Compile Include="LayoutIntrinsics.fs" />
-    <Compile Include="SymbolKeys.fs" />
-    <Compile Include="TypedFrontend.fs" />
-    <Compile Include="TypedLower.fs" />
     <Compile Include="SnapshotEntry.fs" />
   </ItemGroup>
 
