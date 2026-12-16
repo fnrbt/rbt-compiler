@@ -176,74 +176,98 @@ let oomStub : S =
         Instr(Mc.st64 heapBase (NativeHost.fromHeapBase NativeHost.OomAux) Reg.R0)
         Instr(Masm.trap HeapExhaustedTrap) ]
 
-/// Where rt_kernel_start puts the boot heap and the kernel stack.
+/// Boot information words rt_kernel_start reads: the boot window the UEFI stub allocated
+/// (EfiLoaderData, 4 KiB aligned) and its size; both 0 when the allocation failed.
+module BootInfo =
+    let WindowBase = 0x90
+    let WindowBytes = 0x98
+
+/// How rt_kernel_start divides the boot window.
 type KernelWindow = {
-    /// First byte of the window (4 KiB aligned); memory the firmware leaves free.
-    Start: int64
-    /// Window size, the kernel stack included.
-    Bytes: int64
-    /// The kernel stack: the last StackBytes of the window (its top = Start + Bytes).
+    /// The kernel stack: the last StackBytes of the window.
     StackBytes: int64
     CleanerCap: int64
     RootCount: int64
 }
 
 module KernelWindow =
-    /// 2 MiB .. 10 MiB (fsc's kernel boot heap), the last 1 MiB of it the kernel stack.
-    let standard = { Start = 0x20_0000L; Bytes = 0x80_0000L; StackBytes = 0x10_0000L; CleanerCap = 256L; RootCount = 64L }
+    let standard = { StackBytes = 0x10_0000L; CleanerCap = 256L; RootCount = 64L }
 
-    /// The window's fixed addresses: heap base, context, start of the tables, stack top.
-    let addresses (w: KernelWindow) =
-        let hb = w.Start + 4096L
-        let ctx = hb - int64 Js.IR.RuntimeContextLayout.ContextSize
-        let heapEnd = w.Start + w.Bytes - w.StackBytes
-        let tables = (heapEnd - (w.CleanerCap * 24L + w.RootCount * 8L)) &&& ~~~7L
-        hb, ctx, heapEnd, tables, w.Start + w.Bytes
+    /// Bytes of the cleaner table, fired list and root table.
+    let tableBytes (w: KernelWindow) = w.CleanerCap * 24L + w.RootCount * 8L
+
+    /// The smallest window rt_kernel_start accepts: header page, tables, stack, 64 KiB of heap.
+    let minimumBytes (w: KernelWindow) = 4096L + tableBytes w + w.StackBytes + 0x1_0000L
+
+/// The line rt_kernel_start writes to COM1 before halting when the boot window is missing.
+let NoWindowMessage = "rbt: no boot heap window (boot info +0x90/+0x98), halting\r\n"
 
 /// rt_kernel_start (arg 0 = boot information, arg 1 = the image entry `<main>`): interrupts off,
-/// direction flag clear, the boot heap window laid out exactly as rt_heap_window_init does
-/// (header page and tables zeroed, heap literals copied from `literals` / the size word at
-/// `literalsSize` to heap offset PermanentAreaOffset, the two semispaces after them), host
-/// BootInfo set, RSP := the kernel stack top, then `<main>(context)` with FP = 0. Never returns:
-/// if `<main>` does, the CPU halts. Self-contained (no runtime builtin is called).
+/// direction flag clear; the boot window [bootInfo+0x90, + [bootInfo+0x98]) laid out exactly as
+/// rt_heap_window_init does: header page and tables zeroed, the heap literals (`literals`,
+/// `[literalsSize]` bytes) copied to heap offset PermanentAreaOffset, the two semispaces after them,
+/// the last StackBytes the kernel stack. Context and host block filled (BootInfo too), RSP := the
+/// window end, FP = 0, then `<main>(context)`. Never returns: if `<main>` does, the CPU halts. A
+/// missing or too small window: a line on COM1, then halt. Self-contained (no runtime builtin).
 let kernelStart (window: KernelWindow) (literals: Target) (literalsSize: Target) : S =
     if Js.Asm.Target.current <> Js.Asm.Target.X64 then failwith "rt_kernel_start: x64 only"
-    let hb, ctx, heapEnd, tables, stackTop = KernelWindow.addresses window
-    if tables <= hb + 4096L then failwith "rt_kernel_start: window too small"
+    let ctxSize = int64 Js.IR.RuntimeContextLayout.ContextSize
+    let tablesBytes = KernelWindow.tableBytes window
     let halt = "rt_kernel_start_halt"
+    let noWindow = "rt_kernel_start_no_window"
+    let go = "rt_kernel_start_go"
     let imm r (v: int64) = Instr(Masm.movImm W64 r v)
     let ctxStore field (r: Reg) = Instr(Mc.st64 Reg.R13 field r)
     let ctxStoreImm field (v: int64) = seqList [ imm Reg.R0 v; ctxStore field Reg.R0 ]
-    seqList [
+    // mov dx, 0x3F8 ; then per byte: mov al, b ; out dx, al
+    let com1Line (text: string) =
+        Instr(Array.append [| 0x66uy; 0xBAuy; 0xF8uy; 0x03uy |]
+                (text |> Seq.collect (fun c -> [ 0xB0uy; byte c; 0xEEuy ]) |> Array.ofSeq))
+    let body =
+      seqList [
         Instr [| 0xFAuy; 0xFCuy |]                                  // cli; cld
         Instr(Mc.mov Reg.R3 (Abi.arg 0))
         Instr(Mc.mov Reg.R15 (Abi.arg 1))
+        // R8 := window base, R9 := window size (16-byte multiple); too small -> no window.
+        Instr(Mc.ld64 Reg.R8 Reg.R3 BootInfo.WindowBase)
+        Instr(Mc.ld64 Reg.R9 Reg.R3 BootInfo.WindowBytes)
+        Instr(Mc.andImm Reg.R9 ~~~15)
+        imm Reg.R0 (KernelWindow.minimumBytes window)
+        Br(CLess(Reg.R9, Reg.R0), noWindow, go) ]
+    let layout =
+      seqList [
+        // R14 := heap base, R13 := context, R12 := start of the tables (temporarily).
+        Instr(Masm.lea heapBase (Mem.at Reg.R8 4096))
+        Instr(Masm.lea Reg.R13 (Mem.at Reg.R8 (int (4096L - ctxSize))))
+        Instr(Mc.mov Reg.R12 Reg.R8)
+        Instr(Mc.add Reg.R12 Reg.R9)
+        imm Reg.R0 (window.StackBytes + tablesBytes)
+        Instr(Mc.sub Reg.R12 Reg.R0)
+        Instr(Mc.andImm Reg.R12 ~~~7)
         // Zero the header page and the null word, then the tables.
-        imm Reg.R7 window.Start
+        Instr(Mc.mov Reg.R7 Reg.R8)
         imm Reg.R0 0L
-        imm Reg.R1 (hb + PermanentAreaOffset - window.Start)
+        imm Reg.R1 (4096L + PermanentAreaOffset)
         Instr(Masm.fillBytes Reg.R7 Reg.R0 Reg.R1)
-        imm Reg.R7 tables
-        imm Reg.R1 (heapEnd - tables)
+        Instr(Mc.mov Reg.R7 Reg.R12)
+        imm Reg.R1 tablesBytes
         Instr(Masm.fillBytes Reg.R7 Reg.R0 Reg.R1)
         // The permanent area: the image's heap literals.
         loadAddress Reg.R6 literals
         loadAddress Reg.R1 literalsSize
         Instr(Mc.ld64 Reg.R1 Reg.R1 0)
-        Instr(Mc.mov Reg.R9 Reg.R1)
-        imm Reg.R7 (hb + PermanentAreaOffset)
+        Instr(Mc.mov Reg.R10 Reg.R1)
+        Instr(Masm.lea Reg.R7 (Mem.at heapBase (int PermanentAreaOffset)))
         Instr(Masm.copyBytes Reg.R7 Reg.R6 Reg.R1)
         // R10 := end of the permanent area (8-aligned) = semispace A; R11 := semispace size.
-        Instr(Mc.addImm Reg.R9 7)
-        Instr(Mc.andImm Reg.R9 ~~~7)
-        imm Reg.R10 (hb + PermanentAreaOffset)
-        Instr(Mc.add Reg.R10 Reg.R9)
-        imm Reg.R11 tables
+        Instr(Mc.addImm Reg.R10 (int PermanentAreaOffset + 7))
+        Instr(Mc.andImm Reg.R10 ~~~7)
+        Instr(Mc.add Reg.R10 heapBase)
+        Instr(Mc.mov Reg.R11 Reg.R12)
         Instr(Mc.sub Reg.R11 Reg.R10)
         Instr(Mc.shrImm Reg.R11 1)
         Instr(Mc.andImm Reg.R11 ~~~7)
         // The context.
-        imm Reg.R13 ctx
         ctxStore Context.AllocPtr Reg.R10
         ctxStore Context.YoungFromBase Reg.R10
         ctxStore Context.YoungSize Reg.R11
@@ -252,28 +276,36 @@ let kernelStart (window: KernelWindow) (literals: Target) (literalsSize: Target)
         ctxStore Context.AllocEnd Reg.R2
         ctxStore Context.YoungToBase Reg.R2
         Instr(Mc.add Reg.R2 Reg.R11)
-        imm Reg.R0 hb
-        Instr(Mc.sub Reg.R2 Reg.R0)
+        Instr(Mc.sub Reg.R2 heapBase)
         ctxStore Context.YoungLimit Reg.R2
-        ctxStore Context.HeapBase Reg.R0
+        ctxStore Context.HeapBase heapBase
         // The host block.
         ctxStoreImm NativeHost.Magic NativeHost.MagicValue
-        ctxStoreImm NativeHost.CleanerBase tables
+        ctxStore NativeHost.CleanerBase Reg.R12
         ctxStoreImm NativeHost.CleanerCap window.CleanerCap
-        ctxStoreImm NativeHost.FiredBase (tables + window.CleanerCap * 16L)
-        ctxStoreImm NativeHost.RootBase (tables + window.CleanerCap * 24L)
+        Instr(Masm.lea Reg.R0 (Mem.at Reg.R12 (int (window.CleanerCap * 16L))))
+        ctxStore NativeHost.FiredBase Reg.R0
+        Instr(Masm.lea Reg.R0 (Mem.at Reg.R12 (int (window.CleanerCap * 24L))))
+        ctxStore NativeHost.RootBase Reg.R0
         ctxStoreImm NativeHost.RootCount window.RootCount
-        ctxStoreImm NativeHost.PermStart (hb + PermanentAreaOffset)
+        Instr(Masm.lea Reg.R0 (Mem.at heapBase (int PermanentAreaOffset)))
+        ctxStore NativeHost.PermStart Reg.R0
         ctxStore NativeHost.PermEnd Reg.R10
         ctxStore NativeHost.BootInfo Reg.R3
-        // Enter the heap and the kernel stack, run <main>(ctx).
-        imm heapBase hb
+        // Enter the heap and the kernel stack (the window end), run <main>(ctx).
         Instr(Mc.mov allocPtr Reg.R10)
-        imm Reg.SP stackTop
+        Instr(Mc.mov Reg.R0 Reg.R8)
+        Instr(Mc.add Reg.R0 Reg.R9)
+        Instr(Mc.mov Reg.SP Reg.R0)
         Instr(Mc.zero Reg.FP)
         Instr(Mc.mov (Abi.arg 0) Reg.R13)
         Instr(Masm.callReg Reg.R15)
-        LabelBlock [ (halt, seqList [ Instr [| 0xFAuy; 0xF4uy |]; Goto halt ]) ] ]
+        Goto halt ]
+    LabelBlock [
+        ("rt_kernel_start_main", body)
+        (go, layout)
+        (noWindow, seqList [ com1Line NoWindowMessage; Goto halt ])
+        (halt, seqList [ Instr [| 0xFAuy; 0xF4uy |]; Goto halt ]) ]
 
 /// The stubs of an AOT runtime module, as (symbol, body). References symbols only:
 /// `__rbt_functable`, `__rbt_heap_literals`, `__rbt_heap_literals_size` (osimg has weak
@@ -312,7 +344,7 @@ let compileAot (stubs: (string * S) list) : AotObject.AotModule =
         offsets
         |> List.mapi (fun i (name, off) ->
             let next = if i + 1 < offsets.Length then snd offsets.[i + 1] else code.Length
-            ({ Name = name; Section = ".text"; Offset = off; Size = next - off; IsExported = true; Align = 16 } : AotObject.SymbolDef))
+            ({ Name = name; Section = ".text"; Offset = off; Size = next - off; IsExported = true; Align = 0 } : AotObject.SymbolDef))
         |> Array.ofList
     { Arch = Js.Asm.Target.current
       Text = code
