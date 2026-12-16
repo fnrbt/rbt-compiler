@@ -814,4 +814,34 @@ canonical value or only the low bits (RB2 checked): `_off`/`_idx` offsets, index
 the invept type, port numbers and crypto lengths. Behaviour changes only for int arguments of intrinsic stubs.
 
 **Checked.** IntrinsicStubTests gains a case: a wrapped, non-folded `int` and its `uint32` passed to a raw
-multiply-add builtin must arrive as -2147483640 and 2147483656. test-native: ALL 17 GROUPS PASSED.
+multiply-add builtin must arrive as -2147483640 and 2147483656.
+
+
+## 28. test-native: the OS intrinsic prelude probe (`OsPreludeProbeTests`)
+
+**What.** A test-only group. `test-native/OsPrelude.fs.txt` is a copy of the fsc tree's `os/rbt_prelude.fs`: the
+123 CompilerIntrinsic stubs of fsc's prelude with the int32-port signatures (`int64` addresses and machine words,
+`int` offsets, indexes, values, ports). It is copied so that test-native never reads the fsc tree. A probe program is
+compiled with that file as the first source:
+- **Run** natively against a host buffer (above 4 GiB when the host allocates there, as on x86-64 Linux), 16 checks:
+  - `ptrRead64` and `ptrWrite64`;
+  - `ptrWrite8` and `ptrWrite16` keep only their width, and `ptrRead8` and `ptrRead16` zero-extend;
+  - `ptrRead32` returns the raw bits as an `int` (`-1`, `Int32.MinValue`), widened by `int64` and `uint32` as F# says;
+  - the `_off`/`_idx` forms take negative `int` offsets and indexes, and `int` offsets computed with int arithmetic
+    that wraps through `Int32.MinValue` and that the compiler cannot fold;
+  - `memCopyWords` with an `int` count, `cpuXchg64`, `rdtsc`, pause, the fences and `clflush`;
+  - CPUID leaf 0, `cpuReadCS` and `cpuReadRsp`;
+  - a `[<RawOverlay>]` record through `structAt`, with plain fields and bitfields.
+  The host also checks the bytes the program wrote.
+- **AOT** (`AotFrontDoor.compile`): the same program also calls every privileged intrinsic: port I/O, the CRs,
+  the MSRs, lidt/lgdt/ltr, hlt/cli/sti/wbinvd/swapgs/ud2, VMX, SVM and clflushopt. Those calls sit on a branch
+  that never runs. The text must contain each of the 33 instruction encodings, and the only undefined symbols may
+  be the runtime's (`rt_gc`, `rt_oom`).
+
+**Why.** The machine pack's own tests (change 5) call the builtins with `int64` arguments. The OS calls them through
+the prelude's signatures, with `int` values. This combination is what found the widening bug fixed in change 27.
+The group also records the coverage behind it. Every machine builtin the OS prelude names is provided by machine-x64.
+The others are the runtime's (`obj_addr`, `ctx_*`, `call_*`, `process_switch`: native-host pack) and
+`crypto_*` (crypto-x64). This matches the front-end coverage run (W7).
+
+**Checked.** Changes 27 and 28 on top of cf47ddd2: test-native ALL 20 GROUPS PASSED (301 PASS lines). The new group's two lines pass (16 run checks with the buffer above 4 GiB, 33 encodings), and so does IntrinsicStubTests with the widening case.

@@ -33,7 +33,10 @@ let main _ =
           "CryptoPackTests", TestNative.CryptoPackTests.runAll
           "FrontendLanguageTests", TestNative.FrontendLanguageTests.runAll
           "NativeHostTests", TestNative.NativeHostTests.runAll
-          "NativeBuiltinsTests", TestNative.NativeBuiltinsTests.runAll ]
+          "NativeBuiltinsTests", TestNative.NativeBuiltinsTests.runAll
+          "NativeBuiltinsTests", TestNative.NativeBuiltinsTests.runAll
+          "NativeHostTests", TestNative.NativeHostTests.runAll
+          "OsPreludeProbeTests", TestNative.OsPreludeProbeTests.runAll ]
     let failed = groups |> List.filter (fun (name, run) -> guard name run <> 0) |> List.map fst
     if failed.IsEmpty then
         printfn "test-native: ALL %d GROUPS PASSED" groups.Length
