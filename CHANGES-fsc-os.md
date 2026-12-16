@@ -845,3 +845,22 @@ The others are the runtime's (`obj_addr`, `ctx_*`, `call_*`, `process_switch`: n
 `crypto_*` (crypto-x64). This matches the front-end coverage run (W7).
 
 **Checked.** Changes 27 and 28 on top of cf47ddd2: test-native ALL 20 GROUPS PASSED (301 PASS lines). The new group's two lines pass (16 run checks with the buffer above 4 GiB, 33 encodings), and so does IntrinsicStubTests with the widening case.
+
+
+## 29. Typed front end: units of measure take the shape of their numeric type (branch fsc-os-w7)
+
+**What.** `TypedLower.planShape` and `typeDefinitionName` map FSharp.Core's measure-annotated primitives
+(`int64<'u>`, `int<'u>`, `float<'u>`, `float32<'u>`, `decimal<'u>`, the sized ints, `nativeint<'u>`) to the shape
+of the primitive they annotate (`measureAnnotatedPrimitive`).
+
+**Why.** FCS keeps `int64<kva>` as an entity of its own (`Microsoft.FSharp.Core.int64`1`), and `StripAbbreviations`
+does not remove it. Every unit-annotated value got `UnknownValue`, so the first conversion failed:
+`typed-lower: unsupported scalar conversion UnknownValue -> IntValue (W64, Signed)`. The OS's typed-address layer
+(`os/addr.fs`: `KPtr = int64<kva>`, `BufH = int<bufh>`, ...) is built on units, so this blocked it. Found by the W7
+coverage harness. Units are erased at run time, so the primitive's shape is the exact representation. JS behaviour:
+unit-annotated values used to be `UnknownValue` there too, and now they get the primitive's shape (a fix, not a
+regression).
+
+**Checked.** test-native: FrontendLanguageTests gains "units of measure take the shape of their numeric type"
+(`int64<kva>` arithmetic and conversions, a 64-bit value above 2^32, `int<bufh>`, `float<m>`). Without the change it
+fails with the error above. With it: test-native ALL 17 GROUPS PASSED.

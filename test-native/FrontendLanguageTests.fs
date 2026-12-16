@@ -1,6 +1,6 @@
 /// Front-end language features run natively (front end -> HighLang -> LowIR -> native code, in
 /// SemispaceRuntime with a NativeFuncTable; no JS runtime): conditional compilation symbols
-/// (TypedFrontend.defines) and exceptions.
+/// (TypedFrontend.defines), exceptions, and units of measure.
 ///
 /// Not covered yet: a handler that matches an exception by TYPE (`| Bad code ->`, `:? T`). It tests
 /// the exception's type chain with the runtime builtin `fsharp_string_contains`, which only the JS
@@ -68,7 +68,22 @@ let private cases : (string * string list * string list * int64 * int64) list =
         "    let a = guarded 1"
         "    let b = guarded 0"
         "    log * 100 + a * 10 + b" ],
-      0L, 190L ]
+      0L, 190L
+      "units of measure take the shape of their numeric type",
+      [],
+      [ "[<Measure>] type kva"
+        "[<Measure>] type bufh"
+        "[<Measure>] type m"
+        "type KPtr = int64<kva>"
+        "let kptrOf (raw: int64) : KPtr = raw * 1L<kva>"
+        "let kAdd (k: KPtr) (off: int) : KPtr = kptrOf (int64 k + int64 off)"
+        "let scale (d: float<m>) : float<m> = d * 2.0"
+        "let main (x: int) : int ="
+        "    let k = kAdd (kptrOf (int64 x)) 0x10000"
+        "    let big = kAdd (kptrOf 0x1_0000_0000L) 5"
+        "    let h : int<bufh> = 3<bufh>"
+        "    int (int64 k) + int ((int64 big) >>> 32) + int h + int (float (scale 1.5<m>))" ],
+      7L, 65550L ]
 
 let private runCase (dir: string) (index: int) (defines: string list) (source: string) (arg: int64) : int64 =
     let path = Path.Combine(dir, sprintf "lang%d.fs" index)
