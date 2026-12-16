@@ -292,6 +292,23 @@ let private programCases : ProgramCase list =
         Setup = noSetup
         Expected = 1605L
         Check = fun _ -> None }
+      { StructDialect = false
+        Name = "unit-of-measure fields take their primitive's width and sign (int<m>, int16<m>, int64<m>)"
+        Source =
+          [ "[<Measure>] type sid"
+            "[<Measure>] type kva"
+            "[<Struct; RawOverlay>]"
+            "type M = { mutable a: int<sid>; mutable b: int16<sid>; mutable c: int64<kva>; mutable d: byte }"
+            "let main (addr: int64) : int ="
+            "    let mutable m = structAt<M> addr"
+            "    m.a <- -7<sid>"
+            "    m.b <- -2s<sid>"
+            "    m.c <- 0x1122334455667788L<kva>"
+            "    m.d <- 9uy"
+            "    if int m.a = -7 && int m.b = -2 && int64 m.c = 0x1122334455667788L then overlaySizeOf<M> () else -1" ]
+        Setup = noSetup
+        Expected = 17L
+        Check = fun p -> u32At 0 0xFFFFFFF9u p |> Option.orElse (u32At 4 0xFFFEu p) |> Option.orElse (u32At 8 0x55667788u p) |> Option.orElse (u32At 16 9u p) }
       { StructDialect = true
         Name = "dialect knob: every [<Struct>] record is an overlay"
         Source =

@@ -1039,3 +1039,13 @@ names, transitively, through its bound expression. Before, such a root got an em
 (`rt_copy_graph` copied no module values) and escaped the mutable-global check. test-native
 HeapEntryRootsTests: a local closure through a local `let rec` reaches exactly its
 `[<PerProc>]` global; a local closure reaching a plain module array fails.
+
+## 49. Raw overlays: unit-of-measure fields take their primitive's width (branch fsc-os-rb8b)
+
+A `[<RawOverlay>]` field typed `int<sid>`, `int64<kva>`, `int16<m>` (FSharp.Core's measure-annotated
+abbreviations, entities of their own such as `int`1`) failed with "an overlay field is an integer,
+bool, char or float". `RawOverlay.fieldWidth` now maps them through `measureAnnotatedPrimitive`
+(moved here from TypedLower, which calls it), so they lay out and read exactly like the primitive:
+4/2/8 bytes, signed reads sign-extend. The OS overlays carry units (`int<regoff>`, `int<bytes>`).
+test-native RawOverlayTests: `{ a: int<sid>; b: int16<sid>; c: int64<kva>; d: byte }` stores -7, -2
+and a 64-bit value at 0/4/8, the byte at 16, reads them back signed, size 17.

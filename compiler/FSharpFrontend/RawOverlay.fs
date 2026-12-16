@@ -126,10 +126,33 @@ let private bitsOf (f: FSharpField) =
     | Some n -> Some n
     | None -> try pick f.FieldAttributes with _ -> None
 
+/// FSharp.Core's unit-of-measure forms of the primitives (`int64<kva>`, `float<m>`, `int<bufh>`)
+/// are measure-annotated abbreviations. FCS keeps them as entities of their own (`int64`1`), and
+/// StripAbbreviations does not remove them. Units are erased at run time, so each one takes the
+/// shape of the primitive it annotates.
+let measureAnnotatedPrimitive (fullName: string) =
+    let name = match fullName.IndexOf '`' with -1 -> fullName | i -> fullName.Substring(0, i)
+    match name with
+    | "Microsoft.FSharp.Core.sbyte" | "Microsoft.FSharp.Core.int8" -> Some "System.SByte"
+    | "Microsoft.FSharp.Core.byte" | "Microsoft.FSharp.Core.uint8" -> Some "System.Byte"
+    | "Microsoft.FSharp.Core.int16" -> Some "System.Int16"
+    | "Microsoft.FSharp.Core.uint16" -> Some "System.UInt16"
+    | "Microsoft.FSharp.Core.int" | "Microsoft.FSharp.Core.int32" -> Some "System.Int32"
+    | "Microsoft.FSharp.Core.uint" | "Microsoft.FSharp.Core.uint32" -> Some "System.UInt32"
+    | "Microsoft.FSharp.Core.int64" -> Some "System.Int64"
+    | "Microsoft.FSharp.Core.uint64" -> Some "System.UInt64"
+    | "Microsoft.FSharp.Core.nativeint" -> Some "System.IntPtr"
+    | "Microsoft.FSharp.Core.unativeint" -> Some "System.UIntPtr"
+    | "Microsoft.FSharp.Core.float" -> Some "System.Double"
+    | "Microsoft.FSharp.Core.float32" -> Some "System.Single"
+    | "Microsoft.FSharp.Core.decimal" -> Some "System.Decimal"
+    | _ -> None
+
 /// Byte width of an overlay field, and whether it is a bool.
 let private fieldWidth (ownerName: string) (f: FSharpField) =
     let ty = f.FieldType.StripAbbreviations()
     let name = if ty.HasTypeDefinition then (try ty.TypeDefinition.FullName with _ -> "") else ""
+    let name = measureAnnotatedPrimitive name |> Option.defaultValue name   // int<sid>, int64<kva>, ...
     match name with
     | "System.Byte" | "System.SByte" -> 1, false
     | "System.Boolean" -> 1, true
