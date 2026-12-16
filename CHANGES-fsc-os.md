@@ -969,3 +969,13 @@ RC.md 9.3. Option `TypedLower.heapEntryCheck` ("off" by default; the AOT front d
   pass-through, slot set = exactly the reached heap values, the .rodata bitmap, the relocation at the
   call, JIT `heap_entry_slots` returns the resolved address, error for an unmarked mutable array,
   `HeapEntryFunctions` by name.
+
+## 43. native-host: closure thunks shift arguments (plain SysV callers)
+
+`closure_thunk_write dst record` now writes a 28-byte thunk
+(`mov rdx, rsi; mov rsi, rdi; mov rdi, record; mov rax, rt_closure_entry; jmp rax`;
+`closureThunkSize` 22 -> 28). A raw caller (ISR stub, SYSCALL stub, `call_raw*`) passes
+arg1 in RDI and arg2 in RSI like any SysV function. rt_closure_entry itself is unchanged
+(RDI = record, args RSI/RDX). This is the OS layer's `fsharpEntry1/2` (os/stubs.fs).
+Test: the rt_closure_entry case also runs a 1-arg and a 2-arg closure through thunks in
+executable memory (`callRaw2 thunk a b`; 807 and 63).

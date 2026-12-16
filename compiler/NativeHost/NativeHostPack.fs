@@ -245,11 +245,14 @@ let private stubAddr (name: string) (a: InlineEmitArgs) =
     | Some addr -> MovAddrSlot(inlineResult, addr)
     | None -> MovSymAddr(inlineResult, name)
 
-/// Bytes of a closure thunk (x64): mov rdi, record; mov rax, rt_closure_entry; jmp rax.
-let closureThunkSize = 22
+/// Bytes of a closure thunk (x64): mov rdx, rsi; mov rsi, rdi; mov rdi, record;
+/// mov rax, rt_closure_entry; jmp rax.
+let closureThunkSize = 28
 
 /// closure_thunk_write dst record: write a raw-callable thunk at `dst` (closureThunkSize bytes
-/// of executable memory) that enters rt_closure_entry with `record`.
+/// of executable memory) that enters rt_closure_entry with `record`. The thunk shifts the
+/// raw caller's arguments up one register, so a plain SysV caller passes arg1 in RDI and
+/// arg2 in RSI (rt_closure_entry takes the record in RDI and the arguments in RSI/RDX).
 let private closureThunkWrite (a: InlineEmitArgs) =
     if Target.current <> Target.X64 then failwith "closure_thunk_write: x64 only"
     match a.Args with
@@ -257,15 +260,16 @@ let private closureThunkWrite (a: InlineEmitArgs) =
         seqList [
             loadAtomTo a.Ctx dst inlineScratch1
             loadAtomTo a.Ctx record inlineScratch2
-            Instr(Masm.movImm W64 inlineResult 0xBF48L)          // 48 BF: mov rdi, imm64
-            Instr(Masm.store W16 (Mem.at inlineScratch1 0) inlineResult)
-            Instr(Mc.st64 inlineScratch1 2 inlineScratch2)
+            // 48 89 F2: mov rdx, rsi | 48 89 FE: mov rsi, rdi | 48 BF: mov rdi, imm64
+            Instr(Masm.movImm W64 inlineResult 0xBF48FE8948F28948L)
+            Instr(Mc.st64 inlineScratch1 0 inlineResult)
+            Instr(Mc.st64 inlineScratch1 8 inlineScratch2)
             Instr(Masm.movImm W64 inlineResult 0xB848L)          // 48 B8: mov rax, imm64
-            Instr(Masm.store W16 (Mem.at inlineScratch1 10) inlineResult)
+            Instr(Masm.store W16 (Mem.at inlineScratch1 16) inlineResult)
             stubAddr "rt_closure_entry" a
-            Instr(Mc.st64 inlineScratch1 12 inlineResult)
+            Instr(Mc.st64 inlineScratch1 18 inlineResult)
             Instr(Masm.movImm W64 inlineResult 0xE0FFL)          // FF E0: jmp rax
-            Instr(Masm.store W16 (Mem.at inlineScratch1 20) inlineResult)
+            Instr(Masm.store W16 (Mem.at inlineScratch1 26) inlineResult)
             zeroResult ]
     | _ -> failwith "closure_thunk_write takes two arguments"
 

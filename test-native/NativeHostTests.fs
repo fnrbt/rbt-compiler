@@ -47,6 +47,8 @@ let intrinsicDecls =
           "    let callRaw2 (code: int64) (a: int64) (b: int64) : int64 = 0L"
           "    [<CompilerIntrinsic(\"call_raw3\")>]"
           "    let callRaw3 (code: int64) (a: int64) (b: int64) (c: int64) : int64 = 0L"
+          "    [<CompilerIntrinsic(\"closure_thunk_write\")>]"
+          "    let closureThunkWrite (dst: int64) (record: int64) : unit = ()"
           "    [<CompilerIntrinsic(\"closure_entry_addr\")>]"
           "    let closureEntryAddr () : int64 = 0L"
           "    [<CompilerIntrinsic(\"root_set\")>]"
@@ -201,6 +203,12 @@ let private entryCase =
           "        // And the entry still works afterwards."
           "        let r4 = callRaw3 (closureEntryAddr ()) x 6L 0L"
           "        let threw2 = ctxRead64 -168L"
+          "        // Thunks (host-provided executable memory at [x+48]): plain SysV callers, arg1 in RDI."
+          "        let t = read64 (x + 48L)"
+          "        closureThunkWrite t x"
+          "        closureThunkWrite (t + 32L) (x + 16L)"
+          "        let r5 = callRaw2 t 8L 0L"
+          "        let r6 = callRaw2 (t + 32L) 5L 6L"
           "        write64 (x + 64L) r"
           "        write64 (x + 72L) ok1"
           "        write64 (x + 80L) ok2"
@@ -209,6 +217,8 @@ let private entryCase =
           "        write64 (x + 104L) threw"
           "        write64 (x + 112L) r4"
           "        write64 (x + 120L) threw2"
+          "        write64 (x + 128L) r5"
+          "        write64 (x + 136L) r6"
           "        0L"
           "" ]
 
@@ -393,13 +403,18 @@ let runAll () : int =
     try
         // heapOk 1 + allocOk 10 + 4 * 100 + (5 * 3 + 7 + 8) * 1000
         check "context access, obj_addr, call_closure0/1" 430411L (fun () -> runWithStubs "ctx" contextCase 7L)
-        + check "rt_closure_entry via call_raw3 (1- and 2-arg closures, uncaught throw), root_set, cleaner_add" 1L
+        + check "rt_closure_entry via call_raw3 (1- and 2-arg closures, uncaught throw) and via arg-shifting thunks, root_set, cleaner_add" 1L
             (fun () ->
                 use heap = new Host.NativeHeap(1 <<< 20)
-                let r = runOn heap "entry" entryCase (int64 scratch)
-                // r, cleaner adds, 2-arg result, throw result, EntryThrew, after-throw result, EntryThrew
-                let got = [ for i in 0 .. 7 -> Marshal.ReadInt64(scratch + nativeint (64 + 8 * i)) ]
-                let expected = [ 507L; 1L; 1L; 41L; 0L; 1L; 607L; 0L ]
+                let code = Js.Asm.Memory.allocateExecutable 4096
+                Marshal.WriteInt64(scratch + 48n, int64 code)
+                let r =
+                    try runOn heap "entry" entryCase (int64 scratch)
+                    finally Js.Asm.Memory.freeExecutable code 4096
+                // r, cleaner adds, 2-arg result, throw result, EntryThrew, after-throw result, EntryThrew,
+                // thunk 1-arg result, thunk 2-arg result
+                let got = [ for i in 0 .. 9 -> Marshal.ReadInt64(scratch + nativeint (64 + 8 * i)) ]
+                let expected = [ 507L; 1L; 1L; 41L; 0L; 1L; 607L; 0L; 807L; 63L ]
                 if got <> expected then printfn "    entry values %A (expected %A)" got expected
                 if r <> 0L || got <> expected || heap.CleanerCount <> 2 || heap.Root 3 = 0L then -1L else 1L)
         + check "runtimeModule: AOT stubs export rt_kernel_start/rt_proc_entry/rt_closure_entry/rt_gc/rt_oom" 5L
