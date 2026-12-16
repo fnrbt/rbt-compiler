@@ -35,8 +35,8 @@
     <Compile Include="OsPreludeProbeTests.fs" />
     <None Include="OsPrelude.fs.txt" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="FrontendLanguageTests.fs" />
-    <Compile Include="NativeHostTests.fs" />
     <Compile Include="NativeBuiltinsTests.fs" />
+    <Compile Include="NativeHostTests.fs" />
     <Compile Include="StaticScalarGlobalsTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>

@@ -259,7 +259,7 @@ no data is the same bytes.
 table of two Abs64 slots keeps both target functions, drops an unreferenced data symbol, and rebases the
 slots. Tested together with change 5 (one build); this commit alone differs only by that change.
 
-## 5. AOT module file format `RBTAOTM1` (`writeModule` / `readModule`)
+## 9. AOT module file format `RBTAOTM1` (`writeModule` / `readModule`)
 
 **What.** `AotObject.writeModule : AotModule -> byte[]` and `readModule : byte[] -> AotModule`: a versioned,
 deterministic little-endian container for one module. It holds the arch, the `.text`/`.rodata`/`.data` bytes
@@ -425,7 +425,7 @@ every producer.
 the result through the file format. test-native: ALL 16 GROUPS PASSED, and the existing RBTAOTM1
 round-trip and linkStatic tests still pass.
 
-## 13. Crypto routines as an AOT module: `Js.CryptoBackend.Pack.routinesModule`
+## 16. Crypto routines as an AOT module: `Js.CryptoBackend.Pack.routinesModule`
 
 **What.**
 - `routinesModule (roots: string list) : AotModule` holds `roots` and every routine they reach, one
@@ -449,78 +449,7 @@ round-trip and linkStatic tests still pass.
 
 test-native: ALL 16 GROUPS PASSED (257 PASS lines).
 
-## 17. Native host block and heap window layout (`Js.Runtime.NativeHostLayout`)
-
-**What.** `compiler/Runtime/NativeHostLayout.fs` describes the memory of a native (non-JS) heap.
-- **Host block**: 256 bytes directly below the RuntimeContext. Its fields are negative offsets from the context
-  address, so `ctxRead64`/`ctxWrite64` reach them with no ContextSize change (the context tail is full):
-  Magic -8 ("RBTNHB01"), GcActive -16, GcCount -24, LiveBytes -32, CleanerBase -40, CleanerCount -48,
-  CleanerCap -56, FiredBase -64, FiredCount -72, RootBase -80, RootCount -88, PermStart -96, PermEnd -104,
-  EmbedderBlock -112 (the embedder's own block, e.g. the OS's per-proc block), BootInfo -120, GcFree -128
-  (collector scratch), OomReason -136, OomAux -144, CopyDst -152, CopyCap -160 (graph-copy scratch),
-  EntryThrew -168 (rt_closure_entry ended in an uncaught exception).
-- **Heap window**: `[host block | context (1568) | heap base: 8-byte null word | permanent area | semi A | semi B]`,
-  contiguous, all refs below 4 GiB. The permanent area starts at `PermanentAreaOffset` = 8 (heap literals baked
-  by the AOT image are relative to it; the collector never moves it). `NativeHeapWindow.layout` computes it.
-- Cleaner entries are 16 bytes: (ref, cookie).
-
-**Why.** Many small per-process heaps (the fsc OS model) need per-heap collector state, weak cleaner tables
-and a strong root table that the runtime and the embedder both find from R14 alone.
-
-**Risk.** None for JS/wasm: a new file that nothing in the JS path uses.
-
-## 18. Native host pack (`compiler/NativeHost`, pack `native-host`) and its stubs
-
-**What.** New project `Rbt.Compiler.NativeHost` (`Js.NativeHostBackend.Pack.pack`, installed with
-`Backend.install` like the other packs). Builtins (all `[<CompilerIntrinsic>]`-reachable, x64 only):
-- `ctx_self_addr`, `ctx_read64 off`, `ctx_write64 off v` (writing offset 0 also moves R12), `reload_alloc_ptr`,
-  `gc_slot_bytes` (4), `obj_addr r` (absolute address of a reference).
-- `call_raw0..call_raw3 code a b c`: call raw machine code at address `code` with the SysV ABI (RDI, RSI, RDX;
-  result RAX). R12 is synced before and reloaded after; the callee must preserve the SysV callee-saved registers
-  (it does) and not touch the heap. Replaces fsc's fake closures `[0][code]`.
-- `call_closure0 c`, `call_closure1 c x`: call a real F# closure given its absolute address (Core lowering to a
-  plain closure call).
-- `process_switch save load ctx`: save RSP/RBP/RBX in `save` (24 bytes), load them from `load`, switch heap
-  (R14 := ctx + 1568, R12 := [ctx]); a new process starts in `rt_proc_entry` (see below), `proc_entry_addr ()`.
-- `root_set i v`, `root_get i`: the host's strong root table (traced by the collector).
-- `cleaner_add obj cookie`: register a weak cleaner entry; 1 = added, 0 = table full.
-- `closure_entry_addr ()`, `closure_thunk_write dst record`: the raw-callable door into a closure (below).
-
-Stubs (`Js.NativeHostBackend.Stubs`, StructuredAsm, JIT via `compileJit` or AOT via `aotStubs`):
-- `rt_proc_entry`: first code of a new process; calls the unit->unit closure in RBX; traps (0x50) if it returns.
-- `rt_closure_entry`: **native entry contract** (raw code -> F# closure). SysV: RDI = entry record (outside any
-  heap: +0 context address, +8 root-table index of the pinned closure), RSI/RDX = the closure's arguments
-  (curried 2-argument closures get both), result in RAX. Saves the SysV callee-saved registers, sets R14/R12 from
-  the record's context, sets Context.EntryRBP when it is 0, links a catch frame, calls the closure by the
-  internal convention, writes R12 back, restores EntryRBP. An exception the closure does not catch ends at the
-  entry: result 0, host EntryThrew = 1, the exception in Context.ExceptionValue. Rules for callers: CLD first;
-  XMM registers are clobbered; a closure entered while compiled code of the SAME heap is live below (an
-  interrupt, or raw code reached by call_raw from that heap) must not allocate (and an interrupt entry must not
-  throw). `closure_thunk_write` writes a 22-byte x64 thunk (`mov rdi, record; mov rax, rt_closure_entry;
-  jmp rax`), so one address is a raw entry for one closure.
-- `rt_gc`: the GC trampoline glue (native args frame pointer, stack pointer) to a collector routine
-  (`rt_gc_collect`, in the native runtime pack that follows this change). `rt_oom`: records reason/aux in the
-  host block and traps (0x51). Names match the AOT front door's `GcTrampolineSymbol`/`HeapExhaustedSymbol`.
-- `rt_kernel_start` (AOT only, self-contained asm): image entry for the UEFI stub (RDI = boot info, RSI =
-  `<main>`). cli, cld; lays out the boot window (KernelWindow.standard: 2 MiB..10 MiB, the last 1 MiB the kernel
-  stack): header page and tables zeroed, `__rbt_heap_literals` (`[__rbt_heap_literals_size]` bytes) copied to
-  heap offset 8 (= AotFrontDoor LiteralAreaOffset), semispaces after them; context and host block filled
-  (BootInfo too); RSP := the kernel stack top, FP = 0, `<main>(ctx)`; halts if it returns.
-- `Stubs.runtimeModule window collector`: the stubs as one AotModule for osimg (`collector = None`: rt_gc
-  traps, for images that never collect). References only `__rbt_functable`, `__rbt_heap_literals`,
-  `__rbt_heap_literals_size` (and the collector symbol).
-
-`Js.NativeHostBackend.NativeHeapHost`: an in-process host (`NativeHeap` windows in unmanaged memory, `run`
-compiles a program and the stubs into one JIT and runs `<main>` on a chosen heap) used by the tests.
-
-**Tests.** test-native group `NativeHostTests`: context builtins and `call_closure1`; `process_switch` coroutine
-ping-pong between two stacks; `rt_closure_entry` reached through `call_raw3` with a 1-argument closure, a curried
-2-argument closure, an uncaught throw (result 0, EntryThrew 1) and a call after it, plus `root_set` and
-`cleaner_add`; `runtimeModule` exports and references. Run: `rbt_native.sh` (test-native ALL 18 GROUPS PASSED).
-
-**Risk.** None for JS/wasm: a separate project; nothing in the shared code paths changed.
-
-## 19. `rbtc` emits the crypto routines a program calls: `AotFrontDoor.cryptoRoutinesFor`
+## 17. `rbtc` emits the crypto routines a program calls: `AotFrontDoor.cryptoRoutinesFor`
 
 The AOT front door installs the crypto pack. `AotFrontDoor.cryptoRoutinesFor m` builds
 `Js.CryptoBackend.Pack.routinesModule` from the module's undefined `crypto_*` symbols, or gives None
@@ -644,8 +573,6 @@ JS aliases there (a pack is never installed by the JS engine).
 
 **Checked.** test-native: ALL 18 GROUPS PASSED (282 PASS lines; NativeBuiltinsTests has 17).
 
-## 20. machine-x64: `cpu_read_flags`, `cpu_read_rbp`, `cpu_cpuid_regs`
-
 ## 22. machine-x64: `cpu_read_flags`, `cpu_read_rbp`, `cpu_cpuid_regs`
 
 These three intrinsics replace the OS's raw fake-closure stubs for RFLAGS, RBP and full CPUID
@@ -679,8 +606,6 @@ Tests (AotFrontDoorTests): an array program gets a runtime module and links with
 undefined; a program without runtime calls gets none; the default encoder is StringObject.encode.
 
 test-native: ALL 18 GROUPS PASSED (294 PASS lines).
-
-
 
 ## 24. Native host block and heap window layout (`Js.Runtime.NativeHostLayout`)
 
@@ -755,40 +680,7 @@ ping-pong between two stacks; `rt_closure_entry` reached through `call_raw3` wit
 
 **Risk.** None for JS/wasm: a separate project; nothing in the shared code paths changed.
 
-## 26. Native-host runtime: the Cheney collector with cleaners, heap windows, graph copy (`Js.NativeHostBackend.Runtime`)
-
-**What.** `compiler/NativeHost/NativeHostRuntime.fs`, a `NativeBuiltins` pack (QuoteLang, all NoGc except
-`gc_collect`):
-- `rt_gc_collect fp sp`: the collector of the current heap (R14), behind the `rt_gc` stub. Cheney copy; roots are
-  the context root words (ExceptionValue, EmbedderStateRoot, EmbedderModuleRoot), the linked root frames of
-  compiled code (GcRootSpillBase: bitmap frames and argument-area frames) and the host's strong root table. Scan
-  rules and object sizes are SemispaceRuntime's. Only references into the current from-space move, so the
-  permanent literal area is never copied. Then the cleaner pass: a survivor's entry gets the new reference; a dead
-  object's entry is dropped and its cookie appended to the fired list (no code runs in the GC; the embedder drains
-  the list at safe points, e.g. the OS's bufDrainReleases). Writes GcCount, LiveBytes, the semispace swap, and
-  AllocPtr last. To-space overflow records OomReason 0x101 / unknown heap tag 0x102 in the host block.
-- `gc_collect ()`: collect now from compiled code (a safepoint call); returns the live bytes.
-- `rt_heap_window_init start total permSrc permBytes cleanerCap rootCount`: lay out a heap window in caller-owned
-  memory (start 4 KiB aligned): host block and context in the first page, permanent area copied to heap offset 8,
-  tables at the end, two semispaces between; returns the context address. Same layout as rt_kernel_start.
-- `rt_copy_graph ref dstCtx`: copy the graph reachable from `ref` (current heap) into the current semispace of the
-  idle heap `dstCtx`; returns the reference in the destination heap (0 when it does not fit). The source is not
-  modified; the destination's other semispace serves as the forwarding hash table. For spawning a proc: its
-  closure is built in the parent's heap and copied into the child's.
-- `Runtime.aotModule options`: the pack as its own AOT module ("native-host-runtime"), to link with
-  `Stubs.runtimeModule window (Some "rt_gc_collect")`.
-
-`NativeHeapHost.run heap table collect prog` now puts the runtime in the JIT when `collect` (rt_gc -> rt_gc_collect).
-
-**Tests.** test-native `NativeHostTests`: gate S2 in-process. Two procs, each with its own heap (A by the host, B
-laid out by `rt_heap_window_init` from F#), the worker closure copied from A into B with `rt_copy_graph`, 12 rounds of
-`process_switch` ping-pong, each round allocating 2000-element lists in both heaps: 6 collections in A, 5 in B,
-every result right, cleaners fire in both heaps (cookies of the right heap only), `gc_collect` at the end. Also the
-runtime AOT module's exports. Run: `rbt_native.sh` (test-native ALL 19 GROUPS PASSED, 300 PASS lines).
-
-**Risk.** None for JS/wasm: the native-host project only.
-
-## 27. AOT front door installs the native-host pack; `rbtc --kernel` writes the kernel runtime stubs
+## 26. AOT front door installs the native-host pack; `rbtc --kernel` writes the kernel runtime stubs
 
 `AotFrontDoor.installPacks` adds `Js.NativeHostBackend.Pack.pack`, so OS intrinsics such as obj_addr,
 ctx_*, process_switch, call_closure*, call_raw* and root_* compile through rbtc.
@@ -865,8 +757,6 @@ regression).
 (`int64<kva>` arithmetic and conversions, a 64-bit value above 2^32, `int<bufh>`, `float<m>`). Without the change it
 fails with the error above. With it: test-native ALL 17 GROUPS PASSED.
 
-
-
 ## 30. Native-host runtime: the Cheney collector with cleaners, heap windows, graph copy (`Js.NativeHostBackend.Runtime`)
 
 **What.** `compiler/NativeHost/NativeHostRuntime.fs`, a `NativeBuiltins` pack (QuoteLang, all NoGc except
@@ -900,31 +790,7 @@ runtime AOT module's exports. Run: `rbt_native.sh` (test-native ALL 19 GROUPS PA
 
 **Risk.** None for JS/wasm: the native-host project only.
 
-## 31. Spawn copy with a module slot set (RC.md 9.3): `rt_copy_graph root dstCtx moduleRec slotSet`
-
-**What.** `rt_copy_graph` takes the module record (`moduleRec`, 0 = the current heap's ctx EmbedderModuleRoot)
-and a slot set: 0 = every slot, else the address of `{ u64 wordCount; u64 bits[wordCount] }`, bit i = module
-record field i is copied. The record is copied first and its unselected fields are zeroed before the scan, so
-nothing reachable only through them reaches the child; the copy becomes the destination's EmbedderModuleRoot.
-Values outside the current from-space (literal area, `__rbt_statics`, raw memory) are never copied, so module
-scalars under StaticScalarGlobals stay shared. The front end (RB6) passes a heap-entry root's slot set through a
-hidden argument (`heap_entry_slots f`). Host block: CopyModule -176, CopySlots -184 (copy scratch).
-`NativeHeapHost.run` also compiles every installed NativeBuiltins pack (the F# runtime's allocators) after the
-collector.
-
-**Tests.** test-native `NativeHostTests`, S2 9.3 cases (a), (d), (f) in-process: a proc's closure in a per-proc
-module global survives its collections and is called after them; the two procs' globals stay independent (A
-reads its own closure every round while B reassigns its copy); a 4000-element module array outside the slot set
-never reaches the child (the child heap holds 144 bytes after spawn). ALL 20 GROUPS PASSED.
-
-## 32. native-host: `call_closure0/1` state their result kind (Int)
-
-**What.** The closure calls `call_closure0/1` lower to now state their result as a raw Int, as the intrinsics are
-declared (`int`/`int64`; unit results are ignored). With no stated kind LowerToLowIR rejected 20 of the 68 OS
-files ("the result of a call of closure ... has no stated kind", ipc.fs gcPinCall0/1, gcRunAllCleaners, ...).
-Test: a unit closure through `call_closure0` in the context case.
-
-## 33. `rbtc --kernel` links the collector: kernel stubs call `rt_gc_collect`; one runtime module for program + stubs
+## 31. `rbtc --kernel` links the collector: kernel stubs call `rt_gc_collect`; one runtime module for program + stubs
 
 `AotFrontDoor.installPacks` installs the native-host runtime pack (`Js.NativeHostBackend.Runtime.pack`)
 with NativeBuiltins. `kernelRuntime ()` builds the stubs with the collector `rt_gc_collect`.
@@ -1022,8 +888,6 @@ any Defines.
 
 test-native: ALL 22 GROUPS PASSED (318 PASS lines).
 
-
-
 ## 38. Spawn copy with a module slot set (RC.md 9.3): `rt_copy_graph root dstCtx moduleRec slotSet`
 
 **What.** `rt_copy_graph` takes the module record (`moduleRec`, 0 = the current heap's ctx EmbedderModuleRoot)
@@ -1064,3 +928,18 @@ indirectly, so they stay roots.
 
 **Tests.** test-native `NativeHostTests`: a recursive NoAlloc function using native-host builtins, and one reading a
 list (inline head/tail), compile through the AOT front door; a NoAlloc function whose callee allocates a list fails, naming the chain. ALL 22 GROUPS PASSED.
+
+## 41. Branch rebased onto master f4c09c08 (2026-12-16)
+
+At the user's request, fsc-os was rebased onto master f4c09c08 ("Remove Rbt.* prefix sniffing in
+ProjectResolve; require explicit package:<id> opt-in"). The stream merges were linearized: 43 commits,
+same content. The heads before the rebase are kept as tags `pre-rebase-1216/<branch>`, along with the
+fsc pins `pre-rebase-1216/pin-RC.6` (76478657) and `pin-RC.7` (51b01f63).
+
+The rebase reordered the union-resolved lists (this file, test-native's Program.fs groups and its
+fsproj), so they are restored here to their pre-rebase content. With this commit the tree equals the
+pre-rebase head plus f4c09c08.
+
+f4c09c08 does not affect this branch. The AOT front door and rbtc pass source files directly
+(`TypedLower.setSourcePaths`) and declare no input projects, so `ProjectResolve` (prefix sniffing,
+package harvest, `package:<id>`) is never consulted. No `package:<id>` opt-in is needed.

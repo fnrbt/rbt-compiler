@@ -33,8 +33,6 @@ let main _ =
           "AotFrontDoorTests", TestNative.AotFrontDoorTests.runAll
           "CryptoPackTests", TestNative.CryptoPackTests.runAll
           "FrontendLanguageTests", TestNative.FrontendLanguageTests.runAll
-          "NativeHostTests", TestNative.NativeHostTests.runAll
-          "NativeBuiltinsTests", TestNative.NativeBuiltinsTests.runAll
           "StaticScalarGlobalsTests", TestNative.StaticScalarGlobalsTests.runAll
           "NativeBuiltinsTests", TestNative.NativeBuiltinsTests.runAll
           "NativeHostTests", TestNative.NativeHostTests.runAll
