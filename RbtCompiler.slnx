@@ -5,6 +5,8 @@
   <Project Path="compiler/Machine/Compiler.Machine.fsproj" />
   <Project Path="compiler/FSharpFrontend/Core/Compiler.FSharpFrontend.Core.fsproj" />
   <Project Path="compiler/FSharpFrontend/Compiler.FSharpFrontend.fsproj" />
+  <Project Path="compiler/Native/Compiler.Native.fsproj" />
+  <Project Path="rbtc/Rbtc.fsproj" />
   <Project Path="compiler/JavaScript/Compiler.JavaScript.fsproj" />
   <Project Path="js/Js.fsproj" />
   <Project Path="js/QuoteRuntime/Js.QuoteRuntime.fsproj" />

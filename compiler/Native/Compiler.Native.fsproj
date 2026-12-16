@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Native/AOT front door: typed F# sources -> relocatable AotModule, with no JS runtime.
+       Installs the F# and machine-intrinsics packs, lowers closure calls against a link-time
+       function table and emits that table as .data. Used by rbtc and by hosts that link images. -->
+
+  <PropertyGroup>
+    <PackageId>Rbt.Compiler.Native</PackageId>
+    <Description>AOT front door for the Rbt compiler: typed F# sources to a relocatable module without the JS runtime.</Description>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="AotFrontDoor.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\FSharpFrontend\Core\Compiler.FSharpFrontend.Core.fsproj" />
+    <ProjectReference Include="..\Machine\Compiler.Machine.fsproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" Version="10.1.403" />
+  </ItemGroup>
+
+</Project>

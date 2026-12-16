@@ -275,3 +275,31 @@ reads this format with its own small reader and checks it against this writer.
 
 **Checked.** test-native: ALL 11 GROUPS PASSED (131 PASS lines). New GeneralizationTests case (X64 and Arm64):
 write -> read -> write is byte-identical and keeps sections, symbols, both relocation kinds and the GC table.
+
+## 10. AOT front door (`compiler/Native`, `Rbt.Compiler.Native`) and the `rbtc` CLI
+
+**What.**
+- `Js.Native.AotFrontDoor` compiles typed F# sources to one relocatable `AotModule` without the JS runtime.
+  - Installs the F# and machine-intrinsics packs.
+  - Front end → HighLang → CPS → LowIR, with closure calls against the link-time table symbol
+    `__rbt_functable` (`LowerToLowIR.funcTableSymbol`). Table indices are handed out by counting, not by
+    a runtime table.
+  - `compileProgramToAotModule` with `rt_gc` / `rt_oom` as the GC-trampoline and heap-exhausted symbols.
+  - Appends the table to `.data`: slot i is a DataRelocation to the function lowering gave index i. Table
+    functions are exported so dead-code removal keeps them.
+  - The module exports the entry-convention wrapper `<main>`: module initialisers in file order, then the
+    entry call.
+  - `undefinedSymbols` lists what the linker or runtime must supply.
+- `rbtc` (rbtc/Rbtc.fsproj): `rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--sources-from LIST] FILE...`
+  writes an RBTAOTM1 file and prints the undefined symbols.
+
+**Why.** This is the producer side of the image pipeline (rbtc → .rbo → osimg). It is general: nothing in it
+is OS-specific beyond the default runtime symbol names, which are options.
+
+**Not yet.** String literals (a per-heap permanent area, `__rbt_heap_literals`) and front-end defines come
+next. The runtime builtins (`fsharp_*`) and the crypto routines module will also be linked in by rbtc.
+
+**Checked.** test-native: ALL 15 GROUPS PASSED (223 PASS lines). The new AotFrontDoorTests group checks that
+`<main>` is exported, that the table has one relocation per slot to a defined function, that text references
+the table, that only runtime symbols are undefined, and the RBTAOTM1 round trip. An rbtc smoke run on the
+same closure program gives text 1191 B, data 24 B (3 slots) and 3 data relocations, with only `rt_gc` undefined.
