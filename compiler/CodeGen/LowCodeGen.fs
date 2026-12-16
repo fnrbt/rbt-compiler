@@ -12243,7 +12243,8 @@ let compileProgramToAotModule
                       Section = ".text"
                       Offset = startOff
                       Size = size
-                      IsExported = (name = "<main>" || options.ExportedSymbols.Contains name) }
+                      IsExported = (name = "<main>" || options.ExportedSymbols.Contains name)
+                      Align = 0 }
                 let frameSize =
                     match aotState.FuncFrameSizes.TryGetValue name with
                     | true, fs -> fs

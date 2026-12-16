@@ -92,7 +92,8 @@ let appendFunctionTable (m: AotModule) (table: string[]) : AotModule =
           Section = ".data"
           Offset = baseOff
           Size = 8 * table.Length
-          IsExported = true }
+          IsExported = true
+          Align = 0 }
     let relocs =
         table
         |> Array.mapi (fun i name ->

@@ -310,8 +310,8 @@ let private testAotEmissionAndLinking (arch: Target.Arch) =
               Rodata = [||]
               Data = [||]
               Symbols =
-                [| { Name = "entry_main"; Section = ".text"; Offset = 0; Size = modACode.Length; IsExported = true }
-                   { Name = "unused_a"; Section = ".text"; Offset = deadAOff; Size = modADead.Length; IsExported = false } |]
+                [| { Name = "entry_main"; Section = ".text"; Offset = 0; Size = modACode.Length; IsExported = true; Align = 0 }
+                   { Name = "unused_a"; Section = ".text"; Offset = deadAOff; Size = modADead.Length; IsExported = false; Align = 0 } |]
               Relocations = Array.ofList modARelocs
               DataRelocations = [||]
               GcTable = [||] }
@@ -322,7 +322,7 @@ let private testAotEmissionAndLinking (arch: Target.Arch) =
               Text = modBCode
               Rodata = [||]
               Data = [||]
-              Symbols = [| { Name = "mod_b_helper"; Section = ".text"; Offset = 0; Size = modBCode.Length; IsExported = false } |]
+              Symbols = [| { Name = "mod_b_helper"; Section = ".text"; Offset = 0; Size = modBCode.Length; IsExported = false; Align = 0 } |]
               Relocations = [||]
               DataRelocations = [||]
               GcTable = [||] }
@@ -338,8 +338,8 @@ let private testAotEmissionAndLinking (arch: Target.Arch) =
             { emptyModule arch with
                 Data = Array.zeroCreate 24
                 Symbols =
-                  [| { Name = "dead_global"; Section = ".data"; Offset = 0; Size = 8; IsExported = false }
-                     { Name = "__rbt_functable"; Section = ".data"; Offset = 8; Size = 16; IsExported = true } |]
+                  [| { Name = "dead_global"; Section = ".data"; Offset = 0; Size = 8; IsExported = false; Align = 0 }
+                     { Name = "__rbt_functable"; Section = ".data"; Offset = 8; Size = 16; IsExported = true; Align = 0 } |]
                 DataRelocations =
                   [| { Section = ".data"; Offset = 8; Symbol = "unused_a"; Addend = 0L }
                      { Section = ".data"; Offset = 16; Symbol = "mod_b_helper"; Addend = 0L } |] }

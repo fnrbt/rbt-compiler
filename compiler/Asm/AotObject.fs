@@ -34,6 +34,9 @@ type SymbolDef = {
     Offset: int
     Size: int
     IsExported: bool
+    /// Required start alignment of the symbol's unit in its section, in bytes (a power of two).
+    /// 0 or 1: no requirement. `linkStatic` pads so the unit starts at a multiple of it.
+    Align: int
 }
 
 /// Static safepoint descriptor mapping a code offset (typically the return PC
@@ -331,7 +334,7 @@ let linkStatic (modules: AotModule list) (entryRoots: string list) : AotModule =
         let outGc = ResizeArray<FuncGcTableEntry>()
 
         for u in textUnits do
-            let alignedOff = alignUp (int textMs.Position) codeAlign
+            let alignedOff = alignUp (alignUp (int textMs.Position) codeAlign) u.Def.Align
             let pad = alignedOff - int textMs.Position
             if pad > 0 then
                 textMs.Write(masm.Nops pad, 0, pad)
@@ -352,7 +355,7 @@ let linkStatic (modules: AotModule list) (entryRoots: string list) : AotModule =
             use ms = new MemoryStream()
             for u in reachable do
                 if u.Def.Section = section then
-                    let alignedOff = alignUp (int ms.Position) 8
+                    let alignedOff = alignUp (alignUp (int ms.Position) 8) u.Def.Align
                     let pad = alignedOff - int ms.Position
                     if pad > 0 then
                         ms.Write(Array.zeroCreate<byte> pad, 0, pad)
@@ -397,12 +400,13 @@ let linkStatic (modules: AotModule list) (entryRoots: string list) : AotModule =
 // so a separate tool (a static linker or image writer for a freestanding
 // target) can consume compiler output without loading this assembly.
 //
-//   magic   "RBTAOTM1" (8 bytes), u32 version (= 1), u32 arch (0 X64, 1 Arm64)
-//   u32     section count; per section: str name, u32 alignment,
+//   magic   "RBTAOTM1" (8 bytes), u32 version (= 2), u32 arch (0 X64, 1 Arm64)
+//   u32     section count; per section: str name, u32 alignment (at least the
+//           largest symbol alignment in it),
 //           u32 byte length, bytes. Written: ".text", ".rodata", ".data";
 //           readers skip names they do not know.
 //   u32     symbol count; per symbol: str name, str section, i32 offset,
-//           i32 size, u8 exported
+//           i32 size, u8 exported, u32 alignment (0/1 none; version 2)
 //   u32     .text relocation count; per relocation: i32 offset (instruction
 //           start), u8 site kind (0 ShortBranch, 1 LongBranch, 2 AddressOf,
 //           3 Imm64), i32 site pos, u8 kind (0 CallRel, 1 LeaRel, 2 Abs64),
@@ -420,7 +424,7 @@ let linkStatic (modules: AotModule list) (entryRoots: string list) : AotModule =
 let private ModuleFileMagic = "RBTAOTM1"
 
 [<Literal>]
-let ModuleFileVersion = 1u
+let ModuleFileVersion = 2u
 
 let private siteKindCode =
     function
@@ -465,7 +469,12 @@ let writeModule (m: AotModule) : byte[] =
         | Js.Asm.Target.X64 -> 0u
         | Js.Asm.Target.Arm64 -> 1u
     )
-    let sections = [ ".text", 16u, m.Text; ".rodata", 8u, m.Rodata; ".data", 8u, m.Data ]
+    let sectionAlign (section: string) (least: int) =
+        m.Symbols |> Array.fold (fun a s -> if s.Section = section then max a s.Align else a) least |> uint32
+    let sections =
+        [ ".text", sectionAlign ".text" 16, m.Text
+          ".rodata", sectionAlign ".rodata" 8, m.Rodata
+          ".data", sectionAlign ".data" 8, m.Data ]
     bw.Write(uint32 sections.Length)
     for name, align, bytes in sections do
         str name
@@ -479,6 +488,7 @@ let writeModule (m: AotModule) : byte[] =
         bw.Write s.Offset
         bw.Write s.Size
         bw.Write(if s.IsExported then 1uy else 0uy)
+        bw.Write(uint32 (max 0 s.Align))
     bw.Write(uint32 m.Relocations.Length)
     for r in m.Relocations do
         bw.Write r.Offset
@@ -537,7 +547,8 @@ let readModule (bytes: byte[]) : AotModule =
             let offset = br.ReadInt32()
             let size = br.ReadInt32()
             let exported = br.ReadByte() <> 0uy
-            { Name = name; Section = section; Offset = offset; Size = size; IsExported = exported })
+            let align = int (br.ReadUInt32())
+            { Name = name; Section = section; Offset = offset; Size = size; IsExported = exported; Align = align })
     let relocs =
         Array.init (int (br.ReadUInt32())) (fun _ ->
             let offset = br.ReadInt32()

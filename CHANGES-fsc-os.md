@@ -399,3 +399,28 @@ compiler during a migration).
 **Checked.** test-native: AotFrontDoorTests gains "Options.Defines selects the #if branch". The `#else` branch
 of the case does not type-check, so the case passes only if the symbol reached the front end.
 Changes 12-14 together, on top of 4bfe2cb3: test-native ALL 17 GROUPS PASSED (263 PASS lines), and the rbtc smoke build passes.
+
+## 15. AOT symbol alignment: `SymbolDef.Align`, honoured by `linkStatic`, module file version 2
+
+**What.**
+- `AotObject.SymbolDef` gains `Align: int`, the required start alignment of the symbol's unit in its
+  section (a power of two; 0 or 1 means no requirement). Every existing producer (LowCodeGen's
+  `compileProgramToAotModule`, the AOT front door's function table, the tests) sets 0, so its output
+  is unchanged.
+- `linkStatic` pads, with nops for `.text` and zeros for `.rodata`/`.data`, so each unit starts at a
+  multiple of its `Align` in the output section. Output symbols keep their `Align`.
+- RBTAOTM1 version 2:
+  - each symbol record carries `u32 alignment` after `u8 exported`;
+  - a section's alignment field is at least the largest symbol alignment in it (16 / 8 / 8 as before
+    otherwise);
+  - `readModule` rejects version 1.
+
+**Why.** Code produced outside the compiler can depend on alignment. The crypto routines (change 13)
+hold their constants 16-byte aligned relative to the routine start for legacy SSE memory operands, and
+`linkStatic` placed `.text` units at `InstrAlign` (1 on x64). An explicit per-unit field keeps the
+requirement opt-in. A blanket rule (for example "keep offsets modulo 16") would change the layout for
+every producer.
+
+**Checked.** Covered by the crypto AOT case of change 13, which links after an odd-sized unit and checks
+the result through the file format. test-native: ALL 16 GROUPS PASSED, and the existing RBTAOTM1
+round-trip and linkStatic tests still pass.
