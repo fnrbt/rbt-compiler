@@ -48,6 +48,25 @@ let runAll () : int =
             let cond = AotFrontDoor.compile { AotFrontDoor.defaultOptions [ condPath ] "main" with Defines = [ "WIDE" ] }
             check "Options.Defines selects the #if branch"
                 (cond.Symbols |> Array.exists (fun s -> s.Name = AotFrontDoor.EntrySymbol)) "no <main>"
+            // A program calling crypto routines: they come as a second module, and linking the two leaves
+            // no crypto_* reference unresolved.
+            let cpath = Path.Combine(dir, "crypto.fs")
+            File.WriteAllText(cpath, String.concat "\n" [
+                "module A2"
+                "type CompilerIntrinsicAttribute(name: string) ="
+                "    inherit System.Attribute()"
+                "[<CompilerIntrinsic(\"crypto_ct_eq\")>]"
+                "let ctEq (a: int64) (b: int64) (n: int) : int = 0"
+                "let main (x: int) : int = ctEq 4096L 8192L x"
+                "" ])
+            let cm = AotFrontDoor.compile { AotFrontDoor.defaultOptions [ cpath ] "main" with EntryArgs = [ 16L ] }
+            match AotFrontDoor.cryptoRoutinesFor cm with
+            | None -> check "crypto routines module for crypto_* calls" false "no crypto module"
+            | Some r ->
+                let linked = linkStatic [ cm; r ] [ AotFrontDoor.EntrySymbol; AotFrontDoor.FunctionTableSymbol ]
+                let left = AotFrontDoor.undefinedSymbols linked |> List.filter (fun s -> s.StartsWith "crypto_")
+                check "crypto routines module resolves every crypto_* call" (left.IsEmpty) (String.concat "," left)
+            check "no crypto module for a program without crypto calls" (AotFrontDoor.cryptoRoutinesFor m).IsNone "unexpected crypto module"
         with ex ->
             check "AOT front door" false (ex.Message.Split('\n').[0])
         failures

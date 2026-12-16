@@ -52,6 +52,7 @@ let defaultOptions sources entry =
 let installPacks () =
     Backend.install Js.FSharpBackend.Pack.pack
     Backend.install Js.MachineBackend.Pack.pack
+    Backend.install Js.CryptoBackend.Pack.pack
 
 /// Lower with a link-time function table: indices are handed out by counting, the table base is
 /// `FunctionTableSymbol`. Restores LowerToLowIR's hooks afterwards. Returns the lowered program and
@@ -145,3 +146,11 @@ let undefinedSymbols (m: AotModule) : string list =
     |> Seq.distinct
     |> Seq.sort
     |> List.ofSeq
+
+/// The crypto routines `m` calls (its undefined `crypto_*` symbols, with their helpers) as a module
+/// of their own, to be linked next to `m`; None when `m` calls none.
+let cryptoRoutinesFor (m: AotModule) : AotModule option =
+    match undefinedSymbols m |> List.filter (fun s -> s.StartsWith "crypto_") with
+    | [] -> None
+    | roots -> Some (Js.CryptoBackend.Pack.routinesModule roots)
+

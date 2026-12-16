@@ -2,6 +2,7 @@
 ///
 ///   rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--sources-from LIST] FILE...
 ///
+/// Crypto routines the program calls go to OUT with extension ".crypto.rbo" (a second module).
 /// The module exports `<main>` (module initialisers in file order, then NAME args) and the
 /// function table `__rbt_functable`. Undefined symbols (runtime and builtins the linker must
 /// supply) are printed one per line after "undefined:". Exit code 0 on success, 1 on a compile
@@ -59,8 +60,19 @@ let main argv =
             printfn "rbtc: %s: text=%d rodata=%d data=%d symbols=%d relocs=%d datarelocs=%d (%d ms)"
                 outPath m.Text.Length m.Rodata.Length m.Data.Length m.Symbols.Length m.Relocations.Length
                 m.DataRelocations.Length sw.ElapsedMilliseconds
+            // Crypto routines the program calls: a second module, OUT with ".crypto.rbo".
+            let crypto = AotFrontDoor.cryptoRoutinesFor m
+            let undefined =
+                match crypto with
+                | Some r ->
+                    let cryptoPath = Path.ChangeExtension(outPath, ".crypto.rbo")
+                    File.WriteAllBytes(cryptoPath, Js.Asm.AotObject.writeModule r)
+                    printfn "rbtc: %s: crypto routines text=%d symbols=%d" cryptoPath r.Text.Length r.Symbols.Length
+                    let provided = r.Symbols |> Array.map (fun s -> s.Name) |> Set.ofArray
+                    AotFrontDoor.undefinedSymbols m |> List.filter (fun s -> not (provided.Contains s))
+                | None -> AotFrontDoor.undefinedSymbols m
             printfn "undefined:"
-            for s in AotFrontDoor.undefinedSymbols m do printfn "  %s" s
+            for s in undefined do printfn "  %s" s
             0
         with ex ->
             eprintfn "rbtc: error: %s" ex.Message

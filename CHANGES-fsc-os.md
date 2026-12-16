@@ -519,3 +519,16 @@ ping-pong between two stacks; `rt_closure_entry` reached through `call_raw3` wit
 `cleaner_add`; `runtimeModule` exports and references. Run: `rbt_native.sh` (test-native ALL 18 GROUPS PASSED).
 
 **Risk.** None for JS/wasm: a separate project; nothing in the shared code paths changed.
+
+## 19. `rbtc` emits the crypto routines a program calls: `AotFrontDoor.cryptoRoutinesFor`
+
+The AOT front door installs the crypto pack. `AotFrontDoor.cryptoRoutinesFor m` builds
+`Js.CryptoBackend.Pack.routinesModule` from the module's undefined `crypto_*` symbols, or gives None
+when there are none. `rbtc -o OUT.rbo` writes that module to `OUT.crypto.rbo`, and its "undefined:"
+list leaves out the symbols the routines provide. An image linker links both modules.
+
+Tests (AotFrontDoorTests): a program calling `crypto_ct_eq` gets a routines module, and
+`linkStatic [program; routines]` leaves no `crypto_*` reference; a program without crypto calls gets
+none.
+
+test-native: ALL 17 GROUPS PASSED (265 PASS lines).
