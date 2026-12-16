@@ -217,11 +217,23 @@ let private stubCase () =
     && [ 0; 1 ] |> List.forall (fun i ->
         ar.Get(b + 2048L + int64 (i * 128), 100) = refCt && ar.Get(b + 2304L + int64 (i * 16), 16) = refTag)
 
-/// AOT: a crypto call is a relocation against the routine's own symbol, and `linkRoutines` places
-/// the routine (with its callees) for an image linker.
-let private aotCase () =
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type private Fn4 = delegate of int64 * int64 * int64 * int64 -> int64
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type private Fn11 =
+    delegate of int64 * int64 * int64 * int64 * int64 * int64 * int64 * int64 * int64 * int64 * int64 -> int64
+
+/// AOT: a crypto call is a relocation against the routine's own symbol. `routinesModule` built from
+/// the module's undefined crypto_* symbols resolves all of them under `linkStatic`, linked after a
+/// module whose only function has an odd size; every routine starts 64-byte aligned, and the linked
+/// routines (internal helper calls patched by the linker) still produce the AES-GCM reference.
+let private aotCase (features: int64) =
     let low =
-        let cps = Pipeline.compile { HL.Module.Main = call "crypto_hash" [ 3L; 0x1000L; 0x2000L; 64L; 0L ] }
+        let cps =
+            Pipeline.compile
+                { HL.Module.Main =
+                    calls [ call "crypto_aes_init" [ 0x1000L; 0x2000L; 32L; 0L ]
+                            call "crypto_aes_gcm_encrypt" [ 0x1000L; 0x2000L; 12L; 0x3000L; 20L; 0x4000L; 0x5000L; 100L; 0x6000L; 16L; 0L ] ] }
         LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false
     let opts : LowCodeGen.AotCompileOptions =
         { Target = { Arch = Js.Asm.Target.current; Gc = GcPolicy.semispaceCheney; Link = AotSymbolic }
@@ -229,9 +241,48 @@ let private aotCase () =
           GcTrampolineSymbol = Some "rt_gc"; HeapExhaustedSymbol = Some "rt_oom"; OldAllocSymbol = None
           DropUnreachableFunctions = true }
     let m = LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty low false opts
-    let blob, offsets = Js.CryptoBackend.Pack.linkRoutines [ "crypto_hash" ]
-    (m.Relocations |> Array.exists (fun r -> r.Symbol = "crypto_hash"))
-    && offsets.ContainsKey "crypto_hash" && offsets.Count > 1 && blob.Length > 1000
+    let defined = m.Symbols |> Array.map _.Name |> Set.ofArray
+    let roots =
+        m.Relocations |> Array.map _.Symbol
+        |> Array.filter (fun s -> s.StartsWith "crypto_" && not (defined.Contains s)) |> Array.distinct |> List.ofArray
+    let r = Js.CryptoBackend.Pack.routinesModule roots
+    let odd : Js.Asm.AotObject.AotModule =
+        { Js.Asm.AotObject.emptyModule Js.Asm.Target.X64 with
+            Text = [| 0x90uy; 0x90uy; 0xC3uy |]
+            Symbols = [| { Name = "odd_fn"; Section = ".text"; Offset = 0; Size = 3; IsExported = true; Align = 0 } |] }
+    let linked = Js.Asm.AotObject.linkStatic [ odd; m; r ] [ "odd_fn"; "<main>" ]
+    // And through the file format.
+    let linked = Js.Asm.AotObject.readModule (Js.Asm.AotObject.writeModule linked)
+    let unresolved = linked.Relocations |> Array.filter (fun x -> x.Symbol.StartsWith "crypto_") |> Array.map _.Symbol
+    let routineSyms =
+        let names = r.Symbols |> Array.map _.Name |> Set.ofArray
+        linked.Symbols |> Array.filter (fun s -> names.Contains s.Name)
+    let aligned = routineSyms |> Array.forall (fun s -> s.Offset % 64 = 0 && s.Align = 64)
+    let offsetOf name = (linked.Symbols |> Array.find (fun s -> s.Name = name)).Offset
+    // Run the linked routines from executable memory (page-aligned, so 64-alignment is absolute).
+    let mem = Js.Asm.Memory.allocateExecutable linked.Text.Length
+    try
+        Js.Asm.Memory.copyCode linked.Text mem
+        let fn4 = Marshal.GetDelegateForFunctionPointer<Fn4>(mem + nativeint (offsetOf "crypto_aes_init"))
+        let fn11 = Marshal.GetDelegateForFunctionPointer<Fn11>(mem + nativeint (offsetOf "crypto_aes_gcm_encrypt"))
+        use ar = new Arena(1 <<< 16)
+        let key, iv, aad, pt = bytesOf 11 32, bytesOf 12 12, bytesOf 13 20, bytesOf 14 100
+        let refCt, refTag = Array.zeroCreate<byte> 100, Array.zeroCreate<byte> 16
+        use gcm = new AesGcm(key, 16)
+        gcm.Encrypt(iv, pt, refCt, refTag, aad)
+        let runsOk =
+            List.distinct [ 0L; features ] |> List.forall (fun feat ->
+                ar.Reset()
+                let k, v, a, p = ar.Put key, ar.Put iv, ar.Put aad, ar.Put pt
+                let ctx, ct, tag = ar.Alloc 1472, ar.Alloc 100, ar.Alloc 16
+                let rounds = fn4.Invoke(ctx, k, 32L, feat)
+                fn11.Invoke(ctx, v, 12L, a, 20L, p, ct, 100L, tag, 16L, feat) |> ignore
+                rounds = 14L && ar.Get(ct, 100) = refCt && ar.Get(tag, 16) = refTag)
+        if not (unresolved.Length = 0 && aligned && runsOk && routineSyms.Length > 2) then
+            printfn "  (aot: unresolved=%A aligned=%b runs=%b routines=%d)" unresolved aligned runsOk routineSyms.Length
+        unresolved.Length = 0 && aligned && runsOk && routineSyms.Length > 2
+    finally
+        Js.Asm.Memory.freeExecutable mem linked.Text.Length
 
 let runAll () : int =
     printfn "\n  Crypto pack"
@@ -257,7 +308,8 @@ let runAll () : int =
                 printfn "  FAIL: %s: %s" label (ex.Message.Split('\n').[0])
                 failures <- failures + 1
     try
-        if aotCase () then printfn "  PASS: crypto AOT call is a relocation against crypto_hash; linkRoutines places it"
+        if aotCase features then
+            printfn "  PASS: crypto AOT: routinesModule resolves every crypto_* reloc under linkStatic (after an odd-sized unit), routines 64-aligned, linked AES-GCM matches .NET"
         else
             printfn "  FAIL: crypto AOT relocation / linkRoutines"
             failures <- failures + 1

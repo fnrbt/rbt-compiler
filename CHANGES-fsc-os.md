@@ -424,3 +424,27 @@ every producer.
 **Checked.** Covered by the crypto AOT case of change 13, which links after an odd-sized unit and checks
 the result through the file format. test-native: ALL 16 GROUPS PASSED, and the existing RBTAOTM1
 round-trip and linkStatic tests still pass.
+
+## 13. Crypto routines as an AOT module: `Js.CryptoBackend.Pack.routinesModule`
+
+**What.**
+- `routinesModule (roots: string list) : AotModule` holds `roots` and every routine they reach, one
+  `.text` unit per routine (its code followed by its rip-relative constants). Each unit has `Align = 64`
+  (fsc's routine alignment). `crypto_*` names are exported; helpers are not.
+- Calls and jumps between routines are `CallRel` relocations against the callee's name. They are not
+  patched in advance, so `linkStatic` keeps exactly the helpers a root needs and patches them where it
+  places them. The module has no GC table and no other relocations.
+- A host (rbtc) takes the roots from a compiled module's undefined `crypto_*` symbols, writes this
+  module as a second `.rbo`, and an image linker links it like any other module. Image linkers therefore
+  never call into the crypto pack at link time.
+
+**Checked.** The new test-native crypto AOT case does the following:
+- compiles `crypto_aes_init` + `crypto_aes_gcm_encrypt` calls with `AotSymbolic`;
+- builds `routinesModule` from the module's undefined crypto symbols;
+- runs `linkStatic [odd-sized unit; program; routines]` and puts the result through
+  `writeModule`/`readModule`;
+- checks that no `crypto_*` relocation is left and every routine starts 64-byte aligned;
+- runs the linked `crypto_aes_init`/`crypto_aes_gcm_encrypt` from executable memory on the software and
+  hardware paths against .NET AesGcm.
+
+test-native: ALL 16 GROUPS PASSED (257 PASS lines).

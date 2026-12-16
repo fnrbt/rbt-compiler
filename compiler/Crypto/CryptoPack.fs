@@ -40,6 +40,36 @@ let private arityOf = Map.ofList routines
 /// routine's offset in it. Each routine starts 64-byte aligned. For image linkers.
 let linkRoutines (roots: string seq) : byte[] * Map<string, int> = Crypto.linkAll roots
 
+/// The routines as a relocatable AOT module, for image linkers that work on modules
+/// (`AotObject.linkStatic`, .rbo files): `roots` and every routine they reach, one `.text` unit per
+/// routine (its code followed by its rip-relative constants), each 64-byte aligned in the module.
+/// Calls between routines are `CallRel` relocations against the callee's name, so the linker keeps
+/// the helpers a root needs and drops the rest. `crypto_*` names are exported; helpers are not.
+/// The constants are 16-byte aligned relative to the routine start (legacy SSE operands require
+/// it), so every unit carries `Align = 64` (fsc's routine alignment), which the linker honours.
+let routinesModule (roots: string list) : AotObject.AotModule =
+    let names = Crypto.closure roots
+    let text = ResizeArray<byte>()
+    let symbols = ResizeArray<AotObject.SymbolDef>()
+    let relocs = ResizeArray<AotObject.SymbolReloc>()
+    for name in names do
+        while text.Count % 64 <> 0 do text.Add 0xCCuy
+        let off = text.Count
+        let code, calls = Crypto.assembleCached name
+        text.AddRange code
+        symbols.Add { Name = name; Section = ".text"; Offset = off; Size = code.Length; IsExported = name.StartsWith "crypto_"; Align = 64 }
+        for (pos, callee) in calls do
+            // pos is the rel32 field of a one-byte-opcode call/jmp (E8 / E9)
+            relocs.Add { Offset = off + pos - 1
+                         Site = { Kind = BackendInterface.LongBranch; Pos = off + pos }
+                         Kind = AotObject.CallRel
+                         Symbol = callee
+                         Addend = 0L }
+    { AotObject.emptyModule Target.X64 with
+        Text = text.ToArray()
+        Symbols = symbols.ToArray()
+        Relocations = relocs.ToArray() }
+
 /// The JIT blob: every public routine, in executable memory, linked on first use.
 let private jitBlob =
     lazy (
