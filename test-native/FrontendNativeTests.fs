@@ -47,7 +47,55 @@ let private cases : (string * string * int64 * int64) list =
       4L, 1179L
       "captured mutable int64",
       "module C5\nlet main (x: int) : int =\n    let mutable big = 0x1_0000_0000L\n    let add () = big <- big + int64 x\n    add ()\n    int (big >>> 32) + int (big &&& 0xFFL)\n",
-      3L, 4L ]
+      3L, 4L
+      // Arrays: allocated by the native runtime builtins (NativeBuiltins + FSharp NativeRuntime).
+      "int array of a run-time length",
+      String.concat "\n"
+        [ "module C6"
+          "let main (x: int) : int ="
+          "    let a : int[] = Array.zeroCreate (x * 10)"
+          "    for i in 0 .. a.Length - 1 do a.[i] <- i * i"
+          "    let mutable s = 0"
+          "    for v in a do s <- s + v"
+          "    s + a.Length"
+          "" ],
+      3L, 8585L
+      "array of references, byte array, int64 array",
+      String.concat "\n"
+        [ "module C7"
+          "type P = { X: int; Y: int }"
+          "let main (x: int) : int ="
+          "    let ps : P[] = Array.zeroCreate (x + 20)"
+          "    for i in 0 .. ps.Length - 1 do ps.[i] <- { X = i; Y = 2 * i }"
+          "    let bs : byte[] = Array.zeroCreate (x + 300)"
+          "    for i in 0 .. bs.Length - 1 do bs.[i] <- byte i"
+          "    let ls : int64[] = Array.create (x + 4) 0x1_0000_0001L"
+          "    let mutable s = 0"
+          "    for p in ps do s <- s + p.X + p.Y"
+          "    for b in bs do s <- s + int b"
+          "    for l in ls do s <- s + int (l >>> 32) + int (l &&& 0xFFL)"
+          "    s + ps.Length + bs.Length + ls.Length"
+          "" ],
+      2L, 34710L
+      "arrays across collections (1 MiB semispaces)",
+      String.concat "\n"
+        [ "module C8"
+          "type Node = { V: int; Next: int[] }"
+          "let main (x: int) : int ="
+          "    let keep : Node[] = Array.zeroCreate 64"
+          "    let mutable total = 0"
+          "    for round in 0 .. 2000 do"
+          "        let a : int[] = Array.zeroCreate (100 + x)"
+          "        a.[0] <- round"
+          "        let n = { V = round; Next = a }"
+          "        keep.[round % 64] <- n"
+          "        let junk : byte[] = Array.zeroCreate 1000"
+          "        junk.[999] <- 1uy"
+          "        total <- total + int junk.[999]"
+          "    for n in keep do total <- total + n.V + n.Next.[0] + n.Next.Length"
+          "    total"
+          "" ],
+      1L, 260433L ]
 
 let private lowerSource (dir: string) (index: int) (source: string) (arg: int64) (table: NativeFuncTable.NativeFuncTable) (tableSymbol: string option) =
     let path = Path.Combine(dir, sprintf "case%d.fs" index)
@@ -67,7 +115,9 @@ let private lowerSource (dir: string) (index: int) (source: string) (arg: int64)
 let private runCase (dir: string) (index: int) (source: string) (arg: int64) : int64 =
     use table = new NativeFuncTable.NativeFuncTable(1024)
     let low = lowerSource dir index source arg table None
-    let result, _, _ = SemispaceRuntime.compileAndRunNative (1 <<< 20) true None BuiltinRegistry.empty table low
+    let runtimeBuiltins jit registry = NativeBuiltins.compileJit (Js.Asm.Backend.current ()) jit registry
+    let result, _, _ =
+        SemispaceRuntime.compileAndRunNativeWith (1 <<< 20) true None BuiltinRegistry.empty runtimeBuiltins table low
     result
 
 /// Closure calls through a symbolic table base (`funcTableSymbol`): run in the JIT with the symbol

@@ -7937,7 +7937,9 @@ let rec private genPrimopWithCallerSaved
               EmitPrimop = genPrimopWithCallerSaved ctx builtins callerSavedRegs }
         match pack.Emit emitArgs with
         | Some code -> code
-        | None when BuiltinRegistry.isRegistered builtins name ->
+        | None when BuiltinRegistry.isRegistered builtins name || CodegenThread.AotState.IsSome ->
+            // In AOT code, as for any other builtin: a call of the external symbol (a runtime
+            // module such as NativeBuiltins.compileAot provides it).
             genRegisteredBuiltinCall ctx builtins callerSavedRegs name args
         | None -> failwithf "Invalid primop: %A with %d args" primop (List.length args)
 

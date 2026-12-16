@@ -24,6 +24,7 @@
     <Compile Include="FSharpCodeGen.fs" />
     <Compile Include="FSharpBuiltinFacts.fs" />
     <Compile Include="FSharpPack.fs" />
+    <Compile Include="FSharpNativeRuntime.fs" />
   </ItemGroup>
 
   <ItemGroup>

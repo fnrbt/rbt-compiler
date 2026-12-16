@@ -12,6 +12,8 @@ let main _ =
     // test-cps installs the F# pack through Js.Runtime.FSharpRuntimeBuiltins.install (js/); the
     // groups linked here need only the pack itself.
     Js.IR.Backend.install Js.FSharpBackend.Pack.pack
+    // The F# runtime builtins without the JS runtime (arrays, ...): NativeBuiltins packs.
+    Js.FSharpBackend.NativeRuntime.register ()
     let groups =
         [ "CfgAssemblyTests", TestCps.CfgAssemblyTests.runAll
           "CpsEmitTests", TestCps.CpsEmitTests.runAll
@@ -30,7 +32,8 @@ let main _ =
           "AotFrontDoorTests", TestNative.AotFrontDoorTests.runAll
           "CryptoPackTests", TestNative.CryptoPackTests.runAll
           "FrontendLanguageTests", TestNative.FrontendLanguageTests.runAll
-          "NativeHostTests", TestNative.NativeHostTests.runAll ]
+          "NativeHostTests", TestNative.NativeHostTests.runAll
+          "NativeBuiltinsTests", TestNative.NativeBuiltinsTests.runAll ]
     let failed = groups |> List.filter (fun (name, run) -> guard name run <> 0) |> List.map fst
     if failed.IsEmpty then
         printfn "test-native: ALL %d GROUPS PASSED" groups.Length

@@ -572,3 +572,43 @@ same handler as a full heap instead (W3a-2).
 **Behaviour.** No change for existing code: nothing emitted the primop before.
 
 **Checked.** Built with W3a-2 (whose heap and string builtins are its first users); test-native: ALL 18 GROUPS PASSED at W3a-3.
+
+## W3a-2. JS-free runtime builtins (`NativeBuiltins`) and the F# array allocators
+
+**What.**
+- New `compiler/Runtime/NativeBuiltins.fs` (`Js.Runtime.NativeBuiltins`, in `Compiler.fsproj` after
+  QuoteLang): the JS-free counterpart of js/Runtime/BuiltinRegistry's `define` / `defineBuiltins` /
+  `compileAllPending`. A `Pack` is a named set of QuoteLang definitions (`define`, `defineNoGc`,
+  `defineLowLevel`, `defineGroup`, `defineGroupNoGc`); `install` adds it to a process-wide list. All
+  installed packs compile as one batch, so a definition calls any other (by its marker, or by name in a
+  group). The batch is lowered with its own lowering tables (`isolatedProgramTables`), so lowering it
+  between a program's lowering and its `NativeFuncTable.patchFromLabels` is safe.
+  - `compileJit backend jit baseRegistry`: code into the JIT region, a registry of the entry points (with
+    NoSafepoint for the NoGc ones) over `baseRegistry`.
+  - `compileAot moduleName options` / `compileAotRoots roots ...`: a relocatable AOT module that exports
+    each builtin under its own name (an alias of its batch label) and renames its `<main>` to
+    `<main>$moduleName` (not exported). With roots, only those builtins and their callees.
+    `isDefined name` tells which undefined symbols of a program module a runtime module resolves.
+  - `heapPack`: `heap_slots_alloc` / `heap_bytes_alloc`, the bodies of the JS registry's, except that an
+    impossible size calls the heap-exhausted handler (`InvalidBlockSizeReason` = 5, aux = count; W3a-1)
+    instead of the JS RangeError.
+- New `compiler/FSharp/FSharpNativeRuntime.fs` (`Js.FSharpBackend.NativeRuntime`): `arrayPack` with
+  `fsharp_array_alloc_root`, `fsharp_array_alloc_raw`, `fsharp_byte_array_alloc` (the js/FSharpRuntime
+  bodies); `packs`; `register ()` installs them. Hosts call it next to `Backend.install Pack.pack`.
+- `SemispaceRuntime.compileAndRunNativeWith ... runtimeBuiltins ...`: compiles runtime builtins into the
+  program's JIT region under the same GC trampoline and heap-exhausted handler, before the program.
+- LowCodeGen: a pack inline builtin whose emitter declines (no inline form) is, in AOT code, a call of the
+  external symbol, as every other builtin already is (it failed with "Invalid primop ... fsharp_array_alloc_raw";
+  RB6 found this blocks AOT of 63 of 68 os/*.fs).
+- test-native: `FrontendNativeTests` runs through `compileAndRunNativeWith` and gains three array
+  programs (int[] of a run-time length; P[], byte[], int64[]; arrays kept and dropped across collections
+  in 1 MiB semispaces). New group `NativeBuiltinsTests`: the AOT runtime module's exports, and a
+  front-end program compiled AOT whose undefined array builtins a rooted runtime module defines.
+
+**Why.** Array allocation in natively compiled F# failed: the allocators lived only in js/FSharpRuntime.
+RB3's native collector will be a pack built the same way.
+
+**Behaviour.** The JS/wasm path is unchanged (the JS engine never installs a pack and never compiles in
+AOT state). `compileAndRunNative` is unchanged.
+
+**Checked.** test-native: ALL 18 GROUPS PASSED at this commit (268 PASS lines: the earlier ones plus the 3 array programs and 2 NativeBuiltinsTests checks). Restore graph unchanged (Compiler and Compiler.FSharp only).

@@ -33,6 +33,7 @@
     <Compile Include="CryptoPackTests.fs" />
     <Compile Include="FrontendLanguageTests.fs" />
     <Compile Include="NativeHostTests.fs" />
+    <Compile Include="NativeBuiltinsTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

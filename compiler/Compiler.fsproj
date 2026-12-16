@@ -66,6 +66,7 @@
     <Compile Include="QuoteLang\JsClass.fs" />
     <Compile Include="QuoteLang\JsObjectDef.fs" />
     <Compile Include="QuoteLang\Compile.fs" />
+    <Compile Include="Runtime\NativeBuiltins.fs" />
     <Compile Include="NamedFunctions.fs" />
 
     <!-- Backend configuration: the LanguagePack record and its install point -->

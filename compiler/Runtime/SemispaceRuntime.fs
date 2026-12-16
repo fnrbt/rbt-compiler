@@ -319,6 +319,7 @@ let private compileAndRunWith
     (builtins: BuiltinRegistry)
     (jsCallConvention: bool)
     (funcTable: Js.Runtime.NativeFuncTable.NativeFuncTable option)
+    (runtimeBuiltins: (Js.Asm.Jit.JitCompiler -> BuiltinRegistry -> BuiltinRegistry) option)
     (prog: Js.IR.LowIR.Program)
     : int64 * int * int64 =
     let policy = defaultArg gcPolicy GcPolicy.semispaceCheney
@@ -331,6 +332,12 @@ let private compileAndRunWith
         try
             Js.IR.LowCodeGen.setGcTrampoline runtime.GcTrampolineAddress
             Js.IR.LowCodeGen.setHeapExhaustedHandler runtime.HeapExhaustedAddress
+            // Runtime builtins the program calls (e.g. NativeBuiltins.compileJit), compiled into
+            // the same region with the same trampoline and handler as the program.
+            let builtins =
+                match runtimeBuiltins with
+                | Some compile -> compile jit builtins
+                | None -> builtins
             let code, sites, labels =
                 Js.IR.LowCodeGen.compileProgramToBytesWithSites
                     (Js.Asm.Backend.current ())
@@ -357,7 +364,7 @@ let compileAndRun
     (builtins: BuiltinRegistry)
     (prog: Js.IR.LowIR.Program)
     : int64 * int * int64 =
-    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins true None prog
+    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins true None None prog
 
 /// Compile and run a program from a front end (for example the typed F# front end) natively:
 /// functions use the direct native call ABI (`jsCallConvention = false`; the JS convention passes
@@ -372,4 +379,19 @@ let compileAndRunNative
     (funcTable: Js.Runtime.NativeFuncTable.NativeFuncTable)
     (prog: Js.IR.LowIR.Program)
     : int64 * int * int64 =
-    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins false (Some funcTable) prog
+    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins false (Some funcTable) None prog
+
+/// `compileAndRunNative` for a program that calls runtime builtins compiled at run time:
+/// `runtimeBuiltins jit builtins` compiles them into the program's JIT region, under the same GC
+/// trampoline and heap-exhausted handler, and returns the registry the program is compiled
+/// against (for the JS-free runtime builtins: `NativeBuiltins.compileJit backend`).
+let compileAndRunNativeWith
+    (semispaceBytes: int)
+    (poisonOldSpace: bool)
+    (gcPolicy: GcPolicy option)
+    (builtins: BuiltinRegistry)
+    (runtimeBuiltins: Js.Asm.Jit.JitCompiler -> BuiltinRegistry -> BuiltinRegistry)
+    (funcTable: Js.Runtime.NativeFuncTable.NativeFuncTable)
+    (prog: Js.IR.LowIR.Program)
+    : int64 * int * int64 =
+    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins false (Some funcTable) (Some runtimeBuiltins) prog
