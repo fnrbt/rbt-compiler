@@ -470,11 +470,10 @@ let private snapshotVerifyEnabled () =
     | "1" | "true" | "True" | "TRUE" -> true
     | _ -> false
 
-/// JS_SNAPSHOT_VERIFY=1, at save (x64; AArch64: every movz/movk run): every 8-byte window of the captured code
-/// that holds a process-local address (see processLocalAddressClassifier) and is not
-/// a recorded site's operand. Such a value is an address materialised as a plain
-/// immediate (no site, so nothing relocates it) and is stale in the next process.
-/// A byte scan, so a constant that happens to equal a mapped address is reported too.
+/// JS_SNAPSHOT_VERIFY=1, at save (x64: every `movabs` imm64; AArch64: every `movz/movk`
+/// run): check 64-bit immediates of the captured code that are not covered by a
+/// recorded site's operand. A mapped address here would have been materialised as
+/// a plain immediate (no site, so nothing relocates it) and be stale in the next process.
 let private scanForUnrecordedProcessLocalAddresses (segs: JitSegmentSnapshot[]) (relocs: seq<JitRelocationSnapshot>) =
     let classify = processLocalAddressClassifier ()
     let found = System.Collections.Generic.List<string>()
@@ -497,10 +496,11 @@ let private scanForUnrecordedProcessLocalAddresses (segs: JitSegmentSnapshot[]) 
                 found.Add(sprintf "0x%X (JIT code seg%d+0x%X) as a plain immediate at %s [code before it: %s]" v tseg toff (describeAt segIdx off) context)
         | None when isImmediate && Js.Asm.Jit.JitCompiler.IsCodeAddress v ->
             found.Add(sprintf "0x%X (JIT code outside the snapshot) at %s" v (describeAt segIdx off))
-        | None ->
+        | None when isImmediate ->
             match classify v with
             | Some what -> found.Add(sprintf "0x%X (%s) at %s" v what (describeAt segIdx off))
             | None -> ()
+        | None -> ()
     if Js.Asm.Target.isX64 () then
         let covered = System.Collections.Generic.HashSet<struct (int * int)>()
         for r in relocs do
