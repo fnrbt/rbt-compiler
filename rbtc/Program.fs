@@ -1,6 +1,12 @@
 /// rbtc: compile freestanding F# sources to a relocatable module file (RBTAOTM1, `.rbo`).
 ///
 ///   rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--sources-from LIST] FILE...
+///   rbtc --run [--buffer BYTES] [--dump WORDS] [--entry NAME] [--arg N]... [--define SYM]... FILE...
+///
+/// --run compiles and runs the entry natively in this process instead (plain scalar programs: no F#
+/// runtime builtins, no kernel runtime) and prints "result N". --buffer allocates BYTES of zeroed host
+/// memory and passes its address as the first argument; --dump prints its first WORDS int64 words
+/// afterwards, one "wI V" line each. For tests that run the same source under rbt and fsc.
 ///
 /// Crypto routines the program calls go to OUT with extension ".crypto.rbo", the F# runtime builtins
 /// it calls to ".runtime.rbo" (companion modules, linked with OUT). --kernel also writes the
@@ -18,6 +24,7 @@ open Js.Native
 
 let private usage () =
     eprintfn "usage: rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--sources-from LISTFILE] FILE..."
+    eprintfn "       rbtc --run [--buffer BYTES] [--dump WORDS] [--entry NAME] [--arg N]... [--define SYM]... FILE..."
     2
 
 [<EntryPoint>]
@@ -29,6 +36,9 @@ let main argv =
     let defines = ResizeArray<string>()
     let mutable bad = false
     let mutable kernel = false
+    let mutable run = false
+    let mutable buffer = 0
+    let mutable dump = 0
     let mutable i = 0
     let next () =
         i <- i + 1
@@ -43,6 +53,15 @@ let main argv =
             | _ -> bad <- true
         | "--define" | "-d" -> defines.Add(next ())
         | "--kernel" -> kernel <- true
+        | "--run" -> run <- true
+        | "--buffer" ->
+            match Int32.TryParse(next ()) with
+            | true, n when n >= 0 -> buffer <- n
+            | _ -> bad <- true
+        | "--dump" ->
+            match Int32.TryParse(next ()) with
+            | true, n when n >= 0 -> dump <- n
+            | _ -> bad <- true
         | "--sources-from" ->
             // One path per line; blank lines and lines starting with '#' are ignored.
             let list = next ()
@@ -55,6 +74,23 @@ let main argv =
         i <- i + 1
     match out with
     | _ when bad || files.Count = 0 -> usage ()
+    | _ when run && (kernel || dump * 8 > buffer) -> usage ()
+    | _ when run ->
+        let mem = if buffer > 0 then Runtime.InteropServices.NativeMemory.AllocZeroed(unativeint buffer) else NativeInterop.NativePtr.nullPtr<byte> |> NativeInterop.NativePtr.toVoidPtr
+        try
+            try
+                let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines }
+                let p = int64 (NativeInterop.NativePtr.toNativeInt (NativeInterop.NativePtr.ofVoidPtr<byte> mem))
+                let r = AotFrontDoor.runNative opts (if buffer > 0 then [ p ] else [])
+                printfn "result %d" r
+                for w in 0 .. dump - 1 do
+                    printfn "w%d %d" w (Runtime.InteropServices.Marshal.ReadInt64(nativeint p, w * 8))
+                0
+            with ex ->
+                eprintfn "rbtc: error: %s" ex.Message
+                1
+        finally
+            if buffer > 0 then Runtime.InteropServices.NativeMemory.Free mem
     | None -> usage ()
     | Some outPath ->
         try

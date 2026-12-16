@@ -374,3 +374,25 @@ let runtimeBuiltinsFor (opts: Options) (m: AotModule) : AotModule option =
 let kernelRuntime () : AotModule =
     Js.NativeHostBackend.Stubs.runtimeModule Js.NativeHostBackend.Stubs.KernelWindow.standard (Some "rt_gc_collect")
 
+
+/// Compile the sources and run the entry natively in this process (JIT; `rbtc --run`), for tests
+/// that execute the same F# source under rbt and another compiler. The entry's arguments are
+/// `extraArgs` (e.g. a host buffer address) followed by `opts.EntryArgs`. Plain scalar programs:
+/// no F# runtime builtins (strings, arrays) and no native-host kernel runtime; a 1 MiB semispace.
+/// Returns the entry's result.
+let runNative (opts: Options) (extraArgs: int64 list) : int64 =
+    installPacks ()
+    TL.setSourcePaths opts.Sources
+    let savedDefines = Rbt.Compiler.FSharpFrontend.TypedFrontend.defines
+    Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- CompilerDefine :: opts.Defines
+    let main =
+        try TL.buildEntryMain opts.Entry ((extraArgs @ opts.EntryArgs) |> List.map (fun n -> HL.Lit(HL.LInt n)))
+        finally Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- savedDefines
+    use table = new Js.Runtime.NativeFuncTable.NativeFuncTable(4096)
+    let low =
+        Js.Runtime.NativeFuncTable.withLoweringHooks table (fun () ->
+            let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
+            let cps = Pipeline.compile m
+            LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false)
+    let result, _, _ = Js.Runtime.SemispaceRuntime.compileAndRunNative (1 <<< 20) true None BuiltinRegistry.empty table low
+    result

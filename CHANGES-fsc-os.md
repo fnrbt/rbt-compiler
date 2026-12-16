@@ -1049,3 +1049,14 @@ bool, char or float". `RawOverlay.fieldWidth` now maps them through `measureAnno
 4/2/8 bytes, signed reads sign-extend. The OS overlays carry units (`int<regoff>`, `int<bytes>`).
 test-native RawOverlayTests: `{ a: int<sid>; b: int16<sid>; c: int64<kva>; d: byte }` stores -7, -2
 and a 64-bit value at 0/4/8, the byte at 16, reads them back signed, size 17.
+
+## 50. rbtc --run: compile and run the entry natively in-process (branch fsc-os-rb8b)
+
+`rbtc --run [--buffer BYTES] [--dump WORDS] [--entry NAME] [--arg N]... [--define SYM]... FILE...`
+JIT-compiles the sources (same front end and defines as the AOT path, `AotFrontDoor.runNative`) and
+runs the entry in the rbtc process, printing `result N`. `--buffer` passes the address of BYTES of
+zeroed host memory as the first argument; `--dump` prints its first WORDS int64 words as `wI V`.
+Plain scalar programs only (no F# runtime builtins, no kernel runtime; 1 MiB semispace). Purpose:
+fsc-side claims that run ONE F# source under fsc and under rbt and compare (first user: the
+overlay sign/width parity claim, fsc scripts/test_struct_sign_parity.sh). Checked: that claim's
+source gives result 0 and the expected 30 words; test-native unchanged (ALL 23 GROUPS PASSED).
