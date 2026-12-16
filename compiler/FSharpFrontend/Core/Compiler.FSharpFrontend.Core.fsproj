@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The JS-free part of the typed F# front-end: FCS checking and HighLang lowering. It references only the compiler
+    core and the F# language pack, so a native or AOT host can lower F# without the browser runtime. The sources stay
+    in the parent directory; Compiler.FSharpFrontend.fsproj adds the JIT snapshot entry (SnapshotEntry.fs) on top.
+  -->
+  <PropertyGroup>
+    <PackageId>Rbt.Compiler.FSharpFrontend.Core</PackageId>
+    <Description>FSharp.Compiler.Service (FCS) typed F# front-end and HighLang lowering for the Rbt compiler, without the JS runtime.</Description>
+    <TargetFramework>net10.0</TargetFramework>
+    <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\Compiler.fsproj" />
+    <ProjectReference Include="..\..\FSharp\Compiler.FSharp.fsproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="FSharp.Compiler.Service" Version="43.12.204" />
+    <PackageReference Include="FSharp.Core" Version="10.1.403" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\SharedObjectSchema.fs" Link="SharedObjectSchema.fs" />
+    <Compile Include="..\ProjectResolve.fs" Link="ProjectResolve.fs" />
+    <Compile Include="..\LayoutShapes.fs" Link="LayoutShapes.fs" />
+    <Compile Include="..\LayoutEmit.fs" Link="LayoutEmit.fs" />
+    <Compile Include="..\LayoutIntrinsics.fs" Link="LayoutIntrinsics.fs" />
+    <Compile Include="..\SymbolKeys.fs" Link="SymbolKeys.fs" />
+    <Compile Include="..\TypedFrontend.fs" Link="TypedFrontend.fs" />
+    <Compile Include="..\TypedLower.fs" Link="TypedLower.fs" />
+  </ItemGroup>
+
+</Project>

@@ -852,12 +852,12 @@ let emitIgnored value body =
     HL.Let([freshIdent "ignore"], value, body)
 
 let dwJsNullLit =
-    intLit (int64 Js.Value.Tagged.jsNull)
+    intLit (Js.IR.Types.Tag.Null)
 
 /// An integer literal where a string is expected: the null reference (dwJsNullLit).
 let isNullStringLiteral (expr: HL.Expr) =
     match expr with
-    | HL.Lit(HL.LInt bits) -> bits = int64 Js.Value.Tagged.jsNull
+    | HL.Lit(HL.LInt bits) -> bits = Js.IR.Types.Tag.Null
     | _ -> false
 
 let dwTaggedInt value =
@@ -2565,7 +2565,7 @@ and lowerLengthValue (value: LoweredExpr) =
                 [taggedLenId],
                 javaScriptValueBuiltin "runtime_length" [HL.Var sourceId],
                 HL.IfRawBool(
-                    HL.Op(ICmp(W64, Eq), [HL.Var taggedLenId; intLit (int64 Js.Value.Tagged.jsUndefined)]),
+                    HL.Op(ICmp(W64, Eq), [HL.Var taggedLenId; intLit (Js.IR.Types.Tag.Undefined)]),
                     lowerListLengthValue (HL.Var sourceId),
                     untagFromHiddenSlot "int64" (HL.Var taggedLenId))))
 

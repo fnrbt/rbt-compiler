@@ -5047,10 +5047,10 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
                 HL.Let(
                     [ expectedId ], expected,
                     HL.IfRawBool(
-                        rawEq value (intLit (int64 Js.Value.Tagged.jsUndefined)),
+                        rawEq value (intLit (Js.IR.Types.Tag.Undefined)),
                         intLit 0L,
                         HL.IfRawBool(
-                            rawEq value (intLit (int64 Js.Value.Tagged.jsNull)),
+                            rawEq value (intLit (Js.IR.Types.Tag.Null)),
                             intLit 0L,
                             isTrueJs (strEq value (HL.Var expectedId))))))
         | ("dwCreateElement" | "dwCreateTextNode" | "dwAppendChild") as customName, rawArgs ->
@@ -5067,8 +5067,8 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
                 [ nodeId ], node,
                 HL.Op(
                     IOr W64,
-                    [ rawEq v (intLit (int64 Js.Value.Tagged.jsNull))
-                      HL.Op(IOr W64, [ rawEq v (intLit (int64 Js.Value.Tagged.jsUndefined)); rawEq v (intLit 0L) ]) ]))
+                    [ rawEq v (intLit (Js.IR.Types.Tag.Null))
+                      HL.Op(IOr W64, [ rawEq v (intLit (Js.IR.Types.Tag.Undefined)); rawEq v (intLit 0L) ]) ]))
         // The engine's VM entry points (engine/vm/VmEntry.fs) read their input from a host buffer chain
         // and write their output into one: the host's buffer primitives (shared ABI; small integers in
         // and out, tagged as JS Smis).
@@ -5167,7 +5167,7 @@ and private lowerNewRecord env (e: FSharpExpr) (ty: FSharpType) (args: FSharpExp
             // The first record of the type in this world: set the slots by id, in order, which
             // makes the hidden shape, and keep the shape for the next ones.
             let firstOfType =
-                let undefinedLit = intLit (int64 Js.Value.Tagged.jsUndefined)
+                let undefinedLit = intLit (Js.IR.Types.Tag.Undefined)
                 let byId =
                     (layout.FieldSlotIds |> List.map (fun id -> hiddenSlotSet obj id undefinedLit))
                     @ [ hiddenSlotSet obj layout.MarkSlotId (intLit layout.Mark) ]
@@ -5841,14 +5841,14 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
                                 none)),
                         none),
                     none))
-        | "undefined", _ -> return! unitArg (intLit (int64 Js.Value.Tagged.jsUndefined))
+        | "undefined", _ -> return! unitArg (intLit (Js.IR.Types.Tag.Undefined))
         | "nullValue", _ -> return! unitArg dwJsNullLit
         | "globalThis", _ -> return! unitArg (jsValue "load_global_this" [])
-        | "newObject", _ -> return! unitArg (js "obj_create_default" [ intLit (int64 Js.Value.Tagged.jsUndefined) ])
+        | "newObject", _ -> return! unitArg (js "obj_create_default" [ intLit (Js.IR.Types.Tag.Undefined) ])
         | "isNullOrUndefined", [ value ] ->
             let! lowered = lower env value
             let id = freshIdent "js_nullish"
-            return HL.Let([ id ], lowered, HL.Op(IOr W64, [ rawEq (HL.Var id) dwJsNullLit; rawEq (HL.Var id) (intLit (int64 Js.Value.Tagged.jsUndefined)) ]))
+            return HL.Let([ id ], lowered, HL.Op(IOr W64, [ rawEq (HL.Var id) dwJsNullLit; rawEq (HL.Var id) (intLit (Js.IR.Types.Tag.Undefined)) ]))
         | "isCallable", [ value ] ->
             let! lowered = lower env value
             return rawEq (js "js_value_kind" [ lowered ]) (intLit 8L)
@@ -5936,7 +5936,7 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
             let handler =
                 HL.Let([ argsId ], fsharpBuiltin "fsharp_js_new_array" [ intLit 1L ],
                     emitIgnored (HL.JsPropSetDyn(HL.Var argsId, intLit (smi 0L), HL.Var caughtId))
-                        (js "fn_apply" [ HL.Var handlerId; intLit (int64 Js.Value.Tagged.jsUndefined); HL.Var argsId ]))
+                        (js "fn_apply" [ HL.Var handlerId; intLit (Js.IR.Types.Tag.Undefined); HL.Var argsId ]))
             return HL.Let([ handlerId ], operands[3],
                 tryValue UnknownValue (js "fn_apply" [ operands[0]; operands[1]; operands[2] ]) caughtId handler)
         | "valueKind", [ value ] ->
