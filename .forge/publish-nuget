@@ -16,6 +16,7 @@ PROJECTS = {
     "Rbt.Compiler.Asm": "compiler/Asm/Asm.fsproj",
     "Rbt.Compiler.Core": "compiler/Compiler.fsproj",
     "Rbt.Compiler.FSharp": "compiler/FSharp/Compiler.FSharp.fsproj",
+    "Rbt.Compiler.FSharpFrontend.Core": "compiler/FSharpFrontend/Core/Compiler.FSharpFrontend.Core.fsproj",
     "Rbt.Compiler.FSharpFrontend": "compiler/FSharpFrontend/Compiler.FSharpFrontend.fsproj",
     "Rbt.Compiler.JavaScript": "compiler/JavaScript/Compiler.JavaScript.fsproj",
     "Rbt.Compiler.JsQuoteRuntime": "js/QuoteRuntime/Js.QuoteRuntime.fsproj",
