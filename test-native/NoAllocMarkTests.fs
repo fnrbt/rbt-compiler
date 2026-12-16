@@ -31,6 +31,71 @@ let private source =
         "let main (x: int) : int = quiet x + noisy x + liar x"
         "" ]
 
+/// [<NoAllocArg>]: lambdas passed to the parameter (directly, or through a function that passes
+/// its own parameter on) are lowered as NoAlloc and checked; anything else is a compile error.
+let private argSource (mainBody: string) =
+    String.concat "\n"
+      [ "module NB"
+        "type NoAllocAttribute() ="
+        "    inherit System.Attribute()"
+        "type NoAllocArgAttribute() ="
+        "    inherit System.Attribute()"
+        "let rec install ([<NoAllocArg>] h: int -> int) (n: int) : int = if n > 100 then install h (n - 1) else h n"
+        "let rec register (h: int -> int) (n: int) : int = if n > 200 then register h (n - 1) else install h n"
+        mainBody
+        "" ]
+
+let private argMainOk =
+    String.concat "\n"
+      [ "let main (x: int) : int ="
+        "    let k = x * 2"
+        "    install (fun v -> v + k) x"
+        "    + register (fun v -> let a : int[] = Array.zeroCreate (v + 1) in a.Length) x" ]
+
+let private argMainBad =
+    String.concat "\n"
+      [ "let main (x: int) : int ="
+        "    let h = if x > 0 then (fun (v: int) -> v + 1) else (fun (v: int) -> v - 1)"
+        "    install h x" ]
+
+let private lowerText (dir: string) (name: string) (text: string) =
+    let path = Path.Combine(dir, name)
+    File.WriteAllText(path, text)
+    TL.setSourcePaths [ path ]
+    let main = TL.buildEntryMain "main" [ HL.Lit(HL.LInt 3L) ]
+    let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
+    LowerToLowIR.lowerProgram (Linearity.linearizeProgram (Pipeline.compile m)) false false
+
+let private argCases (dir: string) : int =
+    let mutable failures = 0
+    try
+        let prog = lowerText dir "noallocarg.fs" (argSource argMainOk)
+        let marked = prog.Functions |> List.map (fun f -> f.Name) |> List.filter TL.isNoAllocLabel
+        let lambdas = marked |> List.filter (fun n -> n.StartsWith "__typed_lambda")
+        // With the installed packs' builtin effects, as the AOT front door checks: reading a
+        // captured value is not an allocation.
+        let pass = IrVerify.noAllocationPass "noalloc" (Js.Native.AotFrontDoor.builtinEffects ()) TL.isNoAllocLabel false
+        let diags = pass.Verify prog
+        let blamed = diags |> List.map (fun d -> d.Function) |> List.distinct
+        let blamedLambdas = blamed |> List.filter (fun n -> n.StartsWith "__typed_lambda")
+        if lambdas.Length = 2 && blamedLambdas.Length = 1 && not (marked |> List.exists (fun n -> n.StartsWith "NB_")) then
+            printfn "  PASS: [<NoAllocArg>]: both lambdas marked (direct and through a pass-through), the allocating one flagged (%s)" (String.Join(", ", blamedLambdas))
+        else
+            printfn "  FAIL: [<NoAllocArg>]: marked=[%s] blamed=[%s]" (String.Join(", ", marked)) (String.Join(", ", blamed))
+            for d in diags do printfn "    diag %s: %s via %s" d.Function d.Message (String.Join(" -> ", d.CallChain))
+            failures <- failures + 1
+    with ex ->
+        printfn "  FAIL: [<NoAllocArg>]: %s" (ex.Message.Split('\n').[0])
+        failures <- failures + 1
+    let err =
+        try (lowerText dir "noallocarg_bad.fs" (argSource argMainBad) |> ignore; "") with ex -> ex.Message
+    if err.Contains "[<NoAllocArg>]" && err.Contains "install" then
+        printfn "  PASS: [<NoAllocArg>]: a closure value (not a lambda) is a compile error naming the call"
+    else
+        printfn "  FAIL: [<NoAllocArg>]: closure value accepted or wrong message: %s" (err.Split('\n') |> String.concat " | ")
+        failures <- failures + 1
+    failures
+
 let private lower (dir: string) =
     let path = Path.Combine(dir, "noalloc.fs")
     File.WriteAllText(path, source)
@@ -61,12 +126,12 @@ let runAll () : int =
                 && blamed |> List.exists (fun n -> n.StartsWith "NA_liar")
             if ok then
                 printfn "  PASS: NoAlloc marks (%d marked: %s); liar -> noisy flagged, quiet clean" marked.Length (String.Join(", ", marked))
-                0
+                argCases dir
             else
                 printfn "  FAIL: NoAlloc marks: marked=[%s] blamed=[%s] functions=[%s]"
                     (String.Join(", ", marked)) (String.Join(", ", blamed)) (String.Join(", ", names))
                 for d in diags do printfn "    diag %s: %s via %s" d.Function d.Message (String.Join(" -> ", d.CallChain))
-                1
+                1 + argCases dir
         with ex ->
             printfn "  FAIL: NoAlloc marks: %s" (ex.Message.Split('\n').[0])
             1

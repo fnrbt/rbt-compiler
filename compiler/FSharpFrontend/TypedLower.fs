@@ -304,6 +304,17 @@ let mutable noAllocAttributeNames : Set<string> = Set.ofList [ "NoAllocAttribute
 let private noAllocNames = HashSet<string>()
 let mutable private noAllocActive = false
 
+/// Attribute names that mark a function-typed PARAMETER NoAllocArg: what is passed there runs
+/// where it must not allocate (an ISR handler, a raw entry). The argument at each call site must
+/// be a lambda, which is then lowered as NoAlloc (`noAllocFunctions`, checked by the AOT front
+/// door like a marked function, callees included), or a `[<NoAlloc>]` function. A function that
+/// passes its own parameter on to one makes that parameter one too. Anything else is an error.
+let mutable noAllocArgAttributeNames : Set<string> = Set.ofList [ "NoAllocArgAttribute" ]
+/// The lambdas passed to NoAllocArg parameters in the last `buildEntryMain` (range keys).
+let private noAllocLambdas = HashSet<string>()
+let private noAllocRangeKey (r: FSharp.Compiler.Text.range) =
+    sprintf "%s|%d|%d|%d|%d" r.FileName r.StartLine r.StartColumn r.EndLine r.EndColumn
+
 /// Is `mfv` marked NoAlloc?
 let isNoAllocMember (mfv: FSharpMemberOrFunctionOrValue) =
     try
@@ -4401,10 +4412,17 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
         // Var (Program.fs lowerLambda), not as a bare HL.Lambda. Match that exactly.
         // The whole curried chain becomes ONE n-ary HL function, so its arity lines up with
         // the (fully applied) call sites. Partial application is not lowered in T3.
+        // A lambda passed to a NoAllocArg parameter is lowered as NoAlloc (its function and
+        // the functions nested in it).
+        let saved = noAllocActive
+        if noAllocLambdas.Count <> 0 && noAllocLambdas.Contains(noAllocRangeKey e.Range) then noAllocActive <- true
         match! peelLambdas env e with
-        | None -> return unsupported "lambda" e
+        | None ->
+            noAllocActive <- saved
+            return unsupported "lambda" e
         | Some(paramIds, body, resultShape) ->
             let fnId = freshIdent "lambda"
+            noAllocActive <- saved
             return materialiseClosure env fnId paramIds resultShape body (HL.Var fnId)
 
     | Application(f, _, args) ->
@@ -9449,6 +9467,7 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     let env = newEntryEnv ()
     noAllocNames.Clear()
     noAllocActive <- false
+    noAllocLambdas.Clear()
     // USER-DEFINED EQUALITY: the type's own Equals / GetHashCode, called as corpus members. In the
     // Equals call the argument is known to be of the type itself (KNOWN ARGUMENT TYPES), which is
     // how its `match other with :? T as o` is decided.
@@ -9669,6 +9688,66 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     let staticWithLiteral =
         HashSet<TopKey>(staticValues |> Seq.filter (fun (_, _, body) -> (staticInitial body).IsSome) |> Seq.map (fun (mfv, _, _) -> topKey mfv), HashIdentity.Structural)
     liveValues |> List.iteri (fun i (mfv, _, _) -> env.TopValues[topKey mfv] <- i)
+
+    // NOALLOC ARGUMENTS (see `noAllocArgAttributeNames`).
+    do
+        let attrNamed (names: Set<string>) (attrs: seq<FSharpAttribute>) =
+            attrs |> Seq.exists (fun a -> names.Contains(try a.AttributeType.CompiledName with _ -> ""))
+        let isFnType (t: FSharpType) = try t.StripAbbreviations().IsFunctionType with _ -> false
+        let paramsOf (ps: FSharpMemberOrFunctionOrValue list list) = ps |> List.collect id
+        let argParams = Dictionary<TopKey, HashSet<int>>(HashIdentity.Structural)
+        let mark (k: TopKey) (i: int) =
+            if not (argParams.ContainsKey k) then argParams[k] <- HashSet<int>()
+            argParams[k].Add i
+        for (mfv, ps, _) in functionBindings do
+            let groups = try mfv.CurriedParameterGroups |> Seq.collect id |> Array.ofSeq with _ -> [||]
+            paramsOf ps |> List.iteri (fun i p ->
+                if isFnType p.FullType && i < groups.Length && attrNamed noAllocArgAttributeNames groups[i].Attributes then
+                    mark (topKey mfv) i |> ignore)
+        if argParams.Count <> 0 then
+            let argCalls (body: FSharpExpr) =
+                let found = ResizeArray<FSharpMemberOrFunctionOrValue * int * FSharpExpr>()
+                tryPickExpr id (fun e ->
+                    match e with
+                    | Call(_, m, _, _, args) ->
+                        match argParams.TryGetValue(topKey m) with
+                        | true, idx -> args |> List.iteri (fun i a -> if idx.Contains i then found.Add(m, i, a))
+                        | _ -> ()
+                        None
+                    | _ -> None) body |> ignore
+                found
+            // pass-through: a function handing its own parameter on to a NoAllocArg parameter
+            let mutable grew = true
+            while grew do
+                grew <- false
+                for (mfv, ps, body) in functionBindings do
+                    let pars = paramsOf ps
+                    for (_, _, a) in argCalls body do
+                        match stripWrappers a with
+                        | Value v ->
+                            match pars |> List.tryFindIndex (fun p -> p = v) with
+                            | Some i -> if mark (topKey mfv) i then grew <- true
+                            | None -> ()
+                        | _ -> ()
+            let errors = ResizeArray<string>()
+            let check (owner: string) (ownerParams: FSharpMemberOrFunctionOrValue list) (body: FSharpExpr) =
+                for (callee, i, a) in argCalls body do
+                    match stripWrappers a with
+                    | Value v when ownerParams |> List.contains v -> ()
+                    | Lambda _ as l -> noAllocLambdas.Add(noAllocRangeKey l.Range) |> ignore
+                    | Value v when isNoAllocMember v -> ()
+                    | _ ->
+                        let r = a.Range
+                        errors.Add(
+                            sprintf "  %s(%d): argument %d of %s (in %s) is a [<NoAllocArg>] parameter: pass a lambda or a [<NoAlloc>] function"
+                                (IO.Path.GetFileName r.FileName) r.StartLine (i + 1) callee.DisplayName owner)
+            for (mfv, ps, body) in tops do check mfv.DisplayName (paramsOf ps) body
+            for (_, item) in initOrder do
+                match item with
+                | InitDo e -> check "a module do" [] e
+                | _ -> ()
+            if errors.Count <> 0 then
+                failwithf "typed-lower: %d [<NoAllocArg>] violation(s):\n%s" errors.Count (String.concat "\n" errors)
 
     // HEAP-ENTRY ROOTS (see `heapEntryCheck`).
     if heapEntryCheck <> "off" then

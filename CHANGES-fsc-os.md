@@ -1077,3 +1077,17 @@ Non-tail self calls still recurse. test-native FrontendNativeTests: 1e6 levels (
 local capturing a value through if/elif) on a 16 MiB thread, a list build plus match-driven sum
 with collections across the loop, and a non-tail recursion. Booted S2: proc B's stack use
 went from 257 KB to 1.8 KB.
+
+## 52. Typed front end: `[<NoAllocArg>]` parameters (branch fsc-os-w2n)
+
+For a function-typed parameter whose argument runs where it must not allocate (an ISR handler,
+a raw native entry; stubs.fsi). The attribute is matched by simple name
+(`TypedLower.noAllocArgAttributeNames`, default `NoAllocArgAttribute`). A function that passes
+its own parameter on to one makes that parameter one too. At every other call site the argument
+must be a lambda (FCS eta-expands a function passed by name into one), and that lambda is
+lowered as NoAlloc: its function and the functions created inside it join
+`noAllocFunctions`, so the AOT front door's `[<NoAlloc>]` check covers it, callees included.
+The other accepted argument is a `[<NoAlloc>]` function value. Anything else (a closure held in
+a variable, a call result) fails the compile, naming the file, line, argument and callee.
+test-native NoAllocMarkTests: a lambda passed directly and one passed through a pass-through
+are both marked, and only the allocating one is flagged; a closure variable is a compile error.
