@@ -507,3 +507,21 @@ module OsNative =
     let futexWaitPtr : int64 = int64 (Marshal.GetFunctionPointerForDelegate futexWaitDelegate)
     /// futexWake(addr, count) -> number woken
     let futexWakePtr : int64 = int64 (Marshal.GetFunctionPointerForDelegate futexWakeDelegate)
+
+    /// Import-slot keys (Memory.ImportSlots) for the targets above: generated code
+    /// that may be saved in a snapshot calls them through the slot, never through an
+    /// embedded address (a libc export or delegate pointer is process-local).
+    /// `importKey "madvise"` names a libc export; the OsNative helpers have their own.
+    let importKey (name: string) = "os:" + name
+    let releaseRangeZeroedKey = importKey "@releaseRangeZeroed"
+    let futexWaitKey = importKey "@futexWait"
+    let futexWakeKey = importKey "@futexWake"
+
+    /// This process's target of an `importKey` key (None: not an OsNative key).
+    let tryResolveImportKey (key: string) : int64 option =
+        if not (key.StartsWith("os:", StringComparison.Ordinal)) then None
+        elif key = releaseRangeZeroedKey then Some releaseRangeZeroedPtr
+        elif key = futexWaitKey then Some futexWaitPtr
+        elif key = futexWakeKey then Some futexWakePtr
+        else
+            try Some (libcExport (key.Substring 3)) with _ -> None

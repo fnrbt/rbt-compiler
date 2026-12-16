@@ -779,15 +779,3 @@ module ImportSlots =
                     slotByKey.[key] <- index
                     keyBySlot.Add key)
 
-    /// `mov rax, [slot]` (REX.W A1 moffs64): 10 bytes, the size of `movabs rax, imm64`.
-    /// x64 encoding only (the AArch64 form belongs to the target backend).
-    let movRaxFromSlot (slot: int64) : byte[] =
-        let bytes = Array.zeroCreate<byte> 10
-        bytes.[0] <- 0x48uy
-        bytes.[1] <- 0xA1uy
-        BitConverter.GetBytes(slot).CopyTo(bytes, 2)
-        bytes
-
-    /// `mov rax, [slot of key]` with `target` stored in the slot.
-    let movRaxFromBoundSlot (key: string) (target: int64) : byte[] =
-        movRaxFromSlot (bind key target)

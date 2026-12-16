@@ -378,6 +378,194 @@ let private reportEmbeddedAddressInventory (segs: JitSegmentSnapshot[]) =
         for example in examples.[kv.Key] do
             eprintfn "[snapshot-inventory]          e.g. %s" example
 
+[<DllImport("/usr/lib/libSystem.B.dylib")>]
+extern int mach_vm_region(int task, uint64& address, uint64& size, int flavor, nativeint info, uint32& count, uint32& objectName)
+
+/// The engine's fixed-address reservations (code base 0x4600.., heap and its cells
+/// 0x5000.., FuncTable 0x52.., import table / exec intervals 0x53.., IC/shape
+/// tables 0x54..): an address in this window means the same thing in every process.
+let private isFixedReservation (addr: int64) = addr >= 0x400000000000L && addr < 0x560000000000L
+
+/// A value that is an address of this process that the next process will not share:
+/// inside a mapping of this process (Linux /proc/self/maps; macOS mach_vm_region,
+/// above 1 TiB only), outside the fixed reservations.
+let private processLocalAddressClassifier () : int64 -> string option =
+    let mappings = readProcMappings () |> Array.sortBy (fun m -> m.Start)
+    if mappings.Length = 0 then
+        // No /proc (macOS): mach_vm_region finds the first region at or above an
+        // address; the address is mapped when that region starts at or below it.
+        // (VM_REGION_BASIC_INFO_64: protection is its first field.)
+        let task =
+            try
+                let lib = NativeLibrary.Load "/usr/lib/libSystem.B.dylib"
+                Some (Marshal.ReadInt32(NativeLibrary.GetExport(lib, "mach_task_self_")))
+            with _ -> None
+        let info = Marshal.AllocHGlobal 256
+        let isMapped (addr: int64) =
+            match task with
+            | None -> true
+            | Some t ->
+                let mutable a = uint64 addr
+                let mutable size = 0UL
+                let mutable count = 9u      // VM_REGION_BASIC_INFO_COUNT_64
+                let mutable obj = 0u
+                // Mapped and accessible (a PROT_NONE reservation, such as the .NET GC's, holds nothing).
+                mach_vm_region(t, &a, &size, 9, info, &count, &obj) = 0 && a <= uint64 addr
+                && Marshal.ReadInt32 info <> 0
+        fun addr ->
+            // Below 1 TiB (the dyld shared cache, the .NET runtime's own mappings) a mapped
+            // address and a tagged constant cannot be told apart here: not reported.
+            if addr >= 0x10000000000L && addr < 0x800000000000L && not (isFixedReservation addr) && isMapped addr then
+                Some "a mapping of this process"
+            else None
+    else
+        fun addr ->
+            if isFixedReservation addr then None
+            else
+                let mutable lo = 0
+                let mutable hi = mappings.Length - 1
+                let mutable found = None
+                while Option.isNone found && lo <= hi do
+                    let mid = (lo + hi) / 2
+                    let m = mappings.[mid]
+                    if addr < m.Start then hi <- mid - 1
+                    elif addr >= m.End then lo <- mid + 1
+                    else found <- Some m
+                // A PROT_NONE reservation holds nothing an address could name.
+                match found with
+                | Some m when not (m.Perms.StartsWith "---") ->
+                    Some (if m.Path <> "" then m.Path else sprintf "anonymous mapping at 0x%X (%s)" m.Start m.Perms)
+                | _ -> None
+
+/// Every recorded site whose target is outside the captured JIT code must name the
+/// same thing in the next process: a fixed reservation or a plain constant. A
+/// process-local target (a libc export, a managed delegate, a non-fixed mapping)
+/// would be stale after load and nothing re-binds it; such a call must go through
+/// an import slot (Js.Asm.Memory.ImportSlots), whose table is at a fixed address.
+let private checkSiteTargetsAreStable (segs: JitSegmentSnapshot[]) (relocs: seq<JitRelocationSnapshot>) =
+    let classify = processLocalAddressClassifier ()
+    let found = System.Collections.Generic.List<string>()
+    for r in relocs do
+        if r.TargetSegment < 0 then
+            match classify r.TargetOffset with
+            | Some what ->
+                let addr = int64 segs.[r.SourceSegment].ExecBase + int64 r.SourceOffset
+                let where =
+                    match Js.Compile.Compile.tryDescribeCodeAddress addr with
+                    | Some d -> d
+                    | None -> sprintf "seg%d+0x%X" r.SourceSegment r.SourceOffset
+                found.Add(sprintf "site (kind %d) at %s -> 0x%X in %s" r.SiteKind where r.TargetOffset what)
+            | None -> ()
+    if found.Count > 0 then
+        for line in found |> Seq.truncate 40 do eprintfn "[snapshot] process-local site target: %s" line
+        failwithf "Snapshot code has %d site(s) targeting a process-local address (first: %s); such a target must go through an import slot (Js.Asm.Memory.ImportSlots)" found.Count found.[0]
+
+/// AArch64 snapshots are opt-in until verified on every AArch64 OS.
+let private arm64SnapshotsDisabled () =
+    Js.Asm.Target.isArm64 () && Environment.GetEnvironmentVariable "JS_SNAPSHOT_ARM64" <> "1"
+
+let private snapshotVerifyEnabled () =
+    match Environment.GetEnvironmentVariable "JS_SNAPSHOT_VERIFY" with
+    | "1" | "true" | "True" | "TRUE" -> true
+    | _ -> false
+
+/// JS_SNAPSHOT_VERIFY=1, at save (x64; AArch64: every movz/movk run): every 8-byte window of the captured code
+/// that holds a process-local address (see processLocalAddressClassifier) and is not
+/// a recorded site's operand. Such a value is an address materialised as a plain
+/// immediate (no site, so nothing relocates it) and is stale in the next process.
+/// A byte scan, so a constant that happens to equal a mapped address is reported too.
+let private scanForUnrecordedProcessLocalAddresses (segs: JitSegmentSnapshot[]) (relocs: seq<JitRelocationSnapshot>) =
+    let classify = processLocalAddressClassifier ()
+    let found = System.Collections.Generic.List<string>()
+    let describeAt segIdx (off: int) =
+        let addr = int64 segs.[segIdx].ExecBase + int64 off
+        match Js.Compile.Compile.tryDescribeCodeAddress addr with
+        | Some d -> sprintf "%s (seg%d+0x%X)" d segIdx off
+        | None -> sprintf "seg%d+0x%X" segIdx off
+    // `isImmediate`: the value is certainly an instruction's 64-bit immediate (a
+    // movabs, a movz/movk run), not just eight code bytes.
+    let consider segIdx (off: int) (v: int64) (isImmediate: bool) =
+        match locateAddressInCapturedSegments segs v with
+        | Some (tseg, toff) ->
+            // A JIT address as a plain immediate: nothing relocates it on AArch64,
+            // and on x64 only the legacy movabs scan (record kind 0) does.
+            if isImmediate then
+                let bytes = segs.[segIdx].Bytes
+                let lo = max 0 (off - 24)
+                let context = BitConverter.ToString(bytes, lo, min (off + 8) bytes.Length - lo)
+                found.Add(sprintf "0x%X (JIT code seg%d+0x%X) as a plain immediate at %s [code before it: %s]" v tseg toff (describeAt segIdx off) context)
+        | None when isImmediate && Js.Asm.Jit.JitCompiler.IsCodeAddress v ->
+            found.Add(sprintf "0x%X (JIT code outside the snapshot) at %s" v (describeAt segIdx off))
+        | None ->
+            match classify v with
+            | Some what -> found.Add(sprintf "0x%X (%s) at %s" v what (describeAt segIdx off))
+            | None -> ()
+    if Js.Asm.Target.isX64 () then
+        let covered = System.Collections.Generic.HashSet<struct (int * int)>()
+        for r in relocs do
+            // An x64 Imm64 site is `REX.W B8+r imm64`: its operand starts 2 bytes in.
+            if r.Kind = 1uy then
+                for k in 0 .. 10 do covered.Add(struct (r.SourceSegment, r.SourceOffset + k)) |> ignore
+        for segIdx = 0 to segs.Length - 1 do
+            let bytes = segs.[segIdx].Bytes
+            for off = 0 to bytes.Length - 8 do
+                let v = BitConverter.ToInt64(bytes, off)
+                if v >= 0x10000L && not (covered.Contains(struct (segIdx, off))) then
+                    let isMovabs =
+                        off >= 2 && (bytes.[off - 2] = 0x48uy || bytes.[off - 2] = 0x49uy)
+                        && bytes.[off - 1] >= 0xB8uy && bytes.[off - 1] <= 0xBFuy
+                    consider segIdx off v isMovabs
+    else
+        // AArch64: a 64-bit immediate is a `movz` followed by `movk`s of the same
+        // register (MovImm64Fixed and wide MovImm alike); decode every such run.
+        let covered = System.Collections.Generic.HashSet<struct (int * int)>()
+        for r in relocs do covered.Add(struct (r.SourceSegment, r.SourceOffset)) |> ignore
+        for segIdx = 0 to segs.Length - 1 do
+            let bytes = segs.[segIdx].Bytes
+            let word i = BitConverter.ToUInt32(bytes, i)
+            let mutable off = 0
+            while off + 8 <= bytes.Length do
+                let w = word off
+                if w &&& 0xFF800000u = 0xD2800000u then
+                    let rd = w &&& 31u
+                    let mutable v = int64 ((w >>> 5) &&& 0xFFFFu) <<< (16 * int ((w >>> 21) &&& 3u))
+                    let mutable j = off + 4
+                    while j + 4 <= bytes.Length && (word j &&& 0xFF800000u) = 0xF2800000u && (word j &&& 31u) = rd do
+                        let k = word j
+                        let shift = 16 * int ((k >>> 21) &&& 3u)
+                        v <- (v &&& ~~~(0xFFFFL <<< shift)) ||| (int64 ((k >>> 5) &&& 0xFFFFu) <<< shift)
+                        j <- j + 4
+                    if j > off + 4 && not (covered.Contains(struct (segIdx, off))) then
+                        consider segIdx off v true
+                    off <- j
+                else off <- off + 4
+    eprintfn "[snapshot-verify] unrecorded addresses in code: %d" found.Count
+    if found.Count > 0 then
+        for line in found |> Seq.truncate 60 do eprintfn "[snapshot-verify]   %s" line
+        failwithf "JS_SNAPSHOT_VERIFY: snapshot code embeds %d address(es) outside recorded sites (first: %s)" found.Count found.[0]
+
+/// JS_SNAPSHOT_VERIFY=1, after load: every recorded site of the loaded code holds
+/// its target in this process (relocated or, for the shared image, as saved).
+let private verifyLoadedSites (jit: Js.Asm.Jit.JitCompiler) (relocs: JitRelocationSnapshot[]) (bases: nativeint[]) (lengths: int64[]) =
+    let masm = Js.Asm.Masm.current ()
+    let code = Array.init bases.Length (fun i -> if lengths.[i] > 0L then jit.ReadCode(int64 bases.[i], int lengths.[i]) else [||])
+    let mutable bad = 0
+    let mutable checkedSites = 0
+    for r in relocs do
+        if r.Kind = 1uy && r.SourceSegment < bases.Length then
+            let expected =
+                if r.TargetSegment >= 0 then int64 bases.[r.TargetSegment] + r.TargetOffset else r.TargetOffset
+            let site : Js.Asm.BackendInterface.Site = { Kind = siteKindOfByte r.SiteKind; Pos = r.SourceOffset }
+            let actual = masm.ReadSite(code.[r.SourceSegment], 0, site, int64 bases.[r.SourceSegment] + int64 r.SourceOffset)
+            checkedSites <- checkedSites + 1
+            if actual <> expected then
+                bad <- bad + 1
+                if bad <= 20 then
+                    eprintfn "[snapshot-verify] site seg%d+0x%X (kind %d): holds 0x%X, expected 0x%X"
+                        r.SourceSegment r.SourceOffset r.SiteKind actual expected
+    eprintfn "[snapshot-verify] loaded sites checked: %d, wrong: %d" checkedSites bad
+    if bad > 0 then failwithf "JS_SNAPSHOT_VERIFY: %d loaded site(s) do not hold their target" bad
+
 /// The relocations of the captured code: every site the JitCompiler recorded
 /// (WriteCodeWithSites, PatchLiveCode, veneers; the last record of a position
 /// wins), plus, on x64 only and until the last AddrPatch/raw-byte writer is gone,
@@ -404,6 +592,8 @@ let private buildJitRelocations (jit: Js.Asm.Jit.JitCompiler) (segs: JitSegmentS
                       TargetOffset = tgtOff }
             | None -> outside <- outside + 1
     relocs.AddRange siteRelocs.Values
+    checkSiteTargetsAreStable segs siteRelocs.Values
+    if snapshotVerifyEnabled () then scanForUnrecordedProcessLocalAddresses segs siteRelocs.Values
     if relocDebugEnabled () then
         eprintfn "[snapshot-reloc] recorded sites: %d, %d of them with a target outside JIT code (this process); sites outside the captured code: %d"
             siteRelocs.Count (siteRelocs.Values |> Seq.filter (fun r -> r.TargetSegment < 0) |> Seq.length) outside
@@ -430,7 +620,7 @@ let private buildJitRelocations (jit: Js.Asm.Jit.JitCompiler) (segs: JitSegmentS
                               TargetOffset = targetOff })
                     | None -> ()
     let result = relocs.ToArray()
-    if relocDebugEnabled () then
+    if relocDebugEnabled () && Js.Asm.Target.isX64 () then
         reportEmbeddedAddressInventory segs
     match Environment.GetEnvironmentVariable("JS_SNAPSHOT_RELOC_DEBUG") with
     | "1" | "true" | "True" | "TRUE" ->
@@ -509,6 +699,9 @@ let private resolveImportSlots (entries: (string * int)[]) =
     let mutable unresolved = 0
     for (key, _) in entries do
         let resolved =
+            match Js.Asm.LinuxIpc.OsNative.tryResolveImportKey key with
+            | Some addr -> Some addr
+            | None ->
             match Js.IR.LowCodeGen.tryResolveSnapshotExternalCallTarget key with
             | Some addr -> Some addr
             | None -> Js.Compile.Compile.tryResolveSnapshotExternalCallTarget key
@@ -730,8 +923,8 @@ let saveWithRuntimeExtension
     (jit: Js.Asm.Jit.JitCompiler)
     (extension: RuntimeExtension option)
     : int64 =
-    if Js.Asm.Target.isArm64 () then
-        raise (PlatformNotSupportedException "Runtime snapshots are not supported on AArch64 yet (JIT/native thunks and A64 relocations are process-local)")
+    if arm64SnapshotsDisabled () then
+        raise (PlatformNotSupportedException "Runtime snapshots are not enabled on AArch64 yet (JS_SNAPSHOT_ARM64=1 enables them)")
     use fs = File.Create(path)
     use w = new BinaryWriter(fs)
     // Header
@@ -927,8 +1120,8 @@ type LoadedSnapshot = {
 /// the running engine's (another build, or another heap geometry).
 /// Caller should catch and fall back to the slow init path.
 let load (path: string) : LoadedSnapshot =
-    if Js.Asm.Target.isArm64 () then
-        raise (PlatformNotSupportedException "Runtime snapshots are not supported on AArch64 yet")
+    if arm64SnapshotsDisabled () then
+        raise (PlatformNotSupportedException "Runtime snapshots are not enabled on AArch64 yet (JS_SNAPSHOT_ARM64=1 enables them)")
     phaseProbe "snapshot.load.start"
     use fs = File.OpenRead(path)
     use r = new BinaryReader(fs)
@@ -1015,6 +1208,7 @@ let load (path: string) : LoadedSnapshot =
                     Js.Asm.Jit.JitCompiler.RegisterExecInterval(int64 execAddr, bytes.Length)
             jit, segBases
     reRecordSites jit jitRelocations segBases
+    if snapshotVerifyEnabled () then verifyLoadedSites jit jitRelocations segBases (segHeaders |> Array.map snd)
     phaseProbe "snapshot.load.map-code"
     let segData = savedRanges
     // Compile-time mutable cells (IC slow path, TypeError throw, GC

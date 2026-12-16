@@ -6388,14 +6388,15 @@ let private writeGcHelper (jit: JitCompiler) (name: string) (saved: Reg list) (a
 /// the arguments in Abi.arg k; `finish` runs after the call with SP as `prepare` left
 /// it and the native result in Abi.ret (), and must leave the result in jsResult.
 let private writeGcNativeHelper
-    (jit: JitCompiler) (name: string) (arity: int) (target: int64)
+    (jit: JitCompiler) (name: string) (arity: int) (importKey: string, target: int64)
     (prepare: Masm.Asm -> unit) (finish: Masm.Asm -> unit) =
     let saveSp = Reg.R3
     let saved = (Abi.callerSaved () |> List.filter (fun r -> r <> jsResult)) @ [ saveSp ]
     let args = [ for k in 0 .. arity - 1 -> Abi.arg k ]
     writeGcHelper jit name saved args (fun a ->
         prepare a
-        a.NativeCall(saveSp, target)
+        // Through the import slot: the target is process-local (snapshot code).
+        a.NativeCallSlot(saveSp, importKey, target)
         finish a)
 
 let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
@@ -6403,13 +6404,13 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
     let isLinux = OperatingSystem.IsLinux()
     // gc_protect_range(addr, len, prot): mprotect, for the trap mode of JS_GC_POISON
     // (the collector makes the evacuated semispace inaccessible).
-    writeGcNativeHelper jit "gc_protect_range" 3 (Js.Asm.LinuxIpc.OsNative.libcExport "mprotect")
+    writeGcNativeHelper jit "gc_protect_range" 3 (Js.Asm.LinuxIpc.OsNative.importKey "mprotect", Js.Asm.LinuxIpc.OsNative.libcExport "mprotect")
         ignore (fun a -> a.Mov(jsResult, Abi.ret ()))
     |> ignore
     // gc_clock(clockId): clock_gettime in nanoseconds, for JS_GC_PAUSE_LOG. The
     // collector passes the Linux clock ids (1 = CLOCK_MONOTONIC, 3 =
     // CLOCK_THREAD_CPUTIME_ID); they are mapped to the running OS's here.
-    writeGcNativeHelper jit "gc_clock" 1 (Js.Asm.LinuxIpc.OsNative.libcExport "clock_gettime")
+    writeGcNativeHelper jit "gc_clock" 1 (Js.Asm.LinuxIpc.OsNative.importKey "clock_gettime", Js.Asm.LinuxIpc.OsNative.libcExport "clock_gettime")
         (fun a ->
             a.AdjustSp(-16)                         // the timespec
             if not isLinux then
@@ -6429,12 +6430,12 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
     // gc_release_range(addr, len): give an evacuated old space back to the system,
     // which also zeroes it (Linux: madvise MADV_DONTNEED; elsewhere the OS helper).
     if isLinux then
-        writeGcNativeHelper jit "gc_release_range" 2 (Js.Asm.LinuxIpc.OsNative.libcExport "madvise")
+        writeGcNativeHelper jit "gc_release_range" 2 (Js.Asm.LinuxIpc.OsNative.importKey "madvise", Js.Asm.LinuxIpc.OsNative.libcExport "madvise")
             (fun a -> a.MovI(Abi.arg 2, int64 Js.Asm.LinuxIpc.OsNative.MadvDontneed))
             (fun a -> a.Mov(jsResult, Abi.ret ()))
         |> ignore
     else
-        writeGcNativeHelper jit "gc_release_range" 2 Js.Asm.LinuxIpc.OsNative.releaseRangeZeroedPtr
+        writeGcNativeHelper jit "gc_release_range" 2 (Js.Asm.LinuxIpc.OsNative.releaseRangeZeroedKey, Js.Asm.LinuxIpc.OsNative.releaseRangeZeroedPtr)
             ignore (fun a -> a.Mov(jsResult, Abi.ret ()))
         |> ignore
     // The collector's slot helpers, hand-assembled (the code generator spills every intermediate

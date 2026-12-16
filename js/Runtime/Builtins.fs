@@ -13365,32 +13365,32 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 elif coerce_isBigInt pb && coerce_heapTag (int64 pa) = 1L then
                     let s = Val (int32 (callIndirect2 bigString (int64 pb) 10L))
                     callIndirect2 addSlowOrig (int64 pa) (int64 s)
-                else coerce_binary pa pb 5L addSlowOrig
+                else coerce_binary pa pb 5L (QMarkers.codeAddress addSlowOrig)
 
         let js_sub_slow_runtime (a: Val) (b: Val) =
             let pa = coerce_toNumeric a
             let pb = coerce_toNumeric b
-            coerce_binary pa pb 6L subSlowOrig
+            coerce_binary pa pb 6L (QMarkers.codeAddress subSlowOrig)
 
         let js_mul_slow_runtime (a: Val) (b: Val) =
             let pa = coerce_toNumeric a
             let pb = coerce_toNumeric b
-            coerce_binary pa pb 7L mulSlowOrig
+            coerce_binary pa pb 7L (QMarkers.codeAddress mulSlowOrig)
 
         let js_div_slow_runtime (a: Val) (b: Val) =
             let pa = coerce_toNumeric a
             let pb = coerce_toNumeric b
-            coerce_binary pa pb 8L divSlowOrig
+            coerce_binary pa pb 8L (QMarkers.codeAddress divSlowOrig)
 
         let js_mod_slow_runtime (a: Val) (b: Val) =
             let pa = coerce_toNumeric a
             let pb = coerce_toNumeric b
-            coerce_binary pa pb 9L modSlowOrig
+            coerce_binary pa pb 9L (QMarkers.codeAddress modSlowOrig)
 
         let math_pow (a: Val) (b: Val) =
             let pa = coerce_toNumeric a
             let pb = coerce_toNumeric b
-            coerce_binary pa pb 10L powOrig
+            coerce_binary pa pb 10L (QMarkers.codeAddress powOrig)
 
         // ---- bitwise ----
         let js_bitand (a: Val) (b: Val) =
@@ -13398,42 +13398,42 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             else
                 let pa = coerce_toNumeric a
                 let pb = coerce_toNumeric b
-                coerce_binary pa pb 0L bitAndOrig
+                coerce_binary pa pb 0L (QMarkers.codeAddress bitAndOrig)
 
         let js_bitor (a: Val) (b: Val) =
             if ((int64 a) &&& 7L) = 1L && ((int64 b) &&& 7L) = 1L then callIndirect2 bitOrOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toNumeric a
                 let pb = coerce_toNumeric b
-                coerce_binary pa pb 1L bitOrOrig
+                coerce_binary pa pb 1L (QMarkers.codeAddress bitOrOrig)
 
         let js_bitxor (a: Val) (b: Val) =
             if ((int64 a) &&& 7L) = 1L && ((int64 b) &&& 7L) = 1L then callIndirect2 bitXorOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toNumeric a
                 let pb = coerce_toNumeric b
-                coerce_binary pa pb 2L bitXorOrig
+                coerce_binary pa pb 2L (QMarkers.codeAddress bitXorOrig)
 
         let js_shl (a: Val) (b: Val) =
             if ((int64 a) &&& 7L) = 1L && ((int64 b) &&& 7L) = 1L then callIndirect2 shlOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toNumeric a
                 let pb = coerce_toNumeric b
-                coerce_binary pa pb 3L shlOrig
+                coerce_binary pa pb 3L (QMarkers.codeAddress shlOrig)
 
         let js_shr (a: Val) (b: Val) =
             if ((int64 a) &&& 7L) = 1L && ((int64 b) &&& 7L) = 1L then callIndirect2 shrOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toNumeric a
                 let pb = coerce_toNumeric b
-                coerce_binary pa pb 4L shrOrig
+                coerce_binary pa pb 4L (QMarkers.codeAddress shrOrig)
 
         let js_ushr (a: Val) (b: Val) =
             if ((int64 a) &&& 7L) = 1L && ((int64 b) &&& 7L) = 1L then callIndirect2 ushrOrig (int64 a) (int64 b)
             else
                 let pa = coerce_toNumeric a
                 let pb = coerce_toNumeric b
-                coerce_binary pa pb -1L ushrOrig
+                coerce_binary pa pb -1L (QMarkers.codeAddress ushrOrig)
 
         let js_bitnot (a: Val) =
             if ((int64 a) &&& 7L) = 1L then callIndirect1 bitNotOrig (int64 a)
@@ -14027,13 +14027,13 @@ let createProxyPropertyDefaultBuiltins (fnApplyAddr: int64) (invokeGetterAddr: i
 
         let js_in (key: Val) (obj: Val) =
             if int64 (callIndirect1 getTargetAddr (int64 obj)) <> 3L then
-                proxy_default_property obj key (Str.literal "has") inOrig 0L
+                proxy_default_property obj key (Str.literal "has") (QMarkers.codeAddress inOrig) 0L
             else
                 let p = Val (int32 (callIndirect1 getPrototypeStaticOrig (int64 obj)))
                 if (int64 p &&& 7L) = 0L && int32 p <> 0 && int64 (callIndirect1 getTargetAddr (int64 p)) <> 3L then
                     let flags = callIndirect2 objGetPropFlagsAddr (int64 obj) (int64 key)
                     if flags <> int64 (mkSmi -1) then int64 jsTrue
-                    else proxy_default_property p key (Str.literal "has") inOrig 0L
+                    else proxy_default_property p key (Str.literal "has") (QMarkers.codeAddress inOrig) 0L
                 else
                     callIndirect2 inOrig (int64 key) (int64 obj)
 
@@ -14078,9 +14078,9 @@ let createProxyPropertyDefaultBuiltins (fnApplyAddr: int64) (invokeGetterAddr: i
                         finished <- true
             answer
 
-        let obj_get_prototype (obj: Val) = proxy_get_prototype obj objGetPrototypeOrig
+        let obj_get_prototype (obj: Val) = proxy_get_prototype obj (QMarkers.codeAddress objGetPrototypeOrig)
 
-        let js_object_get_prototype_static (obj: Val) = proxy_get_prototype obj getPrototypeStaticOrig
+        let js_object_get_prototype_static (obj: Val) = proxy_get_prototype obj (QMarkers.codeAddress getPrototypeStaticOrig)
 
         /// [[SetPrototypeOf]]: a Proxy's `setPrototypeOf` trap, called with the target and
         /// the prototype (no trap: the target's); otherwise the ordinary set. Returns obj.
@@ -14106,7 +14106,7 @@ let createProxyPropertyDefaultBuiltins (fnApplyAddr: int64) (invokeGetterAddr: i
             int64 obj
 
         let reflect_delete_property (obj: Val) (key: Val) =
-            proxy_default_property obj key (Str.literal "deleteProperty") deleteOrig 1L
+            proxy_default_property obj key (Str.literal "deleteProperty") (QMarkers.codeAddress deleteOrig) 1L
 
         reflect_delete_property
     @>

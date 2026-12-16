@@ -174,6 +174,13 @@ let js_throw_integrity_error (_reason: int64) : int64 = 0L
 /// Read heap base (R14 register)
 let heapBase () : int64 = 0L
 
+/// `addr` (a JIT code address the builtin captured, e.g. another builtin's entry)
+/// used as a VALUE: compiled to an address site (`CodeAddr`), relocated with the
+/// code when a snapshot is loaded elsewhere. A captured int64 used directly would
+/// be a plain immediate, stale after relocation. Not needed for a call target
+/// (callIndirectN of a captured address is a site already).
+let codeAddress (addr: int64) : int64 = addr
+
 /// Read context base address (R14 - contextSize)
 /// Context lives at negative offsets from heap base (R14)
 let contextBase () : int64 = 0L

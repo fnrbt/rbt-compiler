@@ -1729,6 +1729,11 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (bytesImp, _, env') = child env bytesExpr
         return (runtimeBuiltin "AllocBytes" [bytesImp], TInt64, env')
 
+    // codeAddress(addr) - a captured JIT code address as a value: an address site
+    | Call(None, mi, [addrExpr]) when mi.Name = "codeAddress" && mi.DeclaringType.Name = "QuoteLang" ->
+        let! (addrImp, _, env') = child env addrExpr
+        return (runtimeBuiltin "CodeAddr" [addrImp], TInt64, env')
+
     // heapBase() - get heap base register (R14)
     | Call(None, mi, []) when mi.Name = "heapBase" ->
         requireRawMemory mi.Name

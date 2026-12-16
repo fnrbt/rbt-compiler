@@ -694,6 +694,7 @@ let resultRootKind (name: string) =
     | "AllocBytes"
     | "HeapBase"
     | "CtxPtr"
+    | "CodeAddr"
     | "MemCopy"
     | "gc_ref_to_addr"
     | "gc_protect_range"
@@ -734,7 +735,7 @@ let resultValueKind (name: string) : ValueKind option =
     match name with
     | "heap_ref_from_abs_ptr" | "gc_addr_to_ref" | "heap_slots_alloc" | "heap_bytes_alloc" ->
         Some ValueKind.Ref
-    | "AllocPtr" | "AllocPtrSet" | "AllocBytes" | "HeapBase" | "CtxPtr" | "gc_ref_to_addr" | "heap_abs_from_ref" ->
+    | "AllocPtr" | "AllocPtrSet" | "AllocBytes" | "HeapBase" | "CtxPtr" | "CodeAddr" | "gc_ref_to_addr" | "heap_abs_from_ref" ->
         Some ValueKind.RawAddr
     | _ ->
         match resultRootKind name with
@@ -771,6 +772,7 @@ let semanticDomain (name: string) =
     | "heap_bytes_alloc"
     | "HeapBase"
     | "CtxPtr"
+    | "CodeAddr"
     | "MemCopy"
     | "gc_protect_range"
     | "gc_clock"

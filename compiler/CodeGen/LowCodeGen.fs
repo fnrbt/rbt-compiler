@@ -3782,6 +3782,7 @@ let private lowBuiltinIsInlineOnlyCodegen name args =
     | "AllocBytes", [_; Lit _]
     | "HeapBase", []
     | "CtxPtr", []
+    | "CodeAddr", [Lit _]
     | "MemCopy", [_; _; _]
     | "heap_ref_from_abs_ptr", [_]
     | "heap_abs_from_ref", [_]
@@ -5752,6 +5753,10 @@ let rec private genPrimopWithCallerSaved
                 ])
             yield (doneLabel, Nil)
         ]
+
+    // A captured JIT code address as a value (QuoteLang codeAddress): an address
+    // site, so the snapshot loader relocates it with the code.
+    | LowBuiltin("CodeAddr"), [Lit addr] -> MovAddrSlot(Reg.R0, addr)
 
     // Heap base address (R14 register)
     | LowBuiltin("HeapBase"), [] ->

@@ -61,6 +61,14 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
 
     static let mutable segmentPlacement : Func<int, int64, int64> = null
 
+    /// Every code segment and shared image of every JitCompiler, [start, end):
+    /// IsCodeAddress. Copy-on-write, so readers take no lock.
+    static let codeRangeSync = obj()
+    static let mutable codeRanges : struct (int64 * int64)[] = [||]
+    static let addCodeRange (start: int64) (length: int64) =
+        if length > 0L then
+            lock codeRangeSync (fun () -> codeRanges <- Array.append codeRanges [| struct (start, start + length) |])
+
     let segments = ResizeArray<DualMappedRegion>()
     let shared = sharedImages |> List.toArray
     let syncRoot = obj()
@@ -90,6 +98,7 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
             addr >= first && addr + length <= first + int64 img.Length)
 
     do
+        for img in shared do addCodeRange (int64 img.ExecBase) (int64 img.Length)
         if List.isEmpty segmentSizes then
             segments.Add(regionPreferring (min regionSize maxSegmentSize) PreferredCodeBase)
         else
@@ -97,6 +106,7 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
             // there (DualMappedRegion fails otherwise); zero lets the kernel choose.
             for (sz, desiredBase) in segmentSizes do
                 segments.Add(new DualMappedRegion(sz, desiredBase))
+        for seg in segments do addCodeRange (int64 seg.ExecPtr) (int64 seg.Size)
         activeSegment <- segments.Count - 1
 
     let ensureCapacity (neededBytes: int) =
@@ -111,7 +121,9 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
                 match segmentPlacement with
                 | null -> adjacent
                 | f -> f.Invoke(segments.Count, adjacent)
-            segments.Add(regionPreferring newSize desired)
+            let seg = regionPreferring newSize desired
+            segments.Add seg
+            addCodeRange (int64 seg.ExecPtr) (int64 seg.Size)
             activeSegment <- segments.Count - 1
 
     let recordedSites = ResizeArray<int64 * Js.Asm.Masm.ExternalSite[]>()
@@ -234,6 +246,19 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
     static member RegisterExecInterval(startAddr: int64, byteLength: int) =
         registerExecInterval startAddr byteLength
     static member ResetExecIntervals() = resetExecIntervals ()
+    /// Is `addr` inside a code segment or shared image of any JitCompiler? For
+    /// diagnostics only (JS_SNAPSHOT_VERIFY reports such a value found as a plain
+    /// immediate); code generators must know an address from its IR type, never by
+    /// testing the value.
+    static member IsCodeAddress(addr: int64) : bool =
+        let ranges = codeRanges
+        let mutable found = false
+        let mutable i = 0
+        while not found && i < ranges.Length do
+            let struct (lo, hi) = ranges.[i]
+            if addr >= lo && addr < hi then found <- true
+            i <- i + 1
+        found
 
     /// Plain constructor: the first segment goes to PreferredCodeBase when it is free.
     new(regionSize: int) = new JitCompiler(regionSize, [], [])
