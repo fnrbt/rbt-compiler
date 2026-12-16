@@ -878,6 +878,15 @@ let throwWithUnwindCountPtr = throwWithUnwindCountBuf
 let getThrowWithUnwindCount () = Marshal.ReadInt64(throwWithUnwindCountBuf)
 let getThrowWithUnwindTookAbort () = Marshal.ReadInt64(throwWithUnwindCountBuf + 40n)
 
+/// Trap code of an exception no catch frame takes, in AOT code.
+[<Literal>]
+let UncaughtExceptionTrap = 0x52
+
+/// An AOT throw that finds no catch frame. There is no host activation to return the exception
+/// to (a JIT entry's epilogue): the exception value is already in Context.ExceptionValue, and
+/// the CPU traps, so a kernel reports it rather than running on with a made-up value.
+let private aotUncaughtThrow () : S = Instr(Js.Asm.Masm.trap UncaughtExceptionTrap)
+
 let private smiLit (n: int) : Atom =
     Lit (int64 ((n <<< 3) ||| 1))
 
@@ -9507,18 +9516,38 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
             let twuCountAddr = uint64 (int64 throwWithUnwindCountPtr)
             let twuValueAddr = uint64 (int64 throwWithUnwindCountPtr + 8L)
             let twuSiteIdAddr = uint64 (int64 throwWithUnwindCountPtr + 24L)
+            let aot = CodegenThread.AotState.IsSome
+            // Diagnostic: increment counter, store value and siteId. JIT only: the counters sit
+            // at fixed addresses of this process, which AOT code must not embed.
+            let diagnostics =
+                if aot then Nil
+                else
+                    seqList [
+                        Instr(atomicIncQwordBytes twuCountAddr)
+                        Instr(Mc.push [Reg.R1; Reg.R2])
+                        Instr(Mc.movImmFixed Reg.R1 twuValueAddr)
+                        Instr(Mc.st64 Reg.R1 0 Reg.R0)  // store last exception value
+                        Instr(Mc.movImmFixed Reg.R1 twuSiteIdAddr)
+                        Instr(Mc.movImmFixed Reg.R2 (uint64 siteId))
+                        Instr(Mc.st64 Reg.R1 0 Reg.R2)  // store site ID
+                        Instr(Mc.pop [Reg.R1; Reg.R2]) ]
+            let abortPath =
+                if aot then aotUncaughtThrow ()
+                else
+                    seqList [
+                        // No catch frame in chain: abort current JS activation.
+                        // Preserve exception payload and jump directly to the main-entry epilogue
+                        // when one is active. Protected/runtime callback calls deliberately clear
+                        // EntryRBP; in that case return through the current function frame so the
+                        // caller can observe Context.ExceptionValue instead of dereferencing null.
+                        restoreEntryExnChain ctx
+                        loadContextField Reg.R7 Context.EntryRBP  // EntryRBP from context
+                        (Context.syncAllocPtr ())   // sync alloc ptr before escaping
+                        Br(Cond.CZero Reg.R7, "throw_abort_no_entry", "throw_abort_entry") ]
             acc.Add(LabelBlock [
                 ("throw_start", seqList [
                     loadAtom ctx value
-                    // Diagnostic: increment counter, store value and siteId
-                    Instr(atomicIncQwordBytes twuCountAddr)
-                    Instr(Mc.push [Reg.R1; Reg.R2])
-                    Instr(Mc.movImmFixed Reg.R1 twuValueAddr)
-                    Instr(Mc.st64 Reg.R1 0 Reg.R0)  // store last exception value
-                    Instr(Mc.movImmFixed Reg.R1 twuSiteIdAddr)
-                    Instr(Mc.movImmFixed Reg.R2 (uint64 siteId))
-                    Instr(Mc.st64 Reg.R1 0 Reg.R2)  // store site ID
-                    Instr(Mc.pop [Reg.R1; Reg.R2])
+                    diagnostics
                     // The exception value goes to the context now (R0 keeps it too):
                     // both paths below need it there, and nothing below clobbers R0.
                     storeContextField Context.ExceptionValue Reg.R0
@@ -9533,17 +9562,7 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
                     Instr(Mc.mov Reg.SP Reg.R2)
                     Instr(Mc.jumpReg Reg.R8)
                 ])
-                ("throw_abort", seqList [
-                    // No catch frame in chain: abort current JS activation.
-                    // Preserve exception payload and jump directly to the main-entry epilogue
-                    // when one is active. Protected/runtime callback calls deliberately clear
-                    // EntryRBP; in that case return through the current function frame so the
-                    // caller can observe Context.ExceptionValue instead of dereferencing null.
-                    restoreEntryExnChain ctx
-                    loadContextField Reg.R7 Context.EntryRBP  // EntryRBP from context
-                    (Context.syncAllocPtr ())   // sync alloc ptr before escaping
-                    Br(Cond.CZero Reg.R7, "throw_abort_no_entry", "throw_abort_entry")
-                ])
+                ("throw_abort", abortPath)
                 ("throw_abort_entry", seqList [
                     Frame.restoreManagedPreservedFrom Reg.R7
                     Instr(Mc.mov framePtr Reg.R7)
@@ -11717,15 +11736,17 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     let twuCountAddr = uint64 (int64 throwWithUnwindCountPtr)
                     let twuValueAddr = uint64 (int64 throwWithUnwindCountPtr + 8L)
                     let twuSiteIdAddr = uint64 (int64 throwWithUnwindCountPtr + 24L)
+                    let aot = CodegenThread.AotState.IsSome
                     jitFlattenS cfg curBlock (loadAtom ctx value) |> ignore
-                    jitEmit cfg curBlock (CRaw (atomicIncQwordBytes twuCountAddr))
-                    jitEmit cfg curBlock (CRaw (Mc.push [Reg.R1; Reg.R2]))
-                    jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R1 twuValueAddr))
-                    jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R1 0 Reg.R0))
-                    jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R1 twuSiteIdAddr))
-                    jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R2 (uint64 siteId)))
-                    jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R1 0 Reg.R2))
-                    jitEmit cfg curBlock (CRaw (Mc.pop [Reg.R1; Reg.R2]))
+                    if not aot then
+                        jitEmit cfg curBlock (CRaw (atomicIncQwordBytes twuCountAddr))
+                        jitEmit cfg curBlock (CRaw (Mc.push [Reg.R1; Reg.R2]))
+                        jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R1 twuValueAddr))
+                        jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R1 0 Reg.R0))
+                        jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R1 twuSiteIdAddr))
+                        jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R2 (uint64 siteId)))
+                        jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R1 0 Reg.R2))
+                        jitEmit cfg curBlock (CRaw (Mc.pop [Reg.R1; Reg.R2]))
                     // The exception value goes to the context now (R0 keeps it too):
                     // both paths below need it there, and nothing below clobbers R0.
                     jitFlattenS cfg curBlock (storeContextField Context.ExceptionValue Reg.R0) |> ignore
@@ -11733,8 +11754,9 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     let twuChainAddr = uint64 (int64 throwWithUnwindCountPtr + 32L)
                     // R9 as the address temp: no throw target reads it (the unwind
                     // path below overwrites it; R9 is not preserved across calls).
-                    jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R9 twuChainAddr))
-                    jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R9 0 Reg.R2))
+                    if not aot then
+                        jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R9 twuChainAddr))
+                        jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R9 0 Reg.R2))
                     let abortBlock = jitNewBlock cfg
                     let unwindBlock = jitNewBlock cfg
                     jitTerm cfg curBlock (CJcc(Cond.CZero Reg.R2, abortBlock, unwindBlock))
@@ -11746,19 +11768,23 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     jitEmit cfg unwindBlock (CRaw (Mc.jumpReg Reg.R8))
                     jitTerm cfg unwindBlock CRet
                     let twuAbortAddr = uint64 (int64 throwWithUnwindCountPtr + 40L)
-                    jitEmit cfg abortBlock (CRaw (atomicIncQwordBytes twuAbortAddr))
-                    jitFlattenS cfg abortBlock (restoreEntryExnChain ctx) |> ignore
-                    jitFlattenS cfg abortBlock (loadContextField Reg.R7 Context.EntryRBP) |> ignore
-                    jitFlattenS cfg abortBlock ((Context.syncAllocPtr ())) |> ignore
-                    let abortEntryBlock = jitNewBlock cfg
-                    let abortNoEntryBlock = jitNewBlock cfg
-                    jitTerm cfg abortBlock (CJcc(Cond.CZero Reg.R7, abortNoEntryBlock, abortEntryBlock))
-                    jitFlattenS cfg abortEntryBlock (Frame.restoreManagedPreservedFrom Reg.R7) |> ignore
-                    jitEmit cfg abortEntryBlock (CRaw (Mc.mov framePtr Reg.R7))
-                    jitFlattenS cfg abortEntryBlock (Frame.leave ()) |> ignore
-                    jitTerm cfg abortEntryBlock CRet
-                    jitFlattenS cfg abortNoEntryBlock (Frame.leave ()) |> ignore
-                    jitTerm cfg abortNoEntryBlock CRet
+                    if aot then
+                        jitFlattenS cfg abortBlock (aotUncaughtThrow ()) |> ignore
+                        jitTerm cfg abortBlock CRet
+                    else
+                        jitEmit cfg abortBlock (CRaw (atomicIncQwordBytes twuAbortAddr))
+                        jitFlattenS cfg abortBlock (restoreEntryExnChain ctx) |> ignore
+                        jitFlattenS cfg abortBlock (loadContextField Reg.R7 Context.EntryRBP) |> ignore
+                        jitFlattenS cfg abortBlock ((Context.syncAllocPtr ())) |> ignore
+                        let abortEntryBlock = jitNewBlock cfg
+                        let abortNoEntryBlock = jitNewBlock cfg
+                        jitTerm cfg abortBlock (CJcc(Cond.CZero Reg.R7, abortNoEntryBlock, abortEntryBlock))
+                        jitFlattenS cfg abortEntryBlock (Frame.restoreManagedPreservedFrom Reg.R7) |> ignore
+                        jitEmit cfg abortEntryBlock (CRaw (Mc.mov framePtr Reg.R7))
+                        jitFlattenS cfg abortEntryBlock (Frame.leave ()) |> ignore
+                        jitTerm cfg abortEntryBlock CRet
+                        jitFlattenS cfg abortNoEntryBlock (Frame.leave ()) |> ignore
+                        jitTerm cfg abortNoEntryBlock CRet
                     deliver itemCont (jitNewBlock cfg)
                     iterating <- false
 

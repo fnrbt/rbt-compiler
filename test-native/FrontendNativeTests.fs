@@ -162,6 +162,21 @@ let private symbolicTableCases (dir: string) : int =
         check "AOT closure calls embed no JIT exec-interval table address"
             (not (jitAddrs |> List.exists (fun a -> contains (BitConverter.GetBytes(int64 a)))))
             "found a movabs of the JIT's exec-interval count/table address in AOT text"
+        // An exception no catch frame takes, in AOT code: no JIT throw-diagnostic address, and the
+        // abort path is a trap (a kernel reports it), not a return with a made-up value.
+        use divTable = new NativeFuncTable.NativeFuncTable(1024)
+        let divLow = lowerSource dir 93 "module C11\nlet main (x: int) : int = 1000 / x\n" 5L divTable (Some sym)
+        let dm = LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty divLow false opts
+        let dcontains (needle: byte[]) =
+            let t = dm.Text
+            seq { 0 .. t.Length - needle.Length } |> Seq.exists (fun i -> Array.forall2 (=) needle t.[i .. i + needle.Length - 1])
+        let twu = Js.Asm.Memory.StableAlloc.ThrowWithUnwindCountAddress
+        check "AOT throws embed no JIT throw-diagnostic address"
+            (not ([ 0L; 8L; 24L; 32L; 40L ] |> List.exists (fun o -> dcontains (BitConverter.GetBytes(twu + o)))))
+            "found the JIT's throw-with-unwind counter address in AOT text"
+        check "an uncaught AOT throw (x / 0) ends in a trap (ud2)"
+            (dcontains [| 0x0Fuy; 0x0Buy |])
+            "no ud2 in the AOT text of `1000 / x`"
         use plain = new NativeFuncTable.NativeFuncTable(1024)
         let failed =
             try

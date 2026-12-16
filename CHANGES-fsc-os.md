@@ -1102,3 +1102,29 @@ the destination's fresh table and adopts the resources the cookies stand for (th
 The lookup uses the copy's forwarding table (the destination's to-space); the source heap is
 not modified. Test: S2 (twoHeapsCase) gives a list reached by the worker a cleaner in A; B's
 table holds one entry with that cookie right after the copy, which stays live in B.
+
+## 54. F# integer division throws as .NET does; an uncaught AOT throw traps (branch fsc-os-w2d)
+
+Under the F# front end, `x / 0` and `x % 0` now throw System.DivideByZeroException (at every
+width, signed and unsigned). `MIN / -1` and `MIN % -1` throw System.OverflowException at int32
+and int64. Both are ArithmeticExceptions. Before, LowCodeGen.checkedDivRem gave 0 and MIN (with
+MIN % -1 = 0). The tests are added in TypedLower (`intDivRemChecked`, reached through
+`intBinaryForShape`), so this is a per-front-end choice. The machine IDiv/IRem keep the JS/wasm
+semantics, and the JS front end is unchanged. A literal divisor other than 0 and -1 compiles
+without the tests. The 8- and 16-bit types are computed at 32 bits, so `-128y / -1y` is -128y,
+as in .NET.
+
+AOT ThrowWithUnwind: the JIT's throw diagnostics (counters at the fixed process address
+StableAlloc.ThrowWithUnwindCountAddress) are no longer emitted into AOT code, which had embedded
+that address. An exception that finds no catch frame now traps
+(`LowCodeGen.UncaughtExceptionTrap`, ud2 on x64), with the exception left in
+Context.ExceptionValue. Before, the abort path returned through the current frame with a
+made-up value. rt_closure_entry's catch frame still takes exceptions that reach it. For a
+kernel, then, an uncaught `x / 0` is a #UD the OS reports, never a silent value.
+
+Tests:
+- FrontendLanguageTests: int32 and int64 / unsigned / sbyte cases check exception types
+  (`:? DivideByZeroException`, `:? OverflowException`, `:? ArithmeticException`), and that
+  ordinary quotients and remainders are unchanged.
+- FrontendNativeTests: AOT text of `1000 / x` holds no throw-diagnostic address and does hold
+  the trap.

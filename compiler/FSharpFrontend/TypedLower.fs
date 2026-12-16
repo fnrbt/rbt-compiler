@@ -4086,12 +4086,54 @@ let private usesValue (v: FSharpMemberOrFunctionOrValue) (e: FSharpExpr) =
 /// An integer operation at the width and sign of `shape`. The 8- and 16-bit types are computed
 /// at 32 bits and narrowed afterwards: locals hold them canonical (sign- or zero-extended), and
 /// `100y + 100y` has to wrap to -56y, which a wider add does not do by itself.
-let private intBinaryForShape (shape: ValueShape) (op: Ops.FSharpIntBinaryOp) (left: HL.Expr) (right: HL.Expr) : HL.Expr =
+let rec private intBinaryForShape (shape: ValueShape) (op: Ops.FSharpIntBinaryOp) (left: HL.Expr) (right: HL.Expr) : HL.Expr =
+    match op, shape with
+    | (Ops.IntDiv | Ops.IntRem), IntValue(width, sign) -> intDivRemChecked width sign op left right
+    | _ -> intBinaryRaw shape op left right
+
+and private intBinaryRaw (shape: ValueShape) (op: Ops.FSharpIntBinaryOp) (left: HL.Expr) (right: HL.Expr) : HL.Expr =
     match shape with
     | IntValue((W8 | W16), sign) ->
         convertIntegerRawToShape shape (Ops.op(Ops.FSharpIntBinary(W32, (sign = Unsigned), op), [ left; right ]))
     | IntValue(width, sign) -> Ops.op(Ops.FSharpIntBinary(width, (sign = Unsigned), op), [ left; right ])
     | other -> failwithf "typed-lower: integer operation on a value of shape %A" other
+
+// ---------------------------------------------------------------------------
+// INTEGER DIVISION. .NET's `x / y` and `x % y` on integers throw DivideByZeroException when y = 0,
+// and OverflowException for MIN / -1 and MIN % -1 at int32 and int64 (the 8- and 16-bit types
+// are computed at 32 bits, where -128 / -1 fits). The machine-level IDiv/IRem keep the
+// JS/wasm semantics (0 for a zero divisor, MIN / -1 wraps); this front end adds the tests, so
+// the choice is per front end. A literal divisor other than 0 and -1 needs no test. Under the
+// AOT kernel an exception nobody catches reaches the entry's uncaught-throw path.
+// ---------------------------------------------------------------------------
+and private intDivRemChecked (width: Width) (sign: IntSign) (op: Ops.FSharpIntBinaryOp) (left: HL.Expr) (right: HL.Expr) : HL.Expr =
+    let shape = IntValue(width, sign)
+    let raw l r = intBinaryRaw shape op l r
+    let overflowPossible = sign = Signed && (width = W32 || width = W64)
+    match right with
+    | HL.Lit(HL.LInt d) when d <> 0L && (d <> -1L || not overflowPossible) -> raw left right
+    | _ ->
+        let leftId = freshIdent "div_left"
+        let rightId = freshIdent "div_right"
+        let l, r = HL.Var leftId, HL.Var rightId
+        let cmpWidth = if width = W64 then W64 else W32
+        let divByZero =
+            throwExn "|System.DivideByZeroException|System.ArithmeticException|System.SystemException|System.Exception|"
+                (stringLit "Attempted to divide by zero.")
+        let overflow =
+            throwExn "|System.OverflowException|System.ArithmeticException|System.SystemException|System.Exception|"
+                (stringLit "Arithmetic operation resulted in an overflow.")
+        let minValue = if width = W64 then Int64.MinValue else int64 Int32.MinValue
+        let body =
+            if overflowPossible then
+                HL.IfRawBool(
+                    HL.Op(ICmp(cmpWidth, Eq), [ r; intLit -1L ]),
+                    HL.IfRawBool(HL.Op(ICmp(cmpWidth, Eq), [ l; intLit minValue ]), overflow, raw l r),
+                    raw l r)
+            else raw l r
+        HL.Let([ leftId ], left,
+            HL.Let([ rightId ], right,
+                HL.IfRawBool(HL.Op(ICmp(cmpWidth, Eq), [ r; intLit 0L ]), divByZero, body)))
 
 // ---------------------------------------------------------------------------
 // Expression lowering

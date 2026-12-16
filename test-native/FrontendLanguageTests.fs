@@ -108,6 +108,41 @@ let private cases : (string * string list * string list * int64 * int64) list =
         "    let r2 = try failwith \"no\" with | :? System.ArgumentException -> 7 | _ -> 9"
         "    r1 * 10 + r2" ],
       1L, 79L
+      // .NET integer division: x / 0 and x % 0 throw DivideByZeroException, MIN / -1 and
+      // MIN % -1 throw OverflowException at int32 and int64; both are ArithmeticExceptions.
+      "int32 division: divide by zero and MIN / -1 throw the .NET exceptions",
+      [],
+      [ "let main (x: int) : int ="
+        "    let mn = System.Int32.MinValue + x"
+        "    let m1 = x - 1"
+        "    let a = try 7 / x with :? System.DivideByZeroException -> 1 | _ -> 9"
+        "    let b = try 7 % x with :? System.DivideByZeroException -> 2 | _ -> 9"
+        "    let c = try mn / m1 with :? System.OverflowException -> 3 | _ -> 9"
+        "    let d = try mn % m1 with :? System.OverflowException -> 4 | _ -> 9"
+        "    let e = try 7 / x with :? System.ArithmeticException -> 5 | _ -> 9"
+        "    let f = -7 / (x + 2) + 10"
+        "    let g = -7 % (x + 2) + 3"
+        "    let h = (if mn / (x + 2) = -1073741824 && (mn + 1) / m1 = System.Int32.MaxValue then 1 else 0)"
+        "    a * 10000000 + b * 1000000 + c * 100000 + d * 10000 + e * 1000 + f * 100 + g * 10 + h" ],
+      0L, 12345721L
+      "int64 and unsigned division: divide by zero and MIN / -1 throw the .NET exceptions",
+      [],
+      [ "let main (x: int) : int ="
+        "    let z = int64 x"
+        "    let mn = System.Int64.MinValue + z"
+        "    let m1 = z - 1L"
+        "    let a = try int (7L / z) with :? System.DivideByZeroException -> 1 | _ -> 9"
+        "    let b = try int (7L % z) with :? System.DivideByZeroException -> 2 | _ -> 9"
+        "    let c = try int (mn / m1) with :? System.OverflowException -> 3 | _ -> 9"
+        "    let d = try int (mn % m1) with :? System.OverflowException -> 4 | _ -> 9"
+        "    let u = uint32 x"
+        "    let e = try int (7u / u) with :? System.DivideByZeroException -> 5 | _ -> 9"
+        "    let f = try int (7UL % uint64 u) with :? System.DivideByZeroException -> 6 | _ -> 9"
+        "    let s = -128y + sbyte x"
+        "    let g = (if s / (sbyte x - 1y) = -128y && s % (sbyte x - 1y) = 0y then 7 else 0)"
+        "    let h = try int (7y / sbyte x) with :? System.DivideByZeroException -> 8 | _ -> 9"
+        "    a * 10000000 + b * 1000000 + c * 100000 + d * 10000 + e * 1000 + f * 100 + g * 10 + h" ],
+      0L, 12345678L
       "string literals, concatenation and equality",
       [],
       [ "let greet (n: string) = \"hello \" + n"
