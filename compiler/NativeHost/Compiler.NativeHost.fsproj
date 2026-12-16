@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The native-host language pack: builtins a program needs when it runs on a native heap
+       (compiler/Runtime/NativeHostLayout.fs) without the JS runtime - its own context and host
+       block, raw calls into machine code, and switching between stacks and heaps. A separate
+       assembly on purpose: the JS engine (js/, app/) does not reference it. -->
+
+  <PropertyGroup>
+    <PackageId>Rbt.Compiler.NativeHost</PackageId>
+    <Description>Native-host LanguagePack (context access, raw calls, stack/heap switching) for the Rbt compiler backend.</Description>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="NativeHostPack.fs" />
+    <Compile Include="NativeHostStubs.fs" />
+    <Compile Include="NativeHeapHost.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Compiler.fsproj" />
+  </ItemGroup>
+
+</Project>

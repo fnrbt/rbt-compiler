@@ -1,0 +1,227 @@
+/// The native-host pack (compiler/NativeHost): context access, closure and raw calls, and
+/// process_switch between stacks, from F# source through the front end, run natively.
+module TestNative.NativeHostTests
+
+#nowarn "9"
+
+open System
+open System.IO
+open System.Runtime.InteropServices
+open Js.IR
+open Js.IR.Types
+open Js.Runtime
+
+module HL = Js.IR.HighLang
+module TL = Rbt.Compiler.FSharpFrontend.TypedLower
+module Stubs = Js.NativeHostBackend.Stubs
+module Host = Js.NativeHostBackend.NativeHeapHost
+
+/// The stubs of the F# test sources: the native-host builtins under their names.
+let intrinsicDecls =
+    String.concat "\n"
+        [ "type CompilerIntrinsicAttribute(name: string) ="
+          "    inherit System.Attribute()"
+          "module Native ="
+          "    [<CompilerIntrinsic(\"process_switch\")>]"
+          "    let processSwitch (save: int64) (load: int64) (ctx: int64) : unit = ()"
+          "    [<CompilerIntrinsic(\"ctx_self_addr\")>]"
+          "    let ctxSelfAddr () : int64 = 0L"
+          "    [<CompilerIntrinsic(\"ctx_read64\")>]"
+          "    let ctxRead64 (off: int64) : int64 = 0L"
+          "    [<CompilerIntrinsic(\"ctx_write64\")>]"
+          "    let ctxWrite64 (off: int64) (v: int64) : unit = ()"
+          "    [<CompilerIntrinsic(\"gc_slot_bytes\")>]"
+          "    let gcSlotBytes () : int = 0"
+          "    [<CompilerIntrinsic(\"obj_addr\")>]"
+          "    let closureAddr (f: unit -> unit) : int64 = 0L"
+          "    [<CompilerIntrinsic(\"obj_addr\")>]"
+          "    let closure1Addr (f: int64 -> int64) : int64 = 0L"
+          "    [<CompilerIntrinsic(\"call_closure0\")>]"
+          "    let callClosure0 (c: int64) : unit = ()"
+          "    [<CompilerIntrinsic(\"call_closure1\")>]"
+          "    let callClosure1 (c: int64) (a: int64) : int64 = 0L"
+          "    [<CompilerIntrinsic(\"call_raw2\")>]"
+          "    let callRaw2 (code: int64) (a: int64) (b: int64) : int64 = 0L"
+          "    [<CompilerIntrinsic(\"call_raw3\")>]"
+          "    let callRaw3 (code: int64) (a: int64) (b: int64) (c: int64) : int64 = 0L"
+          "    [<CompilerIntrinsic(\"closure_entry_addr\")>]"
+          "    let closureEntryAddr () : int64 = 0L"
+          "    [<CompilerIntrinsic(\"root_set\")>]"
+          "    let rootSet (idx: int64) (f: int64 -> int64) : unit = ()"
+          "    [<CompilerIntrinsic(\"root_set\")>]"
+          "    let rootSet2 (idx: int64) (f: int64 -> int64 -> int64) : unit = ()"
+          "    [<CompilerIntrinsic(\"root_set\")>]"
+          "    let rootClear (idx: int64) (zero: int64) : unit = ()"
+          "    [<CompilerIntrinsic(\"cleaner_add\")>]"
+          "    let cleanerAdd (o: int list) (cookie: int64) : int64 = 0L"
+          "    [<CompilerIntrinsic(\"proc_entry_addr\")>]"
+          "    let procEntryAddr () : int64 = 0L"
+          "    // Raw memory through the context word access (the machine pack has ptr_* proper)."
+          "    let write64 (addr: int64) (v: int64) = ctxWrite64 (addr - ctxSelfAddr ()) v"
+          "    let read64 (addr: int64) = ctxRead64 (addr - ctxSelfAddr ())" ]
+
+/// Lower `source` through the front end with `table` installed.
+let lowerSource (label: string) (source: string) (arg: int64) (table: NativeFuncTable.NativeFuncTable) : LowIR.Program =
+    let dir = Path.Combine(AppContext.BaseDirectory, sprintf "nativehost-%s-%d" label Environment.ProcessId)
+    Directory.CreateDirectory dir |> ignore
+    try
+        let path = Path.Combine(dir, "case.fs")
+        File.WriteAllText(path, source)
+        TL.setSourcePaths [ path ]
+        let main = TL.buildEntryMain "main" [ HL.Lit(HL.LInt arg) ]
+        NativeFuncTable.withLoweringHooks table (fun () ->
+            let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
+            let cps = Pipeline.compile m
+            LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false)
+    finally
+        try Directory.Delete(dir, true) with _ -> ()
+
+/// Compile `source` and run its `main` with `arg` on `heap` (NativeHeapHost: native-host stubs in
+/// the same JIT; no collector).
+let runOn (heap: Host.NativeHeap) (label: string) (source: string) (arg: int64) : int64 =
+    use table = new NativeFuncTable.NativeFuncTable(1024)
+    let low = lowerSource label source arg table
+    Host.run heap table None Map.empty low
+
+let runWithStubs (label: string) (source: string) (arg: int64) : int64 =
+    use heap = new Host.NativeHeap(1 <<< 20)
+    runOn heap label source arg
+
+let private contextCase =
+    String.concat "\n"
+        [ "namespace NH1"
+          intrinsicDecls
+          "module M ="
+          "    open Native"
+          "    let main (x: int64) : int64 ="
+          "        // AllocPtr (0) and HeapBase (48) of the RuntimeContext; the heap base is the context + 1568."
+          "        let ctx = ctxSelfAddr ()"
+          "        let heapOk = if ctxRead64 48L = ctx + 1568L then 1L else 0L"
+          "        let before = ctxRead64 0L"
+          "        let xs = [ x; x + 1L ]"
+          "        let after = ctxRead64 0L"
+          "        let allocOk = if after > before then 10L else 0L"
+          "        let f (a: int64) = a * 3L + List.sum xs"
+          "        let viaClosure = callClosure1 (closure1Addr f) 5L"
+          "        heapOk + allocOk + int64 (gcSlotBytes ()) * 100L + viaClosure * 1000L"
+          "" ]
+
+let private switchCase =
+    String.concat "\n"
+        [ "namespace NH2"
+          intrinsicDecls
+          "module M ="
+          "    open Native"
+          "    // x = a 64 KiB block of native memory: two save areas, then a stack for the coroutine."
+          "    let main (x: int64) : int64 ="
+          "        let ctx = ctxSelfAddr ()"
+          "        let saveMain = x"
+          "        let saveCo = x + 32L"
+          "        let mutable acc = 0L"
+          "        let co () ="
+          "            let mutable i = 0L"
+          "            while i < 5L do"
+          "                acc <- acc + 10L"
+          "                processSwitch saveCo saveMain ctx"
+          "                i <- i + 1L"
+          "            acc <- acc + 1000L"
+          "            processSwitch saveCo saveMain ctx"
+          "        let top = x + 65536L - 64L"
+          "        write64 top (procEntryAddr ())"
+          "        write64 (top + 8L) 0L"
+          "        write64 saveCo top"
+          "        write64 (saveCo + 8L) 0L"
+          "        write64 (saveCo + 16L) (closureAddr co)"
+          "        let mutable n = 0L"
+          "        while n < 6L do"
+          "            processSwitch saveMain saveCo ctx"
+          "            acc <- acc + 1L"
+          "            n <- n + 1L"
+          "        acc"
+          "" ]
+
+let private entryCase =
+    String.concat "\n"
+        [ "namespace NH3"
+          intrinsicDecls
+          "module M ="
+          "    open Native"
+          "    // x = 64 bytes of native memory for a closure entry record."
+          "    let main (x: int64) : int64 ="
+          "        let k = x * 0L + 7L"
+          "        let f (a: int64) = a * 100L + k"
+          "        rootSet 3L f"
+          "        write64 x (ctxSelfAddr ())"
+          "        write64 (x + 8L) 3L"
+          "        // Raw code (rt_closure_entry) entering the closure, called by call_raw2."
+          "        let r = callRaw3 (closureEntryAddr ()) x 5L 0L"
+          "        let ok1 = cleanerAdd [ 1; 2 ] 0x51L"
+          "        let ok2 = cleanerAdd [ 3 ] 0x52L"
+          "        // A curried two-argument closure: slots (closure, a, b)."
+          "        let g (a: int64) (b: int64) = a * 10L + b + k"
+          "        rootSet2 4L g"
+          "        write64 (x + 16L) (ctxSelfAddr ())"
+          "        write64 (x + 24L) 4L"
+          "        let r2 = callRaw3 (closureEntryAddr ()) (x + 16L) 3L 4L"
+          "        // An uncaught exception ends at the entry: result 0, host EntryThrew = 1."
+          "        let h (a: int64) : int64 = if a > 0L then failwith \"boom\" else a + 1L"
+          "        rootSet 5L h"
+          "        write64 (x + 32L) (ctxSelfAddr ())"
+          "        write64 (x + 40L) 5L"
+          "        let r3 = callRaw3 (closureEntryAddr ()) (x + 32L) 1L 0L"
+          "        let threw = ctxRead64 -168L"
+          "        // And the entry still works afterwards."
+          "        let r4 = callRaw3 (closureEntryAddr ()) x 6L 0L"
+          "        let threw2 = ctxRead64 -168L"
+          "        write64 (x + 64L) r"
+          "        write64 (x + 72L) ok1"
+          "        write64 (x + 80L) ok2"
+          "        write64 (x + 88L) r2"
+          "        write64 (x + 96L) r3"
+          "        write64 (x + 104L) threw"
+          "        write64 (x + 112L) r4"
+          "        write64 (x + 120L) threw2"
+          "        0L"
+          "" ]
+
+let private check name expected (run: unit -> int64) =
+    try
+        let got = run ()
+        if got = expected then
+            printfn "  PASS: %s (= %d)" name got
+            0
+        else
+            printfn "  FAIL: %s: got %d, expected %d" name got expected
+            1
+    with ex ->
+        printfn "  FAIL: %s: %s" name (ex.Message.Split('\n').[0])
+        1
+
+let runAll () : int =
+    printfn "\n  Native-host pack (context, calls, process_switch)"
+    Backend.install Js.NativeHostBackend.Pack.pack
+    let scratch = Marshal.AllocHGlobal(65536)
+    try
+        // heapOk 1 + allocOk 10 + 4 * 100 + (5 * 3 + 7 + 8) * 1000
+        check "context access, obj_addr, call_closure1" 30411L (fun () -> runWithStubs "ctx" contextCase 7L)
+        + check "rt_closure_entry via call_raw3 (1- and 2-arg closures, uncaught throw), root_set, cleaner_add" 1L
+            (fun () ->
+                use heap = new Host.NativeHeap(1 <<< 20)
+                let r = runOn heap "entry" entryCase (int64 scratch)
+                // r, cleaner adds, 2-arg result, throw result, EntryThrew, after-throw result, EntryThrew
+                let got = [ for i in 0 .. 7 -> Marshal.ReadInt64(scratch + nativeint (64 + 8 * i)) ]
+                let expected = [ 507L; 1L; 1L; 41L; 0L; 1L; 607L; 0L ]
+                if got <> expected then printfn "    entry values %A (expected %A)" got expected
+                if r <> 0L || got <> expected || heap.CleanerCount <> 2 || heap.Root 3 = 0L then -1L else 1L)
+        + check "runtimeModule: AOT stubs export rt_kernel_start/rt_proc_entry/rt_closure_entry/rt_gc/rt_oom" 5L
+            (fun () ->
+                let m = Stubs.runtimeModule Stubs.KernelWindow.standard None
+                let wanted = set [ "rt_kernel_start"; "rt_proc_entry"; "rt_closure_entry"; "rt_gc"; "rt_oom" ]
+                let exported = m.Symbols |> Array.filter (fun s -> s.IsExported) |> Array.map (fun s -> s.Name) |> Set.ofArray
+                let refs = m.Relocations |> Array.map (fun r -> r.Symbol) |> Set.ofArray
+                let allowed = set [ "__rbt_functable"; "__rbt_heap_literals"; "__rbt_heap_literals_size" ]
+                if Set.isSubset refs allowed && m.Text.Length > 0 then int64 (Set.intersect exported wanted).Count else -1L)
+        + check "process_switch between two stacks of one heap (rt_proc_entry)" 1056L
+            (fun () -> runWithStubs "switch" switchCase (int64 scratch))
+    finally
+        Marshal.FreeHGlobal scratch

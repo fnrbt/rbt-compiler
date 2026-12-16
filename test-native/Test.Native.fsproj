@@ -32,6 +32,7 @@
     <Compile Include="AotFrontDoorTests.fs" />
     <Compile Include="CryptoPackTests.fs" />
     <Compile Include="FrontendLanguageTests.fs" />
+    <Compile Include="NativeHostTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
@@ -42,6 +43,7 @@
     <ProjectReference Include="..\compiler\Crypto\Compiler.Crypto.fsproj" />
     <ProjectReference Include="..\compiler\FSharpFrontend\Core\Compiler.FSharpFrontend.Core.fsproj" />
     <ProjectReference Include="..\compiler\Native\Compiler.Native.fsproj" />
+    <ProjectReference Include="..\compiler\NativeHost\Compiler.NativeHost.fsproj" />
   </ItemGroup>
 
 </Project>

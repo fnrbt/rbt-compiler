@@ -469,3 +469,53 @@ and a strong root table that the runtime and the embedder both find from R14 alo
 
 **Risk.** None for JS/wasm: a new file that nothing in the JS path uses.
 
+## 18. Native host pack (`compiler/NativeHost`, pack `native-host`) and its stubs
+
+**What.** New project `Rbt.Compiler.NativeHost` (`Js.NativeHostBackend.Pack.pack`, installed with
+`Backend.install` like the other packs). Builtins (all `[<CompilerIntrinsic>]`-reachable, x64 only):
+- `ctx_self_addr`, `ctx_read64 off`, `ctx_write64 off v` (writing offset 0 also moves R12), `reload_alloc_ptr`,
+  `gc_slot_bytes` (4), `obj_addr r` (absolute address of a reference).
+- `call_raw0..call_raw3 code a b c`: call raw machine code at address `code` with the SysV ABI (RDI, RSI, RDX;
+  result RAX). R12 is synced before and reloaded after; the callee must preserve the SysV callee-saved registers
+  (it does) and not touch the heap. Replaces fsc's fake closures `[0][code]`.
+- `call_closure0 c`, `call_closure1 c x`: call a real F# closure given its absolute address (Core lowering to a
+  plain closure call).
+- `process_switch save load ctx`: save RSP/RBP/RBX in `save` (24 bytes), load them from `load`, switch heap
+  (R14 := ctx + 1568, R12 := [ctx]); a new process starts in `rt_proc_entry` (see below), `proc_entry_addr ()`.
+- `root_set i v`, `root_get i`: the host's strong root table (traced by the collector).
+- `cleaner_add obj cookie`: register a weak cleaner entry; 1 = added, 0 = table full.
+- `closure_entry_addr ()`, `closure_thunk_write dst record`: the raw-callable door into a closure (below).
+
+Stubs (`Js.NativeHostBackend.Stubs`, StructuredAsm, JIT via `compileJit` or AOT via `aotStubs`):
+- `rt_proc_entry`: first code of a new process; calls the unit->unit closure in RBX; traps (0x50) if it returns.
+- `rt_closure_entry`: **native entry contract** (raw code -> F# closure). SysV: RDI = entry record (outside any
+  heap: +0 context address, +8 root-table index of the pinned closure), RSI/RDX = the closure's arguments
+  (curried 2-argument closures get both), result in RAX. Saves the SysV callee-saved registers, sets R14/R12 from
+  the record's context, sets Context.EntryRBP when it is 0, links a catch frame, calls the closure by the
+  internal convention, writes R12 back, restores EntryRBP. An exception the closure does not catch ends at the
+  entry: result 0, host EntryThrew = 1, the exception in Context.ExceptionValue. Rules for callers: CLD first;
+  XMM registers are clobbered; a closure entered while compiled code of the SAME heap is live below (an
+  interrupt, or raw code reached by call_raw from that heap) must not allocate (and an interrupt entry must not
+  throw). `closure_thunk_write` writes a 22-byte x64 thunk (`mov rdi, record; mov rax, rt_closure_entry;
+  jmp rax`), so one address is a raw entry for one closure.
+- `rt_gc`: the GC trampoline glue (native args frame pointer, stack pointer) to a collector routine
+  (`rt_gc_collect`, in the native runtime pack that follows this change). `rt_oom`: records reason/aux in the
+  host block and traps (0x51). Names match the AOT front door's `GcTrampolineSymbol`/`HeapExhaustedSymbol`.
+- `rt_kernel_start` (AOT only, self-contained asm): image entry for the UEFI stub (RDI = boot info, RSI =
+  `<main>`). cli, cld; lays out the boot window (KernelWindow.standard: 2 MiB..10 MiB, the last 1 MiB the kernel
+  stack): header page and tables zeroed, `__rbt_heap_literals` (`[__rbt_heap_literals_size]` bytes) copied to
+  heap offset 8 (= AotFrontDoor LiteralAreaOffset), semispaces after them; context and host block filled
+  (BootInfo too); RSP := the kernel stack top, FP = 0, `<main>(ctx)`; halts if it returns.
+- `Stubs.runtimeModule window collector`: the stubs as one AotModule for osimg (`collector = None`: rt_gc
+  traps, for images that never collect). References only `__rbt_functable`, `__rbt_heap_literals`,
+  `__rbt_heap_literals_size` (and the collector symbol).
+
+`Js.NativeHostBackend.NativeHeapHost`: an in-process host (`NativeHeap` windows in unmanaged memory, `run`
+compiles a program and the stubs into one JIT and runs `<main>` on a chosen heap) used by the tests.
+
+**Tests.** test-native group `NativeHostTests`: context builtins and `call_closure1`; `process_switch` coroutine
+ping-pong between two stacks; `rt_closure_entry` reached through `call_raw3` with a 1-argument closure, a curried
+2-argument closure, an uncaught throw (result 0, EntryThrew 1) and a call after it, plus `root_set` and
+`cleaner_add`; `runtimeModule` exports and references. Run: `rbt_native.sh` (test-native ALL 18 GROUPS PASSED).
+
+**Risk.** None for JS/wasm: a separate project; nothing in the shared code paths changed.

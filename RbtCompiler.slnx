@@ -4,6 +4,7 @@
   <Project Path="compiler/FSharp/Compiler.FSharp.fsproj" />
   <Project Path="compiler/Machine/Compiler.Machine.fsproj" />
   <Project Path="compiler/Crypto/Compiler.Crypto.fsproj" />
+  <Project Path="compiler/NativeHost/Compiler.NativeHost.fsproj" />
   <Project Path="compiler/FSharpFrontend/Core/Compiler.FSharpFrontend.Core.fsproj" />
   <Project Path="compiler/FSharpFrontend/Compiler.FSharpFrontend.fsproj" />
   <Project Path="compiler/Native/Compiler.Native.fsproj" />
