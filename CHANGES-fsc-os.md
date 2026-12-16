@@ -258,3 +258,20 @@ no data is the same bytes.
 **Checked.** test-native: ALL 11 GROUPS PASSED. New GeneralizationTests case (X64 and Arm64): a `.data`
 table of two Abs64 slots keeps both target functions, drops an unreferenced data symbol, and rebases the
 slots. Tested together with change 5 (one build); this commit alone differs only by that change.
+
+## 5. AOT module file format `RBTAOTM1` (`writeModule` / `readModule`)
+
+**What.** `AotObject.writeModule : AotModule -> byte[]` and `readModule : byte[] -> AotModule`: a versioned,
+deterministic little-endian container for one module. It holds the arch, the `.text`/`.rodata`/`.data` bytes
+(as a named section list; readers skip unknown names), symbols, `.text` relocations (offset, site kind and
+position, kind, symbol, addend), data relocations, and the `RBTGCTB1` GC table. The byte layout is documented
+above `writeModule` in AotObject.fs.
+
+**Why.** A static linker or image writer for a freestanding target (the fsc OS's `tools/osimg`, which writes a
+UEFI PE) should consume compiler output without loading the compiler, and `rbtc` should write a file. osimg
+reads this format with its own small reader and checks it against this writer.
+
+**Behaviour.** New functions only; nothing calls them on the JIT path.
+
+**Checked.** test-native: ALL 11 GROUPS PASSED (131 PASS lines). New GeneralizationTests case (X64 and Arm64):
+write -> read -> write is byte-identical and keeps sections, symbols, both relocation kinds and the GC table.

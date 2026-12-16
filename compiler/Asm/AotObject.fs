@@ -388,3 +388,185 @@ let linkStatic (modules: AotModule list) (entryRoots: string list) : AotModule =
           Relocations = outRelocs.ToArray()
           DataRelocations = outDataRelocs.ToArray()
           GcTable = outGc.ToArray() |> Array.sortBy (fun g -> g.CodeOffset) }
+
+// ============================================================================
+// On-disk module file ("RBTAOTM1")
+// ============================================================================
+//
+// A self-contained, deterministic little-endian container for one `AotModule`,
+// so a separate tool (a static linker or image writer for a freestanding
+// target) can consume compiler output without loading this assembly.
+//
+//   magic   "RBTAOTM1" (8 bytes), u32 version (= 1), u32 arch (0 X64, 1 Arm64)
+//   u32     section count; per section: str name, u32 alignment,
+//           u32 byte length, bytes. Written: ".text", ".rodata", ".data";
+//           readers skip names they do not know.
+//   u32     symbol count; per symbol: str name, str section, i32 offset,
+//           i32 size, u8 exported
+//   u32     .text relocation count; per relocation: i32 offset (instruction
+//           start), u8 site kind (0 ShortBranch, 1 LongBranch, 2 AddressOf,
+//           3 Imm64), i32 site pos, u8 kind (0 CallRel, 1 LeaRel, 2 Abs64),
+//           str symbol, i64 addend
+//   u32     data relocation count; per relocation: str section, i32 offset,
+//           str symbol, i64 addend (an 8-byte absolute address)
+//   u32     GC table byte length, then the `RBTGCTB1` table (`serializeGcTable`)
+//
+// `str` = u32 UTF-8 byte length + bytes. Offsets are relative to their section.
+// Patch semantics are the module architecture's `IMasm.PatchSite` (x64:
+// rel32 = target - (site + 4) for LongBranch/AddressOf; an Imm64 site's
+// 8 bytes start at site + 2).
+
+[<Literal>]
+let private ModuleFileMagic = "RBTAOTM1"
+
+[<Literal>]
+let ModuleFileVersion = 1u
+
+let private siteKindCode =
+    function
+    | ShortBranch -> 0uy
+    | LongBranch -> 1uy
+    | AddressOf -> 2uy
+    | Imm64 -> 3uy
+
+let private siteKindOfCode =
+    function
+    | 0uy -> ShortBranch
+    | 1uy -> LongBranch
+    | 2uy -> AddressOf
+    | 3uy -> Imm64
+    | b -> failwithf "AotObject.readModule: unknown site kind %d" b
+
+let private relocKindCode =
+    function
+    | CallRel -> 0uy
+    | LeaRel -> 1uy
+    | Abs64 -> 2uy
+
+let private relocKindOfCode =
+    function
+    | 0uy -> CallRel
+    | 1uy -> LeaRel
+    | 2uy -> Abs64
+    | b -> failwithf "AotObject.readModule: unknown relocation kind %d" b
+
+/// Serialize a module to the `RBTAOTM1` file format (deterministic).
+let writeModule (m: AotModule) : byte[] =
+    use ms = new MemoryStream()
+    use bw = new BinaryWriter(ms, Encoding.UTF8, true)
+    let str (s: string) =
+        let b = Encoding.UTF8.GetBytes s
+        bw.Write(uint32 b.Length)
+        bw.Write b
+    bw.Write(Encoding.ASCII.GetBytes ModuleFileMagic)
+    bw.Write ModuleFileVersion
+    bw.Write(
+        match m.Arch with
+        | Js.Asm.Target.X64 -> 0u
+        | Js.Asm.Target.Arm64 -> 1u
+    )
+    let sections = [ ".text", 16u, m.Text; ".rodata", 8u, m.Rodata; ".data", 8u, m.Data ]
+    bw.Write(uint32 sections.Length)
+    for name, align, bytes in sections do
+        str name
+        bw.Write align
+        bw.Write(uint32 bytes.Length)
+        bw.Write bytes
+    bw.Write(uint32 m.Symbols.Length)
+    for s in m.Symbols do
+        str s.Name
+        str s.Section
+        bw.Write s.Offset
+        bw.Write s.Size
+        bw.Write(if s.IsExported then 1uy else 0uy)
+    bw.Write(uint32 m.Relocations.Length)
+    for r in m.Relocations do
+        bw.Write r.Offset
+        bw.Write(siteKindCode r.Site.Kind)
+        bw.Write r.Site.Pos
+        bw.Write(relocKindCode r.Kind)
+        str r.Symbol
+        bw.Write r.Addend
+    bw.Write(uint32 m.DataRelocations.Length)
+    for r in m.DataRelocations do
+        str r.Section
+        bw.Write r.Offset
+        str r.Symbol
+        bw.Write r.Addend
+    let gc = if m.GcTable.Length = 0 then [||] else serializeGcTable m.GcTable
+    bw.Write(uint32 gc.Length)
+    bw.Write gc
+    bw.Flush()
+    ms.ToArray()
+
+/// Read a module written by `writeModule`. Unknown sections are skipped.
+let readModule (bytes: byte[]) : AotModule =
+    use ms = new MemoryStream(bytes, false)
+    use br = new BinaryReader(ms, Encoding.UTF8, false)
+    let str () =
+        let n = int (br.ReadUInt32())
+        Encoding.UTF8.GetString(br.ReadBytes n)
+    let magic = Encoding.ASCII.GetString(br.ReadBytes 8)
+    if magic <> ModuleFileMagic then
+        failwithf "AotObject.readModule: invalid magic '%s'" magic
+    let version = br.ReadUInt32()
+    if version <> ModuleFileVersion then
+        failwithf "AotObject.readModule: unsupported version %d" version
+    let arch =
+        match br.ReadUInt32() with
+        | 0u -> Js.Asm.Target.X64
+        | 1u -> Js.Asm.Target.Arm64
+        | a -> failwithf "AotObject.readModule: unknown arch %d" a
+    let mutable text = [||]
+    let mutable rodata = [||]
+    let mutable data = [||]
+    let nSections = int (br.ReadUInt32())
+    for _ in 1 .. nSections do
+        let name = str ()
+        let _align = br.ReadUInt32()
+        let bytes = br.ReadBytes(int (br.ReadUInt32()))
+        match name with
+        | ".text" -> text <- bytes
+        | ".rodata" -> rodata <- bytes
+        | ".data" -> data <- bytes
+        | _ -> ()
+    let symbols =
+        Array.init (int (br.ReadUInt32())) (fun _ ->
+            let name = str ()
+            let section = str ()
+            let offset = br.ReadInt32()
+            let size = br.ReadInt32()
+            let exported = br.ReadByte() <> 0uy
+            { Name = name; Section = section; Offset = offset; Size = size; IsExported = exported })
+    let relocs =
+        Array.init (int (br.ReadUInt32())) (fun _ ->
+            let offset = br.ReadInt32()
+            let siteKind = siteKindOfCode (br.ReadByte())
+            let sitePos = br.ReadInt32()
+            let kind = relocKindOfCode (br.ReadByte())
+            let symbol = str ()
+            let addend = br.ReadInt64()
+            ({ Offset = offset
+               Site = { Kind = siteKind; Pos = sitePos }
+               Kind = kind
+               Symbol = symbol
+               Addend = addend } : SymbolReloc))
+    let dataRelocs =
+        Array.init (int (br.ReadUInt32())) (fun _ ->
+            let section = str ()
+            let offset = br.ReadInt32()
+            let symbol = str ()
+            let addend = br.ReadInt64()
+            ({ Section = section; Offset = offset; Symbol = symbol; Addend = addend } : DataReloc))
+    let gcLen = int (br.ReadUInt32())
+    let gcTable = if gcLen = 0 then [||] else deserializeGcTable (br.ReadBytes gcLen)
+    if ms.Position <> ms.Length then
+        failwithf "AotObject.readModule: %d trailing bytes" (ms.Length - ms.Position)
+    { Arch = arch
+      Text = text
+      Rodata = rodata
+      Data = data
+      Symbols = symbols
+      Relocations = relocs
+      DataRelocations = dataRelocs
+      GcTable = gcTable }

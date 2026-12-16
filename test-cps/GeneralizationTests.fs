@@ -351,7 +351,23 @@ let private testAotEmissionAndLinking (arch: Target.Arch) =
             (linkedDSyms = Set.ofList [ "entry_main"; "mod_b_helper"; "unused_a"; "__rbt_functable" ]
              && linkedD.Data.Length = 16
              && (match tableSym with Some t -> t.Offset = 0 && t.Section = ".data" | None -> false)
-             && slots = [| (0, "unused_a"); (8, "mod_b_helper") |]))
+             && slots = [| (0, "unused_a"); (8, "mod_b_helper") |])
+
+        // RBTAOTM1 module file: write -> read -> write is byte-identical and keeps
+        // every field (sections, symbols, text + data relocations, GC table).
+        let fileMod = { aotMod with Rodata = [| 1uy; 2uy; 3uy |]; Data = linkedD.Data; DataRelocations = linkedD.DataRelocations }
+        let bytes1 = writeModule fileMod
+        let back = readModule bytes1
+        let bytes2 = writeModule back
+        failures <- failures + expect (sprintf "AOT %s RBTAOTM1 writeModule/readModule round trip" tag)
+            (bytes1 = bytes2
+             && back.Arch = fileMod.Arch && back.Text = fileMod.Text && back.Rodata = fileMod.Rodata
+             && back.Data = fileMod.Data && back.Symbols = fileMod.Symbols
+             && back.Relocations = fileMod.Relocations && back.DataRelocations = fileMod.DataRelocations
+             && back.GcTable.Length = fileMod.GcTable.Length
+             && (Array.forall2 (fun (a: FuncGcTableEntry) (b: FuncGcTableEntry) ->
+                    a.Name = b.Name && a.CodeOffset = b.CodeOffset && a.Safepoints.Length = b.Safepoints.Length)
+                    (fileMod.GcTable |> Array.sortBy (fun g -> g.CodeOffset)) back.GcTable)))
     failures
 
 // ============================================================================
