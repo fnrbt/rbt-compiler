@@ -1,5 +1,6 @@
 /// The JS-free runtime builtins (compiler/Runtime/NativeBuiltins.fs, compiler/FSharp/FSharpNativeRuntime.fs):
-/// called from HighLang programs run natively in SemispaceRuntime, and compiled into an AOT module.
+/// called from HighLang programs run natively in SemispaceRuntime, compiled into an AOT module, and
+/// the string object layout the AOT literal area uses.
 module TestNative.NativeBuiltinsTests
 
 open System
@@ -33,10 +34,117 @@ let private check (name: string) (ok: bool) (detail: string) =
         printfn "  FAIL: %s: %s" name detail
         1
 
+/// UTF-8 bytes -> fsharp_string_from_utf8 -> fsharp_string_utf8_encode into a buffer of `cap`
+/// bytes; returns (bytes written, the buffer's first bytes written, fsharp_string_utf8_length).
+let private roundTrip (input: byte[]) (cap: int) : int * byte[] * int64 =
+    let src = Marshal.AllocHGlobal(max 1 input.Length)
+    let dst = Marshal.AllocHGlobal(max 1 cap)
+    try
+        Marshal.Copy(input, 0, src, input.Length)
+        let s = Ident.genStated "s" ValueKind.Ref
+        let fromUtf8 = HL.fsharpBuiltin "fsharp_string_from_utf8" [ lit (int64 src); lit (int64 input.Length) ]
+        let written =
+            run (HL.Let([ s ], fromUtf8,
+                    HL.Return [ HL.fsharpBuiltin "fsharp_string_utf8_encode" [ HL.Var s; lit (int64 dst); lit (int64 cap) ] ]))
+        let length =
+            run (HL.Let([ s ], fromUtf8, HL.Return [ HL.fsharpBuiltin "fsharp_string_utf8_length" [ HL.Var s ] ]))
+        let out = Array.zeroCreate<byte> (int written)
+        if written > 0L && written <= int64 cap then Marshal.Copy(dst, out, 0, int written)
+        int written, out, length
+    finally
+        Marshal.FreeHGlobal src
+        Marshal.FreeHGlobal dst
+
+let private utf8Cases () =
+    let enc (s: string) = Text.Encoding.UTF8.GetBytes s
+    let fffd = enc "�"
+    [ "ascii", enc "hello, world", enc "hello, world"
+      "two- and three-byte", enc "héllo €", enc "héllo €"
+      "surrogate pair (4 bytes)", enc "a\U0001F600b", enc "a\U0001F600b"
+      "empty", [||], [||]
+      // One U+FFFD per invalid byte (a stray continuation, 0xFF, an overlong 0xC0 0x80).
+      "invalid bytes", [| 0xFFuy; 0x41uy; 0x80uy; 0xC0uy; 0x80uy |],
+          Array.concat [ fffd; [| 0x41uy |]; fffd; fffd; fffd ]
+      // An encoded surrogate (ED A0 80) is invalid: three U+FFFD.
+      "encoded surrogate", [| 0xEDuy; 0xA0uy; 0x80uy |], Array.concat [ fffd; fffd; fffd ]
+      "truncated sequence", [| 0x61uy; 0xE2uy; 0x82uy |], Array.concat [ [| 0x61uy |]; fffd; fffd ] ]
+
 let runAll () : int =
     printfn "\n  Native runtime builtins (NativeBuiltins + FSharp NativeRuntime)"
     let mutable failures = 0
     let fail n = failures <- failures + n
+    for name, input, expected in utf8Cases () do
+        try
+            let written, out, length = roundTrip input 256
+            fail (check (sprintf "utf8 round trip: %s" name)
+                      (written = expected.Length && out = expected && length = int64 expected.Length)
+                      (sprintf "wrote %d bytes %A (length %d), expected %A" written out length expected))
+        with ex ->
+            fail (check (sprintf "utf8 round trip: %s" name) false (ex.Message.Split('\n').[0]))
+    try
+        // "a€" is 1 + 3 bytes: a buffer of 3 takes only the whole code point that fits.
+        let written, out, _ = roundTrip (Text.Encoding.UTF8.GetBytes "a€") 3
+        fail (check "utf8 encode stops at a code point that does not fit" (written = 1 && out = [| 0x61uy |])
+                  (sprintf "wrote %d bytes %A" written out))
+    with ex ->
+        fail (check "utf8 encode stops at a code point that does not fit" false (ex.Message.Split('\n').[0]))
+    try
+        // Several thousand strings in 1 MiB semispaces: the allocator collects; the last one is intact.
+        let text = Text.Encoding.UTF8.GetBytes(String.replicate 200 "xé")
+        let src = Marshal.AllocHGlobal text.Length
+        try
+            Marshal.Copy(text, 0, src, text.Length)
+            let s = Ident.genStated "s" ValueKind.Ref
+            let i = Ident.gen "i"
+            let fromUtf8 = HL.fsharpBuiltin "fsharp_string_from_utf8" [ lit (int64 src); lit (int64 text.Length) ]
+            let loop =
+                HL.Let([ s ], fromUtf8,
+                    HL.Let([ i ], lit 0L,
+                        HL.Seq(
+                            HL.rawBoolWhileLoop
+                                (HL.Op(ICmp(W64, Lt), [ HL.Var i; lit 5000L ]))
+                                (HL.Seq(HL.Set(s, fromUtf8), HL.Set(i, HL.Op(IAdd W64, [ HL.Var i; lit 1L ])))),
+                            HL.Return [ HL.fsharpBuiltin "fsharp_string_utf8_length" [ HL.Var s ] ])))
+            let got = run loop
+            fail (check "strings across collections" (got = int64 text.Length) (sprintf "length %d, expected %d" got text.Length))
+        finally
+            Marshal.FreeHGlobal src
+    with ex ->
+        fail (check "strings across collections" false (ex.Message.Split('\n').[0]))
+    // Contains / IndexOf (also the exception type test: "|A|B|" contains "|B|").
+    let searchCases =
+        [ "|Ns.Bad|System.Exception|", "|System.Exception|", 5L, 7L
+          "|Ns.Bad|System.Exception|", "|Ns.Other|", 4L, -1L
+          "h\u00E9llo \U0001F600!", "\U0001F600", 5L, 6L
+          "abc", "", 5L, 0L ]
+    for hay, needle, contains, index in searchCases do
+        let name = sprintf "string contains/index_of %A in %A" needle hay
+        try
+            let hb = Text.Encoding.UTF8.GetBytes hay
+            let nb = Text.Encoding.UTF8.GetBytes needle
+            let mem = Marshal.AllocHGlobal(hb.Length + nb.Length + 1)
+            try
+                Marshal.Copy(hb, 0, mem, hb.Length)
+                Marshal.Copy(nb, 0, mem + nativeint hb.Length, nb.Length)
+                let h = Ident.genStated "h" ValueKind.Ref
+                let n = Ident.genStated "n" ValueKind.Ref
+                let call (body: HL.Expr) =
+                    run (HL.Let([ h ], HL.fsharpBuiltin "fsharp_string_from_utf8" [ lit (int64 mem); lit (int64 hb.Length) ],
+                            HL.Let([ n ], HL.fsharpBuiltin "fsharp_string_from_utf8" [ lit (int64 mem + int64 hb.Length); lit (int64 nb.Length) ],
+                                HL.Return [ body ])))
+                let c = call (HL.fsharpBuiltin "fsharp_string_contains" [ HL.Var h; HL.Var n ])
+                let i = call (HL.fsharpBuiltin "fsharp_string_index_of" [ HL.Var h; HL.Var n; lit 1L ])
+                // index_of returns a Smi ((i <<< 3) ||| 1); contains a JS bool (5 / 4).
+                fail (check name (c = contains && (i >>> 3) = index) (sprintf "contains %d, index_of %d" c (i >>> 3)))
+            finally
+                Marshal.FreeHGlobal mem
+        with ex ->
+            fail (check name false (ex.Message.Split('\n').[0]))
+    // The literal-area encoding: header tag 1 | length << 8, UTF-16 code units, 8-byte padding.
+    let bytes = Js.QuoteLang.TypedPtr.StringObject.encode "hé!"
+    fail (check "StringObject.encode layout"
+              (bytes = [| 0x01uy; 0x03uy; 0uy; 0uy; 0x68uy; 0uy; 0xE9uy; 0uy; 0x21uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy |])
+              (sprintf "%A" bytes))
     try
         let opts : LowCodeGen.AotCompileOptions =
             { Target = { Arch = Js.Asm.Target.current; Gc = GcPolicy.semispaceCheney; Link = AotSymbolic }
@@ -50,7 +158,8 @@ let runAll () : int =
         let exported = m.Symbols |> Array.filter (fun s -> s.IsExported) |> Array.map (fun s -> s.Name) |> Set.ofArray
         let wanted =
             [ "heap_slots_alloc"; "heap_bytes_alloc"; "fsharp_array_alloc_root"; "fsharp_array_alloc_raw"
-              "fsharp_byte_array_alloc" ]
+              "fsharp_byte_array_alloc"; "fsharp_string_utf8_encode"; "fsharp_string_utf8_length"
+              "fsharp_string_from_utf8"; "fsharp_string_contains"; "fsharp_string_index_of" ]
         let externals = m.Relocations |> Array.map (fun r -> r.Symbol) |> Set.ofArray
         let missing = wanted |> List.filter (fun n -> not (exported.Contains n))
         fail (check "AOT runtime module exports every builtin, no <main>, only rt_* externals"
@@ -91,7 +200,8 @@ let runAll () : int =
             let exported = rt.Symbols |> Array.filter (fun d -> d.IsExported) |> Array.map (fun d -> d.Name) |> Set.ofArray
             let wanted = set [ "fsharp_array_alloc_raw"; "fsharp_array_alloc_root"; "fsharp_byte_array_alloc" ]
             fail (check "AOT program's array builtins resolved by a rooted runtime module"
-                      (Set.isSubset wanted undefinedBuiltins && Set.isSubset undefinedBuiltins exported)
+                      (Set.isSubset wanted undefinedBuiltins && Set.isSubset undefinedBuiltins exported
+                       && not (exported.Contains "fsharp_string_from_utf8"))
                       (sprintf "undefined %A, runtime exports %A" undefinedBuiltins exported))
         finally
             try IO.Directory.Delete(dir, true) with _ -> ()

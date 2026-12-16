@@ -612,3 +612,34 @@ RB3's native collector will be a pack built the same way.
 AOT state). `compileAndRunNative` is unchanged.
 
 **Checked.** test-native: ALL 18 GROUPS PASSED at this commit (268 PASS lines: the earlier ones plus the 3 array programs and 2 NativeBuiltinsTests checks). Restore graph unchanged (Compiler and Compiler.FSharp only).
+
+## W3a-3. Native strings: literal-object encoding, UTF-8 in/out, Contains/IndexOf
+
+**What.**
+- Strings keep rbt's one heap layout (HEAP-LAYOUTS #2: header `1 | length << 8`, UTF-16 code units at
+  +4, 8-byte aligned); nothing in it needs the JS runtime. New `TypedPtr.StringObject` (`Tag`, `sizeOf`,
+  `encode : string -> byte[]`): the object as bytes, with no reference or address inside, for W1's AOT
+  literal area (a string reference to the object at heap offset X is the value X).
+- `FSharpNativeRuntime.stringPack` (NoGc unless noted):
+  - `fsharp_string_utf8_length str`, `fsharp_string_utf8_encode str dst cap` (whole code points that fit
+    in `cap` bytes at raw address `dst`; returns the bytes written; a lone surrogate is U+FFFD; a null
+    string is empty);
+  - `fsharp_string_from_utf8 src len` (allocates; a checked `allocBytes`, never the unchecked
+    allocation-pointer write that QuoteLang's `Str.create` uses for short strings, which relies on the JS
+    runtime's nursery reserve; one U+FFFD per invalid, overlong, surrogate or truncated byte);
+  - `fsharp_string_contains` / `fsharp_string_index_of`: the bodies of `method_str_includes` /
+    `method_str_indexOf`, which the JS runtime aliases these names to. Natively compiled exception
+    handlers that match by type call `fsharp_string_contains` (RB7).
+  - Facts for the new names in `FSharpBuiltinFacts`; marker `fsharp_utf8_decode_at` ([<QuoteBuiltin>]).
+- `NativeBuiltinsTests`: UTF-8 round trips (ASCII, 2/3/4-byte, empty, invalid bytes, encoded surrogate,
+  truncated), the `cap` cut, 5,000 strings across collections, Contains/IndexOf (an exception chain,
+  astral characters, an empty needle), the `StringObject.encode` bytes; the AOT module exports them.
+
+**Why.** The OS hands text to devices and files as bytes (fsc's putS read fsc's UTF-8 layout). With these,
+`[<CompilerIntrinsic("fsharp_string_utf8_encode")>]`-style stubs replace those readers, whatever the heap
+layout. The literal encoding is what W1 needs to emit `__rbt_heap_literals`.
+
+**Behaviour.** No change for JS/wasm: new names only, and `fsharp_string_contains`/`index_of` keep their
+JS aliases there (a pack is never installed by the JS engine).
+
+**Checked.** test-native: ALL 18 GROUPS PASSED (282 PASS lines; NativeBuiltinsTests has 17).

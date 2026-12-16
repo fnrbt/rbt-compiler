@@ -31,6 +31,11 @@ let facts : (string * PackBuiltinFacts) list =
       group { fsharp with RootArgs = RootArgsAt [ 0 ]; Result = ResultIsRoot } [ "fsharp_string_ordinal_ignore_case_fold" ]
       // WebUtility.HtmlDecode: a string in, a string out.
       group { fsharp with RootArgs = RootArgsAt [ 0 ]; Result = ResultIsRoot } [ "fsharp_html_decode" ]
+      // Native runtime (FSharpNativeRuntime): a string in, a byte count out; raw memory in, a
+      // string out; a decoded code point and width out.
+      group { fsharp with RootArgs = RootArgsAt [ 0 ]; Result = ResultIsNonRoot } [ "fsharp_string_utf8_length"; "fsharp_string_utf8_encode" ]
+      group { fsharp with Result = ResultIsRoot } [ "fsharp_string_from_utf8" ]
+      group { fsharp with Result = ResultIsNonRoot } [ "fsharp_utf8_decode_at" ]
       // Char.ToUpperInvariant / ToLowerInvariant above U+007F: a code point in, a code point out.
       group { fsharp with Result = ResultIsNonRoot } [ "fsharp_char_to_upper_dotnet"; "fsharp_char_to_lower_dotnet" ]
       // A new array, a string, a boxed number (an integral one may be a Smi): a JS value.
