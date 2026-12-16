@@ -292,8 +292,8 @@ let private builtins : InlineBuiltin list =
 let private coreLowering (builtin: SemanticDomains.SemanticBuiltinRef) (args: Core.Expr list) : Core.Expr option =
     let closureAt c = Core.ESemanticBuiltin(HighLang.semanticBuiltinRef Js.IR.SemanticDomains.RuntimeSemantics "heap_ref_from_abs_ptr", [ c ])
     match builtin.Name, args with
-    | "call_closure0", [ c ] -> Some(Core.EPlainClosureCall(closureAt c, [ Core.ELit 0L ], ValueNone))
-    | "call_closure1", [ c; x ] -> Some(Core.EPlainClosureCall(closureAt c, [ x ], ValueNone))
+    | "call_closure0", [ c ] -> Some(Core.EPlainClosureCall(closureAt c, [ Core.ELit 0L ], ValueSome Js.IR.Types.ValueKind.Int))
+    | "call_closure1", [ c; x ] -> Some(Core.EPlainClosureCall(closureAt c, [ x ], ValueSome Js.IR.Types.ValueKind.Int))
     | _ -> None
 
 let private facts name =
