@@ -100,6 +100,13 @@ let runAll () : int =
             let kleft = AotFrontDoor.undefinedSymbols klinked
             check "kernel image modules (program + kernel stubs + runtime builtins incl. the collector) link with nothing undefined"
                 (kleft.IsEmpty && klinked.Symbols |> Array.exists (fun s -> s.Name = "rt_kernel_start")) (String.concat "," kleft)
+            // RBT is always defined: the #else branch does not type-check.
+            let dpath = Path.Combine(dir, "rbtdef.fs")
+            File.WriteAllText(dpath, "module A6\n#if RBT\nlet main (x: int) : int = x + 1\n#else\nlet main (x: int) : int = undefinedName x\n#endif\n")
+            let rbtOk =
+                try AotFrontDoor.compile (AotFrontDoor.defaultOptions [ dpath ] "main") |> ignore; true
+                with _ -> false
+            check "the front door defines RBT" rbtOk "RBT branch not selected"
             check "default literal encoder is the heap string layout"
                 (AotFrontDoor.stringLiteralEncoder |> Option.exists (fun e -> e "hé!" = Js.QuoteLang.TypedPtr.StringObject.encode "hé!")) "encoder"
             // String literals: pooled by content into .rodata __rbt_heap_literals (+ size), 8-aligned objects

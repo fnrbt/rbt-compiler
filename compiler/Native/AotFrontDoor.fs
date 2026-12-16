@@ -32,6 +32,11 @@ let FunctionTableSymbol = "__rbt_functable"
 [<Literal>]
 let EntrySymbol = "<main>"
 
+/// Conditional-compilation symbol every compilation through this front door defines (`#if RBT`), so a
+/// source can tell an rbt build from another compiler's, whatever else it defines.
+[<Literal>]
+let CompilerDefine = "RBT"
+
 /// `.rodata` symbol of the heap-literal blob: the program's string literals as heap objects, which the
 /// runtime copies to `LiteralAreaOffset` in each heap before the program runs.
 [<Literal>]
@@ -183,7 +188,7 @@ let lowerSources (opts: Options) : Lowered =
     TL.setSourcePaths opts.Sources
     let savedDefines = Rbt.Compiler.FSharpFrontend.TypedFrontend.defines
     let savedStatics, savedStaticsSymbol = TL.staticScalarGlobals, TL.staticsSymbol
-    Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- opts.Defines
+    Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- CompilerDefine :: opts.Defines
     TL.staticScalarGlobals <- true
     TL.staticsSymbol <- StaticsSymbol
     let main =

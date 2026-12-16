@@ -1012,3 +1012,12 @@ order. Immutable literal constants stay inlined; floats and references keep modu
 - JIT: the host gives the area an address through `LowCodeGen.setJitSymbolResolver`.
 - test-native `StaticScalarGlobalsTests`: option off; JIT with a host block (writes land in it);
   AOT symbol in `.data` with the literal initial values and relocations to it.
+
+## 37. The AOT front door always defines `RBT`
+
+`AotFrontDoor.CompilerDefine = "RBT"` is passed to the front end ahead of `Options.Defines`, so a source
+can tell an rbt build from another compiler's with `#if RBT` (ADDR64 alone can't: fsc's --int32 sets it
+too). Test (AotFrontDoorTests): a program whose `#else` branch does not type-check compiles without
+any Defines.
+
+test-native: ALL 22 GROUPS PASSED (318 PASS lines).
