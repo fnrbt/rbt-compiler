@@ -3852,6 +3852,14 @@ let private isOverlayConstructor (mfv: FSharpMemberOrFunctionOrValue) =
     | Some name -> RawOverlay.constructorIntrinsics.Contains name
     | None -> false
 
+/// `overlaySizeOf<'T> ()`: an intrinsic stub named in `RawOverlay.sizeIntrinsics`. Lowered by the
+/// front end itself to the constant size of the overlay record 'T (under the current
+/// specialization's instantiation), so it needs no language pack.
+let private isOverlaySizeOf (mfv: FSharpMemberOrFunctionOrValue) =
+    match tryIntrinsicBuiltin mfv with
+    | Some name -> RawOverlay.sizeIntrinsics.Contains name
+    | None -> false
+
 let private isFailWithFormat (mfv: FSharpMemberOrFunctionOrValue) =
     try
         mfv.CompiledName = "PrintFormatToStringThenFail"
@@ -4538,6 +4546,14 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
     | Coerce(_, inner) -> return! lower env inner
     | TypeLambda(_, body) -> return! lower env body
 
+    | Call(None, mfv, typeArgs1, typeArgs2, _) when isOverlaySizeOf mfv ->
+        // `overlaySizeOf<'T> ()`: a compile-time constant; 'T must be an overlay record.
+        match List.tryLast (typeArgs1 @ typeArgs2) |> Option.map (instantiate env) with
+        | Some t when RawOverlay.isOverlayType t ->
+            return intLit (int64 (RawOverlay.sizeOf (t.StripAbbreviations().TypeDefinition)))
+        | Some t ->
+            return unsupported (sprintf "overlaySizeOf<%s>: the type argument is not a [<RawOverlay>] record" (t.Format FSharpDisplayContext.Empty)) e
+        | None -> return unsupported "overlaySizeOf without a type argument" e
     | Call(None, mfv, _, _, [ address ]) when isOverlayConstructor mfv ->
         // `structAt<'T> address`: the overlay IS its address (see RawOverlay.fs).
         let! v = valueOf env address

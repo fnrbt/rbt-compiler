@@ -77,6 +77,8 @@ let private prelude =
           "    inherit System.Attribute()"
           "[<CompilerIntrinsic(\"struct_at\")>]"
           "let structAt<'T> (addr: int64) : 'T = Unchecked.defaultof<'T>"
+          "[<CompilerIntrinsic(\"overlay_size_of\")>]"
+          "let overlaySizeOf<'T> () : int = 0"
           "" ]
 
 let private memBytes = 64
@@ -263,6 +265,33 @@ let private programCases : ProgramCase list =
         Setup = noSetup
         Expected = 43L
         Check = fun _ -> None }
+      { StructDialect = false
+        Name = "overlaySizeOf<'T>: a constant, per specialization through generic helpers"
+        Source =
+          [ "[<Struct; RawOverlay>]"
+            "type R = { mutable A: int64; [<Bits 3>] mutable B: int; mutable C: byte }"
+            "[<Struct; RawOverlay>]"
+            "type E = { mutable key: int; mutable value: int }"
+            "let sizeVia<'T> () = overlaySizeOf<'T> ()"
+            "let at<'T> (a: int64) (i: int) : 'T = structAt<'T> (a + int64 (i * overlaySizeOf<'T> ()))"
+            "let main (addr: int64) : int ="
+            "    let mutable e = at<E> addr 2"
+            "    e.value <- 77"
+            "    overlaySizeOf<R> () * 100 + sizeVia<E> ()" ]
+        Setup = noSetup
+        Expected = 1308L
+        Check = fun p -> u32At 20 77u p }
+      { StructDialect = false
+        Name = "overlaySizeOf: alignment padding and a bitfield container before a byte"
+        Source =
+          [ "[<Struct; RawOverlay>]"
+            "type A = { mutable a: int; mutable b: int64 }"
+            "[<Struct; RawOverlay>]"
+            "type B = { [<Bits 3>] mutable x: int; [<Bits 5>] mutable y: int; mutable z: byte }"
+            "let main (addr: int64) : int = overlaySizeOf<A> () * 100 + overlaySizeOf<B> ()" ]
+        Setup = noSetup
+        Expected = 1605L
+        Check = fun _ -> None }
       { StructDialect = true
         Name = "dialect knob: every [<Struct>] record is an overlay"
         Source =
@@ -323,6 +352,28 @@ let private runProgramCases () =
     finally
         try Directory.Delete(dir, true) with _ -> ()
 
+/// overlaySizeOf of a type that is not an overlay is a compile error naming the type.
+let private runSizeOfRejects () =
+    let dir = Path.Combine(AppContext.BaseDirectory, sprintf "overlay-reject-%d" Environment.ProcessId)
+    Directory.CreateDirectory dir |> ignore
+    let case =
+        { StructDialect = false
+          Name = "overlaySizeOf of a non-overlay type"
+          Source = [ "[<Struct>]"; "type P = { X: int; Y: int }"; "let main (addr: int64) : int = overlaySizeOf<P> ()" ]
+          Setup = noSetup
+          Expected = 0L
+          Check = fun _ -> None }
+    try
+        try
+            runProgram dir 0 case 0n |> ignore
+            printfn "  FAIL: %s: compiled" case.Name
+            1
+        with ex when ex.Message.Contains "not a [<RawOverlay>] record" ->
+            printfn "  PASS: %s is a compile error" case.Name
+            0
+    finally
+        try Directory.Delete(dir, true) with _ -> ()
+
 let runAll () : int =
     printfn "\n  Raw overlay records and bitfields"
-    runLayoutCases () + runProgramCases ()
+    runLayoutCases () + runProgramCases () + runSizeOfRejects ()

@@ -1008,3 +1008,15 @@ there). No JS build here (verified on the other machine).
 filling 64 KiB semispaces to the edge" (3000 ~1.8 KB substrings, each checked against the source before
 and after the next one is made, > 50 collections); FrontendLanguageTests "String(char[]) and Substring
 across collections". Written to fail without the check (a string committed past AllocEnd is overwritten by the next collection's copies).
+
+## 46. Raw overlays: `overlaySizeOf<'T> ()` (intrinsic `overlay_size_of`)
+
+A stub `[<CompilerIntrinsic("overlay_size_of")>] let overlaySizeOf<'T> () : int` is lowered by the
+front end itself (no language pack) to the integer constant `RawOverlay.sizeOf` of 'T: the end of
+its last field or bitfield container (`layoutSize`, no tail padding). 'T is resolved under the
+current specialization, so generic helpers (`overlayAt<'T> k i`, layer v1 mem.fs/hw.fs) get the size
+of each instantiation. A type argument that is not a `[<RawOverlay>]` record is a compile error
+naming the type. Names: `RawOverlay.sizeIntrinsics` (settable). test-native `RawOverlayTests`:
+`{ A: int64; [<Bits 3>] B: int; C: byte }` = 13, `{ a: int; b: int64 }` = 16,
+`{ [<Bits 3>] x; [<Bits 5>] y; z: byte }` = 5, the size through a generic function and an indexed
+overlay built from it, and the non-overlay error.

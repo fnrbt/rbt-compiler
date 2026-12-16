@@ -49,6 +49,9 @@ let mutable bitsAttributeNames : Set<string> = Set.ofList [ "BitsAttribute" ]
 /// Intrinsic names that make an overlay from an address: `structAt<'T> (addr) : 'T`.
 let mutable constructorIntrinsics : Set<string> = Set.ofList [ "struct_at" ]
 
+/// Intrinsic names that give an overlay type's size in bytes: `overlaySizeOf<'T> () : int`.
+let mutable sizeIntrinsics : Set<string> = Set.ofList [ "overlay_size_of" ]
+
 /// One field of an overlay: its byte offset, its width in bytes (4 for a bitfield: the
 /// container), and for a bitfield its bit offset and bit width (BitWidth 0: a plain field).
 type OverlayField =
@@ -154,6 +157,11 @@ let layoutOf (ent: FSharpEntity) : Map<string, OverlayField> =
         (computeLayout (described |> List.map fst)) described
     |> List.map (fun f -> f.Name, f)
     |> Map.ofList
+
+/// The size in bytes of an overlay record type: the end of its last field or bitfield
+/// container (layoutSize; no tail padding).
+let sizeOf (ent: FSharpEntity) =
+    layoutOf ent |> Map.toList |> List.map snd |> layoutSize
 
 let private widthOfBytes =
     function
