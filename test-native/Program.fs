@@ -27,6 +27,7 @@ let main _ =
           "GeneralizationTests", TestCps.GeneralizationTests.runAll
           "FrontendNativeTests", TestNative.FrontendNativeTests.runAll
           "IntrinsicStubTests", TestNative.IntrinsicStubTests.runAll
+          "NoAllocMarkTests", TestNative.NoAllocMarkTests.runAll
           "MachineIntrinsicsTests", TestNative.MachineIntrinsicsTests.runAll
           "RawOverlayTests", TestNative.RawOverlayTests.runAll
           "AotFrontDoorTests", TestNative.AotFrontDoorTests.runAll

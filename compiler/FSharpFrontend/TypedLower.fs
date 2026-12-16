@@ -307,9 +307,44 @@ let shapeOfFSharpType (ty: FSharpType) : ValueShape =
 // the NAME, exactly as the legacy front-end does it (Program.fs:4065 freshIdent).
 let mutable private freshCounter = 0
 
+// ---------------------------------------------------------------------------
+// [<NoAlloc>] functions
+// ---------------------------------------------------------------------------
+// A function marked with an attribute named here (simple name, any namespace) must not allocate
+// or reach a safepoint. The front end only records WHICH functions are marked; the check is the
+// backend's (IrVerify.noAllocationPass over LowIR, run by the AOT front door). The record holds
+// the HighLang names of the marked specializations and of every function created while lowering
+// one (its lambdas, local functions and lowering helpers), so a closure defined inside a NoAlloc
+// function is checked as part of it.
+
+/// Attribute names that mark a function NoAlloc.
+let mutable noAllocAttributeNames : Set<string> = Set.ofList [ "NoAllocAttribute" ]
+
+let private noAllocNames = HashSet<string>()
+let mutable private noAllocActive = false
+
+/// Is `mfv` marked NoAlloc?
+let isNoAllocMember (mfv: FSharpMemberOrFunctionOrValue) =
+    try
+        mfv.Attributes
+        |> Seq.exists (fun a -> noAllocAttributeNames.Contains a.AttributeType.CompiledName)
+    with _ -> false
+
+/// The HighLang function names of the last `buildEntryMain` that are NoAlloc (see above).
+let noAllocFunctions () : Set<string> = Set.ofSeq noAllocNames
+
+/// Is a LowIR function label one of `noAllocFunctions`? Labels are HighLang names, possibly with
+/// the "$<n>" suffix that uniquification adds.
+let isNoAllocLabel (label: string) : bool =
+    noAllocNames.Contains label
+    || (let i = label.LastIndexOf '$'
+        i > 0 && label.Substring(i + 1) |> Seq.forall Char.IsDigit && noAllocNames.Contains(label.Substring(0, i)))
+
 let private freshIdent (prefix: string) : Ident.Ident =
     freshCounter <- freshCounter + 1
-    Js.IR.Ident.src (sprintf "__typed_%s_%d" prefix freshCounter)
+    let name = sprintf "__typed_%s_%d" prefix freshCounter
+    if noAllocActive then noAllocNames.Add name |> ignore
+    Js.IR.Ident.src name
 
 /// A fresh identifier for a binder of `shape`: a parameter, a variable, or a function definition's
 /// name (then `shape` is what calls of the function return). It states the kind of a value of the
@@ -9299,6 +9334,8 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     setSharedRecordTypes results
     // Entry-local shape metadata and generated functions are owned by buildEntryMain.
     let env = newEntryEnv ()
+    noAllocNames.Clear()
+    noAllocActive <- false
     // USER-DEFINED EQUALITY: the type's own Equals / GetHashCode, called as corpus members. In the
     // Equals call the argument is known to be of the type itself (KNOWN ARGUMENT TYPES), which is
     // how its `match other with :? T as o` is decided.
@@ -9562,7 +9599,11 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         env.KnownTypes.Clear()
         let flatParams = spec.Params |> List.collect id
         for (i, t) in spec.KnownParams do env.KnownTypes[flatParams[i]] <- t
-        let body = lowerWithCells spec.Body
+        noAllocActive <- isNoAllocMember spec.Mfv
+        if noAllocActive then noAllocNames.Add spec.Ident.Name |> ignore
+        let body =
+            try lowerWithCells spec.Body
+            finally noAllocActive <- false
         env.This <- None
         env.KnownTypes.Clear()
         loweredFns.Add(spec, (returning (shapeOfIn env spec.Body.Type) spec.Ident, HL.Params.plain paramIds, None, body))

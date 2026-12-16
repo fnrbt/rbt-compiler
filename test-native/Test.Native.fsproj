@@ -27,6 +27,7 @@
     <Compile Include="..\test-cps\GeneralizationTests.fs" Link="GeneralizationTests.fs" />
     <Compile Include="FrontendNativeTests.fs" />
     <Compile Include="IntrinsicStubTests.fs" />
+    <Compile Include="NoAllocMarkTests.fs" />
     <Compile Include="MachineIntrinsicsTests.fs" />
     <Compile Include="RawOverlayTests.fs" />
     <Compile Include="AotFrontDoorTests.fs" />

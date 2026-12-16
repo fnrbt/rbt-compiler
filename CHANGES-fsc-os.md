@@ -975,3 +975,22 @@ FrontendLanguageTests string case (W3a-6).
 **Behaviour.** No change without `literals` (the layout is the old one).
 
 **Checked.** test-native: ALL 20 GROUPS PASSED on fsc-os 51b01f63 (309 PASS lines; FrontendLanguageTests 10 cases, 4 new).
+
+## 35. Typed front end: `[<NoAlloc>]` marks (`TypedLower.noAllocFunctions` / `isNoAllocLabel`)
+
+The front end now records which functions carry `[<NoAlloc>]`. The check itself is
+`IrVerify.noAllocationPass` over LowIR, which the AOT front door wires in (RB3).
+- The attribute is matched by simple name (`noAllocAttributeNames`, default `NoAllocAttribute`), from any
+  namespace. The OS prelude declares its own.
+- The record holds the HighLang name of each marked specialization, plus every function created while
+  lowering it: local functions, lambdas and lowering helpers. A closure defined inside a NoAlloc
+  function is therefore checked as part of it.
+- `noAllocFunctions ()` returns that set for the last `buildEntryMain`. `isNoAllocLabel` matches LowIR labels,
+  which may carry uniquification's `$<n>` suffix.
+
+**Checked.** The new test-native NoAllocMarkTests case lowers a source with:
+- a marked function using a local recursive helper, which is marked and clean under the pass;
+- an unmarked allocating function, which is not marked;
+- a marked function that calls the allocating one, which the pass blames.
+
+test-native: ALL 21 GROUPS PASSED (307 PASS lines).
