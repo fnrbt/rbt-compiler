@@ -5207,7 +5207,7 @@ let private compileMethodValueReadWord (jit: JitCompiler) =
     buf.Load(Reg.R6, evalSp, -8)
 
     let genericMethodGetPatches = System.Collections.Generic.List<Site>()
-    let namedMethodSlowPatches = System.Collections.Generic.ResizeArray<Site>()
+    let namedMethodSlowPatches = System.Collections.Generic.List<Site>()
 
     buf.Mov(Reg.R0, Reg.R6)
     buf.And(Reg.R0, 7)
