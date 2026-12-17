@@ -416,6 +416,9 @@ type private Env =
     { Vars: Dictionary<FSharpMemberOrFunctionOrValue, Ident.Ident>
       /// Values already supplied to a compiler-generated partial application.
       Snapshots: (FSharpMemberOrFunctionOrValue * Ident.Ident) list
+      /// Lexically scoped factories. Each owns its specialization queue, so
+      /// emitted closures still capture the environment at the definition.
+      LocalGenerics: (FSharpMemberOrFunctionOrValue * (FSharpType list -> Ident.Ident * int * ValueShape)) list
       /// Top-level corpus VALUES (no parameters). A value cannot be generic (the F# value
       /// restriction), so it needs no specialization. A reference to one arrives as a
       /// zero-argument Call (`voidTags` is `Call(None, voidTags, [], [], [])`, not a Value), and
@@ -4360,6 +4363,22 @@ let private suppliedMutables (lambda: FSharpExpr) =
         | _ -> []
     peel lambda
 
+// FCS can split the type application from the value application, in
+// particular for a recursive call to a generalized local.
+let private (|LocalInstance|_|) (env: Env) (e: FSharpExpr) =
+    if env.LocalGenerics.IsEmpty then None else
+    let rec resolve f types =
+        match stripWrappers f with
+        | Application(inner, ts, []) when types = [] -> resolve inner ts
+        | Value v ->
+            env.LocalGenerics |> List.tryPick (fun (source, specialize) ->
+                if source = v then Some(specialize (List.map (instantiate env) types)) else None)
+        | _ -> None
+    match e with
+    | Application(f, ts, args) -> resolve f ts |> Option.map (fun instance -> instance, args)
+    | Value _ -> resolve e [] |> Option.map (fun instance -> instance, [])
+    | _ -> None
+
 let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = lowering {
     let e = stripDebugPoints expr
     match e with
@@ -4376,6 +4395,16 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
     | ForEachIdiom(source, loopVar, body) -> return! lowerForEachLoop env e source loopVar body
 
     | Const(value, ty) -> return lowerConst env value ty e
+
+    | LocalInstance env ((id, arity, shape), args) ->
+        match args with
+        | [] -> return HL.Var id
+        | _ when args.Length = arity ->
+            let! values = Lowering.mapList (lower env) args
+            return HL.PlainClosureCall(HL.Var id, values)
+        | _ ->
+            let! values = Lowering.mapList (valueOf env) args
+            return applyUnknownFunctionValue env { Expr = HL.Var id; Shape = shape } values
 
     | Value v when not env.Snapshots.IsEmpty && env.Snapshots |> List.exists (fun (source, _) -> source = v) ->
         return HL.Var(snd (List.find (fun (source, _) -> source = v) env.Snapshots))
@@ -4404,6 +4433,9 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
                         return unsupported (sprintf "top-level function '%s' used as a value" v.FullName) e
                     else
                         return unsupported (sprintf "unbound value '%s'" v.FullName) e
+
+    | Let((v, bind, _), body) when v.GenericParameters.Count > 0 && (match stripWrappers bind with Lambda _ -> true | _ -> false) ->
+        return! lowerLocalGroup env [ v, bind ] body
 
     // A let-bound LAMBDA is remembered, not emitted (see Env.Lambdas). It is inlined at every
     // higher-order intrinsic site, and a binding is only materialised if the body uses it as a
@@ -4712,6 +4744,9 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
                 (List.replicate elems.Length (aggregateSlotIsGcRoot elemShape))
 
     // --- binding / control flow ----------------------------------------------------------
+
+    | LetRec(bindings, body) when bindings |> List.exists (fun (v, _, _) -> v.GenericParameters.Count > 0) ->
+        return! lowerLocalGroup env (bindings |> List.map (fun (v, rhs, _) -> v, rhs)) body
 
     | LetRec(bindings, body) ->
         // Bind every name FIRST so the group can be mutually recursive, then lower the bodies.
@@ -5222,6 +5257,49 @@ and private peelLambdas (env: Env) (expr: FSharpExpr) : Lowering<(Ident.Ident li
         | Lambda _ -> peel false [] [] expr
         | _ -> Lowering.result None
     | _ -> Lowering.result None
+
+// Lower the continuation first to discover concrete uses. Reserve names before
+// lowering bodies: recursion reuses the same name and a call to a sibling may
+// enqueue another specialization. Erasing these parameters instead would give
+// int list heads a GC root bit and compare generic strings by pointer.
+and private lowerLocalGroup (env: Env) (bindings: (FSharpMemberOrFunctionOrValue * FSharpExpr) list) body = lowering {
+    let pending = Queue<_>()
+    let templates =
+        bindings |> List.map (fun (v, rhs) ->
+            let parameters = List.ofSeq v.GenericParameters
+            let arity = curriedArity rhs
+            let cache = Dictionary<string list, Ident.Ident * int * ValueShape>(HashIdentity.Structural)
+            let specialize (types: FSharpType list) =
+                if types.Length <> parameters.Length || types |> List.exists (typeVariablesOf >> List.isEmpty >> not) then
+                    failwithf "typed-lower: cannot specialize local '%s' at %O" v.CompiledName rhs.Range
+                let key = List.map typeKey types
+                match cache.TryGetValue key with
+                | true, instance -> instance
+                | _ ->
+                    let inst = List.zip parameters types @ env.TypeInst
+                    let id = freshIdent v.CompiledName
+                    let shape = shapeOfIn { env with TypeInst = inst } v.FullType
+                    let instance = id, arity, shape
+                    cache.Add(key, instance)
+                    pending.Enqueue((id, rhs, inst))
+                    instance
+            v, specialize)
+    let scope = { env with LocalGenerics = templates @ env.LocalGenerics }
+    let! continuation = lower scope body
+    let mutable defs = []
+    while pending.Count > 0 do
+        let id, rhs, inst = pending.Dequeue()
+        match! peelLambdas { scope with TypeInst = inst } rhs with
+        | Some(args, code, result) -> defs <- (returning result id, args, code) :: defs
+        | None -> failwithf "typed-lower: local generic is not a function at %O" rhs.Range
+    if defs.IsEmpty then return continuation
+    else
+        let ids = defs |> List.map (fun (id, _, _) -> id)
+        let bodies = defs |> List.map (fun (_, args, code) -> args, code)
+        let wrap, lowered = closureCaptures scope ids bodies false
+        let functions = List.map2 (fun (id, args, _) code -> id, HL.Params.plain args, None, code) defs lowered
+        return wrap (HL.LetRec(functions, continuation))
+}
 
 /// The arity of a curried lambda chain, counted exactly the way `peelLambdas` flattens it.
 and private curriedArity (expr: FSharpExpr) =
@@ -6344,7 +6422,7 @@ and private specializationIdentKnown env (e: FSharpExpr) (mfv: FSharpMemberOrFun
     | _ ->
         let suffix =
             if key = "" then ""
-            else sprintf "__%08X" (uint32 (key.GetHashCode()))
+            else sprintf "__%08X" (uint32 (SymbolName.fnv1a64 key))
         // FullName does not identify a binding: a property's getter and setter share it, and so
         // do the overloads of a method. Two specializations with one identifier are ONE function
         // to HighLang (the later definition wins, silently), so the name is made unique here.
@@ -9539,6 +9617,7 @@ let private initialiserIsPure (e: FSharpExpr) : bool =
 let private newEntryEnv () : Env =
     { Vars = Dictionary<_, _>(symbolIdentity)
       Snapshots = []
+      LocalGenerics = []
       TopValues = Dictionary<_, _>(HashIdentity.Structural)
       // The module record: a heap record (built here or kept in the world).
       Globals = freshIdent "module_values" |> Ident.withKind ValueKind.Value

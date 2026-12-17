@@ -166,6 +166,18 @@ let private cases : (string * string list * string list * int64 * int64) list =
         "    for i in 0 .. s.Length - 1 do acc <- acc * 7 + strCharUnchecked s i"
         "    acc" ],
       1L, 38268L
+      "generic locals: nested recursion, partial applications and multiple representations",
+      [],
+      [ "let main (x: int) ="
+        "    let mutable count = 0"
+        "    let same a b = count <- count + 1; a = b"
+        "    let rec insert x xs ="
+        "        match xs with [] -> [x] | h::t -> if x <= h then x::xs else h::insert x t"
+        "    let rec sort xs = match xs with [] -> [] | h::t -> insert h (sort t)"
+        "    let check = same (\"a\" + (if x = 1 then \"b\" else \"c\"))"
+        "    let sorted = sort [5;3;8;1;9;2;7;4;6;10]"
+        "    if check \"ab\" && same 7 sorted.[6] && same sorted [1;2;3;4;5;6;7;8;9;10] then count else -1" ],
+      1L, 3L
       "string literals, concatenation and equality",
       [],
       [ "let greet (n: string) = \"hello \" + n"
