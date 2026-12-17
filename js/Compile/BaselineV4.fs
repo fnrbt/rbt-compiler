@@ -1846,11 +1846,14 @@ let private buildFunctionLayouts tiering globalLexicals parentEnvs rootRaw =
                     let firstParentDepth = if envSlots.Count > 0 then 1 else 0
                     find firstParentDepth ancestors
             let bindings =
-                if raw.DirectRefs.Count = 0 then emptyReadOnlyBindings
+                if raw.DirectRefs.Count = 0 && raw.UpwardRefs.Count = 0 then emptyReadOnlyBindings
                 else
-                    let d = Dictionary<string, BindingRef>(raw.DirectRefs.Count, StringComparer.Ordinal)
+                    let d = Dictionary<string, BindingRef>(raw.DirectRefs.Count + raw.UpwardRefs.Count, StringComparer.Ordinal)
                     for name in raw.DirectRefs do
                         d.[name] <- resolve name
+                    for name in raw.UpwardRefs do
+                        if not (d.ContainsKey name) then
+                            d.[name] <- resolve name
                     d
             // Only functions that actually allocate an environment object appear
             // in the runtime parent-env chain. No-env intermediate functions pass

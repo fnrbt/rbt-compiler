@@ -1882,7 +1882,26 @@ and private checkTierBody
         | Walk.Expression(RealmIntrinsicCall Js.Lang.Ast.TdzError args) ->
             for arg in args do push (Walk.Expression arg)
             true
-        | Walk.Expression(EIntrinsic _ | EBuiltinCall _) -> fail "intrinsic or builtin call"
+        | Walk.Expression(RealmIntrinsicCall Js.Lang.Ast.MakeArguments _) ->
+            fail "intrinsic or builtin call"
+        | Walk.Expression(ERead(EIntrinsic Js.Lang.Ast.DirectEval, Computed(ELiteral(LNumber n)), false)) ->
+            if n = float Js.QuoteLang.JsHeap.IteratorIntrinsic.makeArguments then
+                fail "intrinsic or builtin call"
+            else
+                true
+        | Walk.Expression(EIntrinsic Js.Lang.Ast.DirectEval) ->
+            fail "intrinsic or builtin call"
+        | Walk.Expression(EIntrinsic intrinsic) ->
+            match realmIntrinsicIndex intrinsic with
+            | ValueSome _ -> fail "intrinsic or builtin call"
+            | ValueNone ->
+                match intrinsic with
+                | Js.Lang.Ast.NamedEvaluation | Js.Lang.Ast.CallWithThis -> fail "intrinsic or builtin call"
+                | _ -> true
+        | Walk.Expression(EBuiltinCall(("to_string" | "regex_compile" | "obj_create" | "fn_apply" | "js_construct_apply"), args)) ->
+            for arg in args do push (Walk.Expression arg)
+            true
+        | Walk.Expression(EBuiltinCall _) -> fail "intrinsic or builtin call"
         | Walk.Expression(EFunction fn) | Walk.Statement(SFunctionDecl(_, fn)) ->
             match validateChildFunction allowedGlobals allowEnvCapture inheritedCells childEnvBindings fn with
             | Ok () -> true

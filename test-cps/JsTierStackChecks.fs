@@ -1299,6 +1299,240 @@ let private localEnvCallAndOsrTier depth =
         Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
         Js.Program.resetForNavigation()
 
+let private upwardChildCapturesTier depth =
+    let spine = String.replicate depth "-1"
+    let oldPoison = Js.Runtime.Builtins.setGcPoison true
+    try
+        let gcOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+              "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+
+        // 1. Call tiering: mid has LocalEnv (ownMul) and does NOT directly read gpAcc,
+        //    globalScale, or Math; only its child closure `calc` reads/writes them, across
+        //    an intermediate no-env frame `pass`.
+        let callSrc =
+            "var globalScale = 3;" +
+            "function grand(base){" +
+            "  var gpAcc = base;" +
+            "  function pass(step){" +
+            "    function mid(x){" +
+            "      var ownMul = 2;" +
+            "      function calc(v){" +
+            "        var pad = [v, { k: v + 1 }];" +
+            "        gpAcc = gpAcc + (pad[1].k - pad[0]) + v;" +
+            "        return Math.max(gpAcc, ownMul) * globalScale + ownMul;" +
+            "      }" +
+            "      return calc(x) + calc(x + 1)" + spine + ";" +
+            "    }" +
+            "    return mid(step) + mid(step + 1) + mid(step + 2);" +
+            "  }" +
+            "  return pass(1);" +
+            "}" +
+            "grand(10)"
+        let rCall, tCall = runTieredPageScript "stack-js-tier-upward-call" gcOpts callSrc
+        expect "upwardChildCapturesTier expected mid call tier entry" (tCall.Contains("[tier-enter] call FuncId=3 ",StringComparison.Ordinal))
+        expectNumber "upwardChildCapturesTier call result" (384 - 3*depth) rCall
+        Js.Program.resetForNavigation()
+
+        // 2. Call tiering on a no-env function whose pure child closure reads globals.
+        let noEnvSrc =
+            "var globalScale = 3;" +
+            "function outerNoEnv(n){" +
+            "  function inner(v){" +
+            "    var pad = [v, { x: v }];" +
+            "    return Math.min(pad[1].x, 5) * globalScale;" +
+            "  }" +
+            "  return inner(n) + inner(n + 2)" + spine + ";" +
+            "}" +
+            "outerNoEnv(2) + outerNoEnv(4) + outerNoEnv(6)"
+        let rNoEnv, tNoEnv = runTieredPageScript "stack-js-tier-upward-noenv" gcOpts noEnvSrc
+        expect "upwardChildCapturesTier expected outerNoEnv call tier entry" (tNoEnv.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
+        expectNumber "upwardChildCapturesTier no-env global child result" (75 - 3*depth) rNoEnv
+        Js.Program.resetForNavigation()
+
+        // 3. Backedge OSR: loopOwner does NOT directly read gpTotal, globalScale, or Math;
+        //    child closure `stepFn` reads/mutates grandparent ParentEnv + globals across passOsr.
+        let osrOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","0"; "JS_HOT_BACKEDGE","1"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+              "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+        let osrSrc =
+            "var globalScale = 3;" +
+            "function grandOsr(init){" +
+            "  var gpTotal = init;" +
+            "  function passOsr(n){" +
+            "    function loopOwner(k){" +
+            "      var ownBias = 4;" +
+            "      function stepFn(x){" +
+            "        var trash = [x, { v: x + 1 }];" +
+            "        gpTotal = gpTotal + trash[1].v;" +
+            "        return Math.min(x + 2, 7) * globalScale + ownBias;" +
+            "      }" +
+            "      var acc = 0;" +
+            "      for (var i = 0; i < k; i++) {" +
+            "        var pad = { a: i, b: [i, i + 1] };" +
+            "        acc = acc + stepFn(pad.b[0]);" +
+            "      }" +
+            "      return acc + gpTotal + ownBias" + spine + ";" +
+            "    }" +
+            "    return loopOwner(n);" +
+            "  }" +
+            "  return passOsr(10);" +
+            "}" +
+            "grandOsr(5)"
+        let rOsr, tOsr = runTieredPageScript "stack-js-tier-upward-osr" osrOpts osrSrc
+        expect "upwardChildCapturesTier expected loopOwner backedge tier entry" (tOsr.Contains("[tier-enter] backedge FuncId=3 ",StringComparison.Ordinal))
+        expectNumber "upwardChildCapturesTier backedge OSR result" (269 - depth) rOsr
+        Js.Program.resetForNavigation()
+
+        // 4. Script global lexical referenced only in child closure must remain rejected (non-local binding).
+        let oldErr = Console.Error
+        use capturedErr = new StringWriter()
+        let lexActual, lexEnter =
+            try
+                Console.SetError capturedErr
+                runTieredPageScript "stack-js-tier-upward-globallex" gcOpts
+                    ("let topLex = 11;" +
+                     "function usesLexInChild(x){ function inner(){ return topLex + x; } return inner()" + spine + "; }" +
+                     "usesLexInChild(1) + usesLexInChild(2) + usesLexInChild(3)")
+            finally Console.SetError oldErr
+        let lexSkip = capturedErr.ToString()
+        expect "child reading script global lexical must not enter tier" (not (lexEnter.Contains("[tier-enter]",StringComparison.Ordinal)))
+        expect "child reading script global lexical should log tier-skip" (lexSkip.Contains("[tier-skip] call FuncId=1 ",StringComparison.Ordinal))
+        expectNumber "upwardChildCapturesTier global lexical fallback result" (39 - 3*depth) lexActual
+    finally
+        Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
+let private intrinsicsAndBuiltinsTier depth =
+    let spine = String.replicate depth "-1"
+    // Unit eligibility checks for EIntrinsic and EBuiltinCall allow/reject rules.
+    let allowedIntrinsicFn =
+        fn 601 ["o"; "k"; "v"]
+            [ SExpr(call (EIntrinsic Js.Lang.Ast.DefineData) [EVar "o"; EVar "k"; EVar "v"; ELiteral(LBool false)])
+              SExpr(call (EIntrinsic Js.Lang.Ast.DefineAccessor) [EVar "o"; EVar "k"; EFunction(fn 602 [] [SReturn(Some(num 1))]); ELiteral LUndefined])
+              SExpr(call (ERead(EIntrinsic Js.Lang.Ast.DirectEval, Computed(ELiteral(LNumber(float Js.QuoteLang.JsHeap.IteratorIntrinsic.copyDataProperties))), false)) [EVar "o"; EObject []])
+              SReturn(Some(EVar "o")) ]
+    let makeArgsFn =
+        fn 603 []
+            [ SExpr(call (ERead(EIntrinsic Js.Lang.Ast.DirectEval, Computed(ELiteral(LNumber(float Js.QuoteLang.JsHeap.IteratorIntrinsic.makeArguments))), false)) [ELiteral LUndefined; ELiteral LUndefined; ELiteral LUndefined])
+              SReturn(Some(num 1)) ]
+    let bareDirectEvalFn =
+        fn 604 []
+            [ SReturn(Some(EIntrinsic Js.Lang.Ast.DirectEval)) ]
+    let safeBuiltinsFn =
+        fn 605 ["x"; "f"; "args"]
+            [ SVarDecl [ { Name = "s"; Kind = Var; Value = Some(EBuiltinCall("to_string", [EVar "x"])) }
+                         { Name = "re"; Kind = Var; Value = Some(EBuiltinCall("regex_compile", [ELiteral(LString "a"); ELiteral(LString "")])) }
+                         { Name = "o"; Kind = Var; Value = Some(EBuiltinCall("obj_create", [ELiteral LNull])) }
+                         { Name = "r1"; Kind = Var; Value = Some(EBuiltinCall("fn_apply", [EVar "f"; ELiteral LUndefined; EVar "args"])) }
+                         { Name = "r2"; Kind = Var; Value = Some(EBuiltinCall("js_construct_apply", [EVar "f"; EVar "args"; ELiteral LUndefined])) } ]
+              SReturn(Some(EVar "o")) ]
+    let privGetFn = fn 606 ["o"] [SReturn(Some(EBuiltinCall("js_private_get", [EVar "o"; num 1])))]
+    let unknownBuiltinFn = fn 607 ["o"] [SReturn(Some(EBuiltinCall("js_object_freeze", [EVar "o"])))]
+
+    expect "EIntrinsic DefineData/DefineAccessor/CopyDataProperties should be eligible" (Tier.isTierFunctionEligible Set.empty allowedIntrinsicFn)
+    expect "RealmIntrinsicCall MakeArguments must be rejected" (not (Tier.isTierFunctionEligible Set.empty makeArgsFn))
+    expect "bare EIntrinsic DirectEval must be rejected" (not (Tier.isTierFunctionEligible Set.empty bareDirectEvalFn))
+    expect "safe allocating EBuiltinCalls should be eligible" (Tier.isTierFunctionEligible Set.empty safeBuiltinsFn)
+    expect "js_private_get EBuiltinCall must be rejected" (not (Tier.isTierFunctionEligible Set.empty privGetFn))
+    expect "non-allowlisted EBuiltinCall must be rejected" (not (Tier.isTierFunctionEligible Set.empty unknownBuiltinFn))
+
+    let oldPoison = Js.Runtime.Builtins.setGcPoison true
+    try
+        let jit = Js.Program.ensureJitInitialized()
+        // 1. Direct JsIR->HL->machine-code execution of EBuiltinCall("obj_create", [LNull]) under GC stress.
+        let objCreateWorker =
+            fn 1 ["x"]
+                [ SVarDecl [ { Name = "o"; Kind = Var; Value = Some(EBuiltinCall("obj_create", [ELiteral LNull])) } ]
+                  SExpr(EWrite(EVar "o", Named "v", EBinary(Js.Lang.Ast.Add, EVar "x", num 10), true))
+                  SExpr(EVar "o")
+                  SReturn(Some(ERead(EVar "o", Named "v", false))) ]
+        match Tier.tryCompileTierFunction objCreateWorker with
+        | Error why -> failwithf "obj_create tier compilation failed: %s" why
+        | Ok (hlProg, _) ->
+            let invokeBody =
+                match hlProg.Main with
+                | HL.LetRec([(entry, pars, restOpt, bodyExpr)], HL.Var _) ->
+                    HL.LetRec([(entry, pars, restOpt, bodyExpr)], HL.JsCall(HL.Var entry, [HL.Lit HL.LUndefined; HL.Const(smi 32)]))
+                | _ -> failwith "unexpected tryCompileTierFunction HL shape for obj_create"
+            environment [ "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ] (fun () ->
+                let backend = Js.Asm.Backend.current ()
+                let addr = Engine.compileIRToMachineCode backend jit invokeBody
+                let entryFn = Marshal.GetDelegateForFunctionPointer<Engine.CompiledFuncWithHeap>(addr)
+                let actual = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-tier-obj-create" entryFn
+                expectNumber "obj_create tier result" 42 actual)
+        Js.Program.resetForNavigation()
+
+        let gcCallOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+              "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+
+        // 2. Call tiering with DefineData, DefineAccessor, CopyDataProperties, ClassDefineMembers,
+        //    to_string (template literal), regex_compile, fn_apply (spread call), js_construct_apply (spread new).
+        let callSource =
+            "function sum3(a, b, c) { return a + b + c; }" +
+            "function workIntrinsics(n, keyName) {" +
+            "  class Box {" +
+            "    constructor(a, b) { this.a = a; this.b = b; }" +
+            "    get total() { return this.a + this.b; }" +
+            "    static make(a, b) { return new Box(a, b); }" +
+            "  }" +
+            "  var args = [n, n + 1];" +
+            "  var box = new Box(...args);" +
+            "  var box2 = Box.make(n + 2, n + 3);" +
+            "  var baseObj = {" +
+            "    [keyName]: box.total," +
+            "    _v: 5," +
+            "    get acc() { return this._v + box2.total; }," +
+            "    set acc(v) { this._v = v; }" +
+            "  };" +
+            "  baseObj.acc = 10;" +
+            "  var spreadObj = { ...baseObj, tail: 3 };" +
+            "  var text = `item_${n}_${spreadObj[keyName]}`;" +
+            "  var re = /^item_(\\d+)_(\\d+)$/;" +
+            "  var m = re.exec(text);" +
+            "  var spreadSum = sum3(...[n, box.total, box2.total]);" +
+            "  return (m ? m[1].length + m[2].length : 0) + spreadObj[keyName] + spreadObj.tail + baseObj.acc + spreadSum" + spine + ";" +
+            "}" +
+            "workIntrinsics(10, 'k') + workIntrinsics(20, 'k') + workIntrinsics(30, 'k')"
+        let rCall, tCall = runTieredPageScript "stack-js-tier-intrinsics-call" gcCallOpts callSource
+        expect "intrinsicsAndBuiltinsTier expected workIntrinsics call tier entry" (tCall.Contains("[tier-enter] call FuncId=2 ",StringComparison.Ordinal))
+        expectNumber "intrinsicsAndBuiltinsTier call result" (627 - 3*depth) rCall
+        Js.Program.resetForNavigation()
+
+        // 3. Backedge OSR under GC stress with intrinsics + builtins inside the hot loop.
+        let gcOsrOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","0"; "JS_HOT_BACKEDGE","1"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+              "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+        let osrSource =
+            "function add2(x, y) { return x + y; }" +
+            "function osrIntrinsics(n, keyName) {" +
+            "  class Pair { constructor(x, y) { this.x = x; this.y = y; } sum() { return this.x + this.y; } }" +
+            "  var total = 0;" +
+            "  for (var i = 1; i <= n; i++) {" +
+            "    var p = new Pair(...[i, i + 1]);" +
+            "    var obj = { [keyName]: p.sum(), get dbl() { return this[keyName] * 2; } };" +
+            "    var copy = { ...obj, bonus: 1 };" +
+            "    var tag = `k_${i}_${copy.dbl}`;" +
+            "    var hit = /^k_(\\d+)_(\\d+)$/.test(tag);" +
+            "    total = total + add2(...[copy[keyName], copy.bonus]) + (hit ? 1 : 0);" +
+            "  }" +
+            "  return total" + spine + ";" +
+            "}" +
+            "osrIntrinsics(8, 'v')"
+        // Each iter i=1..8: p.sum() = 2i+1, dbl = 4i+2, add2(2i+1, 1) + 1 = 2i+3.
+        // sum_{i=1..8} (2i + 3) = 2*36 + 24 = 96.
+        let rOsr, tOsr = runTieredPageScript "stack-js-tier-intrinsics-osr" gcOsrOpts osrSource
+        expect "intrinsicsAndBuiltinsTier expected osrIntrinsics backedge tier entry" (tOsr.Contains("[tier-enter] backedge FuncId=2 ",StringComparison.Ordinal))
+        expectNumber "intrinsicsAndBuiltinsTier backedge OSR result" (96 - depth) rOsr
+    finally
+        Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
@@ -1316,6 +1550,8 @@ let cases : (string * (int -> unit)) list =
       "js-tier-pure-child-functions",pureChildFunctionsTier
       "js-tier-localenv",localEnvCallAndOsrTier
       "js-add-slow-gc-poison",jsAddSlowGcPoison
+      "js-tier-upward-child-captures",upwardChildCapturesTier
+      "js-tier-intrinsics-builtins",intrinsicsAndBuiltinsTier
       "js-tier-async-queue",asyncQueueTier
       "js-b4-call-construct-polyic",callConstructPolyIc
       "js-b4-prop-polyic",propPolyIc
