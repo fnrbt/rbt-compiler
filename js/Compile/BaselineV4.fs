@@ -4,6 +4,7 @@ open System
 open System.Collections.Generic
 open System.Diagnostics
 open System.Runtime.InteropServices
+open System.Threading
 open Js.Asm
 open Js.Asm.Machine
 open Js.Asm.BackendInterface
@@ -451,13 +452,16 @@ type private SuspendState = {
     Kind: FuncKind
 }
 
+type PreparedTierPublish = unit -> int64
+
 type TieringOptions = {
     CallThreshold: int
     BackedgeThreshold: int
     Trace: bool
     /// The optional native cell is an execution witness, present only in trace mode.
-    CompileFunction: FuncDef -> Set<string> -> int64 option -> Result<int64, string>
-    CompileLoop: FuncDef -> Stmt -> string list -> Set<string> -> int64 option -> Result<int64, string>
+    /// Produces a main-thread publisher (writes code, registers blocks/perfmap, returns entry addr).
+    PrepareFunction: int64 -> FuncDef -> Set<string> -> int64 option -> (unit -> bool) -> Result<PreparedTierPublish, string>
+    PrepareLoop: int64 -> FuncDef -> Stmt -> string list -> Set<string> -> int64 option -> (unit -> bool) -> Result<PreparedTierPublish, string>
 }
 
 type private ThreadedEmitter = {
@@ -571,23 +575,183 @@ type private BaselineV4GcTrampolineFunc = delegate of int64 * int64 -> int64
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type private TierCompileDelegate = delegate of int -> int64
 
+/// Shared compilation lock serializing managed compiler state across the JS main thread
+/// (BaselineV4, lazy body compilation, compileIRToMachineCode) and the background page-tier thread.
+/// Lock ordering rule: never acquire `compileLock` while holding `asyncQueueLock`.
+let compileLock = obj()
+
+[<Literal>]
+let private maxAsyncPendingJobs = 64
+
+[<Literal>]
+let private compilerThreadStackSize = 16 * 1024 * 1024
+
+type private PendingTierSite = {
+    Site: int
+    Threshold: int
+    FuncId: int
+    FtIdx: int
+    LoopSite: int option
+    Trace: bool
+    AllowedGlobals: Set<string>
+    Prepare: int64 -> int64 option -> (unit -> bool) -> Result<PreparedTierPublish, string>
+    Publish: int64 -> unit
+    RejectSite: unit -> unit
+}
+
+type private AsyncTierJob = {
+    Pending: PendingTierSite
+    Generation: int64
+    HeapBase: int64
+    Witness: int64 option
+}
+
+type private CompletedTierJob = {
+    Job: AsyncTierJob
+    Outcome: Result<PreparedTierPublish, string>
+}
+
 let private tierCellAddress = Js.Runtime.FuncTable.tierSiteAddress
-let private pendingTierSites = Dictionary<int, struct ((unit -> int64) * (unit -> unit))>()
+let private asyncQueueLock = obj()
+let private pendingTierSites = Dictionary<int, PendingTierSite>()
+let private inFlightTierSites = HashSet<int>()
 let private committedTierSites = ResizeArray<struct (int * int * int64)>()
 let private tierWitnesses = ResizeArray<struct (int * int * int * int option)>()
+let private asyncPendingQueue = Queue<AsyncTierJob>()
+let private completedTierQueue = Queue<CompletedTierJob>()
+let mutable private tierGeneration = 1L
+let mutable private completedTierCount = 0
+let mutable private compilerActive = false
+let mutable private compilerThreadStarted = false
+
+let private shouldTierSync (threshold: int) (trace: bool) =
+    match Environment.GetEnvironmentVariable "JS_HOT_TIER_SYNC" with
+    | "1" | "true" | "True" | "TRUE" -> true
+    | "0" | "false" | "False" | "FALSE" -> false
+    | _ -> trace || threshold <= 20
+
+let private preInternAllowedGlobals (allowedGlobals: Set<string>) =
+    for name in allowedGlobals do
+        Js.Runtime.NameSymbols.internName (sprintf "%s is not defined" name) |> ignore
+
+let private commitPublishedTier (pending: PendingTierSite) (addr: int64) : int64 =
+    if addr = 0L then
+        pending.RejectSite ()
+        failwith "null optimized entry"
+    let oldEntry = if Option.isNone pending.LoopSite then Js.Runtime.FuncTable.lookup pending.FtIdx else 0L
+    lock asyncQueueLock (fun () ->
+        committedTierSites.Add(struct (pending.Site, pending.FtIdx, oldEntry))
+        if pending.Trace then
+            tierWitnesses.Add(struct (pending.Site, pending.FuncId, pending.FtIdx, pending.LoopSite)))
+    pending.Publish addr
+    Marshal.WriteInt64(nativeint (tierCellAddress pending.Site) + 8n, addr)
+    Marshal.WriteInt64(nativeint (tierCellAddress pending.Site), 0L)
+    if pending.Trace then
+        match pending.LoopSite with
+        | Some loop -> eprintfn "[tier-up] backedge FuncId=%d siteId=%d ftIdx=%d" pending.FuncId loop pending.FtIdx
+        | None -> eprintfn "[tier-up] call FuncId=%d ftIdx=%d" pending.FuncId pending.FtIdx
+    addr
+
+let private asyncCompilerLoop () =
+    while true do
+        let job =
+            lock asyncQueueLock (fun () ->
+                while asyncPendingQueue.Count = 0 do
+                    Monitor.Wait(asyncQueueLock) |> ignore
+                compilerActive <- true
+                asyncPendingQueue.Dequeue())
+        let outcomeOpt =
+            try
+                if Volatile.Read(&tierGeneration) <> job.Generation then
+                    None
+                else
+                    lock compileLock (fun () ->
+                        if Volatile.Read(&tierGeneration) <> job.Generation then
+                            None
+                        else
+                            Some (job.Pending.Prepare job.HeapBase job.Witness (fun () -> Volatile.Read(&tierGeneration) = job.Generation)))
+            with ex ->
+                Some (Error (ex.ToString()))
+        lock asyncQueueLock (fun () ->
+            match outcomeOpt with
+            | Some outcome when Volatile.Read(&tierGeneration) = job.Generation ->
+                completedTierQueue.Enqueue({ Job = job; Outcome = outcome })
+                Volatile.Write(&completedTierCount, completedTierQueue.Count)
+            | _ ->
+                inFlightTierSites.Remove(job.Pending.Site) |> ignore
+            compilerActive <- false
+            Monitor.PulseAll(asyncQueueLock))
+
+let private ensureCompilerThreadStarted () =
+    if not compilerThreadStarted then
+        compilerThreadStarted <- true
+        let t = Thread(ThreadStart(asyncCompilerLoop), compilerThreadStackSize)
+        t.IsBackground <- true
+        t.Name <- "js-page-tier-compiler"
+        t.Start()
+
+/// Drain any background-compiled page tiers whose generation is still current
+/// and publish them on the JS main thread.
+let drainCompletedPageTiers () =
+    if Volatile.Read(&completedTierCount) <> 0 then
+        let batch =
+            lock asyncQueueLock (fun () ->
+                let list = ResizeArray<CompletedTierJob>(completedTierQueue.Count)
+                while completedTierQueue.Count > 0 do
+                    list.Add(completedTierQueue.Dequeue())
+                Volatile.Write(&completedTierCount, 0)
+                list)
+        if batch.Count > 0 then
+            lock compileLock (fun () ->
+                for item in batch do
+                    let pending = item.Job.Pending
+                    if Volatile.Read(&tierGeneration) = item.Job.Generation then
+                        try
+                            match item.Outcome with
+                            | Error reason ->
+                                let kind = if Option.isSome pending.LoopSite then "backedge" else "call"
+                                if pending.Trace then
+                                    eprintfn "[tier-skip] %s FuncId=%d ftIdx=%d: %s" kind pending.FuncId pending.FtIdx reason
+                                pending.RejectSite ()
+                            | Ok publishCode ->
+                                let addr = publishCode ()
+                                commitPublishedTier pending addr |> ignore
+                        with ex ->
+                            eprintfn "[tier-error] site=%d: %s" pending.Site (ex.ToString())
+                            pending.RejectSite ()
+                    lock asyncQueueLock (fun () ->
+                        inFlightTierSites.Remove(pending.Site) |> ignore))
+
+let hasPendingAsyncPageTiers () =
+    lock asyncQueueLock (fun () ->
+        asyncPendingQueue.Count > 0 || inFlightTierSites.Count > 0 || completedTierQueue.Count > 0 || compilerActive)
+
+let waitForIdlePageTierCompilerForTesting (timeoutMs: int) : bool =
+    let deadline = Stopwatch.GetTimestamp() + int64 timeoutMs * Stopwatch.Frequency / 1000L
+    lock asyncQueueLock (fun () ->
+        let mutable ok = true
+        while ok && (asyncPendingQueue.Count > 0 || compilerActive) do
+            let remainingTicks = deadline - Stopwatch.GetTimestamp()
+            if remainingTicks <= 0L then
+                ok <- false
+            else
+                let remainingMs = max 1 (int (remainingTicks * 1000L / Stopwatch.Frequency))
+                Monitor.Wait(asyncQueueLock, remainingMs) |> ignore
+        asyncPendingQueue.Count = 0 && not compilerActive)
 
 /// Only the generated optimized entry can mark the spent countdown -1. Thus
 /// compilation/publication without a native transfer cannot produce this line.
 let reportEnteredPageTiers () =
-    for i = tierWitnesses.Count - 1 downto 0 do
-        let struct (site, id, ftIdx, loopSite) = tierWitnesses.[i]
-        if Marshal.ReadInt64(nativeint (tierCellAddress site)) = -1L then
-            match loopSite with
-            | Some loop -> eprintfn "[tier-enter] backedge FuncId=%d siteId=%d ftIdx=%d" id loop ftIdx
-            | None -> eprintfn "[tier-enter] call FuncId=%d ftIdx=%d" id ftIdx
-            tierWitnesses.RemoveAt i
+    lock asyncQueueLock (fun () ->
+        for i = tierWitnesses.Count - 1 downto 0 do
+            let struct (site, id, ftIdx, loopSite) = tierWitnesses.[i]
+            if Marshal.ReadInt64(nativeint (tierCellAddress site)) = -1L then
+                match loopSite with
+                | Some loop -> eprintfn "[tier-enter] backedge FuncId=%d siteId=%d ftIdx=%d" id loop ftIdx
+                | None -> eprintfn "[tier-enter] call FuncId=%d ftIdx=%d" id ftIdx
+                tierWitnesses.RemoveAt i)
 
-let private registerTierSite threshold funcId ftIdx loopSite (baselineAddrOpt: int64 option) trace compile publish =
+let private registerTierSite threshold funcId ftIdx loopSite (baselineAddrOpt: int64 option) trace allowedGlobals prepare publish =
     // Even threshold 1 starts the function's first invocation in its B4 body.
     // A call probe counts *prior* entries; an OSR probe counts taken backedges.
     let remaining = int64 threshold + (if Option.isNone loopSite then 1L else 0L)
@@ -597,60 +761,104 @@ let private registerTierSite threshold funcId ftIdx loopSite (baselineAddrOpt: i
         match baselineAddrOpt with
         | Some baselineAddr -> Js.Runtime.FuncTable.patch ftIdx baselineAddr
         | None -> ()
-    let compileSite () =
-        let kind = if Option.isSome loopSite then "backedge" else "call"
-        match compile (if trace then Some (tierCellAddress site) else None) with
-        | Error reason ->
-            if trace then eprintfn "[tier-skip] %s FuncId=%d ftIdx=%d: %s" kind funcId ftIdx reason
-            rejectSite ()
-            0L
-        | Ok addr ->
-            if addr = 0L then
-                rejectSite ()
-                failwith "null optimized entry"
-            let oldEntry = if Option.isNone loopSite then Js.Runtime.FuncTable.lookup ftIdx else 0L
-            committedTierSites.Add(struct (site, ftIdx, oldEntry))
-            publish addr
-            Marshal.WriteInt64(nativeint (tierCellAddress site) + 8n, addr)
-            if trace then
-                tierWitnesses.Add(struct (site, funcId, ftIdx, loopSite))
-                match loopSite with
-                | Some loop -> eprintfn "[tier-up] backedge FuncId=%d siteId=%d ftIdx=%d" funcId loop ftIdx
-                | None -> eprintfn "[tier-up] call FuncId=%d ftIdx=%d" funcId ftIdx
-            addr
-    pendingTierSites.Add(site, struct (compileSite, rejectSite))
+    let entry = {
+        Site = site
+        Threshold = threshold
+        FuncId = funcId
+        FtIdx = ftIdx
+        LoopSite = loopSite
+        Trace = trace
+        AllowedGlobals = allowedGlobals
+        Prepare = prepare
+        Publish = publish
+        RejectSite = rejectSite
+    }
+    lock asyncQueueLock (fun () -> pendingTierSites.Add(site, entry))
     site
 
 /// A world checkpoint rewinds heap literals and the shape tables, not machine
 /// code. Revert published entries and disarm embedded sites before that rewind.
 /// The old B4 body may still be reachable from another document checkpoint.
 let invalidatePageTiers () =
-    for site in pendingTierSites.Keys do
-        Marshal.WriteInt64(nativeint (tierCellAddress site), 0L)
-    pendingTierSites.Clear()
-    for struct (site, ftIdx, oldEntry) in committedTierSites do
-        Marshal.WriteInt64(nativeint (tierCellAddress site), 0L)
-        Marshal.WriteInt64(nativeint (tierCellAddress site) + 8n, 0L)
-        if oldEntry <> 0L then Js.Runtime.FuncTable.patch ftIdx oldEntry
-    committedTierSites.Clear()
-    tierWitnesses.Clear()
+    Interlocked.Increment(&tierGeneration) |> ignore
+    lock compileLock (fun () ->
+        lock asyncQueueLock (fun () ->
+            for KeyValue(site, _) in pendingTierSites do
+                Marshal.WriteInt64(nativeint (tierCellAddress site), 0L)
+            pendingTierSites.Clear()
+            for site in inFlightTierSites do
+                Marshal.WriteInt64(nativeint (tierCellAddress site), 0L)
+                Marshal.WriteInt64(nativeint (tierCellAddress site) + 8n, 0L)
+            inFlightTierSites.Clear()
+            asyncPendingQueue.Clear()
+            completedTierQueue.Clear()
+            Volatile.Write(&completedTierCount, 0)
+            for struct (site, ftIdx, oldEntry) in committedTierSites do
+                Marshal.WriteInt64(nativeint (tierCellAddress site), 0L)
+                Marshal.WriteInt64(nativeint (tierCellAddress site) + 8n, 0L)
+                if oldEntry <> 0L then Js.Runtime.FuncTable.patch ftIdx oldEntry
+            committedTierSites.Clear()
+            tierWitnesses.Clear()))
 
 let private tierCompileDelegate = TierCompileDelegate(fun site ->
-    match pendingTierSites.TryGetValue site with
-    | false, _ -> 0L
-    | true, struct (compile, rejectSite) ->
-        pendingTierSites.Remove site |> ignore
+    drainCompletedPageTiers ()
+    let pendingOpt, gen =
+        lock asyncQueueLock (fun () ->
+            let g = Volatile.Read(&tierGeneration)
+            match pendingTierSites.TryGetValue site with
+            | false, _ -> None, g
+            | true, entry ->
+                pendingTierSites.Remove site |> ignore
+                Some entry, g)
+    match pendingOpt with
+    | None -> 0L
+    | Some pending ->
         let allocSlot = int Js.Runtime.Context.ContextOffsets.AllocPtr
         try
             let heap = Js.Runtime.Heap.get()
             heap.SyncWithNativeYoungState(
                 Js.Runtime.Context.readCtx (int Js.Runtime.Context.ContextOffsets.YoungFromBase),
                 Js.Runtime.Context.readCtx allocSlot)
-            try compile ()
+            try
+                let heapBase = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.HeapBase)
+                let witness = if pending.Trace then Some (tierCellAddress site) else None
+                if shouldTierSync pending.Threshold pending.Trace then
+                    let kind = if Option.isSome pending.LoopSite then "backedge" else "call"
+                    match pending.Prepare heapBase witness (fun () -> Volatile.Read(&tierGeneration) = gen) with
+                    | Error reason ->
+                        if pending.Trace then eprintfn "[tier-skip] %s FuncId=%d ftIdx=%d: %s" kind pending.FuncId pending.FtIdx reason
+                        pending.RejectSite ()
+                        0L
+                    | Ok publishCode ->
+                        lock compileLock (fun () ->
+                            if Volatile.Read(&tierGeneration) <> gen then 0L
+                            else
+                                let addr = publishCode ()
+                                commitPublishedTier pending addr)
+                else
+                    preInternAllowedGlobals pending.AllowedGlobals
+                    let enqueued =
+                        lock asyncQueueLock (fun () ->
+                            if Volatile.Read(&tierGeneration) <> gen || asyncPendingQueue.Count >= maxAsyncPendingJobs then
+                                false
+                            else
+                                // -2L marks an in-flight async compile; both call and backedge probes branch past <= 0.
+                                Marshal.WriteInt64(nativeint (tierCellAddress site), -2L)
+                                inFlightTierSites.Add(site) |> ignore
+                                asyncPendingQueue.Enqueue({ Pending = pending; Generation = gen; HeapBase = heapBase; Witness = witness })
+                                ensureCompilerThreadStarted ()
+                                Monitor.PulseAll(asyncQueueLock)
+                                true)
+                    if not enqueued then
+                        if pending.Trace then
+                            let kind = if Option.isSome pending.LoopSite then "backedge" else "call"
+                            eprintfn "[tier-skip] %s FuncId=%d ftIdx=%d: async queue full" kind pending.FuncId pending.FtIdx
+                        pending.RejectSite ()
+                    0L
             finally Js.Runtime.Context.writeCtx allocSlot (heap.FreePtr())
         with ex ->
             eprintfn "[tier-error] site=%d: %s" site (ex.ToString())
-            rejectSite ()
+            pending.RejectSite ()
             0L)
 
 let private tierCompileHandle = System.Runtime.InteropServices.GCHandle.Alloc(tierCompileDelegate)
@@ -1954,71 +2162,69 @@ let invalidateAllICSlots () =
 
 let resetProcessLocalCachesForTesting () =
     // FuncTable.reset has already cleared all code addresses and tier cells.
-    pendingTierSites.Clear()
-    committedTierSites.Clear()
-    tierWitnesses.Clear()
-    pendingLazyFunctions.Clear()
-    builtinAddrCache.Clear()
-    binaryWordAddrCache.Clear()
-    unaryWordAddrCache.Clear()
-    nullaryWordAddrCache.Clear()
-    multiArgWordAddrCache.Clear()
-    binaryCachedWordAddrCache.Clear()
-    unaryCachedWordAddrCache.Clear()
-    typeofCompareWordAddrCache.Clear()
-    stackCacheWordAddrCache.Clear()
-    rootDispTableCache.Clear()
     invalidateAllICSlots ()
-    symbolNameByIndex.Clear()
-    allNamedICSlots.Clear()
-    wordPushGlobalThisAddr <- 0L
-    wordLoadEnvSlotAddr <- 0L
-    wordDropAddr <- 0L
-    wordDropPushUndefinedAddr <- 0L
-    wordBuiltinCall1RaxAddr <- 0L
-    wordBuiltinCall3RdiRsiRdxAddr <- 0L
-    wordUnsupportedAddr <- 0L
-    wordHeapIsFalsyAddr <- 0L
-    wordSemanticReadAddr <- 0L
-    wordSemanticWriteAddr <- 0L
-    wordSemanticWriteICAddr <- 0L
-    wordSemanticNamedReadICAddr <- 0L
-    wordSemanticNamedWriteICAddr <- 0L
-    wordSemanticWriteStrictAddr <- 0L
-    wordSemanticWriteICStrictAddr <- 0L
-    wordSemanticNamedWriteICStrictAddr <- 0L
-    wordMethodNamedReadICAddr <- 0L
-    wordMethodValueReadAddr <- 0L
-    wordGlobalBindingReadICAddr <- 0L
-    wordGlobalBindingTypeofReadICAddr <- 0L
-    wordGlobalVarDeclareAddr <- 0L
-    wordSemanticGlobalNamedWriteICAddr <- 0L
-    Array.Clear(wordGlobalDeclarationAddrs, 0, wordGlobalDeclarationAddrs.Length)
-    wordGlobalLexicalInitAddr <- 0L
-    wordGlobalBindingDeleteAddr <- 0L
-    wordSemanticCallAddr <- 0L
-    wordCallFromStackAddr <- 0L
-    wordCallNoThisFromStackAddr <- 0L
-    wordConstructNoThisFromStackAddr <- 0L
-    wordSemanticObjectAddr <- 0L
-    wordSemanticArrayAddr <- 0L
-    wordArrayFromStackAddr <- 0L
-    wordObjectLiteralStaticAddr <- 0L
-    wordSemanticObjectSetAddr <- 0L
-    wordSemanticArrayPushAddr <- 0L
-    wordFunctionObjectAddr <- 0L
-    wordSemanticThrowAddr <- 0L
-    wordForInKeysAddr <- 0L
-    wordPropertyDeleteKeyAddr <- 0L
-    wordDeleteByValueKeyAddr <- 0L
-    wordAddAddr <- 0L
-    wordTypeofAddr <- 0L
-    wordPushNumberAddr <- 0L
-    wordForceMinorGcAddr <- 0L
-    wordCollectForInlineAllocationAddr <- 0L
-    wordCollectForProgramAllocationAddr <- 0L
-    wordRestoreSuspendFrameAddr <- 0L
-    wordObjectGetOwnPropertyDescriptorAddr <- 0L
+    lock compileLock (fun () ->
+        pendingLazyFunctions.Clear()
+        builtinAddrCache.Clear()
+        binaryWordAddrCache.Clear()
+        unaryWordAddrCache.Clear()
+        nullaryWordAddrCache.Clear()
+        multiArgWordAddrCache.Clear()
+        binaryCachedWordAddrCache.Clear()
+        unaryCachedWordAddrCache.Clear()
+        typeofCompareWordAddrCache.Clear()
+        stackCacheWordAddrCache.Clear()
+        rootDispTableCache.Clear()
+        symbolNameByIndex.Clear()
+        allNamedICSlots.Clear()
+        wordPushGlobalThisAddr <- 0L
+        wordLoadEnvSlotAddr <- 0L
+        wordDropAddr <- 0L
+        wordDropPushUndefinedAddr <- 0L
+        wordBuiltinCall1RaxAddr <- 0L
+        wordBuiltinCall3RdiRsiRdxAddr <- 0L
+        wordUnsupportedAddr <- 0L
+        wordHeapIsFalsyAddr <- 0L
+        wordSemanticReadAddr <- 0L
+        wordSemanticWriteAddr <- 0L
+        wordSemanticWriteICAddr <- 0L
+        wordSemanticNamedReadICAddr <- 0L
+        wordSemanticNamedWriteICAddr <- 0L
+        wordSemanticWriteStrictAddr <- 0L
+        wordSemanticWriteICStrictAddr <- 0L
+        wordSemanticNamedWriteICStrictAddr <- 0L
+        wordMethodNamedReadICAddr <- 0L
+        wordMethodValueReadAddr <- 0L
+        wordGlobalBindingReadICAddr <- 0L
+        wordGlobalBindingTypeofReadICAddr <- 0L
+        wordGlobalVarDeclareAddr <- 0L
+        wordSemanticGlobalNamedWriteICAddr <- 0L
+        Array.Clear(wordGlobalDeclarationAddrs, 0, wordGlobalDeclarationAddrs.Length)
+        wordGlobalLexicalInitAddr <- 0L
+        wordGlobalBindingDeleteAddr <- 0L
+        wordSemanticCallAddr <- 0L
+        wordCallFromStackAddr <- 0L
+        wordCallNoThisFromStackAddr <- 0L
+        wordConstructNoThisFromStackAddr <- 0L
+        wordSemanticObjectAddr <- 0L
+        wordSemanticArrayAddr <- 0L
+        wordArrayFromStackAddr <- 0L
+        wordObjectLiteralStaticAddr <- 0L
+        wordSemanticObjectSetAddr <- 0L
+        wordSemanticArrayPushAddr <- 0L
+        wordFunctionObjectAddr <- 0L
+        wordSemanticThrowAddr <- 0L
+        wordForInKeysAddr <- 0L
+        wordPropertyDeleteKeyAddr <- 0L
+        wordDeleteByValueKeyAddr <- 0L
+        wordAddAddr <- 0L
+        wordTypeofAddr <- 0L
+        wordPushNumberAddr <- 0L
+        wordForceMinorGcAddr <- 0L
+        wordCollectForInlineAllocationAddr <- 0L
+        wordCollectForProgramAllocationAddr <- 0L
+        wordRestoreSuspendFrameAddr <- 0L
+        wordObjectGetOwnPropertyDescriptorAddr <- 0L)
 
 let private getBuiltinAddr (name: string) =
     match builtinAddrCache.TryGetValue name with
@@ -8962,8 +9168,8 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
                     false
             if eligible then
                 let site =
-                    registerTierSite options.BackedgeThreshold fn.FuncId ftIdx (Some siteId) None options.Trace
-                        (options.CompileLoop fn loop names allowedGlobals) ignore
+                    registerTierSite options.BackedgeThreshold fn.FuncId ftIdx (Some siteId) None options.Trace allowedGlobals
+                        (fun heapBase witness checkGen -> options.PrepareLoop heapBase fn loop names allowedGlobals witness checkGen) ignore
                 let buf = emitter.Buffer
                 emitFlushStackCache emitter
                 emitValueStackAtBaseCheck buf
@@ -9864,8 +10070,8 @@ and private compileFunctionBodyIntoSlot
             let allowedGlobals = allowedGlobalsForLayout layout
             if Js.Compile.JsIRToHL.isTierFunctionEligible allowedGlobals fn then
                 let site =
-                    registerTierSite tier.CallThreshold fn.FuncId funcIdx None (Some addr) tier.Trace
-                        (tier.CompileFunction fn allowedGlobals)
+                    registerTierSite tier.CallThreshold fn.FuncId funcIdx None (Some addr) tier.Trace allowedGlobals
+                        (fun heapBase witness checkGen -> tier.PrepareFunction heapBase fn allowedGlobals witness checkGen)
                         (Js.Runtime.FuncTable.patch funcIdx)
                 compileTierEntryStub jit site addr
             else
@@ -11236,7 +11442,7 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
         emitDropInline emitter
 }
 
-let compileProgramWithOptions
+let private compileProgramWithOptionsLocked
     (jit: JitCompiler)
     (options: CompileOptions)
     (program: Program)
@@ -11453,6 +11659,14 @@ let compileProgramWithOptions
         Positions = List.ofSeq emitter.Positions
     }
 
+let compileProgramWithOptions
+    (jit: JitCompiler)
+    (options: CompileOptions)
+    (program: Program)
+    : CompileResult =
+    lock compileLock (fun () ->
+        compileProgramWithOptionsLocked jit options program)
+
 type BaselineV4LazyCompileMetrics = {
     Count: int64
     Ticks: int64
@@ -11476,69 +11690,71 @@ let lazyCompileTicksToMs ticks =
 
 let private baselineV4LazyCompile (ftIdx: int32) =
     let idx = int ftIdx
+    drainCompletedPageTiers ()
     try
-        match pendingLazyFunctions.TryGetValue idx with
-        | false, _ -> ()
-        | true, pending ->
-            Js.Runtime.Heap.syncWithJitAllocPtr
-                (Js.Runtime.Context.readCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr))
-            let shapeCountBefore =
-                Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
-            let shapeTransitionBefore =
-                Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
-            let startShapeCounter =
-                pending.LazyShapeRegistry
-                |> Option.map (fun registry ->
-                    let currentShapeCount =
-                        Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
-                    registry.SyncCounter(currentShapeCount)
-                    registry.NextCounter)
+        lock compileLock (fun () ->
+            match pendingLazyFunctions.TryGetValue idx with
+            | false, _ -> ()
+            | true, pending ->
+                Js.Runtime.Heap.syncWithJitAllocPtr
+                    (Js.Runtime.Context.readCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr))
+                let shapeCountBefore =
+                    Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+                let shapeTransitionBefore =
+                    Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
+                let startShapeCounter =
+                    pending.LazyShapeRegistry
+                    |> Option.map (fun registry ->
+                        let currentShapeCount =
+                            Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+                        registry.SyncCounter(currentShapeCount)
+                        registry.NextCounter)
 
-            let childLazyStubs = ResizeArray<string * int>()
-            let sw = Stopwatch.StartNew()
-            let detail = if profileLazyBodies then Some { Prepared = 0L; Emitted = 0L; CodeBytes = 0 } else None
-            let started = if profileLazyBodies then Stopwatch.GetTimestamp() else 0L
-            compileFunctionBodyIntoSlot
-                pending.LazyJit
-                None
-                detail
-                pending.LazyShapeRegistry
-                pending.LazySyncShapeTable
-                (Some childLazyStubs)
-                pending.LazyDeferFunctionBodies
-                idx
-                pending.Fn
-                pending.LazyLayout
-                false
-            |> runEmitTask
-            let published = if profileLazyBodies then Stopwatch.GetTimestamp() else 0L
+                let childLazyStubs = ResizeArray<string * int>()
+                let sw = Stopwatch.StartNew()
+                let detail = if profileLazyBodies then Some { Prepared = 0L; Emitted = 0L; CodeBytes = 0 } else None
+                let started = if profileLazyBodies then Stopwatch.GetTimestamp() else 0L
+                compileFunctionBodyIntoSlot
+                    pending.LazyJit
+                    None
+                    detail
+                    pending.LazyShapeRegistry
+                    pending.LazySyncShapeTable
+                    (Some childLazyStubs)
+                    pending.LazyDeferFunctionBodies
+                    idx
+                    pending.Fn
+                    pending.LazyLayout
+                    false
+                |> runEmitTask
+                let published = if profileLazyBodies then Stopwatch.GetTimestamp() else 0L
 
-            match pending.LazyShapeRegistry, pending.LazySyncShapeTable, startShapeCounter with
-            | Some registry, Some sync, Some start when registry.NextCounter <> start -> sync registry
-            | _ -> ()
-            let shapeCountAfter =
-                Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
-            let shapeTransitionAfter =
-                Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
-            let stubs = if profileLazyBodies then Stopwatch.GetTimestamp() else 0L
-            installLazyStubsImpl pending.LazyJit childLazyStubs
-            pendingLazyFunctions.Remove idx |> ignore
-            let activationCounterAddr = Js.Runtime.FuncTable.activationCountAddress()
-            Marshal.WriteInt64(activationCounterAddr, Marshal.ReadInt64(activationCounterAddr) + 1L)
-            let newAllocPtr = Js.Runtime.Heap.get().FreePtr()
-            Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) newAllocPtr
-            forceMinorGcInLazyCallbackForTesting ()
-            System.Threading.Interlocked.Increment(&baselineV4LazyCompileCount) |> ignore
-            System.Threading.Interlocked.Add(&baselineV4LazyCompileTicks, sw.ElapsedTicks) |> ignore
-            System.Threading.Interlocked.Add(&baselineV4LazyShapeCountDelta, shapeCountAfter - shapeCountBefore) |> ignore
-            System.Threading.Interlocked.Add(&baselineV4LazyShapeTransitionDelta, shapeTransitionAfter - shapeTransitionBefore) |> ignore
-            match detail with
-            | Some p ->
-                let finished = Stopwatch.GetTimestamp()
-                eprintfn "[lazy-body] at=%d ft=%d span=%d bytes=%d children=%d prepare=%d emit=%d publish=%d sync=%d installAndFinish=%d"
-                    started idx (pending.Fn.SourceEnd - pending.Fn.SourceStart) p.CodeBytes childLazyStubs.Count
-                    (p.Prepared - started) (p.Emitted - p.Prepared) (published - p.Emitted) (stubs - published) (finished - stubs)
-            | None -> ()
+                match pending.LazyShapeRegistry, pending.LazySyncShapeTable, startShapeCounter with
+                | Some registry, Some sync, Some start when registry.NextCounter <> start -> sync registry
+                | _ -> ()
+                let shapeCountAfter =
+                    Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+                let shapeTransitionAfter =
+                    Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
+                let stubs = if profileLazyBodies then Stopwatch.GetTimestamp() else 0L
+                installLazyStubsImpl pending.LazyJit childLazyStubs
+                pendingLazyFunctions.Remove idx |> ignore
+                let activationCounterAddr = Js.Runtime.FuncTable.activationCountAddress()
+                Marshal.WriteInt64(activationCounterAddr, Marshal.ReadInt64(activationCounterAddr) + 1L)
+                let newAllocPtr = Js.Runtime.Heap.get().FreePtr()
+                Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) newAllocPtr
+                forceMinorGcInLazyCallbackForTesting ()
+                System.Threading.Interlocked.Increment(&baselineV4LazyCompileCount) |> ignore
+                System.Threading.Interlocked.Add(&baselineV4LazyCompileTicks, sw.ElapsedTicks) |> ignore
+                System.Threading.Interlocked.Add(&baselineV4LazyShapeCountDelta, shapeCountAfter - shapeCountBefore) |> ignore
+                System.Threading.Interlocked.Add(&baselineV4LazyShapeTransitionDelta, shapeTransitionAfter - shapeTransitionBefore) |> ignore
+                match detail with
+                | Some p ->
+                    let finished = Stopwatch.GetTimestamp()
+                    eprintfn "[lazy-body] at=%d ft=%d span=%d bytes=%d children=%d prepare=%d emit=%d publish=%d sync=%d installAndFinish=%d"
+                        started idx (pending.Fn.SourceEnd - pending.Fn.SourceStart) p.CodeBytes childLazyStubs.Count
+                        (p.Prepared - started) (p.Emitted - p.Prepared) (published - p.Emitted) (stubs - published) (finished - stubs)
+                | None -> ())
     with ex ->
         eprintfn "[baseline-v4-lazy] fatal ftIdx=%d: %s" idx (ex.ToString())
         System.Environment.FailFast(sprintf "BaselineV4 lazy compile failed for ftIdx=%d" idx, ex)

@@ -422,6 +422,82 @@ let private prefilterSkipsNonTierable _depth =
     finally
         Js.Program.resetForNavigation()
 
+let private asyncQueueTier depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let spine = String.replicate depth "-1"
+    let oldPasses = Js.IR.Linearity.packProgramPasses
+    let mutable observedThreadName = ""
+    let observer : Js.IR.Linearity.ProgramPass =
+        { Name = "js-async-tier-thread"
+          Run = fun p ->
+            observedThreadName <- System.Threading.Thread.CurrentThread.Name
+            p }
+    try
+        Js.IR.Linearity.packProgramPasses <- oldPasses @ [observer]
+
+        // 1. Explicit async mode with trace: call #2 enqueues without blocking;
+        //    after background compile completes + drains, call #3 enters tier.
+        let asyncTraceOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_TIER_SYNC","0"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+        environment asyncTraceOpts (fun () ->
+            let e1 = Engine.compilePageScript jit ("function worker(x){return x"+spine+";}worker(10)+worker(20)")
+            let r1 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-tier-async-1" e1
+            expectNumber "asyncQueueTier pre-drain result" (30-2*depth) r1
+            expect "asyncQueueTier must not enter tier before drain" (captureTierTrace () = "")
+            expect "async compiler thread timed out (part 1)" (B4.waitForIdlePageTierCompilerForTesting 5000)
+            expect "async tier did not compile on compilerThread" (observedThreadName = "js-page-tier-compiler")
+            B4.drainCompletedPageTiers ()
+            let e2 = Engine.compilePageScript jit "worker(30)"
+            let r2 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-tier-async-2" e2
+            let trace2 = captureTierTrace ()
+            expect "asyncQueueTier expected call tier entry after drain" (trace2.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
+            expectNumber "asyncQueueTier post-drain result" (30-depth) r2)
+        Js.Program.resetForNavigation()
+
+        // 2. Opt-in threshold (> 20) defaults to async without JS_HOT_TIER_SYNC.
+        observedThreadName <- ""
+        let optInOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_CALL","25"; "JS_HOT_BACKEDGE","0"
+              "JS_BASELINE_V4_DEFER_BODIES","0" ]
+        environment optInOpts (fun () ->
+            let e1 = Engine.compilePageScript jit "function hotFn(x){return x+1;}var s=0;for(var i=0;i<26;i++){s=s+hotFn(i);}s"
+            let r1 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-tier-async-optin-1" e1
+            expectNumber "asyncQueueTier opt-in sum" 351 r1
+            expect "async compiler thread timed out (part 2)" (B4.waitForIdlePageTierCompilerForTesting 5000)
+            expect "opt-in tier (>20) did not compile asynchronously on compilerThread" (observedThreadName = "js-page-tier-compiler")
+            B4.drainCompletedPageTiers ()
+            let e2 = Engine.compilePageScript jit "hotFn(41)"
+            let r2 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-tier-async-optin-2" e2
+            expectNumber "asyncQueueTier opt-in post-drain call" 42 r2)
+        Js.Program.resetForNavigation()
+
+        // 3. Generation invalidation across resetForNavigation discards stale async jobs cleanly.
+        environment asyncTraceOpts (fun () ->
+            let stale =
+                Engine.compilePageScript jit
+                    ("function staleA(x){return x"+spine+";}function staleB(x){return x+2;}staleA(1)+staleA(2)+staleB(3)+staleB(4)")
+            let rStale = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-tier-async-stale" stale
+            expectNumber "asyncQueueTier stale script result" (14-2*depth) rStale
+            Js.Program.resetForNavigation()
+            expect "async compiler thread timed out (part 3)" (B4.waitForIdlePageTierCompilerForTesting 5000)
+            B4.drainCompletedPageTiers ()
+            expect "stale async tier witnesses survived navigation reset" (captureTierTrace () = "")
+
+            let fresh1 = Engine.compilePageScript jit "function freshFn(x){return x+5;}freshFn(1)+freshFn(2)"
+            let rFresh1 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-tier-async-fresh-1" fresh1
+            expectNumber "asyncQueueTier fresh nav pre-drain" 13 rFresh1
+            expect "async compiler thread timed out (part 4)" (B4.waitForIdlePageTierCompilerForTesting 5000)
+            B4.drainCompletedPageTiers ()
+            let fresh2 = Engine.compilePageScript jit "freshFn(3)"
+            let rFresh2 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-tier-async-fresh-2" fresh2
+            let freshTrace = captureTierTrace ()
+            expect "fresh navigation expected call tier entry" (freshTrace.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
+            expectNumber "asyncQueueTier fresh nav post-drain" 8 rFresh2)
+    finally
+        Js.IR.Linearity.packProgramPasses <- oldPasses
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
@@ -431,4 +507,5 @@ let cases : (string * (int -> unit)) list =
       "js-tier-for-of",forOfTier; "js-tier-allowed-globals",allowedGlobalsTier
       "js-tier-global-lexical-invalidation",globalLexicalInvalidation
       "js-tier-prefilter-skip",prefilterSkipsNonTierable
+      "js-tier-async-queue",asyncQueueTier
       "js-hl-receiver-dags",receiverDags; "js-ir-dump",shapeDump; "js-hl-with",withChain; "js-hl-ic-seed",icSeed; "js-compiler-thread",compilerThread ]

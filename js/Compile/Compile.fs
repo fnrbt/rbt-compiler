@@ -929,6 +929,16 @@ let private configureJsLowering jit =
     Js.IR.CpsEmit.allocPermanentString <- allocInternedStringLiteral
     Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
 
+let private configureJsLoweringForPageTier (heapBase: int64) =
+    LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
+    LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
+    LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+    LowerToLowIR.funcTableSetMeta <- Js.Compile.JsIR.setFunctionMeta
+    LowerToLowIR.heapBaseAddr <- heapBase
+    LowerToLowIR.allocPermanentString <- allocInternedStringLiteral
+    Js.IR.CpsEmit.allocPermanentString <- allocInternedStringLiteral
+    Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
+
 let compileIRToMachineCodeWithOptimizationContractAndConvention
     (optimizationContract: ProgramOptimizationContract)
     (backend: IBackend)
@@ -936,56 +946,57 @@ let compileIRToMachineCodeWithOptimizationContractAndConvention
     (jsCallConvention: bool)
     (ir: HL.Expr)
     : nativeint =
-    configureJsLowering jit
-    let sw = System.Diagnostics.Stopwatch.StartNew()
-    let (code, sites, labelOffsets, t1, t2, t3) =
-        compileIRToCode optimizationContract backend jsCallConvention ir sw
-    match System.Environment.GetEnvironmentVariable("JS_DUMP_IR_CODE_PREFIX") with
-    | null | "" -> ()
-    | prefix ->
-        try
-            System.IO.File.WriteAllBytes(prefix + ".bin", code)
-            let lines =
-                labelOffsets
-                |> Map.toList
-                |> List.sortBy snd
-                |> List.map (fun (name, off) -> sprintf "%08X %s" off name)
-            System.IO.File.WriteAllLines(prefix + ".labels", lines)
-        with ex ->
-            eprintfn "[dump-ir-code] failed: %s" ex.Message
-    let t4 = sw.ElapsedMilliseconds
-    if t4 > 500L || System.Environment.GetEnvironmentVariable("JS_COMPILE_IR_TIMING") = "1" then
-        eprintfn
-            "[compile-ir] timing: cps=%dms linearity=%dms lower=%dms codegen=%dms total=%dms code=%d labels=%d codeHash=%s maskedHash=%s"
-            t1
-            (t2 - t1)
-            (t3 - t2)
-            (t4 - t3)
-            t4
-            code.Length
-            labelOffsets.Count
-            (BitConverter.ToString(SHA256.HashData(code)).Replace("-", "").Substring(0, 16))
-            (BitConverter.ToString(stableCodeHash code sites).Replace("-", "").Substring(0, 16))
-    compileCount <- compileCount + 1
-    timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
-    timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
-    timeTotal <- timeTotal + t4
-    let codeBase = writeCodeWithSites jit code sites
-    registerCodeBlock (int64 codeBase) code.Length labelOffsets
-    // JS_PERFMAP=1: runtime thunks compiled after start-up (the DOM bridge's
-    // QuoteLang installers) get symbols too, on disk as soon as they exist, so a
-    // fault inside one can be named (tools/gc-trap.sh).
-    if System.Environment.GetEnvironmentVariable("JS_PERFMAP") = "1" then
-        registerExternalPerfMapCodeBlock (int64 codeBase) code.Length labelOffsets
-        Js.Runtime.BuiltinRegistry.extraPerfMapSymbols <- perfMapSymbols
-        Js.Runtime.BuiltinRegistry.dumpPerfMap()
-    for KeyValue(funcName, ftIdx) in LowerToLowIR.getLinearityFuncTableIndices() do
-        match Map.tryFind funcName labelOffsets with
-        | Some byteOffset ->
-            Js.Runtime.FuncTable.patch ftIdx (int64 codeBase + int64 byteOffset)
-        | None ->
-            eprintfn "WARNING: Linearity funcTable entry '%s' (idx=%d) not found in compileIRToMachineCode labels" funcName ftIdx
-    codeBase
+    lock Js.Compile.BaselineV4.compileLock (fun () ->
+        configureJsLowering jit
+        let sw = System.Diagnostics.Stopwatch.StartNew()
+        let (code, sites, labelOffsets, t1, t2, t3) =
+            compileIRToCode optimizationContract backend jsCallConvention ir sw
+        match System.Environment.GetEnvironmentVariable("JS_DUMP_IR_CODE_PREFIX") with
+        | null | "" -> ()
+        | prefix ->
+            try
+                System.IO.File.WriteAllBytes(prefix + ".bin", code)
+                let lines =
+                    labelOffsets
+                    |> Map.toList
+                    |> List.sortBy snd
+                    |> List.map (fun (name, off) -> sprintf "%08X %s" off name)
+                System.IO.File.WriteAllLines(prefix + ".labels", lines)
+            with ex ->
+                eprintfn "[dump-ir-code] failed: %s" ex.Message
+        let t4 = sw.ElapsedMilliseconds
+        if t4 > 500L || System.Environment.GetEnvironmentVariable("JS_COMPILE_IR_TIMING") = "1" then
+            eprintfn
+                "[compile-ir] timing: cps=%dms linearity=%dms lower=%dms codegen=%dms total=%dms code=%d labels=%d codeHash=%s maskedHash=%s"
+                t1
+                (t2 - t1)
+                (t3 - t2)
+                (t4 - t3)
+                t4
+                code.Length
+                labelOffsets.Count
+                (BitConverter.ToString(SHA256.HashData(code)).Replace("-", "").Substring(0, 16))
+                (BitConverter.ToString(stableCodeHash code sites).Replace("-", "").Substring(0, 16))
+        compileCount <- compileCount + 1
+        timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
+        timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
+        timeTotal <- timeTotal + t4
+        let codeBase = writeCodeWithSites jit code sites
+        registerCodeBlock (int64 codeBase) code.Length labelOffsets
+        // JS_PERFMAP=1: runtime thunks compiled after start-up (the DOM bridge's
+        // QuoteLang installers) get symbols too, on disk as soon as they exist, so a
+        // fault inside one can be named (tools/gc-trap.sh).
+        if System.Environment.GetEnvironmentVariable("JS_PERFMAP") = "1" then
+            registerExternalPerfMapCodeBlock (int64 codeBase) code.Length labelOffsets
+            Js.Runtime.BuiltinRegistry.extraPerfMapSymbols <- perfMapSymbols
+            Js.Runtime.BuiltinRegistry.dumpPerfMap()
+        for KeyValue(funcName, ftIdx) in LowerToLowIR.getLinearityFuncTableIndices() do
+            match Map.tryFind funcName labelOffsets with
+            | Some byteOffset ->
+                Js.Runtime.FuncTable.patch ftIdx (int64 codeBase + int64 byteOffset)
+            | None ->
+                eprintfn "WARNING: Linearity funcTable entry '%s' (idx=%d) not found in compileIRToMachineCode labels" funcName ftIdx
+        codeBase)
 
 let compileIRToMachineCodeWithOptimizationContract
     (optimizationContract: ProgramOptimizationContract)
@@ -3139,45 +3150,73 @@ let private baselineCallableEntry witness (f: Low.FunDef) =
 /// Compile only the selected FuncDef/continuation, never its containing script.
 /// The isolated module returns its single entry as an escaping closure. Its
 /// main is not executed; publish the native JS entry, not the module trampoline.
-let private compilePageTier jit arity (witness: int64 option) produce =
-    match produce () with
-    | Error reason -> Error reason
-    | Ok (prog, sourceLabel) ->
-        configureJsLowering jit
-        let compileShapes = Js.Object.Shape.registry
-        compileShapes.SyncCounter(readCtx64 (int ContextOffsets.ShapeCount))
-        let prog = Js.Compile.HlIcSeed.seedHotModule compileShapes prog
-        syncShapeTable compileShapes
-        let contract = ProgramOptimizationContract.openWorld
-        let linear = compileModuleToCps prog |> Linearity.linearizeProgramWithOptimizationContract contract
-        let low = LowerToLowIR.lowerProgramWithOptimizationContract contract linear true false
-        let slots = LowerToLowIR.getLinearityFuncTableIndices()
-        match Map.toList slots with
-        | [entryLabel, _] ->
-            let entry = low.Functions |> List.find (fun f -> f.Name = entryLabel)
-            let frame = sprintf "this=%b env=%b direct=%b params=%d args=%d"
-                            entry.ThisParam entry.EnvParam entry.DirectCallAbi entry.Params.Length arity
-            if witness.IsSome then eprintfn "[tier-frame] %s %s" sourceLabel frame
-            let expected = arity + 1 + (if entry.EnvParam then 1 else 0)
-            let mutable readsEnv = false
-            if entry.EnvParam && entry.ThisParam && entry.Params.Length = expected then
-                let env = entry.Params.[1]
-                Low.iterRegisters (fun r -> if r = env then readsEnv <- true) entry.Body
-            if readsEnv || entry.DirectCallAbi || not entry.ThisParam || entry.Params.Length <> expected then
-                Error (sprintf "%s: incompatible lowered closure frame (%s readsEnv=%b)" sourceLabel frame readsEnv)
-            else
-                let functions =
-                    low.Functions |> List.map (fun f ->
-                        if f.Name = entryLabel then baselineCallableEntry witness f else f)
-                let program = { low with Functions = functions }
-                let bytes, patches, labels =
-                    compileProgramToBytesWithSites (Js.Asm.Backend.current ()) (getBuiltinRegistry()) program true
-                let offset = Map.find entryLabel labels
-                let addr = int64 (writeCodeWithSites jit bytes patches)
-                registerCodeBlock addr bytes.Length labels
-                registerExternalPerfMapCodeBlock addr bytes.Length (Map.ofList [sourceLabel, offset])
-                Ok (addr + int64 offset)
-        | _ -> Error (sprintf "%s: expected one escaping entry, found %d" sourceLabel slots.Count)
+/// Runs off-thread-safe HL/IC/CPS/Linearity/Lower/codegen under `compileLock` and
+/// returns a main-thread publisher that writes executable code and registers blocks.
+let private preparePageTierCode
+    (jit: JitCompiler)
+    (heapBase: int64)
+    (arity: int)
+    (witness: int64 option)
+    (checkGeneration: unit -> bool)
+    (produce: unit -> Result<HL.Module * string, string>)
+    : Result<Js.Compile.BaselineV4.PreparedTierPublish, string> =
+    lock Js.Compile.BaselineV4.compileLock (fun () ->
+        if not (checkGeneration ()) then
+            Error "stale tier generation"
+        else
+            match produce () with
+            | Error reason -> Error reason
+            | Ok (prog, sourceLabel) ->
+                if not (checkGeneration ()) then
+                    Error "stale tier generation"
+                else
+                    // Use a local scratch ShapeRegistry so background compilation never mutates
+                    // Js.Object.Shape.registry or races with native Context ShapeCount updates.
+                    let scratchShapes = Js.Object.Shape.ShapeRegistry()
+                    let prog = Js.Compile.HlIcSeed.seedHotModule scratchShapes prog
+                    if not (checkGeneration ()) then
+                        Error "stale tier generation"
+                    else
+                        configureJsLoweringForPageTier heapBase
+                        let contract = ProgramOptimizationContract.openWorld
+                        let linear = compileModuleToCps prog |> Linearity.linearizeProgramWithOptimizationContract contract
+                        let low, slots =
+                            LowerToLowIR.isolatedProgramTables (fun () ->
+                                let lowered = LowerToLowIR.lowerProgramWithOptimizationContract contract linear true false
+                                lowered, LowerToLowIR.getLinearityFuncTableIndices())
+                        if not (checkGeneration ()) then
+                            Error "stale tier generation"
+                        else
+                            match Map.toList slots with
+                            | [entryLabel, _] ->
+                                let entry = low.Functions |> List.find (fun f -> f.Name = entryLabel)
+                                let frame = sprintf "this=%b env=%b direct=%b params=%d args=%d"
+                                                entry.ThisParam entry.EnvParam entry.DirectCallAbi entry.Params.Length arity
+                                let expected = arity + 1 + (if entry.EnvParam then 1 else 0)
+                                let mutable readsEnv = false
+                                if entry.EnvParam && entry.ThisParam && entry.Params.Length = expected then
+                                    let env = entry.Params.[1]
+                                    Low.iterRegisters (fun r -> if r = env then readsEnv <- true) entry.Body
+                                if readsEnv || entry.DirectCallAbi || not entry.ThisParam || entry.Params.Length <> expected then
+                                    Error (sprintf "%s: incompatible lowered closure frame (%s readsEnv=%b)" sourceLabel frame readsEnv)
+                                else
+                                    let functions =
+                                        low.Functions |> List.map (fun f ->
+                                            if f.Name = entryLabel then baselineCallableEntry witness f else f)
+                                    let program = { low with Functions = functions }
+                                    let bytes, patches, labels =
+                                        compileProgramToBytesWithSites (Js.Asm.Backend.current ()) (getBuiltinRegistry()) program true
+                                    if not (checkGeneration ()) then
+                                        Error "stale tier generation"
+                                    else
+                                        let offset = Map.find entryLabel labels
+                                        Ok (fun () ->
+                                            if witness.IsSome then eprintfn "[tier-frame] %s %s" sourceLabel frame
+                                            let addr = int64 (writeCodeWithSites jit bytes patches)
+                                            registerCodeBlock addr bytes.Length labels
+                                            registerExternalPerfMapCodeBlock addr bytes.Length (Map.ofList [sourceLabel, offset])
+                                            addr + int64 offset)
+                            | _ -> Error (sprintf "%s: expected one escaping entry, found %d" sourceLabel slots.Count))
 
 let mutable private suppressPageTieringDepth = 0
 
@@ -3204,6 +3243,11 @@ let private isBootstrapOrSnapshotContext () =
     || Js.Runtime.Heap.globalHeap.IsNone
     || not (Js.Runtime.BuiltinRegistry.isBuiltin "obj_create_default")
 
+let private preInternJsIrToHlFixedStrings () =
+    for s in [ "undefined"; "object"; "boolean"; "number"; "string"; "function"; "symbol"
+               "length"; "name"; "ReferenceError"; "message"; "delete" ] do
+        Js.Runtime.NameSymbols.internName s |> ignore
+
 let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
     if pageTieringDisabledByKillswitch () || isBootstrapOrSnapshotContext () then
         None
@@ -3220,12 +3264,14 @@ let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
         let calls, backedges = threshold "JS_HOT_CALL" defaultCall, threshold "JS_HOT_BACKEDGE" defaultBackedge
         if calls = 0 && backedges = 0 then None
         else
+            configureIndirectCallSafety jit
+            preInternJsIrToHlFixedStrings ()
             Some { CallThreshold = calls; BackedgeThreshold = backedges
                    Trace = Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1"
-                   CompileFunction = fun fn allowedGlobals witness ->
-                        compilePageTier jit fn.Parameters.Length witness (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunctionWithGlobals allowedGlobals fn)
-                   CompileLoop = fun fn loop locals allowedGlobals witness ->
-                        compilePageTier jit locals.Length witness (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoopWithGlobals allowedGlobals fn loop locals) }
+                   PrepareFunction = fun heapBase fn allowedGlobals witness checkGen ->
+                        preparePageTierCode jit heapBase fn.Parameters.Length witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunctionWithGlobals allowedGlobals fn)
+                   PrepareLoop = fun heapBase fn loop locals allowedGlobals witness checkGen ->
+                        preparePageTierCode jit heapBase locals.Length witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoopWithGlobals allowedGlobals fn loop locals) }
 
 let private compileBaselineV4
     (jit: JitCompiler)
@@ -3234,6 +3280,7 @@ let private compileBaselineV4
     (tiering: Js.Compile.BaselineV4.TieringOptions option)
     (program: Js.Lang.Ast.Program)
     : nativeint =
+    Js.Compile.BaselineV4.drainCompletedPageTiers ()
     let profileEnabled = baselineV4ProfileEnabled()
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let initTicks =
@@ -3244,26 +3291,29 @@ let private compileBaselineV4
     let jsir, jsirTicks =
         measureCompileTicks profileEnabled (fun () -> Js.Compile.JsAstToJsIR.compileProgram program)
     let lowerMs = sw.ElapsedMilliseconds
-    let result, b4CompileTicks =
-        measureCompileTicks profileEnabled (fun () ->
-            Js.Compile.BaselineV4.compileProgramWithOptions
-                jit
-                { Js.Compile.BaselineV4.defaultCompileOptions with
-                    ShapeRegistry = Some compileShapes
-                    SyncShapeTable = Some syncShapeTable
-                    Tiering = tiering
-                    DeferFunctionBodies = deferFunctionBodies }
-                jsir)
-    let syncShapeTicks =
-        measureCompileUnitTicks profileEnabled (fun () ->
-            syncShapeTable compileShapes)
-    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED") = "1" && result.UnsupportedCount > 0 then
-        failwithf "baseline-v4 emitted %d unsupported node(s)" result.UnsupportedCount
+    let result, b4CompileTicks, syncShapeTicks, addr, writeTicks =
+        lock Js.Compile.BaselineV4.compileLock (fun () ->
+            let result, b4CompileTicks =
+                measureCompileTicks profileEnabled (fun () ->
+                    Js.Compile.BaselineV4.compileProgramWithOptions
+                        jit
+                        { Js.Compile.BaselineV4.defaultCompileOptions with
+                            ShapeRegistry = Some compileShapes
+                            SyncShapeTable = Some syncShapeTable
+                            Tiering = tiering
+                            DeferFunctionBodies = deferFunctionBodies }
+                        jsir)
+            let syncShapeTicks =
+                measureCompileUnitTicks profileEnabled (fun () ->
+                    syncShapeTable compileShapes)
+            if System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED") = "1" && result.UnsupportedCount > 0 then
+                failwithf "baseline-v4 emitted %d unsupported node(s)" result.UnsupportedCount
+            let addr, writeTicks =
+                measureCompileTicks profileEnabled (fun () ->
+                    logCodeHash result.Code result.Sites
+                    jit.WriteCodeWithSites(result.Code, result.Sites))
+            result, b4CompileTicks, syncShapeTicks, addr, writeTicks)
     let emitMs = sw.ElapsedMilliseconds - lowerMs
-    let addr, writeTicks =
-        measureCompileTicks profileEnabled (fun () ->
-            logCodeHash result.Code result.Sites
-            jit.WriteCodeWithSites(result.Code, result.Sites))
     let registerTicks =
         measureCompileUnitTicks profileEnabled (fun () ->
             let codeBase = int64 addr
@@ -7219,6 +7269,7 @@ let private drainMicrotasksBounded (maxIterations: int) : int =
         if iterations >= maxIterations && readCtx(int ContextOffsets.MicrotaskQueueHead) <> 0n then
             eprintfn "[microtask] hit iteration cap=%d remainingHead=0x%X" maxIterations (int64 (readCtx(int ContextOffsets.MicrotaskQueueHead)))
         Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+        Js.Compile.BaselineV4.drainCompletedPageTiers ()
         iterations
 
 let performMicrotaskCheckpointBounded (maxIterations: int) : int =
@@ -7333,9 +7384,11 @@ let private runWithHeapNamedCore (drainMicrotasks: bool) (label: string) (func: 
         try
           (fun () ->
             try
+                Js.Compile.BaselineV4.drainCompletedPageTiers ()
                 jitThreadProbe 1
                 result <- func.Invoke(contextPtr)
                 jitThreadProbe 2
+                Js.Compile.BaselineV4.drainCompletedPageTiers ()
                 // The top-level JIT entry frame is gone now.  Microtask drains
                 // below re-enter JIT from managed code and must establish their
                 // own entry frame; otherwise an uncaught throw in a microtask can
