@@ -456,8 +456,8 @@ type TieringOptions = {
     BackedgeThreshold: int
     Trace: bool
     /// The optional native cell is an execution witness, present only in trace mode.
-    CompileFunction: FuncDef -> int64 option -> Result<int64, string>
-    CompileLoop: FuncDef -> Stmt -> string list -> int64 option -> Result<int64, string>
+    CompileFunction: FuncDef -> Set<string> -> int64 option -> Result<int64, string>
+    CompileLoop: FuncDef -> Stmt -> string list -> Set<string> -> int64 option -> Result<int64, string>
 }
 
 type private ThreadedEmitter = {
@@ -524,6 +524,7 @@ and private BindingRef =
 and private FunctionLayout = {
     Function: FuncDef option
     Tiering: TieringOptions option
+    GlobalLexicals: Set<string>
     Locals: HashSet<string>
     CapturedLocals: HashSet<string>
     EnvSlots: System.Collections.Generic.Dictionary<string, int>
@@ -571,7 +572,7 @@ type private BaselineV4GcTrampolineFunc = delegate of int64 * int64 -> int64
 type private TierCompileDelegate = delegate of int -> int64
 
 let private tierCellAddress = Js.Runtime.FuncTable.tierSiteAddress
-let private pendingTierSites = Dictionary<int, unit -> int64>()
+let private pendingTierSites = Dictionary<int, struct ((unit -> int64) * (unit -> unit))>()
 let private committedTierSites = ResizeArray<struct (int * int * int64)>()
 let private tierWitnesses = ResizeArray<struct (int * int * int * int option)>()
 
@@ -586,19 +587,27 @@ let reportEnteredPageTiers () =
             | None -> eprintfn "[tier-enter] call FuncId=%d ftIdx=%d" id ftIdx
             tierWitnesses.RemoveAt i
 
-let private registerTierSite threshold funcId ftIdx loopSite trace compile publish =
+let private registerTierSite threshold funcId ftIdx loopSite (baselineAddrOpt: int64 option) trace compile publish =
     // Even threshold 1 starts the function's first invocation in its B4 body.
     // A call probe counts *prior* entries; an OSR probe counts taken backedges.
     let remaining = int64 threshold + (if Option.isNone loopSite then 1L else 0L)
     let site = Js.Runtime.FuncTable.allocTierSite remaining
-    pendingTierSites.Add(site, fun () ->
+    let rejectSite () =
+        Marshal.WriteInt64(nativeint (tierCellAddress site), -1L)
+        match baselineAddrOpt with
+        | Some baselineAddr -> Js.Runtime.FuncTable.patch ftIdx baselineAddr
+        | None -> ()
+    let compileSite () =
         let kind = if Option.isSome loopSite then "backedge" else "call"
         match compile (if trace then Some (tierCellAddress site) else None) with
         | Error reason ->
             if trace then eprintfn "[tier-skip] %s FuncId=%d ftIdx=%d: %s" kind funcId ftIdx reason
+            rejectSite ()
             0L
         | Ok addr ->
-            if addr = 0L then failwith "null optimized entry"
+            if addr = 0L then
+                rejectSite ()
+                failwith "null optimized entry"
             let oldEntry = if Option.isNone loopSite then Js.Runtime.FuncTable.lookup ftIdx else 0L
             committedTierSites.Add(struct (site, ftIdx, oldEntry))
             publish addr
@@ -608,7 +617,8 @@ let private registerTierSite threshold funcId ftIdx loopSite trace compile publi
                 match loopSite with
                 | Some loop -> eprintfn "[tier-up] backedge FuncId=%d siteId=%d ftIdx=%d" funcId loop ftIdx
                 | None -> eprintfn "[tier-up] call FuncId=%d ftIdx=%d" funcId ftIdx
-            addr)
+            addr
+    pendingTierSites.Add(site, struct (compileSite, rejectSite))
     site
 
 /// A world checkpoint rewinds heap literals and the shape tables, not machine
@@ -628,7 +638,7 @@ let invalidatePageTiers () =
 let private tierCompileDelegate = TierCompileDelegate(fun site ->
     match pendingTierSites.TryGetValue site with
     | false, _ -> 0L
-    | true, compile ->
+    | true, struct (compile, rejectSite) ->
         pendingTierSites.Remove site |> ignore
         let allocSlot = int Js.Runtime.Context.ContextOffsets.AllocPtr
         try
@@ -640,8 +650,10 @@ let private tierCompileDelegate = TierCompileDelegate(fun site ->
             finally Js.Runtime.Context.writeCtx allocSlot (heap.FreePtr())
         with ex ->
             eprintfn "[tier-error] site=%d: %s" site (ex.ToString())
+            rejectSite ()
             0L)
 
+let private tierCompileHandle = System.Runtime.InteropServices.GCHandle.Alloc(tierCompileDelegate)
 let tierCompileImportKey = "baseline:tier_compile"
 let tierCompileCallbackPtr () = int64 (Marshal.GetFunctionPointerForDelegate tierCompileDelegate)
 
@@ -783,9 +795,25 @@ let private globalLexicalEpochAddr : int64 =
     let p = Marshal.AllocHGlobal(8)
     Marshal.WriteInt64(p, 1L)
     int64 p
+let private symbolNameByIndex = Dictionary<int32, string>()
+let private runtimeGlobalLexicals = HashSet<string>(StringComparer.Ordinal)
+
 let private bumpGlobalLexicalEpoch () =
     let cur = Marshal.ReadInt64(nativeint globalLexicalEpochAddr)
     Marshal.WriteInt64(nativeint globalLexicalEpochAddr, cur + 1L)
+    invalidatePageTiers ()
+
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type private GlobalLexicalEpochBumpDelegate = delegate of int32 -> unit
+
+let private globalLexicalEpochBumpDelegate = GlobalLexicalEpochBumpDelegate(fun sym ->
+    match symbolNameByIndex.TryGetValue sym with
+    | true, name -> runtimeGlobalLexicals.Add name |> ignore
+    | false, _ -> ()
+    bumpGlobalLexicalEpoch ())
+let private globalLexicalEpochBumpHandle = System.Runtime.InteropServices.GCHandle.Alloc(globalLexicalEpochBumpDelegate)
+let globalLexicalEpochBumpImportKey = "baseline:global_lexical_epoch_bump"
+let globalLexicalEpochBumpCallbackPtr () = int64 (Marshal.GetFunctionPointerForDelegate globalLexicalEpochBumpDelegate)
 let private stringPrimitiveProtoICGuardId = Js.Runtime.Context.ICGuardSentinel.StringPrimitivePrototype
 let private arrayPrototypeICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.ArrayPrototype
 let private ownDynMapICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.OwnDynMapEntry
@@ -1549,7 +1577,7 @@ let private analyzeFunctionTree (rootFunction: FuncDef option) (locals: HashSet<
                     else node.UpwardRefs.Add name |> ignore
     root.[0]
 
-let private buildFunctionLayouts tiering parentEnvs rootRaw =
+let private buildFunctionLayouts tiering globalLexicals parentEnvs rootRaw =
     let root = Array.zeroCreate<FunctionLayout> 1
     let work = Stack<struct (Dictionary<string, int> list * RawFunctionLayout * FunctionLayout array * int * Dictionary<FuncDef,FunctionLayout> option)>()
     work.Push(struct (parentEnvs, rootRaw, root, 0, None))
@@ -1559,6 +1587,7 @@ let private buildFunctionLayouts tiering parentEnvs rootRaw =
             let layout = {
                 Function = raw.Fn
                 Tiering = tiering
+                GlobalLexicals = globalLexicals
                 Locals = emptyReadOnlyHashSet
                 CapturedLocals = emptyReadOnlyHashSet
                 EnvSlots = emptyReadOnlyEnvSlots
@@ -1621,6 +1650,7 @@ let private buildFunctionLayouts tiering parentEnvs rootRaw =
             let layout = {
                 Function = raw.Fn
                 Tiering = tiering
+                GlobalLexicals = globalLexicals
                 Locals = raw.Locals
                 CapturedLocals = raw.CapturedLocals
                 EnvSlots = envSlots
@@ -1641,6 +1671,11 @@ let private buildFunctionLayouts tiering parentEnvs rootRaw =
 
 let private analyzeProgram tiering (program: Program) =
     let rootDecls, rootVars = collectRootDecls program.Body
+    let globalLexicals =
+        if program.Kind = Script then
+            program.ScriptLexicalDecls |> Seq.map fst |> Set.ofSeq
+        else
+            Set.empty
     let rootGlobalVars =
         match program.Kind with
         | Script ->
@@ -1653,7 +1688,7 @@ let private analyzeProgram tiering (program: Program) =
         | Module -> emptyNameHashSet()
     let rootLocals = differenceNameHashSet rootDecls rootGlobalVars
     let raw = analyzeFunctionTree None rootLocals program.Body
-    buildFunctionLayouts tiering [] raw
+    buildFunctionLayouts tiering globalLexicals [] raw
 
 /// Each operand runs above a known number of values already on the eval
 /// stack. Propagate that offset downwards and take a single global maximum.
@@ -1815,6 +1850,7 @@ let private getNameSymbol (value: string) =
     // Keep the diagnostics hash table warm even when this name is used by a
     // non-IC property path.
     let struct(sym, _, hash) = Js.Runtime.NameSymbols.internNameInfo value
+    symbolNameByIndex.[sym] <- value
     Js.Runtime.StructuredClone.registerPropertyNameWithHash hash value
     sym
 
@@ -1911,6 +1947,7 @@ let invalidateAllICSlots () =
     // The arena-tail name string belongs to its world. Sharing a slot with code
     // compiled in another world would overwrite that identity even after its
     // shape payload was invalidated. Existing code keeps its original slots.
+    runtimeGlobalLexicals.Clear()
     bumpGlobalLexicalEpoch ()
     globalICSlotByName.Clear()
     Js.Compile.IcSlots.invalidateAllICSlots ()
@@ -1932,6 +1969,7 @@ let resetProcessLocalCachesForTesting () =
     stackCacheWordAddrCache.Clear()
     rootDispTableCache.Clear()
     invalidateAllICSlots ()
+    symbolNameByIndex.Clear()
     allNamedICSlots.Clear()
     wordPushGlobalThisAddr <- 0L
     wordLoadEnvSlotAddr <- 0L
@@ -4357,6 +4395,8 @@ let private compileGlobalDeclarationWord (jit: JitCompiler) mode =
     if mode = 5 then
         emitThrowBindingError buf BindingSyntaxError
     else
+        if mode >= 3 then
+            buf.Store(heapBase, currentNameSymbolDisp, Reg.R0)
         buf.Load(Reg.R11, heapBase, nameTableBaseDisp)
         buf.Shl(Reg.R0, 4)
         buf.AddR(Reg.R11, Reg.R0)
@@ -4367,10 +4407,8 @@ let private compileGlobalDeclarationWord (jit: JitCompiler) mode =
             (if mode < 2 then "baseline_global_decl_check" else "baseline_global_decl_install")
         buf.Load(allocPtr, heapBase, allocPtrDisp)
         if mode >= 3 then
-            buf.MovImm(Reg.R11, int64 ((uint64 globalLexicalEpochAddr)))
-            buf.Load(Reg.R0, Reg.R11, 0)
-            buf.Add(Reg.R0, 1)
-            buf.Store(Reg.R11, 0, Reg.R0) // gc-store: native
+            buf.Load32(Abi.arg 0, heapBase, currentNameSymbolDisp)
+            emitNativeImportCall buf globalLexicalEpochBumpImportKey (globalLexicalEpochBumpCallbackPtr ())
         if mode < 2 then
             let validPatch = buf.Branch(C.isZero Reg.R0)
             emitThrowBindingError buf BindingSyntaxError
@@ -8878,6 +8916,17 @@ let private loopNeedsCapturedLexicalClone emitter init =
                     | _ -> true)
             | _ -> true))
 
+let private allowedGlobalsForLayout (layout: FunctionLayout) =
+    if layout.Bindings.Count = 0 then Set.empty
+    else
+        let mutable globals = Set.empty
+        for KeyValue(name, binding) in layout.Bindings do
+            if binding = Global
+               && not (Set.contains name layout.GlobalLexicals)
+               && not (runtimeGlobalLexicals.Contains name) then
+                globals <- Set.add name globals
+        globals
+
 /// At this point the iteration's step (for) or test (do/while) has already
 /// executed. There is no operand stack to translate. The canonical side entry
 /// receives the current bindings as JS arguments and owns the *rest of the
@@ -8901,58 +8950,69 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
                 eprintfn "[tier-skip] backedge FuncId=%d siteId=%d: %s" fn.FuncId siteId why
         | None ->
             let names = emitter.SnapshotLocals
-            let site =
-                registerTierSite options.BackedgeThreshold fn.FuncId ftIdx (Some siteId) options.Trace
-                    (options.CompileLoop fn loop names) ignore
-            let buf = emitter.Buffer
-            emitFlushStackCache emitter
-            emitValueStackAtBaseCheck buf
-            // Both caller-pushed values are live at the transfer, including
-            // across any collecting call made earlier in the baseline body.
-            markThisRooted emitter
-            markLocalRootDisp emitter 32
-            buf.MovImm(Reg.R11, int64 ((uint64 (tierCellAddress site))))
-            buf.Load(Reg.R0, Reg.R11, 8)
-            let alreadyCompiled = buf.Branch(C.notZero Reg.R0)
-            buf.Load(Reg.R1, Reg.R11, 0)
-            let disabled = buf.Branch(C.cmpI Le Reg.R1 0)
-            buf.Sub(Reg.R1, 1)
-            buf.Store(Reg.R11, 0, Reg.R1)
-            let cold = buf.Branch(C.notZero Reg.R1)
+            let allowedGlobals = allowedGlobalsForLayout emitter.Layout
+            let eligible =
+                if Js.Compile.JsIRToHL.isTierLoopEligible allowedGlobals fn loop names then
+                    true
+                else
+                    if options.Trace then
+                        match Js.Compile.JsIRToHL.checkTierLoopEligibility allowedGlobals fn loop names with
+                        | Error why -> eprintfn "[tier-skip] backedge FuncId=%d siteId=%d: %s" fn.FuncId siteId why
+                        | Ok () -> ()
+                    false
+            if eligible then
+                let site =
+                    registerTierSite options.BackedgeThreshold fn.FuncId ftIdx (Some siteId) None options.Trace
+                        (options.CompileLoop fn loop names allowedGlobals) ignore
+                let buf = emitter.Buffer
+                emitFlushStackCache emitter
+                emitValueStackAtBaseCheck buf
+                // Both caller-pushed values are live at the transfer, including
+                // across any collecting call made earlier in the baseline body.
+                markThisRooted emitter
+                markLocalRootDisp emitter 32
+                buf.MovImm(Reg.R11, int64 ((uint64 (tierCellAddress site))))
+                buf.Load(Reg.R0, Reg.R11, 8)
+                let alreadyCompiled = buf.Branch(C.notZero Reg.R0)
+                buf.Load(Reg.R1, Reg.R11, 0)
+                let disabled = buf.Branch(C.cmpI Le Reg.R1 0)
+                buf.Sub(Reg.R1, 1)
+                buf.Store(Reg.R11, 0, Reg.R1)
+                let cold = buf.Branch(C.notZero Reg.R1)
 
-            // Compilation may allocate. Re-read the receiver, callee and
-            // every binding from the rewritten frame, not from old registers.
-            emitPushValueStackRootFrame buf 0
-            emitTierCompileCall buf site
-            emitPopRootDescriptor buf
-            let declined = buf.Branch(C.isZero Reg.R0)
-            buf.PatchHere(alreadyCompiled)
+                // Compilation may allocate. Re-read the receiver, callee and
+                // every binding from the rewritten frame, not from old registers.
+                emitPushValueStackRootFrame buf 0
+                emitTierCompileCall buf site
+                emitPopRootDescriptor buf
+                let declined = buf.Branch(C.isZero Reg.R0)
+                buf.PatchHere(alreadyCompiled)
 
-            // JS-call entry: receiver, count (including the closure), closure,
-            // then the canonical locals. No JS heap allocation or safepoint
-            // occurs while building this area. Past the call, the baseline
-            // activation needs only its native return metadata; the optimized
-            // frame owns and traces the live JS values.
-            // Slot k = k-th word from SP: this, count, closure, locals.
-            let pushed = names.Length + 3
-            let area = buf.CallPadFor pushed + Abi.pushSize pushed
-            buf.AdjustSp(-area)
-            buf.Load32(Reg.R1, Reg.FP, thisFrameDisp)
-            buf.Store(Reg.SP, 0, Reg.R1)
-            buf.MovImm(Reg.R1, int64 ((uint64 (names.Length + 1))))
-            buf.Store(Reg.SP, 8, Reg.R1)
-            buf.Load32(Reg.R1, Reg.FP, 32)
-            buf.Store(Reg.SP, 16, Reg.R1)
-            names |> List.iteri (fun i name ->
-                buf.Load32(Reg.R1, Reg.FP, (localRootDisp emitter name))
-                buf.Sext32(Reg.R1, Reg.R1)
-                buf.Store(Reg.SP, 24 + 8 * i, Reg.R1))
-            buf.Store(heapBase, allocPtrDisp, allocPtr)
-            buf.CallReg(Reg.R0)
-            buf.AdjustSp(area)
-            buf.Mov32(Reg.R0, Reg.R0)
-            emitReturnRaxWithEpilogue emitter
-            buf.PatchAllHere([disabled; cold; declined])
+                // JS-call entry: receiver, count (including the closure), closure,
+                // then the canonical locals. No JS heap allocation or safepoint
+                // occurs while building this area. Past the call, the baseline
+                // activation needs only its native return metadata; the optimized
+                // frame owns and traces the live JS values.
+                // Slot k = k-th word from SP: this, count, closure, locals.
+                let pushed = names.Length + 3
+                let area = buf.CallPadFor pushed + Abi.pushSize pushed
+                buf.AdjustSp(-area)
+                buf.Load32(Reg.R1, Reg.FP, thisFrameDisp)
+                buf.Store(Reg.SP, 0, Reg.R1)
+                buf.MovImm(Reg.R1, int64 ((uint64 (names.Length + 1))))
+                buf.Store(Reg.SP, 8, Reg.R1)
+                buf.Load32(Reg.R1, Reg.FP, 32)
+                buf.Store(Reg.SP, 16, Reg.R1)
+                names |> List.iteri (fun i name ->
+                    buf.Load32(Reg.R1, Reg.FP, (localRootDisp emitter name))
+                    buf.Sext32(Reg.R1, Reg.R1)
+                    buf.Store(Reg.SP, 24 + 8 * i, Reg.R1))
+                buf.Store(heapBase, allocPtrDisp, allocPtr)
+                buf.CallReg(Reg.R0)
+                buf.AdjustSp(area)
+                buf.Mov32(Reg.R0, Reg.R0)
+                emitReturnRaxWithEpilogue emitter
+                buf.PatchAllHere([disabled; cold; declined])
     | _ -> ()
 
 // ---------------------------------------------------------------------------
@@ -9580,7 +9640,7 @@ and private compileFunctionBodyIntoSlot
         if obj.ReferenceEquals(concrete,fn) then layout
         else
             analyzeFunctionTree (Some concrete) layout.Locals concrete.Body
-            |> buildFunctionLayouts layout.Tiering layout.ParentEnvs
+            |> buildFunctionLayouts layout.Tiering layout.GlobalLexicals layout.ParentEnvs
     let fn = concrete
     let metaCell = nativeint (Js.Runtime.FuncTable.metaBaseAddress + int64 funcIdx * 16L)
     let curMeta = Marshal.ReadInt32(metaCell)
@@ -9801,11 +9861,19 @@ and private compileFunctionBodyIntoSlot
     let addr =
         match layout.Tiering with
         | Some tier when tier.CallThreshold > 0 && suspend.IsNone ->
-            let site =
-                registerTierSite tier.CallThreshold fn.FuncId funcIdx None tier.Trace
-                    (tier.CompileFunction fn)
-                    (Js.Runtime.FuncTable.patch funcIdx)
-            compileTierEntryStub jit site addr
+            let allowedGlobals = allowedGlobalsForLayout layout
+            if Js.Compile.JsIRToHL.isTierFunctionEligible allowedGlobals fn then
+                let site =
+                    registerTierSite tier.CallThreshold fn.FuncId funcIdx None (Some addr) tier.Trace
+                        (tier.CompileFunction fn allowedGlobals)
+                        (Js.Runtime.FuncTable.patch funcIdx)
+                compileTierEntryStub jit site addr
+            else
+                if tier.Trace then
+                    match Js.Compile.JsIRToHL.checkTierFunctionEligibility allowedGlobals fn with
+                    | Error why -> eprintfn "[tier-skip] call FuncId=%d ftIdx=%d: %s" fn.FuncId funcIdx why
+                    | Ok () -> ()
+                addr
         | _ -> addr
     if activationLazy && baselineV4ActivationStubsEnabled() then
         let stubAddr = compileActivationStub jit funcIdx addr

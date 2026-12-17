@@ -72,6 +72,7 @@ type private LowerCtx = {
     /// At an entry from BaselineV4, a plain JS call passes undefined. A sloppy
     /// callee substitutes the global receiver in its own prologue.
     FromBaseline: bool
+    IsStrict: bool
 }
 
 type CompileOptions = {
@@ -93,6 +94,7 @@ let private emptyCtx () = {
     CellNames = Set.empty
     InLoopBody = false
     FromBaseline = false
+    IsStrict = false
 }
 
 /// Every identifier of this front-end binds a JS value (a source variable, a temporary, a
@@ -128,6 +130,42 @@ let private globalThis () =
     builtin "load_global_this" []
 
 let private globalRead name = HL.JsPropGet(globalThis (), name)
+
+let private throwMissingGlobalReferenceError name =
+    let intrinsics = runtimeContextSlotValue Js.QuoteLang.JsHeap.RuntimeContextSlot.iteratorIntrinsics
+    let proto =
+        HL.JsPropGetDyn(
+            intrinsics,
+            HL.Lit(HL.LFloat(float Js.QuoteLang.JsHeap.IteratorIntrinsic.errorReferencePrototype)))
+    let errId = fresh "refErr"
+    HL.Let(
+        [errId],
+        builtin "obj_create" [proto],
+        HL.seqList [
+            builtin "obj_define_own_data_by_name" [HL.Var errId; HL.Lit(HL.LString "name"); HL.Lit(HL.LString "ReferenceError")]
+            builtin "obj_define_own_data_by_name" [HL.Var errId; HL.Lit(HL.LString "message"); HL.Lit(HL.LString(sprintf "%s is not defined" name))]
+            HL.Throw(0, [HL.Var errId])
+        ])
+
+/// Read a non-lexical global outside `typeof`. Emits a plain `JsPropGet` (seeded
+/// to `ICGet` by `HlIcSeed`) and only falls back to `js_in` + `ReferenceError`
+/// when the result is `undefined`, so defined globals pay zero extra checks.
+let private globalReadChecked name =
+    let gId = fresh "globalObj"
+    let valId = fresh "globalVal"
+    HL.Let(
+        [gId],
+        globalThis (),
+        HL.Let(
+            [valId],
+            HL.JsPropGet(HL.Var gId, name),
+            HL.IfTaggedBool(
+                HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var valId; HL.Lit HL.LUndefined]),
+                HL.IfTaggedBool(
+                    builtin "js_in" [HL.Lit(HL.LString name); HL.Var gId],
+                    HL.Var valId,
+                    throwMissingGlobalReferenceError name),
+                HL.Var valId)))
 
 let private withHasName withObj name =
     builtin "js_in" [HL.Lit(HL.LString name); HL.Var withObj]
@@ -169,14 +207,32 @@ let private lowerNameRead (ctx: LowerCtx) name =
     if isLexical ctx name then
         readLocal ctx name
     else
-        chooseWith ctx.WithScopes name (fun obj -> HL.JsPropGet(HL.Var obj, name)) (fun () -> globalRead name)
+        chooseWith ctx.WithScopes name (fun obj -> HL.JsPropGet(HL.Var obj, name)) (fun () ->
+            if ctx.FromBaseline then globalReadChecked name else globalRead name)
 
 let private lowerNameWriteValue (ctx: LowerCtx) name valueExpr =
     if isLexical ctx name then
         writeLocal ctx name valueExpr
     else
         chooseWith ctx.WithScopes name (fun obj -> HL.JsPropSet(HL.Var obj, name, valueExpr))
-            (fun () -> HL.JsPropSet(globalThis (), name, valueExpr))
+            (fun () ->
+                if ctx.FromBaseline && ctx.IsStrict then
+                    let gId = fresh "globalObj"
+                    let valId = fresh "assignVal"
+                    HL.Let(
+                        [gId],
+                        globalThis (),
+                        HL.Let(
+                            [valId],
+                            valueExpr,
+                            HL.IfTaggedBool(
+                                builtin "js_in" [HL.Lit(HL.LString name); HL.Var gId],
+                                HL.Seq(
+                                    builtin "js_strict_set_check" [HL.Var gId; HL.Lit(HL.LString name)],
+                                    HL.JsPropSet(HL.Var gId, name, HL.Var valId)),
+                                throwMissingGlobalReferenceError name)))
+                else
+                    HL.JsPropSet(globalThis (), name, valueExpr))
 
 let private completionNormal = 0
 let private completionThrow = 1
@@ -740,39 +796,44 @@ and private lowerCall ctx target thisArg args kind = lower {
 }
 
 and private lowerUnary ctx op inner = lower {
-    let! e = lowerExpr ctx inner
-    let one = HL.Const((1L <<< 3) ||| 1L)
-    // `EUnary(PreInc | PreDec, v)` is the value of an update (JsAstToJsIR does the read
-    // and the write): a Smi steps inline, anything else is the shared js_increment /
-    // js_decrement (ToNumeric, then one of its own type).
-    let step jsOp builtinName =
-        let t = fresh "update"
-        let w64 = Js.IR.Types.W64
-        HL.Let(
-            [t],
-            e,
-            HL.IfRawBool(
-                HL.Op(Js.IR.Types.ICmp(w64, Js.IR.Types.Eq), [HL.Op(Js.IR.Types.IAnd w64, [HL.Var t; HL.Const 7L]); HL.Const 1L]),
-                HL.JsOp(jsOp, [HL.Var t; one]),
-                builtin builtinName [HL.Var t]))
-    match op with
-    | Js.Lang.Ast.UnaryOp.TypeOf -> return HL.JsOp(Js.IR.Types.JsTypeOf, [e])
-    | Js.Lang.Ast.UnaryOp.Not -> return HL.JsOp(Js.IR.Types.JsNot, [e])
-    | Js.Lang.Ast.UnaryOp.Neg -> return HL.JsOp(Js.IR.Types.JsNeg, [e])
-    | Js.Lang.Ast.UnaryOp.Pos -> return builtin "to_number_runtime" [e]
-    | Js.Lang.Ast.UnaryOp.BitNot -> return builtin "js_bitnot" [e]
-    | Js.Lang.Ast.UnaryOp.Void -> return HL.seqList [e; HL.Lit HL.LUndefined]
-    | Js.Lang.Ast.UnaryOp.Delete ->
-        match inner with
-        | EVar name when isLexical ctx name -> return HL.Lit(HL.LBool false)
-        | EVar name -> return builtin "reflect_delete_property" [globalThis (); HL.Lit(HL.LString name)]
-        | ERead(baseExpr, key, _) -> return! lowerExpr ctx (EDelete(baseExpr, key))
-        | _ -> return HL.Lit(HL.LBool true)
-    | Js.Lang.Ast.UnaryOp.PreInc -> return step Js.IR.Types.JsAdd "js_increment"
-    | Js.Lang.Ast.UnaryOp.PreDec -> return step Js.IR.Types.JsSub "js_decrement"
-    | Js.Lang.Ast.UnaryOp.ToNumeric -> return builtin "to_numeric" [e]
-    | Js.Lang.Ast.UnaryOp.PostInc | Js.Lang.Ast.UnaryOp.PostDec ->
-        return invalidOp "JsIRToHL: a postfix update reaches the tier only lowered (JsAstToJsIR)"
+    match op, inner with
+    | Js.Lang.Ast.UnaryOp.TypeOf, EVar name when not (isLexical ctx name) ->
+        let read = chooseWith ctx.WithScopes name (fun obj -> HL.JsPropGet(HL.Var obj, name)) (fun () -> globalRead name)
+        return HL.JsOp(Js.IR.Types.JsTypeOf, [read])
+    | _ ->
+        let! e = lowerExpr ctx inner
+        let one = HL.Const((1L <<< 3) ||| 1L)
+        // `EUnary(PreInc | PreDec, v)` is the value of an update (JsAstToJsIR does the read
+        // and the write): a Smi steps inline, anything else is the shared js_increment /
+        // js_decrement (ToNumeric, then one of its own type).
+        let step jsOp builtinName =
+            let t = fresh "update"
+            let w64 = Js.IR.Types.W64
+            HL.Let(
+                [t],
+                e,
+                HL.IfRawBool(
+                    HL.Op(Js.IR.Types.ICmp(w64, Js.IR.Types.Eq), [HL.Op(Js.IR.Types.IAnd w64, [HL.Var t; HL.Const 7L]); HL.Const 1L]),
+                    HL.JsOp(jsOp, [HL.Var t; one]),
+                    builtin builtinName [HL.Var t]))
+        match op with
+        | Js.Lang.Ast.UnaryOp.TypeOf -> return HL.JsOp(Js.IR.Types.JsTypeOf, [e])
+        | Js.Lang.Ast.UnaryOp.Not -> return HL.JsOp(Js.IR.Types.JsNot, [e])
+        | Js.Lang.Ast.UnaryOp.Neg -> return HL.JsOp(Js.IR.Types.JsNeg, [e])
+        | Js.Lang.Ast.UnaryOp.Pos -> return builtin "to_number_runtime" [e]
+        | Js.Lang.Ast.UnaryOp.BitNot -> return builtin "js_bitnot" [e]
+        | Js.Lang.Ast.UnaryOp.Void -> return HL.seqList [e; HL.Lit HL.LUndefined]
+        | Js.Lang.Ast.UnaryOp.Delete ->
+            match inner with
+            | EVar name when isLexical ctx name -> return HL.Lit(HL.LBool false)
+            | EVar name -> return builtin "reflect_delete_property" [globalThis (); HL.Lit(HL.LString name)]
+            | ERead(baseExpr, key, _) -> return! lowerExpr ctx (EDelete(baseExpr, key))
+            | _ -> return HL.Lit(HL.LBool true)
+        | Js.Lang.Ast.UnaryOp.PreInc -> return step Js.IR.Types.JsAdd "js_increment"
+        | Js.Lang.Ast.UnaryOp.PreDec -> return step Js.IR.Types.JsSub "js_decrement"
+        | Js.Lang.Ast.UnaryOp.ToNumeric -> return builtin "to_numeric" [e]
+        | Js.Lang.Ast.UnaryOp.PostInc | Js.Lang.Ast.UnaryOp.PostDec ->
+            return invalidOp "JsIRToHL: a postfix update reaches the tier only lowered (JsAstToJsIR)"
 }
 
 and private lowerBinary ctx op a b = lower {
@@ -780,7 +841,8 @@ and private lowerBinary ctx op a b = lower {
     let! r = lowerExpr ctx b
     match op, b with
     | (Js.Lang.Ast.BinOp.And | Js.Lang.Ast.BinOp.Or | Js.Lang.Ast.BinOp.NullCoalesce), _
-    | _, (ELiteral _ | EThis | EVar _) -> return lowerBinaryValues op l r
+    | _, (ELiteral _ | EThis) -> return lowerBinaryValues op l r
+    | _, EVar name when isLexical ctx name -> return lowerBinaryValues op l r
     | _ -> return withOperand ctx l (fun saved -> lowerBinaryValues op saved r)
 }
 
@@ -876,6 +938,7 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
         InLoopBody = false
         WithScopes = ctx.WithScopes
         FromBaseline = ctx.FromBaseline
+        IsStrict = fn.IsStrict
     }
     // `var` and function declarations are function-scoped: every declared name is
     // bound once at function entry (undefined), so a declaration nested in a block,
@@ -1496,6 +1559,7 @@ let compileProgramWithOptions (options: CompileOptions) (program: Program) : HL.
             ScopeNames = topScope
             // A top-level lexical captured by a closure needs a shared cell.
             CellNames = Set.remove "this" (capturedNames outer program.Body)
+            IsStrict = program.IsStrict
     }
     let mainBody =
         let body = runLower (lowerStmtListWithTopLevelReturn ctx (hoistFunctionDeclarations program.Body))
@@ -1522,43 +1586,128 @@ let compileProgram (program: Program) : HL.Module =
 /// might be a parent environment cell or a script lexical from an earlier script.
 /// Never guess based on the spelling of a name. Properties on supplied JS values
 /// use the normal dynamic JS operations, not a transfer-specific representation.
-let private checkTierBody scope body =
+let private checkTierBody (scope: Set<string>) (allowedGlobals: Set<string>) (body: Stmt list) : Result<bool, string> =
     let mutable readsReceiver = false
+    let mutable errorReason : string option = None
+    let fail reason =
+        errorReason <- Some reason
+        false
     Walk.run (Walk.body body) (fun push node ->
         match node with
-        | Walk.Key(Private _) -> unsupported "private property"
-        | Walk.Expression EThis -> readsReceiver <- true
-        | Walk.VariableRead name when not (Set.contains name scope) -> unsupported "non-local binding: %s" name
-        | Walk.Expression(ERead(_, _, true) | ECall(_, _, _, _, true)) -> unsupported "optional access"
-        | Walk.Expression(EAssign(EVar _, _)) -> ()
-        | Walk.Expression(EAssign _) -> unsupported "non-binding assignment"
-        | Walk.Expression(EGlobalThis | EIntrinsic _ | EBuiltinCall _) -> unsupported "intrinsic or global binding context"
-        | Walk.Expression(EFunction _) | Walk.Statement(SFunctionDecl _) -> unsupported "nested function environment"
-        | Walk.Expression(EAwait _ | EYield _ | EYieldStar _) -> unsupported "suspension"
-        | Walk.Statement(SLoop(_, (ForOf | ForIn), _, _, _, _)) -> unsupported "iterator loop state"
-        | Walk.Statement(STry _) -> unsupported "exception handler state"
-        | Walk.Statement(SSwitch _) -> unsupported "switch dispatch"
-        | Walk.Statement(SWith _) -> unsupported "dynamic scope"
-        | Walk.Statement(SExportNamed _ | SExportDefault _) -> unsupported "module exports"
-        | _ -> ()
-        Walk.children push node
-        true) |> ignore
-    readsReceiver
+        | Walk.Key(Private _) -> fail "private property"
+        | Walk.Expression EThis ->
+            readsReceiver <- true
+            Walk.children push node
+            true
+        | Walk.VariableRead name when not (Set.contains name scope) && not (Set.contains name allowedGlobals) ->
+            fail (sprintf "non-local binding: %s" name)
+        | Walk.Expression(ERead(_, _, true) | ECall(_, _, _, _, true)) -> fail "optional access"
+        | Walk.Expression(EAssign(EVar _, _)) ->
+            Walk.children push node
+            true
+        | Walk.Expression(EAssign _) -> fail "non-binding assignment"
+        | Walk.Expression(EIntrinsic _ | EBuiltinCall _) -> fail "intrinsic or builtin call"
+        | Walk.Expression(EFunction _) | Walk.Statement(SFunctionDecl _) -> fail "nested function environment"
+        | Walk.Expression(EAwait _ | EYield _ | EYieldStar _) -> fail "suspension"
+        | Walk.Statement(SLoop(_, (ForOf | ForIn), init, cond, _, _)) ->
+            let validTarget =
+                match init with
+                | Some (SVarDecl [{ Value = None }]) -> true
+                | Some (SExpr (EVar _ | ERead _)) -> true
+                | _ -> false
+            if cond.IsNone || not validTarget then fail "unsupported iterator loop form"
+            else
+                Walk.children push node
+                true
+        | Walk.Statement(SWith _) -> fail "dynamic scope"
+        | Walk.Statement(SExportNamed _ | SExportDefault _) -> fail "module exports"
+        | _ ->
+            Walk.children push node
+            true) |> ignore
+    match errorReason with
+    | Some reason -> Error reason
+    | None -> Ok readsReceiver
 
-let private tryTierEntry (fn: FuncDef) makeEntry =
+let private validateTierFunction (allowedGlobals: Set<string>) (fn: FuncDef) =
+    let fn = materializeFunction fn
+    if fn.Kind <> Ordinary then Error "suspendable function"
+    elif fn.RestParameter.IsSome then Error "rest argument frame"
+    elif fn.CalleeBinding.IsSome then Error "callee binding (an Arguments object)"
+    elif not (Traversal.collectChildFunctions fn.Body).IsEmpty then Error "nested function environment"
+    else
+        let paramSet = Set.ofList fn.Parameters
+        if paramSet.Count <> List.length fn.Parameters then Error "duplicate entry parameter"
+        else
+            match fn.SelfBinding with
+            | Some name when Set.contains name (mentionedNames fn.Body) -> Error "callee self binding"
+            | _ ->
+                let declared = Set.union paramSet (collectDeclaredNames fn.Body)
+                let initialized = Set.difference declared paramSet
+                match checkTierBody declared allowedGlobals fn.Body with
+                | Error reason -> Error reason
+                | Ok readsReceiver ->
+                    Ok (fn, sprintf "tier_call_%d" fn.FuncId, fn.Parameters, initialized, fn.Body, true, readsReceiver)
+
+let private validateTierLoop (allowedGlobals: Set<string>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
+    let fn = materializeFunction fn
+    if fn.Kind <> Ordinary then Error "suspendable function"
+    elif fn.RestParameter.IsSome then Error "rest argument frame"
+    // A child even in an already-executed prefix can retain a binding in this
+    // frame. Copying the value instead of sharing the cell would break writes.
+    elif not (Traversal.collectChildFunctions fn.Body).IsEmpty then Error "nested function environment"
+    else
+        let siteOpt =
+            match loop with
+            | SLoop(site, _, _, _, _, _) -> Some site
+            | _ -> None
+        match siteOpt with
+        | None -> Error "not a loop entry"
+        | Some site ->
+            let rec suffix = function
+                | SLoop(s, ((While | For | DoWhile) as kind), _, cond, step, body) :: rest when s = site ->
+                    Ok (SLoop(s, kind, None, cond, step, body) :: rest)
+                | SLoop(s, _, _, _, _, _) :: _ when s = site -> Error "iterator loop state"
+                | _ :: rest -> suffix rest
+                | [] -> Error (sprintf "site %d is not a direct loop in function %d" site fn.FuncId)
+            match suffix fn.Body with
+            | Error reason -> Error reason
+            | Ok tailBody ->
+                let declared = Set.union (Set.ofList fn.Parameters) (collectDeclaredNames fn.Body)
+                let expected =
+                    match fn.SelfBinding with Some name -> Set.add name declared | None -> declared
+                let localSet = Set.ofList locals
+                if localSet.Count <> List.length locals then Error "duplicate entry parameter"
+                elif localSet <> expected then Error "incomplete or mismatched local frame"
+                else
+                    match checkTierBody localSet allowedGlobals tailBody with
+                    | Error reason -> Error reason
+                    | Ok readsReceiver ->
+                        Ok (fn, sprintf "tier_backedge_%d_%d" fn.FuncId site, locals, Set.empty, tailBody, false, readsReceiver)
+
+let checkTierFunctionEligibility (allowedGlobals: Set<string>) (fn: FuncDef) : Result<unit, string> =
+    match validateTierFunction allowedGlobals fn with
+    | Ok _ -> Ok ()
+    | Error reason -> Error reason
+
+let isTierFunctionEligible (allowedGlobals: Set<string>) (fn: FuncDef) : bool =
+    match validateTierFunction allowedGlobals fn with
+    | Ok _ -> true
+    | Error _ -> false
+
+let checkTierLoopEligibility (allowedGlobals: Set<string>) (fn: FuncDef) (loop: Stmt) (locals: string list) : Result<unit, string> =
+    match validateTierLoop allowedGlobals fn loop locals with
+    | Ok _ -> Ok ()
+    | Error reason -> Error reason
+
+let isTierLoopEligible (allowedGlobals: Set<string>) (fn: FuncDef) (loop: Stmt) (locals: string list) : bool =
+    match validateTierLoop allowedGlobals fn loop locals with
+    | Ok _ -> true
+    | Error _ -> false
+
+let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initialized, body, normalizeThis, readsReceiver) =
     try
-        if fn.Kind <> Ordinary then unsupported "suspendable function"
-        if fn.RestParameter.IsSome then unsupported "rest argument frame"
-        // A child even in an already-executed prefix can retain a binding in this
-        // frame. Copying the value instead of sharing the cell would break writes.
-        if not (Traversal.collectChildFunctions fn.Body).IsEmpty then unsupported "nested function environment"
-        let declared = Set.union (Set.ofList fn.Parameters) (collectDeclaredNames fn.Body)
-        let label, parameters, initialized, body, normalizeThis = makeEntry declared
-        let paramSet = Set.ofList parameters
-        if paramSet.Count <> List.length parameters then unsupported "duplicate entry parameter"
-        let scope = Set.union paramSet initialized
-        let readsReceiver = checkTierBody scope body
-        let ctx = { emptyCtx () with ScopeNames = scope; FromBaseline = true }
+        let scope = Set.union (Set.ofList parameters) initialized
+        let ctx = { emptyCtx () with ScopeNames = scope; FromBaseline = true; IsStrict = fn.IsStrict }
         let lowered = runLower (lowerStmtList ctx body)
         let withLocals =
             (initialized, lowered)
@@ -1581,35 +1730,23 @@ let private tryTierEntry (fn: FuncDef) makeEntry =
 /// A single escaping ordinary JS entry. Its label is compiler-generated from
 /// canonical identity, never a source-level binding (which might shadow a free
 /// name, or resolve to a different function in the baseline environment).
+let tryCompileTierFunctionWithGlobals (allowedGlobals: Set<string>) (fn: FuncDef) =
+    match validateTierFunction allowedGlobals fn with
+    | Error reason -> Error reason
+    | Ok validated -> compileValidatedTierEntry validated
+
 let tryCompileTierFunction (fn: FuncDef) =
-    let fn = materializeFunction fn
-    tryTierEntry fn (fun declared ->
-        match fn.SelfBinding with
-        | Some name when Set.contains name (mentionedNames fn.Body) -> unsupported "callee self binding"
-        | _ -> ()
-        if fn.CalleeBinding.IsSome then unsupported "callee binding (an Arguments object)"
-        sprintf "tier_call_%d" fn.FuncId, fn.Parameters,
-        Set.difference declared (Set.ofList fn.Parameters), fn.Body, true)
+    tryCompileTierFunctionWithGlobals Set.empty fn
 
 /// At the taken backedge, the initializer and previous iteration (including
 /// its update/test) have already executed. Resume using the original loop form
 /// minus its initializer, followed by the original continuation. Thus `continue`
 /// still flows through the update; a do-while starts at its already-tested body.
 /// A nested site would also need its enclosing control/handler continuation.
+let tryCompileTierLoopWithGlobals (allowedGlobals: Set<string>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
+    match validateTierLoop allowedGlobals fn loop locals with
+    | Error reason -> Error reason
+    | Ok validated -> compileValidatedTierEntry validated
+
 let tryCompileTierLoop (fn: FuncDef) (loop: Stmt) (locals: string list) =
-    let fn = materializeFunction fn
-    tryTierEntry fn (fun declared ->
-        let site =
-            match loop with
-            | SLoop(site, _, _, _, _, _) -> site
-            | _ -> unsupported "not a loop entry"
-        let rec suffix = function
-            | SLoop(s, ((While | For | DoWhile) as kind), _, cond, step, body) :: rest when s = site ->
-                SLoop(s, kind, None, cond, step, body) :: rest
-            | SLoop(s, _, _, _, _, _) :: _ when s = site -> unsupported "iterator loop state"
-            | _ :: rest -> suffix rest
-            | [] -> unsupported "site %d is not a direct loop in function %d" site fn.FuncId
-        let expected =
-            match fn.SelfBinding with Some name -> Set.add name declared | None -> declared
-        if Set.ofList locals <> expected then unsupported "incomplete or mismatched local frame"
-        sprintf "tier_backedge_%d_%d" fn.FuncId site, locals, Set.empty, suffix fn.Body, false)
+    tryCompileTierLoopWithGlobals Set.empty fn loop locals

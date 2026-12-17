@@ -303,9 +303,132 @@ let private compilerThread depth =
         expectNumber "compiled IR result" 42 (Engine.runWithHeapNamedWithoutCheckpoint "stack-js-thread" entry)
     finally Js.IR.Linearity.packProgramPasses <- old
 
+let private runTieredPageScript label options source =
+    let jit = Js.Program.ensureJitInitialized()
+    environment options (fun () ->
+        let entry = Engine.compilePageScript jit source
+        let actual = Engine.runWithHeapNamedWithoutCheckpoint label entry
+        let trace = captureTierTrace ()
+        actual, trace)
+
+let private switchTier depth =
+    let spine = String.replicate depth "-1"
+    try
+        let options = ["JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+                       "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"]
+        let source =
+            "function classify(x){var acc=0;switch(x){case 1:acc=10;break;case 2:acc=20;case 3:acc=acc+5;break;default:acc=7;}return acc"+spine+";}classify(1)+classify(2)+classify(3)+classify(99)"
+        let actual, trace = runTieredPageScript "stack-js-tier-switch" options source
+        expect "switchTier expected call tier entry" (trace.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
+        expectNumber "switchTier result" (47-4*depth) actual
+    finally
+        Js.Program.resetForNavigation()
+
+let private tryCatchFinallyTier depth =
+    let spine = String.replicate depth "-1"
+    try
+        let options = ["JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+                       "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"]
+        let source =
+            "function runTry(x){var out=0;try{try{if(x<0)throw 5;out=x;}finally{out=out+10;}}catch(e){out=out+e;}return out"+spine+";}runTry(1)+runTry(2)+runTry(-1)"
+        let actual, trace = runTieredPageScript "stack-js-tier-try" options source
+        expect "tryCatchFinallyTier expected call tier entry" (trace.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
+        expectNumber "tryCatchFinallyTier result" (38-3*depth) actual
+    finally
+        Js.Program.resetForNavigation()
+
+let private forOfTier depth =
+    let spine = String.replicate depth "-1"
+    try
+        let options = ["JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+                       "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"]
+        let source =
+            "function sumArray(xs){var total=0;for(var v of xs){if(v<0)continue;total=total+v;}return total"+spine+";}sumArray([1,-2,3])+sumArray([4,5])+sumArray([6,7])"
+        let actual, trace = runTieredPageScript "stack-js-tier-forof" options source
+        expect "forOfTier expected call tier entry" (trace.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
+        expectNumber "forOfTier result" (26-3*depth) actual
+    finally
+        Js.Program.resetForNavigation()
+
+let private allowedGlobalsTier depth =
+    let spine = String.replicate depth "-1"
+    try
+        let options = ["JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+                       "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"]
+        let source =
+            "function helper(v){return v*2;}function useGlobals(x){var missingCaught=0;var typeofOk=(typeof noSuchGlobalXYZ==='undefined')?1:0;var undefOk=(undefined===void 0&&globalThis!==undefined)?1:0;try{return noSuchGlobalXYZ;}catch(e){if(e instanceof ReferenceError&&e.name==='ReferenceError')missingCaught=1;}return Math.max(helper(x),5)+typeofOk+undefOk+missingCaught"+spine+";}useGlobals(1)+useGlobals(4)+useGlobals(5)"
+        let actual, trace = runTieredPageScript "stack-js-tier-globals" options source
+        expect "allowedGlobalsTier expected helper tier entry" (trace.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
+        expect "allowedGlobalsTier expected useGlobals tier entry" (trace.Contains("[tier-enter] call FuncId=2 ",StringComparison.Ordinal))
+        expectNumber "allowedGlobalsTier result" (32-3*depth) actual
+    finally
+        Js.Program.resetForNavigation()
+
+let private globalLexicalInvalidation depth =
+    let spine = String.replicate depth "-1"
+    try
+        let options = ["JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+                       "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"]
+        let s1 = "function readDyn(){return (typeof dynLetGlobal==='undefined'?1:dynLetGlobal)"+spine+";}readDyn()+readDyn()+readDyn()"
+        let r1, t1 = runTieredPageScript "stack-js-tier-lex-1" options s1
+        expect "globalLexicalInvalidation expected tier entry on script 1" (t1.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
+        expectNumber "globalLexicalInvalidation script 1 result" (3-3*depth) r1
+
+        let s2 = "let dynLetGlobal=77;readDyn()"
+        let r2, _ = runTieredPageScript "stack-js-tier-lex-2" options s2
+        expectNumber "globalLexicalInvalidation script 2 de-tiered result" (77-depth) r2
+
+        let s3 = "function readDyn2(){return dynLetGlobal"+spine+";}readDyn2()+readDyn2()+readDyn2()"
+        let r3, t3 = runTieredPageScript "stack-js-tier-lex-3" options s3
+        expect "globalLexicalInvalidation script 3 must not tier runtime global lexical" (not (t3.Contains("[tier-enter]",StringComparison.Ordinal)))
+        expectNumber "globalLexicalInvalidation script 3 result" (231-3*depth) r3
+    finally
+        Js.Program.resetForNavigation()
+
+let private prefilterSkipsNonTierable _depth =
+    let switchFn = fn 100 ["x"] [SSwitch(EVar "x", [{ Test = Some (num 1); Body = [SReturn(Some(num 10))] }; { Test = None; Body = [SReturn(Some(num 20))] }])]
+    let tryFn = fn 101 ["x"] [STry([SReturn(Some(EVar "x"))], Some { Binding = Some "e"; Body = [SReturn(Some(EVar "e"))] }, Some [SExpr(num 1)])]
+    let forOfLoop = SLoop(1, IterationKind.ForOf, Some(SVarDecl [{ Name = "v"; Kind = BindingKind.Var; Value = None }]), Some(EVar "xs"), None, [SExpr(EVar "v")])
+    let forOfFn = fn 102 ["xs"] [forOfLoop; SReturn(Some(num 1))]
+    let globalFn = fn 103 ["x"] [SReturn(Some(ECall(ERead(EVar "Math", Named "abs", false), Some(EVar "Math"), [EVar "x"], Method, false)))]
+    let closureFn = fn 104 ["x"] [SFunctionDecl("inner", fn 105 [] [SReturn(Some(EVar "x"))]); SReturn(Some(num 1))]
+    let globalThisFn = fn 106 [] [SReturn(Some EGlobalThis)]
+
+    expect "switchFn should be tier-eligible" (Tier.isTierFunctionEligible Set.empty switchFn)
+    expect "tryFn should be tier-eligible" (Tier.isTierFunctionEligible Set.empty tryFn)
+    expect "forOfFn should be tier-eligible" (Tier.isTierFunctionEligible Set.empty forOfFn)
+    expect "globalThisFn should be tier-eligible" (Tier.isTierFunctionEligible Set.empty globalThisFn)
+    expect "globalFn should require allowedGlobals" (not (Tier.isTierFunctionEligible Set.empty globalFn))
+    expect "globalFn should be eligible when Math is allowed" (Tier.isTierFunctionEligible (Set.ofList ["Math"]) globalFn)
+    expect "closureFn must be rejected by pre-filter" (not (Tier.isTierFunctionEligible Set.empty closureFn))
+    expect "ForOf loop itself must be rejected as OSR target" (not (Tier.isTierLoopEligible Set.empty forOfFn forOfLoop ["xs"; "v"]))
+
+    try
+        let options = ["JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","1"
+                       "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"]
+        let oldErr = Console.Error
+        use capturedErr = new StringWriter()
+        let actual, enterTrace =
+            try
+                Console.SetError capturedErr
+                runTieredPageScript "stack-js-tier-prefilter" options
+                    "function outerClosure(x){function inner(y){return x+y;}return inner(1);}outerClosure(10)+outerClosure(20)+outerClosure(30)"
+            finally Console.SetError oldErr
+        let skipTrace = capturedErr.ToString()
+        expect "pre-filter must not enter tier for closure function" (not (enterTrace.Contains("[tier-enter]",StringComparison.Ordinal)))
+        expect "pre-filter should log tier-skip in trace mode" (skipTrace.Contains("[tier-skip]",StringComparison.Ordinal))
+        expect "pre-filter must not tier-up closure function" (not (skipTrace.Contains("[tier-up]",StringComparison.Ordinal)))
+        expectNumber "prefilterSkipsNonTierable result" 63 actual
+    finally
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
       "js-tier-enter-backedge",promoted true; "js-tier-eobject-operands",objectTierOperands
       "js-tier-multi-navigation",multiNavigation; "js-baseline-suspend-finally",suspended
+      "js-tier-switch",switchTier; "js-tier-try-finally",tryCatchFinallyTier
+      "js-tier-for-of",forOfTier; "js-tier-allowed-globals",allowedGlobalsTier
+      "js-tier-global-lexical-invalidation",globalLexicalInvalidation
+      "js-tier-prefilter-skip",prefilterSkipsNonTierable
       "js-hl-receiver-dags",receiverDags; "js-ir-dump",shapeDump; "js-hl-with",withChain; "js-hl-ic-seed",icSeed; "js-compiler-thread",compilerThread ]

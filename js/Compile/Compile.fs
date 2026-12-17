@@ -832,6 +832,8 @@ let tryResolveSnapshotExternalCallTarget (key: string) : int64 option =
         Some(Js.Compile.BaselineV4.baselineLazyCompileCallbackPtr ())
     elif key = Js.Compile.BaselineV4.tierCompileImportKey then
         Some(Js.Compile.BaselineV4.tierCompileCallbackPtr ())
+    elif key = Js.Compile.BaselineV4.globalLexicalEpochBumpImportKey then
+        Some(Js.Compile.BaselineV4.globalLexicalEpochBumpCallbackPtr ())
     else
         None
 
@@ -3214,16 +3216,16 @@ let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
                 | true, n when n > 0 -> n
                 | true, _ -> 0
                 | false, _ -> defaultValue
-        let defaultCall, defaultBackedge = if pageTieringOptIn () then 100, 1000 else 0, 0
+        let defaultCall, defaultBackedge = if pageTieringOptIn () then 500, 2000 else 0, 0
         let calls, backedges = threshold "JS_HOT_CALL" defaultCall, threshold "JS_HOT_BACKEDGE" defaultBackedge
         if calls = 0 && backedges = 0 then None
         else
             Some { CallThreshold = calls; BackedgeThreshold = backedges
                    Trace = Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1"
-                   CompileFunction = fun fn witness ->
-                        compilePageTier jit fn.Parameters.Length witness (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunction fn)
-                   CompileLoop = fun fn loop locals witness ->
-                        compilePageTier jit locals.Length witness (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoop fn loop locals) }
+                   CompileFunction = fun fn allowedGlobals witness ->
+                        compilePageTier jit fn.Parameters.Length witness (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunctionWithGlobals allowedGlobals fn)
+                   CompileLoop = fun fn loop locals allowedGlobals witness ->
+                        compilePageTier jit locals.Length witness (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoopWithGlobals allowedGlobals fn loop locals) }
 
 let private compileBaselineV4
     (jit: JitCompiler)
