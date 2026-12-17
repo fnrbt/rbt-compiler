@@ -131,6 +131,20 @@ let private globalThis () =
 
 let private globalRead name = HL.JsPropGet(globalThis (), name)
 
+/// A value held in a runtime-context heap slot (the engine's internal intrinsics live
+/// there; nothing in a slot is reachable through a page-visible binding). The load is
+/// W32, as in QuoteLang's `runtimeContextGet`: the width is what makes the backend
+/// treat the result as a GC root (a W64 load is raw bits), and the slot holds the value
+/// zero-extended.
+let private runtimeContextSlotValue (slot: int64) =
+    HL.Load(
+        Js.IR.Types.W32,
+        Js.IR.Types.LoadKind Js.IR.Types.ValueKind.Value,
+        HL.Op(
+            Js.IR.Types.IAdd Js.IR.Types.W64,
+            [ HL.CtxPtr
+              HL.Const(Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + slot * 8L) ]))
+
 let private throwMissingGlobalReferenceError name =
     let intrinsics = runtimeContextSlotValue Js.QuoteLang.JsHeap.RuntimeContextSlot.iteratorIntrinsics
     let proto =
@@ -255,20 +269,6 @@ let private jumpTargetIndex (frames: Frame list) (jump: Stmt) =
     | SContinue None -> find (function ContinueFrame _ -> true | _ -> false)
     | SContinue(Some label) -> find (function ContinueFrame labels -> List.contains label labels | _ -> false)
     | other -> failwithf "jumpTargetIndex: not a jump statement: %A" other
-
-/// A value held in a runtime-context heap slot (the engine's internal intrinsics live
-/// there; nothing in a slot is reachable through a page-visible binding). The load is
-/// W32, as in QuoteLang's `runtimeContextGet`: the width is what makes the backend
-/// treat the result as a GC root (a W64 load is raw bits), and the slot holds the value
-/// zero-extended.
-let private runtimeContextSlotValue (slot: int64) =
-    HL.Load(
-        Js.IR.Types.W32,
-        Js.IR.Types.LoadKind Js.IR.Types.ValueKind.Value,
-        HL.Op(
-            Js.IR.Types.IAdd Js.IR.Types.W64,
-            [ HL.CtxPtr
-              HL.Const(Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + slot * 8L) ]))
 
 /// A rest parameter: a new array of the arguments the caller passed after the first
 /// `fixedCount`, read from the caller-pushed argument area (`js_arg_count` /
