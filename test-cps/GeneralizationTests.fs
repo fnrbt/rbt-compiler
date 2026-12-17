@@ -287,6 +287,13 @@ let private testAotEmissionAndLinking (arch: Target.Arch) =
         let serialized = serializeGcTable aotMod.GcTable
         let roundTripped = deserializeGcTable serialized
         let allSps = aotMod.GcTable |> Array.collect (fun g -> g.Safepoints)
+        // The wrapper calls a symbolic builtin without a JIT address. Its
+        // caller must still have a return-PC map in addition to the allocation.
+        let entry = aotMod.GcTable |> Array.find (fun f -> f.Name = "<main>")
+        failures <- failures + expect (sprintf "AOT %s symbolic call propagates GC effects to caller" tag)
+            (entry.Safepoints.Length >= 2 &&
+             entry.Safepoints |> Array.forall (fun sp ->
+                 sp.CodeOffset >= entry.CodeOffset && sp.CodeOffset < entry.CodeOffset + entry.CodeSize))
         let lookupOk =
             allSps.Length >= 2
             && (allSps |> Array.forall (fun sp ->

@@ -4348,8 +4348,11 @@ let computeAllocSafepointRoots (expr: Expr) : VReg array array =
 let computeAllocSafepointRootsForTesting (expr: Expr) : VReg array array =
     computeAllocSafepointRoots expr
 
+// Match genRegisteredBuiltinCall: AOT links external symbols without a JIT
+// address. Their effects still matter for live roots and transitive callers.
 let private registeredBuiltinMaySafepoint (builtins: BuiltinRegistry) name =
-    BuiltinRegistry.isRegistered builtins name
+    (BuiltinRegistry.isRegistered builtins name
+     || (CodegenThread.AotState.IsSome && not (isHeapRecordConstructorName name)))
     && not (match tryPackInlineBuiltin name with Some entry -> entry.NeverSafepoints | None -> false)
     && BuiltinRegistry.maySafepoint builtins name
 
@@ -10554,9 +10557,8 @@ let private jitEnsureGcTrampolineHelper (cfg: JitCfg) : int =
     match cfg.GcTrampolineHelper with
     | Some idx -> idx
     | None ->
-        let idx = jitNewBlock cfg
+        let idx = jitRootLabel cfg jitGcTrampolineHelperLabel
         cfg.GcTrampolineHelper <- Some idx
-        cfg.Labels.[jitGcTrampolineHelperLabel] <- idx
         // A frame of its own: the caller's bitmap root frame (pushed last before
         // the call) is then at FP+16 on every target, and leaving the frame
         // restores SP after the alignment.
@@ -12175,10 +12177,8 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         if cfg.Blocks.[blockIdx].Insns.Count > 1 then
             compactBlockInstructions cfg.Blocks.[blockIdx]
 
-    // Build CFunc for emission. Placement roots stay limited to <main> and real
-    // function entries; LabelMap is diagnostic and may include scoped local
-    // labels/helper blocks so tests can inspect generated code shape without
-    // making those labels executable roots.
+    // Each function, including the shared GC trampoline, owns one contiguous
+    // code range. Diagnostic labels and local continuations are not roots.
     let placementRoots =
         cfg.RootLabels
         |> Seq.map (fun name -> cfg.Labels.[name])
