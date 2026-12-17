@@ -548,12 +548,103 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             dateTimeFormatCore thisArg value parts |> ignore
             parts
 
+        and hasCurrencyCode (table: JsHeap.Value) (code: JsHeap.Value) =
+            let needle = JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "|") code) (JsHeap.stringLiteral "|")
+            let idxFn = JsHeap.get table (JsHeap.nameLiteral "indexOf")
+            Float.toInt (JsHeap.float64Bits (JsHeap.call1 idxFn table needle)) >= 0L
+
+        and currencyMinorDigits (code: JsHeap.Value) =
+            let zeroTable = JsHeap.stringLiteral "|JPY|KRW|VND|CLP|ISK|HUF|BIF|DJF|GNF|KMF|PYG|RWF|UGX|VUV|XAF|XOF|XPF|"
+            let threeTable = JsHeap.stringLiteral "|BHD|IQD|JOD|KWD|LYD|OMR|TND|"
+            if hasCurrencyCode zeroTable code then 0L
+            elif hasCurrencyCode threeTable code then 3L
+            else 2L
+
+        and currencyNameTable () =
+            JsHeap.stringLiteral "|USD=US Dollar|EUR=Euro|GBP=British Pound|JPY=Japanese Yen|CAD=Canadian Dollar|AUD=Australian Dollar|CHF=Swiss Franc|SEK=Swedish Krona|NOK=Norwegian Krone|DKK=Danish Krone|NZD=New Zealand Dollar|CNY=Chinese Yuan|HKD=Hong Kong Dollar|SGD=Singapore Dollar|KRW=South Korean Won|INR=Indian Rupee|BRL=Brazilian Real|MXN=Mexican Peso|PLN=Polish Zloty|AED=UAE Dirham|BHD=Bahraini Dinar|CLP=Chilean Peso|CZK=Czech Koruna|HUF=Hungarian Forint|IDR=Indonesian Rupiah|ILS=Israeli New Shekel|ISK=Icelandic Krona|KWD=Kuwaiti Dinar|MYR=Malaysian Ringgit|PHP=Philippine Peso|RUB=Russian Ruble|SAR=Saudi Riyal|THB=Thai Baht|TRY=Turkish Lira|TWD=New Taiwan Dollar|VND=Vietnamese Dong|ZAR=South African Rand|"
+
+        and currencyDisplayText (code: JsHeap.Value) (display: JsHeap.Value) =
+            if sameString display (JsHeap.stringLiteral "code") then
+                code
+            elif sameString display (JsHeap.stringLiteral "name") then
+                let found = findMappedDisplayName (currencyNameTable()) code
+                if usable found then found else code
+            elif sameString display (JsHeap.stringLiteral "narrowSymbol") then
+                let narrowTable = JsHeap.stringLiteral "|USD=$|CAD=$|AUD=$|NZD=$|HKD=$|MXN=$|SGD=$|TWD=$|EUR=€|GBP=£|JPY=¥|CNY=¥|KRW=₩|INR=₹|BRL=R$|ILS=₪|PHP=₱|VND=₫|TRY=₺|RUB=₽|THB=฿|SEK=kr|NOK=kr|DKK=kr|PLN=zł|"
+                let found = findMappedDisplayName narrowTable code
+                if usable found then found else code
+            else
+                let symTable = JsHeap.stringLiteral "|USD=$|EUR=€|GBP=£|JPY=¥|KRW=₩|CAD=CA$|AUD=A$|NZD=NZ$|HKD=HK$|MXN=MX$|CNY=CN¥|INR=₹|BRL=R$|TWD=NT$|ILS=₪|PHP=₱|VND=₫|TRY=₺|RUB=₽|THB=฿|"
+                let found = findMappedDisplayName symTable code
+                if usable found then found else code
+
+        and isSpacedCurrencyDisplay (code: JsHeap.Value) (display: JsHeap.Value) (symText: JsHeap.Value) =
+            if sameString display (JsHeap.stringLiteral "code") || sameString display (JsHeap.stringLiteral "name") then
+                true
+            elif sameString symText code then
+                true
+            elif sameString display (JsHeap.stringLiteral "narrowSymbol")
+                 && (sameString symText (JsHeap.stringLiteral "kr") || sameString symText (JsHeap.stringLiteral "zł")) then
+                true
+            else
+                false
+
         and numberFormatConstructor (thisArg: JsHeap.Value) (locales: JsHeap.Value) (options: JsHeap.Value) =
             let target = constructorTarget thisArg (JsHeap.nameLiteral "NumberFormat")
             storeLocale target locales |> ignore
             let style = optionString options (JsHeap.nameLiteral "style") (JsHeap.stringLiteral "decimal")
             JsHeap.set target (JsHeap.nameLiteral "__style") style |> ignore
             let isPercent = sameString style (JsHeap.stringLiteral "percent")
+            let isCurrency = sameString style (JsHeap.stringLiteral "currency")
+            let rawCurrency =
+                if usable options then JsHeap.get options (JsHeap.nameLiteral "currency")
+                else JsHeap.undefined()
+            let currencyCode =
+                if JsHeap.kind rawCurrency = JsHeap.ValueKind.undefined then
+                    if isCurrency then
+                        throwIntlError (JsHeap.nameLiteral "TypeError") (JsHeap.stringLiteral "Currency code is required with currency style.") |> ignore
+                    JsHeap.undefined()
+                else
+                    let s = JsHeap.toString rawCurrency
+                    if JsHeap.stringLength s = 3L && isAllAlpha s 0L 3L then
+                        JsHeap.stringAsciiUpper s
+                    else
+                        throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.concat (JsHeap.stringLiteral "Invalid currency code : ") s) |> ignore
+                        JsHeap.undefined()
+            let currencyDisplay =
+                let raw =
+                    if usable options then JsHeap.get options (JsHeap.nameLiteral "currencyDisplay")
+                    else JsHeap.undefined()
+                if JsHeap.kind raw = JsHeap.ValueKind.undefined then
+                    JsHeap.stringLiteral "symbol"
+                else
+                    let s = JsHeap.toString raw
+                    if sameString s (JsHeap.stringLiteral "symbol")
+                       || sameString s (JsHeap.stringLiteral "narrowSymbol")
+                       || sameString s (JsHeap.stringLiteral "code")
+                       || sameString s (JsHeap.stringLiteral "name") then
+                        s
+                    else
+                        throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.concat (JsHeap.stringLiteral "Invalid currencyDisplay: ") s) |> ignore
+                        JsHeap.stringLiteral "symbol"
+            let currencySign =
+                let raw =
+                    if usable options then JsHeap.get options (JsHeap.nameLiteral "currencySign")
+                    else JsHeap.undefined()
+                if JsHeap.kind raw = JsHeap.ValueKind.undefined then
+                    JsHeap.stringLiteral "standard"
+                else
+                    let s = JsHeap.toString raw
+                    if sameString s (JsHeap.stringLiteral "standard")
+                       || sameString s (JsHeap.stringLiteral "accounting") then
+                        s
+                    else
+                        throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.concat (JsHeap.stringLiteral "Invalid currencySign: ") s) |> ignore
+                        JsHeap.stringLiteral "standard"
+            if isCurrency then
+                JsHeap.set target (JsHeap.nameLiteral "__currency") currencyCode |> ignore
+                JsHeap.set target (JsHeap.nameLiteral "__currencyDisplay") currencyDisplay |> ignore
+                JsHeap.set target (JsHeap.nameLiteral "__currencySign") currencySign |> ignore
             let minDigits =
                 if usable options then
                     clampIntegerDigits (JsHeap.get options (JsHeap.nameLiteral "minimumIntegerDigits"))
@@ -568,11 +659,23 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                         if raw < 0L then 0L elif raw > 20L then 20L else raw
                     else fallback
                 else fallback
-            let minFraction = fractionOption (JsHeap.nameLiteral "minimumFractionDigits") 0L
-            let defaultMaxFraction = if isPercent then 0L else 3L
+            let hasMinFraction =
+                usable options && usable (JsHeap.get options (JsHeap.nameLiteral "minimumFractionDigits"))
+            let hasMaxFraction =
+                usable options && usable (JsHeap.get options (JsHeap.nameLiteral "maximumFractionDigits"))
+            let minorDigits = if isCurrency then currencyMinorDigits currencyCode else 0L
+            let defaultMinFraction = if isCurrency then minorDigits else 0L
+            let defaultMaxFraction =
+                if isCurrency then minorDigits
+                elif isPercent then 0L
+                else 3L
+            let rawMin = fractionOption (JsHeap.nameLiteral "minimumFractionDigits") defaultMinFraction
+            let rawMax = fractionOption (JsHeap.nameLiteral "maximumFractionDigits") defaultMaxFraction
+            let minFraction =
+                if not hasMinFraction && hasMaxFraction && rawMin > rawMax then rawMax
+                else rawMin
             let maxFraction =
-                let m = fractionOption (JsHeap.nameLiteral "maximumFractionDigits") defaultMaxFraction
-                if m < minFraction then minFraction else m
+                if rawMax < minFraction then minFraction else rawMax
             JsHeap.set target (JsHeap.nameLiteral "__minimumFractionDigits") (JsHeap.int minFraction) |> ignore
             JsHeap.set target (JsHeap.nameLiteral "__maximumFractionDigits") (JsHeap.int maxFraction) |> ignore
             let grouping =
@@ -585,8 +688,6 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.set target (JsHeap.nameLiteral "__notation") notation |> ignore
             let compactDisplay = optionString options (JsHeap.nameLiteral "compactDisplay") (JsHeap.stringLiteral "short")
             JsHeap.set target (JsHeap.nameLiteral "__compactDisplay") compactDisplay |> ignore
-            let hasMaxFraction =
-                usable options && usable (JsHeap.get options (JsHeap.nameLiteral "maximumFractionDigits"))
             JsHeap.set target (JsHeap.nameLiteral "__hasMaxFraction") (JsHeap.bool hasMaxFraction) |> ignore
             target
 
@@ -649,36 +750,124 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                     pushPart parts (JsHeap.stringLiteral "integer") (JsHeap.stringSlice digits pos chunkLen)
                     pos <- pos + chunkLen
 
+        and pushNumberPrefixParts (parts: JsHeap.Value) (negative: bool) (isCurrency: bool) (curText: JsHeap.Value) (curSpaced: bool) (curSuffix: bool) (isAccounting: bool) =
+            if usable parts then
+                if isCurrency && not curSuffix then
+                    if negative then
+                        if isAccounting then
+                            pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral "(")
+                        else
+                            pushPart parts (JsHeap.stringLiteral "minusSign") (JsHeap.stringLiteral "-")
+                    pushPart parts (JsHeap.stringLiteral "currency") curText
+                    if curSpaced then
+                        pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral " ")
+                elif negative then
+                    pushPart parts (JsHeap.stringLiteral "minusSign") (JsHeap.stringLiteral "-")
+
+        and pushNumberSuffixParts (parts: JsHeap.Value) (negative: bool) (isPercent: bool) (isCurrency: bool) (curText: JsHeap.Value) (curSuffix: bool) (isAccounting: bool) =
+            if usable parts then
+                if isCurrency then
+                    if curSuffix then
+                        pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral " ")
+                        pushPart parts (JsHeap.stringLiteral "currency") curText
+                    elif negative && isAccounting then
+                        pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral ")")
+                elif isPercent then
+                    pushPart parts (JsHeap.stringLiteral "percentSign") (JsHeap.stringLiteral "%")
+
+        and formatNumberWithAffixes (bodyText: JsHeap.Value) (negative: bool) (isPercent: bool) (isCurrency: bool) (curText: JsHeap.Value) (curSpaced: bool) (curSuffix: bool) (isAccounting: bool) =
+            let prefix =
+                if isCurrency && not curSuffix then
+                    let sign =
+                        if negative then
+                            if isAccounting then JsHeap.stringLiteral "(" else JsHeap.stringLiteral "-"
+                        else JsHeap.stringLiteral ""
+                    let space = if curSpaced then JsHeap.stringLiteral " " else JsHeap.stringLiteral ""
+                    JsHeap.concat (JsHeap.concat sign curText) space
+                elif negative then
+                    JsHeap.stringLiteral "-"
+                else
+                    JsHeap.stringLiteral ""
+            let suffix =
+                if isCurrency then
+                    if curSuffix then JsHeap.concat (JsHeap.stringLiteral " ") curText
+                    elif negative && isAccounting then JsHeap.stringLiteral ")"
+                    else JsHeap.stringLiteral ""
+                elif isPercent then
+                    JsHeap.stringLiteral "%"
+                else
+                    JsHeap.stringLiteral ""
+            JsHeap.concat (JsHeap.concat prefix bodyText) suffix
+
         and numberFormatCore (thisArg: JsHeap.Value) (value: JsHeap.Value) (parts: JsHeap.Value) =
             let bits = JsHeap.float64Bits value
             let plain = JsHeap.toString (JsHeap.numberFromFloat64Bits bits)
             let zero = Float.fromInt 0L
-            let negative = Float.cmp bits zero < 0L
+            let isNan = sameString plain (JsHeap.stringLiteral "NaN")
+            let negative = not isNan && Float.cmp bits zero < 0L
             let absBits = if negative then Float.sub zero bits else bits
             let million = Float.fromInt 1000000L
             let limit = Float.mul million (Float.fromInt 1000000000L)
+            let style =
+                let s = JsHeap.get thisArg (JsHeap.nameLiteral "__style")
+                if usable s then s else JsHeap.stringLiteral "decimal"
+            let isPercent = sameString style (JsHeap.stringLiteral "percent")
+            let isCurrency = sameString style (JsHeap.stringLiteral "currency")
+            let curCode =
+                if isCurrency then JsHeap.get thisArg (JsHeap.nameLiteral "__currency")
+                else JsHeap.undefined()
+            let curDisplay =
+                if isCurrency then
+                    let d = JsHeap.get thisArg (JsHeap.nameLiteral "__currencyDisplay")
+                    if usable d then d else JsHeap.stringLiteral "symbol"
+                else JsHeap.undefined()
+            let curSign =
+                if isCurrency then
+                    let sg = JsHeap.get thisArg (JsHeap.nameLiteral "__currencySign")
+                    if usable sg then sg else JsHeap.stringLiteral "standard"
+                else JsHeap.undefined()
+            let isAccounting = isCurrency && sameString curSign (JsHeap.stringLiteral "accounting")
+            let curSuffix = isCurrency && sameString curDisplay (JsHeap.stringLiteral "name")
+            let curText =
+                if isCurrency && usable curCode then currencyDisplayText curCode curDisplay
+                else JsHeap.stringLiteral ""
+            let curSpaced =
+                if isCurrency && usable curCode then isSpacedCurrencyDisplay curCode curDisplay curText
+                else false
             if not (isPlainDecimal plain) || Float.cmp absBits limit > 0L then
-                if usable parts then
-                    if sameString plain (JsHeap.stringLiteral "NaN") then
-                        pushPart parts (JsHeap.stringLiteral "nan") plain
-                    elif sameString plain (JsHeap.stringLiteral "Infinity") then
-                        pushPart parts (JsHeap.stringLiteral "infinity") plain
-                    elif sameString plain (JsHeap.stringLiteral "-Infinity") then
-                        pushPart parts (JsHeap.stringLiteral "minusSign") (JsHeap.stringLiteral "-")
-                        pushPart parts (JsHeap.stringLiteral "infinity") (JsHeap.stringLiteral "Infinity")
-                    elif negative && JsHeap.stringLength plain > 1L then
-                        pushPart parts (JsHeap.stringLiteral "minusSign") (JsHeap.stringLiteral "-")
-                        pushPart parts (JsHeap.stringLiteral "integer") (JsHeap.stringSlice plain 1L (JsHeap.stringLength plain - 1L))
-                    else
-                        pushPart parts (JsHeap.stringLiteral "integer") plain
-                plain
+                if isCurrency then
+                    let unsignedPlain =
+                        if negative && JsHeap.stringLength plain > 1L && sameString (JsHeap.stringSlice plain 0L 1L) (JsHeap.stringLiteral "-") then
+                            JsHeap.stringSlice plain 1L (JsHeap.stringLength plain - 1L)
+                        else plain
+                    pushNumberPrefixParts parts negative isCurrency curText curSpaced curSuffix isAccounting
+                    if usable parts then
+                        if sameString unsignedPlain (JsHeap.stringLiteral "NaN") then
+                            pushPart parts (JsHeap.stringLiteral "nan") unsignedPlain
+                        elif sameString unsignedPlain (JsHeap.stringLiteral "Infinity") then
+                            pushPart parts (JsHeap.stringLiteral "infinity") unsignedPlain
+                        else
+                            pushPart parts (JsHeap.stringLiteral "integer") unsignedPlain
+                    pushNumberSuffixParts parts negative isPercent isCurrency curText curSuffix isAccounting
+                    formatNumberWithAffixes unsignedPlain negative isPercent isCurrency curText curSpaced curSuffix isAccounting
+                else
+                    if usable parts then
+                        if sameString plain (JsHeap.stringLiteral "NaN") then
+                            pushPart parts (JsHeap.stringLiteral "nan") plain
+                        elif sameString plain (JsHeap.stringLiteral "Infinity") then
+                            pushPart parts (JsHeap.stringLiteral "infinity") plain
+                        elif sameString plain (JsHeap.stringLiteral "-Infinity") then
+                            pushPart parts (JsHeap.stringLiteral "minusSign") (JsHeap.stringLiteral "-")
+                            pushPart parts (JsHeap.stringLiteral "infinity") (JsHeap.stringLiteral "Infinity")
+                        elif negative && JsHeap.stringLength plain > 1L then
+                            pushPart parts (JsHeap.stringLiteral "minusSign") (JsHeap.stringLiteral "-")
+                            pushPart parts (JsHeap.stringLiteral "integer") (JsHeap.stringSlice plain 1L (JsHeap.stringLength plain - 1L))
+                        else
+                            pushPart parts (JsHeap.stringLiteral "integer") plain
+                    plain
             else
                 let storedMaxFraction = storedInt thisArg (JsHeap.nameLiteral "__maximumFractionDigits") 3L
                 let minFraction = storedInt thisArg (JsHeap.nameLiteral "__minimumFractionDigits") 0L
-                let style =
-                    let s = JsHeap.get thisArg (JsHeap.nameLiteral "__style")
-                    if usable s then s else JsHeap.stringLiteral "decimal"
-                let isPercent = sameString style (JsHeap.stringLiteral "percent")
                 let workAbsBits = if isPercent then Float.mul absBits (Float.fromInt 100L) else absBits
                 let notation = JsHeap.get thisArg (JsHeap.nameLiteral "__notation")
                 let isCompact = sameString notation (JsHeap.stringLiteral "compact")
@@ -761,9 +950,8 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                         if JsHeap.stringLength compactWord = 0L then JsHeap.stringLiteral ""
                         elif isLong then JsHeap.concat (JsHeap.stringLiteral " ") compactWord
                         else compactWord
+                    pushNumberPrefixParts parts negative isCurrency curText curSpaced curSuffix isAccounting
                     if usable parts then
-                        if negative then
-                            pushPart parts (JsHeap.stringLiteral "minusSign") (JsHeap.stringLiteral "-")
                         if useGrouping then
                             emitGroupedIntegerParts parts digits
                         else
@@ -775,11 +963,9 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                             if isLong then
                                 pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral " ")
                             pushPart parts (JsHeap.stringLiteral "compact") compactWord
-                        if isPercent then
-                            pushPart parts (JsHeap.stringLiteral "percentSign") (JsHeap.stringLiteral "%")
+                    pushNumberSuffixParts parts negative isPercent isCurrency curText curSuffix isAccounting
                     let body0 = JsHeap.concat (JsHeap.concat grouped fracPart) suffix
-                    let body = if isPercent then JsHeap.concat body0 (JsHeap.stringLiteral "%") else body0
-                    if negative then JsHeap.concat (JsHeap.stringLiteral "-") body else body
+                    formatNumberWithAffixes body0 negative isPercent isCurrency curText curSpaced curSuffix isAccounting
                 else
                     let maxFraction = if storedMaxFraction < minFraction then minFraction else storedMaxFraction
                     let effFrac = if maxFraction > 20L then 20L else maxFraction
@@ -793,9 +979,8 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                     let fracPart =
                         if JsHeap.stringLength fracDigits = 0L then JsHeap.stringLiteral ""
                         else JsHeap.concat (JsHeap.stringLiteral ".") fracDigits
+                    pushNumberPrefixParts parts negative isCurrency curText curSpaced curSuffix isAccounting
                     if usable parts then
-                        if negative then
-                            pushPart parts (JsHeap.stringLiteral "minusSign") (JsHeap.stringLiteral "-")
                         if useGrouping then
                             emitGroupedIntegerParts parts digits
                         else
@@ -803,11 +988,9 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                         if JsHeap.stringLength fracDigits > 0L then
                             pushPart parts (JsHeap.stringLiteral "decimal") (JsHeap.stringLiteral ".")
                             pushPart parts (JsHeap.stringLiteral "fraction") fracDigits
-                        if isPercent then
-                            pushPart parts (JsHeap.stringLiteral "percentSign") (JsHeap.stringLiteral "%")
+                    pushNumberSuffixParts parts negative isPercent isCurrency curText curSuffix isAccounting
                     let body0 = JsHeap.concat grouped fracPart
-                    let body = if isPercent then JsHeap.concat body0 (JsHeap.stringLiteral "%") else body0
-                    if negative then JsHeap.concat (JsHeap.stringLiteral "-") body else body
+                    formatNumberWithAffixes body0 negative isPercent isCurrency curText curSpaced curSuffix isAccounting
 
         and numberFormatFormat (thisArg: JsHeap.Value) (value: JsHeap.Value) =
             numberFormatCore thisArg value (JsHeap.undefined())
@@ -882,9 +1065,8 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                     let upper = JsHeap.call0 (JsHeap.get codeStr (JsHeap.nameLiteral "toUpperCase")) codeStr
                     findMappedDisplayName regTable upper
                 elif sameString dnType (JsHeap.stringLiteral "currency") then
-                    let curTable = JsHeap.stringLiteral "|USD=US Dollar|EUR=Euro|GBP=British Pound|JPY=Japanese Yen|CAD=Canadian Dollar|AUD=Australian Dollar|CHF=Swiss Franc|SEK=Swedish Krona|NOK=Norwegian Krone|DKK=Danish Krone|NZD=New Zealand Dollar|CNY=Chinese Yuan|HKD=Hong Kong Dollar|SGD=Singapore Dollar|KRW=South Korean Won|INR=Indian Rupee|BRL=Brazilian Real|MXN=Mexican Peso|PLN=Polish Zloty|"
                     let upper = JsHeap.call0 (JsHeap.get codeStr (JsHeap.nameLiteral "toUpperCase")) codeStr
-                    findMappedDisplayName curTable upper
+                    findMappedDisplayName (currencyNameTable()) upper
                 else
                     JsHeap.undefined()
             if usable resolved then resolved
@@ -1125,16 +1307,28 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             let style =
                 let s = JsHeap.get thisArg (JsHeap.nameLiteral "__style")
                 if usable s then s else JsHeap.stringLiteral "decimal"
-            JsObjectDef.defineDefault<NumberFormatOptionsBrand> [
-                JsObjectDef.data (JsHeap.nameLiteral "locale") (storedLocale thisArg)
-                JsObjectDef.data (JsHeap.nameLiteral "numberingSystem") (JsHeap.stringLiteral "latn")
-                JsObjectDef.data (JsHeap.nameLiteral "style") style
-                JsObjectDef.data (JsHeap.nameLiteral "notation") notation
-                JsObjectDef.data (JsHeap.nameLiteral "minimumIntegerDigits") (JsHeap.int (minimumIntegerDigits thisArg))
-                JsObjectDef.data (JsHeap.nameLiteral "minimumFractionDigits") (JsHeap.int (storedInt thisArg (JsHeap.nameLiteral "__minimumFractionDigits") 0L))
-                JsObjectDef.data (JsHeap.nameLiteral "maximumFractionDigits") (JsHeap.int (storedInt thisArg (JsHeap.nameLiteral "__maximumFractionDigits") 3L))
-            ]
-            |> JsObjectDef.value
+            let resolved =
+                JsObjectDef.defineDefault<NumberFormatOptionsBrand> [
+                    JsObjectDef.data (JsHeap.nameLiteral "locale") (storedLocale thisArg)
+                    JsObjectDef.data (JsHeap.nameLiteral "numberingSystem") (JsHeap.stringLiteral "latn")
+                    JsObjectDef.data (JsHeap.nameLiteral "style") style
+                    JsObjectDef.data (JsHeap.nameLiteral "notation") notation
+                    JsObjectDef.data (JsHeap.nameLiteral "minimumIntegerDigits") (JsHeap.int (minimumIntegerDigits thisArg))
+                    JsObjectDef.data (JsHeap.nameLiteral "minimumFractionDigits") (JsHeap.int (storedInt thisArg (JsHeap.nameLiteral "__minimumFractionDigits") 0L))
+                    JsObjectDef.data (JsHeap.nameLiteral "maximumFractionDigits") (JsHeap.int (storedInt thisArg (JsHeap.nameLiteral "__maximumFractionDigits") 3L))
+                ]
+                |> JsObjectDef.value
+            if sameString style (JsHeap.stringLiteral "currency") then
+                let cur = JsHeap.get thisArg (JsHeap.nameLiteral "__currency")
+                let curDisplay = JsHeap.get thisArg (JsHeap.nameLiteral "__currencyDisplay")
+                let curSign = JsHeap.get thisArg (JsHeap.nameLiteral "__currencySign")
+                if usable cur then
+                    JsHeap.defineOwnData resolved (JsHeap.nameLiteral "currency") cur |> ignore
+                JsHeap.defineOwnData resolved (JsHeap.nameLiteral "currencyDisplay")
+                    (if usable curDisplay then curDisplay else JsHeap.stringLiteral "symbol") |> ignore
+                JsHeap.defineOwnData resolved (JsHeap.nameLiteral "currencySign")
+                    (if usable curSign then curSign else JsHeap.stringLiteral "standard") |> ignore
+            resolved
 
         and supportedLocalesOf (_thisArg: JsHeap.Value) (locales: JsHeap.Value) (_options: JsHeap.Value) =
             let result = JsHeap.newArray 0L
