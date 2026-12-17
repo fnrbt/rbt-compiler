@@ -39,6 +39,16 @@ let private cases : (string * string list * string list * int64 * int64) list =
         "#endif"
         "let main (x: int) : int = width" ],
       0L, 4L
+      "function array: saturated and staged calls preserve physical arity",
+      [],
+      [ "let invoke (fs: (int64 -> int -> int)[]) i = fs.[i] 5L 3"
+        "let main (x: int) : int ="
+        "    let mutable calls = 0"
+        "    let fs = [| (fun a b -> int a * x + b); (fun a -> calls <- calls + 1; fun b -> int a - b) |]"
+        "    let first = invoke fs 0"
+        "    let second = invoke fs 1"
+        "    first * 100 + second * 10 + calls" ],
+      4L, 2321L
       "failwith caught by try/with",
       [],
       [ "let check (n: int) = if n > 3 then failwith \"too big\" else n"

@@ -6106,18 +6106,26 @@ and private shapeOf (env: Env) (e: FSharpExpr) =
     // slot, so start with its declared type, dropping one arrow per supplied
     // argument. Keep the Application stages separate: a unary closure can run
     // effects before producing the next one. Logical arrows are not arities.
-    let rec moduleFunctionType applied expr =
+    let remainingFunction applied (source: FSharpType) =
+        let mutable ty = (instantiate env source).StripAbbreviations()
+        let mutable remaining = applied
+        while remaining > 0 && ty.IsFunctionType do
+            ty <- ty.GenericArguments[1].StripAbbreviations()
+            remaining <- remaining - 1
+        if ty.IsFunctionType then ValueSome ty else ValueNone
+    let rec storedFunctionType applied expr =
         match expr with
-        | Application(fn, _, args) -> moduleFunctionType (applied + args.Length) (stripWrappers fn)
+        | Application(fn, _, args) -> storedFunctionType (applied + args.Length) (stripWrappers fn)
         | Call(None, v, _, _, []) when env.TopValues.ContainsKey(topKey v) ->
-            let mutable ty = (instantiate env v.FullType).StripAbbreviations()
-            let mutable remaining = applied
-            while remaining > 0 && ty.IsFunctionType do
-                ty <- ty.GenericArguments[1].StripAbbreviations()
-                remaining <- remaining - 1
-            if ty.IsFunctionType then ValueSome ty else ValueNone
+            remainingFunction applied v.FullType
+        // The same synthetic types occur for callbacks.[i] a b. GetArray's
+        // element type survives even when the inner Call reports the type of a.
+        | Call(None, v, _, [elem], [_; _]) when
+            v.DeclaringEntity |> Option.bind (fun ent -> SymbolKeys.tryFind ent.FullName v.CompiledName)
+            = Some SymbolKeys.GetArray ->
+            remainingFunction applied elem
         | _ -> ValueNone
-    match moduleFunctionType 0 inner with
+    match storedFunctionType 0 inner with
     | ValueSome ty -> shapeOfFSharpType ty
     | ValueNone -> shapeOfIn env inner.Type
 
