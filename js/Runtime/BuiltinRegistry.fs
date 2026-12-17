@@ -2880,8 +2880,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "method_str_toString" <@ fun (str: Val) ->
-            let s = Str.open_ str
-            Str.sub s 0L (Str.length s)
+            let len = Str.length (Str.open_ str)
+            if len = 0L then
+                Str.literal ""
+            else
+                let newStr = Str.create len
+                // Str.create can trigger GC, so reopen from the tagged root before reading.
+                let s = Str.open_ str
+                Str.copy newStr 0L s 0L len
+                Str.finish newStr
         @>
 
         // codePointAt(idx): same as charCodeAt for ASCII (single-byte encoding)
@@ -2897,8 +2904,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // substring(start, end): extract substring with clamping and swap
         define "method_str_substring" <@ fun (str: Val) (startIdx: Val) (endIdx: Val) ->
-            let s = Str.open_ str
-            let len = Str.length s
+            let len = Str.length (Str.open_ str)
             let mutable s' = if (int32 startIdx &&& 7) = 1 then int64 (decodeSmi startIdx) else 0L
             let mutable e' = if (int32 endIdx &&& 7) = 1 then int64 (decodeSmi endIdx) else len
             if s' < 0L then s' <- 0L
@@ -2909,29 +2915,37 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let tmp = s'
                 s' <- e'
                 e' <- tmp
-            Str.sub s s' (e' - s')
+            let subLen = e' - s'
+            if subLen = 0L then
+                Str.literal ""
+            else
+                let newStr = Str.create subLen
+                let s = Str.open_ str
+                Str.copy newStr 0L s s' subLen
+                Str.finish newStr
         @>
 
         // substr(start, length): extract substring by start + length
         define "method_str_substr" <@ fun (str: Val) (startIdx: Val) (lengthArg: Val) ->
-            let s = Str.open_ str
-            let len = Str.length s
+            let len = Str.length (Str.open_ str)
             let mutable start = if (int32 startIdx &&& 7) = 1 then int64 (decodeSmi startIdx) else 0L
             let reqLen = if (int32 lengthArg &&& 7) = 1 then int64 (decodeSmi lengthArg) else len
             if start < 0L then start <- len + start
             if start < 0L then start <- 0L
             if start >= len || reqLen <= 0L then
-                Str.sub s 0L 0L
+                Str.literal ""
             else
                 let mutable actualLen = reqLen
                 if actualLen > len - start then actualLen <- len - start
-                Str.sub s start actualLen
+                let newStr = Str.create actualLen
+                let s = Str.open_ str
+                Str.copy newStr 0L s start actualLen
+                Str.finish newStr
         @>
 
         // slice(start, end): extract with negative index support
         define "method_str_slice" <@ fun (str: Val) (startIdx: Val) (endIdx: Val) ->
-            let s = Str.open_ str
-            let len = Str.length s
+            let len = Str.length (Str.open_ str)
             let mutable start = if (int32 startIdx &&& 7) = 1 then int64 (decodeSmi startIdx) else 0L
             let mutable end_ = if (int32 endIdx &&& 7) = 1 then int64 (decodeSmi endIdx) else len
             if start < 0L then start <- len + start
@@ -2941,9 +2955,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if end_ < 0L then end_ <- 0L
             if end_ > len then end_ <- len
             if start >= end_ then
-                Str.sub s 0L 0L
+                Str.literal ""
             else
-                Str.sub s start (end_ - start)
+                let sliceLen = end_ - start
+                let newStr = Str.create sliceLen
+                let s = Str.open_ str
+                Str.copy newStr 0L s start sliceLen
+                Str.finish newStr
         @>
 
         defineLowLevel "method_str_indexOf" <@ fun (str: Val) (search: Val) (fromIdx: Val) ->
@@ -3052,33 +3070,53 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "method_str_trim" <@ fun (str: Val) ->
-            let s = Str.open_ str
-            let len = Str.length s
+            let s0 = Str.open_ str
+            let len = Str.length s0
             let mutable start = 0L
-            while start < len && Str.get s start <= 32L do
+            while start < len && Str.get s0 start <= 32L do
                 start <- start + 1L
             let mutable end' = len
-            while end' > start && Str.get s (end' - 1L) <= 32L do
+            while end' > start && Str.get s0 (end' - 1L) <= 32L do
                 end' <- end' - 1L
-            Str.sub s start (end' - start)
+            let outLen = end' - start
+            if outLen <= 0L then
+                Str.literal ""
+            else
+                let newStr = Str.create outLen
+                let s = Str.open_ str
+                Str.copy newStr 0L s start outLen
+                Str.finish newStr
         @>
 
         define "method_str_trimStart" <@ fun (str: Val) ->
-            let s = Str.open_ str
-            let len = Str.length s
+            let s0 = Str.open_ str
+            let len = Str.length s0
             let mutable start = 0L
-            while start < len && Str.get s start <= 32L do
+            while start < len && Str.get s0 start <= 32L do
                 start <- start + 1L
-            Str.sub s start (len - start)
+            let outLen = len - start
+            if outLen <= 0L then
+                Str.literal ""
+            else
+                let newStr = Str.create outLen
+                let s = Str.open_ str
+                Str.copy newStr 0L s start outLen
+                Str.finish newStr
         @>
 
         define "method_str_trimEnd" <@ fun (str: Val) ->
-            let s = Str.open_ str
-            let len = Str.length s
+            let s0 = Str.open_ str
+            let len = Str.length s0
             let mutable end' = len
-            while end' > 0L && Str.get s (end' - 1L) <= 32L do
+            while end' > 0L && Str.get s0 (end' - 1L) <= 32L do
                 end' <- end' - 1L
-            Str.sub s 0L end'
+            if end' <= 0L then
+                Str.literal ""
+            else
+                let newStr = Str.create end'
+                let s = Str.open_ str
+                Str.copy newStr 0L s 0L end'
+                Str.finish newStr
         @>
 
         defineLowLevel "method_str_startsWith" <@ fun (str: Val) (prefix: Val) ->
@@ -3117,11 +3155,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "method_str_repeat" <@ fun (str: Val) (count: Val) ->
-            let s = Str.open_ str
-            let len = Str.length s
+            let len = Str.length (Str.open_ str)
             let n = int64 (decodeSmi count)
             let newLen = len * n
             let newStr = Str.create newLen
+            // Str.create can trigger GC, so reopen from the tagged root before copying.
+            let s = Str.open_ str
             for rep = 0 to int n - 1 do
                 Str.copy newStr (int64 rep * len) s 0L len
             Str.finish newStr
@@ -3149,15 +3188,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "method_str_padStart" <@ fun (str: Val) (targetLen: Val) (fillStr: Val) ->
-            let s = Str.open_ str
-            let f = Str.open_ fillStr
-            let len = Str.length s
+            let len = Str.length (Str.open_ str)
             let target = int64 (decodeSmi targetLen)
             if target <= len then str
             else
-                let fillLen = Str.length f
+                let fillLen = Str.length (Str.open_ fillStr)
                 let padLen = target - len
                 let newStr = Str.create target
+                // Str.create can trigger GC, so reopen from the tagged roots before reading.
+                let s = Str.open_ str
+                let f = Str.open_ fillStr
                 let mutable i = 0L
                 let mutable fi = 0L
                 while i < padLen do
@@ -3170,15 +3210,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "method_str_padEnd" <@ fun (str: Val) (targetLen: Val) (fillStr: Val) ->
-            let s = Str.open_ str
-            let f = Str.open_ fillStr
-            let len = Str.length s
+            let len = Str.length (Str.open_ str)
             let target = int64 (decodeSmi targetLen)
             if target <= len then str
             else
-                let fillLen = Str.length f
+                let fillLen = Str.length (Str.open_ fillStr)
                 let padLen = target - len
                 let newStr = Str.create target
+                // Str.create can trigger GC, so reopen from the tagged roots before reading.
+                let s = Str.open_ str
+                let f = Str.open_ fillStr
                 Str.copy newStr 0L s 0L len
                 let mutable j = 0L
                 let mutable fi = 0L
@@ -3191,18 +3232,26 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "method_str_replace" <@ fun (str: Val) (search: Val) (replacement: Val) ->
-            let s = Str.open_ str
-            let sr = Str.open_ search
-            let r = Str.open_ replacement
-            let len = Str.length s
-            let searchLen = Str.length sr
-            let replLen = Str.length r
-            let foundAt = Str.find s sr 0L
+            let s0 = Str.open_ str
+            let sr0 = Str.open_ search
+            let len = Str.length s0
+            let searchLen = Str.length sr0
+            let replLen = Str.length (Str.open_ replacement)
+            let foundAt = Str.find s0 sr0 0L
             if foundAt = -1L then
-                Str.sub s 0L len
+                if len = 0L then
+                    Str.literal ""
+                else
+                    let newStr = Str.create len
+                    let s = Str.open_ str
+                    Str.copy newStr 0L s 0L len
+                    Str.finish newStr
             else
                 let newLen = len - searchLen + replLen
                 let newStr = Str.create newLen
+                // Str.create can trigger GC, so reopen from the tagged roots before copying.
+                let s = Str.open_ str
+                let r = Str.open_ replacement
                 Str.copy newStr 0L s 0L foundAt
                 Str.copy newStr foundAt r 0L replLen
                 let afterStart = foundAt + searchLen
@@ -3262,13 +3311,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let mLen = if matchText <> 0L then Str.length matchText else 0L
                         let matchPos = if mLen > 0L then Str.find s matchText pos else pos
                         let prefixLen = if matchPos >= 0L then matchPos - pos else 0L
-                        let prefix = Str.sub s pos prefixLen
+                        let prefix =
+                            if prefixLen <= 0L then Str.literal ""
+                            else
+                                let subBuf = Str.create prefixLen
+                                Str.copy subBuf 0L (Str.open_ str) pos prefixLen
+                                Str.finish subBuf
                         let curArr = Arr.open_ newArrOff
                         Arr.set curArr arrIdx prefix
                         arrIdx <- arrIdx + 1L
                         let mutable gi = 0L
                         while gi <= int64 numGroups do
-                            let gv = Arr.get matchArr gi
+                            let gv = Arr.get (Arr.open_ result) gi
                             let curArr = Arr.open_ newArrOff
                             Arr.set curArr arrIdx gv
                             arrIdx <- arrIdx + 1L
@@ -3276,14 +3330,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         pos <- if matchPos >= 0L then matchPos + mLen else pos + 1L
                         if mLen = 0L then pos <- pos + 1L
                         matchesDone <- matchesDone + 1L
-                let suffix = Str.sub s pos (sLen - pos)
+                let suffixLen = sLen - pos
+                let suffix =
+                    if suffixLen <= 0L then Str.literal ""
+                    else
+                        let subBuf = Str.create suffixLen
+                        Str.copy subBuf 0L (Str.open_ str) pos suffixLen
+                        Str.finish subBuf
                 let curArr = Arr.open_ newArrOff
                 Arr.set curArr arrIdx suffix
                 Arr.finish (Arr.open_ newArrOff)
             else
-                let sp = Str.open_ sep
-                let len = Str.length s
-                let sepLen = Str.length sp
+                let len = Str.length (Str.open_ str)
+                let sepLen = Str.length (Str.open_ sep)
                 if sepLen = 0L then
                     let newArr = Arr.create len
                     let newArrOff = toOffset newArr
@@ -3291,15 +3350,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let aligned = (totalBytes + 7L) &&& -8L
                     allocPtrSet (newArr + aligned) |> ignore
                     for i = 0 to int len - 1 do
+                        let ch = Str.get (Str.open_ str) (int64 i)
                         let curArr = Arr.open_ newArrOff
-                        Arr.set curArr (int64 i) (Str.char (Str.get s (int64 i)))
+                        Arr.set curArr (int64 i) (Str.char ch)
                     Arr.finish (Arr.open_ newArrOff)
                 else
                     let mutable count = 1L
                     let mutable p = 0L
                     let mutable counting = 1L
                     while counting = 1L do
-                        let idx = Str.find s sp p
+                        let idx = Str.find (Str.open_ str) (Str.open_ sep) p
                         if idx = -1L then counting <- 0L
                         else
                             count <- count + 1L
@@ -3313,25 +3373,35 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let mutable arrIdx = 0L
                     let mutable splitting = 1L
                     while splitting = 1L do
-                        let idx = Str.find s sp segStart
+                        let idx = Str.find (Str.open_ str) (Str.open_ sep) segStart
                         if idx = -1L then splitting <- 0L
                         else
-                            let piece = Str.sub s segStart (idx - segStart)
+                            let pieceLen = idx - segStart
+                            let piece =
+                                if pieceLen <= 0L then Str.literal ""
+                                else
+                                    let subBuf = Str.create pieceLen
+                                    Str.copy subBuf 0L (Str.open_ str) segStart pieceLen
+                                    Str.finish subBuf
                             let curArr = Arr.open_ newArrOff
                             Arr.set curArr arrIdx piece
                             arrIdx <- arrIdx + 1L
                             segStart <- idx + sepLen
-                    let lastPiece = Str.sub s segStart (len - segStart)
+                    let lastLen = len - segStart
+                    let lastPiece =
+                        if lastLen <= 0L then Str.literal ""
+                        else
+                            let subBuf = Str.create lastLen
+                            Str.copy subBuf 0L (Str.open_ str) segStart lastLen
+                            Str.finish subBuf
                     let curArr = Arr.open_ newArrOff
                     Arr.set curArr arrIdx lastPiece
                     Arr.finish (Arr.open_ newArrOff)
         @>
 
         define "method_str_split_remove_empty" <@ fun (str: Val) (sep: Val) ->
-            let s = Str.open_ str
-            let sp = Str.open_ sep
-            let len = Str.length s
-            let sepLen = Str.length sp
+            let len = Str.length (Str.open_ str)
+            let sepLen = Str.length (Str.open_ sep)
             if sepLen = 0L then
                 let newArr = Arr.create len
                 let newArrOff = toOffset newArr
@@ -3339,8 +3409,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let aligned = (totalBytes + 7L) &&& -8L
                 allocPtrSet (newArr + aligned) |> ignore
                 for i = 0 to int len - 1 do
+                    let ch = Str.get (Str.open_ str) (int64 i)
                     let curArr = Arr.open_ newArrOff
-                    Arr.set curArr (int64 i) (Str.char (Str.get s (int64 i)))
+                    Arr.set curArr (int64 i) (Str.char ch)
                 Arr.finish (Arr.open_ newArrOff)
             elif len <= 128L then
                 let newArr = Arr.create len
@@ -3352,18 +3423,26 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable arrIdx = 0L
                 let mutable splitting = 1L
                 while splitting = 1L do
-                    let idx = Str.find s sp segStart
+                    let idx = Str.find (Str.open_ str) (Str.open_ sep) segStart
                     if idx = -1L then
                         splitting <- 0L
                     else
                         if idx > segStart then
-                            let piece = Str.sub s segStart (idx - segStart)
+                            let pieceLen = idx - segStart
+                            let piece =
+                                let subBuf = Str.create pieceLen
+                                Str.copy subBuf 0L (Str.open_ str) segStart pieceLen
+                                Str.finish subBuf
                             let curArr = Arr.open_ newArrOff
                             Arr.set curArr arrIdx piece
                             arrIdx <- arrIdx + 1L
                         segStart <- idx + sepLen
                 if len > segStart then
-                    let lastPiece = Str.sub s segStart (len - segStart)
+                    let lastLen = len - segStart
+                    let lastPiece =
+                        let subBuf = Str.create lastLen
+                        Str.copy subBuf 0L (Str.open_ str) segStart lastLen
+                        Str.finish subBuf
                     let curArr = Arr.open_ newArrOff
                     Arr.set curArr arrIdx lastPiece
                     arrIdx <- arrIdx + 1L
@@ -3379,7 +3458,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable p = 0L
                 let mutable counting = 1L
                 while counting = 1L do
-                    let idx = Str.find s sp p
+                    let idx = Str.find (Str.open_ str) (Str.open_ sep) p
                     if idx = -1L then
                         counting <- 0L
                     else
@@ -3395,18 +3474,26 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable arrIdx = 0L
                 let mutable splitting = 1L
                 while splitting = 1L do
-                    let idx = Str.find s sp segStart
+                    let idx = Str.find (Str.open_ str) (Str.open_ sep) segStart
                     if idx = -1L then
                         splitting <- 0L
                     else
                         if idx > segStart then
-                            let piece = Str.sub s segStart (idx - segStart)
+                            let pieceLen = idx - segStart
+                            let piece =
+                                let subBuf = Str.create pieceLen
+                                Str.copy subBuf 0L (Str.open_ str) segStart pieceLen
+                                Str.finish subBuf
                             let curArr = Arr.open_ newArrOff
                             Arr.set curArr arrIdx piece
                             arrIdx <- arrIdx + 1L
                         segStart <- idx + sepLen
                 if len > segStart then
-                    let lastPiece = Str.sub s segStart (len - segStart)
+                    let lastLen = len - segStart
+                    let lastPiece =
+                        let subBuf = Str.create lastLen
+                        Str.copy subBuf 0L (Str.open_ str) segStart lastLen
+                        Str.finish subBuf
                     let curArr = Arr.open_ newArrOff
                     Arr.set curArr arrIdx lastPiece
                 Arr.finish (Arr.open_ newArrOff)
@@ -3430,11 +3517,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // String concatenation
         define "str_concat" <@ fun (a: Val) (b: Val) ->
+            let lenA = Str.length (Str.open_ a)
+            let lenB = Str.length (Str.open_ b)
+            let newStr = Str.create (lenA + lenB)
+            // Str.create can trigger GC, so reopen from the tagged roots before copying.
             let sa = Str.open_ a
             let sb = Str.open_ b
-            let lenA = Str.length sa
-            let lenB = Str.length sb
-            let newStr = Str.create (lenA + lenB)
             Str.copy newStr 0L sa 0L lenA
             Str.copy newStr lenA sb 0L lenB
             Str.finish newStr
@@ -3457,18 +3545,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if n = 0L then Str.set ns 0L 48L
                 else while n > 0L do Str.set ns pos (n % 10L + 48L); n <- n / 10L; pos <- pos - 1L
                 if isNeg then Str.set ns 0L 45L
-                Str.open_ (Str.finish ns)
+                Str.finish ns
 
             let js_add_array_elem_to_string (elem: Val) =
                 let elemTag = int32 elem &&& 7
                 if elemTag = 1 then
                     js_add_smi_to_string elem
                 elif int32 elem = 3 || int32 elem = 2 then
-                    Str.open_ (Str.literal "")
+                    Str.literal ""
                 elif int32 elem = 5 then
-                    Str.open_ (Str.literal "true")
+                    Str.literal "true"
                 elif int32 elem = 4 then
-                    Str.open_ (Str.literal "false")
+                    Str.literal "false"
                 elif elemTag = 0 && int32 elem <> 0 then
                     let mutable absElem = toAbsolute elem
                     let mutable elemHeapTag = int64 (JsString.tag (JsString.header absElem))
@@ -3477,13 +3565,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         absElem <- toAbsolute fwd
                         elemHeapTag <- int64 (JsString.tag (JsString.header absElem))
                     if elemHeapTag = 0L then
-                        numToStr absElem
+                        toOffset (numToStr absElem)
                     elif elemHeapTag = 1L then
-                        absElem
+                        toOffset absElem
                     else
-                        Str.open_ (Str.literal "[object Object]")
+                        Str.literal "[object Object]"
                 else
-                    Str.open_ (Str.literal "")
+                    Str.literal ""
 
             let js_add_array_to_string (arrayValue: Val) =
                 let mutable absArr = toAbsolute arrayValue
@@ -3494,27 +3582,48 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     arrHeapTag <- int64 (JsString.tag (JsString.header absArr))
                 let arrLen = Arr.length absArr
                 if arrLen = 0L then
-                    Str.open_ (Str.literal "")
+                    Str.literal ""
                 else
+                    let parts = Arr.create arrLen
+                    let partsVal = Arr.finish parts
                     let mutable totalLen = arrLen - 1L
                     let mutable ei = 0L
                     while ei < arrLen do
-                        let elemStr = js_add_array_elem_to_string (Arr.get absArr ei)
-                        totalLen <- totalLen + Str.length elemStr
+                        let mutable absArrNow = toAbsolute arrayValue
+                        let mutable arrHtNow = int64 (JsString.tag (JsString.header absArrNow))
+                        while arrHtNow = 7L do
+                            let fwd = (JsForwarding.forwarded (JsForwarding.header absArrNow))
+                            absArrNow <- toAbsolute fwd
+                            arrHtNow <- int64 (JsString.tag (JsString.header absArrNow))
+                        let elemStr = js_add_array_elem_to_string (Arr.get absArrNow ei)
+                        let mutable absParts = toAbsolute partsVal
+                        let mutable partsHt = int64 (JsString.tag (JsString.header absParts))
+                        while partsHt = 7L do
+                            let fwd = (JsForwarding.forwarded (JsForwarding.header absParts))
+                            absParts <- toAbsolute fwd
+                            partsHt <- int64 (JsString.tag (JsString.header absParts))
+                        Arr.set absParts ei elemStr
+                        totalLen <- totalLen + Str.length (Str.open_ elemStr)
                         ei <- ei + 1L
                     let result = Str.create totalLen
+                    let mutable partsNow = toAbsolute partsVal
+                    let mutable partsHtNow = int64 (JsString.tag (JsString.header partsNow))
+                    while partsHtNow = 7L do
+                        let fwd = (JsForwarding.forwarded (JsForwarding.header partsNow))
+                        partsNow <- toAbsolute fwd
+                        partsHtNow <- int64 (JsString.tag (JsString.header partsNow))
                     let mutable pos = 0L
                     let mutable ei2 = 0L
                     while ei2 < arrLen do
                         if ei2 > 0L then
                             Str.set result pos 44L
                             pos <- pos + 1L
-                        let elemStr = js_add_array_elem_to_string (Arr.get absArr ei2)
+                        let elemStr = Str.open_ (Arr.get partsNow ei2)
                         let elemLen = Str.length elemStr
                         Str.copy result pos elemStr 0L elemLen
                         pos <- pos + elemLen
                         ei2 <- ei2 + 1L
-                    Str.open_ (Str.finish result)
+                    Str.finish result
 
             let js_add_value_to_string (value: Val) =
                 let tag = int32 value &&& 7
@@ -3526,27 +3635,27 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         absValue <- toAbsolute fwd
                         heapTag <- int64 (JsString.tag (JsString.header absValue))
                     if heapTag = 1L then
-                        absValue
+                        toOffset absValue
                     elif heapTag = 0L then
-                        numToStr absValue
+                        toOffset (numToStr absValue)
                     elif heapTag = 4L then
                         js_add_array_to_string value
                     elif heapTag = 3L then
-                        Str.open_ (Str.literal "function() { [native code] }")
+                        Str.literal "function() { [native code] }"
                     else
-                        Str.open_ (Str.literal "[object Object]")
+                        Str.literal "[object Object]"
                 elif tag = 1 then
                     js_add_smi_to_string value
                 elif int32 value = 5 then
-                    Str.open_ (Str.literal "true")
+                    Str.literal "true"
                 elif int32 value = 4 then
-                    Str.open_ (Str.literal "false")
+                    Str.literal "false"
                 elif int32 value = 2 then
-                    Str.open_ (Str.literal "null")
+                    Str.literal "null"
                 elif int32 value = 3 then
-                    Str.open_ (Str.literal "undefined")
+                    Str.literal "undefined"
                 else
-                    Str.open_ (Str.literal "undefined")
+                    Str.literal "undefined"
 
             let js_add_slow (a: Val) (b: Val) =
                 let tagA = int32 a &&& 7
@@ -3574,43 +3683,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         htB <- int64 (JsString.tag (JsString.header absB))
                     if htB <> 0L then isStrB <- 1L
                 if isStrA = 1L || isStrB = 1L then
-                    let strA =
-                        if tagA = 0 && int32 a <> 0 then
-                            if htA = 1L then absA
-                            elif htA = 0L then numToStr absA
-                            else js_add_value_to_string a
-                        elif tagA = 1 then
-                            js_add_smi_to_string a
-                        elif int32 a = 5 then
-                            Str.open_ (Str.literal "true")
-                        elif int32 a = 4 then
-                            Str.open_ (Str.literal "false")
-                        elif int32 a = 2 then
-                            Str.open_ (Str.literal "null")
-                        elif int32 a = 3 then
-                            Str.open_ (Str.literal "undefined")
-                        else
-                            Str.open_ (Str.literal "undefined")
-                    let strB =
-                        if tagB = 0 && int32 b <> 0 then
-                            if htB = 1L then absB
-                            elif htB = 0L then numToStr absB
-                            else js_add_value_to_string b
-                        elif tagB = 1 then
-                            js_add_smi_to_string b
-                        elif int32 b = 5 then
-                            Str.open_ (Str.literal "true")
-                        elif int32 b = 4 then
-                            Str.open_ (Str.literal "false")
-                        elif int32 b = 2 then
-                            Str.open_ (Str.literal "null")
-                        elif int32 b = 3 then
-                            Str.open_ (Str.literal "undefined")
-                        else
-                            Str.open_ (Str.literal "undefined")
-                    let lenA = Str.length strA
-                    let lenB = Str.length strB
+                    let strValA =
+                        if tagA = 0 && int32 a <> 0 && htA = 1L then toOffset absA
+                        else js_add_value_to_string a
+                    let strValB =
+                        if htA = 1L && tagB = 0 && int32 b <> 0 && htB = 1L then toOffset absB
+                        else js_add_value_to_string b
+                    let lenA = Str.length (Str.open_ strValA)
+                    let lenB = Str.length (Str.open_ strValB)
                     let newStr = Str.create (lenA + lenB)
+                    // Str.create can trigger GC, so reopen from the tagged roots before copying.
+                    let strA = Str.open_ strValA
+                    let strB = Str.open_ strValB
                     Str.copy newStr 0L strA 0L lenA
                     Str.copy newStr lenA strB 0L lenB
                     Str.finish newStr
@@ -4220,13 +4304,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "js_base64_encode_latin1" <@ fun (input: Val) ->
-            let s = Str.open_ input
-            let len = Str.length s
+            let len = Str.length (Str.open_ input)
             if len <= 0L then
                 Str.literal ""
             else
                 let outLen = ((len + 2L) / 3L) * 4L
                 let out = Str.create outLen
+                // Str.create can trigger GC, so reopen from the tagged root before reading.
+                let s = Str.open_ input
                 let mutable i = 0L
                 let mutable wi = 0L
                 while i < len do
@@ -4316,6 +4401,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.literal ""
             else
                 let out = Str.create outLen
+                // Str.create can trigger GC, so reopen from the tagged root before reading.
+                let s = Str.open_ input
                 let mutable wi = 0L
                 i <- 0L
                 donePadding <- false
@@ -6721,24 +6808,32 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let resultArr = Arr.create (numGroups + 1L)
                     let arrSlots = numGroups + 1L
                     allocPtrSet (resultArr + ((8L + arrSlots * 4L + 7L) &&& (~~~7L))) |> ignore
+                    let resultVal0 = toOffset resultArr
                     let mutable gi = 0L
                     while gi <= numGroups do
                         let gs = int64 ((ptr<RegexCapture> (capsBase + gi * 8L) .*-> fun c -> c.Start) |> deref)
                         let ge = int64 ((ptr<RegexCapture> (capsBase + gi * 8L) .*-> fun c -> c.End) |> deref)
                         if gs >= 0L && ge >= 0L && ge >= gs then
-                            Arr.set resultArr gi (Str.sub s gs (ge - gs))
+                            let subLen = ge - gs
+                            let subStr =
+                                if subLen = 0L then Str.literal ""
+                                else
+                                    let subBuf = Str.create subLen
+                                    Str.copy subBuf 0L (Str.open_ strOff) gs subLen
+                                    Str.finish subBuf
+                            Arr.set (Arr.open_ resultVal0) gi subStr
                         else
-                            Arr.set resultArr gi (Val 3)  // undefined
+                            Arr.set (Arr.open_ resultVal0) gi (Val 3)  // undefined
                         gi <- gi + 1L
                     if statefulMatch <> 0L && flags &&& 17L <> 0L then
                         let endPos = load32int (capsBase + 4L)
-                        store32i (re + 4L) endPos |> ignore
+                        store32i (toAbsolute reOff + 4L) endPos |> ignore
                     // The backtracking stack is dead. Publish the start (and indices array
                     // in RuntimeScratchRoot0 when hasIndices is set) without re-running.
                     store32i scratchBase (int32 tryPos) |> ignore
                     if flags &&& 128L <> 0L then
                         let ctx = contextBase()
-                        store64i (ctx + ContextOffsets.RuntimeScratchRoot1) (int64 (toOffset resultArr)) |> ignore
+                        store64i (ctx + ContextOffsets.RuntimeScratchRoot1) (int64 resultVal0) |> ignore
                         let indicesArr = Arr.create (numGroups + 1L)
                         let mutable ii = 0L
                         while ii <= numGroups do
@@ -6760,7 +6855,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         resultVal <- Val (int32 (load64i (ctx + ContextOffsets.RuntimeScratchRoot1)))
                         store64i (ctx + ContextOffsets.RuntimeScratchRoot1) 0L |> ignore
                     else
-                        resultVal <- toOffset resultArr
+                        resultVal <- resultVal0
                     searching <- 0L
                 elif sticky then
                     searching <- 0L
@@ -6927,13 +7022,21 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 else
                     let resultArr = Arr.create matchCount
                     allocPtrSet (resultArr + ((8L + matchCount * 4L + 7L) &&& (~~~7L))) |> ignore
+                    let resultVal = toOffset resultArr
                     let mutable mi = 0L
                     while mi < matchCount do
                         let ms = int64 ((ptr<RegexCapture> (posBase + mi * 8L) .*-> fun c -> c.Start) |> deref)
                         let me = int64 ((ptr<RegexCapture> (posBase + mi * 8L) .*-> fun c -> c.End) |> deref)
-                        Arr.set resultArr mi (Str.sub s ms (me - ms))
+                        let subLen = me - ms
+                        let subStr =
+                            if subLen <= 0L then Str.literal ""
+                            else
+                                let subBuf = Str.create subLen
+                                Str.copy subBuf 0L (Str.open_ strOff) ms subLen
+                                Str.finish subBuf
+                        Arr.set (Arr.open_ resultVal) mi subStr
                         mi <- mi + 1L
-                    toOffset resultArr
+                    resultVal
         @>
 
         // __regex_match_all: string offset -> RegExp offset -> array of match arrays.
@@ -6986,24 +7089,33 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if neededScratch <= scratchSize then matchCount else 0L
             let resultArr = Arr.create resultLen
             allocPtrSet (resultArr + ((8L + resultLen * 4L + 7L) &&& (~~~7L))) |> ignore
+            let resultVal = toOffset resultArr
             let mutable mi = 0L
             while mi < resultLen do
                 let matchArr = Arr.create (numGroups + 1L)
                 let arrSlots = numGroups + 1L
                 allocPtrSet (matchArr + ((8L + arrSlots * 4L + 7L) &&& (~~~7L))) |> ignore
+                let matchVal = toOffset matchArr
                 let src = capsStoreBase + mi * numSlots * 4L
                 let mutable gi = 0L
                 while gi <= numGroups do
                     let gs = int64 ((ptr<RegexCapture> (src + gi * 8L) .*-> fun c -> c.Start) |> deref)
                     let ge = int64 ((ptr<RegexCapture> (src + gi * 8L) .*-> fun c -> c.End) |> deref)
                     if gs >= 0L && ge >= 0L && ge >= gs then
-                        Arr.set matchArr gi (Str.sub s gs (ge - gs))
+                        let subLen = ge - gs
+                        let subStr =
+                            if subLen = 0L then Str.literal ""
+                            else
+                                let subBuf = Str.create subLen
+                                Str.copy subBuf 0L (Str.open_ strOff) gs subLen
+                                Str.finish subBuf
+                        Arr.set (Arr.open_ matchVal) gi subStr
                     else
-                        Arr.set matchArr gi (Val 3)
+                        Arr.set (Arr.open_ matchVal) gi (Val 3)
                     gi <- gi + 1L
-                Arr.set resultArr mi (toOffset matchArr)
+                Arr.set (Arr.open_ resultVal) mi matchVal
                 mi <- mi + 1L
-            toOffset resultArr
+            resultVal
         @>
 
         // __str_replace_re: string offset -> RegExp offset -> replacement string offset -> result string offset
@@ -7072,6 +7184,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 totalLen <- totalLen + (sLen - prevEnd)  // trailing non-matched segment
 
                 let result = Str.create totalLen
+                // Str.create can trigger GC, so reopen from the tagged roots before copying.
+                let s = Str.open_ strOff
+                let replStr = Str.open_ replOff
                 let mutable wp = 0L
                 prevEnd <- 0L
                 mi <- 0L
@@ -8260,16 +8375,64 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     pos <- pos + 1L
                     j <- j + 1L
             elif tag = 0 && int32 value <> 0 then
-                // Heap object: check for string
-                let absV = toAbsolute value
-                let heapTag = load8i absV
+                // Heap object: chase forwarding pointers before checking string/number tag.
+                let mutable absV = toAbsolute value
+                let mutable heapTag = load8i absV
+                while heapTag = 7L do
+                    absV <- toAbsolute (load32i (absV + 4L))
+                    heapTag <- load8i absV
                 if heapTag = 1L then
-                    // String: copy bytes
+                    // String: encode UTF-16 code units as UTF-8
                     let len = Str.length absV
                     let mutable i = 0L
                     while i < len && pos < bufSize - 1L do
-                        store8i (bufBase + pos) (Str.get absV i) |> ignore
-                        pos <- pos + 1L
+                        let cu = Str.get absV i
+                        if cu < 0x80L then
+                            store8i (bufBase + pos) cu |> ignore
+                            pos <- pos + 1L
+                        elif cu < 0x800L then
+                            if pos + 1L < bufSize - 1L then
+                                store8i (bufBase + pos) (0xC0L ||| (cu >>> 6)) |> ignore
+                                store8i (bufBase + pos + 1L) (0x80L ||| (cu &&& 0x3FL)) |> ignore
+                                pos <- pos + 2L
+                            else
+                                i <- len
+                        elif cu >= 0xD800L && cu <= 0xDBFFL && i + 1L < len then
+                            let cu2 = Str.get absV (i + 1L)
+                            if cu2 >= 0xDC00L && cu2 <= 0xDFFFL then
+                                if pos + 3L < bufSize - 1L then
+                                    let cp = 0x10000L + (((cu - 0xD800L) <<< 10) ||| (cu2 - 0xDC00L))
+                                    store8i (bufBase + pos) (0xF0L ||| (cp >>> 18)) |> ignore
+                                    store8i (bufBase + pos + 1L) (0x80L ||| ((cp >>> 12) &&& 0x3FL)) |> ignore
+                                    store8i (bufBase + pos + 2L) (0x80L ||| ((cp >>> 6) &&& 0x3FL)) |> ignore
+                                    store8i (bufBase + pos + 3L) (0x80L ||| (cp &&& 0x3FL)) |> ignore
+                                    pos <- pos + 4L
+                                    i <- i + 1L
+                                else
+                                    i <- len
+                            elif pos + 2L < bufSize - 1L then
+                                store8i (bufBase + pos) 0xEFL |> ignore
+                                store8i (bufBase + pos + 1L) 0xBFL |> ignore
+                                store8i (bufBase + pos + 2L) 0xBDL |> ignore
+                                pos <- pos + 3L
+                            else
+                                i <- len
+                        elif cu >= 0xDC00L && cu <= 0xDFFFL then
+                            if pos + 2L < bufSize - 1L then
+                                store8i (bufBase + pos) 0xEFL |> ignore
+                                store8i (bufBase + pos + 1L) 0xBFL |> ignore
+                                store8i (bufBase + pos + 2L) 0xBDL |> ignore
+                                pos <- pos + 3L
+                            else
+                                i <- len
+                        else
+                            if pos + 2L < bufSize - 1L then
+                                store8i (bufBase + pos) (0xE0L ||| (cu >>> 12)) |> ignore
+                                store8i (bufBase + pos + 1L) (0x80L ||| ((cu >>> 6) &&& 0x3FL)) |> ignore
+                                store8i (bufBase + pos + 2L) (0x80L ||| (cu &&& 0x3FL)) |> ignore
+                                pos <- pos + 3L
+                            else
+                                i <- len
                         i <- i + 1L
                 elif heapTag = 0L then
                     // Number: the managed core formats it into its fixed buffer.

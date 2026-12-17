@@ -13922,11 +13922,12 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             let liveA = coerce_liveBits (int64 a)
             let liveB = coerce_liveBits (int64 b)
             if coerce_heapTag liveA = 1L && coerce_heapTag liveB = 1L then
-                let absA = liveA + QMarkers.heapBase()
-                let absB = liveB + QMarkers.heapBase()
-                let lenA = Str.length absA
-                let lenB = Str.length absB
+                let lenA = Str.length (liveA + QMarkers.heapBase())
+                let lenB = Str.length (liveB + QMarkers.heapBase())
                 let newStr = Str.create (lenA + lenB)
+                // Str.create can trigger GC, so reopen from the tagged roots before copying.
+                let absA = coerce_liveBits (int64 a) + QMarkers.heapBase()
+                let absB = coerce_liveBits (int64 b) + QMarkers.heapBase()
                 Str.copy newStr 0L absA 0L lenA
                 Str.copy newStr lenA absB 0L lenB
                 int64 (Str.finish newStr)
