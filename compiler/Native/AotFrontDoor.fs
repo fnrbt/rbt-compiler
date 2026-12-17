@@ -377,8 +377,8 @@ let kernelRuntime () : AotModule =
 
 /// Compile the sources and run the entry natively in this process (JIT; `rbtc --run`), for tests
 /// that execute the same F# source under rbt and another compiler. The entry's arguments are
-/// `extraArgs` (e.g. a host buffer address) followed by `opts.EntryArgs`. Plain scalar programs:
-/// no F# runtime builtins (strings, arrays) and no native-host kernel runtime; a 1 MiB semispace.
+/// `extraArgs` (e.g. a host buffer address) followed by `opts.EntryArgs`. The native JIT
+/// supplies F# runtime builtins and a 1 MiB semispace, not the kernel runtime.
 /// Returns the entry's result.
 let runNative (opts: Options) (extraArgs: int64 list) : int64 =
     installPacks ()
@@ -389,10 +389,14 @@ let runNative (opts: Options) (extraArgs: int64 list) : int64 =
         try TL.buildEntryMain opts.Entry ((extraArgs @ opts.EntryArgs) |> List.map (fun n -> HL.Lit(HL.LInt n)))
         finally Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- savedDefines
     use table = new Js.Runtime.NativeFuncTable.NativeFuncTable(4096)
+    let pool = lazy (LiteralPool(8L, Js.QuoteLang.TypedPtr.StringObject.encode))
     let low =
-        Js.Runtime.NativeFuncTable.withLoweringHooks table (fun () ->
-            let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
-            let cps = Pipeline.compile m
-            LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false)
-    let result, _, _ = Js.Runtime.SemispaceRuntime.compileAndRunNative (1 <<< 20) true None BuiltinRegistry.empty table low
+        lowerWithLiteralPool pool (fun () ->
+            Js.Runtime.NativeFuncTable.withLoweringHooks table (fun () ->
+                let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
+                let cps = Pipeline.compile m
+                LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false))
+    let runtimeBuiltins jit registry = Js.Runtime.NativeBuiltins.compileJit (Js.Asm.Backend.current ()) jit registry
+    let result, _, _ =
+        Js.Runtime.SemispaceRuntime.compileAndRunNativeWithLiterals (1 <<< 20) true None BuiltinRegistry.empty runtimeBuiltins pool.Value.Bytes table low
     result

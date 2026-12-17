@@ -18,6 +18,28 @@ let runAll () : int =
             failures <- failures + 1
     try
         try
+            let jitPath = Path.Combine(dir, "jit.fs")
+            let jitSource = """module Jit
+[<Measure>] type page
+let half (x: int64<'u>) = x / 2L
+let read (i:int) () = i
+let main (x:int) =
+    let mutable i = x
+    let saved = read i
+    let live = fun () -> read i ()
+    let a = Array.create 3 saved
+    let hex = sprintf "%x:%d"
+    i <- i + 1
+    if half 10L<page> <> 5L<page> then -1
+    elif int (char 65535 + char 1) <> 0 then -2
+    elif sprintf "100%%" <> "100%" then -3
+    elif sprintf "%d:%d:%d" -9223372036854775808L 0 9223372036854775807L <> "-9223372036854775808:0:9223372036854775807" then -4
+    elif hex 255 9 <> "ff:9" then -5
+    else a.[2]() * 10 + live ()
+"""
+            File.WriteAllText(jitPath, jitSource)
+            let jit = AotFrontDoor.runNative (AotFrontDoor.defaultOptions [ jitPath ] "main") [ 4L ]
+            check "JIT: measured arithmetic, char wrap and captured arguments in a closure array" (jit = 45L) (string jit)
             let path = Path.Combine(dir, "closures.fs")
             File.WriteAllText(path, "module A1\nlet apply (f: int -> int) (v: int) = f v + 1\nlet main (x: int) : int = apply (fun y -> y * 3) x + apply (fun y -> y + x) 100\n")
             let m = AotFrontDoor.compile { AotFrontDoor.defaultOptions [ path ] "main" with EntryArgs = [ 5L ] }

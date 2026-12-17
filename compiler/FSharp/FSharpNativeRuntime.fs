@@ -174,6 +174,31 @@ let stringPack : NativeBuiltins.Pack =
                     i <- i + 1L
                 if equal = 1L then 5 else 4
         @>
+        NativeBuiltins.define batch "fsharp_char_to_string" <@ fun (code: int64) ->
+            let s = Str.create 1L
+            Str.set s 0L code
+            Str.finish s
+        @>
+        // Keep the quotient signed: negating the whole of Int64.MinValue
+        // would overflow. Only the individual remainders need a sign change.
+        NativeBuiltins.define batch "fsharp_int64_to_string" <@ fun (num: int64) ->
+            let mutable len = if num < 0L then 2L else 1L
+            let mutable q = num / 10L
+            while q <> 0L do
+                len <- len + 1L
+                q <- q / 10L
+            let s = Str.create len
+            let mutable pos = len
+            let mutable n = num
+            let first = if num < 0L then 1L else 0L
+            while pos > first do
+                pos <- pos - 1L
+                let d = n % 10L
+                Str.set s pos (if d < 0L then 48L - d else 48L + d)
+                n <- n / 10L
+            if num < 0L then Str.set s 0L 45L
+            Str.finish s
+        @>
         let maxConcatLength = Js.QuoteLang.TypedPtr.PrebuiltRangeError.MaxStringLength
         let invalidConcat = NativeBuiltins.InvalidBlockSizeReason
         NativeBuiltins.define batch "str_concat" <@ fun (a: Val) (b: Val) ->

@@ -3,10 +3,10 @@
 ///   rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--sources-from LIST] FILE...
 ///   rbtc --run [--buffer BYTES] [--dump WORDS] [--entry NAME] [--arg N]... [--define SYM]... FILE...
 ///
-/// --run compiles and runs the entry natively in this process instead (plain scalar programs: no F#
-/// runtime builtins, no kernel runtime) and prints "result N". --buffer allocates BYTES of zeroed host
+/// --run executes the entry in this process with F# builtins but no kernel runtime
+/// and prints "result N". --buffer allocates BYTES of zeroed host
 /// memory and passes its address as the first argument; --dump prints its first WORDS int64 words
-/// afterwards, one "wI V" line each. For tests that run the same source under rbt and fsc.
+/// afterwards, one "wI V" line each. For differential tests against a reference implementation.
 ///
 /// Crypto routines the program calls go to OUT with extension ".crypto.rbo", the F# runtime builtins
 /// it calls to ".runtime.rbo" (companion modules, linked with OUT). --kernel also writes the

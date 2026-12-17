@@ -414,6 +414,8 @@ type private Specialization =
 
 type private Env =
     { Vars: Dictionary<FSharpMemberOrFunctionOrValue, Ident.Ident>
+      /// Values already supplied to a compiler-generated partial application.
+      Snapshots: (FSharpMemberOrFunctionOrValue * Ident.Ident) list
       /// Top-level corpus VALUES (no parameters). A value cannot be generic (the F# value
       /// restriction), so it needs no specialization. A reference to one arrives as a
       /// zero-argument Call (`voidTags` is `Call(None, voidTags, [], [], [])`, not a Value), and
@@ -504,7 +506,8 @@ let private typeVariablesOf (ty: FSharpType) : FSharpGenericParameter list =
     while pending.Count <> 0 do
         let node = pending.Pop().StripAbbreviations()
         if node.IsGenericParameter then result.Add node.GenericParameter
-        else
+        // A concrete measure expression has no GenericArguments in FCS.
+        elif node.HasTypeDefinition || node.IsFunctionType || node.IsTupleType || node.IsStructTupleType || node.IsAnonRecordType then
             let args = node.GenericArguments
             for i = args.Count - 1 downto 0 do pending.Push args[i]
     List.ofSeq result
@@ -4342,6 +4345,21 @@ let private composedApplier split leaf root : Applier =
             return value
         | _ -> return! leaf root expected args }
 
+// FCS eta-expands `show i` into `fun generated -> show i generated`. Unlike
+// a source lambda, the generated chain and its call share the application
+// range. A mutable argument is read NOW, even when the closure runs later.
+let private suppliedMutables (lambda: FSharpExpr) =
+    let rec peel e =
+        match stripDebugPoints e with
+        | Lambda(p, body) when p.IsCompilerGenerated && body.Range = lambda.Range -> peel body
+        | Call(_, _, _, _, args) | Application(_, _, args) ->
+            args |> List.choose (fun arg ->
+                match stripWrappers arg with
+                | Value v when v.IsMutable -> Some(v, arg)
+                | _ -> None)
+        | _ -> []
+    peel lambda
+
 let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = lowering {
     let e = stripDebugPoints expr
     match e with
@@ -4358,6 +4376,9 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
     | ForEachIdiom(source, loopVar, body) -> return! lowerForEachLoop env e source loopVar body
 
     | Const(value, ty) -> return lowerConst env value ty e
+
+    | Value v when not env.Snapshots.IsEmpty && env.Snapshots |> List.exists (fun (source, _) -> source = v) ->
+        return HL.Var(snd (List.find (fun (source, _) -> source = v) env.Snapshots))
 
     | Value v when env.Cells.Contains v && env.Vars.ContainsKey v ->
         return cellGet [ shapeOfIn env v.FullType ] 0 (HL.Var env.Vars[v])
@@ -4388,7 +4409,7 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
     // higher-order intrinsic site, and a binding is only materialised if the body uses it as a
     // value - in which case it must be a LetRec, because writing a closure into the boxed var
     // that a plain Let would produce trips ClosureConvert's "stale write of boxed var".
-    | Let((v, bind, _), body) when (match stripWrappers bind with Lambda _ -> true | _ -> false) ->
+    | Let((v, bind, _), body) when (match stripWrappers bind with Lambda _ as l -> (suppliedMutables l).IsEmpty | _ -> false) ->
         let lambda = stripWrappers bind
         let id = freshIdent v.CompiledName
         env.Lambdas[v] <- (lambda, id)
@@ -4458,14 +4479,25 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
         // the functions nested in it).
         let saved = noAllocActive
         if noAllocLambdas.Count <> 0 && noAllocLambdas.Contains(noAllocRangeKey e.Range) then noAllocActive <- true
-        match! peelLambdas env e with
+        let! snapshots =
+            suppliedMutables e |> Lowering.mapList (fun (v, arg) -> lowering {
+                let! value = valueOf env arg
+                let id = freshOfShape "supplied" value.Shape
+                env.CaptureShapes[id] <- value.Shape
+                return (v, id), value.Expr
+            })
+        let inner =
+            if snapshots.IsEmpty then env
+            else { env with Snapshots = (List.map fst snapshots) @ env.Snapshots }
+        match! peelLambdas inner e with
         | None ->
             noAllocActive <- saved
             return unsupported "lambda" e
         | Some(paramIds, body, resultShape) ->
             let fnId = freshIdent "lambda"
             noAllocActive <- saved
-            return materialiseClosure env fnId paramIds resultShape body (HL.Var fnId)
+            let closure = materialiseClosure env fnId paramIds resultShape body (HL.Var fnId)
+            return List.foldBack (fun ((_, id), value) acc -> HL.Let([ id ], value, acc)) snapshots closure
 
     | Application(f, _, args) ->
         // FCS models an instance PROPERTY access as a Call to the getter wrapped in an
@@ -4599,6 +4631,18 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
         // `structAt<'T> address`: the overlay IS its address (see RawOverlay.fs).
         let! v = valueOf env address
         return coerceIntExpr W64 v.Expr v.Shape
+    // A literal-only sprintf and the head of a stored formatter (`let p =
+    // sprintf "%d:%d"`) are standalone Calls, not Applications.
+    | Call(None, mfv, _, _, [ format ]) when isSprintf mfv ->
+        let shapes, result = flattenCurriedFunctionShape (shapeOf env e)
+        let ids = shapes |> List.map (freshOfShape "format_arg")
+        let values = List.map2 (fun id shape -> { Expr = HL.Var id; Shape = shape }) ids shapes
+        match formatLiteralOf format |> Option.bind (fun text -> formatPrintf true text values) with
+        | Some formatted when ids.IsEmpty -> return formatted
+        | Some formatted ->
+            let fn = freshIdent "formatter"
+            return materialiseClosure env fn ids result formatted (HL.Var fn)
+        | None -> return unsupported "sprintf without matching arguments" e
     | Call(objOpt, mfv, _, _, args) -> return! lowerCall env e (objOpt |> Option.map peelAddress) mfv args
     | CallWithWitnesses(objOpt, mfv, _, _, _, args) ->
         // The witness args are dropped: |Call| sees the same node without them, and for a
@@ -6662,10 +6706,11 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
                                         return intBinaryForShape value.Shape intBinaryOps[name] value.Expr (coerceIntExpr W64 count.Expr count.Shape)
                                     | _ -> return unsupported (sprintf "shift of a value of shape %A" value.Shape) e
                                 | _ -> return unsupported "shift expects two arguments" e
-                            elif isCoreOperators && intBinaryOps.ContainsKey name && allSameWidthInts then
+                            elif isCoreOperators && intBinaryOps.ContainsKey name && (allSameWidthInts || (allIntish && argShape = CharValue)) then
                                 let! operands = Lowering.mapList (lower env) args
+                                let widthShape = if argShape = CharValue then IntValue(W16, Unsigned) else argShape
                                 match operands with
-                                | [ left; right ] -> return intBinaryForShape argShape intBinaryOps[name] left right
+                                | [ left; right ] -> return intBinaryForShape widthShape intBinaryOps[name] left right
                                 | _ -> return unsupported (sprintf "operator '%s' expects two arguments" name) e
                             elif isCoreOperators && name = "op_LogicalNot" then
                                 let! operands = Lowering.mapList (valueOf env) args
@@ -9493,6 +9538,7 @@ let private initialiserIsPure (e: FSharpExpr) : bool =
 
 let private newEntryEnv () : Env =
     { Vars = Dictionary<_, _>(symbolIdentity)
+      Snapshots = []
       TopValues = Dictionary<_, _>(HashIdentity.Structural)
       // The module record: a heap record (built here or kept in the world).
       Globals = freshIdent "module_values" |> Ident.withKind ValueKind.Value
