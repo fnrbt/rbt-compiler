@@ -1431,12 +1431,25 @@ let private intrinsicsAndBuiltinsTier depth =
               SReturn(Some(EVar "o")) ]
     let privGetFn = fn 606 ["o"] [SReturn(Some(EBuiltinCall("js_private_get", [EVar "o"; num 1])))]
     let unknownBuiltinFn = fn 607 ["o"] [SReturn(Some(EBuiltinCall("js_object_freeze", [EVar "o"])))]
+    let dynamicImportFn =
+        fn 608 []
+            [ SExpr(call (ERead(EIntrinsic Js.Lang.Ast.DirectEval, Computed(ELiteral(LNumber(float Js.QuoteLang.JsHeap.IteratorIntrinsic.dynamicImport))), false)) [ELiteral(LString "./x.js"); num 0])
+              SReturn(Some(num 1)) ]
+    let newTargetFn =
+        fn 609 []
+            [ SReturn(Some(call (ERead(EIntrinsic Js.Lang.Ast.DirectEval, Computed(ELiteral(LNumber(float Js.QuoteLang.JsHeap.IteratorIntrinsic.getNewTarget))), false)) [EThis])) ]
+    let withHasBindingFn =
+        fn 610 ["o"]
+            [ SReturn(Some(call (ERead(EIntrinsic Js.Lang.Ast.DirectEval, Computed(ELiteral(LNumber(float Js.QuoteLang.JsHeap.IteratorIntrinsic.withHasBinding))), false)) [EVar "o"; ELiteral(LString "x")])) ]
 
     expect "EIntrinsic DefineData/DefineAccessor/CopyDataProperties should be eligible" (Tier.isTierFunctionEligible Set.empty allowedIntrinsicFn)
-    expect "RealmIntrinsicCall MakeArguments must be rejected" (not (Tier.isTierFunctionEligible Set.empty makeArgsFn))
+    expect "RealmIntrinsicCall MakeArguments should be eligible" (Tier.isTierFunctionEligible Set.empty makeArgsFn)
     expect "bare EIntrinsic DirectEval must be rejected" (not (Tier.isTierFunctionEligible Set.empty bareDirectEvalFn))
+    expect "DynamicImport realm intrinsic must be rejected" (not (Tier.isTierFunctionEligible Set.empty dynamicImportFn))
+    expect "NewTarget realm intrinsic must be rejected" (not (Tier.isTierFunctionEligible Set.empty newTargetFn))
+    expect "WithHasBinding realm intrinsic must be rejected" (not (Tier.isTierFunctionEligible Set.empty withHasBindingFn))
     expect "safe allocating EBuiltinCalls should be eligible" (Tier.isTierFunctionEligible Set.empty safeBuiltinsFn)
-    expect "js_private_get EBuiltinCall must be rejected" (not (Tier.isTierFunctionEligible Set.empty privGetFn))
+    expect "js_private_get EBuiltinCall should be eligible" (Tier.isTierFunctionEligible Set.empty privGetFn)
     expect "non-allowlisted EBuiltinCall must be rejected" (not (Tier.isTierFunctionEligible Set.empty unknownBuiltinFn))
 
     let oldPoison = Js.Runtime.Builtins.setGcPoison true
@@ -1694,6 +1707,168 @@ let private restParametersTier depth =
         Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
         Js.Program.resetForNavigation()
 
+let private argumentsAndIntrinsicsTier depth =
+    let spine = String.replicate depth "-1"
+    // Unit eligibility checks for child CalleeBinding, top-level CalleeBinding, and OSR tail CalleeBinding guard.
+    let makeArgsStmt =
+        SExpr(ECall(ERead(EIntrinsic Js.Lang.Ast.DirectEval, Computed(ELiteral(LNumber(float Js.QuoteLang.JsHeap.IteratorIntrinsic.makeArguments))), false), Some(ELiteral LUndefined), [EVar "arguments"; EVar "%callee"; ELiteral(LBool false)], Plain, false))
+    let childSloppyArgs =
+        { fn 802 [] [ makeArgsStmt; SReturn(Some(ERead(EVar "arguments", Named "length", false))) ] with
+            RestParameter = Some "arguments"
+            CalleeBinding = Some "%callee" }
+    let parentWithSloppyChild =
+        fn 801 []
+            [ SFunctionDecl("inner", childSloppyArgs)
+              SReturn(Some(call (EVar "inner") [num 10; num 20])) ]
+    let loopStmt =
+        SLoop(1, For, Some(SVarDecl [{ Name = "i"; Kind = Var; Value = Some(num 0) }]), Some(EBinary(Js.Lang.Ast.Lt, EVar "i", ERead(EVar "arguments", Named "length", false))), Some(EAssign(EVar "i", EBinary(Js.Lang.Ast.Add, EVar "i", num 1))), [SExpr(EAssign(EVar "acc", EBinary(Js.Lang.Ast.Add, EVar "acc", ERead(EVar "arguments", Computed(EVar "i"), false))))])
+    let sloppyOsrFn =
+        { fn 803 []
+            [ makeArgsStmt
+              SVarDecl [{ Name = "acc"; Kind = Var; Value = Some(num 0) }; { Name = "i"; Kind = Var; Value = Some(num 0) }]
+              loopStmt
+              SReturn(Some(EVar "acc")) ] with
+            RestParameter = Some "arguments"
+            CalleeBinding = Some "%callee" }
+    let badTailLoop =
+        SLoop(2, While, None, Some(ELiteral(LBool true)), None, [SExpr(EVar "%callee"); SBreak None])
+    let badTailFn =
+        { fn 804 []
+            [ makeArgsStmt
+              badTailLoop
+              SReturn(Some(num 0)) ] with
+            RestParameter = Some "arguments"
+            CalleeBinding = Some "%callee" }
+    expect "child sloppy CalleeBinding + MakeArguments should be eligible" (Tier.isTierFunctionEligible Set.empty parentWithSloppyChild)
+    expect "top-level sloppy CalleeBinding + MakeArguments should be eligible" (Tier.isTierFunctionEligible Set.empty childSloppyArgs)
+    expect "sloppy CalleeBinding OSR loop should be eligible" (Tier.isTierLoopEligible Set.empty sloppyOsrFn loopStmt ["arguments"; "acc"; "i"; "%callee"])
+    expect "sloppy CalleeBinding mentioned in OSR tail must be rejected" (not (Tier.isTierLoopEligible Set.empty badTailFn badTailLoop ["arguments"; "%callee"]))
+
+    let oldPoison = Js.Runtime.Builtins.setGcPoison true
+    try
+        let callOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+              "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+
+        // 1. Strict arguments (length, indexed read, Array.from, strict callee descriptor + TypeError)
+        //    both in a top-level tiered function and in a child function.
+        //    Note: uses `arguments['callee']` / `Reflect.get(arguments, 'callee')` because
+        //    `arguments.callee` is seeded to `ICGet` and `ic_slow_get` currently reads array-companion
+        //    slots without checking accessor flags (pre-existing runtime bug in Builtins.fs).
+        let strictSource =
+            "function strictArgsTop(x) {" +
+            "  'use strict';" +
+            "  var arr = Array.from(arguments);" +
+            "  if (Array.isArray(arguments)) return 750 + arguments.length;" +
+            "  var d = Object.getOwnPropertyDescriptor(arguments, 'callee');" +
+            "  if (!d || typeof d.get !== 'function' || typeof d.set !== 'function' || d.enumerable || d.configurable) return 740;" +
+            "  var calleeThrew = 0;" +
+            "  try { void arguments['callee']; calleeThrew = 1; } catch (e) { calleeThrew = (e instanceof TypeError) ? 2 : 3; }" +
+            "  if (calleeThrew !== 2) return 700 + calleeThrew;" +
+            "  function strictChild(y) {" +
+            "    'use strict';" +
+            "    var cArr = Array.from(arguments);" +
+            "    var childThrew = 0;" +
+            "    try { void Reflect.get(arguments, 'callee'); childThrew = 1; } catch (e) { childThrew = (e instanceof TypeError) ? 2 : 3; }" +
+            "    if (childThrew !== 2) return 800 + childThrew;" +
+            "    return arguments.length + arguments[0] + arguments[1] + cArr[2] + y;" +
+            "  }" +
+            "  var cr = strictChild(5, 6, 7);" +
+            "  if (cr !== 26) return 6000 + (cr | 0);" +
+            "  return arguments.length + arguments[0] + arguments[1] + arr[2] + x + cr" + spine + ";" +
+            "}" +
+            "strictArgsTop(10, 20, 30) + strictArgsTop(10, 20, 30)"
+        let rStrict, tStrict = runTieredPageScript "stack-js-tier-strict-args" callOpts strictSource
+        expect "argumentsAndIntrinsicsTier expected strictArgsTop call tier entry" (tStrict.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
+        expectNumber "argumentsAndIntrinsicsTier strict arguments result" (198 - 2*depth) rStrict
+        Js.Program.resetForNavigation()
+
+        // 2. Sloppy arguments + arguments.callee identity (top-level + nested child),
+        //    mapped arguments mutation, and OSR loop with sloppy arguments.
+        let sloppySource =
+            "function sloppyTop(a, b) {" +
+            "  var pad = [arguments.length, { k: a }];" +
+            "  if (arguments.callee !== sloppyTop) throw new Error('top callee mismatch');" +
+            "  a = a + 1;" +
+            "  var mapped = arguments[0];" +
+            "  function sloppyChild(c) {" +
+            "    if (arguments.callee !== sloppyChild) throw new Error('child callee mismatch');" +
+            "    function sloppyGrandchild() {" +
+            "      if (arguments.callee !== sloppyGrandchild) throw new Error('grandchild callee mismatch');" +
+            "      return arguments.length + arguments[0];" +
+            "    }" +
+            "    return arguments.length + arguments[1] + c + sloppyGrandchild(9);" +
+            "  }" +
+            "  return pad[0] + mapped + b + sloppyChild(4, 8)" + spine + ";" +
+            "}" +
+            "sloppyTop(10, 20) + sloppyTop(10, 20)"
+        // sloppyGrandchild(9): 1 + 9 = 10; sloppyChild(4, 8): 2 + 8 + 4 + 10 = 24
+        // sloppyTop(10, 20): 2 + 11 + 20 + 24 = 57; * 2 = 114.
+        let rSloppy, tSloppy = runTieredPageScript "stack-js-tier-sloppy-args" callOpts sloppySource
+        expect "argumentsAndIntrinsicsTier expected sloppyTop call tier entry" (tSloppy.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
+        expectNumber "argumentsAndIntrinsicsTier sloppy arguments result" (114 - 2*depth) rSloppy
+        Js.Program.resetForNavigation()
+
+        let osrOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","0"; "JS_HOT_BACKEDGE","1"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+              "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+        let sloppyOsrSource =
+            "function sloppyArgsLoop(n) {" +
+            "  var sum = 0;" +
+            "  for (var i = 0; i < n; i++) {" +
+            "    var arr = Array.from(arguments);" +
+            "    sum += arr[0] + arr[1] + (arguments.callee === sloppyArgsLoop ? 1 : 0);" +
+            "  }" +
+            "  return sum" + spine + ";" +
+            "}" +
+            "sloppyArgsLoop(6, 3)"
+        // Each iter (6 times): 6 + 3 + 1 = 10; total = 60.
+        let rSloppyOsr, tSloppyOsr = runTieredPageScript "stack-js-tier-sloppy-args-osr" osrOpts sloppyOsrSource
+        expect "argumentsAndIntrinsicsTier expected sloppyArgsLoop backedge tier entry" (tSloppyOsr.Contains("[tier-enter] backedge FuncId=1 ",StringComparison.Ordinal))
+        expectNumber "argumentsAndIntrinsicsTier sloppy arguments OSR result" (60 - depth) rSloppyOsr
+        Js.Program.resetForNavigation()
+
+        // 3. Destructuring ([a, ...rest], { a, ...rest }), object spread ({ ...obj }),
+        //    #privateField reads/writes/in, derived class super()/super.m(), and BigInt literal.
+        let featuresSource =
+            "function testIntrinsicsAndBuiltins(xs, obj, start) {" +
+            "  var [first, ...tail] = xs;" +
+            "  var { a, ...restObj } = obj;" +
+            "  var spread = { ...restObj, z: first };" +
+            "  var assigned = Object.assign({ w: 1 }, spread);" +
+            "  class Base {" +
+            "    #secret = 10;" +
+            "    constructor(v) { this.#secret = v; }" +
+            "    readSecret() { return this.#secret; }" +
+            "    writeSecret(v) { this.#secret = v; }" +
+            "    hasSecret(other) { return #secret in other; }" +
+            "    baseVal() { return 7; }" +
+            "  }" +
+            "  class Derived extends Base {" +
+            "    #tag = 5;" +
+            "    constructor(v) { super(v); this.#tag = v + 1; }" +
+            "    total() { return this.readSecret() + this.#tag + super.baseVal(); }" +
+            "  }" +
+            "  var d = new Derived(start);" +
+            "  d.writeSecret(start + 2);" +
+            "  var big = 9007199254740993n;" +
+            "  var bigOk = (big - 9007199254740990n) === 3n ? 1 : 0;" +
+            "  var hasOk = d.hasSecret(d) && !d.hasSecret({}) ? 1 : 0;" +
+            "  return a + tail.length + tail[1] + assigned.b + assigned.z + assigned.w + d.total() + bigOk + hasOk" + spine + ";" +
+            "}" +
+            "testIntrinsicsAndBuiltins([2, 4, 6], { a: 3, b: 8 }, 10) + testIntrinsicsAndBuiltins([2, 4, 6], { a: 3, b: 8 }, 10)"
+        // first=2, tail=[4,6] (len=2, tail[1]=6), a=3, restObj={b:8}, spread={b:8,z:2}, assigned={w:1,b:8,z:2}
+        // d.writeSecret(12), d.#tag=11, super.baseVal()=7 -> d.total() = 12 + 11 + 7 = 30
+        // sum = 3 + 2 + 6 + 8 + 2 + 1 + 30 + 1 + 1 = 54; * 2 = 108.
+        let rFeat, tFeat = runTieredPageScript "stack-js-tier-intrinsics-features" callOpts featuresSource
+        expect "argumentsAndIntrinsicsTier expected testIntrinsicsAndBuiltins call tier entry" (tFeat.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
+        expectNumber "argumentsAndIntrinsicsTier features result" (108 - 2*depth) rFeat
+    finally
+        Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
@@ -1713,6 +1888,7 @@ let cases : (string * (int -> unit)) list =
       "js-add-slow-gc-poison",jsAddSlowGcPoison
       "js-tier-upward-child-captures",upwardChildCapturesTier
       "js-tier-intrinsics-builtins",intrinsicsAndBuiltinsTier
+      "js-tier-arguments-intrinsics",argumentsAndIntrinsicsTier
       "js-tier-async-queue",asyncQueueTier
       "js-b4-call-construct-polyic",callConstructPolyIc
       "js-b4-prop-polyic",propPolyIc

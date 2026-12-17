@@ -141,18 +141,39 @@ let private tierEnvBuiltinFacts =
       "baseline_closure_env",
       { Js.IR.BuiltinMetadata.packBuiltinFactsOf Js.IR.SemanticDomains.JavaScriptSemantics with
           RootArgs = Js.IR.BuiltinMetadata.RootArgsAt []
+          Result = Js.IR.BuiltinMetadata.ResultIsRoot }
+      "js_object_assign",
+      { Js.IR.BuiltinMetadata.packBuiltinFactsOf Js.IR.SemanticDomains.JavaScriptSemantics with
+          RootArgs = Js.IR.BuiltinMetadata.RootArgsAt [ 0; 1 ]
+          Result = Js.IR.BuiltinMetadata.ResultIsRoot }
+      "js_object_get_prototype_static",
+      { Js.IR.BuiltinMetadata.packBuiltinFactsOf Js.IR.SemanticDomains.JavaScriptSemantics with
+          RootArgs = Js.IR.BuiltinMetadata.RootArgsAt [ 0 ]
+          Result = Js.IR.BuiltinMetadata.ResultIsRoot }
+      "js_object_set_prototype_static",
+      { Js.IR.BuiltinMetadata.packBuiltinFactsOf Js.IR.SemanticDomains.JavaScriptSemantics with
+          RootArgs = Js.IR.BuiltinMetadata.RootArgsAt [ 0; 1 ]
+          Result = Js.IR.BuiltinMetadata.ResultIsRoot }
+      "fn_is_page_function",
+      { Js.IR.BuiltinMetadata.packBuiltinFactsOf Js.IR.SemanticDomains.JavaScriptSemantics with
+          RootArgs = Js.IR.BuiltinMetadata.RootArgsAt [ 0 ]
           Result = Js.IR.BuiltinMetadata.ResultIsRoot } ]
 
-/// Ensure BuiltinMetadata classifies baseline_env_slot_get/set and baseline_closure_env
-/// (including when standalone tests invoke JsIRToHL without Js.Program.ensureJitInitialized).
+let private needsTierBuiltinFacts () =
+    Js.IR.BuiltinMetadata.semanticDomain "baseline_env_slot_get" = Js.IR.SemanticDomains.UnknownSemantics
+    || Js.IR.BuiltinMetadata.semanticDomain "baseline_env_slot_set" = Js.IR.SemanticDomains.UnknownSemantics
+    || Js.IR.BuiltinMetadata.semanticDomain "baseline_closure_env" = Js.IR.SemanticDomains.UnknownSemantics
+    || Js.IR.BuiltinMetadata.resultRootKind "js_object_assign" = Js.IR.BuiltinMetadata.ResultRootUnknown
+    || Js.IR.BuiltinMetadata.resultRootKind "js_object_get_prototype_static" = Js.IR.BuiltinMetadata.ResultRootUnknown
+    || Js.IR.BuiltinMetadata.resultRootKind "js_object_set_prototype_static" = Js.IR.BuiltinMetadata.ResultRootUnknown
+    || Js.IR.BuiltinMetadata.resultRootKind "fn_is_page_function" = Js.IR.BuiltinMetadata.ResultRootUnknown
+
+/// Ensure BuiltinMetadata classifies baseline_env_slot_get/set, baseline_closure_env,
+/// and tiered JS builtins (including when standalone tests invoke JsIRToHL without Js.Program.ensureJitInitialized).
 let ensureTierEnvBuiltinFacts () =
-    if Js.IR.BuiltinMetadata.semanticDomain "baseline_env_slot_get" = Js.IR.SemanticDomains.UnknownSemantics
-       || Js.IR.BuiltinMetadata.semanticDomain "baseline_env_slot_set" = Js.IR.SemanticDomains.UnknownSemantics
-       || Js.IR.BuiltinMetadata.semanticDomain "baseline_closure_env" = Js.IR.SemanticDomains.UnknownSemantics then
+    if needsTierBuiltinFacts () then
         lock tierEnvBuiltinFactsGate (fun () ->
-            if Js.IR.BuiltinMetadata.semanticDomain "baseline_env_slot_get" = Js.IR.SemanticDomains.UnknownSemantics
-               || Js.IR.BuiltinMetadata.semanticDomain "baseline_env_slot_set" = Js.IR.SemanticDomains.UnknownSemantics
-               || Js.IR.BuiltinMetadata.semanticDomain "baseline_closure_env" = Js.IR.SemanticDomains.UnknownSemantics then
+            if needsTierBuiltinFacts () then
                 let existing = (Js.IR.Backend.current()).BuiltinFacts
                 Js.IR.BuiltinMetadata.setPackBuiltinFacts (existing @ tierEnvBuiltinFacts))
 
@@ -1739,6 +1760,7 @@ let private scriptVarNames (program: Program) =
 
 let compileProgramWithOptions (options: CompileOptions) (program: Program) : HL.Module =
     tmpCounter <- 0
+    ensureTierEnvBuiltinFacts ()
     // JsIR name reads are already lowered as live globalThis property reads
     // unless the name is lexical. There is no managed-global constant map
     // here, so AllowGlobalConstFold has no equivalent site.
@@ -1779,6 +1801,45 @@ let compileProgramWithOptions (options: CompileOptions) (program: Program) : HL.
 let compileProgram (program: Program) : HL.Module =
     compileProgramWithOptions defaultCompileOptions program
 
+let private safeTierBuiltinNames =
+    Set.ofList [
+        "to_string"
+        "regex_compile"
+        "obj_create"
+        "fn_apply"
+        "js_construct_apply"
+        "js_object_assign"
+        "js_bigint_from_string"
+        "js_private_get"
+        "js_private_set"
+        "js_object_get_prototype_static"
+        "js_object_set_prototype_static"
+        "fn_is_page_function"
+        "reflect_get"
+    ]
+
+let private safeRealmIntrinsicIndices =
+    Set.ofList [
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.privateGet
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.privateSet
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.privateDefine
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.privateDefineAccessor
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.privateHas
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.privateNameAlloc
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.superConstructor
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.derivedConstructorReturn
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.copyDataProperties
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.objectLiteralProto
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.strictFailure
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.destructOpen
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.destructStep
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.destructRest
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.destructClose
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.copyDataExcluding
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.tdzError
+        float Js.QuoteLang.JsHeap.IteratorIntrinsic.makeArguments
+    ]
+
 /// Only represent states for which the two tiers agree on all binding locations.
 /// In particular a free name is not necessarily a global object property: it
 /// might be a parent environment cell or a script lexical from an earlier script.
@@ -1787,7 +1848,6 @@ let compileProgram (program: Program) : HL.Module =
 let rec private validateChildFunction (allowedGlobals: Set<string>) (allowEnvCapture: bool) (inheritedCells: Set<string>) (inheritedEnvs: Map<string, int * int * bool>) (fn: FuncDef) : Result<unit, string> =
     let fn = materializeFunction fn
     if fn.Kind <> Ordinary then Error "suspendable child function"
-    elif fn.CalleeBinding.IsSome then Error "callee binding child function"
     else
         let paramList = fn.Parameters @ Option.toList fn.RestParameter
         let paramSet = Set.ofList paramList
@@ -1798,9 +1858,9 @@ let rec private validateChildFunction (allowedGlobals: Set<string>) (allowEnvCap
             | _ ->
                 let declared = Set.union paramSet (collectDeclaredNames fn.Body)
                 let childScope =
-                    match fn.Name with
-                    | Some name -> Set.add name declared
-                    | None -> declared
+                    declared
+                    |> fun scope -> match fn.Name with Some name -> Set.add name scope | None -> scope
+                    |> fun scope -> match fn.CalleeBinding with Some callee -> Set.add callee scope | None -> scope
                 let effectiveScope =
                     if allowEnvCapture then Set.union childScope inheritedCells
                     else childScope
@@ -1879,16 +1939,13 @@ and private checkTierBody
                     Walk.children push node
                     true
         | Walk.Expression(EAssign _) -> fail "non-binding assignment"
-        | Walk.Expression(RealmIntrinsicCall Js.Lang.Ast.TdzError args) ->
+        | Walk.Expression(RealmIntrinsicCall Js.Lang.Ast.TdzError args)
+        | Walk.Expression(RealmIntrinsicCall Js.Lang.Ast.MakeArguments args) ->
             for arg in args do push (Walk.Expression arg)
             true
-        | Walk.Expression(RealmIntrinsicCall Js.Lang.Ast.MakeArguments _) ->
-            fail "intrinsic or builtin call"
         | Walk.Expression(ERead(EIntrinsic Js.Lang.Ast.DirectEval, Computed(ELiteral(LNumber n)), false)) ->
-            if n = float Js.QuoteLang.JsHeap.IteratorIntrinsic.makeArguments then
-                fail "intrinsic or builtin call"
-            else
-                true
+            if Set.contains n safeRealmIntrinsicIndices then true
+            else fail "intrinsic or builtin call"
         | Walk.Expression(EIntrinsic Js.Lang.Ast.DirectEval) ->
             fail "intrinsic or builtin call"
         | Walk.Expression(EIntrinsic intrinsic) ->
@@ -1898,7 +1955,7 @@ and private checkTierBody
                 match intrinsic with
                 | Js.Lang.Ast.NamedEvaluation | Js.Lang.Ast.CallWithThis -> fail "intrinsic or builtin call"
                 | _ -> true
-        | Walk.Expression(EBuiltinCall(("to_string" | "regex_compile" | "obj_create" | "fn_apply" | "js_construct_apply"), args)) ->
+        | Walk.Expression(EBuiltinCall(name, args)) when Set.contains name safeTierBuiltinNames ->
             for arg in args do push (Walk.Expression arg)
             true
         | Walk.Expression(EBuiltinCall _) -> fail "intrinsic or builtin call"
@@ -1944,7 +2001,6 @@ and private checkTierBody
 let private validateTierFunction (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) =
     let fn = materializeFunction fn
     if fn.Kind <> Ordinary then Error "suspendable function"
-    elif fn.CalleeBinding.IsSome then Error "callee binding (an Arguments object)"
     else
         let paramList = fn.Parameters @ Option.toList fn.RestParameter
         let paramSet = Set.ofList paramList
@@ -1954,12 +2010,20 @@ let private validateTierFunction (allowedGlobals: Set<string>) (localEnvs: Map<s
             | Some name when Set.contains name (mentionedNames fn.Body) -> Error "callee self binding"
             | _ ->
                 let declared = Set.union paramSet (collectDeclaredNames fn.Body)
+                match fn.CalleeBinding with
+                | Some callee when Set.contains callee declared || Map.containsKey callee localEnvs || Map.containsKey callee parentEnvs ->
+                    Error "callee binding overlaps local binding"
+                | _ ->
                 match declared |> Set.toSeq |> Seq.tryFind (fun name -> Map.containsKey name parentEnvs) with
                 | Some overlap -> Error (sprintf "parent env overlaps local binding: %s" overlap)
                 | None ->
+                    let scope =
+                        match fn.CalleeBinding with
+                        | Some callee -> Set.add callee declared
+                        | None -> declared
                     let allowEnvCapture = not (Map.isEmpty localEnvs)
                     let initialized = Set.difference declared paramSet
-                    match checkTierBody declared allowedGlobals allowEnvCapture Set.empty localEnvs parentEnvs Set.empty fn.Body with
+                    match checkTierBody scope allowedGlobals allowEnvCapture Set.empty localEnvs parentEnvs Set.empty fn.Body with
                     | Error reason -> Error reason
                     | Ok readsReceiver ->
                         Ok (fn, sprintf "tier_call_%d" fn.FuncId, fn.Parameters, initialized, hoistFunctionDeclarations fn.Body, true, readsReceiver, localEnvs, parentEnvs, false)
@@ -2004,9 +2068,15 @@ let private validateTierLoop (allowedGlobals: Set<string>) (localEnvs: Map<strin
             match suffix fn.Body with
             | Error reason -> Error reason
             | Ok tailBody ->
+                match fn.CalleeBinding with
+                | Some callee when Set.contains callee (collectMentions tailBody (fun _ -> false)) ->
+                    Error "callee binding in tier loop tail"
+                | _ ->
                 let declared = Set.union paramSet (collectDeclaredNames fn.Body)
                 let expected =
-                    match fn.SelfBinding with Some name -> Set.add name declared | None -> declared
+                    declared
+                    |> fun names -> match fn.SelfBinding with Some name -> Set.add name names | None -> names
+                    |> fun names -> match fn.CalleeBinding with Some name -> Set.add name names | None -> names
                 let expectedStackLocals =
                     expected |> Set.filter (fun name -> not (Map.containsKey name localEnvs))
                 let localSet = Set.ofList locals
@@ -2069,7 +2139,7 @@ let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initializ
     try
         let envSlotCount = Map.count localEnvs
         let needsEnv = envSlotCount > 0
-        if needsEnv || not (Map.isEmpty parentEnvs) then ensureTierEnvBuiltinFacts ()
+        ensureTierEnvBuiltinFacts ()
         let b4EnvIdentOpt = if needsEnv then Some (fresh "$b4$env") else None
         let stackInitialized = initialized |> Set.filter (fun name -> not (Map.containsKey name localEnvs))
         let stackParams = parameters |> List.filter (fun name -> not (Map.containsKey name localEnvs))
@@ -2085,7 +2155,10 @@ let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initializ
                 match fn.RestParameter with
                 | Some name when not (Map.containsKey name localEnvs) -> Set.singleton name
                 | _ -> Set.empty
-        let scope = Set.union (Set.union (Set.ofList stackParams) stackInitialized) stackRest
+        let stackCallee = if isOsr then None else fn.CalleeBinding
+        let scope =
+            Set.union (Set.union (Set.ofList stackParams) stackInitialized) stackRest
+            |> fun names -> match stackCallee with Some callee -> Set.add callee names | None -> names
         let ctx = {
             emptyCtx () with
                 ScopeNames = scope
@@ -2106,12 +2179,17 @@ let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initializ
                 | Some name when not (Map.containsKey name localEnvs) ->
                     HL.Let([id name], restParameterArray fn.Parameters.Length, withLocals)
                 | _ -> withLocals
+        let withCallee =
+            match stackCallee with
+            | Some callee ->
+                HL.Let([id callee], builtin "baseline_closure_env" [HL.Lit(HL.LInt 0L)], withRestAndLocals)
+            | None -> withRestAndLocals
         let paramIdents, withEnvSetup =
             match b4EnvIdentOpt with
             | None ->
-                List.map id parameters, withRestAndLocals
+                List.map id parameters, withCallee
             | Some b4EnvId when isOsr ->
-                (List.map id parameters) @ [b4EnvId], withRestAndLocals
+                (List.map id parameters) @ [b4EnvId], withCallee
             | Some b4EnvId ->
                 let paramPairs =
                     parameters
@@ -2125,8 +2203,8 @@ let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initializ
                 let withRestStores =
                     match restInLocalEnv with
                     | Some slot ->
-                        HL.Seq(writeB4EnvSlot b4EnvId 0 slot (restParameterArray fn.Parameters.Length), withRestAndLocals)
-                    | None -> withRestAndLocals
+                        HL.Seq(writeB4EnvSlot b4EnvId 0 slot (restParameterArray fn.Parameters.Length), withCallee)
+                    | None -> withCallee
                 let withParamStores =
                     (paramPairs, withRestStores)
                     ||> List.foldBack (fun (_, storeOpt) rest ->
