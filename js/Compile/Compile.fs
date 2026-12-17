@@ -3125,6 +3125,7 @@ let private baselineCallableEntry witness (f: Low.FunDef) =
     let parameters =
         if f.EnvParam then f.Params
         else f.Params.Head :: Low.VReg.stated (maxReg + 1) ValueKind.Value :: f.Params.Tail
+    let envParam = parameters.[1]
     // Some page callers (Function.prototype.call, B4 threaded words) reload R12
     // from context at return. Other internal JIT callers consume live R12. Keep
     // both current without copying the JS arguments into a wrapper frame.
@@ -3132,6 +3133,10 @@ let private baselineCallableEntry witness (f: Low.FunDef) =
     // rewriteBottomUp visits siblings right-to-left. Number its returns
     // backwards so the leftmost still receives the first fresh register.
     let mutable last = maxReg + (if f.EnvParam then 0 else 1) + returns
+    let isEnvSlotBuiltin prim =
+        match Low.primopBuiltinName prim with
+        | Some ("baseline_env_slot_get" | "baseline_env_slot_set") -> true
+        | _ -> false
     let body =
         Low.rewriteBottomUp (fun changed child node ->
             match node with
@@ -3139,6 +3144,10 @@ let private baselineCallableEntry witness (f: Low.FunDef) =
                 let ptr = Low.VReg.stated last ValueKind.RawAddr
                 last <- last - 1
                 Low.LetAllocPtr(ptr, Low.Store(Js.IR.Types.W64, allocSlot, Low.Vreg ptr, node))
+            | Low.LetPrim(dst, prim, Low.Lit 0L :: restArgs, cont) when isEnvSlotBuiltin prim ->
+                Low.LetPrim(dst, prim, Low.Vreg envParam :: restArgs, child cont)
+            | Low.LetPrim(_, prim, args, _) when isEnvSlotBuiltin prim ->
+                failwithf "baselineCallableEntry: expected placeholder 0L first arg for env builtin, got %A" args
             | _ when changed -> Low.mapChildren child node
             | _ -> node) f.Body
     let witnessed =
@@ -3177,6 +3186,7 @@ let private preparePageTierCode
                     if not (checkGeneration ()) then
                         Error "stale tier generation"
                     else
+                        Js.Compile.JsIRToHL.ensureTierEnvBuiltinFacts ()
                         configureJsLoweringForPageTier heapBase
                         let contract = ProgramOptimizationContract.openWorld
                         let linear = compileModuleToCps prog |> Linearity.linearizeProgramWithOptimizationContract contract
@@ -3187,6 +3197,20 @@ let private preparePageTierCode
                         if not (checkGeneration ()) then
                             Error "stale tier generation"
                         else
+                            let hasEnvBuiltin (body: Low.Expr) =
+                                let mutable found = false
+                                let work = System.Collections.Generic.Stack<Low.Expr>()
+                                work.Push body
+                                while not found && work.Count > 0 do
+                                    let node = work.Pop()
+                                    match node with
+                                    | Low.LetPrim(_, prim, _, _) ->
+                                        match Low.primopBuiltinName prim with
+                                        | Some ("baseline_env_slot_get" | "baseline_env_slot_set") -> found <- true
+                                        | _ -> ()
+                                    | _ -> ()
+                                    if not found then Low.iterExprSteps work.Push node
+                                found
                             match Map.toList slots with
                             | [entryLabel, _] ->
                                 let entry = low.Functions |> List.find (fun f -> f.Name = entryLabel)
@@ -3199,6 +3223,8 @@ let private preparePageTierCode
                                     Low.iterRegisters (fun r -> if r = env then readsEnv <- true) entry.Body
                                 if readsEnv || entry.DirectCallAbi || not entry.ThisParam || entry.Params.Length <> expected then
                                     Error (sprintf "%s: incompatible lowered closure frame (%s readsEnv=%b)" sourceLabel frame readsEnv)
+                                elif low.Functions |> List.exists (fun f -> f.Name <> entryLabel && hasEnvBuiltin f.Body) then
+                                    Error (sprintf "%s: env slot builtin escaped tier entry" sourceLabel)
                                 else
                                     let functions =
                                         low.Functions |> List.map (fun f ->
@@ -3268,8 +3294,8 @@ let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
             preInternJsIrToHlFixedStrings ()
             Some { CallThreshold = calls; BackedgeThreshold = backedges
                    Trace = Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1"
-                   PrepareFunction = fun heapBase fn allowedGlobals witness checkGen ->
-                        preparePageTierCode jit heapBase fn.Parameters.Length witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunctionWithGlobals allowedGlobals fn)
+                   PrepareFunction = fun heapBase fn allowedGlobals parentEnvs witness checkGen ->
+                        preparePageTierCode jit heapBase fn.Parameters.Length witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunctionWithEnv allowedGlobals parentEnvs fn)
                    PrepareLoop = fun heapBase fn loop locals allowedGlobals witness checkGen ->
                         preparePageTierCode jit heapBase locals.Length witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoopWithGlobals allowedGlobals fn loop locals) }
 

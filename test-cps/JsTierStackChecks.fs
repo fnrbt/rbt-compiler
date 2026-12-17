@@ -415,10 +415,26 @@ let private prefilterSkipsNonTierable _depth =
                     "function outerClosure(x){function inner(y){return x+y;}return inner(1);}outerClosure(10)+outerClosure(20)+outerClosure(30)"
             finally Console.SetError oldErr
         let skipTrace = capturedErr.ToString()
-        expect "pre-filter must not enter tier for closure function" (not (enterTrace.Contains("[tier-enter]",StringComparison.Ordinal)))
-        expect "pre-filter should log tier-skip in trace mode" (skipTrace.Contains("[tier-skip]",StringComparison.Ordinal))
-        expect "pre-filter must not tier-up closure function" (not (skipTrace.Contains("[tier-up]",StringComparison.Ordinal)))
+        expect "pre-filter must not enter tier for outer closure function" (not (enterTrace.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal)))
+        expect "pre-filter should allow leaf ParentEnv inner closure to tier" (enterTrace.Contains("[tier-enter] call FuncId=2 ",StringComparison.Ordinal))
+        expect "pre-filter should log tier-skip in trace mode" (skipTrace.Contains("[tier-skip] call FuncId=1 ",StringComparison.Ordinal))
+        expect "pre-filter must not tier-up outer closure function" (not (skipTrace.Contains("[tier-up] call FuncId=1 ",StringComparison.Ordinal)))
         expectNumber "prefilterSkipsNonTierable result" 63 actual
+        Js.Program.resetForNavigation()
+
+        // Rest-parameter function remains completely non-tierable.
+        let oldErr2 = Console.Error
+        use capturedErr2 = new StringWriter()
+        let actualRest, enterRest =
+            try
+                Console.SetError capturedErr2
+                runTieredPageScript "stack-js-tier-prefilter-rest" options
+                    "function sumRest(...xs){return xs.length;}sumRest(1,2)+sumRest(3,4,5)+sumRest(6)"
+            finally Console.SetError oldErr2
+        let skipRest = capturedErr2.ToString()
+        expect "pre-filter must not enter tier for rest function" (not (enterRest.Contains("[tier-enter]",StringComparison.Ordinal)))
+        expect "pre-filter should log tier-skip for rest function" (skipRest.Contains("[tier-skip]",StringComparison.Ordinal))
+        expectNumber "prefilterSkipsNonTierable rest result" 6 actualRest
     finally
         Js.Program.resetForNavigation()
 
@@ -664,6 +680,187 @@ monoCallSum + monoMethodSum + monoCtorSum + call2Sum + call3Sum + call4Sum + cal
     finally
         Js.Program.resetForNavigation()
 
+let private nonLocalEnvDepth0Tier depth =
+    let spine = String.replicate depth "-1"
+    let runWithDefer deferFlag label =
+        let options = [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+                        "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES",deferFlag ]
+        let source =
+            "(function(){" +
+            "var acc=10; let count=0; const factor=2;" +
+            "function step(x){ acc += x * factor; count++; return acc + count" + spine + "; }" +
+            "return step(1) + step(2) + step(3) + step(4);" +
+            "})()"
+        let actual, trace = runTieredPageScript label options source
+        expect ("nonLocalEnvDepth0Tier expected tier entry (" + label + ")") (trace.Contains("[tier-enter] call FuncId=2 ",StringComparison.Ordinal))
+        // Call 1: acc=12, count=1 -> 13; Call 2: acc=16, count=2 -> 18; Call 3: acc=22, count=3 -> 25; Call 4: acc=30, count=4 -> 34. Sum = 90.
+        expectNumber ("nonLocalEnvDepth0Tier result (" + label + ")") (90 - 4*depth) actual
+    try
+        runWithDefer "0" "stack-js-tier-nonlocal-d0-eager"
+        Js.Program.resetForNavigation()
+        runWithDefer "1" "stack-js-tier-nonlocal-d0-lazy"
+    finally
+        Js.Program.resetForNavigation()
+
+let private nonLocalEnvDepth1PlusTier depth =
+    let spine = String.replicate depth "-1"
+    try
+        let options = [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+                        "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+        // Depth 2: moduleEnv (top) -> midEnv -> innerEnv -> passThrough (NeedsEnv=false) -> worker (NeedsEnv=false, ParentEnv depths 0,1,2)
+        let source =
+            "(function(){" +
+            "var outer=100;" +
+            "return (function(){" +
+            "  let mid=10;" +
+            "  return (function(){" +
+            "    let inner=1;" +
+            "    function passThrough(){" +
+            "      function worker(dx){ outer += dx; mid = mid + 2; ++inner; return outer + mid + inner" + spine + "; }" +
+            "      return worker(5) + worker(6) + worker(7);" +
+            "    }" +
+            "    return passThrough();" +
+            "  })();" +
+            "})();" +
+            "})()"
+        let actual, trace = runTieredPageScript "stack-js-tier-nonlocal-d1plus" options source
+        // Call 1: outer=105, mid=12, inner=2 -> 119; Call 2: outer=111, mid=14, inner=3 -> 128; Call 3: outer=118, mid=16, inner=4 -> 138. Sum = 385.
+        expect "nonLocalEnvDepth1PlusTier expected worker tier entry" (trace.Contains("[tier-enter] call FuncId=5 ",StringComparison.Ordinal))
+        expectNumber "nonLocalEnvDepth1PlusTier result" (385 - 3*depth) actual
+    finally
+        Js.Program.resetForNavigation()
+
+let private nonLocalEnvGcStress _depth =
+    try
+        // Allocate enough young-gen garbage before updating the tiered closure's
+        // b4Env so the b4Env is promoted into old space, then store freshly allocated
+        // young-gen objects and strings into that old-gen b4Env under JS_GC_STRESS=1
+        // across multiple minor and major GCs.
+        let options = [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+                        "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+                        "JS_GC_STRESS","1" ]
+        let source = """
+var sum = 0;
+(function() {
+    var box = { tag: 'init', n: 0 };
+    var label = 'seed';
+    var outerSum = 0;
+    (function() {
+        var step = 1;
+        function updateAndRead(i) {
+            var arr = [i, i + 1, i + 2, i + 3];
+            var freshObj = { tag: 'item', n: arr[0] + arr[3], extra: { v: i * 2 } };
+            var freshStr = 'k_' + i + '_' + step;
+            var prevN = box.n;
+            var prevLen = label.length;
+            box = freshObj;
+            label = freshStr;
+            step = step + 1;
+            outerSum = outerSum + prevN + prevLen;
+            return box.n + box.extra.v + label.length;
+        }
+        // Warm and age b4Env into old space while allocating across GCs.
+        var trash = [];
+        for (var p = 0; p < 60; p++) {
+            trash.push({ a: p, b: [p, p + 1, p + 2, p + 3] });
+            if (trash.length > 8) trash.shift();
+        }
+        for (var i = 1; i <= 40; i++) {
+            sum = sum + updateAndRead(i);
+            // Force additional allocations between calls so minor/major GCs relocate young & old refs.
+            var pad = [i, i + 1, i + 2, i + 3, i + 4, i + 5];
+            sum = sum + pad[0];
+        }
+        sum = sum + box.n + box.extra.v + label.length + outerSum;
+    })();
+})();
+sum
+"""
+        let actual, trace = runTieredPageScript "stack-js-tier-nonlocal-gc-stress" options source
+        expect "nonLocalEnvGcStress expected updateAndRead tier entry" (trace.Contains("[tier-enter] call FuncId=3 ",StringComparison.Ordinal))
+        // Compute exact expected total:
+        // For i=1..40: step=i at entry, label='k_' + i + '_' + i, box.n = 2*i+3, box.extra.v = 2*i
+        // prevN (i=1 -> 0, i>1 -> 2*(i-1)+3), prevLen (i=1 -> 4 ('seed'), i>1 -> ('k_'+(i-1)+'_'+(i-1)).length)
+        let mutable expected = 0
+        let mutable prevN = 0
+        let mutable lastEv = 0
+        let mutable prevLen = 4
+        let mutable outerSum = 0
+        for i = 1 to 40 do
+            let bn = 2 * i + 3
+            let ev = 2 * i
+            let lblLen = (sprintf "k_%d_%d" i i).Length
+            outerSum <- outerSum + prevN + prevLen
+            expected <- expected + (bn + ev + lblLen) + i
+            prevN <- bn
+            lastEv <- ev
+            prevLen <- lblLen
+        expected <- expected + prevN + lastEv + prevLen + outerSum
+        expectNumber "nonLocalEnvGcStress result" expected actual
+    finally
+        Js.Program.resetForNavigation()
+
+let private nonLocalEnvConstAndTdz _depth =
+    // Unit eligibility checks for ParentEnv + const write protection.
+    let parentReadFn = fn 201 ["x"] [SReturn(Some(EBinary(Js.Lang.Ast.Add, EVar "c", EVar "x")))]
+    let parentWriteFn = fn 202 ["x"] [SExpr(EAssign(EVar "c", EVar "x")); SReturn(Some(EVar "c"))]
+    let parentForOfFn = fn 203 ["xs"] [SLoop(1, IterationKind.ForOf, Some(SExpr(EVar "c")), Some(EVar "xs"), None, [SExpr(EVar "c")]); SReturn(Some(num 1))]
+    let constParent = Map.ofList [ "c", (0, 0, true) ]
+    let mutParent = Map.ofList [ "c", (0, 0, false) ]
+    expect "const ParentEnv read should be eligible" (Tier.isTierFunctionEligibleWithEnv Set.empty constParent parentReadFn)
+    expect "const ParentEnv write must be rejected" (not (Tier.isTierFunctionEligibleWithEnv Set.empty constParent parentWriteFn))
+    expect "const ParentEnv for-of target must be rejected" (not (Tier.isTierFunctionEligibleWithEnv Set.empty constParent parentForOfFn))
+    expect "mutable ParentEnv write should be eligible" (Tier.isTierFunctionEligibleWithEnv Set.empty mutParent parentWriteFn)
+
+    try
+        let options = [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+                        "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+        let oldErr = Console.Error
+        use capturedErr = new StringWriter()
+        let actual, enterTrace =
+            try
+                Console.SetError capturedErr
+                runTieredPageScript "stack-js-tier-nonlocal-const-tdz" options """
+(function() {
+    const fixed = 50;
+    var readConst = function(x) { return fixed + x; };
+    var writeConst = function(x) { fixed = x; return fixed; };
+
+    function readTdzLet() { return lateLet; }
+    function typeofTdzLet() { return typeof lateLet; }
+    function readTdzConst() { return lateConst; }
+
+    var errCount = 0;
+    for (var i = 0; i < 3; i++) {
+        try { readTdzLet(); } catch (e) { if (e instanceof ReferenceError && e.name === 'ReferenceError') errCount++; }
+        try { typeofTdzLet(); } catch (e) { if (e instanceof ReferenceError && e.name === 'ReferenceError') errCount++; }
+        try { readTdzConst(); } catch (e) { if (e instanceof ReferenceError && e.name === 'ReferenceError') errCount++; }
+    }
+
+    let lateLet = 7;
+    const lateConst = 13;
+
+    var postTdz = readTdzLet() + readTdzLet() + readTdzConst() + readTdzConst();
+    var constSum = readConst(1) + readConst(2) + readConst(3);
+    // Keep writeConst in the script so its [tier-skip] is checked without altering `fixed`.
+    if (false) writeConst(99);
+    return errCount * 1000 + postTdz + constSum;
+})()
+"""
+            finally Console.SetError oldErr
+        let skipTrace = capturedErr.ToString()
+        // FuncId=2: readConst, FuncId=3: writeConst, FuncId=4: readTdzLet, FuncId=5: typeofTdzLet, FuncId=6: readTdzConst
+        expect "readConst should enter tier" (enterTrace.Contains("[tier-enter] call FuncId=2 ",StringComparison.Ordinal))
+        expect "writeConst must not enter tier" (not (enterTrace.Contains("[tier-enter] call FuncId=3 ",StringComparison.Ordinal)))
+        expect "writeConst should log tier-skip" (skipTrace.Contains("[tier-skip] call FuncId=3 ",StringComparison.Ordinal))
+        expect "readTdzLet should enter tier" (enterTrace.Contains("[tier-enter] call FuncId=4 ",StringComparison.Ordinal))
+        expect "typeofTdzLet should enter tier" (enterTrace.Contains("[tier-enter] call FuncId=5 ",StringComparison.Ordinal))
+        expect "readTdzConst should enter tier" (enterTrace.Contains("[tier-enter] call FuncId=6 ",StringComparison.Ordinal))
+        // errCount = 9; postTdz = 7+7+13+13 = 40; constSum = 51+52+53 = 156 -> 9196
+        expectNumber "nonLocalEnvConstAndTdz result" 9196 actual
+    finally
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
@@ -673,6 +870,10 @@ let cases : (string * (int -> unit)) list =
       "js-tier-for-of",forOfTier; "js-tier-allowed-globals",allowedGlobalsTier
       "js-tier-global-lexical-invalidation",globalLexicalInvalidation
       "js-tier-prefilter-skip",prefilterSkipsNonTierable
+      "js-tier-nonlocal-depth0",nonLocalEnvDepth0Tier
+      "js-tier-nonlocal-depth1",nonLocalEnvDepth1PlusTier
+      "js-tier-nonlocal-gc-stress",nonLocalEnvGcStress
+      "js-tier-nonlocal-const-tdz",nonLocalEnvConstAndTdz
       "js-tier-async-queue",asyncQueueTier
       "js-b4-call-construct-polyic",callConstructPolyIc
       "js-hl-receiver-dags",receiverDags; "js-ir-dump",shapeDump; "js-hl-with",withChain; "js-hl-ic-seed",icSeed; "js-compiler-thread",compilerThread ]

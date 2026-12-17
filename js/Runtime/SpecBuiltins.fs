@@ -63,6 +63,23 @@ let toNumber (x: Val) : Val =
 let allocNumber (bits: int64) : Val =
     failwith "builtin"
 
+/// Read a slot from a BaselineV4 Function's captured parent environment chain.
+let baseline_env_slot_get (fnVal: Val) (depth: int64) (slot: int64) : Val =
+    failwith "builtin"
+
+/// Write a slot in a BaselineV4 Function's captured parent environment chain (with write barrier).
+let baseline_env_slot_set (fnVal: Val) (depth: int64) (slot: int64) (newVal: Val) : Val =
+    failwith "builtin"
+
+module private EnvSlotOffsets =
+    let OldGenBase = Js.Runtime.Context.ContextOffsets.OldGenBase
+    let OldGenEnd = Js.Runtime.Context.ContextOffsets.OldGenEnd
+    let YoungLimit = Js.Runtime.Context.ContextOffsets.YoungLimit
+    let CardTableBase = Js.Runtime.Context.ContextOffsets.CardTableBase
+    let CardSummaryBase = Js.Runtime.Context.ContextOffsets.CardSummaryBase
+    let CardShift = Js.IR.RuntimeContextLayout.CardShift
+    let SummaryShift = Js.IR.RuntimeContextLayout.CardSummaryShift
+
 // ============================================================================
 // String literal table for typeof results
 // These are pre-allocated at initialization
@@ -700,6 +717,75 @@ let register () =
                 else
                     // Object → ToPrimitive then ToNumber (simplified: NaN)
                     allocNumber Float64.QuietNaN
+        @>
+
+    // =========================================================================
+    // BaselineV4 parent environment slot accessors for non-local tiering
+    // Function layout: [+16] = b4Env ref; b4Env layout: [+4] = parent, [+8 + slot*4] = value.
+    // =========================================================================
+    registerBuiltin
+        <@ baseline_env_slot_get @>
+        <@ fun (fnVal: Val) (depth: int64) (slot: int64) ->
+            let mutable fnAbs = toAbsolute fnVal
+            while load8i fnAbs = HeapTagI64.Forwarded do
+                let fwd = load32i (fnAbs + 4L)
+                fnAbs <- toAbsolute fwd
+            let mutable envVal = load32i (fnAbs + 16L)
+            let mutable envAbs = toAbsolute envVal
+            while load8i envAbs = HeapTagI64.Forwarded do
+                envVal <- load32i (envAbs + 4L)
+                envAbs <- toAbsolute envVal
+            let mutable rem = depth
+            while rem > 0L do
+                envVal <- load32i (envAbs + 4L)
+                envAbs <- toAbsolute envVal
+                while load8i envAbs = HeapTagI64.Forwarded do
+                    envVal <- load32i (envAbs + 4L)
+                    envAbs <- toAbsolute envVal
+                rem <- rem - 1L
+            let mutable res = load32i (envAbs + 8L + slot * 4L)
+            let resBits = int64 res &&& 0xFFFFFFFFL
+            if resBits <> 0L && (resBits &&& 7L) = 0L then
+                let mutable resAbs = toAbsolute res
+                while load8i resAbs = HeapTagI64.Forwarded do
+                    res <- load32i (resAbs + 4L)
+                    resAbs <- toAbsolute res
+            res
+        @>
+
+    registerBuiltin
+        <@ baseline_env_slot_set @>
+        <@ fun (fnVal: Val) (depth: int64) (slot: int64) (newVal: Val) ->
+            let mutable fnAbs = toAbsolute fnVal
+            while load8i fnAbs = HeapTagI64.Forwarded do
+                let fwd = load32i (fnAbs + 4L)
+                fnAbs <- toAbsolute fwd
+            let mutable envVal = load32i (fnAbs + 16L)
+            let mutable envAbs = toAbsolute envVal
+            while load8i envAbs = HeapTagI64.Forwarded do
+                envVal <- load32i (envAbs + 4L)
+                envAbs <- toAbsolute envVal
+            let mutable rem = depth
+            while rem > 0L do
+                envVal <- load32i (envAbs + 4L)
+                envAbs <- toAbsolute envVal
+                while load8i envAbs = HeapTagI64.Forwarded do
+                    envVal <- load32i (envAbs + 4L)
+                    envAbs <- toAbsolute envVal
+                rem <- rem - 1L
+            let slotAddr = envAbs + 8L + slot * 4L
+            store32i slotAddr (int32 newVal) |> ignore
+            let nv = int64 newVal &&& 0xFFFFFFFFL
+            let ctx = contextBase()
+            let oldGenBase = load64i (ctx + EnvSlotOffsets.OldGenBase)
+            let oldGenEnd = load64i (ctx + EnvSlotOffsets.OldGenEnd)
+            if slotAddr >= oldGenBase && slotAddr < oldGenEnd then
+                let youngLimit = load64i (ctx + EnvSlotOffsets.YoungLimit)
+                if nv > 0L && (nv &&& 7L) = 0L && nv < youngLimit then
+                    let rel = slotAddr - heapBase()
+                    store8i (load64i (ctx + EnvSlotOffsets.CardTableBase) + (rel >>> EnvSlotOffsets.CardShift)) 1L |> ignore
+                    store8i (load64i (ctx + EnvSlotOffsets.CardSummaryBase) + (rel >>> EnvSlotOffsets.SummaryShift)) 1L |> ignore
+            newVal
         @>
 
     printfn "  registered spec builtins"

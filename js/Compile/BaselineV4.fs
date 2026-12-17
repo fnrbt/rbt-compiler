@@ -460,7 +460,7 @@ type TieringOptions = {
     Trace: bool
     /// The optional native cell is an execution witness, present only in trace mode.
     /// Produces a main-thread publisher (writes code, registers blocks/perfmap, returns entry addr).
-    PrepareFunction: int64 -> FuncDef -> Set<string> -> int64 option -> (unit -> bool) -> Result<PreparedTierPublish, string>
+    PrepareFunction: int64 -> FuncDef -> Set<string> -> Map<string, int * int * bool> -> int64 option -> (unit -> bool) -> Result<PreparedTierPublish, string>
     PrepareLoop: int64 -> FuncDef -> Stmt -> string list -> Set<string> -> int64 option -> (unit -> bool) -> Result<PreparedTierPublish, string>
 }
 
@@ -532,7 +532,7 @@ and private FunctionLayout = {
     Locals: HashSet<string>
     CapturedLocals: HashSet<string>
     EnvSlots: System.Collections.Generic.Dictionary<string, int>
-    ParentEnvs: System.Collections.Generic.Dictionary<string, int> list
+    ParentEnvs: (System.Collections.Generic.Dictionary<string, int> * HashSet<string>) list
     Bindings: System.Collections.Generic.Dictionary<string, BindingRef>
     Children: FunctionLayout array
     ChildByFunction: System.Collections.Generic.Dictionary<FuncDef, FunctionLayout>
@@ -1659,11 +1659,17 @@ let private collectLayoutBodyInfo (body: Stmt list) =
     let childFns = ResizeArray<FuncDef>()
     let refs = newNameHashSet()
     let decls = newNameHashSet()
+    let mutable consts = emptyReadOnlyHashSet
     let collect node =
         match node with
         | Walk.Function fn -> childFns.Add fn
         | Walk.VariableRead name -> refs.Add name |> ignore
-        | Walk.Declaration d -> decls.Add d.Name |> ignore
+        | Walk.Declaration d ->
+            decls.Add d.Name |> ignore
+            if d.Kind = Const then
+                if obj.ReferenceEquals(consts, emptyReadOnlyHashSet) then
+                    consts <- newNameHashSet()
+                consts.Add d.Name |> ignore
         | Walk.Statement(SFunctionDecl(name, _)) -> decls.Add name |> ignore
         | Walk.Catch c -> Option.iter (fun name -> decls.Add name |> ignore) c.Binding
         | _ -> ()
@@ -1682,7 +1688,7 @@ let private collectLayoutBodyInfo (body: Stmt list) =
                 Walk.scopeChildren push child
                 true) |> ignore
     Walk.body body scan
-    childFns.ToArray(), refs, decls
+    childFns.ToArray(), refs, decls, consts
 
 let private collectRootDecls (body: Stmt list) =
     let decls = newNameHashSet()
@@ -1705,6 +1711,7 @@ let private collectRootDecls (body: Stmt list) =
 type private RawFunctionLayout = {
     Fn: FuncDef option
     Locals: HashSet<string>
+    ConstLocals: HashSet<string>
     DirectRefs: HashSet<string>
     UpwardRefs: HashSet<string>
     CapturedLocals: HashSet<string>
@@ -1742,6 +1749,7 @@ let private analyzeFunctionTree (rootFunction: FuncDef option) (locals: HashSet<
                 target.[slot] <- {
                     Fn = Some fn
                     Locals = emptyReadOnlyHashSet
+                    ConstLocals = emptyReadOnlyHashSet
                     DirectRefs = emptyReadOnlyHashSet
                     UpwardRefs = upwardRefs
                     CapturedLocals = emptyReadOnlyHashSet
@@ -1751,7 +1759,7 @@ let private analyzeFunctionTree (rootFunction: FuncDef option) (locals: HashSet<
                 }
             | _ ->
                 let body = match fnOpt with Some fn -> fn.Body | None -> body
-                let childFns, refs, bodyDecls = collectLayoutBodyInfo body
+                let childFns, refs, bodyDecls, bodyConsts = collectLayoutBodyInfo body
                 let hasBodyDecls = bodyDecls.Count > 0
                 let locals =
                     match fnOpt with
@@ -1769,7 +1777,7 @@ let private analyzeFunctionTree (rootFunction: FuncDef option) (locals: HashSet<
                     if not (locals.Contains name) then upwardRefs.Add name |> ignore
                 let captured = if childFns.Length = 0 then emptyReadOnlyHashSet else newNameHashSet()
                 let node = {
-                    Fn = fnOpt; Locals = locals; DirectRefs = directRefs
+                    Fn = fnOpt; Locals = locals; ConstLocals = bodyConsts; DirectRefs = directRefs
                     UpwardRefs = upwardRefs; CapturedLocals = captured; Children = children
                     IsDeferredStub = false; HasBodyDecls = hasBodyDecls
                 }
@@ -1787,7 +1795,7 @@ let private analyzeFunctionTree (rootFunction: FuncDef option) (locals: HashSet<
 
 let private buildFunctionLayouts tiering globalLexicals parentEnvs rootRaw =
     let root = Array.zeroCreate<FunctionLayout> 1
-    let work = Stack<struct (Dictionary<string, int> list * RawFunctionLayout * FunctionLayout array * int * Dictionary<FuncDef,FunctionLayout> option)>()
+    let work = Stack<struct ((Dictionary<string, int> * HashSet<string>) list * RawFunctionLayout * FunctionLayout array * int * Dictionary<FuncDef,FunctionLayout> option)>()
     work.Push(struct (parentEnvs, rootRaw, root, 0, None))
     while work.Count > 0 do
         let struct (ancestors, raw, target, slot, parentIndex) = work.Pop()
@@ -1826,10 +1834,10 @@ let private buildFunctionLayouts tiering globalLexicals parentEnvs rootRaw =
                     | true, slot -> LocalEnv slot
                     | false, _ -> StackLocal
                 else
-                    let rec find depth (envs: System.Collections.Generic.Dictionary<string, int> list) =
+                    let rec find depth (envs: (System.Collections.Generic.Dictionary<string, int> * HashSet<string>) list) =
                         match envs with
                         | [] -> Global
-                        | env :: rest ->
+                        | (env, _) :: rest ->
                             match env.TryGetValue name with
                             | true, slot -> ParentEnv(depth, slot)
                             | false, _ -> find (depth + 1) rest
@@ -1848,7 +1856,7 @@ let private buildFunctionLayouts tiering globalLexicals parentEnvs rootRaw =
             // counting an empty layout here shifts captured parent bindings by one
             // depth and breaks nested callbacks.
             let childAncestors =
-                if envSlots.Count > 0 then envSlots :: ancestors else ancestors
+                if envSlots.Count > 0 then (envSlots, raw.ConstLocals) :: ancestors else ancestors
             let children =
                 if raw.Children.Length = 0 then emptyFunctionLayouts
                 else Array.zeroCreate raw.Children.Length
@@ -9182,6 +9190,36 @@ let private allowedGlobalsForLayout (layout: FunctionLayout) =
                 globals <- Set.add name globals
         globals
 
+let private parentEnvsForLayout (layout: FunctionLayout) : Result<Map<string, int * int * bool>, string> =
+    if layout.NeedsEnv then
+        Error "own local environment"
+    elif layout.Bindings.Count = 0 then
+        Ok Map.empty
+    else
+        let rec tryEnvConsts depth (envs: (System.Collections.Generic.Dictionary<string, int> * HashSet<string>) list) =
+            match envs, depth with
+            | [], _ -> None
+            | (_, consts) :: _, 0 -> Some consts
+            | _ :: rest, d when d > 0 -> tryEnvConsts (d - 1) rest
+            | _ -> None
+        let mutable result = Map.empty
+        let mutable errorReason : string option = None
+        for KeyValue(name, binding) in layout.Bindings do
+            if errorReason.IsNone then
+                match binding with
+                | LocalEnv _ ->
+                    errorReason <- Some (sprintf "unexpected local environment binding: %s" name)
+                | ParentEnv(depth, slot) ->
+                    match tryEnvConsts depth layout.ParentEnvs with
+                    | Some consts ->
+                        result <- Map.add name (depth, slot, consts.Contains name) result
+                    | None ->
+                        errorReason <- Some (sprintf "parent environment depth %d out of range for %s" depth name)
+                | StackLocal | Global -> ()
+        match errorReason with
+        | Some why -> Error why
+        | None -> Ok result
+
 /// At this point the iteration's step (for) or test (do/while) has already
 /// executed. There is no operand stack to translate. The canonical side entry
 /// receives the current bindings as JS arguments and owns the *rest of the
@@ -10117,17 +10155,22 @@ and private compileFunctionBodyIntoSlot
         match layout.Tiering with
         | Some tier when tier.CallThreshold > 0 && suspend.IsNone ->
             let allowedGlobals = allowedGlobalsForLayout layout
-            if Js.Compile.JsIRToHL.isTierFunctionEligible allowedGlobals fn then
+            match parentEnvsForLayout layout with
+            | Ok parentEnvs when Js.Compile.JsIRToHL.isTierFunctionEligibleWithEnv allowedGlobals parentEnvs fn ->
                 let site =
                     registerTierSite tier.CallThreshold fn.FuncId funcIdx None (Some addr) tier.Trace allowedGlobals
-                        (fun heapBase witness checkGen -> tier.PrepareFunction heapBase fn allowedGlobals witness checkGen)
+                        (fun heapBase witness checkGen -> tier.PrepareFunction heapBase fn allowedGlobals parentEnvs witness checkGen)
                         (Js.Runtime.FuncTable.patch funcIdx)
                 compileTierEntryStub jit site addr
-            else
+            | Ok parentEnvs ->
                 if tier.Trace then
-                    match Js.Compile.JsIRToHL.checkTierFunctionEligibility allowedGlobals fn with
+                    match Js.Compile.JsIRToHL.checkTierFunctionEligibilityWithEnv allowedGlobals parentEnvs fn with
                     | Error why -> eprintfn "[tier-skip] call FuncId=%d ftIdx=%d: %s" fn.FuncId funcIdx why
                     | Ok () -> ()
+                addr
+            | Error why ->
+                if tier.Trace then
+                    eprintfn "[tier-skip] call FuncId=%d ftIdx=%d: %s" fn.FuncId funcIdx why
                 addr
         | _ -> addr
     if activationLazy && baselineV4ActivationStubsEnabled() then
