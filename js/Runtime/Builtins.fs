@@ -2685,6 +2685,7 @@ let createICTryGetOwnDynMapBuiltin (ctxAddr: int64) : Builtin =
     let protoNameHash = hashPropertyName "__proto__"
     let deletedSentinel = 7L
     let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
+    let ownAccessorICGuardIdTryDyn = ICGuardSentinel.OwnAccessor
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let dynMapGetLastPairIndexCounterAddr = dynMapGetLastPairIndexAddr
     let youngLimitOffsetTryDyn = int64 (Marshal.OffsetOf<RuntimeContext>("YoungLimit"))
@@ -2761,17 +2762,79 @@ let createICTryGetOwnDynMapBuiltin (ctxAddr: int64) : Builtin =
                                                 let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> bucketsAbs) cap
                                                 ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) *<- int32 nameStr
 
-                                                let payload = icData .*-> fun ic -> ic.Payload
-                                                (payload .*-> fun p -> p.EntryCount) *<- 1
-                                                (payload .*-> fun p -> p.State) *<- 1
-                                                let entry0 = payload .*-> fun p -> p.Entry0
                                                 let packedShapeId = (shapeId &&& 0xFFFFFFFFL) ||| ((int64 nameStr &&& 0xFFFFFFFFL) <<< 32)
-                                                (entry0 .*-> fun e -> e.ShapeId) *<- packedShapeId
-                                                (entry0 .*-> fun e -> e.ByteOffset) *<- int32 pairIndex
-                                                (entry0 .*-> fun e -> e.ProtoValidity) *<- int32 ownDynMapICGuardId
-                                                let receiverProtoGuard = (payload .*-> fun p -> p.Entry1) .*-> fun e -> e.ShapeId
-                                                receiverProtoGuard *<- 0L
                                                 let keyRef = (int64 nameStr) &&& 0xFFFFFFFFL
+                                                let payload = icData .*-> fun ic -> ic.Payload
+                                                let entry0 = payload .*-> fun p -> p.Entry0
+                                                let entry1 = payload .*-> fun p -> p.Entry1
+                                                let entry2 = payload .*-> fun p -> p.Entry2
+                                                let entry3 = payload .*-> fun p -> p.Entry3
+                                                let curCount = int64 ((payload .*-> fun p -> p.EntryCount) |> deref)
+                                                let entry0Proto = int64 ((entry0 .*-> fun e -> e.ProtoValidity) |> deref)
+                                                let canMergePoly =
+                                                    curCount >= 0L && curCount <= 4L &&
+                                                    (curCount = 0L || entry0Proto = 0L || entry0Proto = ownDynMapICGuardId || entry0Proto = ownAccessorICGuardIdTryDyn)
+                                                if not canMergePoly then
+                                                    (payload .*-> fun p -> p.EntryCount) *<- 1
+                                                    (payload .*-> fun p -> p.State) *<- 1
+                                                    (entry0 .*-> fun e -> e.ShapeId) *<- packedShapeId
+                                                    (entry0 .*-> fun e -> e.ByteOffset) *<- int32 pairIndex
+                                                    (entry0 .*-> fun e -> e.ProtoValidity) *<- int32 ownDynMapICGuardId
+                                                    (entry1 .*-> fun e -> e.ShapeId) *<- 0L
+                                                    (entry1 .*-> fun e -> e.ByteOffset) *<- 0
+                                                    (entry1 .*-> fun e -> e.ProtoValidity) *<- 0
+                                                else
+                                                    let m0 =
+                                                        curCount >= 1L
+                                                        && int64 ((entry0 .*-> fun e -> e.ProtoValidity) |> deref) = ownDynMapICGuardId
+                                                        && (((entry0 .*-> fun e -> e.ShapeId) |> deref) >>> 32) = keyRef
+                                                    let m1 =
+                                                        not m0 && curCount >= 2L
+                                                        && int64 ((entry1 .*-> fun e -> e.ProtoValidity) |> deref) = ownDynMapICGuardId
+                                                        && (((entry1 .*-> fun e -> e.ShapeId) |> deref) >>> 32) = keyRef
+                                                    let m2 =
+                                                        not m0 && not m1 && curCount >= 3L
+                                                        && int64 ((entry2 .*-> fun e -> e.ProtoValidity) |> deref) = ownDynMapICGuardId
+                                                        && (((entry2 .*-> fun e -> e.ShapeId) |> deref) >>> 32) = keyRef
+                                                    let m3 =
+                                                        not m0 && not m1 && not m2 && curCount >= 4L
+                                                        && int64 ((entry3 .*-> fun e -> e.ProtoValidity) |> deref) = ownDynMapICGuardId
+                                                        && (((entry3 .*-> fun e -> e.ShapeId) |> deref) >>> 32) = keyRef
+                                                    let mutable newCount = curCount
+                                                    if m0 then
+                                                        ()
+                                                    elif m1 then
+                                                        (entry1 .*-> fun e -> e.ShapeId) *<- ((entry0 .*-> fun e -> e.ShapeId) |> deref)
+                                                        (entry1 .*-> fun e -> e.ByteOffset) *<- ((entry0 .*-> fun e -> e.ByteOffset) |> deref)
+                                                        (entry1 .*-> fun e -> e.ProtoValidity) *<- ((entry0 .*-> fun e -> e.ProtoValidity) |> deref)
+                                                    elif m2 then
+                                                        (entry2 .*-> fun e -> e.ShapeId) *<- ((entry1 .*-> fun e -> e.ShapeId) |> deref)
+                                                        (entry2 .*-> fun e -> e.ByteOffset) *<- ((entry1 .*-> fun e -> e.ByteOffset) |> deref)
+                                                        (entry2 .*-> fun e -> e.ProtoValidity) *<- ((entry1 .*-> fun e -> e.ProtoValidity) |> deref)
+                                                        (entry1 .*-> fun e -> e.ShapeId) *<- ((entry0 .*-> fun e -> e.ShapeId) |> deref)
+                                                        (entry1 .*-> fun e -> e.ByteOffset) *<- ((entry0 .*-> fun e -> e.ByteOffset) |> deref)
+                                                        (entry1 .*-> fun e -> e.ProtoValidity) *<- ((entry0 .*-> fun e -> e.ProtoValidity) |> deref)
+                                                    else
+                                                        if m3 || curCount >= 3L then
+                                                            (entry3 .*-> fun e -> e.ShapeId) *<- ((entry2 .*-> fun e -> e.ShapeId) |> deref)
+                                                            (entry3 .*-> fun e -> e.ByteOffset) *<- ((entry2 .*-> fun e -> e.ByteOffset) |> deref)
+                                                            (entry3 .*-> fun e -> e.ProtoValidity) *<- ((entry2 .*-> fun e -> e.ProtoValidity) |> deref)
+                                                        if m3 || curCount >= 2L then
+                                                            (entry2 .*-> fun e -> e.ShapeId) *<- ((entry1 .*-> fun e -> e.ShapeId) |> deref)
+                                                            (entry2 .*-> fun e -> e.ByteOffset) *<- ((entry1 .*-> fun e -> e.ByteOffset) |> deref)
+                                                            (entry2 .*-> fun e -> e.ProtoValidity) *<- ((entry1 .*-> fun e -> e.ProtoValidity) |> deref)
+                                                        if m3 || curCount >= 1L then
+                                                            (entry1 .*-> fun e -> e.ShapeId) *<- ((entry0 .*-> fun e -> e.ShapeId) |> deref)
+                                                            (entry1 .*-> fun e -> e.ByteOffset) *<- ((entry0 .*-> fun e -> e.ByteOffset) |> deref)
+                                                            (entry1 .*-> fun e -> e.ProtoValidity) *<- ((entry0 .*-> fun e -> e.ProtoValidity) |> deref)
+                                                        if not m3 && curCount < 4L then
+                                                            newCount <- curCount + 1L
+                                                            (payload .*-> fun p -> p.EntryCount) *<- int32 newCount
+                                                    (entry0 .*-> fun e -> e.ShapeId) *<- packedShapeId
+                                                    (entry0 .*-> fun e -> e.ByteOffset) *<- int32 pairIndex
+                                                    (entry0 .*-> fun e -> e.ProtoValidity) *<- int32 ownDynMapICGuardId
+                                                    let st = if newCount <= 1L then 1 else if newCount < 4L then 2 else 3
+                                                    (payload .*-> fun p -> p.State) *<- st
                                                 let ylTryDyn = (ctx .*-> fun c -> c.YoungLimit) |> deref
                                                 if keyRef > 0L && (keyRef &&& 7L) = 0L && keyRef < ylTryDyn then
                                                     (%markIcYoungTryDyn) icDataAddr |> ignore
@@ -2790,6 +2853,7 @@ let createICTrySetOwnDynMapBuiltin (ctxAddr: int64) : Builtin =
     let writableFlag = 0x1L
     let deletedSentinel = 7L
     let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
+    let ownAccessorICGuardIdTryDyn = ICGuardSentinel.OwnAccessor
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let quot = <@
         fun (obj: int64) (icDataAddr: int64) (value: int64) ->
@@ -2903,6 +2967,7 @@ let createICPopulateOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
     let writableFlag = 0x1L
     let deletedSentinel = 7L
     let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
+    let ownAccessorICGuardIdTryDyn = ICGuardSentinel.OwnAccessor
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let youngLimitOffsetPopKey = int64 (Marshal.OffsetOf<RuntimeContext>("YoungLimit"))
     let markIcYoungPopKey = emitMarkIcYoungQ ctxAddr
@@ -3069,6 +3134,7 @@ let createICTrySetOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
     let writableFlag = 0x1L
     let deletedSentinel = 7L
     let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
+    let ownAccessorICGuardIdTryDyn = ICGuardSentinel.OwnAccessor
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let quot = <@
         fun (obj: int64) (keyStr: int64) (icDataAddr: int64) (value: int64) ->
@@ -4481,7 +4547,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     coverAddr <- coverAddr + 4L
                 let live = load64i oldAllocPtrAddr - oldCurBase
                 let doubled = live * 2L
-                let headroom = if doubled > 134217728L then doubled else 134217728L
+                let headroom = if doubled > 268435456L then doubled else 268435456L
                 let next = oldCurBase + live + headroom
                 store64i (ctxAddr + oldLimitOffset) (if next < oldCurEnd then next else oldCurEnd) |> ignore
                 let protectFrom = (oldCurBase0 + 4095L) &&& ~~~4095L
@@ -8760,6 +8826,7 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
     let icNameMagicOffset = int64 ICDataNameMagicOffset
     let icPropHashOffset = int64 ICDataPropHashOffset
     let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
+    let ownAccessorICGuardIdTryDyn = ICGuardSentinel.OwnAccessor
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let perfEnabledAddr = builtinPerfEnabledAddr
     let computedDynMapGetCallCounterAddr = computedDynMapGetCallAddr

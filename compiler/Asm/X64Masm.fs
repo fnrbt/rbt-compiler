@@ -26,16 +26,32 @@ open System.Buffers.Binary
 open Js.Asm.Machine
 open Js.Asm.BackendInterface
 
-[<RequireQualifiedAccess>]
+[<Struct; RequireQualifiedAccess>]
 type private Rm =
-    | R of int
-    | M of Mem
+    | R of reg: int
+    | M of mem: Mem
 
 /// Byte emitter with internal rel8 labels (sequence-local control flow).
+[<AllowNullLiteral>]
 type private E() =
     let b = ResizeArray<byte>(32)
     let fixes = ResizeArray<struct (int * int)>()
     let labels = ResizeArray<int>()
+    [<ThreadStatic; DefaultValue>]
+    static val mutable private scratch: E
+    static member Scratch() =
+        let s = E.scratch
+        if isNull s then
+            let n = E()
+            E.scratch <- n
+            n
+        else
+            s.Reset()
+            s
+    member _.Reset() =
+        b.Clear()
+        fixes.Clear()
+        labels.Clear()
     member _.Pos = b.Count
     member _.Byte(x: int) = b.Add(byte x)
     member _.I16(v: int) = b.Add(byte v); b.Add(byte (v >>> 8))
@@ -92,19 +108,24 @@ let private isByteHi (r: int) = r >= 4 && r < 8
 
 /// prefixes; REX (W, byte-register forcing); opcode bytes; ModRM [+SIB+disp].
 /// `byteReg`: the reg field names an 8-bit register; `byteRm`: the rm register is 8-bit.
-let private insX (e: E) (pfx: int list) (w: bool) (byteReg: bool) (byteRm: bool) (op: int list) (reg: int) (rm: Rm) =
-    for p in pfx do e.Byte p
+let inline private insBase (e: E) (pfx1: int) (pfx2: int) (w: bool) (byteReg: bool) (byteRm: bool) (op1: int) (op2: int) (op3: int) (opCount: int) (reg: int) (rm: Rm) =
+    if pfx1 <> 0 then e.Byte pfx1
+    if pfx2 <> 0 then e.Byte pfx2
     match rm with
     | Rm.R r ->
         rex e w (reg >= 8) false (r >= 8) ((byteReg && isByteHi reg) || (byteRm && isByteHi r))
-        for o in op do e.Byte o
+        e.Byte op1
+        if opCount >= 2 then e.Byte op2
+        if opCount >= 3 then e.Byte op3
         e.Byte(0xC0 ||| ((reg &&& 7) <<< 3) ||| (r &&& 7))
     | Rm.M m ->
         let bse = ri m.Base
         let idx = match m.Index with ValueSome i -> ri i | ValueNone -> -1
         if idx = 4 then invalidArg "mem" "SP cannot be an index register"
         rex e w (reg >= 8) (idx >= 8) (bse >= 8) (byteReg && isByteHi reg)
-        for o in op do e.Byte o
+        e.Byte op1
+        if opCount >= 2 then e.Byte op2
+        if opCount >= 3 then e.Byte op3
         let d = m.Disp
         let md = if d = 0 && (bse &&& 7) <> 5 then 0 elif fits8 (int64 d) then 1 else 2
         if idx < 0 && (bse &&& 7) <> 4 then
@@ -119,9 +140,15 @@ let private insX (e: E) (pfx: int list) (w: bool) (byteReg: bool) (byteRm: bool)
             e.Byte((ss <<< 6) ||| (ix <<< 3) ||| (bse &&& 7))
         if md = 1 then e.Byte d elif md = 2 then e.I32 d
 
-let private ins (e: E) pfx w op reg rm = insX e pfx w false false op reg rm
+let inline private ins1 (e: E) pfx w op1 reg rm = insBase e pfx 0 w false false op1 0 0 1 reg rm
+let inline private ins2 (e: E) pfx w op1 op2 reg rm = insBase e pfx 0 w false false op1 op2 0 2 reg rm
+let inline private ins3 (e: E) pfx w op1 op2 op3 reg rm = insBase e pfx 0 w false false op1 op2 op3 3 reg rm
+let inline private insX1 (e: E) pfx w byteReg byteRm op1 reg rm = insBase e pfx 0 w byteReg byteRm op1 0 0 1 reg rm
+let inline private insX2 (e: E) pfx w byteReg byteRm op1 op2 reg rm = insBase e pfx 0 w byteReg byteRm op1 op2 0 2 reg rm
+let inline private insX1P2 (e: E) pfx1 pfx2 w byteReg byteRm op1 reg rm = insBase e pfx1 pfx2 w byteReg byteRm op1 0 0 1 reg rm
+let inline private insX2P2 (e: E) pfx1 pfx2 w byteReg byteRm op1 op2 reg rm = insBase e pfx1 pfx2 w byteReg byteRm op1 op2 0 2 reg rm
 
-let private wpfx (w: Width) = if w = W16 then [ 0x66 ] else []
+let inline private wpfx (w: Width) = if w = W16 then 0x66 else 0
 let private is64 (w: Width) = w = W64
 
 let private push (e: E) (r: Reg) =
@@ -134,7 +161,7 @@ let private pop (e: E) (r: Reg) =
 
 /// mov dst, src (89 /r); W32 zero-extends.
 let private movRR (e: E) (w: Width) (dst: Reg) (src: Reg) =
-    ins e [] (is64 w) [ 0x89 ] (ri src) (Rm.R(ri dst))
+    ins1 e 0 (is64 w) 0x89 (ri src) (Rm.R(ri dst))
 
 let private mov64 e dst src = movRR e W64 dst src
 
@@ -148,7 +175,7 @@ let private movImm (e: E) (w: Width) (dst: Reg) (imm: int64) =
     | W64 ->
         if imm >= 0L && imm <= 0xFFFFFFFFL then b8 (uint32 imm)
         elif fits32 imm then
-            ins e [] true [ 0xC7 ] 0 (Rm.R d)
+            ins1 e 0 true 0xC7 0 (Rm.R d)
             e.I32(int imm)
         else
             rex e true false false (d >= 8) false
@@ -164,7 +191,7 @@ let private movabs (e: E) (dst: Reg) (imm: uint64) =
     e.Byte(0xB8 + (d &&& 7))
     e.I64 imm
 
-let private xchgRR (e: E) (a: Reg) (b: Reg) = ins e [] true [ 0x87 ] (ri b) (Rm.R(ri a))
+let private xchgRR (e: E) (a: Reg) (b: Reg) = ins1 e 0 true 0x87 (ri b) (Rm.R(ri a))
 
 /// A register to borrow (push/pop) that is none of `avoid` and not SP.
 let private pickTemp (avoid: Reg list) =
@@ -189,25 +216,25 @@ let private aluOpInfo (op: AluOp) =
     | _ -> invalidArg "op" (sprintf "%A is not a basic ALU op" op)
 
 let private aluRR (e: E) (w: Width) (opc: int) (dst: Reg) (src: Reg) =
-    ins e [] (is64 w) [ opc ] (ri src) (Rm.R(ri dst))
+    ins1 e 0 (is64 w) opc (ri src) (Rm.R(ri dst))
 
 /// op r/m, imm (83 ib or 81 id; W8 80 ib; W16 66 83/81 iw).
 let private aluRI (e: E) (w: Width) (ext: int) (rm: Rm) (imm: int64) =
     match w with
     | W8 ->
-        insX e [] false false true [ 0x80 ] ext rm
+        insX1 e 0 false false true 0x80 ext rm
         e.Byte(int imm)
     | W16 ->
         let v = int64 (int16 imm)
-        if fits8 v then (ins e [ 0x66 ] false [ 0x83 ] ext rm; e.Byte(int v))
-        else (ins e [ 0x66 ] false [ 0x81 ] ext rm; e.I16(int v))
+        if fits8 v then (ins1 e 0x66 false 0x83 ext rm; e.Byte(int v))
+        else (ins1 e 0x66 false 0x81 ext rm; e.I16(int v))
     | W32 | W64 ->
         let v = if w = W32 then int64 (int32 imm) else imm
-        if fits8 v then (ins e [] (is64 w) [ 0x83 ] ext rm; e.Byte(int v))
-        else (ins e [] (is64 w) [ 0x81 ] ext rm; e.I32(int v))
+        if fits8 v then (ins1 e 0 (is64 w) 0x83 ext rm; e.Byte(int v))
+        else (ins1 e 0 (is64 w) 0x81 ext rm; e.I32(int v))
 
 let private imulRR (e: E) (w: Width) (dst: Reg) (src: Reg) =
-    ins e [] (is64 w) [ 0x0F; 0xAF ] (ri dst) (Rm.R(ri src))
+    ins2 e 0 (is64 w) 0x0F 0xAF (ri dst) (Rm.R(ri src))
 
 let private checkIntWidth (w: Width) =
     if w <> W32 && w <> W64 then invalidArg "w" (sprintf "integer operations are W32 or W64, not %A" w)
@@ -217,7 +244,7 @@ let private shiftExt (op: AluOp) =
     | Rol -> 0 | Ror -> 1 | Shl -> 4 | Shr -> 5 | Sar -> 7
     | _ -> invalidArg "op" "not a shift"
 
-let private shiftCl (e: E) (w: Width) (ext: int) (r: Reg) = ins e [] (is64 w) [ 0xD3 ] ext (Rm.R(ri r))
+let private shiftCl (e: E) (w: Width) (ext: int) (r: Reg) = ins1 e 0 (is64 w) 0xD3 ext (Rm.R(ri r))
 
 let private noSp (what: string) (rs: Reg list) =
     if List.contains RSP rs then invalidArg "reg" (sprintf "X64Masm.%s: SP is not a legal operand here" what)
@@ -242,7 +269,7 @@ let rec private alu (e: E) (flags: bool) (op: AluOp) (w: Width) (dst: Reg) (a: R
             elif dst = r then
                 if commut then aluRR e w opc dst a
                 elif not flags then
-                    ins e [] w64 [ 0xF7 ] 3 (Rm.R(ri dst)) // neg
+                    ins1 e 0 w64 0xF7 3 (Rm.R(ri dst)) // neg
                     aluRR e w 0x01 dst a
                 else
                     let t = pickTemp [ dst; a; r ]
@@ -289,10 +316,10 @@ let rec private alu (e: E) (flags: bool) (op: AluOp) (w: Width) (dst: Reg) (a: R
         | Imm i when not (bigImm i) ->
             let v = if w64 then i else int64 (int32 i)
             if fits8 v then
-                ins e [] w64 [ 0x6B ] (ri dst) (Rm.R(ri a))
+                ins1 e 0 w64 0x6B (ri dst) (Rm.R(ri a))
                 e.Byte(int v)
             else
-                ins e [] w64 [ 0x69 ] (ri dst) (Rm.R(ri a))
+                ins1 e 0 w64 0x69 (ri dst) (Rm.R(ri a))
                 e.I32(int v)
         | Imm i ->
             if dst <> a then
@@ -313,7 +340,7 @@ let rec private alu (e: E) (flags: bool) (op: AluOp) (w: Width) (dst: Reg) (a: R
             if dst <> a then movRR e w dst a
             if c = 0 then (if dst = a && w = W32 then movRR e W32 dst dst)
             else
-                ins e [] w64 [ 0xC1 ] ext (Rm.R(ri dst))
+                ins1 e 0 w64 0xC1 ext (Rm.R(ri dst))
                 e.Byte c
         | Rg rc ->
             noSp "Alu" [ rc ]
@@ -343,7 +370,7 @@ let rec private alu (e: E) (flags: bool) (op: AluOp) (w: Width) (dst: Reg) (a: R
                 push e RCX
                 if rc = dst then
                     mov64 e RCX rc
-                    if a = RCX then ins e [] true [ 0x8B ] (ri dst) (Rm.M(Mem.at RSP 0))
+                    if a = RCX then ins1 e 0 true 0x8B (ri dst) (Rm.M(Mem.at RSP 0))
                     elif a <> dst then mov64 e dst a
                 else
                     if dst <> a then mov64 e dst a
@@ -367,40 +394,40 @@ let private ccOfCmp (c: Cmp) =
     | LtU -> 0x2 | GeU -> 0x3 | LeU -> 0x6 | GtU -> 0x7
 
 let private ucomis (e: E) (p: Prec) (a: FReg) (b: FReg) =
-    ins e (if p = Double then [ 0x66 ] else []) false [ 0x0F; 0x2E ] (int a) (Rm.R(int b))
+    ins2 e (if p = Double then 0x66 else 0) false 0x0F 0x2E (int a) (Rm.R(int b))
 
 let private cmpOp (e: E) (w: Width) (a: Reg) (b: Operand) =
     match b with
     | Rg r ->
-        insX e (wpfx w) (is64 w) (w = W8) (w = W8) [ (if w = W8 then 0x38 else 0x39) ] (ri r) (Rm.R(ri a))
+        insX1 e (wpfx w) (is64 w) (w = W8) (w = W8) (if w = W8 then 0x38 else 0x39) (ri r) (Rm.R(ri a))
     | Imm i when w = W64 && not (fits32 i) ->
         let t = pickTemp [ a ]
         push e t
         movabs e t (uint64 i)
-        ins e [] true [ 0x39 ] (ri t) (Rm.R(ri a))
+        ins1 e 0 true 0x39 (ri t) (Rm.R(ri a))
         pop e t
     | Imm i -> aluRI e w 7 (Rm.R(ri a)) i
 
 let private testOp (e: E) (w: Width) (a: Reg) (b: Operand) =
     match b with
     | Rg r ->
-        insX e (wpfx w) (is64 w) (w = W8) (w = W8) [ (if w = W8 then 0x84 else 0x85) ] (ri r) (Rm.R(ri a))
+        insX1 e (wpfx w) (is64 w) (w = W8) (w = W8) (if w = W8 then 0x84 else 0x85) (ri r) (Rm.R(ri a))
     | Imm i when w = W64 && not (fits32 i) ->
         let t = pickTemp [ a ]
         push e t
         movabs e t (uint64 i)
-        ins e [] true [ 0x85 ] (ri t) (Rm.R(ri a))
+        ins1 e 0 true 0x85 (ri t) (Rm.R(ri a))
         pop e t
     | Imm i ->
         match w with
         | W8 ->
-            insX e [] false false true [ 0xF6 ] 0 (Rm.R(ri a))
+            insX1 e 0 false false true 0xF6 0 (Rm.R(ri a))
             e.Byte(int i)
         | W16 ->
-            ins e [ 0x66 ] false [ 0xF7 ] 0 (Rm.R(ri a))
+            ins1 e 0x66 false 0xF7 0 (Rm.R(ri a))
             e.I16(int i)
         | _ ->
-            ins e [] (is64 w) [ 0xF7 ] 0 (Rm.R(ri a))
+            ins1 e 0 (is64 w) 0xF7 0 (Rm.R(ri a))
             e.I32(int i)
 
 /// Emit the flag-setting part of a condition; returns how to consume it.
@@ -410,7 +437,7 @@ let private condTest (e: E) (c: Cond) : CC =
         cmpOp e w a b
         CC.Simple(ccOfCmp cmp)
     | CCmpMem(cmp, w, a, m) ->
-        insX e (wpfx w) (is64 w) (w = W8) false [ (if w = W8 then 0x3A else 0x3B) ] (ri a) (Rm.M m)
+        insX1 e (wpfx w) (is64 w) (w = W8) false (if w = W8 then 0x3A else 0x3B) (ri a) (Rm.M m)
         CC.Simple(ccOfCmp cmp)
     | CTest(z, w, a, b) ->
         testOp e w a b
@@ -455,29 +482,29 @@ let private jumpIfNot (e: E) (cc: CC) (l: int) =
     | CC.FEq -> jumpIf e CC.FNe l
     | CC.FNe -> jumpIf e CC.FEq l
 
-let private setcc (e: E) (c: int) (dst: Reg) = insX e [] false false true [ 0x0F; 0x90 + c ] 0 (Rm.R(ri dst))
+let private setcc (e: E) (c: int) (dst: Reg) = insX2 e 0 false false true 0x0F (0x90 + c) 0 (Rm.R(ri dst))
 
-let private movzx8 (e: E) (dst: Reg) (src: Reg) = insX e [] true false true [ 0x0F; 0xB6 ] (ri dst) (Rm.R(ri src))
+let private movzx8 (e: E) (dst: Reg) (src: Reg) = insX2 e 0 true false true 0x0F 0xB6 (ri dst) (Rm.R(ri src))
 
 // ============================================================================
 // Floating point
 // ============================================================================
 
-let private sse (e: E) (pfx: int) (w: bool) (op: int list) (reg: int) (rm: Rm) =
-    ins e (if pfx = 0 then [] else [ pfx ]) w (0x0F :: op) reg rm
+let inline private sse (e: E) (pfx: int) (w: bool) (op: int) (reg: int) (rm: Rm) =
+    ins2 e pfx w 0x0F op reg rm
 
 let private scalarPfx (p: Prec) = if p = Double then 0xF2 else 0xF3
-let private movaps (e: E) (dst: FReg) (src: FReg) = if dst <> src then sse e 0 false [ 0x28 ] (int dst) (Rm.R(int src))
+let private movaps (e: E) (dst: FReg) (src: FReg) = if dst <> src then sse e 0 false 0x28 (int dst) (Rm.R(int src))
 
 let private fbinOpc (op: FBinOp) =
     match op with
     | FAdd -> 0x58 | FMul -> 0x59 | FSub -> 0x5C | FMin -> 0x5D | FDiv -> 0x5E | FMax -> 0x5F
 
-let private fop (e: E) (p: Prec) (opc: int) (dst: FReg) (src: FReg) = sse e (scalarPfx p) false [ opc ] (int dst) (Rm.R(int src))
+let private fop (e: E) (p: Prec) (opc: int) (dst: FReg) (src: FReg) = sse e (scalarPfx p) false opc (int dst) (Rm.R(int src))
 
 /// Bitwise packed op: andps/andpd (54), orps/orpd (56), xorps/xorpd (57).
 let private fbits (e: E) (p: Prec) (opc: int) (dst: FReg) (src: FReg) =
-    sse e (if p = Double then 0x66 else 0) false [ opc ] (int dst) (Rm.R(int src))
+    sse e (if p = Double then 0x66 else 0) false opc (int dst) (Rm.R(int src))
 
 let private fbin (e: E) (op: FBinOp) (p: Prec) (dst: FReg) (a: FReg) (b: FReg) =
     match op with
@@ -491,11 +518,11 @@ let private fbin (e: E) (op: FBinOp) (p: Prec) (dst: FReg) (a: FReg) (b: FReg) =
                 // dst = b <> a: compute in a borrowed XMM register.
                 let t = [ 0 .. 15 ] |> List.find (fun x -> x <> int dst && x <> int a) |> enum<FReg>
                 aluRI e W64 5 (Rm.R(ri RSP)) 16L
-                sse e 0 false [ 0x11 ] (int t) (Rm.M(Mem.at RSP 0)) // movups [rsp], t
+                sse e 0 false 0x11 (int t) (Rm.M(Mem.at RSP 0)) // movups [rsp], t
                 movaps e t a
                 fop e p opc t b
                 movaps e dst t
-                sse e 0 false [ 0x10 ] (int t) (Rm.M(Mem.at RSP 0)) // movups t, [rsp]
+                sse e 0 false 0x10 (int t) (Rm.M(Mem.at RSP 0)) // movups t, [rsp]
                 aluRI e W64 0 (Rm.R(ri RSP)) 16L
         else
             movaps e dst a
@@ -523,14 +550,14 @@ let private fbin (e: E) (op: FBinOp) (p: Prec) (dst: FReg) (a: FReg) (b: FReg) =
             e.Bind fin
 
 let private movqToGpr (e: E) (p: Prec) (dst: Reg) (src: FReg) =
-    ins e [ 0x66 ] (p = Double) [ 0x0F; 0x7E ] (int src) (Rm.R(ri dst))
+    ins2 e 0x66 (p = Double) 0x0F 0x7E (int src) (Rm.R(ri dst))
 
 let private movqToXmm (e: E) (p: Prec) (dst: FReg) (src: Reg) =
-    ins e [ 0x66 ] (p = Double) [ 0x0F; 0x6E ] (int dst) (Rm.R(ri src))
+    ins2 e 0x66 (p = Double) 0x0F 0x6E (int dst) (Rm.R(ri src))
 
 let private funary (e: E) (op: FUnaryOp) (p: Prec) (dst: FReg) (src: FReg) =
     let round mode =
-        ins e [ 0x66 ] false [ 0x0F; 0x3A; (if p = Double then 0x0B else 0x0A) ] (int dst) (Rm.R(int src))
+        ins3 e 0x66 false 0x0F 0x3A (if p = Double then 0x0B else 0x0A) (int dst) (Rm.R(int src))
         e.Byte mode
     match op with
     | FSqrt -> fop e p 0x51 dst src
@@ -541,35 +568,35 @@ let private funary (e: E) (op: FUnaryOp) (p: Prec) (dst: FReg) (src: FReg) =
     | FNeg | FAbs ->
         if dst <> src then
             // mask in dst: all ones, then shifted to the sign bit / everything else
-            sse e 0x66 false [ 0x76 ] (int dst) (Rm.R(int dst)) // pcmpeqd
+            sse e 0x66 false 0x76 (int dst) (Rm.R(int dst)) // pcmpeqd
             let shiftOp = if p = Double then 0x73 else 0x72
-            sse e 0x66 false [ shiftOp ] (if op = FNeg then 6 else 2) (Rm.R(int dst))
+            sse e 0x66 false shiftOp (if op = FNeg then 6 else 2) (Rm.R(int dst))
             e.Byte(if p = Double then (if op = FNeg then 63 else 1) else (if op = FNeg then 31 else 1))
             fbits e p (if op = FNeg then 0x57 else 0x54) dst src
         else
             push e RAX
             movqToGpr e p RAX src
             // btc / btr bit 63 (31 for single)
-            ins e [] (p = Double) [ 0x0F; 0xBA ] (if op = FNeg then 7 else 6) (Rm.R(ri RAX))
+            ins2 e 0 (p = Double) 0x0F 0xBA (if op = FNeg then 7 else 6) (Rm.R(ri RAX))
             e.Byte(if p = Double then 63 else 31)
             movqToXmm e p dst RAX
             pop e RAX
 
 let private cvtsi2 (e: E) (p: Prec) (w64: bool) (dst: FReg) (src: Reg) =
-    sse e (scalarPfx p) w64 [ 0x2A ] (int dst) (Rm.R(ri src))
+    sse e (scalarPfx p) w64 0x2A (int dst) (Rm.R(ri src))
 
 let private cvtt2si (e: E) (p: Prec) (w64: bool) (dst: Reg) (src: FReg) =
-    sse e (scalarPfx p) w64 [ 0x2C ] (ri dst) (Rm.R(int src))
+    sse e (scalarPfx p) w64 0x2C (ri dst) (Rm.R(int src))
 
 let private movmsk (e: E) (p: Prec) (dst: Reg) (src: FReg) =
-    sse e (if p = Double then 0x66 else 0) false [ 0x50 ] (ri dst) (Rm.R(int src))
+    sse e (if p = Double then 0x66 else 0) false 0x50 (ri dst) (Rm.R(int src))
 
 let private xor32 (e: E) (r: Reg) = aluRR e W32 0x31 r r
 
 /// dst := MIN of 64 bits (xor; bts 63).
 let private min64 (e: E) (dst: Reg) =
     xor32 e dst
-    ins e [] true [ 0x0F; 0xBA ] 5 (Rm.R(ri dst))
+    ins2 e 0 true 0x0F 0xBA 5 (Rm.R(ri dst))
     e.Byte 63
 
 let private intToFloat (e: E) (signed: bool) (w: Width) (p: Prec) (dst: FReg) (src: Reg) =
@@ -585,13 +612,13 @@ let private intToFloat (e: E) (signed: bool) (w: Width) (p: Prec) (dst: FReg) (s
         let big = e.NewLabel()
         let fin = e.NewLabel()
         let noLow = e.NewLabel()
-        ins e [] true [ 0x85 ] (ri src) (Rm.R(ri src))
+        ins1 e 0 true 0x85 (ri src) (Rm.R(ri src))
         e.Jcc8(0x8, big) // js
         cvtsi2 e p true dst src
         e.Jmp8 fin
         e.Bind big
         push e src
-        ins e [] true [ 0xC1 ] 5 (Rm.R(ri src)) // shr src, 1
+        ins1 e 0 true 0xC1 5 (Rm.R(ri src)) // shr src, 1
         e.Byte 1
         e.Jcc8(0x3, noLow) // jnc
         aluRI e W64 1 (Rm.R(ri src)) 1L // or src, 1 (sticky bit)
@@ -616,7 +643,7 @@ let private floatToInt (e: E) (mode: TruncMode) (signed: bool) (w: Width) (p: Pr
         movmsk e p dst src
         aluRI e W32 4 (Rm.R(ri dst)) 1L // and dst32, 1  (sign)
         aluRI e w 5 (Rm.R(ri dst)) 1L // sub dst, 1     (0 -> -1, 1 -> 0)
-        ins e [] (w = W64) [ 0x0F; 0xBA ] 7 (Rm.R(ri dst)) // btc top bit: MAX / MIN
+        ins2 e 0 (w = W64) 0x0F 0xBA 7 (Rm.R(ri dst)) // btc top bit: MAX / MIN
         e.Byte(Width.bits w - 1)
         e.Jmp8 fin
         e.Bind nan
@@ -627,13 +654,13 @@ let private floatToInt (e: E) (mode: TruncMode) (signed: bool) (w: Width) (p: Pr
         let over = e.NewLabel()
         let neg = e.NewLabel()
         cvtt2si e p true dst src
-        ins e [] true [ 0x85 ] (ri dst) (Rm.R(ri dst))
+        ins1 e 0 true 0x85 (ri dst) (Rm.R(ri dst))
         e.Jcc8(0x8, neg) // js
-        ins e [] true [ 0xC1 ] 1 (Rm.R(ri dst)) // ror dst, 32
+        ins1 e 0 true 0xC1 1 (Rm.R(ri dst)) // ror dst, 32
         e.Byte 32
-        ins e [] false [ 0x85 ] (ri dst) (Rm.R(ri dst)) // test dst32 (= upper half)
+        ins1 e 0 false 0x85 (ri dst) (Rm.R(ri dst)) // test dst32 (= upper half)
         e.Jcc8(0x5, over)
-        ins e [] true [ 0xC1 ] 5 (Rm.R(ri dst)) // shr dst, 32
+        ins1 e 0 true 0xC1 5 (Rm.R(ri dst)) // shr dst, 32
         e.Byte 32
         e.Jmp8 fin
         e.Bind over
@@ -663,21 +690,21 @@ let private floatToInt (e: E) (mode: TruncMode) (signed: bool) (w: Width) (p: Pr
         if p = Double then movabs e dst 0x43E0000000000000UL else movImm e W32 dst 0x5F000000L
         push e dst // [rsp+8]: scratch for saving src
         push e dst // [rsp+0]: 2^63
-        sse e (if p = Double then 0x66 else 0) false [ 0x2E ] (int src) two63 // ucomis src, [rsp]
+        sse e (if p = Double then 0x66 else 0) false 0x2E (int src) two63 // ucomis src, [rsp]
         e.Jcc8(0xA, nan)
         e.Jcc8(0x3, big) // jae: src >= 2^63
         cvtt2si e p true dst src
-        ins e [] true [ 0x85 ] (ri dst) (Rm.R(ri dst))
+        ins1 e 0 true 0x85 (ri dst) (Rm.R(ri dst))
         e.Jcc8(0x9, fin) // jns: valid
         e.Jmp8 nan // negative
         e.Bind big
-        sse e (scalarPfx p) false [ 0x11 ] (int src) savedSrc // save src (subtracting/adding 2^63 loses low mantissa bits if ULP > 2^63)
-        sse e (scalarPfx p) false [ 0x5C ] (int src) two63 // src -= 2^63
+        sse e (scalarPfx p) false 0x11 (int src) savedSrc // save src (subtracting/adding 2^63 loses low mantissa bits if ULP > 2^63)
+        sse e (scalarPfx p) false 0x5C (int src) two63 // src -= 2^63
         cvtt2si e p true dst src
-        sse e (scalarPfx p) false [ 0x10 ] (int src) savedSrc // restore src
-        ins e [] true [ 0x85 ] (ri dst) (Rm.R(ri dst))
+        sse e (scalarPfx p) false 0x10 (int src) savedSrc // restore src
+        ins1 e 0 true 0x85 (ri dst) (Rm.R(ri dst))
         e.Jcc8(0x8, over)
-        ins e [] true [ 0x0F; 0xBA ] 7 (Rm.R(ri dst)) // btc dst, 63
+        ins2 e 0 true 0x0F 0xBA 7 (Rm.R(ri dst)) // btc dst, 63
         e.Byte 63
         e.Jmp8 fin
         e.Bind over
@@ -695,30 +722,30 @@ let private floatToInt (e: E) (mode: TruncMode) (signed: bool) (w: Width) (p: Pr
 let private load (e: E) (w: Width) (signed: bool) (dst: Reg) (m: Mem) =
     let rm = Rm.M m
     match w, signed with
-    | W64, _ -> ins e [] true [ 0x8B ] (ri dst) rm
-    | W32, false -> ins e [] false [ 0x8B ] (ri dst) rm
-    | W32, true -> ins e [] true [ 0x63 ] (ri dst) rm
-    | W16, s -> ins e [] true [ 0x0F; (if s then 0xBF else 0xB7) ] (ri dst) rm
-    | W8, s -> ins e [] true [ 0x0F; (if s then 0xBE else 0xB6) ] (ri dst) rm
+    | W64, _ -> ins1 e 0 true 0x8B (ri dst) rm
+    | W32, false -> ins1 e 0 false 0x8B (ri dst) rm
+    | W32, true -> ins1 e 0 true 0x63 (ri dst) rm
+    | W16, s -> ins2 e 0 true 0x0F (if s then 0xBF else 0xB7) (ri dst) rm
+    | W8, s -> ins2 e 0 true 0x0F (if s then 0xBE else 0xB6) (ri dst) rm
 
 let private store (e: E) (w: Width) (m: Mem) (src: Reg) =
     match w with
-    | W8 -> insX e [] false true false [ 0x88 ] (ri src) (Rm.M m)
-    | _ -> ins e (wpfx w) (is64 w) [ 0x89 ] (ri src) (Rm.M m)
+    | W8 -> insX1 e 0 false true false 0x88 (ri src) (Rm.M m)
+    | _ -> ins1 e (wpfx w) (is64 w) 0x89 (ri src) (Rm.M m)
 
 let private storeImm (e: E) (w: Width) (m: Mem) (imm: int64) =
     match w with
     | W8 ->
-        ins e [] false [ 0xC6 ] 0 (Rm.M m)
+        ins1 e 0 false 0xC6 0 (Rm.M m)
         e.Byte(int imm)
     | W16 ->
-        ins e [ 0x66 ] false [ 0xC7 ] 0 (Rm.M m)
+        ins1 e 0x66 false 0xC7 0 (Rm.M m)
         e.I16(int imm)
     | W32 ->
-        ins e [] false [ 0xC7 ] 0 (Rm.M m)
+        ins1 e 0 false 0xC7 0 (Rm.M m)
         e.I32(int imm)
     | W64 when fits32 imm ->
-        ins e [] true [ 0xC7 ] 0 (Rm.M m)
+        ins1 e 0 true 0xC7 0 (Rm.M m)
         e.I32(int imm)
     | W64 ->
         let t = pickTemp (memRegs m)
@@ -730,19 +757,26 @@ let private storeImm (e: E) (w: Width) (m: Mem) (imm: int64) =
 /// Zero-extend the low `w` bits of r in place (W8/W16/W32).
 let private zext (e: E) (w: Width) (r: Reg) =
     match w with
-    | W8 -> insX e [] false false true [ 0x0F; 0xB6 ] (ri r) (Rm.R(ri r))
-    | W16 -> ins e [] false [ 0x0F; 0xB7 ] (ri r) (Rm.R(ri r))
+    | W8 -> insX2 e 0 false false true 0x0F 0xB6 (ri r) (Rm.R(ri r))
+    | W16 -> ins2 e 0 false 0x0F 0xB7 (ri r) (Rm.R(ri r))
     | W32 -> movRR e W32 r r
     | W64 -> ()
 
 /// Memory-register op of width w with optional lock prefix; opcode for W8 / wider.
-let private memRegOp (e: E) (lock: bool) (w: Width) (op8: int list) (opW: int list) (m: Mem) (reg: Reg) =
-    let pfx = (if lock then [ 0xF0 ] else []) @ wpfx w
-    insX e pfx (is64 w) (w = W8) false (if w = W8 then op8 else opW) (ri reg) (Rm.M m)
+let private memRegOp1 (e: E) (lock: bool) (w: Width) (op8: int) (opW: int) (m: Mem) (reg: Reg) =
+    let pfx1 = if lock then 0xF0 else 0
+    let pfx2 = wpfx w
+    insX1P2 e pfx1 pfx2 (is64 w) (w = W8) false (if w = W8 then op8 else opW) (ri reg) (Rm.M m)
 
-let private xchgMem e w m r = memRegOp e false w [ 0x86 ] [ 0x87 ] m r
-let private xaddMem e w m r = memRegOp e true w [ 0x0F; 0xC0 ] [ 0x0F; 0xC1 ] m r
-let private cmpxchgMem e w m r = memRegOp e true w [ 0x0F; 0xB0 ] [ 0x0F; 0xB1 ] m r
+let private memRegOp2 (e: E) (lock: bool) (w: Width) (op8_1: int) (op8_2: int) (opW_1: int) (opW_2: int) (m: Mem) (reg: Reg) =
+    let pfx1 = if lock then 0xF0 else 0
+    let pfx2 = wpfx w
+    if w = W8 then insX2P2 e pfx1 pfx2 false true false op8_1 op8_2 (ri reg) (Rm.M m)
+    else insX2P2 e pfx1 pfx2 (is64 w) false false opW_1 opW_2 (ri reg) (Rm.M m)
+
+let private xchgMem e w m r = memRegOp1 e false w 0x86 0x87 m r
+let private xaddMem e w m r = memRegOp2 e true w 0x0F 0xC0 0x0F 0xC1 m r
+let private cmpxchgMem e w m r = memRegOp2 e true w 0x0F 0xB0 0x0F 0xB1 m r
 
 let private renameMem (f: Reg -> Reg) (m: Mem) =
     { m with Base = f m.Base; Index = (match m.Index with ValueSome i -> ValueSome(f i) | ValueNone -> ValueNone) }
@@ -753,7 +787,7 @@ let private atomicRmw (e: E) (op: AtomicOp) (w: Width) (old: Reg) (m: Mem) (src:
     match op with
     | AAdd | ASub | AXchg ->
         mov64 e old src
-        if op = ASub then ins e [] true [ 0xF7 ] 3 (Rm.R(ri old)) // neg
+        if op = ASub then ins1 e 0 true 0xF7 3 (Rm.R(ri old)) // neg
         if op = AXchg then xchgMem e w m old else xaddMem e w m old
         if w = W8 || w = W16 then zext e w old
     | AAnd | AOr | AXor ->
@@ -830,12 +864,12 @@ let private reaches (site: Site) (siteAddr: int64) (targetAddr: int64) =
     | Imm64 -> true
 
 let private bytesOf (f: E -> unit) =
-    let e = E()
+    let e = E.Scratch()
     f e
     e.ToArray()
 
 let private withSite (kind: SiteKind) (fieldLen: int) (f: E -> unit) =
-    let e = E()
+    let e = E.Scratch()
     f e
     let bs = e.ToArray()
     bs, { Kind = kind; Pos = bs.Length - fieldLen }
@@ -880,8 +914,8 @@ type X64Masm() =
                 if (dst = RSP || src = RSP) && w <> W64 then invalidArg "w" "X64Masm.Mov: SP moves are W64"
                 match w with
                 | W64 | W32 -> movRR e w dst src
-                | W16 -> ins e [] false [ 0x0F; 0xB7 ] (ri dst) (Rm.R(ri src))
-                | W8 -> insX e [] false false true [ 0x0F; 0xB6 ] (ri dst) (Rm.R(ri src)))
+                | W16 -> ins2 e 0 false 0x0F 0xB7 (ri dst) (Rm.R(ri src))
+                | W8 -> insX2 e 0 false false true 0x0F 0xB6 (ri dst) (Rm.R(ri src)))
         member _.MovImm(w, dst, imm) = bytesOf (fun e -> movImm e w dst imm)
         member _.MovImm64Fixed(dst, imm) =
             let bs = bytesOf (fun e -> movabs e dst imm)
@@ -891,17 +925,17 @@ type X64Masm() =
         member _.Load(w, signed, dst, mem) = bytesOf (fun e -> load e w signed dst mem)
         member _.Store(w, mem, src) = bytesOf (fun e -> store e w mem src)
         member _.StoreImm(w, mem, imm) = bytesOf (fun e -> storeImm e w mem imm)
-        member _.Lea(dst, mem) = bytesOf (fun e -> ins e [] true [ 0x8D ] (ri dst) (Rm.M mem))
+        member _.Lea(dst, mem) = bytesOf (fun e -> ins1 e 0 true 0x8D (ri dst) (Rm.M mem))
         member _.AluMem(op, w, mem, b) =
             bytesOf (fun e ->
                 let opc, ext = aluOpInfo op
                 match b with
-                | Rg r -> memRegOp e false w [ opc - 1 ] [ opc ] mem r
+                | Rg r -> memRegOp1 e false w (opc - 1) opc mem r
                 | Imm i when w = W64 && not (fits32 i) ->
                     let t = pickTemp (memRegs mem)
                     push e t
                     movabs e t (uint64 i)
-                    memRegOp e false w [ opc - 1 ] [ opc ] (adj mem 1) t
+                    memRegOp1 e false w (opc - 1) opc (adj mem 1) t
                     pop e t
                 | Imm i -> aluRI e w ext (Rm.M mem) i)
 
@@ -913,12 +947,12 @@ type X64Masm() =
                 let w64 = is64 w
                 let bitCount (opc: int) =
                     checkIntWidth w
-                    ins e [ 0xF3 ] w64 [ 0x0F; opc ] (ri dst) (Rm.R(ri src))
+                    ins2 e 0xF3 w64 0x0F opc (ri dst) (Rm.R(ri src))
                 match op with
                 | Neg | Not ->
                     checkIntWidth w
                     if dst <> src then movRR e w dst src
-                    ins e [] w64 [ 0xF7 ] (if op = Neg then 3 else 2) (Rm.R(ri dst))
+                    ins1 e 0 w64 0xF7 (if op = Neg then 3 else 2) (Rm.R(ri dst))
                 | Clz -> bitCount 0xBD // lzcnt
                 | Ctz -> bitCount 0xBC // tzcnt
                 | Popcnt -> bitCount 0xB8
@@ -931,10 +965,10 @@ type X64Masm() =
                         e.Byte(0xC8 + (ri dst &&& 7))
                     | W16 ->
                         movRR e W32 dst src
-                        ins e [ 0x66 ] false [ 0xC1 ] 0 (Rm.R(ri dst)) // rol dst16, 8
+                        ins1 e 0x66 false 0xC1 0 (Rm.R(ri dst)) // rol dst16, 8
                         e.Byte 8
-                        ins e [] false [ 0x0F; 0xB7 ] (ri dst) (Rm.R(ri dst))
-                    | W8 -> insX e [] false false true [ 0x0F; 0xB6 ] (ri dst) (Rm.R(ri src)))
+                        ins2 e 0 false 0x0F 0xB7 (ri dst) (Rm.R(ri dst))
+                    | W8 -> insX2 e 0 false false true 0x0F 0xB6 (ri dst) (Rm.R(ri src)))
         member _.MulHigh(signed, dst, a, b) =
             bytesOf (fun e ->
                 noSp "MulHigh" [ dst; a; b ]
@@ -944,7 +978,7 @@ type X64Masm() =
                 if saveRax then push e RAX
                 if saveRdx then push e RDX
                 if a <> RAX then mov64 e RAX a
-                ins e [] true [ 0xF7 ] (if signed then 5 else 4) (Rm.R(ri b))
+                ins1 e 0 true 0xF7 (if signed then 5 else 4) (Rm.R(ri b))
                 if dst <> RDX then mov64 e dst RDX
                 if saveRdx then pop e RDX
                 if saveRax then pop e RAX)
@@ -974,7 +1008,7 @@ type X64Masm() =
                 if signed then
                     if w = W64 then (e.Byte 0x48; e.Byte 0x99) else e.Byte 0x99 // cqo / cdq
                 else xor32 e RDX
-                ins e [] (w = W64) [ 0xF7 ] (if signed then 7 else 6) (Rm.R(ri d))
+                ins1 e 0 (w = W64) 0xF7 (if signed then 7 else 6) (Rm.R(ri d))
                 // RAX = quotient, RDX = remainder -> quot, rem
                 match quot, rem with
                 | ValueSome q, ValueSome r when q = RDX && r = RAX -> xchgRR e RAX RDX
@@ -993,10 +1027,10 @@ type X64Masm() =
             bytesOf (fun e ->
                 noSp "Extend" [ dst; src ]
                 match from with
-                | W8 -> insX e [] true false true [ 0x0F; (if signed then 0xBE else 0xB6) ] (ri dst) (Rm.R(ri src))
-                | W16 -> ins e [] true [ 0x0F; (if signed then 0xBF else 0xB7) ] (ri dst) (Rm.R(ri src))
+                | W8 -> insX2 e 0 true false true 0x0F (if signed then 0xBE else 0xB6) (ri dst) (Rm.R(ri src))
+                | W16 -> ins2 e 0 true 0x0F (if signed then 0xBF else 0xB7) (ri dst) (Rm.R(ri src))
                 | W32 ->
-                    if signed then ins e [] true [ 0x63 ] (ri dst) (Rm.R(ri src))
+                    if signed then ins1 e 0 true 0x63 (ri dst) (Rm.R(ri src))
                     else movRR e W32 dst src
                 | W64 -> mov64 e dst src)
 
@@ -1031,7 +1065,7 @@ type X64Masm() =
                 let cc = condTest e cond
                 match cc with
                 | CC.Simple c ->
-                    let cmov cc' d s = ins e [] (is64 w) [ 0x0F; 0x40 + cc' ] (ri d) (Rm.R(ri s))
+                    let cmov cc' d s = ins2 e 0 (is64 w) 0x0F (0x40 + cc') (ri d) (Rm.R(ri s))
                     if ifTrue = ifFalse then movRR e w dst ifTrue
                     elif dst = ifFalse then cmov c dst ifTrue
                     elif dst = ifTrue then cmov (c ^^^ 1) dst ifFalse
@@ -1054,12 +1088,12 @@ type X64Masm() =
 
         // ---- floating point ----
         member _.FMov(p, dst, src) = bytesOf (fun e -> movaps e dst src)
-        member _.FLoad(p, dst, mem) = bytesOf (fun e -> sse e (scalarPfx p) false [ 0x10 ] (int dst) (Rm.M mem))
-        member _.FStore(p, mem, src) = bytesOf (fun e -> sse e (scalarPfx p) false [ 0x11 ] (int src) (Rm.M mem))
+        member _.FLoad(p, dst, mem) = bytesOf (fun e -> sse e (scalarPfx p) false 0x10 (int dst) (Rm.M mem))
+        member _.FStore(p, mem, src) = bytesOf (fun e -> sse e (scalarPfx p) false 0x11 (int src) (Rm.M mem))
         member _.FBin(op, p, dst, a, b) = bytesOf (fun e -> fbin e op p dst a b)
         member _.FUnary(op, p, dst, src) = bytesOf (fun e -> funary e op p dst src)
         member _.FConvert(toPrec, dst, src) =
-            bytesOf (fun e -> sse e (if toPrec = Double then 0xF3 else 0xF2) false [ 0x5A ] (int dst) (Rm.R(int src)))
+            bytesOf (fun e -> sse e (if toPrec = Double then 0xF3 else 0xF2) false 0x5A (int dst) (Rm.R(int src)))
         member _.IntToFloat(signed, w, p, dst, src) = bytesOf (fun e -> noSp "IntToFloat" [ src ]; intToFloat e signed w p dst src)
         member _.FloatToInt(mode, signed, w, p, dst, src) =
             bytesOf (fun e -> noSp "FloatToInt" [ dst ]; floatToInt e mode signed w p dst src)
@@ -1097,7 +1131,7 @@ type X64Masm() =
                         // push imm32(lo) ; mov dword [rsp+4], hi32
                         e.Byte 0x68
                         e.I32(int (uint32 i))
-                        ins e [] false [ 0xC7 ] 0 (Rm.M(Mem.at RSP 4))
+                        ins1 e 0 false 0xC7 0 (Rm.M(Mem.at RSP 4))
                         e.I32(int (i >>> 32)))
         member _.Pop(regs) = bytesOf (fun e -> for r in List.rev regs do pop e r)
         member _.AdjustSp(delta) =
@@ -1110,8 +1144,8 @@ type X64Masm() =
         member _.LeaveFrame() = bytesOf (fun e -> mov64 e RSP RBP; pop e RBP)
 
         // ---- control flow ----
-        member _.CallReg(target) = bytesOf (fun e -> ins e [] false [ 0xFF ] 2 (Rm.R(ri target)))
-        member _.JumpReg(target) = bytesOf (fun e -> ins e [] false [ 0xFF ] 4 (Rm.R(ri target)))
+        member _.CallReg(target) = bytesOf (fun e -> ins1 e 0 false 0xFF 2 (Rm.R(ri target)))
+        member _.JumpReg(target) = bytesOf (fun e -> ins1 e 0 false 0xFF 4 (Rm.R(ri target)))
         member _.Ret() = [| 0xC3uy |]
         member _.Branch(cond, long) =
             let fieldLen = if long then 4 else 1
@@ -1142,7 +1176,7 @@ type X64Masm() =
             // jmp [rip+0]; dq target
             [| 0xFFuy; 0x25uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy |], { Kind = Imm64; Pos = 4 }
         member _.LeaRel(dst) =
-            let bs = bytesOf (fun e -> ins e [] true [ 0x8D ] (ri dst) (Rm.M(Mem.at RBP 0)))
+            let bs = bytesOf (fun e -> ins1 e 0 true 0x8D (ri dst) (Rm.M(Mem.at RBP 0)))
             // mod=00 rm=101 is RIP-relative: rewrite the ModRM and append disp32.
             let r = ri dst
             let bs = [| bs.[0]; 0x8Duy; byte (((r &&& 7) <<< 3) ||| 5); 0uy; 0uy; 0uy; 0uy |]
@@ -1185,7 +1219,7 @@ type X64Masm() =
                 if saveRdx then push e RDX
                 e.Byte 0x0F
                 e.Byte 0x31 // rdtsc
-                ins e [] true [ 0xC1 ] 4 (Rm.R(ri RDX)) // shl rdx, 32
+                ins1 e 0 true 0xC1 4 (Rm.R(ri RDX)) // shl rdx, 32
                 e.Byte 32
                 let res, other = if dst = RAX then RAX, RDX else RDX, RAX
                 aluRR e W64 0x09 res other

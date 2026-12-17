@@ -827,7 +827,7 @@ let private testAllocationSlowPathLiveCallerSaves () =
 /// came back as the block size gc_old_alloc had loaded into R8.
 let private testAllocBytesOldSpaceKeepsRegisterRoots () =
     let name = "alloc-bytes-old-space-register-roots"
-    let blockBytes = 40L * 1024L * 1024L
+    let blockBytes = 72L * 1024L * 1024L
     let main =
         LetJsNewArray(r 0, [Lit (smi 41L)],
             LetJsNewArray(r 1, [Lit (smi 42L)],

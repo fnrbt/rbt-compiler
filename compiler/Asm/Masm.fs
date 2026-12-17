@@ -85,6 +85,7 @@ let fillBytes dstPtr value count = (current ()).FillBytes(dstPtr, value, count)
 /// A code position inside one `Asm`, bound once.
 type Label internal (id: int) =
     member val Pos = -1 with get, set
+    member val internal Pending: System.Collections.Generic.List<Site> = null with get, set
     member _.Id = id
     member l.IsBound = l.Pos >= 0
 
@@ -106,7 +107,8 @@ type ExternalSite = { Site: Site; Target: int64 }
 type Asm(buf: Encoding.CodeBuffer) =
     let masm = current ()
     let mutable nextId = 0
-    let pending = System.Collections.Generic.List<Label * Site>()
+    let mutable unresolvedCount = 0
+    let unresolvedLabels = System.Collections.Generic.List<Label>()
     let external = System.Collections.Generic.List<ExternalSite>()
 
     let place (bytes: byte[], site: Site) =
@@ -118,7 +120,16 @@ type Asm(buf: Encoding.CodeBuffer) =
         masm.PatchSite(buf.RawBuffer, 0, site, int64 site.Pos, int64 target)
 
     let refer (l: Label) (site: Site) =
-        if l.IsBound then patch site l.Pos else pending.Add((l, site))
+        if l.IsBound then
+            patch site l.Pos
+        else
+            let mutable q = l.Pending
+            if isNull q then
+                q <- System.Collections.Generic.List<Site>(2)
+                l.Pending <- q
+                unresolvedLabels.Add l
+            q.Add site
+            unresolvedCount <- unresolvedCount + 1
 
     new() = Asm(new Encoding.CodeBuffer())
 
@@ -135,13 +146,12 @@ type Asm(buf: Encoding.CodeBuffer) =
     member _.Bind(l: Label) =
         if l.IsBound then invalidOp (sprintf "label %d bound twice" l.Id)
         l.Pos <- buf.Position
-        let mutable i = 0
-        while i < pending.Count do
-            let (pl, site) = pending.[i]
-            if obj.ReferenceEquals(pl, l) then
-                patch site l.Pos
-                pending.RemoveAt i
-            else i <- i + 1
+        let q = l.Pending
+        if not (isNull q) then
+            for i = 0 to q.Count - 1 do
+                patch q.[i] l.Pos
+            unresolvedCount <- unresolvedCount - q.Count
+            l.Pending <- null
 
     /// Conditional branch to `l`. `long` = false uses the short reach
     /// (`IMasm.ShortReach`); use it only when the distance is known small.
@@ -169,9 +179,15 @@ type Asm(buf: Encoding.CodeBuffer) =
     member _.AddExternal(site: Site, target: int64) = external.Add({ Site = site; Target = target })
 
     member _.ExternalSites : ExternalSite list = List.ofSeq external
+    member _.ExternalSitesList : System.Collections.Generic.IReadOnlyList<ExternalSite> = external
 
     /// Throws if a referenced label was never bound.
     member _.CheckResolved() =
-        if pending.Count > 0 then
-            let (l, _) = pending.[0]
-            failwithf "Asm: %d unresolved label reference(s) (first: label %d)" pending.Count l.Id
+        if unresolvedCount > 0 then
+            let mutable firstLabelId = -1
+            let mutable i = 0
+            while firstLabelId < 0 && i < unresolvedLabels.Count do
+                let l = unresolvedLabels.[i]
+                if not l.IsBound then firstLabelId <- l.Id
+                i <- i + 1
+            failwithf "Asm: %d unresolved label reference(s) (first: label %d)" unresolvedCount firstLabelId

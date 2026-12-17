@@ -126,6 +126,7 @@ type private B4Asm(mode: B4FrameMode) =
     member _.Emit(bytes: byte[]) = a.Emit bytes
     member _.ToArray() = a.Buffer.ToArray()
     member _.ExternalSites : Js.Asm.Masm.ExternalSite list = a.ExternalSites
+    member _.ExternalSitesList : System.Collections.Generic.IReadOnlyList<Js.Asm.Masm.ExternalSite> = a.ExternalSitesList
 
     // ---- moves ----
     /// In a framed word, Mov from FP reads the JS frame pointer ([FP]).
@@ -8964,7 +8965,7 @@ and private registerDeferredFunctionBody
 and private writePooledCodeAndDispose (jit: JitCompiler) (emitter: ThreadedEmitter) =
     let codeLen = emitter.Buffer.Position
     let rawBuf = emitter.Buffer.Asm.Buffer.RawBuffer
-    int64 (jit.WriteCodeSliceWithSites(rawBuf, codeLen, ResizeArray(emitter.Buffer.ExternalSites)))
+    int64 (jit.WriteCodeSliceWithSitesInPlace(rawBuf, codeLen, emitter.Buffer.ExternalSitesList))
 
 and private compileFunctionBodyIntoSlot
     (jit: JitCompiler)

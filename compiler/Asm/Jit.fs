@@ -348,6 +348,15 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
                 lock recordedSitesSync (fun () -> recordedSites.Add((int64 execAddr, applied)))
             bytes)
 
+    /// Write `length` bytes of `code` and fill its out-of-buffer sites in-place on `code`.
+    member _.WriteCodeSliceWithSitesInPlace(code: byte[], length: int, sites: System.Collections.Generic.IReadOnlyList<Js.Asm.Masm.ExternalSite>) : nativeint =
+        writeBlockPatched length 0 (fun segIdx execAddr ->
+            if sites.Count > 0 then
+                let applied = applySites code length segIdx (int64 execAddr) sites
+                if applied.Length > 0 then
+                    lock recordedSitesSync (fun () -> recordedSites.Add((int64 execAddr, applied)))
+            code)
+
     /// Number of veneers created (all segments).
     member _.VeneerCount = lock syncRoot (fun () -> veneerCount)
 

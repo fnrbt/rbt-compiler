@@ -3388,6 +3388,25 @@ let private registerCompileAndRunStub (jit: JitCompiler) (name: string) (compile
         Js.Runtime.BuiltinRegistry.registerByAddress name addr 4
 
 
+/// Bounded runtime script cache (new Function & indirect eval), scoped per (heap, jit)
+/// so compiled code only reuses permanent-space / shape / JIT pointers from the same world.
+let private runtimeScriptCache =
+    System.Runtime.CompilerServices.ConditionalWeakTable<obj, JitCompiler * System.Collections.Concurrent.ConcurrentDictionary<string, int64>>()
+
+let private tryGetRuntimeScriptCache (heapObj: obj) (jit: JitCompiler) : System.Collections.Concurrent.ConcurrentDictionary<string, int64> =
+    lock runtimeScriptCache (fun () ->
+        match runtimeScriptCache.TryGetValue heapObj with
+        | true, (cachedJit, dict) when obj.ReferenceEquals(cachedJit, jit) -> dict
+        | true, _ ->
+            runtimeScriptCache.Remove heapObj |> ignore
+            let dict = System.Collections.Concurrent.ConcurrentDictionary<string, int64>()
+            runtimeScriptCache.Add(heapObj, (jit, dict))
+            dict
+        | _ ->
+            let dict = System.Collections.Concurrent.ConcurrentDictionary<string, int64>()
+            runtimeScriptCache.Add(heapObj, (jit, dict))
+            dict)
+
 /// A script compiled at run time (new Function, eval): its executable address. On the HL tier
 /// (the optimizing entry) an indirect eval or a Function constructor's script compiles on HL
 /// too, in a lazy state of its own; a direct eval, which reaches its caller's scope, and every
@@ -3428,6 +3447,13 @@ type private DynamicFunctionRequest = {
 
 let private dynamicFunction =
     { Name = "anonymous"; Names = ResizeArray(); ParameterText = None; Body = ""; Error = ""; IsAsync = false }
+
+let private dynamicFunctionCacheKey (req: DynamicFunctionRequest) (scopeCount: int) =
+    let paramKey =
+        match req.ParameterText with
+        | Some text -> "T:" + text
+        | None -> "N:" + String.concat "\u0000" req.Names
+    sprintf "fn|%b|%d|%s|%s|%s" req.IsAsync scopeCount req.Name paramKey req.Body
 
 let private dynamicFunctionProgram (scopeCount: int) : Js.Lang.Ast.Program =
     let request = dynamicFunction
@@ -3637,9 +3663,17 @@ let private initDynamicFunction (jit: JitCompiler) =
         Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
         try
             try
-                let program = dynamicFunctionProgram (int scopeCount)
-                let ast = Js.Lang.Ast.prepareEvalProgram Js.Lang.Parser.parseDeferredBody false false program
-                compileRuntimeScript jit dynamicFunction.Body ast false (baselineV4DeferBodiesForSourceLength dynamicFunction.Body.Length)
+                let cache = tryGetRuntimeScriptCache heap jit
+                let key = dynamicFunctionCacheKey dynamicFunction (int scopeCount)
+                match cache.TryGetValue key with
+                | true, addr -> addr
+                | _ ->
+                    let program = dynamicFunctionProgram (int scopeCount)
+                    let ast = Js.Lang.Ast.prepareEvalProgram Js.Lang.Parser.parseDeferredBody false false program
+                    let addr = compileRuntimeScript jit dynamicFunction.Body ast false (baselineV4DeferBodiesForSourceLength dynamicFunction.Body.Length)
+                    if addr <> 0L && cache.Count < 256 then
+                        cache.TryAdd(key, addr) |> ignore
+                    addr
             with ex ->
                 dynamicFunction.Error <- ex.Message
                 0L
@@ -3659,9 +3693,22 @@ let initDynCompile (jit: JitCompiler) =
         Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
         try
             try
-                let parsed = Js.Lang.Parser.parseEval (strict <> 0L) source
-                let ast = Js.Lang.Ast.prepareEvalProgram Js.Lang.Parser.parseDeferredBody (direct <> 0L) (strict <> 0L) parsed
-                compileRuntimeScript jit source ast (direct <> 0L) (baselineV4DeferBodiesForSourceLength source.Length)
+                if direct = 0L then
+                    let cache = tryGetRuntimeScriptCache heap jit
+                    let key = sprintf "ev|%b|%s" (strict <> 0L) source
+                    match cache.TryGetValue key with
+                    | true, addr -> addr
+                    | _ ->
+                        let parsed = Js.Lang.Parser.parseEval (strict <> 0L) source
+                        let ast = Js.Lang.Ast.prepareEvalProgram Js.Lang.Parser.parseDeferredBody false (strict <> 0L) parsed
+                        let addr = compileRuntimeScript jit source ast false (baselineV4DeferBodiesForSourceLength source.Length)
+                        if addr <> 0L && cache.Count < 256 then
+                            cache.TryAdd(key, addr) |> ignore
+                        addr
+                else
+                    let parsed = Js.Lang.Parser.parseEval (strict <> 0L) source
+                    let ast = Js.Lang.Ast.prepareEvalProgram Js.Lang.Parser.parseDeferredBody true (strict <> 0L) parsed
+                    compileRuntimeScript jit source ast true (baselineV4DeferBodiesForSourceLength source.Length)
             with ex ->
                 eprintfn "[eval] compilation failed: %s" ex.Message
                 0L
@@ -4764,8 +4811,27 @@ let compileJsObjectHasOwnMethodAdapter (jit: JitCompiler) : int64 =
     adapterEnter a
     loadJsArgOrUndefined a 0 Reg.R7
     loadJsArgOrUndefined a 1 Reg.R6
+    let found = a.NewLabel()
+    let notFound = a.NewLabel()
+    let slow = a.NewLabel()
+    let returnTrue = a.NewLabel()
+    let fin = a.NewLabel()
+    emitPlainObjOwnShapePropLookup a true found notFound slow
+    a.Bind notFound
+    a.MovI(jsResult, int64 Js.Value.Tagged.jsFalse)
+    a.Jump(fin)
+    a.Bind found
+    emitLoadMatchedPlainSlotFromDescriptor a
+    a.Branch(CCmp(Ne, W64, Reg.R9, Imm 7L), returnTrue)
+    a.Branch(CTest(true, W64, Reg.R0, Imm 0x80L), notFound)
+    a.Branch(CTest(true, W64, Reg.R0, Imm 0x18L), notFound)
+    a.Bind returnTrue
+    a.MovI(jsResult, int64 Js.Value.Tagged.jsTrue)
+    a.Jump(fin)
+    a.Bind slow
     adapterRawCall a objGetPropFlagsAddr [ Reg.R7; Reg.R6 ]
     emitFlagsToBoolean a
+    a.Bind fin
     adapterLeave a
     writeExternalPerfMappedAsm jit "compile_compileJsObjectHasOwnMethodAdapter" a
 
