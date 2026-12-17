@@ -176,6 +176,26 @@ let private regexCompileTraceBuf =
         (regexCompileTraceCapacity * regexCompileTraceEntrySize)
 let regexCompileTraceTableAddr = int64 regexCompileTraceBuf
 
+let private regexBytecodeCacheCapacity = 512
+let private regexBytecodeCacheCapacityL = int64 regexBytecodeCacheCapacity
+let private regexBytecodeCacheMaskValue = regexBytecodeCacheCapacityL - 1L
+let private regexBytecodeCacheMaxPatLenValue = 512L
+let private regexBytecodeCacheMaxBcLenValue = 7120L
+let private regexBytecodeCachePatOffsetValue = 48L
+let private regexBytecodeCacheBcOffsetValue = 1072L
+let private regexBytecodeCacheEntrySizeValue = 8192L
+let private regexBytecodeCacheBuf =
+    Js.Asm.Memory.StableAlloc.allocFixed
+        0x500102100000L
+        (regexBytecodeCacheCapacity * int regexBytecodeCacheEntrySizeValue)
+let regexBytecodeCacheAddr = int64 regexBytecodeCacheBuf
+
+let resetRegexBytecodeCache () =
+    for i in 0 .. regexBytecodeCacheCapacity - 1 do
+        Marshal.WriteInt64(regexBytecodeCacheBuf + nativeint (int64 i * regexBytecodeCacheEntrySizeValue), 0L)
+
+do resetRegexBytecodeCache()
+
 let setRegexCompileTraceEnabled (enabled: bool) =
     Marshal.WriteInt64(nativeint regexCompileTraceEnabledAddr, if enabled then 1L else 0L)
 
@@ -264,6 +284,7 @@ let resetForTesting () =
     backend <- None
     initialized <- false
     pendingBuiltins.Clear()
+    resetRegexBytecodeCache()
 
 /// Rewrite explicit runtime semantic builtin calls to explicit runtime calls for intra-module references.
 let rewriteBuiltinCallsPublic (names: Set<string>) (expr: HL.Expr) : HL.Expr =
@@ -5148,6 +5169,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let regexTraceProbeCountAddr = regexCompileTraceProbeCountAddr
         let regexTraceMaxBytecodeLenAddr = regexCompileTraceMaxBytecodeLenAddr
         let regexTraceFailedCountAddr = regexCompileTraceFailedCountAddr
+        let regexBcCacheAddr = regexBytecodeCacheAddr
+        let regexBcCacheMask = regexBytecodeCacheMaskValue
+        let regexBcCacheMaxPatLen = regexBytecodeCacheMaxPatLenValue
+        let regexBcCacheMaxBcLen = regexBytecodeCacheMaxBcLenValue
+        let regexBcCachePatOffset = regexBytecodeCachePatOffsetValue
+        let regexBcCacheBcOffset = regexBytecodeCacheBcOffsetValue
+        let regexBcCacheEntrySize = regexBytecodeCacheEntrySizeValue
         define "regex_compile" <@ fun (patternOff: Val) (flagsOff: Val) ->
             let patStr = Str.open_ patternOff
             let patLen = Str.length patStr
@@ -5174,19 +5202,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 fi <- fi + 1L
             let mutable regexTraceHash = 1125899906842597L
             let mutable regexTracePipeCount = 0L
+            let mutable hi = 0L
+            while hi < patLen do
+                let hc = Str.get patStr hi
+                regexTraceHash <- (regexTraceHash * 131L) ^^^ hc
+                if hc = 124L then regexTracePipeCount <- regexTracePipeCount + 1L
+                hi <- hi + 1L
+            regexTraceHash <- regexTraceHash ^^^ (patLen <<< 17) ^^^ (flagBits <<< 41)
+            if regexTraceHash = 0L then regexTraceHash <- 1L
             if regexTraceEnabled then
                 let countPtr = ptr<int64> regexTraceCountAddr
                 countPtr *<- ((countPtr |> deref) + 1L)
                 let totalLenPtr = ptr<int64> regexTraceTotalPatternLenAddr
                 totalLenPtr *<- ((totalLenPtr |> deref) + patLen)
-                let mutable hi = 0L
-                while hi < patLen do
-                    let hc = Str.get patStr hi
-                    regexTraceHash <- (regexTraceHash * 131L) ^^^ hc
-                    if hc = 124L then regexTracePipeCount <- regexTracePipeCount + 1L
-                    hi <- hi + 1L
-                regexTraceHash <- regexTraceHash ^^^ (patLen <<< 17) ^^^ (flagBits <<< 41)
-                if regexTraceHash = 0L then regexTraceHash <- 1L
                 let maxLenPtr = ptr<int64> regexTraceMaxPatternLenAddr
                 if patLen > (maxLenPtr |> deref) then
                     maxLenPtr *<- patLen
@@ -5224,906 +5252,996 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let probePtr = ptr<int64> regexTraceProbeCountAddr
                 probePtr *<- ((probePtr |> deref) + probe + 1L)
 
-            // Reserve 16 bytes for header, emit bytecode starting at offset 16
-            let regexpAddr = allocPtr()
-            let mutable bpos = 16L   // write cursor (skip header)
-            let mutable ppos = 0L    // parse cursor in pattern
-            let mutable groupCount = 0L
-            let mutable compileFailed = 0L  // 1: resource limit; 2: invalid group syntax
-            let bytecodeLimit = 65000L
+            let mutable cacheHitAddr = 0L
+            if patLen <= regexBcCacheMaxPatLen then
+                let startSlot = regexTraceHash &&& regexBcCacheMask
+                let mutable probe = 0L
+                let mutable probing = 1L
+                while probing = 1L && probe < 4L do
+                    let slot = (startSlot + probe) &&& regexBcCacheMask
+                    let entryAddr = regexBcCacheAddr + slot * regexBcCacheEntrySize
+                    let entryHash = load64i entryAddr
+                    if entryHash = 0L then
+                        probing <- 0L
+                    elif entryHash = regexTraceHash
+                         && load64i (entryAddr + 8L) = flagBits
+                         && load64i (entryAddr + 16L) = patLen then
+                        let mutable ci = 0L
+                        let mutable eq = 1L
+                        while ci < patLen && eq = 1L do
+                            if Str.get patStr ci <> load16i (entryAddr + regexBcCachePatOffset + ci * 2L) then
+                                eq <- 0L
+                            ci <- ci + 1L
+                        if eq = 1L then
+                            cacheHitAddr <- entryAddr
+                            probing <- 0L
+                        else
+                            probe <- probe + 1L
+                    else
+                        probe <- probe + 1L
 
-            let mutable backwards = 0L
+            if cacheHitAddr <> 0L then
+                let cachedBcLen = load64i (cacheHitAddr + 24L)
+                let cachedGroupCount = load64i (cacheHitAddr + 32L)
+                if regexTraceEnabled then
+                    let maxLenNow = (ptr<int64> regexTraceMaxPatternLenAddr) |> deref
+                    let maxHashNow = (ptr<int64> regexTraceMaxPatternHashAddr) |> deref
+                    if patLen = maxLenNow && regexTraceHash = maxHashNow then
+                        (ptr<int64> regexTraceMaxBytecodeLenAddr) *<- cachedBcLen
+                let expandoSlot = (16L + cachedBcLen + 7L) &&& ~~~7L
+                let totalSize = expandoSlot + 8L
+                let regexpAddr = allocBytes totalSize
+                let bcSrc = cacheHitAddr + regexBcCacheBcOffset
+                let mutable bi = 0L
+                while bi + 8L <= cachedBcLen do
+                    store64i (regexpAddr + 16L + bi) (load64i (bcSrc + bi)) |> ignore
+                    bi <- bi + 8L
+                while bi < cachedBcLen do
+                    store8i (regexpAddr + 16L + bi) (load8i (bcSrc + bi)) |> ignore
+                    bi <- bi + 1L
+                store8i regexpAddr 6L |> ignore
+                store8i (regexpAddr + 1L) flagBits |> ignore
+                store8i (regexpAddr + 2L) (cachedGroupCount &&& 0xFFL) |> ignore
+                store8i (regexpAddr + 3L) (cachedGroupCount >>> 8) |> ignore
+                store32i (regexpAddr + 4L) 0 |> ignore
+                store32i (regexpAddr + 8L) (int32 cachedBcLen) |> ignore
+                let livePatStr = Str.open_ patternOff
+                store32i (regexpAddr + 12L) (int32 (toOffset livePatStr)) |> ignore
+                store64i (regexpAddr + expandoSlot) 0L |> ignore
+                toOffset regexpAddr
+            else
 
-            // Parse the pattern string and emit bytecode
-            // We implement a simplified recursive-descent parser using a manual stack
-            // to avoid needing mutual recursion in QuoteLang.
-            //
-            // Approach: single-pass, handle alternation/concat/quantifiers/atoms inline.
-            // Use a fixup stack for alternation patches.
+                // Reserve 16 bytes for header, emit bytecode starting at offset 16
+                let regexpAddr = allocPtr()
+                let mutable bpos = 16L   // write cursor (skip header)
+                let mutable ppos = 0L    // parse cursor in pattern
+                let mutable groupCount = 0L
+                let mutable compileFailed = 0L  // 1: resource limit; 2: invalid group syntax
+                let bytecodeLimit = 65000L
 
-            // Use the dedicated native regex scratch as segmented stacks.
-            // Older tiny fixed regions could overlap on large XRegExp/Unicode
-            // patterns and corrupt the bytecode write cursor.
-            let fixupCapacity = 65536L
-            let groupCapacity = 16384L
-            let altCapacity = 16384L
-            let fixupBaseIdxCapacity = 16384L
-            let scratchNeeded = (fixupCapacity + groupCapacity + groupCapacity + altCapacity + fixupBaseIdxCapacity) * 4L
-            if scratchBase = 0L || scratchSize < scratchNeeded then
-                compileFailed <- 1L
-            let fixupBase = scratchBase
-            let mutable fixupTop = 0L
+                let mutable backwards = 0L
 
-            // Group entry: bytecode position, enclosing direction, preceding capture count.
-            // Each capture takes six bytes, so the count fits in the high 15 bits.
-            let groupStartBase = fixupBase + fixupCapacity * 4L
-            let mutable groupStartTop = 0L
-            // Group type stack: tracks which group number each '(' has (0 = non-capturing)
-            let groupTypeBase = groupStartBase + groupCapacity * 4L
-            let mutable groupTypeTop = 0L
-            // Alternation start stack: tracks where current alternative began
-            // Push when entering group, pop when leaving
-            let altStartBase = groupTypeBase + groupCapacity * 4L
-            let mutable altStartTop = 0L
-            // Push initial alternation start (beginning of pattern bytecode)
-            if compileFailed = 0L then
-                store32i (altStartBase + altStartTop * 4L) 16 |> ignore
-                altStartTop <- altStartTop + 1L
-            // Fixup base index stack: tracks fixupTop at group entry (for scoped patching)
-            let fixupBaseIdxBase = altStartBase + altCapacity * 4L
-            let mutable fixupBaseIdxTop = 0L
-            // Push initial fixup base index (0)
-            if compileFailed = 0L then
-                store32i (fixupBaseIdxBase + fixupBaseIdxTop * 4L) 0 |> ignore
-                fixupBaseIdxTop <- fixupBaseIdxTop + 1L
+                // Parse the pattern string and emit bytecode
+                // We implement a simplified recursive-descent parser using a manual stack
+                // to avoid needing mutual recursion in QuoteLang.
+                //
+                // Approach: single-pass, handle alternation/concat/quantifiers/atoms inline.
+                // Use a fixup stack for alternation patches.
 
-            // Phase 1: Emit bytecode for the pattern
-            let mutable parsing = if compileFailed = 0L then 1L else 0L
-            let mutable atomStart = 16L  // tracks bytecode pos before current atom
-            while parsing = 1L do
-                if compileFailed <> 0L then
-                    parsing <- 0L
-                elif bpos < 16L || bpos >= bytecodeLimit then
+                // Use the dedicated native regex scratch as segmented stacks.
+                // Older tiny fixed regions could overlap on large XRegExp/Unicode
+                // patterns and corrupt the bytecode write cursor.
+                let fixupCapacity = 65536L
+                let groupCapacity = 16384L
+                let altCapacity = 16384L
+                let fixupBaseIdxCapacity = 16384L
+                let scratchNeeded = (fixupCapacity + groupCapacity + groupCapacity + altCapacity + fixupBaseIdxCapacity) * 4L
+                if scratchBase = 0L || scratchSize < scratchNeeded then
                     compileFailed <- 1L
-                    parsing <- 0L
-                elif fixupTop >= fixupCapacity
-                    || groupStartTop >= groupCapacity
-                    || groupTypeTop >= groupCapacity
-                    || groupCount >= groupCapacity
-                    || altStartTop >= altCapacity
-                    || fixupBaseIdxTop >= fixupBaseIdxCapacity then
-                    compileFailed <- 1L
-                    parsing <- 0L
-                elif ppos >= patLen then
-                    if groupStartTop <> 0L then compileFailed <- 2L
-                    parsing <- 0L
-                elif Str.get patStr ppos = 41L && groupStartTop = 0L then
-                    compileFailed <- 2L
-                else
-                    atomStart <- bpos
-                    let mutable capturesBefore = groupCount
-                    let mutable closedLookbehind = false
-                    let mutable allowQuantifier = 1L
-                    let c = Str.get patStr ppos
-                    // In a backward alternative we reverse each completed atom's bytes,
-                    // then reverse the entire concatenation here. This reverses atom order
-                    // without reversing alternatives, quantifiers or nested assertions.
-                    if backwards <> 0L && (c = 124L || c = 41L) then
-                        let mutable lo = int64 (load32int (altStartBase + (altStartTop - 1L) * 4L))
-                        let mutable hi = bpos - 1L
-                        while lo < hi do
-                            let tmp = load8i (regexpAddr + lo)
-                            store8i (regexpAddr + lo) (load8i (regexpAddr + hi)) |> ignore
-                            store8i (regexpAddr + hi) tmp |> ignore
-                            lo <- lo + 1L
-                            hi <- hi - 1L
-                    if c = 46L then  // '.'
-                        store8i (regexpAddr + bpos) (4L * 4L) |> ignore  // ANY = inst 4, shifted <<2
-                        bpos <- bpos + 1L
-                        ppos <- ppos + 1L
-                    elif c = 94L then  // '^'
-                        store8i (regexpAddr + bpos) (6L * 4L) |> ignore  // START = inst 6
-                        bpos <- bpos + 1L
-                        ppos <- ppos + 1L
-                    elif c = 36L then  // '$'
-                        store8i (regexpAddr + bpos) (5L * 4L) |> ignore  // END = inst 5
-                        bpos <- bpos + 1L
-                        ppos <- ppos + 1L
-                    elif c = 124L then  // '|' alternation
-                        allowQuantifier <- 0L
-                        ppos <- ppos + 1L
-                        // Get alternation start (where this alternative's bytecode began)
-                        let altStart = int64 (load32i (altStartBase + (altStartTop - 1L) * 4L))
-                        let altLen = bpos - altStart
-                        // Emit GOTO placeholder after the current alternative (will be patched to end)
-                        // First, shift alt bytecode forward 5 bytes to insert SPLIT before it
-                        let mutable si = altLen - 1L
-                        while si >= 0L do
-                            store8i (regexpAddr + altStart + 5L + si) (load8i (regexpAddr + altStart + si)) |> ignore
-                            si <- si - 1L
-                        bpos <- bpos + 5L
-                        store8i (regexpAddr + altStart) (2L * 4L) |> ignore  // SPLIT
-                        store16i (regexpAddr + altStart + 1L) 5L |> ignore
-                        store16i (regexpAddr + altStart + 3L) (altLen + 8L) |> ignore
-                        // Emit GOTO placeholder (patched to end later)
-                        let gotoPos = bpos
-                        store8i (regexpAddr + bpos) (1L * 4L) |> ignore  // GOTO
-                        bpos <- bpos + 3L
-                        // Push gotoPos onto fixup stack
-                        store32i (fixupBase + fixupTop * 4L) (int32 gotoPos) |> ignore
-                        fixupTop <- fixupTop + 1L
-                        // Update alternation start to current position (start of second alternative)
-                        store32i (altStartBase + (altStartTop - 1L) * 4L) (int32 bpos) |> ignore
-                    elif c = 40L then  // '(' group
-                        allowQuantifier <- 0L
-                        ppos <- ppos + 1L
-                        let entry = bpos ||| (backwards <<< 16) ||| (groupCount <<< 17)
-                        store32i (groupStartBase + groupStartTop * 4L) (int32 entry) |> ignore
-                        groupStartTop <- groupStartTop + 1L
-                        let mutable capturing = 1L
-                        let mutable groupType = 0L
-                        if ppos < patLen && Str.get patStr ppos = 63L then  // '?'
-                            ppos <- ppos + 1L
-                            capturing <- 0L
-                            let prefix = if ppos < patLen then Str.get patStr ppos else 0L
-                            let behind =
-                                prefix = 60L && ppos + 1L < patLen
-                                && (Str.get patStr (ppos + 1L) = 61L || Str.get patStr (ppos + 1L) = 33L)
-                            if prefix = 58L then  // (?:...)
-                                ppos <- ppos + 1L
-                            elif behind || prefix = 61L || prefix = 33L then
-                                // Lookarounds set their own direction, even inside another assertion.
-                                backwards <- if behind then 1L else 0L
-                                ppos <- ppos + backwards
-                                let negative = if Str.get patStr ppos = 33L then 1L else 0L
-                                ppos <- ppos + 1L
-                                groupType <- 0x7F01L
-                                store8i (regexpAddr + bpos) (44L + negative) |> ignore
-                                bpos <- bpos + 3L
-                            elif prefix = 60L then
-                                // (?<name>...): names are recovered by JsHeap.regexGroupsQuotation.
-                                while ppos < patLen && Str.get patStr ppos <> 62L do
-                                    ppos <- ppos + 1L
-                                ppos <- ppos + 1L
-                                capturing <- 1L
-                        if capturing <> 0L then
-                            groupCount <- groupCount + 1L
-                            groupType <- groupCount
-                            // Captures are numbered in source order, but save the end first
-                            // when matching backwards. The result always has start <= end.
-                            let slot = groupCount * 2L + backwards
-                            store8i (regexpAddr + bpos) (3L * 4L) |> ignore
-                            store8i (regexpAddr + bpos + 1L) (slot >>> 8) |> ignore
-                            store8i (regexpAddr + bpos + 2L) (slot &&& 0xFFL) |> ignore
-                            bpos <- bpos + 3L
-                        store32i (groupTypeBase + groupTypeTop * 4L) (int32 groupType) |> ignore
-                        groupTypeTop <- groupTypeTop + 1L
-                        // Push new alternation start for inside the group
-                        store32i (altStartBase + altStartTop * 4L) (int32 bpos) |> ignore
-                        altStartTop <- altStartTop + 1L
-                        // Push fixup base index so we can patch group-local alternation GOTOs
-                        store32i (fixupBaseIdxBase + fixupBaseIdxTop * 4L) (int32 fixupTop) |> ignore
-                        fixupBaseIdxTop <- fixupBaseIdxTop + 1L
-                    elif c = 41L then  // ')' end group
-                        ppos <- ppos + 1L
-                        altStartTop <- altStartTop - 1L
-                        groupTypeTop <- groupTypeTop - 1L
-                        groupStartTop <- groupStartTop - 1L
-                        let grpNum = int64 (load32int (groupTypeBase + groupTypeTop * 4L))
-                        let entry = int64 (load32int (groupStartBase + groupStartTop * 4L))
-                        atomStart <- entry &&& 0xFFFFL
-                        capturesBefore <- entry >>> 17
-                        // All alternatives converge before the closing SAVE / ASSERT_END.
-                        fixupBaseIdxTop <- fixupBaseIdxTop - 1L
-                        let grpFixupBase = int64 (load32int (fixupBaseIdxBase + fixupBaseIdxTop * 4L))
-                        while fixupTop > grpFixupBase do
-                            fixupTop <- fixupTop - 1L
-                            let gotoAddr = int64 (load32int (fixupBase + fixupTop * 4L))
-                            store16i (regexpAddr + gotoAddr + 1L) (bpos - gotoAddr) |> ignore
-                        if grpNum = 0x7F01L then
-                            closedLookbehind <- backwards <> 0L
-                            store8i (regexpAddr + bpos) 48L |> ignore
+                let fixupBase = scratchBase
+                let mutable fixupTop = 0L
+
+                // Group entry: bytecode position, enclosing direction, preceding capture count.
+                // Each capture takes six bytes, so the count fits in the high 15 bits.
+                let groupStartBase = fixupBase + fixupCapacity * 4L
+                let mutable groupStartTop = 0L
+                // Group type stack: tracks which group number each '(' has (0 = non-capturing)
+                let groupTypeBase = groupStartBase + groupCapacity * 4L
+                let mutable groupTypeTop = 0L
+                // Alternation start stack: tracks where current alternative began
+                // Push when entering group, pop when leaving
+                let altStartBase = groupTypeBase + groupCapacity * 4L
+                let mutable altStartTop = 0L
+                // Push initial alternation start (beginning of pattern bytecode)
+                if compileFailed = 0L then
+                    store32i (altStartBase + altStartTop * 4L) 16 |> ignore
+                    altStartTop <- altStartTop + 1L
+                // Fixup base index stack: tracks fixupTop at group entry (for scoped patching)
+                let fixupBaseIdxBase = altStartBase + altCapacity * 4L
+                let mutable fixupBaseIdxTop = 0L
+                // Push initial fixup base index (0)
+                if compileFailed = 0L then
+                    store32i (fixupBaseIdxBase + fixupBaseIdxTop * 4L) 0 |> ignore
+                    fixupBaseIdxTop <- fixupBaseIdxTop + 1L
+
+                // Phase 1: Emit bytecode for the pattern
+                let mutable parsing = if compileFailed = 0L then 1L else 0L
+                let mutable atomStart = 16L  // tracks bytecode pos before current atom
+                while parsing = 1L do
+                    if compileFailed <> 0L then
+                        parsing <- 0L
+                    elif bpos < 16L || bpos >= bytecodeLimit then
+                        compileFailed <- 1L
+                        parsing <- 0L
+                    elif fixupTop >= fixupCapacity
+                        || groupStartTop >= groupCapacity
+                        || groupTypeTop >= groupCapacity
+                        || groupCount >= groupCapacity
+                        || altStartTop >= altCapacity
+                        || fixupBaseIdxTop >= fixupBaseIdxCapacity then
+                        compileFailed <- 1L
+                        parsing <- 0L
+                    elif ppos >= patLen then
+                        if groupStartTop <> 0L then compileFailed <- 2L
+                        parsing <- 0L
+                    elif Str.get patStr ppos = 41L && groupStartTop = 0L then
+                        compileFailed <- 2L
+                    else
+                        atomStart <- bpos
+                        let mutable capturesBefore = groupCount
+                        let mutable closedLookbehind = false
+                        let mutable allowQuantifier = 1L
+                        let c = Str.get patStr ppos
+                        // In a backward alternative we reverse each completed atom's bytes,
+                        // then reverse the entire concatenation here. This reverses atom order
+                        // without reversing alternatives, quantifiers or nested assertions.
+                        if backwards <> 0L && (c = 124L || c = 41L) then
+                            let mutable lo = int64 (load32int (altStartBase + (altStartTop - 1L) * 4L))
+                            let mutable hi = bpos - 1L
+                            while lo < hi do
+                                let tmp = load8i (regexpAddr + lo)
+                                store8i (regexpAddr + lo) (load8i (regexpAddr + hi)) |> ignore
+                                store8i (regexpAddr + hi) tmp |> ignore
+                                lo <- lo + 1L
+                                hi <- hi - 1L
+                        if c = 46L then  // '.'
+                            store8i (regexpAddr + bpos) (4L * 4L) |> ignore  // ANY = inst 4, shifted <<2
                             bpos <- bpos + 1L
-                            store16i (regexpAddr + atomStart + 1L) (bpos - atomStart) |> ignore
-                        elif grpNum > 0L then
-                            let slot = grpNum * 2L + 1L - backwards
-                            store8i (regexpAddr + bpos) (3L * 4L) |> ignore
-                            store8i (regexpAddr + bpos + 1L) (slot >>> 8) |> ignore
-                            store8i (regexpAddr + bpos + 2L) (slot &&& 0xFFL) |> ignore
-                            bpos <- bpos + 3L
-                        backwards <- (entry >>> 16) &&& 1L
-                    elif c = 91L then  // '[' character class
-                        ppos <- ppos + 1L
-                        let mutable inverted = 0L
-                        if ppos < patLen && Str.get patStr ppos = 94L then  // '^'
-                            inverted <- 1L
                             ppos <- ppos + 1L
-                        // Collect 16-bit ranges as [loHi, loLo, hiHi, hiLo] pairs
-                        let rangeBase = bpos + 3L  // after opcode + count u16
-                        let mutable rangeCount = 0L
-                        let mutable classOpen = 1L
-                        while classOpen = 1L && ppos < patLen && rangeBase + rangeCount * 4L + 28L < bytecodeLimit do
-                            let cc = Str.get patStr ppos
-                            if cc = 93L then  // ']'
-                                classOpen <- 0L
+                        elif c = 94L then  // '^'
+                            store8i (regexpAddr + bpos) (6L * 4L) |> ignore  // START = inst 6
+                            bpos <- bpos + 1L
+                            ppos <- ppos + 1L
+                        elif c = 36L then  // '$'
+                            store8i (regexpAddr + bpos) (5L * 4L) |> ignore  // END = inst 5
+                            bpos <- bpos + 1L
+                            ppos <- ppos + 1L
+                        elif c = 124L then  // '|' alternation
+                            allowQuantifier <- 0L
+                            ppos <- ppos + 1L
+                            // Get alternation start (where this alternative's bytecode began)
+                            let altStart = int64 (load32i (altStartBase + (altStartTop - 1L) * 4L))
+                            let altLen = bpos - altStart
+                            // Emit GOTO placeholder after the current alternative (will be patched to end)
+                            // First, shift alt bytecode forward 5 bytes to insert SPLIT before it
+                            let mutable si = altLen - 1L
+                            while si >= 0L do
+                                store8i (regexpAddr + altStart + 5L + si) (load8i (regexpAddr + altStart + si)) |> ignore
+                                si <- si - 1L
+                            bpos <- bpos + 5L
+                            store8i (regexpAddr + altStart) (2L * 4L) |> ignore  // SPLIT
+                            store16i (regexpAddr + altStart + 1L) 5L |> ignore
+                            store16i (regexpAddr + altStart + 3L) (altLen + 8L) |> ignore
+                            // Emit GOTO placeholder (patched to end later)
+                            let gotoPos = bpos
+                            store8i (regexpAddr + bpos) (1L * 4L) |> ignore  // GOTO
+                            bpos <- bpos + 3L
+                            // Push gotoPos onto fixup stack
+                            store32i (fixupBase + fixupTop * 4L) (int32 gotoPos) |> ignore
+                            fixupTop <- fixupTop + 1L
+                            // Update alternation start to current position (start of second alternative)
+                            store32i (altStartBase + (altStartTop - 1L) * 4L) (int32 bpos) |> ignore
+                        elif c = 40L then  // '(' group
+                            allowQuantifier <- 0L
+                            ppos <- ppos + 1L
+                            let entry = bpos ||| (backwards <<< 16) ||| (groupCount <<< 17)
+                            store32i (groupStartBase + groupStartTop * 4L) (int32 entry) |> ignore
+                            groupStartTop <- groupStartTop + 1L
+                            let mutable capturing = 1L
+                            let mutable groupType = 0L
+                            if ppos < patLen && Str.get patStr ppos = 63L then  // '?'
                                 ppos <- ppos + 1L
-                            else
-                                // Parse one atom inline (no nested functions allowed in QuoteLang)
-                                let mutable atomVal = -2L  // sentinel: -2=not set, -1=multi-range already emitted
-                                if cc = 92L && ppos + 1L < patLen then  // '\' escape
+                                capturing <- 0L
+                                let prefix = if ppos < patLen then Str.get patStr ppos else 0L
+                                let behind =
+                                    prefix = 60L && ppos + 1L < patLen
+                                    && (Str.get patStr (ppos + 1L) = 61L || Str.get patStr (ppos + 1L) = 33L)
+                                if prefix = 58L then  // (?:...)
                                     ppos <- ppos + 1L
-                                    let ec = Str.get patStr ppos
-                                    if ec = 120L && ppos + 2L < patLen then  // \xNN
-                                        let c1 = Str.get patStr (ppos + 1L)
-                                        let c2 = Str.get patStr (ppos + 2L)
-                                        let mutable h1 = -1L
-                                        if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
-                                        elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
-                                        elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
-                                        let mutable h2 = -1L
-                                        if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
-                                        elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
-                                        elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
-                                        ppos <- ppos + 3L
-                                        if h1 >= 0L && h2 >= 0L then atomVal <- h1 * 16L + h2
-                                        else atomVal <- ec
-                                    elif ec = 117L && ppos + 4L < patLen then  // \uNNNN
-                                        let c1 = Str.get patStr (ppos + 1L)
-                                        let c2 = Str.get patStr (ppos + 2L)
-                                        let c3 = Str.get patStr (ppos + 3L)
-                                        let c4 = Str.get patStr (ppos + 4L)
-                                        let mutable h1 = -1L
-                                        if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
-                                        elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
-                                        elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
-                                        let mutable h2 = -1L
-                                        if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
-                                        elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
-                                        elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
-                                        let mutable h3 = -1L
-                                        if c3 >= 48L && c3 <= 57L then h3 <- c3 - 48L
-                                        elif c3 >= 65L && c3 <= 70L then h3 <- c3 - 55L
-                                        elif c3 >= 97L && c3 <= 102L then h3 <- c3 - 87L
-                                        let mutable h4 = -1L
-                                        if c4 >= 48L && c4 <= 57L then h4 <- c4 - 48L
-                                        elif c4 >= 65L && c4 <= 70L then h4 <- c4 - 55L
-                                        elif c4 >= 97L && c4 <= 102L then h4 <- c4 - 87L
-                                        ppos <- ppos + 5L
-                                        if h1 >= 0L && h2 >= 0L && h3 >= 0L && h4 >= 0L then
-                                            atomVal <- h1 * 4096L + h2 * 256L + h3 * 16L + h4
-                                        else atomVal <- ec
-                                    elif ec = 48L then ppos <- ppos + 1L; atomVal <- 0L    // \0
-                                    elif ec = 98L then ppos <- ppos + 1L; atomVal <- 8L    // \b
-                                    elif ec = 102L then ppos <- ppos + 1L; atomVal <- 12L  // \f
-                                    elif ec = 110L then ppos <- ppos + 1L; atomVal <- 10L  // \n
-                                    elif ec = 114L then ppos <- ppos + 1L; atomVal <- 13L  // \r
-                                    elif ec = 116L then ppos <- ppos + 1L; atomVal <- 9L   // \t
-                                    elif ec = 118L then ppos <- ppos + 1L; atomVal <- 11L  // \v
-                                    elif ec = 100L then  // \d → emit [0-9] directly
+                                elif behind || prefix = 61L || prefix = 33L then
+                                    // Lookarounds set their own direction, even inside another assertion.
+                                    backwards <- if behind then 1L else 0L
+                                    ppos <- ppos + backwards
+                                    let negative = if Str.get patStr ppos = 33L then 1L else 0L
+                                    ppos <- ppos + 1L
+                                    groupType <- 0x7F01L
+                                    store8i (regexpAddr + bpos) (44L + negative) |> ignore
+                                    bpos <- bpos + 3L
+                                elif prefix = 60L then
+                                    // (?<name>...): names are recovered by JsHeap.regexGroupsQuotation.
+                                    while ppos < patLen && Str.get patStr ppos <> 62L do
                                         ppos <- ppos + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 48L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 57L |> ignore
-                                        rangeCount <- rangeCount + 1L
-                                        atomVal <- -1L
-                                    elif ec = 68L then  // \D → non-digit = [0-47],[58-65535]
+                                    ppos <- ppos + 1L
+                                    capturing <- 1L
+                            if capturing <> 0L then
+                                groupCount <- groupCount + 1L
+                                groupType <- groupCount
+                                // Captures are numbered in source order, but save the end first
+                                // when matching backwards. The result always has start <= end.
+                                let slot = groupCount * 2L + backwards
+                                store8i (regexpAddr + bpos) (3L * 4L) |> ignore
+                                store8i (regexpAddr + bpos + 1L) (slot >>> 8) |> ignore
+                                store8i (regexpAddr + bpos + 2L) (slot &&& 0xFFL) |> ignore
+                                bpos <- bpos + 3L
+                            store32i (groupTypeBase + groupTypeTop * 4L) (int32 groupType) |> ignore
+                            groupTypeTop <- groupTypeTop + 1L
+                            // Push new alternation start for inside the group
+                            store32i (altStartBase + altStartTop * 4L) (int32 bpos) |> ignore
+                            altStartTop <- altStartTop + 1L
+                            // Push fixup base index so we can patch group-local alternation GOTOs
+                            store32i (fixupBaseIdxBase + fixupBaseIdxTop * 4L) (int32 fixupTop) |> ignore
+                            fixupBaseIdxTop <- fixupBaseIdxTop + 1L
+                        elif c = 41L then  // ')' end group
+                            ppos <- ppos + 1L
+                            altStartTop <- altStartTop - 1L
+                            groupTypeTop <- groupTypeTop - 1L
+                            groupStartTop <- groupStartTop - 1L
+                            let grpNum = int64 (load32int (groupTypeBase + groupTypeTop * 4L))
+                            let entry = int64 (load32int (groupStartBase + groupStartTop * 4L))
+                            atomStart <- entry &&& 0xFFFFL
+                            capturesBefore <- entry >>> 17
+                            // All alternatives converge before the closing SAVE / ASSERT_END.
+                            fixupBaseIdxTop <- fixupBaseIdxTop - 1L
+                            let grpFixupBase = int64 (load32int (fixupBaseIdxBase + fixupBaseIdxTop * 4L))
+                            while fixupTop > grpFixupBase do
+                                fixupTop <- fixupTop - 1L
+                                let gotoAddr = int64 (load32int (fixupBase + fixupTop * 4L))
+                                store16i (regexpAddr + gotoAddr + 1L) (bpos - gotoAddr) |> ignore
+                            if grpNum = 0x7F01L then
+                                closedLookbehind <- backwards <> 0L
+                                store8i (regexpAddr + bpos) 48L |> ignore
+                                bpos <- bpos + 1L
+                                store16i (regexpAddr + atomStart + 1L) (bpos - atomStart) |> ignore
+                            elif grpNum > 0L then
+                                let slot = grpNum * 2L + 1L - backwards
+                                store8i (regexpAddr + bpos) (3L * 4L) |> ignore
+                                store8i (regexpAddr + bpos + 1L) (slot >>> 8) |> ignore
+                                store8i (regexpAddr + bpos + 2L) (slot &&& 0xFFL) |> ignore
+                                bpos <- bpos + 3L
+                            backwards <- (entry >>> 16) &&& 1L
+                        elif c = 91L then  // '[' character class
+                            ppos <- ppos + 1L
+                            let mutable inverted = 0L
+                            if ppos < patLen && Str.get patStr ppos = 94L then  // '^'
+                                inverted <- 1L
+                                ppos <- ppos + 1L
+                            // Collect 16-bit ranges as [loHi, loLo, hiHi, hiLo] pairs
+                            let rangeBase = bpos + 3L  // after opcode + count u16
+                            let mutable rangeCount = 0L
+                            let mutable classOpen = 1L
+                            while classOpen = 1L && ppos < patLen && rangeBase + rangeCount * 4L + 28L < bytecodeLimit do
+                                let cc = Str.get patStr ppos
+                                if cc = 93L then  // ']'
+                                    classOpen <- 0L
+                                    ppos <- ppos + 1L
+                                else
+                                    // Parse one atom inline (no nested functions allowed in QuoteLang)
+                                    let mutable atomVal = -2L  // sentinel: -2=not set, -1=multi-range already emitted
+                                    if cc = 92L && ppos + 1L < patLen then  // '\' escape
                                         ppos <- ppos + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 47L |> ignore
-                                        rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 58L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 255L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 255L |> ignore
-                                        rangeCount <- rangeCount + 1L
-                                        atomVal <- -1L
-                                    elif ec = 119L then  // \w → emit 4 ranges
-                                        ppos <- ppos + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 48L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 57L |> ignore
-                                        rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 65L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 90L |> ignore
-                                        rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 97L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 122L |> ignore
-                                        rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 95L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 95L |> ignore
-                                        rangeCount <- rangeCount + 1L
-                                        atomVal <- -1L
-                                    elif ec = 87L then  // \W → non-word = [0-47],[58-64],[91-94],[96],[123-65535]
-                                        ppos <- ppos + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 47L |> ignore
-                                        rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 58L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 64L |> ignore
-                                        rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 91L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 94L |> ignore
-                                        rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 96L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 96L |> ignore
-                                        rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 123L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 255L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 255L |> ignore
-                                        rangeCount <- rangeCount + 1L
-                                        atomVal <- -1L
-                                    elif ec = 115L then  // \s → emit space/tab/nl/cr
-                                        ppos <- ppos + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 9L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 13L |> ignore
-                                        rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 32L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 32L |> ignore
-                                        rangeCount <- rangeCount + 1L
-                                        atomVal <- -1L
-                                    elif ec = 83L then  // \S → non-whitespace = [0-8],[14-31],[33-65535]
-                                        ppos <- ppos + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 8L |> ignore
-                                        rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 14L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 31L |> ignore
-                                        rangeCount <- rangeCount + 1L
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 33L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 255L |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 255L |> ignore
-                                        rangeCount <- rangeCount + 1L
-                                        atomVal <- -1L
-                                    elif (ec = 112L || ec = 80L) && ppos + 1L < patLen && Str.get patStr (ppos + 1L) = 123L then
-                                        // \p{Name} or \P{Name} inside character class: 2-slot BRACKET16 sentinel
-                                        let invertProp = if ec = 80L then 1L else 0L
-                                        ppos <- ppos + 2L  // skip 'p'/'P' and '{'
-                                        let nameStart = ppos
-                                        while ppos < patLen && Str.get patStr ppos <> 125L do
+                                        let ec = Str.get patStr ppos
+                                        if ec = 120L && ppos + 2L < patLen then  // \xNN
+                                            let c1 = Str.get patStr (ppos + 1L)
+                                            let c2 = Str.get patStr (ppos + 2L)
+                                            let mutable h1 = -1L
+                                            if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
+                                            elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
+                                            elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
+                                            let mutable h2 = -1L
+                                            if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
+                                            elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
+                                            elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
+                                            ppos <- ppos + 3L
+                                            if h1 >= 0L && h2 >= 0L then atomVal <- h1 * 16L + h2
+                                            else atomVal <- ec
+                                        elif ec = 117L && ppos + 4L < patLen then  // \uNNNN
+                                            let c1 = Str.get patStr (ppos + 1L)
+                                            let c2 = Str.get patStr (ppos + 2L)
+                                            let c3 = Str.get patStr (ppos + 3L)
+                                            let c4 = Str.get patStr (ppos + 4L)
+                                            let mutable h1 = -1L
+                                            if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
+                                            elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
+                                            elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
+                                            let mutable h2 = -1L
+                                            if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
+                                            elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
+                                            elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
+                                            let mutable h3 = -1L
+                                            if c3 >= 48L && c3 <= 57L then h3 <- c3 - 48L
+                                            elif c3 >= 65L && c3 <= 70L then h3 <- c3 - 55L
+                                            elif c3 >= 97L && c3 <= 102L then h3 <- c3 - 87L
+                                            let mutable h4 = -1L
+                                            if c4 >= 48L && c4 <= 57L then h4 <- c4 - 48L
+                                            elif c4 >= 65L && c4 <= 70L then h4 <- c4 - 55L
+                                            elif c4 >= 97L && c4 <= 102L then h4 <- c4 - 87L
+                                            ppos <- ppos + 5L
+                                            if h1 >= 0L && h2 >= 0L && h3 >= 0L && h4 >= 0L then
+                                                atomVal <- h1 * 4096L + h2 * 256L + h3 * 16L + h4
+                                            else atomVal <- ec
+                                        elif ec = 48L then ppos <- ppos + 1L; atomVal <- 0L    // \0
+                                        elif ec = 98L then ppos <- ppos + 1L; atomVal <- 8L    // \b
+                                        elif ec = 102L then ppos <- ppos + 1L; atomVal <- 12L  // \f
+                                        elif ec = 110L then ppos <- ppos + 1L; atomVal <- 10L  // \n
+                                        elif ec = 114L then ppos <- ppos + 1L; atomVal <- 13L  // \r
+                                        elif ec = 116L then ppos <- ppos + 1L; atomVal <- 9L   // \t
+                                        elif ec = 118L then ppos <- ppos + 1L; atomVal <- 11L  // \v
+                                        elif ec = 100L then  // \d → emit [0-9] directly
                                             ppos <- ppos + 1L
-                                        let nameLen = ppos - nameStart
-                                        if ppos < patLen then ppos <- ppos + 1L  // skip '}'
-                                        let nc0 = if nameLen >= 1L then Str.get patStr nameStart else 0L
-                                        let nc1 = if nameLen >= 2L then Str.get patStr (nameStart + 1L) else 0L
-                                        let nc2 = if nameLen >= 3L then Str.get patStr (nameStart + 2L) else 0L
-                                        let spec = (%ucdPropSpecQ) nameLen nc0 nc1 nc2
-                                        if spec >= 0L then
-                                            let propType = spec >>> 32
-                                            let propParam = spec &&& 0xFFFFL
-                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 255L |> ignore
-                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 255L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 48L |> ignore
                                             store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
-                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) ((invertProp <<< 1) ||| propType) |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 57L |> ignore
                                             rangeCount <- rangeCount + 1L
+                                            atomVal <- -1L
+                                        elif ec = 68L then  // \D → non-digit = [0-47],[58-65535]
+                                            ppos <- ppos + 1L
                                             store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
                                             store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 0L |> ignore
-                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) (propParam &&& 0xFFL) |> ignore
-                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) ((propParam >>> 8) &&& 0xFFL) |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 47L |> ignore
                                             rangeCount <- rangeCount + 1L
-                                        atomVal <- -1L
-                                    else ppos <- ppos + 1L; atomVal <- ec  // literal escape
-                                else
-                                    ppos <- ppos + 1L
-                                    atomVal <- cc
-                                if atomVal >= 0L then
-                                    // Check for range: atom-atom
-                                    if ppos < patLen && Str.get patStr ppos = 45L && ppos + 1L < patLen && Str.get patStr (ppos + 1L) <> 93L then
-                                        ppos <- ppos + 1L  // skip '-'
-                                        // Parse second atom inline
-                                        let mutable hiVal = atomVal  // default if parse fails
-                                        let cc2 = Str.get patStr ppos
-                                        if cc2 = 92L && ppos + 1L < patLen then
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 58L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 255L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 255L |> ignore
+                                            rangeCount <- rangeCount + 1L
+                                            atomVal <- -1L
+                                        elif ec = 119L then  // \w → emit 4 ranges
                                             ppos <- ppos + 1L
-                                            let ec2 = Str.get patStr ppos
-                                            if ec2 = 120L && ppos + 2L < patLen then  // \xNN
-                                                let c1 = Str.get patStr (ppos + 1L)
-                                                let c2 = Str.get patStr (ppos + 2L)
-                                                let mutable h1 = -1L
-                                                if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
-                                                elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
-                                                elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
-                                                let mutable h2 = -1L
-                                                if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
-                                                elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
-                                                elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
-                                                ppos <- ppos + 3L
-                                                if h1 >= 0L && h2 >= 0L then hiVal <- h1 * 16L + h2
-                                                else hiVal <- ec2
-                                            elif ec2 = 117L && ppos + 4L < patLen then  // \uNNNN
-                                                let c1 = Str.get patStr (ppos + 1L)
-                                                let c2 = Str.get patStr (ppos + 2L)
-                                                let c3 = Str.get patStr (ppos + 3L)
-                                                let c4 = Str.get patStr (ppos + 4L)
-                                                let mutable h1 = -1L
-                                                if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
-                                                elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
-                                                elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
-                                                let mutable h2 = -1L
-                                                if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
-                                                elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
-                                                elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
-                                                let mutable h3 = -1L
-                                                if c3 >= 48L && c3 <= 57L then h3 <- c3 - 48L
-                                                elif c3 >= 65L && c3 <= 70L then h3 <- c3 - 55L
-                                                elif c3 >= 97L && c3 <= 102L then h3 <- c3 - 87L
-                                                let mutable h4 = -1L
-                                                if c4 >= 48L && c4 <= 57L then h4 <- c4 - 48L
-                                                elif c4 >= 65L && c4 <= 70L then h4 <- c4 - 55L
-                                                elif c4 >= 97L && c4 <= 102L then h4 <- c4 - 87L
-                                                ppos <- ppos + 5L
-                                                if h1 >= 0L && h2 >= 0L && h3 >= 0L && h4 >= 0L then
-                                                    hiVal <- h1 * 4096L + h2 * 256L + h3 * 16L + h4
-                                                else hiVal <- ec2
-                                            elif ec2 = 48L then ppos <- ppos + 1L; hiVal <- 0L
-                                            elif ec2 = 98L then ppos <- ppos + 1L; hiVal <- 8L
-                                            elif ec2 = 102L then ppos <- ppos + 1L; hiVal <- 12L
-                                            elif ec2 = 110L then ppos <- ppos + 1L; hiVal <- 10L
-                                            elif ec2 = 114L then ppos <- ppos + 1L; hiVal <- 13L
-                                            elif ec2 = 116L then ppos <- ppos + 1L; hiVal <- 9L
-                                            elif ec2 = 118L then ppos <- ppos + 1L; hiVal <- 11L
-                                            else ppos <- ppos + 1L; hiVal <- ec2
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 48L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 57L |> ignore
+                                            rangeCount <- rangeCount + 1L
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 65L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 90L |> ignore
+                                            rangeCount <- rangeCount + 1L
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 97L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 122L |> ignore
+                                            rangeCount <- rangeCount + 1L
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 95L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 95L |> ignore
+                                            rangeCount <- rangeCount + 1L
+                                            atomVal <- -1L
+                                        elif ec = 87L then  // \W → non-word = [0-47],[58-64],[91-94],[96],[123-65535]
+                                            ppos <- ppos + 1L
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 47L |> ignore
+                                            rangeCount <- rangeCount + 1L
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 58L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 64L |> ignore
+                                            rangeCount <- rangeCount + 1L
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 91L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 94L |> ignore
+                                            rangeCount <- rangeCount + 1L
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 96L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 96L |> ignore
+                                            rangeCount <- rangeCount + 1L
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 123L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 255L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 255L |> ignore
+                                            rangeCount <- rangeCount + 1L
+                                            atomVal <- -1L
+                                        elif ec = 115L then  // \s → emit space/tab/nl/cr
+                                            ppos <- ppos + 1L
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 9L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 13L |> ignore
+                                            rangeCount <- rangeCount + 1L
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 32L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 32L |> ignore
+                                            rangeCount <- rangeCount + 1L
+                                            atomVal <- -1L
+                                        elif ec = 83L then  // \S → non-whitespace = [0-8],[14-31],[33-65535]
+                                            ppos <- ppos + 1L
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 8L |> ignore
+                                            rangeCount <- rangeCount + 1L
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 14L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 31L |> ignore
+                                            rangeCount <- rangeCount + 1L
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 33L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 255L |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) 255L |> ignore
+                                            rangeCount <- rangeCount + 1L
+                                            atomVal <- -1L
+                                        elif (ec = 112L || ec = 80L) && ppos + 1L < patLen && Str.get patStr (ppos + 1L) = 123L then
+                                            // \p{Name} or \P{Name} inside character class: 2-slot BRACKET16 sentinel
+                                            let invertProp = if ec = 80L then 1L else 0L
+                                            ppos <- ppos + 2L  // skip 'p'/'P' and '{'
+                                            let nameStart = ppos
+                                            while ppos < patLen && Str.get patStr ppos <> 125L do
+                                                ppos <- ppos + 1L
+                                            let nameLen = ppos - nameStart
+                                            if ppos < patLen then ppos <- ppos + 1L  // skip '}'
+                                            let nc0 = if nameLen >= 1L then Str.get patStr nameStart else 0L
+                                            let nc1 = if nameLen >= 2L then Str.get patStr (nameStart + 1L) else 0L
+                                            let nc2 = if nameLen >= 3L then Str.get patStr (nameStart + 2L) else 0L
+                                            let spec = (%ucdPropSpecQ) nameLen nc0 nc1 nc2
+                                            if spec >= 0L then
+                                                let propType = spec >>> 32
+                                                let propParam = spec &&& 0xFFFFL
+                                                store8i (regexpAddr + rangeBase + rangeCount * 4L) 255L |> ignore
+                                                store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 255L |> ignore
+                                                store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) 0L |> ignore
+                                                store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) ((invertProp <<< 1) ||| propType) |> ignore
+                                                rangeCount <- rangeCount + 1L
+                                                store8i (regexpAddr + rangeBase + rangeCount * 4L) 0L |> ignore
+                                                store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) 0L |> ignore
+                                                store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) (propParam &&& 0xFFL) |> ignore
+                                                store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) ((propParam >>> 8) &&& 0xFFL) |> ignore
+                                                rangeCount <- rangeCount + 1L
+                                            atomVal <- -1L
+                                        else ppos <- ppos + 1L; atomVal <- ec  // literal escape
+                                    else
+                                        ppos <- ppos + 1L
+                                        atomVal <- cc
+                                    if atomVal >= 0L then
+                                        // Check for range: atom-atom
+                                        if ppos < patLen && Str.get patStr ppos = 45L && ppos + 1L < patLen && Str.get patStr (ppos + 1L) <> 93L then
+                                            ppos <- ppos + 1L  // skip '-'
+                                            // Parse second atom inline
+                                            let mutable hiVal = atomVal  // default if parse fails
+                                            let cc2 = Str.get patStr ppos
+                                            if cc2 = 92L && ppos + 1L < patLen then
+                                                ppos <- ppos + 1L
+                                                let ec2 = Str.get patStr ppos
+                                                if ec2 = 120L && ppos + 2L < patLen then  // \xNN
+                                                    let c1 = Str.get patStr (ppos + 1L)
+                                                    let c2 = Str.get patStr (ppos + 2L)
+                                                    let mutable h1 = -1L
+                                                    if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
+                                                    elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
+                                                    elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
+                                                    let mutable h2 = -1L
+                                                    if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
+                                                    elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
+                                                    elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
+                                                    ppos <- ppos + 3L
+                                                    if h1 >= 0L && h2 >= 0L then hiVal <- h1 * 16L + h2
+                                                    else hiVal <- ec2
+                                                elif ec2 = 117L && ppos + 4L < patLen then  // \uNNNN
+                                                    let c1 = Str.get patStr (ppos + 1L)
+                                                    let c2 = Str.get patStr (ppos + 2L)
+                                                    let c3 = Str.get patStr (ppos + 3L)
+                                                    let c4 = Str.get patStr (ppos + 4L)
+                                                    let mutable h1 = -1L
+                                                    if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
+                                                    elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
+                                                    elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
+                                                    let mutable h2 = -1L
+                                                    if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
+                                                    elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
+                                                    elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
+                                                    let mutable h3 = -1L
+                                                    if c3 >= 48L && c3 <= 57L then h3 <- c3 - 48L
+                                                    elif c3 >= 65L && c3 <= 70L then h3 <- c3 - 55L
+                                                    elif c3 >= 97L && c3 <= 102L then h3 <- c3 - 87L
+                                                    let mutable h4 = -1L
+                                                    if c4 >= 48L && c4 <= 57L then h4 <- c4 - 48L
+                                                    elif c4 >= 65L && c4 <= 70L then h4 <- c4 - 55L
+                                                    elif c4 >= 97L && c4 <= 102L then h4 <- c4 - 87L
+                                                    ppos <- ppos + 5L
+                                                    if h1 >= 0L && h2 >= 0L && h3 >= 0L && h4 >= 0L then
+                                                        hiVal <- h1 * 4096L + h2 * 256L + h3 * 16L + h4
+                                                    else hiVal <- ec2
+                                                elif ec2 = 48L then ppos <- ppos + 1L; hiVal <- 0L
+                                                elif ec2 = 98L then ppos <- ppos + 1L; hiVal <- 8L
+                                                elif ec2 = 102L then ppos <- ppos + 1L; hiVal <- 12L
+                                                elif ec2 = 110L then ppos <- ppos + 1L; hiVal <- 10L
+                                                elif ec2 = 114L then ppos <- ppos + 1L; hiVal <- 13L
+                                                elif ec2 = 116L then ppos <- ppos + 1L; hiVal <- 9L
+                                                elif ec2 = 118L then ppos <- ppos + 1L; hiVal <- 11L
+                                                else ppos <- ppos + 1L; hiVal <- ec2
+                                            else
+                                                ppos <- ppos + 1L
+                                                hiVal <- cc2
+                                            if atomVal <= hiVal then
+                                                store8i (regexpAddr + rangeBase + rangeCount * 4L) (atomVal >>> 8) |> ignore
+                                                store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) (atomVal &&& 0xFFL) |> ignore
+                                                store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) (hiVal >>> 8) |> ignore
+                                                store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) (hiVal &&& 0xFFL) |> ignore
+                                                rangeCount <- rangeCount + 1L
                                         else
-                                            ppos <- ppos + 1L
-                                            hiVal <- cc2
-                                        if atomVal <= hiVal then
+                                            // Single char
                                             store8i (regexpAddr + rangeBase + rangeCount * 4L) (atomVal >>> 8) |> ignore
                                             store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) (atomVal &&& 0xFFL) |> ignore
-                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) (hiVal >>> 8) |> ignore
-                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) (hiVal &&& 0xFFL) |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) (atomVal >>> 8) |> ignore
+                                            store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) (atomVal &&& 0xFFL) |> ignore
                                             rangeCount <- rangeCount + 1L
-                                    else
-                                        // Single char
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L) (atomVal >>> 8) |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 1L) (atomVal &&& 0xFFL) |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 2L) (atomVal >>> 8) |> ignore
-                                        store8i (regexpAddr + rangeBase + rangeCount * 4L + 3L) (atomVal &&& 0xFFL) |> ignore
-                                        rangeCount <- rangeCount + 1L
-                        if classOpen = 1L && rangeBase + rangeCount * 4L + 28L >= bytecodeLimit then
-                            compileFailed <- 1L
-                        // Write BRACKET16 header
-                        store8i (regexpAddr + bpos) (17L * 4L + inverted) |> ignore  // BRACKET16 + invert flag
-                        store8i (regexpAddr + bpos + 1L) (rangeCount >>> 8) |> ignore
-                        store8i (regexpAddr + bpos + 2L) (rangeCount &&& 0xFFL) |> ignore
-                        bpos <- rangeBase + rangeCount * 4L
-                    elif c = 92L then  // '\' escape
-                        ppos <- ppos + 1L
-                        if ppos < patLen then
-                            let ec = Str.get patStr ppos
-                            if ec = 100L then  // \d → BRACKET [0-9]
-                                store8i (regexpAddr + bpos) (8L * 4L) |> ignore  // BRACKET
-                                store8i (regexpAddr + bpos + 1L) 0L |> ignore    // count hi
-                                store8i (regexpAddr + bpos + 2L) 1L |> ignore    // count = 1
-                                store8i (regexpAddr + bpos + 3L) 48L |> ignore   // '0'
-                                store8i (regexpAddr + bpos + 4L) 57L |> ignore   // '9'
-                                bpos <- bpos + 5L
-                                ppos <- ppos + 1L
-                            elif ec = 68L then  // \D → BRACKET inverted [0-9]
-                                store8i (regexpAddr + bpos) (8L * 4L + 1L) |> ignore  // BRACKET + invert
-                                store8i (regexpAddr + bpos + 1L) 0L |> ignore
-                                store8i (regexpAddr + bpos + 2L) 1L |> ignore
-                                store8i (regexpAddr + bpos + 3L) 48L |> ignore
-                                store8i (regexpAddr + bpos + 4L) 57L |> ignore
-                                bpos <- bpos + 5L
-                                ppos <- ppos + 1L
-                            elif ec = 119L then  // \w → BRACKET [0-9A-Za-z_]
-                                store8i (regexpAddr + bpos) (8L * 4L) |> ignore
-                                store8i (regexpAddr + bpos + 1L) 0L |> ignore
-                                store8i (regexpAddr + bpos + 2L) 4L |> ignore    // 4 ranges
-                                store8i (regexpAddr + bpos + 3L) 48L |> ignore   // 0-9
-                                store8i (regexpAddr + bpos + 4L) 57L |> ignore
-                                store8i (regexpAddr + bpos + 5L) 65L |> ignore   // A-Z
-                                store8i (regexpAddr + bpos + 6L) 90L |> ignore
-                                store8i (regexpAddr + bpos + 7L) 97L |> ignore   // a-z
-                                store8i (regexpAddr + bpos + 8L) 122L |> ignore
-                                store8i (regexpAddr + bpos + 9L) 95L |> ignore   // _
-                                store8i (regexpAddr + bpos + 10L) 95L |> ignore
-                                bpos <- bpos + 11L
-                                ppos <- ppos + 1L
-                            elif ec = 87L then  // \W → inverted \w
-                                store8i (regexpAddr + bpos) (8L * 4L + 1L) |> ignore
-                                store8i (regexpAddr + bpos + 1L) 0L |> ignore
-                                store8i (regexpAddr + bpos + 2L) 4L |> ignore
-                                store8i (regexpAddr + bpos + 3L) 48L |> ignore
-                                store8i (regexpAddr + bpos + 4L) 57L |> ignore
-                                store8i (regexpAddr + bpos + 5L) 65L |> ignore
-                                store8i (regexpAddr + bpos + 6L) 90L |> ignore
-                                store8i (regexpAddr + bpos + 7L) 97L |> ignore
-                                store8i (regexpAddr + bpos + 8L) 122L |> ignore
-                                store8i (regexpAddr + bpos + 9L) 95L |> ignore
-                                store8i (regexpAddr + bpos + 10L) 95L |> ignore
-                                bpos <- bpos + 11L
-                                ppos <- ppos + 1L
-                            elif ec = 115L then  // \s → BRACKET [space/tab/nl/cr]
-                                store8i (regexpAddr + bpos) (8L * 4L) |> ignore
-                                store8i (regexpAddr + bpos + 1L) 0L |> ignore
-                                store8i (regexpAddr + bpos + 2L) 4L |> ignore
-                                store8i (regexpAddr + bpos + 3L) 32L |> ignore   // space
-                                store8i (regexpAddr + bpos + 4L) 32L |> ignore
-                                store8i (regexpAddr + bpos + 5L) 9L |> ignore    // tab
-                                store8i (regexpAddr + bpos + 6L) 9L |> ignore
-                                store8i (regexpAddr + bpos + 7L) 10L |> ignore   // \n
-                                store8i (regexpAddr + bpos + 8L) 10L |> ignore
-                                store8i (regexpAddr + bpos + 9L) 13L |> ignore   // \r
-                                store8i (regexpAddr + bpos + 10L) 13L |> ignore
-                                bpos <- bpos + 11L
-                                ppos <- ppos + 1L
-                            elif ec = 83L then  // \S → inverted \s
-                                store8i (regexpAddr + bpos) (8L * 4L + 1L) |> ignore
-                                store8i (regexpAddr + bpos + 1L) 0L |> ignore
-                                store8i (regexpAddr + bpos + 2L) 4L |> ignore
-                                store8i (regexpAddr + bpos + 3L) 32L |> ignore
-                                store8i (regexpAddr + bpos + 4L) 32L |> ignore
-                                store8i (regexpAddr + bpos + 5L) 9L |> ignore
-                                store8i (regexpAddr + bpos + 6L) 9L |> ignore
-                                store8i (regexpAddr + bpos + 7L) 10L |> ignore
-                                store8i (regexpAddr + bpos + 8L) 10L |> ignore
-                                store8i (regexpAddr + bpos + 9L) 13L |> ignore
-                                store8i (regexpAddr + bpos + 10L) 13L |> ignore
-                                bpos <- bpos + 11L
-                                ppos <- ppos + 1L
-                            elif ec = 98L then  // \b word boundary
-                                store8i (regexpAddr + bpos) (10L * 4L) |> ignore  // WBOUND
-                                bpos <- bpos + 1L
-                                ppos <- ppos + 1L
-                            elif ec = 66L then  // \B non-word boundary
-                                store8i (regexpAddr + bpos) (10L * 4L + 1L) |> ignore  // WBOUND inverted
-                                bpos <- bpos + 1L
-                                ppos <- ppos + 1L
-                            elif ec = 107L && ppos + 1L < patLen && Str.get patStr (ppos + 1L) = 60L then  // \k<name>
-                                // The number of the group named so: count the capturing groups of the
-                                // pattern up to the "(?<name>" with this name (0, no match, if none).
-                                let nameStart = ppos + 2L
-                                let mutable nameEnd = nameStart
-                                while nameEnd < patLen && Str.get patStr nameEnd <> 62L do
-                                    nameEnd <- nameEnd + 1L
-                                let nameLen = nameEnd - nameStart
-                                let mutable grp = 0L
-                                let mutable count = 0L
-                                let mutable hasNamed = false
-                                let mutable si = 0L
-                                let mutable inCls = false
-                                while grp = 0L && si < patLen do
-                                    let sc = Str.get patStr si
-                                    if sc = 92L then si <- si + 2L
-                                    elif inCls then
-                                        if sc = 93L then inCls <- false
-                                        si <- si + 1L
-                                    elif sc = 91L then
-                                        inCls <- true
-                                        si <- si + 1L
-                                    elif sc = 40L then
-                                        if si + 1L < patLen && Str.get patStr (si + 1L) = 63L then
-                                            if si + 3L < patLen && Str.get patStr (si + 2L) = 60L
-                                               && Str.get patStr (si + 3L) <> 61L && Str.get patStr (si + 3L) <> 33L then
-                                                count <- count + 1L
-                                                hasNamed <- true
-                                                let mutable same = si + 3L + nameLen < patLen && Str.get patStr (si + 3L + nameLen) = 62L
-                                                let mutable k = 0L
-                                                while same && k < nameLen do
-                                                    if Str.get patStr (si + 3L + k) <> Str.get patStr (nameStart + k) then same <- false
-                                                    k <- k + 1L
-                                                if same then grp <- count
-                                            si <- si + 2L
-                                        else
-                                            count <- count + 1L
+                            if classOpen = 1L && rangeBase + rangeCount * 4L + 28L >= bytecodeLimit then
+                                compileFailed <- 1L
+                            // Write BRACKET16 header
+                            store8i (regexpAddr + bpos) (17L * 4L + inverted) |> ignore  // BRACKET16 + invert flag
+                            store8i (regexpAddr + bpos + 1L) (rangeCount >>> 8) |> ignore
+                            store8i (regexpAddr + bpos + 2L) (rangeCount &&& 0xFFL) |> ignore
+                            bpos <- rangeBase + rangeCount * 4L
+                        elif c = 92L then  // '\' escape
+                            ppos <- ppos + 1L
+                            if ppos < patLen then
+                                let ec = Str.get patStr ppos
+                                if ec = 100L then  // \d → BRACKET [0-9]
+                                    store8i (regexpAddr + bpos) (8L * 4L) |> ignore  // BRACKET
+                                    store8i (regexpAddr + bpos + 1L) 0L |> ignore    // count hi
+                                    store8i (regexpAddr + bpos + 2L) 1L |> ignore    // count = 1
+                                    store8i (regexpAddr + bpos + 3L) 48L |> ignore   // '0'
+                                    store8i (regexpAddr + bpos + 4L) 57L |> ignore   // '9'
+                                    bpos <- bpos + 5L
+                                    ppos <- ppos + 1L
+                                elif ec = 68L then  // \D → BRACKET inverted [0-9]
+                                    store8i (regexpAddr + bpos) (8L * 4L + 1L) |> ignore  // BRACKET + invert
+                                    store8i (regexpAddr + bpos + 1L) 0L |> ignore
+                                    store8i (regexpAddr + bpos + 2L) 1L |> ignore
+                                    store8i (regexpAddr + bpos + 3L) 48L |> ignore
+                                    store8i (regexpAddr + bpos + 4L) 57L |> ignore
+                                    bpos <- bpos + 5L
+                                    ppos <- ppos + 1L
+                                elif ec = 119L then  // \w → BRACKET [0-9A-Za-z_]
+                                    store8i (regexpAddr + bpos) (8L * 4L) |> ignore
+                                    store8i (regexpAddr + bpos + 1L) 0L |> ignore
+                                    store8i (regexpAddr + bpos + 2L) 4L |> ignore    // 4 ranges
+                                    store8i (regexpAddr + bpos + 3L) 48L |> ignore   // 0-9
+                                    store8i (regexpAddr + bpos + 4L) 57L |> ignore
+                                    store8i (regexpAddr + bpos + 5L) 65L |> ignore   // A-Z
+                                    store8i (regexpAddr + bpos + 6L) 90L |> ignore
+                                    store8i (regexpAddr + bpos + 7L) 97L |> ignore   // a-z
+                                    store8i (regexpAddr + bpos + 8L) 122L |> ignore
+                                    store8i (regexpAddr + bpos + 9L) 95L |> ignore   // _
+                                    store8i (regexpAddr + bpos + 10L) 95L |> ignore
+                                    bpos <- bpos + 11L
+                                    ppos <- ppos + 1L
+                                elif ec = 87L then  // \W → inverted \w
+                                    store8i (regexpAddr + bpos) (8L * 4L + 1L) |> ignore
+                                    store8i (regexpAddr + bpos + 1L) 0L |> ignore
+                                    store8i (regexpAddr + bpos + 2L) 4L |> ignore
+                                    store8i (regexpAddr + bpos + 3L) 48L |> ignore
+                                    store8i (regexpAddr + bpos + 4L) 57L |> ignore
+                                    store8i (regexpAddr + bpos + 5L) 65L |> ignore
+                                    store8i (regexpAddr + bpos + 6L) 90L |> ignore
+                                    store8i (regexpAddr + bpos + 7L) 97L |> ignore
+                                    store8i (regexpAddr + bpos + 8L) 122L |> ignore
+                                    store8i (regexpAddr + bpos + 9L) 95L |> ignore
+                                    store8i (regexpAddr + bpos + 10L) 95L |> ignore
+                                    bpos <- bpos + 11L
+                                    ppos <- ppos + 1L
+                                elif ec = 115L then  // \s → BRACKET [space/tab/nl/cr]
+                                    store8i (regexpAddr + bpos) (8L * 4L) |> ignore
+                                    store8i (regexpAddr + bpos + 1L) 0L |> ignore
+                                    store8i (regexpAddr + bpos + 2L) 4L |> ignore
+                                    store8i (regexpAddr + bpos + 3L) 32L |> ignore   // space
+                                    store8i (regexpAddr + bpos + 4L) 32L |> ignore
+                                    store8i (regexpAddr + bpos + 5L) 9L |> ignore    // tab
+                                    store8i (regexpAddr + bpos + 6L) 9L |> ignore
+                                    store8i (regexpAddr + bpos + 7L) 10L |> ignore   // \n
+                                    store8i (regexpAddr + bpos + 8L) 10L |> ignore
+                                    store8i (regexpAddr + bpos + 9L) 13L |> ignore   // \r
+                                    store8i (regexpAddr + bpos + 10L) 13L |> ignore
+                                    bpos <- bpos + 11L
+                                    ppos <- ppos + 1L
+                                elif ec = 83L then  // \S → inverted \s
+                                    store8i (regexpAddr + bpos) (8L * 4L + 1L) |> ignore
+                                    store8i (regexpAddr + bpos + 1L) 0L |> ignore
+                                    store8i (regexpAddr + bpos + 2L) 4L |> ignore
+                                    store8i (regexpAddr + bpos + 3L) 32L |> ignore
+                                    store8i (regexpAddr + bpos + 4L) 32L |> ignore
+                                    store8i (regexpAddr + bpos + 5L) 9L |> ignore
+                                    store8i (regexpAddr + bpos + 6L) 9L |> ignore
+                                    store8i (regexpAddr + bpos + 7L) 10L |> ignore
+                                    store8i (regexpAddr + bpos + 8L) 10L |> ignore
+                                    store8i (regexpAddr + bpos + 9L) 13L |> ignore
+                                    store8i (regexpAddr + bpos + 10L) 13L |> ignore
+                                    bpos <- bpos + 11L
+                                    ppos <- ppos + 1L
+                                elif ec = 98L then  // \b word boundary
+                                    store8i (regexpAddr + bpos) (10L * 4L) |> ignore  // WBOUND
+                                    bpos <- bpos + 1L
+                                    ppos <- ppos + 1L
+                                elif ec = 66L then  // \B non-word boundary
+                                    store8i (regexpAddr + bpos) (10L * 4L + 1L) |> ignore  // WBOUND inverted
+                                    bpos <- bpos + 1L
+                                    ppos <- ppos + 1L
+                                elif ec = 107L && ppos + 1L < patLen && Str.get patStr (ppos + 1L) = 60L then  // \k<name>
+                                    // The number of the group named so: count the capturing groups of the
+                                    // pattern up to the "(?<name>" with this name (0, no match, if none).
+                                    let nameStart = ppos + 2L
+                                    let mutable nameEnd = nameStart
+                                    while nameEnd < patLen && Str.get patStr nameEnd <> 62L do
+                                        nameEnd <- nameEnd + 1L
+                                    let nameLen = nameEnd - nameStart
+                                    let mutable grp = 0L
+                                    let mutable count = 0L
+                                    let mutable hasNamed = false
+                                    let mutable si = 0L
+                                    let mutable inCls = false
+                                    while grp = 0L && si < patLen do
+                                        let sc = Str.get patStr si
+                                        if sc = 92L then si <- si + 2L
+                                        elif inCls then
+                                            if sc = 93L then inCls <- false
                                             si <- si + 1L
-                                    else si <- si + 1L
-                                if hasNamed then
+                                        elif sc = 91L then
+                                            inCls <- true
+                                            si <- si + 1L
+                                        elif sc = 40L then
+                                            if si + 1L < patLen && Str.get patStr (si + 1L) = 63L then
+                                                if si + 3L < patLen && Str.get patStr (si + 2L) = 60L
+                                                   && Str.get patStr (si + 3L) <> 61L && Str.get patStr (si + 3L) <> 33L then
+                                                    count <- count + 1L
+                                                    hasNamed <- true
+                                                    let mutable same = si + 3L + nameLen < patLen && Str.get patStr (si + 3L + nameLen) = 62L
+                                                    let mutable k = 0L
+                                                    while same && k < nameLen do
+                                                        if Str.get patStr (si + 3L + k) <> Str.get patStr (nameStart + k) then same <- false
+                                                        k <- k + 1L
+                                                    if same then grp <- count
+                                                si <- si + 2L
+                                            else
+                                                count <- count + 1L
+                                                si <- si + 1L
+                                        else si <- si + 1L
+                                    if hasNamed then
+                                        store8i (regexpAddr + bpos) (9L * 4L) |> ignore  // BACKREF
+                                        store8i (regexpAddr + bpos + 1L) (grp >>> 8) |> ignore
+                                        store8i (regexpAddr + bpos + 2L) (grp &&& 0xFFL) |> ignore
+                                        bpos <- bpos + 3L
+                                        ppos <- nameEnd + 1L
+                                    else
+                                        // In legacy mode \k is an identity escape without named
+                                        // groups. A lookbehind's (?< does not introduce a name.
+                                        store8i (regexpAddr + bpos) 0L |> ignore
+                                        store8i (regexpAddr + bpos + 1L) ec |> ignore
+                                        bpos <- bpos + 2L
+                                        ppos <- ppos + 1L
+                                elif ec >= 49L && ec <= 57L then  // \1-\9 backreference
+                                    let grp = ec - 48L
                                     store8i (regexpAddr + bpos) (9L * 4L) |> ignore  // BACKREF
                                     store8i (regexpAddr + bpos + 1L) (grp >>> 8) |> ignore
                                     store8i (regexpAddr + bpos + 2L) (grp &&& 0xFFL) |> ignore
                                     bpos <- bpos + 3L
-                                    ppos <- nameEnd + 1L
+                                    ppos <- ppos + 1L
+                                elif ec = 120L && ppos + 2L < patLen then  // \xNN hex escape
+                                    let c1 = Str.get patStr (ppos + 1L)
+                                    let c2 = Str.get patStr (ppos + 2L)
+                                    let mutable h1 = 0L
+                                    if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
+                                    elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
+                                    elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
+                                    let mutable h2 = 0L
+                                    if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
+                                    elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
+                                    elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
+                                    let hexCp = h1 * 16L + h2
+                                    store8i (regexpAddr + bpos) (0L * 4L) |> ignore  // CHR
+                                    let hexW = Utf8.encode (regexpAddr + bpos + 1L) 0L hexCp
+                                    bpos <- bpos + 1L + hexW
+                                    ppos <- ppos + 3L
+                                elif ec = 117L && ppos + 4L < patLen then  // \uNNNN unicode escape
+                                    let c1 = Str.get patStr (ppos + 1L)
+                                    let c2 = Str.get patStr (ppos + 2L)
+                                    let c3 = Str.get patStr (ppos + 3L)
+                                    let c4 = Str.get patStr (ppos + 4L)
+                                    let mutable h1 = 0L
+                                    if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
+                                    elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
+                                    elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
+                                    let mutable h2 = 0L
+                                    if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
+                                    elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
+                                    elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
+                                    let mutable h3 = 0L
+                                    if c3 >= 48L && c3 <= 57L then h3 <- c3 - 48L
+                                    elif c3 >= 65L && c3 <= 70L then h3 <- c3 - 55L
+                                    elif c3 >= 97L && c3 <= 102L then h3 <- c3 - 87L
+                                    let mutable h4 = 0L
+                                    if c4 >= 48L && c4 <= 57L then h4 <- c4 - 48L
+                                    elif c4 >= 65L && c4 <= 70L then h4 <- c4 - 55L
+                                    elif c4 >= 97L && c4 <= 102L then h4 <- c4 - 87L
+                                    let uniCp = h1 * 4096L + h2 * 256L + h3 * 16L + h4
+                                    store8i (regexpAddr + bpos) (0L * 4L) |> ignore  // CHR
+                                    let uniW = Utf8.encode (regexpAddr + bpos + 1L) 0L uniCp
+                                    bpos <- bpos + 1L + uniW
+                                    ppos <- ppos + 5L
+                                elif (ec = 112L || ec = 80L) && ppos + 1L < patLen && Str.get patStr (ppos + 1L) = 123L then
+                                    // \p{Name} or \P{Name} — Unicode property escape
+                                    // ec=112 is 'p' (positive), ec=80 is 'P' (negated)
+                                    let invertProp = if ec = 80L then 1L else 0L
+                                    ppos <- ppos + 2L  // skip 'p' and '{'
+                                    // Read property name until '}'
+                                    let nameStart = ppos
+                                    while ppos < patLen && Str.get patStr ppos <> 125L do  // '}'
+                                        ppos <- ppos + 1L
+                                    let nameLen = ppos - nameStart
+                                    if ppos < patLen then ppos <- ppos + 1L  // skip '}'
+                                    let nc0 = if nameLen >= 1L then Str.get patStr nameStart else 0L
+                                    let nc1 = if nameLen >= 2L then Str.get patStr (nameStart + 1L) else 0L
+                                    let nc2 = if nameLen >= 3L then Str.get patStr (nameStart + 2L) else 0L
+                                    let spec = (%ucdPropSpecQ) nameLen nc0 nc1 nc2
+                                    // Emit UCD_PROP opcode if we matched
+                                    if spec >= 0L then
+                                        let propType = spec >>> 32
+                                        let propParam = spec &&& 0xFFFFL
+                                        store8i (regexpAddr + bpos) (13L * 4L + invertProp) |> ignore
+                                        store8i (regexpAddr + bpos + 1L) propType |> ignore
+                                        store8i (regexpAddr + bpos + 2L) (propParam &&& 0xFFL) |> ignore
+                                        store8i (regexpAddr + bpos + 3L) ((propParam >>> 8) &&& 0xFFL) |> ignore
+                                        bpos <- bpos + 4L
+                                    // else: unknown property, emit nothing (pattern silently ignored)
                                 else
-                                    // In legacy mode \k is an identity escape without named
-                                    // groups. A lookbehind's (?< does not introduce a name.
-                                    store8i (regexpAddr + bpos) 0L |> ignore
-                                    store8i (regexpAddr + bpos + 1L) ec |> ignore
-                                    bpos <- bpos + 2L
+                                    // Escaped literal: \n, \r, \t, \\, \/, \.
+                                    let mutable litChar = ec
+                                    if ec = 110L then litChar <- 10L   // \n
+                                    elif ec = 114L then litChar <- 13L // \r
+                                    elif ec = 116L then litChar <- 9L  // \t
+                                    // else: literal char (\\, \/, \., etc.)
+                                    store8i (regexpAddr + bpos) (0L * 4L) |> ignore  // CHR
+                                    let litW = Utf8.encode (regexpAddr + bpos + 1L) 0L litChar
+                                    bpos <- bpos + 1L + litW
                                     ppos <- ppos + 1L
-                            elif ec >= 49L && ec <= 57L then  // \1-\9 backreference
-                                let grp = ec - 48L
-                                store8i (regexpAddr + bpos) (9L * 4L) |> ignore  // BACKREF
-                                store8i (regexpAddr + bpos + 1L) (grp >>> 8) |> ignore
-                                store8i (regexpAddr + bpos + 2L) (grp &&& 0xFFL) |> ignore
-                                bpos <- bpos + 3L
-                                ppos <- ppos + 1L
-                            elif ec = 120L && ppos + 2L < patLen then  // \xNN hex escape
-                                let c1 = Str.get patStr (ppos + 1L)
-                                let c2 = Str.get patStr (ppos + 2L)
-                                let mutable h1 = 0L
-                                if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
-                                elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
-                                elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
-                                let mutable h2 = 0L
-                                if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
-                                elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
-                                elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
-                                let hexCp = h1 * 16L + h2
-                                store8i (regexpAddr + bpos) (0L * 4L) |> ignore  // CHR
-                                let hexW = Utf8.encode (regexpAddr + bpos + 1L) 0L hexCp
-                                bpos <- bpos + 1L + hexW
-                                ppos <- ppos + 3L
-                            elif ec = 117L && ppos + 4L < patLen then  // \uNNNN unicode escape
-                                let c1 = Str.get patStr (ppos + 1L)
-                                let c2 = Str.get patStr (ppos + 2L)
-                                let c3 = Str.get patStr (ppos + 3L)
-                                let c4 = Str.get patStr (ppos + 4L)
-                                let mutable h1 = 0L
-                                if c1 >= 48L && c1 <= 57L then h1 <- c1 - 48L
-                                elif c1 >= 65L && c1 <= 70L then h1 <- c1 - 55L
-                                elif c1 >= 97L && c1 <= 102L then h1 <- c1 - 87L
-                                let mutable h2 = 0L
-                                if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
-                                elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
-                                elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
-                                let mutable h3 = 0L
-                                if c3 >= 48L && c3 <= 57L then h3 <- c3 - 48L
-                                elif c3 >= 65L && c3 <= 70L then h3 <- c3 - 55L
-                                elif c3 >= 97L && c3 <= 102L then h3 <- c3 - 87L
-                                let mutable h4 = 0L
-                                if c4 >= 48L && c4 <= 57L then h4 <- c4 - 48L
-                                elif c4 >= 65L && c4 <= 70L then h4 <- c4 - 55L
-                                elif c4 >= 97L && c4 <= 102L then h4 <- c4 - 87L
-                                let uniCp = h1 * 4096L + h2 * 256L + h3 * 16L + h4
-                                store8i (regexpAddr + bpos) (0L * 4L) |> ignore  // CHR
-                                let uniW = Utf8.encode (regexpAddr + bpos + 1L) 0L uniCp
-                                bpos <- bpos + 1L + uniW
-                                ppos <- ppos + 5L
-                            elif (ec = 112L || ec = 80L) && ppos + 1L < patLen && Str.get patStr (ppos + 1L) = 123L then
-                                // \p{Name} or \P{Name} — Unicode property escape
-                                // ec=112 is 'p' (positive), ec=80 is 'P' (negated)
-                                let invertProp = if ec = 80L then 1L else 0L
-                                ppos <- ppos + 2L  // skip 'p' and '{'
-                                // Read property name until '}'
-                                let nameStart = ppos
-                                while ppos < patLen && Str.get patStr ppos <> 125L do  // '}'
-                                    ppos <- ppos + 1L
-                                let nameLen = ppos - nameStart
-                                if ppos < patLen then ppos <- ppos + 1L  // skip '}'
-                                let nc0 = if nameLen >= 1L then Str.get patStr nameStart else 0L
-                                let nc1 = if nameLen >= 2L then Str.get patStr (nameStart + 1L) else 0L
-                                let nc2 = if nameLen >= 3L then Str.get patStr (nameStart + 2L) else 0L
-                                let spec = (%ucdPropSpecQ) nameLen nc0 nc1 nc2
-                                // Emit UCD_PROP opcode if we matched
-                                if spec >= 0L then
-                                    let propType = spec >>> 32
-                                    let propParam = spec &&& 0xFFFFL
-                                    store8i (regexpAddr + bpos) (13L * 4L + invertProp) |> ignore
-                                    store8i (regexpAddr + bpos + 1L) propType |> ignore
-                                    store8i (regexpAddr + bpos + 2L) (propParam &&& 0xFFL) |> ignore
-                                    store8i (regexpAddr + bpos + 3L) ((propParam >>> 8) &&& 0xFFL) |> ignore
-                                    bpos <- bpos + 4L
-                                // else: unknown property, emit nothing (pattern silently ignored)
-                            else
-                                // Escaped literal: \n, \r, \t, \\, \/, \.
-                                let mutable litChar = ec
-                                if ec = 110L then litChar <- 10L   // \n
-                                elif ec = 114L then litChar <- 13L // \r
-                                elif ec = 116L then litChar <- 9L  // \t
-                                // else: literal char (\\, \/, \., etc.)
-                                store8i (regexpAddr + bpos) (0L * 4L) |> ignore  // CHR
-                                let litW = Utf8.encode (regexpAddr + bpos + 1L) 0L litChar
-                                bpos <- bpos + 1L + litW
-                                ppos <- ppos + 1L
-                    else  // literal character
-                        store8i (regexpAddr + bpos) (0L * 4L) |> ignore  // CHR
-                        let cu = Str.get patStr ppos
-                        let cuW = Utf8.encode (regexpAddr + bpos + 1L) 0L cu
-                        bpos <- bpos + 1L + cuW
-                        ppos <- ppos + 1L
-
-                    if backwards <> 0L && allowQuantifier <> 0L && c <> 41L && bpos > atomStart then
-                        let op = load8i (regexpAddr + atomStart)
-                        store8i (regexpAddr + atomStart) (op ||| 2L) |> ignore
-
-                    // Quantifiers wrap an atom before the concatenation changes order.
-                    if allowQuantifier = 1L && ppos < patLen then
-                        let q = Str.get patStr ppos
-                        let mutable minCount = 0L
-                        let mutable maxCount = 0L
-                        let mutable unbounded = 0L
-                        let mutable quantifier = 0L
-                        if q = 42L || q = 43L || q = 63L then  // * + ?
+                        else  // literal character
+                            store8i (regexpAddr + bpos) (0L * 4L) |> ignore  // CHR
+                            let cu = Str.get patStr ppos
+                            let cuW = Utf8.encode (regexpAddr + bpos + 1L) 0L cu
+                            bpos <- bpos + 1L + cuW
                             ppos <- ppos + 1L
-                            quantifier <- 1L
-                            if q = 43L then minCount <- 1L
-                            if q = 63L then maxCount <- 1L else unbounded <- 1L
-                        elif q = 123L && ppos + 1L < patLen && Str.get patStr (ppos + 1L) >= 48L && Str.get patStr (ppos + 1L) <= 57L then
-                            let mutable pos = ppos + 1L
-                            while pos < patLen && Str.get patStr pos >= 48L && Str.get patStr pos <= 57L do
-                                if minCount < bytecodeLimit then minCount <- minCount * 10L + Str.get patStr pos - 48L
-                                pos <- pos + 1L
-                            maxCount <- minCount
-                            if pos < patLen && Str.get patStr pos = 44L then
-                                pos <- pos + 1L
-                                maxCount <- 0L
-                                unbounded <- 1L
-                                while pos < patLen && Str.get patStr pos >= 48L && Str.get patStr pos <= 57L do
-                                    unbounded <- 0L
-                                    if maxCount < bytecodeLimit then maxCount <- maxCount * 10L + Str.get patStr pos - 48L
-                                    pos <- pos + 1L
-                            if pos < patLen && Str.get patStr pos = 125L then
-                                ppos <- pos + 1L
+
+                        if backwards <> 0L && allowQuantifier <> 0L && c <> 41L && bpos > atomStart then
+                            let op = load8i (regexpAddr + atomStart)
+                            store8i (regexpAddr + atomStart) (op ||| 2L) |> ignore
+
+                        // Quantifiers wrap an atom before the concatenation changes order.
+                        if allowQuantifier = 1L && ppos < patLen then
+                            let q = Str.get patStr ppos
+                            let mutable minCount = 0L
+                            let mutable maxCount = 0L
+                            let mutable unbounded = 0L
+                            let mutable quantifier = 0L
+                            if q = 42L || q = 43L || q = 63L then  // * + ?
+                                ppos <- ppos + 1L
                                 quantifier <- 1L
-                        if quantifier <> 0L && closedLookbehind then
-                            compileFailed <- 2L
-                        elif quantifier <> 0L && bpos = atomStart then
-                            // An empty non-capturing group has no bytecode to repeat.
-                            if ppos < patLen && Str.get patStr ppos = 63L then ppos <- ppos + 1L
-                        elif quantifier <> 0L then
-                            let lazyRepeat = ppos < patLen && Str.get patStr ppos = 63L
-                            if lazyRepeat then ppos <- ppos + 1L
-                            let atomLen = bpos - atomStart
-                            let clear = groupCount > capturesBefore && (unbounded <> 0L || maxCount > 1L)
-                            let clearLen = if clear then 5L else 0L
-                            let bodyLen = atomLen + clearLen
-                            // A group or backreference may consume nothing. Only optional
-                            // iterations must make progress; a required one may be empty.
-                            let guard = c = 41L || load8i (regexpAddr + atomStart) / 4L = 9L
-                            let guardLen = if guard then 1L else 0L
-                            let compactLoop = unbounded <> 0L && minCount > 0L && not guard
-                            let optional = if compactLoop then 0L elif unbounded <> 0L then 1L else maxCount - minCount
-                            // Share the final required body with an unbounded loop. Jump
-                            // directly into it on first entry, bypassing the exit choice.
-                            let shared = unbounded <> 0L && minCount > 0L && guard
-                            let required = if shared then minCount - 1L else minCount
-                            let entryLen = if shared then 4L else 0L
-                            let loopLen = if compactLoop then 5L elif unbounded <> 0L then 3L else 0L
-                            let endPos = atomStart + required * bodyLen + entryLen
-                                         + optional * (5L + bodyLen + guardLen * 2L) + loopLen
-                            if optional < 0L || endPos >= bytecodeLimit then
-                                compileFailed <- 1L
-                            elif endPos = atomStart then
-                                bpos <- atomStart
-                            else
-                                // Make room for the first copy's prefix, then use that
-                                // copy as the template for any further iterations.
-                                let prefixLen = if required > 0L then 0L else entryLen + 5L + guardLen
-                                let template = atomStart + prefixLen + clearLen
-                                if template <> atomStart then
-                                    let mutable j = atomLen
-                                    while j > 0L do
-                                        j <- j - 1L
-                                        store8i (regexpAddr + template + j) (load8i (regexpAddr + atomStart + j)) |> ignore
-                                bpos <- atomStart
-                                let mutable i = 0L
-                                while i < required + optional do
-                                    if i >= required then
-                                        if shared then
-                                            store8i (regexpAddr + bpos) 61L |> ignore  // required BEGIN_ITERATION
-                                            store8i (regexpAddr + bpos + 1L) 4L |> ignore
-                                            store16i (regexpAddr + bpos + 2L) 9L |> ignore
-                                            bpos <- bpos + 4L
-                                        // Skipping this copy skips the remaining optional
-                                        // copies too, rather than retrying the same lengths.
-                                        store8i (regexpAddr + bpos) 8L |> ignore
-                                        store16i (regexpAddr + bpos + 1L) (if lazyRepeat then endPos - bpos else 5L) |> ignore
-                                        store16i (regexpAddr + bpos + 3L) (if lazyRepeat then 5L else endPos - bpos) |> ignore
-                                        bpos <- bpos + 5L
-                                        if guard then
-                                            store8i (regexpAddr + bpos) 60L |> ignore  // optional BEGIN_ITERATION
+                                if q = 43L then minCount <- 1L
+                                if q = 63L then maxCount <- 1L else unbounded <- 1L
+                            elif q = 123L && ppos + 1L < patLen && Str.get patStr (ppos + 1L) >= 48L && Str.get patStr (ppos + 1L) <= 57L then
+                                let mutable pos = ppos + 1L
+                                while pos < patLen && Str.get patStr pos >= 48L && Str.get patStr pos <= 57L do
+                                    if minCount < bytecodeLimit then minCount <- minCount * 10L + Str.get patStr pos - 48L
+                                    pos <- pos + 1L
+                                maxCount <- minCount
+                                if pos < patLen && Str.get patStr pos = 44L then
+                                    pos <- pos + 1L
+                                    maxCount <- 0L
+                                    unbounded <- 1L
+                                    while pos < patLen && Str.get patStr pos >= 48L && Str.get patStr pos <= 57L do
+                                        unbounded <- 0L
+                                        if maxCount < bytecodeLimit then maxCount <- maxCount * 10L + Str.get patStr pos - 48L
+                                        pos <- pos + 1L
+                                if pos < patLen && Str.get patStr pos = 125L then
+                                    ppos <- pos + 1L
+                                    quantifier <- 1L
+                            if quantifier <> 0L && closedLookbehind then
+                                compileFailed <- 2L
+                            elif quantifier <> 0L && bpos = atomStart then
+                                // An empty non-capturing group has no bytecode to repeat.
+                                if ppos < patLen && Str.get patStr ppos = 63L then ppos <- ppos + 1L
+                            elif quantifier <> 0L then
+                                let lazyRepeat = ppos < patLen && Str.get patStr ppos = 63L
+                                if lazyRepeat then ppos <- ppos + 1L
+                                let atomLen = bpos - atomStart
+                                let clear = groupCount > capturesBefore && (unbounded <> 0L || maxCount > 1L)
+                                let clearLen = if clear then 5L else 0L
+                                let bodyLen = atomLen + clearLen
+                                // A group or backreference may consume nothing. Only optional
+                                // iterations must make progress; a required one may be empty.
+                                let guard = c = 41L || load8i (regexpAddr + atomStart) / 4L = 9L
+                                let guardLen = if guard then 1L else 0L
+                                let compactLoop = unbounded <> 0L && minCount > 0L && not guard
+                                let optional = if compactLoop then 0L elif unbounded <> 0L then 1L else maxCount - minCount
+                                // Share the final required body with an unbounded loop. Jump
+                                // directly into it on first entry, bypassing the exit choice.
+                                let shared = unbounded <> 0L && minCount > 0L && guard
+                                let required = if shared then minCount - 1L else minCount
+                                let entryLen = if shared then 4L else 0L
+                                let loopLen = if compactLoop then 5L elif unbounded <> 0L then 3L else 0L
+                                let endPos = atomStart + required * bodyLen + entryLen
+                                             + optional * (5L + bodyLen + guardLen * 2L) + loopLen
+                                if optional < 0L || endPos >= bytecodeLimit then
+                                    compileFailed <- 1L
+                                elif endPos = atomStart then
+                                    bpos <- atomStart
+                                else
+                                    // Make room for the first copy's prefix, then use that
+                                    // copy as the template for any further iterations.
+                                    let prefixLen = if required > 0L then 0L else entryLen + 5L + guardLen
+                                    let template = atomStart + prefixLen + clearLen
+                                    if template <> atomStart then
+                                        let mutable j = atomLen
+                                        while j > 0L do
+                                            j <- j - 1L
+                                            store8i (regexpAddr + template + j) (load8i (regexpAddr + atomStart + j)) |> ignore
+                                    bpos <- atomStart
+                                    let mutable i = 0L
+                                    while i < required + optional do
+                                        if i >= required then
+                                            if shared then
+                                                store8i (regexpAddr + bpos) 61L |> ignore  // required BEGIN_ITERATION
+                                                store8i (regexpAddr + bpos + 1L) 4L |> ignore
+                                                store16i (regexpAddr + bpos + 2L) 9L |> ignore
+                                                bpos <- bpos + 4L
+                                            // Skipping this copy skips the remaining optional
+                                            // copies too, rather than retrying the same lengths.
+                                            store8i (regexpAddr + bpos) 8L |> ignore
+                                            store16i (regexpAddr + bpos + 1L) (if lazyRepeat then endPos - bpos else 5L) |> ignore
+                                            store16i (regexpAddr + bpos + 3L) (if lazyRepeat then 5L else endPos - bpos) |> ignore
+                                            bpos <- bpos + 5L
+                                            if guard then
+                                                store8i (regexpAddr + bpos) 60L |> ignore  // optional BEGIN_ITERATION
+                                                bpos <- bpos + 1L
+                                        if clear then
+                                            store8i (regexpAddr + bpos) 56L |> ignore
+                                            store16i (regexpAddr + bpos + 1L) (capturesBefore + 1L) |> ignore
+                                            store16i (regexpAddr + bpos + 3L) (groupCount - capturesBefore) |> ignore
+                                            bpos <- bpos + 5L
+                                        if i <> 0L then
+                                            let mutable j = 0L
+                                            while j < atomLen do
+                                                store8i (regexpAddr + bpos + j) (load8i (regexpAddr + template + j)) |> ignore
+                                                j <- j + 1L
+                                        bpos <- bpos + atomLen
+                                        if i >= required && guard then
+                                            store8i (regexpAddr + bpos) 64L |> ignore  // END_ITERATION
                                             bpos <- bpos + 1L
-                                    if clear then
-                                        store8i (regexpAddr + bpos) 56L |> ignore
-                                        store16i (regexpAddr + bpos + 1L) (capturesBefore + 1L) |> ignore
-                                        store16i (regexpAddr + bpos + 3L) (groupCount - capturesBefore) |> ignore
+                                        i <- i + 1L
+                                    if compactLoop then
+                                        // A consuming atom needs only a trailing SPLIT for +.
+                                        store8i (regexpAddr + bpos) 8L |> ignore
+                                        store16i (regexpAddr + bpos + 1L) (if lazyRepeat then 5L else -bodyLen) |> ignore
+                                        store16i (regexpAddr + bpos + 3L) (if lazyRepeat then -bodyLen else 5L) |> ignore
                                         bpos <- bpos + 5L
-                                    if i <> 0L then
-                                        let mutable j = 0L
-                                        while j < atomLen do
-                                            store8i (regexpAddr + bpos + j) (load8i (regexpAddr + template + j)) |> ignore
-                                            j <- j + 1L
-                                    bpos <- bpos + atomLen
-                                    if i >= required && guard then
-                                        store8i (regexpAddr + bpos) 64L |> ignore  // END_ITERATION
-                                        bpos <- bpos + 1L
-                                    i <- i + 1L
-                                if compactLoop then
-                                    // A consuming atom needs only a trailing SPLIT for +.
-                                    store8i (regexpAddr + bpos) 8L |> ignore
-                                    store16i (regexpAddr + bpos + 1L) (if lazyRepeat then 5L else -bodyLen) |> ignore
-                                    store16i (regexpAddr + bpos + 3L) (if lazyRepeat then -bodyLen else 5L) |> ignore
-                                    bpos <- bpos + 5L
-                                elif unbounded <> 0L then
-                                    store8i (regexpAddr + bpos) 4L |> ignore
-                                    store16i (regexpAddr + bpos + 1L) (atomStart + required * bodyLen + entryLen - bpos) |> ignore
-                                    bpos <- bpos + 3L
+                                    elif unbounded <> 0L then
+                                        store8i (regexpAddr + bpos) 4L |> ignore
+                                        store16i (regexpAddr + bpos + 1L) (atomStart + required * bodyLen + entryLen - bpos) |> ignore
+                                        bpos <- bpos + 3L
 
-                    if backwards <> 0L && allowQuantifier <> 0L then
-                        let mutable lo = atomStart
-                        let mutable hi = bpos - 1L
-                        while lo < hi do
-                            let tmp = load8i (regexpAddr + lo)
-                            store8i (regexpAddr + lo) (load8i (regexpAddr + hi)) |> ignore
-                            store8i (regexpAddr + hi) tmp |> ignore
-                            lo <- lo + 1L
-                            hi <- hi - 1L
+                        if backwards <> 0L && allowQuantifier <> 0L then
+                            let mutable lo = atomStart
+                            let mutable hi = bpos - 1L
+                            while lo < hi do
+                                let tmp = load8i (regexpAddr + lo)
+                                store8i (regexpAddr + lo) (load8i (regexpAddr + hi)) |> ignore
+                                store8i (regexpAddr + hi) tmp |> ignore
+                                lo <- lo + 1L
+                                hi <- hi - 1L
 
-            if compileFailed <> 0L || bpos < 16L || bpos >= bytecodeLimit then
-                // Fail closed with a valid regex object. CHR U+10FFFF cannot
-                // match this UTF-16-code-unit VM, but keeps callers safe.
-                bpos <- 16L
-                groupCount <- 0L
-                store8i (regexpAddr + bpos) (0L * 4L) |> ignore  // CHR
-                store8i (regexpAddr + bpos + 1L) 0xF4L |> ignore
-                store8i (regexpAddr + bpos + 2L) 0x8FL |> ignore
-                store8i (regexpAddr + bpos + 3L) 0xBFL |> ignore
-                store8i (regexpAddr + bpos + 4L) 0xBFL |> ignore
-                bpos <- bpos + 5L
-                store8i (regexpAddr + bpos) (7L * 4L) |> ignore  // MATCH
-                bpos <- bpos + 1L
-            else
-                // Emit MATCH instruction
-                store8i (regexpAddr + bpos) (7L * 4L) |> ignore  // MATCH
+                if compileFailed <> 0L || bpos < 16L || bpos >= bytecodeLimit then
+                    // Fail closed with a valid regex object. CHR U+10FFFF cannot
+                    // match this UTF-16-code-unit VM, but keeps callers safe.
+                    bpos <- 16L
+                    groupCount <- 0L
+                    store8i (regexpAddr + bpos) (0L * 4L) |> ignore  // CHR
+                    store8i (regexpAddr + bpos + 1L) 0xF4L |> ignore
+                    store8i (regexpAddr + bpos + 2L) 0x8FL |> ignore
+                    store8i (regexpAddr + bpos + 3L) 0xBFL |> ignore
+                    store8i (regexpAddr + bpos + 4L) 0xBFL |> ignore
+                    bpos <- bpos + 5L
+                    store8i (regexpAddr + bpos) (7L * 4L) |> ignore  // MATCH
+                    bpos <- bpos + 1L
+                else
+                    // Emit MATCH instruction
+                    store8i (regexpAddr + bpos) (7L * 4L) |> ignore  // MATCH
 
-                // Patch alternation GOTOs to point to MATCH (before incrementing bpos past it)
-                let mutable pi = 0L
-                while pi < fixupTop do
-                    let gotoAddr = int64 (load32int (fixupBase + pi * 4L))
-                    store16i (regexpAddr + gotoAddr + 1L) (bpos - gotoAddr) |> ignore
-                    pi <- pi + 1L
+                    // Patch alternation GOTOs to point to MATCH (before incrementing bpos past it)
+                    let mutable pi = 0L
+                    while pi < fixupTop do
+                        let gotoAddr = int64 (load32int (fixupBase + pi * 4L))
+                        store16i (regexpAddr + gotoAddr + 1L) (bpos - gotoAddr) |> ignore
+                        pi <- pi + 1L
 
-                bpos <- bpos + 1L
+                    bpos <- bpos + 1L
 
-            // Fill in header
-            let bcLen = bpos - 16L
-            if regexTraceEnabled then
-                if compileFailed <> 0L then
-                    let failedPtr = ptr<int64> regexTraceFailedCountAddr
-                    failedPtr *<- ((failedPtr |> deref) + 1L)
-                let maxLenNow = (ptr<int64> regexTraceMaxPatternLenAddr) |> deref
-                let maxHashNow = (ptr<int64> regexTraceMaxPatternHashAddr) |> deref
-                if patLen = maxLenNow && regexTraceHash = maxHashNow then
-                    (ptr<int64> regexTraceMaxBytecodeLenAddr) *<- bcLen
-            store8i regexpAddr 6L |> ignore            // tag = 6 (RegExp)
-            let storedFlags = flagBits
-            store8i (regexpAddr + 1L) storedFlags |> ignore // flags (+ regular-subset bit)
-            store8i (regexpAddr + 2L) (groupCount &&& 0xFFL) |> ignore  // numGroups lo
-            store8i (regexpAddr + 3L) (groupCount >>> 8) |> ignore      // numGroups hi
-            store32i (regexpAddr + 4L) 0 |> ignore     // lastIndex = 0
-            store32i (regexpAddr + 8L) (int32 bcLen) |> ignore   // bytecodeLen
-            store32i (regexpAddr + 12L) (int32 (toOffset patStr)) |> ignore  // sourceOffset (as compressed ptr)
-            // The expando slot after the bytecode: the RegExp's own properties
-            // (internal_prop_set), 0 until the first one is written.
-            let expandoSlot = (bpos + 7L) &&& ~~~7L
-            store64i (regexpAddr + expandoSlot) 0L |> ignore
+                // Fill in header
+                let bcLen = bpos - 16L
+                if regexTraceEnabled then
+                    if compileFailed <> 0L then
+                        let failedPtr = ptr<int64> regexTraceFailedCountAddr
+                        failedPtr *<- ((failedPtr |> deref) + 1L)
+                    let maxLenNow = (ptr<int64> regexTraceMaxPatternLenAddr) |> deref
+                    let maxHashNow = (ptr<int64> regexTraceMaxPatternHashAddr) |> deref
+                    if patLen = maxLenNow && regexTraceHash = maxHashNow then
+                        (ptr<int64> regexTraceMaxBytecodeLenAddr) *<- bcLen
+                store8i regexpAddr 6L |> ignore            // tag = 6 (RegExp)
+                let storedFlags = flagBits
+                store8i (regexpAddr + 1L) storedFlags |> ignore // flags (+ regular-subset bit)
+                store8i (regexpAddr + 2L) (groupCount &&& 0xFFL) |> ignore  // numGroups lo
+                store8i (regexpAddr + 3L) (groupCount >>> 8) |> ignore      // numGroups hi
+                store32i (regexpAddr + 4L) 0 |> ignore     // lastIndex = 0
+                store32i (regexpAddr + 8L) (int32 bcLen) |> ignore   // bytecodeLen
+                store32i (regexpAddr + 12L) (int32 (toOffset patStr)) |> ignore  // sourceOffset (as compressed ptr)
+                // The expando slot after the bytecode: the RegExp's own properties
+                // (internal_prop_set), 0 until the first one is written.
+                let expandoSlot = (bpos + 7L) &&& ~~~7L
+                store64i (regexpAddr + expandoSlot) 0L |> ignore
 
-            if compileFailed = 2L then
-                // Null signals invalid syntax to the runtime. Do not publish the
-                // incomplete bytecode or invoke JS while building the object.
-                Val 2
-            else
-                allocPtrSet (regexpAddr + expandoSlot + 8L) |> ignore
-                toOffset regexpAddr
+                if compileFailed = 2L then
+                    // Null signals invalid syntax to the runtime. Do not publish the
+                    // incomplete bytecode or invoke JS while building the object.
+                    Val 2
+                else
+                    allocPtrSet (regexpAddr + expandoSlot + 8L) |> ignore
+                    if compileFailed = 0L && patLen <= regexBcCacheMaxPatLen && bcLen <= regexBcCacheMaxBcLen then
+                        let startSlot = regexTraceHash &&& regexBcCacheMask
+                        let mutable writeAddr = 0L
+                        let mutable probe = 0L
+                        while probe < 4L && writeAddr = 0L do
+                            let slot = (startSlot + probe) &&& regexBcCacheMask
+                            let candidate = regexBcCacheAddr + slot * regexBcCacheEntrySize
+                            if load64i candidate = 0L then
+                                writeAddr <- candidate
+                            probe <- probe + 1L
+                        if writeAddr = 0L then
+                            writeAddr <- regexBcCacheAddr + startSlot * regexBcCacheEntrySize
+                        store64i writeAddr 0L |> ignore
+                        let livePatStr = Str.open_ patternOff
+                        let mutable ci = 0L
+                        while ci < patLen do
+                            store16i (writeAddr + regexBcCachePatOffset + ci * 2L) (Str.get livePatStr ci) |> ignore
+                            ci <- ci + 1L
+                        let bcDst = writeAddr + regexBcCacheBcOffset
+                        let mutable bi = 0L
+                        while bi + 8L <= bcLen do
+                            store64i (bcDst + bi) (load64i (regexpAddr + 16L + bi)) |> ignore
+                            bi <- bi + 8L
+                        while bi < bcLen do
+                            store8i (bcDst + bi) (load8i (regexpAddr + 16L + bi)) |> ignore
+                            bi <- bi + 1L
+                        store64i (writeAddr + 8L) flagBits |> ignore
+                        store64i (writeAddr + 16L) patLen |> ignore
+                        store64i (writeAddr + 24L) bcLen |> ignore
+                        store64i (writeAddr + 32L) groupCount |> ignore
+                        store64i writeAddr regexTraceHash |> ignore
+                    toOffset regexpAddr
         @>
         let regexStepLimit =
             match System.Environment.GetEnvironmentVariable("JS_REGEX_STEP_LIMIT") with

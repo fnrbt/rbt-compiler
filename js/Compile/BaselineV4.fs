@@ -737,6 +737,7 @@ let private allocPtrDisp = int32 (Js.Runtime.Context.ContextOffsets.AllocPtr - i
 let private allocEndDisp = int32 (Js.Runtime.Context.ContextOffsets.AllocEnd - int64 contextSize)
 let private youngFromBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.YoungFromBase - int64 contextSize)
 let private youngSizeDisp = int32 (Js.Runtime.Context.ContextOffsets.YoungSize - int64 contextSize)
+let private oldGenEndDisp = int32 (Js.Runtime.Context.ContextOffsets.OldGenEnd - int64 contextSize)
 let private exceptionValueDisp = int32 (Js.Runtime.Context.ContextOffsets.ExceptionValue - int64 contextSize)
 let private entryRBPDisp = int32 (Js.Runtime.Context.ContextOffsets.EntryRBP - int64 contextSize)
 let private exceptionHandlerChainDisp = int32 (Js.Runtime.Context.ContextOffsets.ExceptionHandlerChain - int64 contextSize)
@@ -1891,6 +1892,11 @@ let private allocDynamicReadICSlot () : int64 =
     addr
 
 let private allocDynamicWriteICSlot () : int64 =
+    let addr = int64 (Js.Compile.IcSlots.allocICSlot())
+    allNamedICSlots.Add addr
+    addr
+
+let private allocCallICSlot () : int64 =
     let addr = int64 (Js.Compile.IcSlots.allocICSlot())
     allNamedICSlots.Add addr
     addr
@@ -5661,32 +5667,151 @@ let private compileArrayFromStackWord (jit: JitCompiler) =
     writePerfMappedBuffer jit "b4_compileArrayFromStackWord" buf
 
 let private compileCallFromStackWord (jit: JitCompiler) hasReceiver =
-    // Input: R8 = actual JS argument count.
+    // Input: R8 = actual JS argument count, R2 = callICSlotAddr.
     let buf = B4Asm.Word(true)
+    buf.AdjustSp(-16)
+    buf.Asm.Emit(buf.Masm.Store(W64, Mem.at Reg.FP -8, Reg.R15))
     buf.Mov(Reg.R7, Reg.R8)
     let fixedSlots = if hasReceiver then 2 else 1
     emitValueStackDepthCheckCountedSlots buf fixedSlots Reg.R7
 
     // Keep the whole [fn, (this), args...] range published until the callee
-    // returns. The adapter copies directly from its end into the incoming
-    // JS argument area; even a collecting lazy entry sees the normal frame.
+    // returns. The fast path and slow-path adapter copy directly from its end
+    // into the incoming JS argument area; even a collecting lazy entry sees
+    // the normal frame.
     emitPushValueStackRootFrame buf 0
     buf.Mov(Reg.R9, evalSp)          // end of source arguments
     buf.Mov(Reg.R0, Reg.R7)
     buf.Shl(Reg.R0, 3)
     buf.SubR(evalSp, Reg.R0)
     buf.Sub(evalSp, (fixedSlots * 8)) // result replaces the callee
-    buf.Load(Reg.R10, evalSp, 0)     // fn
+    buf.Asm.Emit(buf.Masm.Store(W64, Mem.at Reg.FP -16, evalSp))
+    buf.Load32(Reg.R10, evalSp, 0)   // fn (32-bit compressed ref)
     if hasReceiver then buf.Load(Reg.R1, evalSp, 8)
     else buf.MovImm(Reg.R1, int64 ((uint64 Js.Value.Tagged.jsUndefined)))
     buf.Store(heapBase, allocPtrDisp, allocPtr)
-    let pad = buf.CallPadFor 1
-    buf.AdjustSp(-pad)
-    buf.Push [evalSp]
+
+    // Fast monomorphic Call-Site IC + direct JS-closure dispatch.
+    // Preserves R7 (count), R9 (srcEnd), R1 (this), R2 (icSlotAddr) until fast dispatch;
+    // bails to rootedStackCallEntry for non-callables, Proxies, or invalid targets.
+    let slowPatches = ResizeArray<Site>()
+    slowPatches.Add(buf.Branch(C.testINZ Reg.R10 7))
+    slowPatches.Add(buf.Branch(C.isZero Reg.R10))
+    buf.Mov(Reg.R6, Reg.R10)
+    buf.AddR(Reg.R6, heapBase)
+    buf.Load(Reg.R11, heapBase, oldGenEndDisp)
+    slowPatches.Add(buf.Branch(C.cmpR LtU Reg.R6 heapBase))
+    buf.Lea(Reg.R0, Reg.R6, 8)
+    slowPatches.Add(buf.Branch(C.cmpR GtU Reg.R0 Reg.R11))
+    buf.Load8(Reg.R0, Reg.R6, 0)
+    let notFwd = buf.Branch(C.cmpI Ne Reg.R0 7)
+    buf.Load32(Reg.R10, Reg.R6, 4)
+    slowPatches.Add(buf.Branch(C.isZero Reg.R10))
+    buf.Mov(Reg.R6, Reg.R10)
+    buf.AddR(Reg.R6, heapBase)
+    slowPatches.Add(buf.Branch(C.cmpR LtU Reg.R6 heapBase))
+    buf.Lea(Reg.R0, Reg.R6, 8)
+    slowPatches.Add(buf.Branch(C.cmpR GtU Reg.R0 Reg.R11))
+    buf.Load8(Reg.R0, Reg.R6, 0)
+    buf.PatchHere(notFwd)
+    slowPatches.Add(buf.Branch(C.cmpI Ne Reg.R0 3)) // require HeapTag.Function (excludes Proxy/non-callable)
+
+    buf.Load32(Reg.R8, Reg.R6, 4)    // funcIdxSmi
+    buf.Mov(Reg.R0, Reg.R8)
+    buf.And(Reg.R0, 7)
+    slowPatches.Add(buf.Branch(C.cmpI Ne Reg.R0 1))
+
+    // Check per-site Call IC: [icSlot + 8] = cachedFuncIdxSmi, [icSlot + 16] = cachedEnvFlag.
+    buf.Load(Reg.R11, Reg.R2, 8)
+    let icMiss = buf.Branch(C.cmpR Ne Reg.R8 Reg.R11)
+    buf.Load32(Reg.R15, Reg.R2, 16)
+    buf.Mov(Reg.R11, Reg.R8)
+    buf.And(Reg.R11, -8)
+    buf.MovImm(Reg.R6, int64 (uint64 (Js.Runtime.FuncTable.baseAddress())))
+    buf.LoadX(W64, false, Reg.R6, Reg.R6, Reg.R11, 1, 0)
+    slowPatches.Add(buf.Branch(C.cmpI LeU Reg.R6 4096))
+    let jmpHaveCode = buf.Jump()
+
+    // IC miss: decode closure envFlag, look up FuncTable, then populate IC slot.
+    buf.PatchHere(icMiss)
+    buf.MovImm(Reg.R15, 1L)
+    let decodedPatches = ResizeArray<Site>()
+    let decodeMeta (disp: int) =
+        buf.Load32s(Reg.R0, Reg.R6, disp)
+        buf.Mov(Reg.R11, Reg.R0)
+        buf.And(Reg.R11, 7)
+        let notSmi = buf.Branch(C.cmpI Ne Reg.R11 1)
+        let nonNeg = buf.Branch(C.cmpI Ge Reg.R0 0)
+        buf.Sub(Reg.R0, 1)
+        buf.Sar(Reg.R0, 3)
+        buf.Neg(W64, Reg.R0)
+        buf.Sub(Reg.R0, 1)
+        buf.And(Reg.R0, 1)
+        buf.Mov(Reg.R15, Reg.R0)
+        decodedPatches.Add(buf.Jump())
+        buf.PatchAllHere([notSmi; nonNeg])
+    buf.Load32(Reg.R0, Reg.R6, 0)
+    buf.Mov(Reg.R11, Reg.R0)
+    buf.Shr(Reg.R11, 8)
+    buf.And(Reg.R11, 0xFF)
+    let noCallMeta = buf.Branch(C.cmpI Ne Reg.R11 0x43)
+    buf.Shr(Reg.R0, 16)
+    let tooSmall = buf.Branch(C.cmpI LtU Reg.R0 4)
+    decodeMeta 16
+    buf.PatchAllHere([noCallMeta; tooSmall])
+    decodeMeta 8
+    buf.PatchAllHere(decodedPatches)
+    buf.Mov(Reg.R11, Reg.R8)
+    buf.And(Reg.R11, -8)
+    buf.MovImm(Reg.R6, int64 (uint64 (Js.Runtime.FuncTable.baseAddress())))
+    buf.LoadX(W64, false, Reg.R6, Reg.R6, Reg.R11, 1, 0)
+    slowPatches.Add(buf.Branch(C.cmpI LeU Reg.R6 4096))
+    buf.Store32(Reg.R2, 16, Reg.R15)
+    buf.Store(Reg.R2, 8, Reg.R8)
+
+    // Fast JsCall dispatch: [SP] this, [SP+8] argCount, [SP+16] [closure], args...
+    buf.PatchHere(jmpHaveCode)
+    buf.Mov(Reg.R0, Reg.R7)
+    buf.AddR(Reg.R0, Reg.R15)
+    buf.Add(Reg.R0, 2)
+    buf.Shl(Reg.R0, 3)
+    buf.Add(Reg.R0, 15)
+    buf.And(Reg.R0, -16)
+    buf.Alu(Sub, W64, Reg.SP, Reg.SP, Rg Reg.R0)
+    buf.Store(Reg.SP, 0, Reg.R1)
+    buf.Mov(Reg.R0, Reg.R7)
+    buf.AddR(Reg.R0, Reg.R15)
+    buf.Store(Reg.SP, 8, Reg.R0)
+    buf.Lea(Reg.R8, Reg.SP, 16)
+    let noEnv = buf.Branch(C.isZero Reg.R15)
+    buf.Store(Reg.R8, 0, Reg.R10)
+    buf.Add(Reg.R8, 8)
+    buf.PatchHere(noEnv)
+    buf.Mov(Reg.R10, Reg.R7)
+    let copyLoop = buf.Position
+    let copyDone = buf.Branch(C.isZero Reg.R10)
+    buf.Sub(Reg.R10, 1)
+    buf.Sub(Reg.R9, 8)
+    buf.Load32s(Reg.R0, Reg.R9, 0)
+    buf.StoreX(W64, Reg.R8, Reg.R10, 8, 0, Reg.R0)
+    buf.JumpTo(copyLoop)
+    buf.PatchHere(copyDone)
+    buf.CallReg(Reg.R6)
+    buf.Mov32(Reg.R0, Reg.R0)
+    buf.Asm.Emit(buf.Masm.Lea(Reg.R11, Mem.at Reg.FP -(16 + rootDescriptorBytes)))
+    buf.Mov(Reg.SP, Reg.R11)
+    let jmpDone = buf.Jump()
+
+    // Slow fallback: non-callables, Proxies, invalid targets.
+    buf.PatchAllHere(slowPatches)
+    buf.Load(Reg.R10, evalSp, 0)
     emitRawCall buf rootedStackCallEntry
-    buf.Pop [evalSp]
-    buf.AdjustSp(pad)
+
+    buf.PatchHere(jmpDone)
     emitPopRootDescriptor buf
+    buf.Asm.Emit(buf.Masm.Load(W64, false, evalSp, Mem.at Reg.FP -16))
+    buf.Asm.Emit(buf.Masm.Load(W64, false, Reg.R15, Mem.at Reg.FP -8))
+    buf.AdjustSp(16)
     buf.Load(allocPtr, heapBase, allocPtrDisp)
     buf.Store(evalSp, 0, Reg.R0)
     buf.Add(evalSp, 8)
@@ -7743,7 +7868,7 @@ let private emitCreateArrayFromStackInline emitter count =
     emitter.Buffer.MovImm32(Reg.R8, (uint32 count))
     emitThreadedCallNoLiveCache emitter (getArrayFromStackWord emitter.Jit)
 
-let private emitCountedCallInline emitter count fixedSlots word =
+let private emitCountedCallInlineCore emitter count fixedSlots word (icSlotAddrOpt: int64 option) =
     if count > maxCallArgumentCount then
         // The target, receiver, and all argument expressions have already run.
         // Do not truncate the count, allocate a malformed array, or enter the callee.
@@ -7752,17 +7877,18 @@ let private emitCountedCallInline emitter count fixedSlots word =
         emitNullaryBuiltinInline emitter "js_throw_range_error"
     else
         emitThreadedCallWithValueStackEffect emitter word (-((count + fixedSlots - 1) * 8)) (fun () ->
-            emitter.Buffer.MovImm32(Reg.R8, (uint32 count)))
+            emitter.Buffer.MovImm32(Reg.R8, (uint32 count))
+            match icSlotAddrOpt with
+            | Some addr -> emitter.Buffer.MovImm(Reg.R2, int64 (uint64 addr))
+            | None -> ())
 
 let private emitCallFromStackInline emitter count =
-    emitCountedCallInline emitter count 2 (getCallFromStackWord emitter.Jit)
+    emitCountedCallInlineCore emitter count 2 (getCallFromStackWord emitter.Jit) (Some (allocCallICSlot()))
 
 let private emitCallNoThisFromStackInline emitter count kind =
-    let word =
-        match kind with
-        | Construct -> getConstructNoThisFromStackWord emitter.Jit
-        | _ -> getCallNoThisFromStackWord emitter.Jit
-    emitCountedCallInline emitter count 1 word
+    match kind with
+    | Construct -> emitCountedCallInlineCore emitter count 1 (getConstructNoThisFromStackWord emitter.Jit) None
+    | _ -> emitCountedCallInlineCore emitter count 1 (getCallNoThisFromStackWord emitter.Jit) (Some (allocCallICSlot()))
 
 let private emitObjectLiteralStaticInline emitter descriptorAddr =
     emitFlushStackCache emitter

@@ -359,55 +359,76 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and templateReplacement (replacement: JsHeap.Value) (matchArr: JsHeap.Value) (str: JsHeap.Value) (matchPos: int64) =
             let template = stringOf replacement
-            let templateLen = JsHeap.stringLength template
-            let fullMatch = JsHeap.arrayGetIndex matchArr 0L
-            let matchLen = JsHeap.stringLength fullMatch
-            let strLen = JsHeap.stringLength str
-            let mutable out = emptyString()
-            let mutable i = 0L
-            while i < templateLen do
-                let code = JsHeap.stringCharCodeAt template i
-                if code = 36L && i + 1L < templateLen then
-                    let next = JsHeap.stringCharCodeAt template (i + 1L)
-                    if next = 36L then
-                        out <- JsHeap.concat out (JsHeap.stringLiteral "$")
-                        i <- i + 2L
-                    elif next = 38L then
-                        out <- JsHeap.concat out fullMatch
-                        i <- i + 2L
-                    elif next = 96L then
-                        out <- JsHeap.concat out (sliceByLength str 0L matchPos)
-                        i <- i + 2L
-                    elif next = 39L then
-                        let afterStart = matchPos + matchLen
-                        out <- JsHeap.concat out (sliceByLength str afterStart (strLen - afterStart))
-                        i <- i + 2L
-                    elif next = 60L && JsHeap.kind (JsHeap.get matchArr (JsHeap.nameLiteral "groups")) = JsHeap.ValueKind.object
-                         && findFrom template (JsHeap.stringLiteral ">") (i + 2L) >= 0L then
-                        // $<name>: the named group's capture ("" when it did not participate).
-                        let close = findFrom template (JsHeap.stringLiteral ">") (i + 2L)
-                        let name = sliceByLength template (i + 2L) (close - i - 2L)
-                        let capture = JsHeap.getByValue (JsHeap.get matchArr (JsHeap.nameLiteral "groups")) name
-                        if usable capture then
-                            out <- JsHeap.concat out (stringOf capture)
-                        i <- close + 1L
-                    elif next >= 49L && next <= 57L then
-                        let captureIndex = next - 48L
-                        if captureIndex < JsHeap.arrayLength matchArr then
-                            let capture = JsHeap.arrayGetIndex matchArr captureIndex
+            if findFrom template (JsHeap.stringLiteral "$") 0L < 0L then
+                template
+            else
+                let templateLen = JsHeap.stringLength template
+                let fullMatch = JsHeap.arrayGetIndex matchArr 0L
+                let matchLen = JsHeap.stringLength fullMatch
+                let strLen = JsHeap.stringLength str
+                let parts = JsHeap.newArray 0L
+                let mutable literalStart = 0L
+                let mutable i = 0L
+                while i < templateLen do
+                    let code = JsHeap.stringCharCodeAt template i
+                    if code = 36L && i + 1L < templateLen then
+                        let next = JsHeap.stringCharCodeAt template (i + 1L)
+                        if next = 36L then
+                            if i > literalStart then
+                                JsHeap.arrayPush parts (sliceByLength template literalStart (i - literalStart)) |> ignore
+                            JsHeap.arrayPush parts (JsHeap.stringLiteral "$") |> ignore
+                            i <- i + 2L
+                            literalStart <- i
+                        elif next = 38L then
+                            if i > literalStart then
+                                JsHeap.arrayPush parts (sliceByLength template literalStart (i - literalStart)) |> ignore
+                            JsHeap.arrayPush parts fullMatch |> ignore
+                            i <- i + 2L
+                            literalStart <- i
+                        elif next = 96L then
+                            if i > literalStart then
+                                JsHeap.arrayPush parts (sliceByLength template literalStart (i - literalStart)) |> ignore
+                            JsHeap.arrayPush parts (sliceByLength str 0L matchPos) |> ignore
+                            i <- i + 2L
+                            literalStart <- i
+                        elif next = 39L then
+                            if i > literalStart then
+                                JsHeap.arrayPush parts (sliceByLength template literalStart (i - literalStart)) |> ignore
+                            let afterStart = matchPos + matchLen
+                            JsHeap.arrayPush parts (sliceByLength str afterStart (strLen - afterStart)) |> ignore
+                            i <- i + 2L
+                            literalStart <- i
+                        elif next = 60L && JsHeap.kind (JsHeap.get matchArr (JsHeap.nameLiteral "groups")) = JsHeap.ValueKind.object
+                             && findFrom template (JsHeap.stringLiteral ">") (i + 2L) >= 0L then
+                            if i > literalStart then
+                                JsHeap.arrayPush parts (sliceByLength template literalStart (i - literalStart)) |> ignore
+                            // $<name>: the named group's capture ("" when it did not participate).
+                            let close = findFrom template (JsHeap.stringLiteral ">") (i + 2L)
+                            let name = sliceByLength template (i + 2L) (close - i - 2L)
+                            let capture = JsHeap.getByValue (JsHeap.get matchArr (JsHeap.nameLiteral "groups")) name
                             if usable capture then
-                                out <- JsHeap.concat out capture
+                                JsHeap.arrayPush parts (stringOf capture) |> ignore
+                            i <- close + 1L
+                            literalStart <- i
+                        elif next >= 49L && next <= 57L then
+                            let captureIndex = next - 48L
+                            if captureIndex < JsHeap.arrayLength matchArr then
+                                if i > literalStart then
+                                    JsHeap.arrayPush parts (sliceByLength template literalStart (i - literalStart)) |> ignore
+                                let capture = JsHeap.arrayGetIndex matchArr captureIndex
+                                if usable capture then
+                                    JsHeap.arrayPush parts capture |> ignore
+                                i <- i + 2L
+                                literalStart <- i
+                            else
+                                i <- i + 2L
                         else
-                            out <- JsHeap.concat out (JsHeap.stringLiteral "$")
-                            out <- JsHeap.concat out (JsHeap.stringFromCodeUnit next)
-                        i <- i + 2L
+                            i <- i + 1L
                     else
-                        out <- JsHeap.concat out (JsHeap.stringLiteral "$")
                         i <- i + 1L
-                else
-                    out <- JsHeap.concat out (JsHeap.stringFromCodeUnit code)
-                    i <- i + 1L
-            out
+                if templateLen > literalStart then
+                    JsHeap.arrayPush parts (sliceByLength template literalStart (templateLen - literalStart)) |> ignore
+                joinParts parts
 
         and replacementText (replacement: JsHeap.Value) (matchArr: JsHeap.Value) (str: JsHeap.Value) (matchPos: int64) =
             if isCallable replacement then

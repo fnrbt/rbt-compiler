@@ -610,12 +610,12 @@ let objectQuotation : Expr<JsHeap.Value> =
                     else
                         let requested = Float.toInt bits
                         if requested > 10L then 10L else requested
-                let mutable gap = JsHeap.stringLiteral ""
-                let mutable i = 0L
-                while i < count do
-                    gap <- JsHeap.concat gap (JsHeap.stringLiteral " ")
-                    i <- i + 1L
-                gap
+                if count <= 0L then
+                    JsHeap.stringLiteral ""
+                elif count >= 10L then
+                    JsHeap.stringLiteral "          "
+                else
+                    JsHeap.stringSlice (JsHeap.stringLiteral "          ") 0L count
             elif kind = JsHeap.ValueKind.string then
                 if JsHeap.stringLength space > 10L then JsHeap.stringSlice space 0L 10L else space
             else
