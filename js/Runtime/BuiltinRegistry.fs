@@ -9006,7 +9006,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if which = 0L then int32 (load64i(ctx + pristineIteratorFnOffset))
                                 else int32 (load64i(ctx + pristineIteratorNextOffset))
                             if (int32 holder &&& 7) = 0 && int32 holder <> 0 && expected <> 0 then
-                                let absHolder = toAbsolute holder
+                                let mutable absHolder = toAbsolute holder
+                                while load8i absHolder = 7L do
+                                    absHolder <- toAbsolute (load32i(absHolder + 4L))
                                 if load8i absHolder = 2L then
                                     let cell = pristineCacheAddr + which * 16L
                                     let shapeId = int64 (load32i(absHolder + 4L))
@@ -9182,27 +9184,38 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let assignCacheAddr = objectAssignPlainCacheAddr
         let assignProtoNameHash = hashPropertyName "__proto__"
         let dynMapFlagsOffset = Js.QuoteLang.TypedPtr.Offsets.DynMapFlags
+        let dynMapTagAssign = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
+        let dataDescriptorShapeId2 = int64 Js.Object.Shape.registry.DataDescriptorShape.Id
+        let accessorDescriptorShapeId2 = int64 Js.Object.Shape.registry.AccessorDescriptorShape.Id
         define "obj_assign_target_plain" <@ fun (target: Val) ->
-            // mode 0: no accessor; 2: no accessor but __proto__.
+            // mode 0: extensible, no accessor, no non-writable; 2: Object.prototype (no accessor/non-writable except __proto__).
             let shapeIsPlain (shapeId: int64) (mode: int64) =
                 let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                 let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
-                let propCount = int64 (Shape.propCountPtr (Shape.header descAddr) |> deref)
-                let mutable blk = descAddr
-                let mutable bj = 0L
-                let mutable pi = 0L
-                let mutable ok = 1L
-                while pi < propCount && ok = 1L do
-                    if bj >= maxPB2 then
-                        blk <- load64i(blk + shapeHeaderSize2 + maxPB2 * propDescSize2)
-                        bj <- 0L
-                    let pd = blk + shapeHeaderSize2 + bj * propDescSize2
-                    let rawSlot = int64 (load32i(pd + descSlotIndexOffset2))
-                    if ((rawSlot >>> 16) &&& 0x18L) <> 0L then
-                        if mode <> 2L || load64i(pd + descNameHashOffset2) <> assignProtoNameHash then ok <- 0L
-                    bj <- bj + 1L
-                    pi <- pi + 1L
-                ok
+                let sFlags = int64 (Shape.flagsPtr (Shape.header descAddr) |> deref)
+                let flagsOk =
+                    if mode = 0L then (sFlags &&& 0x306L) = 0L
+                    else (sFlags &&& 2L) = 0L
+                if flagsOk then
+                    let propCount = int64 (Shape.propCountPtr (Shape.header descAddr) |> deref)
+                    let mutable blk = descAddr
+                    let mutable bj = 0L
+                    let mutable pi = 0L
+                    let mutable ok = 1L
+                    while pi < propCount && ok = 1L do
+                        if bj >= maxPB2 then
+                            blk <- load64i(blk + shapeHeaderSize2 + maxPB2 * propDescSize2)
+                            bj <- 0L
+                        let pd = blk + shapeHeaderSize2 + bj * propDescSize2
+                        let rawFlags = (int64 (load32i(pd + descSlotIndexOffset2)) >>> 16) &&& 0xFFL
+                        let isAccessor = (rawFlags &&& 0x18L) <> 0L
+                        let isReadOnly = (rawFlags &&& 0x80L) <> 0L && (rawFlags &&& 1L) = 0L
+                        if isAccessor || isReadOnly then
+                            if mode <> 2L || load64i(pd + descNameHashOffset2) <> assignProtoNameHash then ok <- 0L
+                        bj <- bj + 1L
+                        pi <- pi + 1L
+                    ok
+                else 0L
             let mutable result = 0L
             if (int32 target &&& 7) = 0 && int32 target <> 0 then
                 let mutable absT = toAbsolute target
@@ -9211,37 +9224,42 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let ctx = contextBase()
                 let objectProto = Val (int32 (load64i(ctx + objectProtoOffset2)))
                 if ((int64 (load32i absT)) &&& 0xFFFFL) = 0x4202L
-                   && (int32 objectProto &&& 7) = 0 && int32 objectProto <> 0 && load8i (toAbsolute objectProto) = 2L then
-                    let absOP = toAbsolute objectProto
-                    let tHdr = JsObject.header absT
-                    let opHdr = JsObject.header absOP
-                    let opMap = int64 ((JsObject.dynMapSlot opHdr .*-> fun s -> s.Value) |> deref)
-                    let tMap = int64 ((JsObject.dynMapSlot tHdr .*-> fun s -> s.Value) |> deref)
-                    let tMapPlain =
-                        if tMap = 0L then 1L
-                        elif (tMap &&& 7L) <> 0L then 0L
-                        elif load32i (tMap + heapBase() + dynMapFlagsOffset) = Val 0 then 1L
-                        else 0L
-                    if opMap = 0L && tMapPlain = 1L then
-                        let tShape = int64 (load32i(absT + 4L))
-                        let opShape = int64 (load32i(absOP + 4L))
-                        let mutable ok = 1L
-                        if load64i assignCacheAddr <> tShape then
-                            if shapeIsPlain tShape 0L = 1L then store64i assignCacheAddr tShape |> ignore
-                            else ok <- 0L
-                        if ok = 1L && load64i (assignCacheAddr + 16L) <> opShape then
-                            if shapeIsPlain opShape 2L = 1L then store64i (assignCacheAddr + 16L) opShape |> ignore
-                            else ok <- 0L
-                        if ok = 1L then
-                            // The target's prototype: slot 0 when its shape has a prototype slot.
-                            let shapeTableBase = load64i(ctx + shapeTableOffset2)
-                            let tFlags = int64 (Shape.flagsPtr (Shape.header (shapeTableBase + (tShape >>> 8) * shapeDescSize2)) |> deref)
-                            let tProps = int64 (JsObject.propsRef tHdr)
-                            let tProto =
-                                if (tFlags &&& 1L) <> 0L && tProps <> 0L && (tProps &&& 7L) = 0L then
-                                    ((JsObject.slotPtr tHdr 0L) .*-> fun s -> s.Value) |> deref
-                                else 0
-                            if tProto = 0 || tProto = int32 objectProto then result <- 1L
+                   && load32int (absT + 16L) = 0
+                   && (int32 objectProto &&& 7) = 0 && int32 objectProto <> 0 then
+                    let mutable absOP = toAbsolute objectProto
+                    while load8i absOP = 7L do
+                        absOP <- toAbsolute (load32i(absOP + 4L))
+                    if load8i absOP = 2L then
+                        let tHdr = JsObject.header absT
+                        let opHdr = JsObject.header absOP
+                        let opMap = int64 ((JsObject.dynMapSlot opHdr .*-> fun s -> s.Value) |> deref)
+                        let tMap = int64 ((JsObject.dynMapSlot tHdr .*-> fun s -> s.Value) |> deref)
+                        let tMapPlain =
+                            if tMap = 0L then 1L
+                            elif (tMap &&& 7L) <> 0L then 0L
+                            elif load8i (tMap + heapBase()) = dynMapTagAssign
+                                 && load32i (tMap + heapBase() + dynMapFlagsOffset) = Val 0 then 1L
+                            else 0L
+                        if opMap = 0L && tMapPlain = 1L then
+                            let tShape = int64 (load32i(absT + 4L))
+                            let opShape = int64 (load32i(absOP + 4L))
+                            let mutable ok = 1L
+                            if load64i assignCacheAddr <> tShape then
+                                if shapeIsPlain tShape 0L = 1L then store64i assignCacheAddr tShape |> ignore
+                                else ok <- 0L
+                            if ok = 1L && load64i (assignCacheAddr + 16L) <> opShape then
+                                if shapeIsPlain opShape 2L = 1L then store64i (assignCacheAddr + 16L) opShape |> ignore
+                                else ok <- 0L
+                            if ok = 1L then
+                                // The target's prototype: slot 0 when its shape has a prototype slot.
+                                let shapeTableBase = load64i(ctx + shapeTableOffset2)
+                                let tFlags = int64 (Shape.flagsPtr (Shape.header (shapeTableBase + (tShape >>> 8) * shapeDescSize2)) |> deref)
+                                let tProps = int64 (JsObject.propsRef tHdr)
+                                let tProto =
+                                    if (tFlags &&& 1L) <> 0L && tProps <> 0L && (tProps &&& 7L) = 0L then
+                                        ((JsObject.slotPtr tHdr 0L) .*-> fun s -> s.Value) |> deref
+                                    else 0
+                                if tProto = 0 || tProto = int32 objectProto then result <- 1L
             result
         @>
 
@@ -9251,40 +9269,44 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable absS = toAbsolute source
                 while load8i absS = 7L do
                     absS <- toAbsolute (load32i(absS + 4L))
-                if ((int64 (load32i absS)) &&& 0xFFFFL) = 0x4202L then
+                if ((int64 (load32i absS)) &&& 0xFFFFL) = 0x4202L && load32int (absS + 16L) = 0 then
                     let sHdr = JsObject.header absS
                     let sMap = int64 ((JsObject.dynMapSlot sHdr .*-> fun s -> s.Value) |> deref)
                     if sMap = 0L then
                         let sShape = int64 (load32i(absS + 4L))
                         if load64i (assignCacheAddr + 8L) = sShape then result <- 1L
-                        else
-                            // No accessor and no "@@" name among the shape's properties.
+                        elif sShape <> dataDescriptorShapeId2 && sShape <> accessorDescriptorShapeId2 then
+                            // Not a Proxy, no accessor, no "__proto__", and no "@@" name among the shape's properties.
                             let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
                             let descAddr = shapeTableBase + (sShape >>> 8) * shapeDescSize2
-                            let propCount = int64 (Shape.propCountPtr (Shape.header descAddr) |> deref)
-                            let mutable blk = descAddr
-                            let mutable bj = 0L
-                            let mutable pi = 0L
-                            let mutable ok = 1L
-                            while pi < propCount && ok = 1L do
-                                if bj >= maxPB2 then
-                                    blk <- load64i(blk + shapeHeaderSize2 + maxPB2 * propDescSize2)
-                                    bj <- 0L
-                                let pd = blk + shapeHeaderSize2 + bj * propDescSize2
-                                let rawSlot = int64 (load32i(pd + descSlotIndexOffset2))
-                                if ((rawSlot >>> 16) &&& 0x18L) <> 0L then ok <- 0L
-                                else
-                                    let nameStr = load32i(pd + descNameStrOffset2)
-                                    if int32 nameStr = 0 || (int32 nameStr &&& 7) <> 0 then ok <- 0L
+                            let sFlags = int64 (Shape.flagsPtr (Shape.header descAddr) |> deref)
+                            if (sFlags &&& 2L) = 0L then
+                                let propCount = int64 (Shape.propCountPtr (Shape.header descAddr) |> deref)
+                                let mutable blk = descAddr
+                                let mutable bj = 0L
+                                let mutable pi = 0L
+                                let mutable ok = 1L
+                                while pi < propCount && ok = 1L do
+                                    if bj >= maxPB2 then
+                                        blk <- load64i(blk + shapeHeaderSize2 + maxPB2 * propDescSize2)
+                                        bj <- 0L
+                                    let pd = blk + shapeHeaderSize2 + bj * propDescSize2
+                                    let rawSlot = int64 (load32i(pd + descSlotIndexOffset2))
+                                    if ((rawSlot >>> 16) &&& 0x18L) <> 0L || load64i(pd + descNameHashOffset2) = assignProtoNameHash then ok <- 0L
                                     else
-                                        let name = toAbsolute nameStr
-                                        if load8i name <> 1L then ok <- 0L
-                                        elif Str.length name >= 2L && Str.get name 0L = 0x40L && Str.get name 1L = 0x40L then ok <- 0L
-                                bj <- bj + 1L
-                                pi <- pi + 1L
-                            if ok = 1L then
-                                store64i (assignCacheAddr + 8L) sShape |> ignore
-                                result <- 1L
+                                        let nameStr = load32i(pd + descNameStrOffset2)
+                                        if int32 nameStr = 0 || (int32 nameStr &&& 7) <> 0 then ok <- 0L
+                                        else
+                                            let mutable name = toAbsolute nameStr
+                                            while load8i name = 7L do
+                                                name <- toAbsolute (load32i(name + 4L))
+                                            if load8i name <> 1L then ok <- 0L
+                                            elif Str.length name >= 2L && Str.get name 0L = 0x40L && Str.get name 1L = 0x40L then ok <- 0L
+                                    bj <- bj + 1L
+                                    pi <- pi + 1L
+                                if ok = 1L then
+                                    store64i (assignCacheAddr + 8L) sShape |> ignore
+                                    result <- 1L
             result
         @>
 
