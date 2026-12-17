@@ -342,19 +342,31 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 stepRecord record
 
+        /// Append elements of an indexed array from `startIndex` to `target`,
+        /// refreshing length if a hole lookup invokes a getter that mutates `source`.
+        and appendArrayTail (target: JsHeap.Value) (source: JsHeap.Value) (startIndex: int64) =
+            let mutable len = JsHeap.arrayLength source
+            let mutable i = startIndex
+            while i < len do
+                if JsHeap.arrayHasIndex source i then
+                    JsHeap.arrayPush target (JsHeap.arrayGetIndex source i) |> ignore
+                else
+                    JsHeap.arrayPush target (itemAt source i) |> ignore
+                    len <- JsHeap.arrayLength source
+                i <- i + 1L
+
         /// forof_close: the loop is left before the iterator finished.
+        /// Arrays (including forwarded arrays) and non-objects have no iterator to close.
         and forofClose (_thisArg: JsHeap.Value) (record: JsHeap.Value) (isThrow: JsHeap.Value) =
-            if isArray record then JsHeap.undefined()
-            else closeRecord record (isThrow <> JsHeap.bool true)
+            if JsHeap.kind record = JsHeap.ValueKind.object then
+                closeRecord record (isThrow <> JsHeap.bool true)
+            else
+                JsHeap.undefined()
 
         /// Spread: append every value of `source` to the array `target`.
         and spreadAppend (_thisArg: JsHeap.Value) (target: JsHeap.Value) (source: JsHeap.Value) =
             if arrayIterationIsPristine source then
-                let len = JsHeap.arrayLength source
-                let mutable i = 0L
-                while i < len do
-                    JsHeap.arrayPush target (arrayElement source i) |> ignore
-                    i <- i + 1L
+                appendArrayTail target source 0L
             elif isUndefinedOrNull source then
                 throwNullishNotIterable source |> ignore
             elif isString source && stringIterationIsPristine () then
@@ -429,11 +441,7 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
         and destructRest (_thisArg: JsHeap.Value) (opened: JsHeap.Value) (index: JsHeap.Value) =
             let result = JsHeap.newArray 0L
             if isArray opened then
-                let len = JsHeap.arrayLength opened
-                let mutable i = JsHeap.intValue index
-                while i < len do
-                    JsHeap.arrayPush result (arrayElement opened i) |> ignore
-                    i <- i + 1L
+                appendArrayTail result opened (JsHeap.intValue index)
             elif JsHeap.hiddenGet opened Layout.hiddenIterDone = JsHeap.bool false then
                 let mutable running = true
                 while running do
