@@ -66,8 +66,12 @@ type private LowerCtx = {
     /// Lexical names of the enclosing functions that are held in a heap cell (see
     /// `capturedNames`): the binding is the cell, the value is its element 0.
     CellNames: Set<string>
+    /// Captured BaselineV4 own local environment bindings: name -> (slot, isConst).
+    LocalEnvs: Map<string, int * bool>
     /// Captured BaselineV4 parent environment bindings: name -> (depth, slot, isConst).
     ParentEnvs: Map<string, int * int * bool>
+    /// Rooted HL local/parameter holding the active BaselineV4 `b4Env` record when LocalEnvs is in scope.
+    B4EnvVar: Ident option
     /// Lowering the body of a loop: a `let`/`const` declared here is a fresh binding
     /// on every iteration.
     InLoopBody: bool
@@ -94,7 +98,9 @@ let private emptyCtx () = {
     WithScopes = []
     Frames = []
     CellNames = Set.empty
+    LocalEnvs = Map.empty
     ParentEnvs = Map.empty
+    B4EnvVar = None
     InLoopBody = false
     FromBaseline = false
     IsStrict = false
@@ -113,8 +119,14 @@ let private fresh prefix =
     tmpCounter <- tmpCounter + 1
     genStated (sprintf "%s%d" prefix tmpCounter) Js.IR.Types.ValueKind.Value
 
+let private freshRawAddr prefix =
+    tmpCounter <- tmpCounter + 1
+    genStated (sprintf "%s%d" prefix tmpCounter) Js.IR.Types.ValueKind.RawAddr
+
 let private isLexical (ctx: LowerCtx) name = Set.contains name ctx.ScopeNames
+let private isLocalEnv (ctx: LowerCtx) name = Map.containsKey name ctx.LocalEnvs
 let private isParentEnv (ctx: LowerCtx) name = Map.containsKey name ctx.ParentEnvs
+let private isEnvBinding (ctx: LowerCtx) name = isLocalEnv ctx name || isParentEnv ctx name
 
 let private tierEnvBuiltinFactsGate = obj()
 let private tierEnvBuiltinFacts =
@@ -125,16 +137,22 @@ let private tierEnvBuiltinFacts =
       "baseline_env_slot_set",
       { Js.IR.BuiltinMetadata.packBuiltinFactsOf Js.IR.SemanticDomains.JavaScriptSemantics with
           RootArgs = Js.IR.BuiltinMetadata.RootArgsAt [ 0; 3 ]
+          Result = Js.IR.BuiltinMetadata.ResultIsRoot }
+      "baseline_closure_env",
+      { Js.IR.BuiltinMetadata.packBuiltinFactsOf Js.IR.SemanticDomains.JavaScriptSemantics with
+          RootArgs = Js.IR.BuiltinMetadata.RootArgsAt []
           Result = Js.IR.BuiltinMetadata.ResultIsRoot } ]
 
-/// Ensure BuiltinMetadata classifies baseline_env_slot_get/set (including when
-/// standalone tests invoke JsIRToHL without Js.Program.ensureJitInitialized).
+/// Ensure BuiltinMetadata classifies baseline_env_slot_get/set and baseline_closure_env
+/// (including when standalone tests invoke JsIRToHL without Js.Program.ensureJitInitialized).
 let ensureTierEnvBuiltinFacts () =
     if Js.IR.BuiltinMetadata.semanticDomain "baseline_env_slot_get" = Js.IR.SemanticDomains.UnknownSemantics
-       || Js.IR.BuiltinMetadata.semanticDomain "baseline_env_slot_set" = Js.IR.SemanticDomains.UnknownSemantics then
+       || Js.IR.BuiltinMetadata.semanticDomain "baseline_env_slot_set" = Js.IR.SemanticDomains.UnknownSemantics
+       || Js.IR.BuiltinMetadata.semanticDomain "baseline_closure_env" = Js.IR.SemanticDomains.UnknownSemantics then
         lock tierEnvBuiltinFactsGate (fun () ->
             if Js.IR.BuiltinMetadata.semanticDomain "baseline_env_slot_get" = Js.IR.SemanticDomains.UnknownSemantics
-               || Js.IR.BuiltinMetadata.semanticDomain "baseline_env_slot_set" = Js.IR.SemanticDomains.UnknownSemantics then
+               || Js.IR.BuiltinMetadata.semanticDomain "baseline_env_slot_set" = Js.IR.SemanticDomains.UnknownSemantics
+               || Js.IR.BuiltinMetadata.semanticDomain "baseline_closure_env" = Js.IR.SemanticDomains.UnknownSemantics then
                 let existing = (Js.IR.Backend.current()).BuiltinFacts
                 Js.IR.BuiltinMetadata.setPackBuiltinFacts (existing @ tierEnvBuiltinFacts))
 
@@ -243,48 +261,157 @@ let private chooseWith scopes name success fallback =
     (fallback (), probes)
     ||> List.fold (fun rest (test, found) -> truthyIf(test, found, rest))
 
+/// Compute the absolute address of slot `slot` at `depth` links from `envExpr`
+/// (chasing forwarding pointers along each link without allocating or safepointing).
+let private b4EnvSlotAddr (envExpr: HL.Expr) (depth: int) (slot: int) : HL.Expr =
+    let rec walk d addrExpr =
+        if d <= 0 then addrExpr
+        else
+            let nextEnv =
+                HL.Load(
+                    Js.IR.Types.W32,
+                    Js.IR.Types.LoadKind Js.IR.Types.ValueKind.Value,
+                    HL.Op(Js.IR.Types.IAdd Js.IR.Types.W64, [addrExpr; HL.Lit(HL.LInt 4L)]))
+            let nextAbs = HL.runtimeBuiltin "heap_abs_from_ref" [nextEnv]
+            walk (d - 1) nextAbs
+    let rootAbs = HL.runtimeBuiltin "heap_abs_from_ref" [envExpr]
+    let targetAbs = walk depth rootAbs
+    HL.Op(Js.IR.Types.IAdd Js.IR.Types.W64, [targetAbs; HL.Lit(HL.LInt(8L + int64 slot * 4L))])
+
+/// Read a slot from the rooted `b4Env` heap record with `LoadKind.stated ValueKind.Value`
+/// and forwarding chase on any non-null heap reference.
+let private readB4EnvSlot (b4EnvVar: Ident) (depth: int) (slot: int) : HL.Expr =
+    let valId = fresh "envVal"
+    let slotLoad =
+        HL.Load(
+            Js.IR.Types.W32,
+            Js.IR.Types.LoadKind Js.IR.Types.ValueKind.Value,
+            b4EnvSlotAddr (HL.Var b4EnvVar) depth slot)
+    let isHeapRef =
+        HL.Op(
+            Js.IR.Types.IAnd Js.IR.Types.W64,
+            [ HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Eq),
+                  [ HL.Op(Js.IR.Types.IAnd Js.IR.Types.W64, [HL.Var valId; HL.Lit(HL.LInt 7L)]); HL.Lit(HL.LInt 0L) ])
+              HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Ne),
+                  [ HL.Op(Js.IR.Types.IAnd Js.IR.Types.W64, [HL.Var valId; HL.Lit(HL.LInt 0xFFFFFFFFL)]); HL.Lit(HL.LInt 0L) ]) ])
+    let chaseForwarded =
+        HL.IfRawBool(
+            isHeapRef,
+            HL.Set(
+                valId,
+                HL.runtimeBuiltin "heap_ref_from_abs_ptr" [HL.runtimeBuiltin "heap_abs_from_ref" [HL.Var valId]]),
+            HL.Lit HL.LUndefined)
+    HL.Let([valId], slotLoad, HL.Seq(chaseForwarded, HL.Var valId))
+
+/// Write `valueExpr` to a slot in the rooted `b4Env` heap record (`Store(W32, ...)`
+/// emits the card-marking GC write barrier in LowCodeGen) and return the written value.
+let private writeB4EnvSlot (b4EnvVar: Ident) (depth: int) (slot: int) (valueExpr: HL.Expr) : HL.Expr =
+    let valId = fresh "envWriteVal"
+    let addr = b4EnvSlotAddr (HL.Var b4EnvVar) depth slot
+    HL.Let([valId], valueExpr, HL.Seq(HL.Store(Js.IR.Types.W32, addr, HL.Var valId), HL.Var valId))
+
+/// Allocate a BaselineV4 `b4Env` heap record `[header][parentEnv][slot 0..slotCount-1]`
+/// on call entry and bind it to `b4EnvId` (a rooted `ValueKind.Value` identifier).
+let private allocateB4Env (calleeFnExpr: HL.Expr) (slotCount: int) (b4EnvId: Ident) (body: HL.Expr) : HL.Expr =
+    let calleeId = fresh "calleeFn"
+    let parentEnvId = fresh "parentEnv"
+    let addrId = freshRawAddr "b4EnvAddr"
+    let objectSlots = 1 + slotCount
+    let objectSize = (8 + slotCount * 4 + 7) &&& ~~~7
+    let headerBits = 2L ||| (0x43L <<< 8) ||| (int64 objectSlots <<< 16)
+    let calleeAbs = HL.runtimeBuiltin "heap_abs_from_ref" [HL.Var calleeId]
+    let parentLoad =
+        HL.Load(
+            Js.IR.Types.W32,
+            Js.IR.Types.LoadKind Js.IR.Types.ValueKind.Value,
+            HL.Op(Js.IR.Types.IAdd Js.IR.Types.W64, [calleeAbs; HL.Lit(HL.LInt 16L)]))
+    let initStores =
+        [ yield HL.Store(Js.IR.Types.W32, HL.Var addrId, HL.Lit(HL.LInt headerBits))
+          yield HL.Store(
+              Js.IR.Types.W32,
+              HL.Op(Js.IR.Types.IAdd Js.IR.Types.W64, [HL.Var addrId; HL.Lit(HL.LInt 4L)]),
+              HL.Var parentEnvId)
+          for i = 0 to slotCount - 1 do
+              yield HL.Store(
+                  Js.IR.Types.W32,
+                  HL.Op(Js.IR.Types.IAdd Js.IR.Types.W64, [HL.Var addrId; HL.Lit(HL.LInt(8L + int64 i * 4L))]),
+                  HL.Lit HL.LUndefined) ]
+    let makeRef =
+        HL.Let(
+            [b4EnvId],
+            HL.runtimeBuiltin "heap_ref_from_abs_ptr" [HL.Var addrId],
+            body)
+    HL.Let(
+        [calleeId],
+        calleeFnExpr,
+        HL.Let(
+            [parentEnvId],
+            parentLoad,
+            HL.Let(
+                [addrId],
+                HL.runtimeBuiltin "AllocBytes" [HL.Lit(HL.LInt(int64 objectSize))],
+                HL.seqList (initStores @ [makeRef]))))
+
 let private lowerNameRead (ctx: LowerCtx) name =
     if isLexical ctx name then
         readLocal ctx name
     else
-        match Map.tryFind name ctx.ParentEnvs with
-        | Some (depth, slot, _) ->
-            ensureTierEnvBuiltinFacts ()
-            builtin "baseline_env_slot_get" [HL.Lit(HL.LInt 0L); HL.Lit(HL.LInt(int64 depth)); HL.Lit(HL.LInt(int64 slot))]
-        | None ->
-            chooseWith ctx.WithScopes name (fun obj -> HL.JsPropGet(HL.Var obj, name)) (fun () ->
-                if ctx.FromBaseline then globalReadChecked name else globalRead name)
+        match Map.tryFind name ctx.LocalEnvs, ctx.B4EnvVar with
+        | Some (slot, _), Some b4EnvId ->
+            readB4EnvSlot b4EnvId 0 slot
+        | Some _, None ->
+            unsupported "missing b4Env binding for local env read: %s" name
+        | None, _ ->
+            match Map.tryFind name ctx.ParentEnvs, ctx.B4EnvVar with
+            | Some (depth, slot, _), Some b4EnvId ->
+                readB4EnvSlot b4EnvId depth slot
+            | Some (depth, slot, _), None ->
+                ensureTierEnvBuiltinFacts ()
+                builtin "baseline_env_slot_get" [HL.Lit(HL.LInt 0L); HL.Lit(HL.LInt(int64 depth)); HL.Lit(HL.LInt(int64 slot))]
+            | None, _ ->
+                chooseWith ctx.WithScopes name (fun obj -> HL.JsPropGet(HL.Var obj, name)) (fun () ->
+                    if ctx.FromBaseline then globalReadChecked name else globalRead name)
 
 let private lowerNameWriteValue (ctx: LowerCtx) name valueExpr =
     if isLexical ctx name then
         writeLocal ctx name valueExpr
     else
-        match Map.tryFind name ctx.ParentEnvs with
-        | Some (_, _, true) ->
-            unsupported "write to const parent binding: %s" name
-        | Some (depth, slot, false) ->
-            ensureTierEnvBuiltinFacts ()
-            builtin "baseline_env_slot_set" [HL.Lit(HL.LInt 0L); HL.Lit(HL.LInt(int64 depth)); HL.Lit(HL.LInt(int64 slot)); valueExpr]
-        | None ->
-            chooseWith ctx.WithScopes name (fun obj -> HL.JsPropSet(HL.Var obj, name, valueExpr))
-                (fun () ->
-                    if ctx.FromBaseline && ctx.IsStrict then
-                        let gId = fresh "globalObj"
-                        let valId = fresh "assignVal"
-                        HL.Let(
-                            [gId],
-                            globalThis (),
+        match Map.tryFind name ctx.LocalEnvs, ctx.B4EnvVar with
+        | Some (_, true), _ ->
+            unsupported "write to const local binding: %s" name
+        | Some (slot, false), Some b4EnvId ->
+            writeB4EnvSlot b4EnvId 0 slot valueExpr
+        | Some (_, false), None ->
+            unsupported "missing b4Env binding for local env write: %s" name
+        | None, _ ->
+            match Map.tryFind name ctx.ParentEnvs, ctx.B4EnvVar with
+            | Some (_, _, true), _ ->
+                unsupported "write to const parent binding: %s" name
+            | Some (depth, slot, false), Some b4EnvId ->
+                writeB4EnvSlot b4EnvId depth slot valueExpr
+            | Some (depth, slot, false), None ->
+                ensureTierEnvBuiltinFacts ()
+                builtin "baseline_env_slot_set" [HL.Lit(HL.LInt 0L); HL.Lit(HL.LInt(int64 depth)); HL.Lit(HL.LInt(int64 slot)); valueExpr]
+            | None, _ ->
+                chooseWith ctx.WithScopes name (fun obj -> HL.JsPropSet(HL.Var obj, name, valueExpr))
+                    (fun () ->
+                        if ctx.FromBaseline && ctx.IsStrict then
+                            let gId = fresh "globalObj"
+                            let valId = fresh "assignVal"
                             HL.Let(
-                                [valId],
-                                valueExpr,
-                                HL.IfTaggedBool(
-                                    builtin "js_in" [HL.Lit(HL.LString name); HL.Var gId],
-                                    HL.Seq(
-                                        builtin "js_strict_set_check" [HL.Var gId; HL.Lit(HL.LString name)],
-                                        HL.JsPropSet(HL.Var gId, name, HL.Var valId)),
-                                    throwMissingGlobalReferenceError name)))
-                    else
-                        HL.JsPropSet(globalThis (), name, valueExpr))
+                                [gId],
+                                globalThis (),
+                                HL.Let(
+                                    [valId],
+                                    valueExpr,
+                                    HL.IfTaggedBool(
+                                        builtin "js_in" [HL.Lit(HL.LString name); HL.Var gId],
+                                        HL.Seq(
+                                            builtin "js_strict_set_check" [HL.Var gId; HL.Lit(HL.LString name)],
+                                            HL.JsPropSet(HL.Var gId, name, HL.Var valId)),
+                                        throwMissingGlobalReferenceError name)))
+                        else
+                            HL.JsPropSet(globalThis (), name, valueExpr))
 
 let private completionNormal = 0
 let private completionThrow = 1
@@ -807,7 +934,7 @@ and private lowerCall ctx target thisArg args kind = lower {
             | CallKind.Method, Some thisExpr -> lowerExpr ctx thisExpr
             | CallKind.Plain, None ->
                 match target, ctx.WithScopes with
-                | EVar name, _ :: _ when not (isLexical ctx name) && not (isParentEnv ctx name) ->
+                | EVar name, _ :: _ when not (isLexical ctx name) && not (isEnvBinding ctx name) ->
                     lower.Return(chooseWith ctx.WithScopes name HL.Var (fun () -> callThisArg))
                 // A plain call passes undefined; a sloppy-mode callee substitutes the
                 // global object at its entry (lowerFuncDef), a strict one keeps it.
@@ -835,7 +962,7 @@ and private lowerCall ctx target thisArg args kind = lower {
 
 and private lowerUnary ctx op inner = lower {
     match op, inner with
-    | Js.Lang.Ast.UnaryOp.TypeOf, EVar name when not (isLexical ctx name) && not (isParentEnv ctx name) ->
+    | Js.Lang.Ast.UnaryOp.TypeOf, EVar name when not (isLexical ctx name) && not (isEnvBinding ctx name) ->
         let read = chooseWith ctx.WithScopes name (fun obj -> HL.JsPropGet(HL.Var obj, name)) (fun () -> globalRead name)
         return HL.JsOp(Js.IR.Types.JsTypeOf, [read])
     | _ ->
@@ -863,7 +990,7 @@ and private lowerUnary ctx op inner = lower {
         | Js.Lang.Ast.UnaryOp.Void -> return HL.seqList [e; HL.Lit HL.LUndefined]
         | Js.Lang.Ast.UnaryOp.Delete ->
             match inner with
-            | EVar name when isLexical ctx name || isParentEnv ctx name -> return HL.Lit(HL.LBool false)
+            | EVar name when isLexical ctx name || isEnvBinding ctx name -> return HL.Lit(HL.LBool false)
             | EVar name -> return builtin "reflect_delete_property" [globalThis (); HL.Lit(HL.LString name)]
             | ERead(baseExpr, key, _) -> return! lowerExpr ctx (EDelete(baseExpr, key))
             | _ -> return HL.Lit(HL.LBool true)
@@ -932,9 +1059,12 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
     | Generator -> unsupportedSuspension (sprintf "generator function %s" (Js.Compile.JsIR.canonicalFunctionName fn))
     | AsyncGenerator -> unsupportedSuspension (sprintf "async generator function %s" (Js.Compile.JsIR.canonicalFunctionName fn))
     let declared = collectDeclaredNames fn.Body
+    let inheritedScope =
+        if ctx.FromBaseline && ctx.B4EnvVar.IsSome then Set.intersect ctx.ScopeNames ctx.CellNames
+        else ctx.ScopeNames
     let localScope =
         declared
-        |> Set.union ctx.ScopeNames
+        |> Set.union inheritedScope
         |> Set.union (fn.Parameters |> Set.ofList)
         |> Set.add "this"
         |> fun names ->
@@ -965,7 +1095,19 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
             match fn.Name with
             | Some name -> Set.add name names
             | None -> names
+        |> fun names ->
+            match fn.CalleeBinding with
+            | Some callee -> Set.add callee names
+            | None -> names
     let cellNames = Set.intersect boundNames (capturedNames ctx fn.Body)
+    let childParentEnvs =
+        if ctx.B4EnvVar.IsSome then
+            let merged =
+                (ctx.ParentEnvs, ctx.LocalEnvs)
+                ||> Map.fold (fun acc name (slot, isConst) -> Map.add name (0, slot, isConst) acc)
+            merged |> Map.filter (fun name _ -> not (Set.contains name hiddenOuterNames))
+        else
+            Map.empty
     let bodyCtx = {
         FunctionMentions = ctx.FunctionMentions
         ReceiverEquality = ctx.ReceiverEquality
@@ -973,7 +1115,9 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
         // Break/continue targets and completion scopes never cross a function boundary.
         Frames = []
         CellNames = Set.union (Set.difference ctx.CellNames hiddenOuterNames) cellNames
-        ParentEnvs = Map.empty
+        LocalEnvs = Map.empty
+        ParentEnvs = childParentEnvs
+        B4EnvVar = ctx.B4EnvVar
         InLoopBody = false
         WithScopes = ctx.WithScopes
         FromBaseline = ctx.FromBaseline
@@ -1196,8 +1340,8 @@ and private lowerTryStmt (ctx: LowerCtx) (body: Stmt list) (catchClause: CatchCl
     // ScopeNames for the catch body so `e` lowers to its lexical HL.Var.
     let catchBodyCtx (regionCtx: LowerCtx) (c: CatchClause) =
         match c.Binding with
-        | Some b -> { regionCtx with ScopeNames = Set.add b regionCtx.ScopeNames }
-        | None -> regionCtx
+        | Some b when not (isLocalEnv regionCtx b) -> { regionCtx with ScopeNames = Set.add b regionCtx.ScopeNames }
+        | _ -> regionCtx
     // The try block with its catch clause. With a finally this whole expression is the
     // protected region: a throw from the catch body is not caught here (the handler
     // runs outside this HL.Try), so it reaches the completion scope's catch-all.
@@ -1208,6 +1352,11 @@ and private lowerTryStmt (ctx: LowerCtx) (body: Stmt list) (catchClause: CatchCl
             let handlerCtx = catchBodyCtx regionCtx c
             let ids, wrap =
                 match c.Binding with
+                | Some b when isLocalEnv regionCtx b ->
+                    let exnId = fresh "caught"
+                    let slot, _ = Map.find b regionCtx.LocalEnvs
+                    let b4EnvId = regionCtx.B4EnvVar.Value
+                    [exnId], fun h -> HL.Seq(writeB4EnvSlot b4EnvId 0 slot (HL.Var exnId), h)
                 | Some b when isCell handlerCtx b ->
                     // The catch parameter is shared with a nested function: a fresh
                     // cell per entry to the handler.
@@ -1438,6 +1587,12 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) = lower {
                     // body: each iteration's closures get their own cell.
                     return bindLocal ctx decl.Name valueExpr body
                 | _ -> return HL.Seq(writeLocal ctx decl.Name valueExpr, body)
+            elif isLocalEnv ctx decl.Name then
+                match decl.Value, decl.Kind with
+                | None, Var -> return body
+                | _ ->
+                    let slot, _ = Map.find decl.Name ctx.LocalEnvs
+                    return HL.Seq(writeB4EnvSlot ctx.B4EnvVar.Value 0 slot valueExpr, body)
             else
                 return HL.Seq(HL.JsPropSet(globalThis (), decl.Name, valueExpr), body) }
         return! foldLower bind rest (List.rev decls)
@@ -1445,6 +1600,10 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) = lower {
         if isLexical ctx name then
             let! f = lowerFuncDef ctx fn
             return HL.Seq(writeLocal ctx name f, rest)
+        elif isLocalEnv ctx name then
+            let! f = lowerFuncDef ctx fn
+            let slot, _ = Map.find name ctx.LocalEnvs
+            return HL.Seq(writeB4EnvSlot ctx.B4EnvVar.Value 0 slot f, rest)
         else
             let g = globalThis ()
             let! f = lowerFuncDef ctx fn
@@ -1625,7 +1784,7 @@ let compileProgram (program: Program) : HL.Module =
 /// might be a parent environment cell or a script lexical from an earlier script.
 /// Never guess based on the spelling of a name. Properties on supplied JS values
 /// use the normal dynamic JS operations, not a transfer-specific representation.
-let rec private validatePureChildFunction (allowedGlobals: Set<string>) (fn: FuncDef) : Result<unit, string> =
+let rec private validateChildFunction (allowedGlobals: Set<string>) (allowEnvCapture: bool) (inheritedCells: Set<string>) (inheritedEnvs: Map<string, int * int * bool>) (fn: FuncDef) : Result<unit, string> =
     let fn = materializeFunction fn
     if fn.Kind <> Ordinary then Error "suspendable child function"
     elif fn.RestParameter.IsSome then Error "rest argument child function"
@@ -1642,18 +1801,60 @@ let rec private validatePureChildFunction (allowedGlobals: Set<string>) (fn: Fun
                     match fn.Name with
                     | Some name -> Set.add name declared
                     | None -> declared
-                match checkTierBody childScope allowedGlobals Map.empty fn.Body with
+                let effectiveScope =
+                    if allowEnvCapture then Set.union childScope inheritedCells
+                    else childScope
+                let effectiveEnvs =
+                    if allowEnvCapture then inheritedEnvs |> Map.filter (fun name _ -> not (Set.contains name childScope))
+                    else Map.empty
+                let ownCaptured =
+                    if allowEnvCapture then
+                        let childMentioned =
+                            Traversal.collectChildFunctions fn.Body
+                            |> List.fold (fun s c -> Set.union s (mentionedNames c.Body)) Set.empty
+                        Set.intersect declared childMentioned
+                    else
+                        Set.empty
+                let nextInheritedCells = Set.union (Set.difference inheritedCells childScope) ownCaptured
+                match checkTierBody effectiveScope allowedGlobals allowEnvCapture nextInheritedCells Map.empty effectiveEnvs ownCaptured fn.Body with
                 | Error reason -> Error reason
                 | Ok readsReceiver ->
                     if fn.IsArrow && readsReceiver then Error "arrow child function captures this"
                     else Ok ()
 
-and private checkTierBody (scope: Set<string>) (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (body: Stmt list) : Result<bool, string> =
+and private checkTierBody
+    (scope: Set<string>)
+    (allowedGlobals: Set<string>)
+    (allowEnvCapture: bool)
+    (inheritedCells: Set<string>)
+    (localEnvs: Map<string, int * bool>)
+    (parentEnvs: Map<string, int * int * bool>)
+    (capturedLexicals: Set<string>)
+    (body: Stmt list) : Result<bool, string> =
     let mutable readsReceiver = false
     let mutable errorReason : string option = None
     let fail reason =
         errorReason <- Some reason
         false
+    let childEnvBindings =
+        if allowEnvCapture then
+            (parentEnvs, localEnvs)
+            ||> Map.fold (fun acc name (slot, isConst) -> Map.add name (0, slot, isConst) acc)
+        else
+            Map.empty
+    let loopInitCapturesLexical init =
+        match init with
+        | None -> false
+        | Some initStmt ->
+            not (Walk.run (Walk.single (Walk.Statement initStmt)) (fun push node ->
+                match node with
+                | Walk.Statement(SBlock body) -> Walk.body body push; true
+                | Walk.Statement(SVarDecl decls) ->
+                    decls |> List.forall (fun decl ->
+                        match decl.Kind with
+                        | Let | Const -> not (Map.containsKey decl.Name localEnvs || Set.contains decl.Name capturedLexicals)
+                        | Var -> true)
+                | _ -> true))
     Walk.run (Walk.body body) (fun push node ->
         match node with
         | Walk.Key(Private _) -> fail "private property"
@@ -1664,22 +1865,26 @@ and private checkTierBody (scope: Set<string>) (allowedGlobals: Set<string>) (pa
         | Walk.VariableRead name
             when not (Set.contains name scope)
                  && not (Set.contains name allowedGlobals)
+                 && not (Map.containsKey name localEnvs)
                  && not (Map.containsKey name parentEnvs) ->
             fail (sprintf "non-local binding: %s" name)
         | Walk.Expression(ERead(_, _, true) | ECall(_, _, _, _, true)) -> fail "optional access"
         | Walk.Expression(EAssign(EVar name, _)) ->
-            match Map.tryFind name parentEnvs with
-            | Some (_, _, true) -> fail (sprintf "write to const parent binding: %s" name)
+            match Map.tryFind name localEnvs with
+            | Some (_, true) -> fail (sprintf "write to const local binding: %s" name)
             | _ ->
-                Walk.children push node
-                true
+                match Map.tryFind name parentEnvs with
+                | Some (_, _, true) -> fail (sprintf "write to const parent binding: %s" name)
+                | _ ->
+                    Walk.children push node
+                    true
         | Walk.Expression(EAssign _) -> fail "non-binding assignment"
         | Walk.Expression(RealmIntrinsicCall Js.Lang.Ast.TdzError args) ->
             for arg in args do push (Walk.Expression arg)
             true
         | Walk.Expression(EIntrinsic _ | EBuiltinCall _) -> fail "intrinsic or builtin call"
         | Walk.Expression(EFunction fn) | Walk.Statement(SFunctionDecl(_, fn)) ->
-            match validatePureChildFunction allowedGlobals fn with
+            match validateChildFunction allowedGlobals allowEnvCapture inheritedCells childEnvBindings fn with
             | Ok () -> true
             | Error reason -> fail reason
         | Walk.Expression(EAwait _ | EYield _ | EYieldStar _) -> fail "suspension"
@@ -1689,19 +1894,25 @@ and private checkTierBody (scope: Set<string>) (allowedGlobals: Set<string>) (pa
                 | Some (SVarDecl [{ Value = None }]) -> true
                 | Some (SExpr (EVar _ | ERead _)) -> true
                 | _ -> false
-            let constParentTarget =
+            let constEnvTarget =
                 match init with
                 | Some (SExpr (EVar name)) ->
-                    match Map.tryFind name parentEnvs with
-                    | Some (_, _, true) -> Some name
-                    | _ -> None
+                    match Map.tryFind name localEnvs with
+                    | Some (_, true) -> Some (sprintf "write to const local binding: %s" name)
+                    | _ ->
+                        match Map.tryFind name parentEnvs with
+                        | Some (_, _, true) -> Some (sprintf "write to const parent binding: %s" name)
+                        | _ -> None
                 | _ -> None
-            match constParentTarget with
-            | Some name -> fail (sprintf "write to const parent binding: %s" name)
+            match constEnvTarget with
+            | Some err -> fail err
+            | None when loopInitCapturesLexical init -> fail "captured loop lexical binding"
             | None when cond.IsNone || not validTarget -> fail "unsupported iterator loop form"
             | None ->
                 Walk.children push node
                 true
+        | Walk.Statement(SLoop(_, _, init, _, _, _)) when loopInitCapturesLexical init ->
+            fail "captured loop lexical binding"
         | Walk.Statement(SWith _) -> fail "dynamic scope"
         | Walk.Statement(SExportNamed _ | SExportDefault _) -> fail "module exports"
         | _ ->
@@ -1711,7 +1922,7 @@ and private checkTierBody (scope: Set<string>) (allowedGlobals: Set<string>) (pa
     | Some reason -> Error reason
     | None -> Ok readsReceiver
 
-let private validateTierFunction (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) =
+let private validateTierFunction (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) =
     let fn = materializeFunction fn
     if fn.Kind <> Ordinary then Error "suspendable function"
     elif fn.RestParameter.IsSome then Error "rest argument frame"
@@ -1727,21 +1938,29 @@ let private validateTierFunction (allowedGlobals: Set<string>) (parentEnvs: Map<
                 match declared |> Set.toSeq |> Seq.tryFind (fun name -> Map.containsKey name parentEnvs) with
                 | Some overlap -> Error (sprintf "parent env overlaps local binding: %s" overlap)
                 | None ->
+                    let allowEnvCapture = not (Map.isEmpty localEnvs)
                     let initialized = Set.difference declared paramSet
-                    match checkTierBody declared allowedGlobals parentEnvs fn.Body with
+                    match checkTierBody declared allowedGlobals allowEnvCapture Set.empty localEnvs parentEnvs Set.empty fn.Body with
                     | Error reason -> Error reason
                     | Ok readsReceiver ->
-                        Ok (fn, sprintf "tier_call_%d" fn.FuncId, fn.Parameters, initialized, hoistFunctionDeclarations fn.Body, true, readsReceiver, parentEnvs)
+                        Ok (fn, sprintf "tier_call_%d" fn.FuncId, fn.Parameters, initialized, hoistFunctionDeclarations fn.Body, true, readsReceiver, localEnvs, parentEnvs, false)
 
-let private validateTierLoop (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
+let private validateTierLoop (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
     let fn = materializeFunction fn
     if fn.Kind <> Ordinary then Error "suspendable function"
     elif fn.RestParameter.IsSome then Error "rest argument frame"
     else
+        let allowEnvCapture = not (Map.isEmpty localEnvs)
+        let childEnvBindings =
+            if allowEnvCapture then
+                (parentEnvs, localEnvs)
+                ||> Map.fold (fun acc name (slot, isConst) -> Map.add name (0, slot, isConst) acc)
+            else
+                Map.empty
         let invalidChild =
             Traversal.collectChildFunctions fn.Body
             |> List.tryPick (fun child ->
-                match validatePureChildFunction allowedGlobals child with
+                match validateChildFunction allowedGlobals allowEnvCapture Set.empty childEnvBindings child with
                 | Ok () -> None
                 | Error reason -> Some reason)
         match invalidChild with
@@ -1766,27 +1985,35 @@ let private validateTierLoop (allowedGlobals: Set<string>) (parentEnvs: Map<stri
                 let declared = Set.union (Set.ofList fn.Parameters) (collectDeclaredNames fn.Body)
                 let expected =
                     match fn.SelfBinding with Some name -> Set.add name declared | None -> declared
+                let expectedStackLocals =
+                    expected |> Set.filter (fun name -> not (Map.containsKey name localEnvs))
                 let localSet = Set.ofList locals
                 if localSet.Count <> List.length locals then Error "duplicate entry parameter"
-                elif localSet <> expected then Error "incomplete or mismatched local frame"
+                elif localSet <> expectedStackLocals then Error "incomplete or mismatched local frame"
                 else
                     match localSet |> Set.toSeq |> Seq.tryFind (fun name -> Map.containsKey name parentEnvs) with
                     | Some overlap -> Error (sprintf "parent env overlaps local binding: %s" overlap)
                     | None ->
-                        match checkTierBody localSet allowedGlobals parentEnvs tailBody with
+                        match checkTierBody localSet allowedGlobals allowEnvCapture Set.empty localEnvs parentEnvs Set.empty tailBody with
                         | Error reason -> Error reason
                         | Ok readsReceiver ->
-                            Ok (fn, sprintf "tier_backedge_%d_%d" fn.FuncId site, locals, Set.empty, tailBody, false, readsReceiver, parentEnvs)
+                            Ok (fn, sprintf "tier_backedge_%d_%d" fn.FuncId site, locals, Set.empty, tailBody, false, readsReceiver, localEnvs, parentEnvs, true)
 
-let checkTierFunctionEligibilityWithEnv (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : Result<unit, string> =
-    match validateTierFunction allowedGlobals parentEnvs fn with
+let checkTierFunctionEligibilityWithEnvs (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : Result<unit, string> =
+    match validateTierFunction allowedGlobals localEnvs parentEnvs fn with
     | Ok _ -> Ok ()
     | Error reason -> Error reason
 
-let isTierFunctionEligibleWithEnv (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : bool =
-    match validateTierFunction allowedGlobals parentEnvs fn with
+let isTierFunctionEligibleWithEnvs (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : bool =
+    match validateTierFunction allowedGlobals localEnvs parentEnvs fn with
     | Ok _ -> true
     | Error _ -> false
+
+let checkTierFunctionEligibilityWithEnv (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : Result<unit, string> =
+    checkTierFunctionEligibilityWithEnvs allowedGlobals Map.empty parentEnvs fn
+
+let isTierFunctionEligibleWithEnv (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : bool =
+    isTierFunctionEligibleWithEnvs allowedGlobals Map.empty parentEnvs fn
 
 let checkTierFunctionEligibility (allowedGlobals: Set<string>) (fn: FuncDef) : Result<unit, string> =
     checkTierFunctionEligibilityWithEnv allowedGlobals Map.empty fn
@@ -1794,15 +2021,21 @@ let checkTierFunctionEligibility (allowedGlobals: Set<string>) (fn: FuncDef) : R
 let isTierFunctionEligible (allowedGlobals: Set<string>) (fn: FuncDef) : bool =
     isTierFunctionEligibleWithEnv allowedGlobals Map.empty fn
 
-let checkTierLoopEligibilityWithEnv (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) : Result<unit, string> =
-    match validateTierLoop allowedGlobals parentEnvs fn loop locals with
+let checkTierLoopEligibilityWithEnvs (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) : Result<unit, string> =
+    match validateTierLoop allowedGlobals localEnvs parentEnvs fn loop locals with
     | Ok _ -> Ok ()
     | Error reason -> Error reason
 
-let isTierLoopEligibleWithEnv (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) : bool =
-    match validateTierLoop allowedGlobals parentEnvs fn loop locals with
+let isTierLoopEligibleWithEnvs (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) : bool =
+    match validateTierLoop allowedGlobals localEnvs parentEnvs fn loop locals with
     | Ok _ -> true
     | Error _ -> false
+
+let checkTierLoopEligibilityWithEnv (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) : Result<unit, string> =
+    checkTierLoopEligibilityWithEnvs allowedGlobals Map.empty parentEnvs fn loop locals
+
+let isTierLoopEligibleWithEnv (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) : bool =
+    isTierLoopEligibleWithEnvs allowedGlobals Map.empty parentEnvs fn loop locals
 
 let checkTierLoopEligibility (allowedGlobals: Set<string>) (fn: FuncDef) (loop: Stmt) (locals: string list) : Result<unit, string> =
     checkTierLoopEligibilityWithEnv allowedGlobals Map.empty fn loop locals
@@ -1810,15 +2043,54 @@ let checkTierLoopEligibility (allowedGlobals: Set<string>) (fn: FuncDef) (loop: 
 let isTierLoopEligible (allowedGlobals: Set<string>) (fn: FuncDef) (loop: Stmt) (locals: string list) : bool =
     isTierLoopEligibleWithEnv allowedGlobals Map.empty fn loop locals
 
-let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initialized, body, normalizeThis, readsReceiver, parentEnvs) =
+let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initialized, body, normalizeThis, readsReceiver, localEnvs, parentEnvs, isOsr) =
     try
-        if not (Map.isEmpty parentEnvs) then ensureTierEnvBuiltinFacts ()
-        let scope = Set.union (Set.ofList parameters) initialized
-        let ctx = { emptyCtx () with ScopeNames = scope; ParentEnvs = parentEnvs; FromBaseline = true; IsStrict = fn.IsStrict }
+        let envSlotCount = Map.count localEnvs
+        let needsEnv = envSlotCount > 0
+        if needsEnv || not (Map.isEmpty parentEnvs) then ensureTierEnvBuiltinFacts ()
+        let b4EnvIdentOpt = if needsEnv then Some (fresh "$b4$env") else None
+        let stackInitialized = initialized |> Set.filter (fun name -> not (Map.containsKey name localEnvs))
+        let stackParams = parameters |> List.filter (fun name -> not (Map.containsKey name localEnvs))
+        let scope = Set.union (Set.ofList stackParams) stackInitialized
+        let ctx = {
+            emptyCtx () with
+                ScopeNames = scope
+                LocalEnvs = localEnvs
+                ParentEnvs = parentEnvs
+                B4EnvVar = b4EnvIdentOpt
+                FromBaseline = true
+                IsStrict = fn.IsStrict
+        }
         let lowered = runLower (lowerStmtList ctx body)
         let withLocals =
-            (initialized, lowered)
+            (stackInitialized, lowered)
             ||> Set.foldBack (fun name rest -> bindLocal ctx name (HL.Lit HL.LUndefined) rest)
+        let paramIdents, withEnvSetup =
+            match b4EnvIdentOpt with
+            | None ->
+                List.map id parameters, withLocals
+            | Some b4EnvId when isOsr ->
+                (List.map id parameters) @ [b4EnvId], withLocals
+            | Some b4EnvId ->
+                let paramPairs =
+                    parameters
+                    |> List.map (fun name ->
+                        match Map.tryFind name localEnvs with
+                        | Some (slot, _) ->
+                            let incomingParam = fresh ("param_" + name)
+                            incomingParam, Some (slot, incomingParam)
+                        | None ->
+                            id name, None)
+                let withParamStores =
+                    (paramPairs, withLocals)
+                    ||> List.foldBack (fun (_, storeOpt) rest ->
+                        match storeOpt with
+                        | Some (slot, incomingParam) ->
+                            HL.Seq(writeB4EnvSlot b4EnvId 0 slot (HL.Var incomingParam), rest)
+                        | None -> rest)
+                let withAlloc =
+                    allocateB4Env (builtin "baseline_closure_env" [HL.Lit(HL.LInt 0L)]) envSlotCount b4EnvId withParamStores
+                List.map fst paramPairs, withAlloc
         let receiver = id "this"
         let receiverParam, bodyExpr =
             if normalizeThis && readsReceiver && not fn.IsStrict then
@@ -1826,10 +2098,10 @@ let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initializ
                 let raw = HL.Var incoming
                 let actual =
                     HL.IfTaggedBool(HL.JsOp(Js.IR.Types.JsEq, [raw; HL.Lit HL.LNull]), globalThis (), builtin "js_sloppy_this" [raw])
-                incoming, HL.Let([receiver], actual, withLocals)
-            else receiver, withLocals
+                incoming, HL.Let([receiver], actual, withEnvSetup)
+            else receiver, withEnvSetup
         let entry = genStated label Js.IR.Types.ValueKind.Value
-        let pars = HL.Params.withThis receiverParam (List.map id parameters)
+        let pars = HL.Params.withThis receiverParam paramIdents
         let prog = { HL.Main = HL.LetRec([entry, pars, None, bodyExpr], HL.Var entry) }
         Ok(requireJavaScriptHighLangModule "baseline-tier-entry" prog, toLabel entry)
     with UnsupportedJsIrToHl reason -> Error reason
@@ -1837,10 +2109,13 @@ let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initializ
 /// A single escaping ordinary JS entry. Its label is compiler-generated from
 /// canonical identity, never a source-level binding (which might shadow a free
 /// name, or resolve to a different function in the baseline environment).
-let tryCompileTierFunctionWithEnv (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) =
-    match validateTierFunction allowedGlobals parentEnvs fn with
+let tryCompileTierFunctionWithEnvs (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) =
+    match validateTierFunction allowedGlobals localEnvs parentEnvs fn with
     | Error reason -> Error reason
     | Ok validated -> compileValidatedTierEntry validated
+
+let tryCompileTierFunctionWithEnv (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) =
+    tryCompileTierFunctionWithEnvs allowedGlobals Map.empty parentEnvs fn
 
 let tryCompileTierFunctionWithGlobals (allowedGlobals: Set<string>) (fn: FuncDef) =
     tryCompileTierFunctionWithEnv allowedGlobals Map.empty fn
@@ -1853,10 +2128,13 @@ let tryCompileTierFunction (fn: FuncDef) =
 /// minus its initializer, followed by the original continuation. Thus `continue`
 /// still flows through the update; a do-while starts at its already-tested body.
 /// A nested site would also need its enclosing control/handler continuation.
-let tryCompileTierLoopWithEnv (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
-    match validateTierLoop allowedGlobals parentEnvs fn loop locals with
+let tryCompileTierLoopWithEnvs (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
+    match validateTierLoop allowedGlobals localEnvs parentEnvs fn loop locals with
     | Error reason -> Error reason
     | Ok validated -> compileValidatedTierEntry validated
+
+let tryCompileTierLoopWithEnv (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
+    tryCompileTierLoopWithEnvs allowedGlobals Map.empty parentEnvs fn loop locals
 
 let tryCompileTierLoopWithGlobals (allowedGlobals: Set<string>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
     tryCompileTierLoopWithEnv allowedGlobals Map.empty fn loop locals

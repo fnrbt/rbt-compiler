@@ -3151,9 +3151,15 @@ let private baselineCallableEntry witness (f: Low.FunDef) =
         match Low.primopBuiltinName prim with
         | Some ("baseline_env_slot_get" | "baseline_env_slot_set") -> true
         | _ -> false
+    let isClosureEnvBuiltin prim =
+        match Low.primopBuiltinName prim with
+        | Some "baseline_closure_env" -> true
+        | _ -> false
     let bodyWithEnv =
         Low.rewriteBottomUp (fun changed child node ->
             match node with
+            | Low.LetPrim(dst, prim, _, cont) when isClosureEnvBuiltin prim ->
+                Low.LetAtom(dst, Low.Vreg envParam, child cont)
             | Low.LetPrim(dst, prim, Low.Lit 0L :: restArgs, cont) when isEnvSlotBuiltin prim ->
                 Low.LetPrim(dst, prim, Low.Vreg envParam :: restArgs, child cont)
             | Low.LetPrim(_, prim, args, _) when isEnvSlotBuiltin prim ->
@@ -3228,7 +3234,7 @@ let private preparePageTierCode
                                     match node with
                                     | Low.LetPrim(_, prim, _, _) ->
                                         match Low.primopBuiltinName prim with
-                                        | Some ("baseline_env_slot_get" | "baseline_env_slot_set") -> found <- true
+                                        | Some ("baseline_env_slot_get" | "baseline_env_slot_set" | "baseline_closure_env") -> found <- true
                                         | _ -> ()
                                     | _ -> ()
                                     if not found then Low.iterExprSteps work.Push node
@@ -3326,10 +3332,11 @@ let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
             preInternJsIrToHlFixedStrings ()
             Some { CallThreshold = calls; BackedgeThreshold = backedges
                    Trace = Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1"
-                   PrepareFunction = fun heapBase fn allowedGlobals parentEnvs witness checkGen ->
-                        preparePageTierCode jit heapBase fn.Parameters.Length witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunctionWithEnv allowedGlobals parentEnvs fn)
-                   PrepareLoop = fun heapBase fn loop locals allowedGlobals parentEnvs witness checkGen ->
-                        preparePageTierCode jit heapBase locals.Length witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoopWithEnv allowedGlobals parentEnvs fn loop locals) }
+                   PrepareFunction = fun heapBase fn allowedGlobals localEnvs parentEnvs witness checkGen ->
+                        preparePageTierCode jit heapBase fn.Parameters.Length witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunctionWithEnvs allowedGlobals localEnvs parentEnvs fn)
+                   PrepareLoop = fun heapBase fn loop locals allowedGlobals localEnvs parentEnvs witness checkGen ->
+                        let arity = locals.Length + (if Map.isEmpty localEnvs then 0 else 1)
+                        preparePageTierCode jit heapBase arity witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoopWithEnvs allowedGlobals localEnvs parentEnvs fn loop locals) }
 
 let private compileBaselineV4
     (jit: JitCompiler)

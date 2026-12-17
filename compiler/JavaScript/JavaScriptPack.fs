@@ -17,8 +17,6 @@ let private bigIntBuiltin args result =
 /// queries answer for them, read before this pack is installed, with the
 /// JavaScript domain where no shared rule classifies them.
 let private javaScriptRuntimeBuiltinNames = [
-      "js_add_slow"
-      "js_add_slow_runtime"
       "js_arg_count"
       "js_args_base"
       "abstractEqual"
@@ -205,6 +203,8 @@ let pack : Backend.LanguagePack =
               { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
                   RootArgs = BuiltinMetadata.RootArgsAt [ 0; 1 ]
                   Result = BuiltinMetadata.ResultIsRoot }
+              "js_add_slow", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
+              "js_add_slow_runtime", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
               "js_get_by_val",
               { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
                   RootArgs = BuiltinMetadata.RootArgsAt [ 0; 1 ]

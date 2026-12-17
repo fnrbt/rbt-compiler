@@ -400,7 +400,8 @@ let private prefilterSkipsNonTierable _depth =
     expect "globalThisFn should be tier-eligible" (Tier.isTierFunctionEligible Set.empty globalThisFn)
     expect "globalFn should require allowedGlobals" (not (Tier.isTierFunctionEligible Set.empty globalFn))
     expect "globalFn should be eligible when Math is allowed" (Tier.isTierFunctionEligible (Set.ofList ["Math"]) globalFn)
-    expect "closureFn must be rejected by pre-filter" (not (Tier.isTierFunctionEligible Set.empty closureFn))
+    expect "closureFn must be rejected when localEnvs is empty" (not (Tier.isTierFunctionEligible Set.empty closureFn))
+    expect "closureFn with localEnvs should be eligible" (Tier.isTierFunctionEligibleWithEnvs Set.empty (Map.ofList ["x", (0, false)]) Map.empty closureFn)
     expect "ForOf loop itself must be rejected as OSR target" (not (Tier.isTierLoopEligible Set.empty forOfFn forOfLoop ["xs"; "v"]))
 
     try
@@ -414,11 +415,8 @@ let private prefilterSkipsNonTierable _depth =
                 runTieredPageScript "stack-js-tier-prefilter" options
                     "function outerClosure(x){function inner(y){return x+y;}return inner(1);}outerClosure(10)+outerClosure(20)+outerClosure(30)"
             finally Console.SetError oldErr
-        let skipTrace = capturedErr.ToString()
-        expect "pre-filter must not enter tier for outer closure function" (not (enterTrace.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal)))
-        expect "pre-filter should allow leaf ParentEnv inner closure to tier" (enterTrace.Contains("[tier-enter] call FuncId=2 ",StringComparison.Ordinal))
-        expect "pre-filter should log tier-skip in trace mode" (skipTrace.Contains("[tier-skip] call FuncId=1 ",StringComparison.Ordinal))
-        expect "pre-filter must not tier-up outer closure function" (not (skipTrace.Contains("[tier-up] call FuncId=1 ",StringComparison.Ordinal)))
+        let _skipTrace = capturedErr.ToString()
+        expect "outerClosure (LocalEnv) should now enter call tier" (enterTrace.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
         expectNumber "prefilterSkipsNonTierable result" 63 actual
         Js.Program.resetForNavigation()
 
@@ -1196,6 +1194,111 @@ r2 + r3 + r4 + r5 + mr4 + mr5 + wr4 + wr5 + wtSum + dr
     finally
         Js.Program.resetForNavigation()
 
+let private jsAddSlowGcPoison _depth =
+    let jit = Js.Program.ensureJitInitialized()
+    // Verify explicit root metadata for js_add_slow / js_add_slow_runtime in JavaScriptPack.
+    expect "js_add_slow must have ResultIsRoot" (Js.IR.BuiltinMetadata.resultRootKind "js_add_slow" = Js.IR.BuiltinMetadata.ResultIsRoot)
+    expect "js_add_slow_runtime must have ResultIsRoot" (Js.IR.BuiltinMetadata.resultRootKind "js_add_slow_runtime" = Js.IR.BuiltinMetadata.ResultIsRoot)
+    expect "js_add_slow must root both args" (Js.IR.BuiltinMetadata.builtinRootArgMask "js_add_slow" 2 = [| true; true |])
+    expect "js_add_slow_runtime must root both args" (Js.IR.BuiltinMetadata.builtinRootArgMask "js_add_slow_runtime" 2 = [| true; true |])
+    let oldPoison = Js.Runtime.Builtins.setGcPoison true
+    try
+        let options = [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","1"
+                        "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+                        "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+        let source = """
+function testAddSlowGc() {
+    var acc = 0;
+    for (var i = 0; i < 60; i++) {
+        var e = new TypeError("boom_" + i);
+        var s1 = "prefix_" + e;
+        var s2 = ("TypeError_" + i) + ("_tail_" + (i * 3));
+        var trash = [i, { a: s1, b: s2 }, [1, 2, 3, 4]];
+        if (s1.indexOf("TypeError: boom_" + i) !== 7) throw new Error("bad s1: " + s1);
+        if (s2.indexOf("TypeError_") !== 0) throw new Error("bad s2: " + s2);
+        acc += s1.length + s2.length + trash[2].length;
+    }
+    return acc;
+}
+testAddSlowGc()
+"""
+        let actual, trace = runTieredPageScript "stack-js-add-slow-gc-poison" options source
+        expect "jsAddSlowGcPoison expected backedge tier entry" (trace.Contains("[tier-enter] backedge FuncId=1 ",StringComparison.Ordinal))
+        expectNumber "jsAddSlowGcPoison result" 2942 actual
+    finally
+        Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
+let private localEnvCallAndOsrTier depth =
+    let spine = String.replicate depth "-1"
+    // Unit checks for LocalEnv eligibility, const write protection, and loop-let clone rejection.
+    let localConstWriteFn = fn 501 ["x"] [SVarDecl [{ Name = "c"; Kind = Const; Value = Some(EVar "x") }]; SFunctionDecl("r", fn 502 [] [SReturn(Some(EVar "c"))]); SExpr(EAssign(EVar "c", num 9)); SReturn(Some(EVar "c"))]
+    let forLetCapLoop = SLoop(1, For, Some(SVarDecl [{ Name = "i"; Kind = Let; Value = Some(num 0) }]), Some(EBinary(Js.Lang.Ast.Lt, EVar "i", num 3)), Some(EAssign(EVar "i", EBinary(Js.Lang.Ast.Add, EVar "i", num 1))), [SExpr(EFunction(fn 503 [] [SReturn(Some(EVar "i"))]))])
+    let forLetCapFn = fn 504 [] [forLetCapLoop; SReturn(Some(num 1))]
+    let localOsrLoop = SLoop(2, While, None, Some(EBinary(Js.Lang.Ast.Lt, EVar "i", num 4)), None, [SExpr(EAssign(EVar "acc", EBinary(Js.Lang.Ast.Add, EVar "acc", EVar "i"))); SExpr(EAssign(EVar "i", EBinary(Js.Lang.Ast.Add, EVar "i", num 1)))])
+    let localOsrFn = fn 505 ["n"] [SVarDecl [{ Name = "acc"; Kind = Var; Value = Some(num 0) }; { Name = "i"; Kind = Var; Value = Some(num 0) }]; SFunctionDecl("getAcc", fn 506 [] [SReturn(Some(EVar "acc"))]); localOsrLoop; SReturn(Some(call (EVar "getAcc") []))]
+    expect "write to const LocalEnv must be rejected" (not (Tier.isTierFunctionEligibleWithEnvs Set.empty (Map.ofList ["c", (0, true)]) Map.empty localConstWriteFn))
+    expect "for-let captured loop LocalEnv must be rejected" (not (Tier.isTierFunctionEligibleWithEnvs Set.empty (Map.ofList ["i", (0, false)]) Map.empty forLetCapFn))
+    expect "LocalEnv loop with StackLocal frame should be OSR-eligible" (Tier.isTierLoopEligibleWithEnvs Set.empty (Map.ofList ["acc", (0, false)]) Map.empty localOsrFn localOsrLoop ["n"; "i"; "getAcc"])
+
+    let oldPoison = Js.Runtime.Builtins.setGcPoison true
+    try
+        // 1. Call tiering with LocalEnv (captured param, var, const, catch(e), child->grandchild) + GC stress.
+        let callOpts = [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+                         "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+                         "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+        let callSource =
+            "function makeCounter(start, step){" +
+            "  var total = start; const k = step; var caught = 0;" +
+            "  try { throw 5; } catch (e) { var readExn = function() { return e; }; caught = readExn(); }" +
+            "  function inc(x){ var pad = [x, { v: x }]; total += pad[1].v * k; return function(){ return total + caught; }; }" +
+            "  function get(){ return total + step; }" +
+            "  return inc(3)() + inc(4)() + get()" + spine + ";" +
+            "}" +
+            "makeCounter(1, 2) + makeCounter(10, 3) + makeCounter(20, 4)"
+        let rCall, tCall = runTieredPageScript "stack-js-tier-localenv-call" callOpts callSource
+        expect "localEnvCallAndOsrTier expected call tier entry for makeCounter" (tCall.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
+        // makeCounter(1,2): inc(3) -> total=7 (+5=12), inc(4) -> total=15 (+5=20), get() -> 17 => 49
+        // makeCounter(10,3): inc(3) -> total=19 (+5=24), inc(4) -> total=31 (+5=36), get() -> 34 => 94
+        // makeCounter(20,4): inc(3) -> total=32 (+5=37), inc(4) -> total=48 (+5=53), get() -> 52 => 142
+        // Total = 49 + 94 + 142 - 3*depth = 285 - 3*depth
+        expectNumber "localEnvCallAndOsrTier call result" (285 - 3*depth) rCall
+        Js.Program.resetForNavigation()
+
+        // 2. Backedge OSR with LocalEnv: pre-OSR closure + OSR loop + post-OSR closure sharing exact same b4Env!
+        let osrOpts = [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","0"; "JS_HOT_BACKEDGE","1"
+                        "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+                        "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+        let osrSource =
+            "(function(){" +
+            "  var outerBias = 7;" +
+            "  function osrSharedEnv(n){" +
+            "    var acc = 5; var box = { v: 1 }; const mult = 2;" +
+            "    function preReader(){ return acc + box.v + outerBias; }" +
+            "    var postReader = null;" +
+            "    for (var i = 0; i < n; i++) {" +
+            "      var pad = [i, { x: i + 1 }];" +
+            "      acc += mult + (pad[1].x - pad[0]);" +
+            "      box = { v: box.v + 3 };" +
+            "      outerBias += 1;" +
+            "      if (i === 5) postReader = function(){ return acc * 10 + box.v + outerBias; };" +
+            "    }" +
+            "    acc += 4;" +
+            "    return preReader() + postReader() + acc" + spine + ";" +
+            "  }" +
+            "  return osrSharedEnv(10);" +
+            "})()"
+        let rOsr, tOsr = runTieredPageScript "stack-js-tier-localenv-osr" osrOpts osrSource
+        expect "localEnvCallAndOsrTier expected backedge OSR entry for osrSharedEnv" (tOsr.Contains("[tier-enter] backedge FuncId=2 ",StringComparison.Ordinal))
+        // i=0..9 (10 iters): each iter acc += 3, box.v += 3, outerBias += 1.
+        // After loop: acc = 5 + 30 = 35; +4 -> 39. box.v = 1 + 30 = 31. outerBias = 7 + 10 = 17.
+        // preReader() = 39 + 31 + 17 = 87. postReader() = 39*10 + 31 + 17 = 438.
+        // total = 87 + 438 + 39 - depth = 564 - depth.
+        expectNumber "localEnvCallAndOsrTier backedge OSR result" (564 - depth) rOsr
+    finally
+        Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
@@ -1211,6 +1314,8 @@ let cases : (string * (int -> unit)) list =
       "js-tier-nonlocal-const-tdz",nonLocalEnvConstAndTdz
       "js-tier-nonlocal-backedge-osr",nonLocalEnvBackedgeOsr
       "js-tier-pure-child-functions",pureChildFunctionsTier
+      "js-tier-localenv",localEnvCallAndOsrTier
+      "js-add-slow-gc-poison",jsAddSlowGcPoison
       "js-tier-async-queue",asyncQueueTier
       "js-b4-call-construct-polyic",callConstructPolyIc
       "js-b4-prop-polyic",propPolyIc

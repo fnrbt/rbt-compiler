@@ -3689,12 +3689,24 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let strValB =
                         if htA = 1L && tagB = 0 && int32 b <> 0 && htB = 1L then toOffset absB
                         else js_add_value_to_string b
-                    let lenA = Str.length (Str.open_ strValA)
-                    let lenB = Str.length (Str.open_ strValB)
+                    let mutable absA0 = toAbsolute strValA
+                    while int64 (JsString.tag (JsString.header absA0)) = 7L do
+                        absA0 <- toAbsolute (JsForwarding.forwarded (JsForwarding.header absA0))
+                    let lenA = Str.length absA0
+                    let mutable absB0 = toAbsolute strValB
+                    while int64 (JsString.tag (JsString.header absB0)) = 7L do
+                        absB0 <- toAbsolute (JsForwarding.forwarded (JsForwarding.header absB0))
+                    let lenB = Str.length absB0
                     let newStr = Str.create (lenA + lenB)
-                    // Str.create can trigger GC, so reopen from the tagged roots before copying.
-                    let strA = Str.open_ strValA
-                    let strB = Str.open_ strValB
+                    // Str.create can trigger GC, so chase forwarding on the tagged roots and reopen before copying.
+                    let mutable liveA = toAbsolute strValA
+                    while int64 (JsString.tag (JsString.header liveA)) = 7L do
+                        liveA <- toAbsolute (JsForwarding.forwarded (JsForwarding.header liveA))
+                    let mutable liveB = toAbsolute strValB
+                    while int64 (JsString.tag (JsString.header liveB)) = 7L do
+                        liveB <- toAbsolute (JsForwarding.forwarded (JsForwarding.header liveB))
+                    let strA = Str.open_ (toOffset liveA)
+                    let strB = Str.open_ (toOffset liveB)
                     Str.copy newStr 0L strA 0L lenA
                     Str.copy newStr lenA strB 0L lenB
                     Str.finish newStr

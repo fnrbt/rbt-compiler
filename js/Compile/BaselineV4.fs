@@ -460,8 +460,8 @@ type TieringOptions = {
     Trace: bool
     /// The optional native cell is an execution witness, present only in trace mode.
     /// Produces a main-thread publisher (writes code, registers blocks/perfmap, returns entry addr).
-    PrepareFunction: int64 -> FuncDef -> Set<string> -> Map<string, int * int * bool> -> int64 option -> (unit -> bool) -> Result<PreparedTierPublish, string>
-    PrepareLoop: int64 -> FuncDef -> Stmt -> string list -> Set<string> -> Map<string, int * int * bool> -> int64 option -> (unit -> bool) -> Result<PreparedTierPublish, string>
+    PrepareFunction: int64 -> FuncDef -> Set<string> -> Map<string, int * bool> -> Map<string, int * int * bool> -> int64 option -> (unit -> bool) -> Result<PreparedTierPublish, string>
+    PrepareLoop: int64 -> FuncDef -> Stmt -> string list -> Set<string> -> Map<string, int * bool> -> Map<string, int * int * bool> -> int64 option -> (unit -> bool) -> Result<PreparedTierPublish, string>
 }
 
 type private ThreadedEmitter = {
@@ -530,6 +530,7 @@ and private FunctionLayout = {
     Tiering: TieringOptions option
     GlobalLexicals: Set<string>
     Locals: HashSet<string>
+    ConstLocals: HashSet<string>
     CapturedLocals: HashSet<string>
     EnvSlots: System.Collections.Generic.Dictionary<string, int>
     ParentEnvs: (System.Collections.Generic.Dictionary<string, int> * HashSet<string>) list
@@ -1805,6 +1806,7 @@ let private buildFunctionLayouts tiering globalLexicals parentEnvs rootRaw =
                 Tiering = tiering
                 GlobalLexicals = globalLexicals
                 Locals = emptyReadOnlyHashSet
+                ConstLocals = emptyReadOnlyHashSet
                 CapturedLocals = emptyReadOnlyHashSet
                 EnvSlots = emptyReadOnlyEnvSlots
                 ParentEnvs = ancestors
@@ -1868,6 +1870,7 @@ let private buildFunctionLayouts tiering globalLexicals parentEnvs rootRaw =
                 Tiering = tiering
                 GlobalLexicals = globalLexicals
                 Locals = raw.Locals
+                ConstLocals = raw.ConstLocals
                 CapturedLocals = raw.CapturedLocals
                 EnvSlots = envSlots
                 ParentEnvs = ancestors
@@ -9200,11 +9203,13 @@ let private allowedGlobalsForLayout (layout: FunctionLayout) =
                 globals <- Set.add name globals
         globals
 
-let private parentEnvsForLayout (layout: FunctionLayout) : Result<Map<string, int * int * bool>, string> =
+let private envsForLayout (layout: FunctionLayout) : Result<Map<string, int * bool> * Map<string, int * int * bool>, string> =
+    let mutable localEnvs = Map.empty
     if layout.NeedsEnv then
-        Error "own local environment"
-    elif layout.Bindings.Count = 0 then
-        Ok Map.empty
+        for KeyValue(name, slot) in layout.EnvSlots do
+            localEnvs <- Map.add name (slot, layout.ConstLocals.Contains name) localEnvs
+    if layout.Bindings.Count = 0 then
+        Ok (localEnvs, Map.empty)
     else
         let rec tryEnvConsts depth (envs: (System.Collections.Generic.Dictionary<string, int> * HashSet<string>) list) =
             match envs, depth with
@@ -9212,23 +9217,27 @@ let private parentEnvsForLayout (layout: FunctionLayout) : Result<Map<string, in
             | (_, consts) :: _, 0 -> Some consts
             | _ :: rest, d when d > 0 -> tryEnvConsts (d - 1) rest
             | _ -> None
-        let mutable result = Map.empty
+        let depthBias = if layout.NeedsEnv then 1 else 0
+        let mutable parentEnvs = Map.empty
         let mutable errorReason : string option = None
         for KeyValue(name, binding) in layout.Bindings do
             if errorReason.IsNone then
                 match binding with
-                | LocalEnv _ ->
-                    errorReason <- Some (sprintf "unexpected local environment binding: %s" name)
+                | LocalEnv slot ->
+                    if not layout.NeedsEnv then
+                        errorReason <- Some (sprintf "unexpected local environment binding: %s" name)
+                    else
+                        localEnvs <- Map.add name (slot, layout.ConstLocals.Contains name) localEnvs
                 | ParentEnv(depth, slot) ->
-                    match tryEnvConsts depth layout.ParentEnvs with
+                    match tryEnvConsts (depth - depthBias) layout.ParentEnvs with
                     | Some consts ->
-                        result <- Map.add name (depth, slot, consts.Contains name) result
+                        parentEnvs <- Map.add name (depth, slot, consts.Contains name) parentEnvs
                     | None ->
                         errorReason <- Some (sprintf "parent environment depth %d out of range for %s" depth name)
                 | StackLocal | Global -> ()
         match errorReason with
         | Some why -> Error why
-        | None -> Ok result
+        | None -> Ok (localEnvs, parentEnvs)
 
 /// At this point the iteration's step (for) or test (do/while) has already
 /// executed. There is no operand stack to translate. The canonical side entry
@@ -9241,7 +9250,6 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
         let reason =
             if fn.Kind <> Ordinary || fn.RestParameter.IsSome then Some "suspendable or rest-parameter frame"
             elif emitter.ActiveExceptionHandlers <> 0 || not emitter.FinallyStack.IsEmpty then Some "live handler"
-            elif emitter.Layout.NeedsEnv then Some "captured environment"
             elif not (fn.Body |> List.exists (function SLoop(id, _, _, _, _, _) -> id = siteId | _ -> false)) then
                 Some "not a direct function-body loop"
             else None
@@ -9250,26 +9258,32 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
             if options.Trace then
                 eprintfn "[tier-skip] backedge FuncId=%d siteId=%d: %s" fn.FuncId siteId why
         | None ->
-            match parentEnvsForLayout emitter.Layout with
+            match envsForLayout emitter.Layout with
             | Error why ->
                 if options.Trace then
                     eprintfn "[tier-skip] backedge FuncId=%d siteId=%d: %s" fn.FuncId siteId why
-            | Ok parentEnvs ->
-                let names = emitter.SnapshotLocals
+            | Ok (localEnvs, parentEnvs) ->
+                let hasEnv = not (Map.isEmpty localEnvs)
+                let names =
+                    if hasEnv then
+                        emitter.SnapshotLocals
+                        |> List.filter (fun name -> match bindingRef emitter name with StackLocal -> true | _ -> false)
+                    else
+                        emitter.SnapshotLocals
                 let allowedGlobals = allowedGlobalsForLayout emitter.Layout
                 let eligible =
-                    if Js.Compile.JsIRToHL.isTierLoopEligibleWithEnv allowedGlobals parentEnvs fn loop names then
+                    if Js.Compile.JsIRToHL.isTierLoopEligibleWithEnvs allowedGlobals localEnvs parentEnvs fn loop names then
                         true
                     else
                         if options.Trace then
-                            match Js.Compile.JsIRToHL.checkTierLoopEligibilityWithEnv allowedGlobals parentEnvs fn loop names with
+                            match Js.Compile.JsIRToHL.checkTierLoopEligibilityWithEnvs allowedGlobals localEnvs parentEnvs fn loop names with
                             | Error why -> eprintfn "[tier-skip] backedge FuncId=%d siteId=%d: %s" fn.FuncId siteId why
                             | Ok () -> ()
                         false
                 if eligible then
                     let site =
                         registerTierSite options.BackedgeThreshold fn.FuncId ftIdx (Some siteId) None options.Trace allowedGlobals
-                            (fun heapBase witness checkGen -> options.PrepareLoop heapBase fn loop names allowedGlobals parentEnvs witness checkGen) ignore
+                            (fun heapBase witness checkGen -> options.PrepareLoop heapBase fn loop names allowedGlobals localEnvs parentEnvs witness checkGen) ignore
                     let buf = emitter.Buffer
                     emitFlushStackCache emitter
                     emitValueStackAtBaseCheck buf
@@ -9295,17 +9309,19 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
                     buf.PatchHere(alreadyCompiled)
 
                     // JS-call entry: receiver, count (including the closure), closure,
-                    // then the canonical locals. No JS heap allocation or safepoint
-                    // occurs while building this area. Past the call, the baseline
-                    // activation needs only its native return metadata; the optimized
-                    // frame owns and traces the live JS values.
-                    // Slot k = k-th word from SP: this, count, closure, locals.
-                    let pushed = names.Length + 3
+                    // then the canonical stack locals (plus live b4Env when NeedsEnv).
+                    // No JS heap allocation or safepoint occurs while building this area.
+                    // Past the call, the baseline activation needs only its native return
+                    // metadata; the optimized frame owns and traces the live JS values.
+                    // Slot k = k-th word from SP: this, count, closure, locals[, b4Env].
+                    let extraEnv = if hasEnv then 1 else 0
+                    let argCount = names.Length + extraEnv
+                    let pushed = argCount + 3
                     let area = buf.CallPadFor pushed + Abi.pushSize pushed
                     buf.AdjustSp(-area)
                     buf.Load32(Reg.R1, Reg.FP, thisFrameDisp)
                     buf.Store(Reg.SP, 0, Reg.R1)
-                    buf.MovImm(Reg.R1, int64 ((uint64 (names.Length + 1))))
+                    buf.MovImm(Reg.R1, int64 ((uint64 (argCount + 1))))
                     buf.Store(Reg.SP, 8, Reg.R1)
                     buf.Load32(Reg.R1, Reg.FP, 32)
                     buf.Store(Reg.SP, 16, Reg.R1)
@@ -9313,6 +9329,10 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
                         buf.Load32(Reg.R1, Reg.FP, (localRootDisp emitter name))
                         buf.Sext32(Reg.R1, Reg.R1)
                         buf.Store(Reg.SP, 24 + 8 * i, Reg.R1))
+                    if hasEnv then
+                        buf.Load32(Reg.R1, Reg.FP, envFrameDisp)
+                        buf.Sext32(Reg.R1, Reg.R1)
+                        buf.Store(Reg.SP, 24 + 8 * names.Length, Reg.R1)
                     buf.Store(heapBase, allocPtrDisp, allocPtr)
                     buf.CallReg(Reg.R0)
                     buf.AdjustSp(area)
@@ -10168,16 +10188,16 @@ and private compileFunctionBodyIntoSlot
         match layout.Tiering with
         | Some tier when tier.CallThreshold > 0 && suspend.IsNone ->
             let allowedGlobals = allowedGlobalsForLayout layout
-            match parentEnvsForLayout layout with
-            | Ok parentEnvs when Js.Compile.JsIRToHL.isTierFunctionEligibleWithEnv allowedGlobals parentEnvs fn ->
+            match envsForLayout layout with
+            | Ok (localEnvs, parentEnvs) when Js.Compile.JsIRToHL.isTierFunctionEligibleWithEnvs allowedGlobals localEnvs parentEnvs fn ->
                 let site =
                     registerTierSite tier.CallThreshold fn.FuncId funcIdx None (Some addr) tier.Trace allowedGlobals
-                        (fun heapBase witness checkGen -> tier.PrepareFunction heapBase fn allowedGlobals parentEnvs witness checkGen)
+                        (fun heapBase witness checkGen -> tier.PrepareFunction heapBase fn allowedGlobals localEnvs parentEnvs witness checkGen)
                         (Js.Runtime.FuncTable.patch funcIdx)
                 compileTierEntryStub jit site addr
-            | Ok parentEnvs ->
+            | Ok (localEnvs, parentEnvs) ->
                 if tier.Trace then
-                    match Js.Compile.JsIRToHL.checkTierFunctionEligibilityWithEnv allowedGlobals parentEnvs fn with
+                    match Js.Compile.JsIRToHL.checkTierFunctionEligibilityWithEnvs allowedGlobals localEnvs parentEnvs fn with
                     | Error why -> eprintfn "[tier-skip] call FuncId=%d ftIdx=%d: %s" fn.FuncId funcIdx why
                     | Ok () -> ()
                 addr

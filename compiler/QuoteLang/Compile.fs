@@ -4661,12 +4661,11 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (argImp, _, env') = child env arg
         return (HL.Op(IAdd W64, [zext32To64 argImp; runtimeBuiltin "HeapBase" []]), TInt64, env')
 
-    // toOffset: (absPtr: int64) -> int32 = absPtr - heapBase
+    // toOffset: (absPtr: int64) -> Val = absPtr - heapBase
     | Call(None, mi, [arg]) when mi.Name = "toOffset" ->
         requireRawMemory mi.Name
         let! (argImp, _, env') = child env arg
-        let retTy = typeToTracked mi.ReturnType
-        return (heapRefOfAddress argImp, retTy, env')
+        return (statedJsValue (heapRefOfAddress argImp), TInt64, env')
 
     // heapRef: (absPtr: int64) -> int64 = absPtr - heapBase, a reference
     | Call(None, mi, [arg]) when mi.Name = "heapRef" ->
