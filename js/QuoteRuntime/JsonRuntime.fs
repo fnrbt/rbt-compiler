@@ -78,48 +78,55 @@ let objectQuotation : Expr<JsHeap.Value> =
             else
                 let start = pos + 1L
                 let mutable i = start
-                let mutable out = JsHeap.stringLiteral ""
+                let mutable parts = JsHeap.undefined()
                 let mutable segmentStart = start
                 let mutable sawEscape = false
                 let mutable ok = true
                 let mutable done_ = false
+                let pushSlice (finish: int64) =
+                    if finish > segmentStart then
+                        JsHeap.arrayPush parts (JsHeap.stringSlice source segmentStart (finish - segmentStart)) |> ignore
+                let pushCodeUnit (code: int64) =
+                    JsHeap.arrayPush parts (JsHeap.stringFromCodeUnit code) |> ignore
                 while ok && not done_ && i < len do
                     let code = JsHeap.stringCharCodeAt source i
                     if code = 34L then
                         if sawEscape then
-                            out <- appendSlice out source segmentStart i
+                            pushSlice i
                         done_ <- true
                         i <- i + 1L
                     elif code = 92L then
-                        sawEscape <- true
-                        out <- appendSlice out source segmentStart i
+                        if not sawEscape then
+                            parts <- JsHeap.newArray 0L
+                            sawEscape <- true
+                        pushSlice i
                         if i + 1L >= len then
                             ok <- false
                         else
                             let esc = JsHeap.stringCharCodeAt source (i + 1L)
                             if esc = 34L then
-                                out <- appendCodeUnit out 34L
+                                pushCodeUnit 34L
                                 i <- i + 2L
                             elif esc = 92L then
-                                out <- appendCodeUnit out 92L
+                                pushCodeUnit 92L
                                 i <- i + 2L
                             elif esc = 47L then
-                                out <- appendCodeUnit out 47L
+                                pushCodeUnit 47L
                                 i <- i + 2L
                             elif esc = 98L then
-                                out <- appendCodeUnit out 8L
+                                pushCodeUnit 8L
                                 i <- i + 2L
                             elif esc = 102L then
-                                out <- appendCodeUnit out 12L
+                                pushCodeUnit 12L
                                 i <- i + 2L
                             elif esc = 110L then
-                                out <- appendCodeUnit out 10L
+                                pushCodeUnit 10L
                                 i <- i + 2L
                             elif esc = 114L then
-                                out <- appendCodeUnit out 13L
+                                pushCodeUnit 13L
                                 i <- i + 2L
                             elif esc = 116L then
-                                out <- appendCodeUnit out 9L
+                                pushCodeUnit 9L
                                 i <- i + 2L
                             elif esc = 117L then
                                 if i + 5L < len then
@@ -129,7 +136,7 @@ let objectQuotation : Expr<JsHeap.Value> =
                                     let h3 = hexValue (JsHeap.stringCharCodeAt source (i + 5L))
                                     if h0 >= 0L && h1 >= 0L && h2 >= 0L && h3 >= 0L then
                                         let ch = (((h0 * 16L) + h1) * 16L + h2) * 16L + h3
-                                        out <- appendCodeUnit out ch
+                                        pushCodeUnit ch
                                         i <- i + 6L
                                     else
                                         ok <- false
@@ -144,7 +151,7 @@ let objectQuotation : Expr<JsHeap.Value> =
                         i <- i + 1L
                 if ok && done_ then
                     if sawEscape then
-                        okResult out i
+                        okResult (JsHeap.arrayJoinFast parts (JsHeap.stringLiteral "")) i
                     else
                         okResult (JsHeap.stringSlice source start ((i - 1L) - start)) i
                 else

@@ -511,7 +511,7 @@ let NativeShapeTransitionEntrySize = 32
 // scoped to the currently installed shape table. The cache is not a root or
 // part of a serialized transition table; restoring a world starts it cold.
 let DescriptorMissCacheOffset = int64 NativeShapeTransitionBucketCapacity * int64 NativeShapeTransitionBucketSize
-let DescriptorMissCacheCapacity = 256L
+let DescriptorMissCacheCapacity = 4096L
 let DescriptorMissCacheEntrySize = 16L
 
 [<Literal>]

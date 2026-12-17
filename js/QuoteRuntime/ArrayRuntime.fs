@@ -650,16 +650,16 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     else
                         JsHeap.toString separator
                 let len = lengthOf thisArg
-                let mutable out = JsHeap.stringLiteral ""
+                let strings = JsHeap.newArray 0L
                 let mutable i = 0L
                 while i < len do
-                    if i > 0L then
-                        out <- JsHeap.concat out sep
                     let item = itemAt thisArg i
-                    if not (isUndefinedOrNull item) then
-                        out <- JsHeap.concat out (JsHeap.toString item)
+                    if isUndefinedOrNull item then
+                        JsHeap.arrayPush strings (JsHeap.stringLiteral "") |> ignore
+                    else
+                        JsHeap.arrayPush strings (JsHeap.toString item) |> ignore
                     i <- i + 1L
-                out
+                JsHeap.arrayJoinFast strings sep
 
         /// Array.prototype.toString: `this.join()` when `join` is callable, else the
         /// Object.prototype.toString answer.

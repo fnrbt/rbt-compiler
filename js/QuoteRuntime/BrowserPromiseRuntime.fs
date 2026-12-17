@@ -100,7 +100,11 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
 
         and handlersOf (promise: JsHeap.Value) =
             let handlers = JsHeap.hiddenGet promise JsHeap.HiddenSlot.promiseHandlers
-            if usable handlers then handlers else JsHeap.newArray 0L
+            if usable handlers then handlers
+            else
+                let arr = JsHeap.newArray 0L
+                JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseHandlers arr |> ignore
+                arr
 
         and isPromise (value: JsHeap.Value) =
             let state = stateOf value
@@ -122,7 +126,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         and initPromise (target: JsHeap.Value) (state: int64) (value: JsHeap.Value) =
             JsHeap.hiddenSet target JsHeap.HiddenSlot.promiseState (JsHeap.int state) |> ignore
             JsHeap.hiddenSet target JsHeap.HiddenSlot.promiseValue value |> ignore
-            JsHeap.hiddenSet target JsHeap.HiddenSlot.promiseHandlers (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.promiseHandlers (JsHeap.undefined()) |> ignore
             JsHeap.hiddenSet target JsHeap.HiddenSlot.promiseHandled (JsHeap.bool false) |> ignore
             target
 
@@ -366,15 +370,16 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and drainHandlers (promise: JsHeap.Value) =
-            let state = stateOf promise
-            let value = valueOf promise
-            let handlers = handlersOf promise
-            JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseHandlers (JsHeap.newArray 0L) |> ignore
-            let len = JsHeap.arrayLength handlers
-            let mutable i = 0L
-            while i < len do
-                queueReaction (JsHeap.arrayGetIndex handlers i) state value |> ignore
-                i <- i + 1L
+            let handlers = JsHeap.hiddenGet promise JsHeap.HiddenSlot.promiseHandlers
+            if usable handlers then
+                let state = stateOf promise
+                let value = valueOf promise
+                JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseHandlers (JsHeap.undefined()) |> ignore
+                let len = JsHeap.arrayLength handlers
+                let mutable i = 0L
+                while i < len do
+                    queueReaction (JsHeap.arrayGetIndex handlers i) state value |> ignore
+                    i <- i + 1L
             JsHeap.undefined()
 
         and settlePromise (promise: JsHeap.Value) (state: int64) (value: JsHeap.Value) =
