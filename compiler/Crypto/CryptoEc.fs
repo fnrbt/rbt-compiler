@@ -654,6 +654,54 @@ let p256ScalarCheck (a: Asm) =
     a.and_(rax, rbx)
     epilogue a f
 
+/// crypto_p256_ecdsa_verify(sig64 rdi (r||s BE), pub64 rsi (x||y BE), hash rdx, hashLen rcx)
+/// -> 1 if sig is a valid ECDSA P-256 signature of the (already hashed) message
+/// (FIPS 186-5 6.4.2: e = leftmost 256 bits of the hash). All inputs are public;
+/// the code is constant time anyway (fixed 256-bit ladders, no early exit).
+let p256EcdsaVerify (a: Asm) =
+    let mdn = a.L "p256n"
+    a.Data(mdn, descriptor P256_N)
+    let nm2 = constData a "nm2" (P256_N - BigInteger(2))
+    let g = a.L "G"
+    let be (v: BigInteger) = v.ToByteArray(isUnsigned = true, isBigEndian = true) |> fun b -> Array.append (Array.zeroCreate (32 - b.Length)) b
+    a.Data(g, Array.append (be P256_GX) (be P256_GY))
+    // frame: Q 0 (96) | A 96 (96) | B 192 (96) | Gp 288 (96) | scalars 384 (8 x 32) | out 640 (64)
+    let QP, AP, BP, GP, SB, OUT = 0, 96, 192, 288, 384, 640
+    let R, S, E, W, U1, U2, T, X = 0, 1, 2, 3, 4, 5, 6, 7
+    let p = FieldProg(a, mdn, SB)
+    let f = prologue a calleeSaved 704
+    a.mov(rbx, rdi); a.mov(r12, rsi); a.mov(r13, rdx); a.mov(r14, rcx)
+    // e = int(hash[0 .. min(len,32))) mod n
+    a.movi(rax, 32); a.cmp(r14, rax); a.cmov(cA, r14, rax)
+    p.Addr(rdi, E); a.mov(rsi, r13); a.mov(rdx, r14); a.movi(rcx, 1); a.call "crypto_p256_reduce"
+    p.Addr(rdi, E); p.Addr(rsi, E); a.call "be32"
+    // r, s in [1, n)
+    p.Addr(rdi, R); a.mov(rsi, rbx); a.call "be32"
+    p.Addr(rdi, S); a.lea(rsi, m rbx 32); a.call "be32"
+    p.Addr(rdi, R); a.lea(rsi, rip mdn); a.call "mm_lt"; a.mov(r15, rax)
+    p.Addr(rdi, S); a.lea(rsi, rip mdn); a.call "mm_lt"; a.and_(r15, rax)
+    p.IsZero R; a.xori(rax, 1); a.and_(r15, rax)
+    p.IsZero S; a.xori(rax, 1); a.and_(r15, rax)
+    // Q valid (on the curve, coordinates < p); G
+    a.lea(rdi, m rsp QP); a.mov(rsi, r12); a.call "p256_load"; a.and_(r15, rax)
+    a.lea(rdi, m rsp GP); a.lea(rsi, rip g); a.call "p256_load"
+    // w = s^-1 ; u1 = e*w ; u2 = r*w  (mod n, through the Montgomery domain)
+    p.ToMont(S, S); p.Pow(W, S, nm2, 256)
+    p.ToMont(E, E); p.Mul(U1, E, W); p.FromMont(U1, U1, T)
+    p.ToMont(T, R); p.Mul(U2, T, W); p.FromMont(U2, U2, T)
+    // A = u1*G + u2*Q (complete addition: infinity and doubling handled)
+    a.lea(rdi, m rsp AP); p.Addr(rsi, U1); a.lea(rdx, m rsp GP); a.call "p256_ladder"
+    a.lea(rdi, m rsp BP); p.Addr(rsi, U2); a.lea(rdx, m rsp QP); a.call "p256_ladder"
+    a.lea(rdi, m rsp AP); a.lea(rsi, m rsp AP); a.lea(rdx, m rsp BP); a.call "p256_padd"
+    a.lea(rdi, m rsp OUT); a.lea(rsi, m rsp AP); a.call "p256_store"; a.and_(r15, rax)
+    // x mod n == r
+    p.Addr(rdi, X); a.lea(rsi, m rsp OUT); a.call "be32"
+    p.Addr(rdi, X); p.Addr(rsi, X); a.lea(rdx, rip mdn); a.call "mm_reduce"
+    for k in 0 .. 3 do (a.ld(rax, m rsp (p.Off R + 8 * k)); a.xormr(m rsp (p.Off X + 8 * k), rax))
+    p.IsZero X; a.and_(r15, rax)
+    a.mov(rax, r15)
+    epilogue a f
+
 // ---------------------------------------------------------------------------
 // SAE password element derivation (IEEE 802.11-2020 12.4.4.2), group 19
 // ---------------------------------------------------------------------------
@@ -1008,4 +1056,360 @@ let edVerify (a: Asm) =
     a.mov(r15, rax)
     zeroBytes a rsp 0 FRAME
     a.mov(rax, r15)
+    epilogue a f
+
+// ---------------------------------------------------------------------------
+// RSA signature verification (RFC 8017): public-key operation over a generic
+// N-limb Montgomery engine (moduli of 512..4096 bits), then the EMSA-PKCS1-v1_5
+// and EMSA-PSS checks. Everything here is public data (signature, key, hash),
+// so loops and branches on it are fine; exponents are public too.
+// ---------------------------------------------------------------------------
+
+/// Bignum context in the caller's frame: nl | n0 | n[64 qwords] | t[66 qwords]
+let BN_NL, BN_N0, BN_N, BN_T, BN_SIZE = 0, 8, 16, 528, 1056
+
+/// bn_mont_mul(r rdi, a rsi, b rdx, ctx rcx): r = a*b/R mod n (a, b < n; CIOS;
+/// r may alias a or b). nl >= 2.
+let bnMontMul (a: Asm) =
+    let f = prologue a calleeSaved 16
+    a.mov(rbx, rsi); a.mov(r12, rdx); a.lea(r13, m rcx BN_N); a.ld(r14, m rcx BN_NL); a.lea(r15, m rcx BN_T)
+    a.st(m rsp 0, rdi); a.ld(rax, m rcx BN_N0); a.st(m rsp 8, rax)
+    a.xor32(rax, rax); a.xor32(rcx, rcx); a.lea(rdx, m r14 2)
+    let z = a.L "z"
+    a.Label z; a.st(mx r15 rcx 8 0, rax); a.inc rcx; a.cmp(rcx, rdx); a.jcc(cB, z)
+    a.xor32(rsi, rsi)
+    let outer = a.L "o"
+    a.Label outer
+    // t += a * b[i]
+    a.ld(r11, mx r12 rsi 8 0); a.xor32(r10, r10); a.xor32(rcx, rcx)
+    let l1 = a.L "l1"
+    a.Label l1
+    a.ld(rax, mx rbx rcx 8 0); a.mul r11
+    a.add(rax, r10); a.adci(rdx, 0)
+    a.addm(rax, mx r15 rcx 8 0); a.adci(rdx, 0)
+    a.st(mx r15 rcx 8 0, rax); a.mov(r10, rdx)
+    a.inc rcx; a.cmp(rcx, r14); a.jcc(cB, l1)
+    a.ld(rax, mx r15 rcx 8 0); a.add(rax, r10); a.st(mx r15 rcx 8 0, rax)
+    a.movi(rdx, 0); a.adci(rdx, 0); a.st(mx r15 rcx 8 8, rdx)
+    // m = t[0] * n0 ; t = (t + m*n) / 2^64
+    a.ld(r11, m r15 0); a.ld(rax, m rsp 8); a.imul(r11, rax)
+    a.mov(rax, r11); a.mulm(m r13 0); a.addm(rax, m r15 0); a.adci(rdx, 0); a.mov(r10, rdx)
+    a.movi(rcx, 1)
+    let l2 = a.L "l2"
+    a.Label l2
+    a.ld(rax, mx r13 rcx 8 0); a.mul r11
+    a.add(rax, r10); a.adci(rdx, 0)
+    a.addm(rax, mx r15 rcx 8 0); a.adci(rdx, 0)
+    a.st(mx r15 rcx 8 -8, rax); a.mov(r10, rdx)
+    a.inc rcx; a.cmp(rcx, r14); a.jcc(cB, l2)
+    a.ld(rax, mx r15 rcx 8 0); a.add(rax, r10); a.st(mx r15 rcx 8 -8, rax)
+    a.ld(rax, mx r15 rcx 8 8); a.adci(rax, 0); a.st(mx r15 rcx 8 0, rax)
+    a.inc rsi; a.cmp(rsi, r14); a.jcc(cB, outer)
+    // r = t >= n ? t - n : t   (t < 2n)
+    a.ld(rdi, m rsp 0)
+    a.mov(r8, r14); a.xor32(rcx, rcx)
+    let l3 = a.L "l3"
+    a.Label l3
+    a.ld(rax, mx r15 rcx 8 0); a.sbbm(rax, mx r13 rcx 8 0); a.st(mx rdi rcx 8 0, rax)
+    a.lea(rcx, m rcx 1); a.dec r8; a.jcc(cNE, l3)
+    a.ld(rax, mx r15 r14 8 0); a.sbbi(rax, 0); a.sbb(r10, r10)     // -1: t < n, keep t
+    a.xor32(rcx, rcx)
+    let l4 = a.L "l4"
+    a.Label l4
+    a.ld(rax, mx r15 rcx 8 0); a.xorm(rax, mx rdi rcx 8 0); a.and_(rax, r10); a.xormr(mx rdi rcx 8 0, rax)
+    a.inc rcx; a.cmp(rcx, r14); a.jcc(cB, l4)
+    epilogue a f
+
+/// bn_from_be(dst rdi, src rsi, len rdx, nl rcx): dst (nl qwords LE) = int(src, big-endian)
+let bnFromBe (a: Asm) =
+    a.xor32(rax, rax); a.xor32(r8, r8)
+    let z = a.L "z"
+    a.Label z; a.st(mx rdi r8 8 0, rax); a.inc r8; a.cmp(r8, rcx); a.jcc(cB, z)
+    let d = a.L "d"
+    a.test(rdx, rdx); a.jcc(cE, d)
+    a.xor32(rcx, rcx)
+    let l = a.L "l"
+    a.Label l
+    a.mov(rax, rdx); a.sub(rax, rcx); a.ld8(rax, mx rsi rax 1 -1); a.st8(mx rdi rcx 1 0, rax)
+    a.inc rcx; a.cmp(rcx, rdx); a.jcc(cB, l)
+    a.Label d
+    a.ret()
+
+/// bn_to_be(dst rdi, src rsi (LE), len rdx): dst = low len bytes of src, big-endian
+let bnToBe (a: Asm) =
+    let d = a.L "d"
+    a.test(rdx, rdx); a.jcc(cE, d)
+    a.xor32(rcx, rcx)
+    let l = a.L "l"
+    a.Label l
+    a.ld8(rax, mx rsi rcx 1 0); a.mov(r8, rdx); a.sub(r8, rcx); a.st8(mx rdi r8 1 -1, rax)
+    a.inc rcx; a.cmp(rcx, rdx); a.jcc(cB, l)
+    a.Label d
+    a.ret()
+
+/// bn_lt(a rdi, b rsi, nl rdx) -> 1 if a < b
+let bnLt (a: Asm) =
+    a.mov(r8, rdx); a.xor32(rcx, rcx)
+    let l = a.L "l"
+    a.Label l
+    a.ld(rax, mx rdi rcx 8 0); a.sbbm(rax, mx rsi rcx 8 0)
+    a.lea(rcx, m rcx 1); a.dec r8; a.jcc(cNE, l)
+    a.sbb(rax, rax); a.neg rax
+    a.ret()
+
+/// bn_dbl_mod(x rdi, ctx rsi): x = 2x mod n (x < n); uses ctx.t as scratch
+let bnDblMod (a: Asm) =
+    a.ld(rdx, m rsi BN_NL); a.lea(r9, m rsi BN_N); a.lea(r10, m rsi BN_T)
+    // t = x << 1 (carry out -> r11)
+    a.mov(r8, rdx); a.xor32(rcx, rcx)
+    let l1 = a.L "l1"
+    a.Label l1
+    a.ld(rax, mx rdi rcx 8 0); a.adc(rax, rax); a.st(mx r10 rcx 8 0, rax)
+    a.lea(rcx, m rcx 1); a.dec r8; a.jcc(cNE, l1)
+    a.sbb(r11, r11)
+    // x = t - n (borrow -> rax)
+    a.mov(r8, rdx); a.xor32(rcx, rcx)
+    let l2 = a.L "l2"
+    a.Label l2
+    a.ld(rax, mx r10 rcx 8 0); a.sbbm(rax, mx r9 rcx 8 0); a.st(mx rdi rcx 8 0, rax)
+    a.lea(rcx, m rcx 1); a.dec r8; a.jcc(cNE, l2)
+    a.sbb(rax, rax)
+    // keep t when (borrow and no carry)
+    a.not_(r11); a.and_(rax, r11)
+    a.xor32(rcx, rcx)
+    let l3 = a.L "l3"
+    a.Label l3
+    a.ld(r8, mx r10 rcx 8 0); a.xorm(r8, mx rdi rcx 8 0); a.and_(r8, rax); a.xormr(mx rdi rcx 8 0, r8)
+    a.inc rcx; a.cmp(rcx, rdx); a.jcc(cB, l3)
+    a.ret()
+
+/// crypto_rsa_public(out rdi, in rsi, inLen rdx, n rcx, nLen r8, e r9) -> 1, writing
+/// out = in^e mod n as nLen big-endian bytes; 0 (out untouched) unless
+/// 64 <= nLen <= 512, n[0] <> 0, n odd, inLen = nLen, in < n and e >= 1.
+let rsaPublic (a: Asm) =
+    let CTX, X, XM, ACC, R2, ONE, EV = 0, 1056, 1568, 2080, 2592, 3104, 3616
+    let f = prologue a calleeSaved 3632
+    a.mov(rbx, rdi); a.mov(r12, rsi); a.mov(r13, rdx); a.mov(r14, rcx); a.mov(r15, r8)
+    a.st(m rsp EV, r9)
+    let fail = a.L "fail"
+    let fin = a.L "fin"
+    a.cmp(r13, r15); a.jcc(cNE, fail)
+    a.cmpi(r15, 64); a.jcc(cB, fail); a.cmpi(r15, 512); a.jcc(cA, fail)
+    a.ld8(rax, m r14 0); a.test(rax, rax); a.jcc(cE, fail)
+    a.ld8(rax, mx r14 r15 1 -1); a.testi(rax, 1); a.jcc(cE, fail)
+    a.test(r9, r9); a.jcc(cE, fail)
+    // ctx: nl, n, n0
+    a.lea(rcx, m r15 7); a.shr(rcx, 3); a.st(m rsp (CTX + BN_NL), rcx)
+    a.lea(rdi, m rsp (CTX + BN_N)); a.mov(rsi, r14); a.mov(rdx, r15); a.call "bn_from_be"
+    a.lea(rdi, m rsp X); a.mov(rsi, r12); a.mov(rdx, r13); a.ld(rcx, m rsp (CTX + BN_NL)); a.call "bn_from_be"
+    a.lea(rdi, m rsp X); a.lea(rsi, m rsp (CTX + BN_N)); a.ld(rdx, m rsp (CTX + BN_NL)); a.call "bn_lt"
+    a.test(rax, rax); a.jcc(cE, fail)
+    // n0 = -n[0]^-1 mod 2^64 (Newton: x = n is correct to 3 bits; 5 steps -> 96)
+    a.ld(rax, m rsp (CTX + BN_N)); a.mov(r8, rax)
+    for _ in 1 .. 5 do
+        a.mov(r9, rax); a.imul(r9, r8); a.movi(r10, 2); a.sub(r10, r9); a.imul(r8, r10)
+    a.neg r8; a.st(m rsp (CTX + BN_N0), r8)
+    // R2 = 2^(2*64*nl) mod n by doubling 1
+    a.lea(rdi, m rsp R2); a.xor32(rsi, rsi); a.mov(rdx, rsi); a.ld(rcx, m rsp (CTX + BN_NL)); a.call "bn_from_be"
+    a.lea(rdi, m rsp ONE); a.xor32(rsi, rsi); a.mov(rdx, rsi); a.ld(rcx, m rsp (CTX + BN_NL)); a.call "bn_from_be"
+    a.sti(m rsp R2, 1); a.sti(m rsp ONE, 1)
+    a.ld(r13, m rsp (CTX + BN_NL)); a.shl(r13, 7)
+    let dbl = a.L "dbl"
+    a.Label dbl
+    a.lea(rdi, m rsp R2); a.lea(rsi, m rsp CTX); a.call "bn_dbl_mod"
+    a.dec r13; a.jcc(cNE, dbl)
+    // XM = X*R ; ACC = XM ; left-to-right square-and-multiply over e
+    a.lea(rdi, m rsp XM); a.lea(rsi, m rsp X); a.lea(rdx, m rsp R2); a.lea(rcx, m rsp CTX); a.call "bn_mont_mul"
+    a.lea(rdi, m rsp ACC); a.lea(rsi, m rsp X); a.lea(rdx, m rsp R2); a.lea(rcx, m rsp CTX); a.call "bn_mont_mul"
+    // r13 = index of e's top bit
+    a.ld(rax, m rsp EV); a.movsi(r13, -1)
+    let tb = a.L "tb"
+    a.Label tb; a.inc r13; a.shr(rax, 1); a.jcc(cNE, tb)
+    let ex = a.L "ex"
+    let exd = a.L "exd"
+    let skip = a.L "sk"
+    a.Label ex
+    a.test(r13, r13); a.jcc(cE, exd)
+    a.dec r13
+    a.lea(rdi, m rsp ACC); a.lea(rsi, m rsp ACC); a.lea(rdx, m rsp ACC); a.lea(rcx, m rsp CTX); a.call "bn_mont_mul"
+    a.ld(rax, m rsp EV); a.mov(rcx, r13); a.shrcl rax; a.testi(rax, 1); a.jcc(cE, skip)
+    a.lea(rdi, m rsp ACC); a.lea(rsi, m rsp ACC); a.lea(rdx, m rsp XM); a.lea(rcx, m rsp CTX); a.call "bn_mont_mul"
+    a.Label skip
+    a.jmp ex
+    a.Label exd
+    a.lea(rdi, m rsp ACC); a.lea(rsi, m rsp ACC); a.lea(rdx, m rsp ONE); a.lea(rcx, m rsp CTX); a.call "bn_mont_mul"
+    a.mov(rdi, rbx); a.lea(rsi, m rsp ACC); a.mov(rdx, r15); a.call "bn_to_be"
+    a.movi(rax, 1); a.jmp fin
+    a.Label fail
+    a.xor32(rax, rax)
+    a.Label fin
+    epilogue a f
+
+let private rsaHashes =
+    // alg id, digest length, DER DigestInfo prefix (RFC 8017 9.2 note 1)
+    [ 1, 20, "3021300906052b0e03021a05000414"
+      2, 28, "302d300d06096086480165030402040500041c"
+      3, 32, "3031300d060960864801650304020105000420"
+      4, 48, "3041300d060960864801650304020205000430"
+      5, 64, "3051300d060960864801650304020305000440" ]
+
+/// rax = digest length of alg in `reg` (1..5), jumps to `fail` otherwise. Clobbers rax, r11.
+let private hashLenOf (a: Asm) (tbl: string) (reg: int) (fail: string) =
+    a.mov(rax, reg); a.subi(rax, 1); a.cmpi(rax, 5); a.jcc(cAE, fail)
+    a.lea(r11, rip tbl); a.ld8(rax, mx r11 reg 1 0)
+
+let private hashLenTable (a: Asm) =
+    let t = a.L "hl"
+    a.Data(t, [| 0uy; 20uy; 28uy; 32uy; 48uy; 64uy; 0uy; 0uy |])
+    t
+
+/// crypto_rsa_pkcs1_verify(sig rdi, sigLen rsi, n rdx, nLen rcx, e r8, hash r9, hashAlg [7th])
+/// -> 1 if sig is a valid RSASSA-PKCS1-v1_5 signature (EMSA-PKCS1-v1_5 encoding
+/// compared in full) of the digest `hash` (hashAlg 1 SHA-1 .. 5 SHA-512).
+let rsaPkcs1Verify (a: Asm) =
+    let EM, EXP = 0, 512
+    let pfx = rsaHashes |> List.map (fun (id, hl, p) ->
+        let l = a.L (sprintf "pfx%d" id)
+        a.Data(l, System.Convert.FromHexString p)
+        (id, hl, l, p.Length / 2))
+    let f = prologue a calleeSaved 1024
+    let fail = a.L "fail"
+    let fin = a.L "fin"
+    a.mov(rbx, r9); a.mov(r12, rcx); a.ld(r13, stackArg 0)
+    a.mov(r9, r8); a.mov(r8, rcx); a.mov(rcx, rdx); a.mov(rdx, rsi); a.mov(rsi, rdi); a.lea(rdi, m rsp EM)
+    a.call "crypto_rsa_public"
+    a.test(rax, rax); a.jcc(cE, fail)
+    let have = a.L "have"
+    for (id, hl, l, plen) in pfx do
+        let next = a.L "nx"
+        a.cmpi(r13, id); a.jcc(cNE, next)
+        a.lea(rsi, rip l); a.movi(r14, plen); a.movi(r15, hl); a.jmp have
+        a.Label next
+    a.jmp fail
+    a.Label have
+    // k >= tLen + 11
+    a.lea(rax, mx r14 r15 1 11); a.cmp(r12, rax); a.jcc(cB, fail)
+    // EXP = 00 01 FF.. 00 prefix hash
+    a.sti8(m rsp EXP, 0); a.sti8(m rsp (EXP + 1), 1)
+    a.mov(r8, rsi)
+    a.lea(rdi, m rsp (EXP + 2)); a.mov(rcx, r12); a.sub(rcx, r14); a.sub(rcx, r15); a.subi(rcx, 3)
+    a.movi(rax, 0xFF); a.repStosb()
+    a.sti8(m rdi 0, 0); a.inc rdi
+    a.mov(rsi, r8); a.mov(rcx, r14); a.repMovsb()
+    a.mov(rsi, rbx); a.mov(rcx, r15); a.repMovsb()
+    // compare all k bytes
+    a.xor32(rax, rax); a.xor32(rcx, rcx)
+    let cmpL = a.L "c"
+    a.Label cmpL
+    a.ld8(rdx, mx rsp rcx 1 EM); a.ld8(r8, mx rsp rcx 1 EXP); a.xor32(rdx, r8); a.or_(rax, rdx)
+    a.inc rcx; a.cmp(rcx, r12); a.jcc(cB, cmpL)
+    a.test(rax, rax); a.setcc(cE, rax); a.movzx8(rax, rax)
+    a.jmp fin
+    a.Label fail
+    a.xor32(rax, rax)
+    a.Label fin
+    epilogue a f
+
+/// crypto_rsa_pss_verify(sig rdi, sigLen rsi, n rdx, nLen rcx, e r8, mHash r9,
+///   hashAlg [7th], mgfAlg [8th], sLen [9th] (-1 = any), feat [10th])
+/// -> 1 if sig is a valid RSASSA-PSS signature (EMSA-PSS-VERIFY, MGF1) of the
+/// digest mHash. emBits = modBits - 1.
+let rsaPssVerify (a: Asm) =
+    let EMF, DB, MP, HB, HO = 0, 512, 1024, 1632, 1712
+    let MGFH, MASK, SLEN, EMLEN, CTR, OFF = 1776, 1784, 1792, 1800, 1808, 1816
+    let tbl = hashLenTable a
+    let f = prologue a calleeSaved 1856
+    let fail = a.L "fail"
+    let fin = a.L "fin"
+    // rbx = mHash, r12 = k, r13 = n (then EM), r14 = dbLen, r15 = hLen
+    a.mov(rbx, r9); a.mov(r12, rcx); a.mov(r13, rdx)
+    a.mov(r9, r8); a.mov(r8, rcx); a.mov(rcx, rdx); a.mov(rdx, rsi); a.mov(rsi, rdi); a.lea(rdi, m rsp EMF)
+    a.call "crypto_rsa_public"
+    a.test(rax, rax); a.jcc(cE, fail)
+    a.ld(rcx, stackArg 0); hashLenOf a tbl rcx fail; a.mov(r15, rax)
+    a.ld(rcx, stackArg 1); hashLenOf a tbl rcx fail; a.st(m rsp MGFH, rax)
+    // lz = leading zero bits of n[0] (n[0] <> 0); emBits = 8k - lz - 1
+    a.ld8(rax, m r13 0); a.xor32(rcx, rcx)
+    let lz = a.L "lz"
+    let lzd = a.L "lzd"
+    a.Label lz; a.testi(rax, 0x80); a.jcc(cNE, lzd); a.shl(rax, 1); a.inc rcx; a.jmp lz
+    a.Label lzd
+    let full = a.L "full"
+    let haveEm = a.L "hem"
+    a.cmpi(rcx, 7); a.jcc(cNE, full)
+    // emLen = k - 1, no top bits to clear; the leading octet must be 0
+    a.ld8(rax, m rsp EMF); a.test(rax, rax); a.jcc(cNE, fail)
+    a.lea(r13, m rsp (EMF + 1)); a.lea(rax, m r12 -1); a.st(m rsp EMLEN, rax)
+    a.movi(rax, 0xFF); a.st(m rsp MASK, rax); a.jmp haveEm
+    a.Label full
+    a.lea(r13, m rsp EMF); a.st(m rsp EMLEN, r12)
+    a.inc rcx; a.movi(rax, 0xFF); a.shrcl rax; a.st(m rsp MASK, rax)
+    a.Label haveEm
+    // length checks: emLen >= hLen + max(sLen, 0) + 2
+    a.ld(rax, stackArg 2); a.st(m rsp SLEN, rax)
+    a.xor32(rcx, rcx); a.test(rax, rax); a.cmov(cS, rax, rcx)
+    a.add(rax, r15); a.addi(rax, 2); a.ld(rcx, m rsp EMLEN); a.cmp(rcx, rax); a.jcc(cB, fail)
+    // trailer 0xbc, top bits zero
+    a.ld8(rax, mx r13 rcx 1 -1); a.cmpi(rax, 0xBC); a.jcc(cNE, fail)
+    a.ld8(rax, m r13 0); a.ld(rdx, m rsp MASK); a.not_(rdx); a.test(rax, rdx); a.jcc(cNE, fail)
+    // dbLen = emLen - hLen - 1 ; DB = maskedDB ; HB = H
+    a.mov(r14, rcx); a.sub(r14, r15); a.dec r14
+    a.lea(rdi, m rsp DB); a.mov(rsi, r13); a.mov(rcx, r14); a.repMovsb()
+    a.lea(rdi, m rsp HB); a.lea(rsi, mx r13 r14 1 0); a.mov(rcx, r15); a.repMovsb()
+    // DB ^= MGF1(H, dbLen)
+    a.sti(m rsp CTR, 0); a.sti(m rsp OFF, 0)
+    let mgf = a.L "mgf"
+    let mgfd = a.L "mgfd"
+    a.Label mgf
+    a.ld(rax, m rsp OFF); a.cmp(rax, r14); a.jcc(cAE, mgfd)
+    a.ld(rax, m rsp CTR); a.bswap32 rax; a.st32(mx rsp r15 1 HB, rax)
+    a.ld(rdi, stackArg 1); a.lea(rsi, m rsp HO); a.lea(rdx, m rsp HB); a.lea(rcx, m r15 4); a.ld(r8, stackArg 3)
+    a.call "crypto_hash"
+    // n = min(mgfHLen, dbLen - off)
+    a.ld(rdx, m rsp OFF); a.mov(rcx, r14); a.sub(rcx, rdx); a.ld(rax, m rsp MGFH); a.cmp(rcx, rax); a.cmov(cA, rcx, rax)
+    a.xor32(r8, r8)
+    let xl = a.L "xl"
+    a.Label xl
+    a.ld8(rax, mx rsp r8 1 HO); a.lea(r9, mx rsp rdx 1 DB); a.xor32m(rax, mx r9 r8 1 0)
+    a.st8(mx r9 r8 1 0, rax)
+    a.inc r8; a.cmp(r8, rcx); a.jcc(cB, xl)
+    a.ld(rax, m rsp MGFH); a.addmr(m rsp OFF, rax); a.addmi(m rsp CTR, 1)
+    a.jmp mgf
+    a.Label mgfd
+    a.ld8(rax, m rsp DB); a.andm(rax, m rsp MASK); a.st8(m rsp DB, rax)
+    // DB = 00..00 01 salt
+    a.xor32(rcx, rcx)
+    let sc = a.L "sc"
+    let scd = a.L "scd"
+    a.Label sc
+    a.cmp(rcx, r14); a.jcc(cAE, fail)
+    a.ld8(rax, mx rsp rcx 1 DB); a.test(rax, rax); a.jcc(cNE, scd)
+    a.inc rcx; a.jmp sc
+    a.Label scd
+    a.cmpi(rax, 1); a.jcc(cNE, fail)
+    // salt length = dbLen - idx - 1 ; must equal sLen when given
+    a.mov(rax, r14); a.sub(rax, rcx); a.dec rax
+    a.ld(rdx, m rsp SLEN); a.test(rdx, rdx)
+    let anyS = a.L "any"
+    a.jcc(cS, anyS)
+    a.cmp(rdx, rax); a.jcc(cNE, fail)
+    a.Label anyS
+    a.st(m rsp SLEN, rax)
+    // M' = 00*8 | mHash | salt ; H' = Hash(M')
+    a.sti(m rsp MP, 0)
+    a.lea(rdi, m rsp (MP + 8)); a.mov(rsi, rbx); a.mov(rcx, r15); a.repMovsb()
+    a.ld(rcx, m rsp SLEN)
+    a.lea(rsi, mx rsp r14 1 DB); a.sub(rsi, rcx); a.repMovsb()
+    a.ld(rdi, stackArg 0); a.lea(rsi, m rsp HO); a.lea(rdx, m rsp MP); a.ld(rcx, m rsp SLEN); a.lea(rcx, mx rcx r15 1 8); a.ld(r8, stackArg 3)
+    a.call "crypto_hash"
+    a.xor32(rax, rax); a.xor32(rcx, rcx)
+    let cmpL = a.L "c"
+    a.Label cmpL
+    a.ld8(rdx, mx rsp rcx 1 HO); a.lea(r8, mx r13 r14 1 0); a.ld8(r8, mx r8 rcx 1 0); a.xor32(rdx, r8); a.or_(rax, rdx)
+    a.inc rcx; a.cmp(rcx, r15); a.jcc(cB, cmpL)
+    a.test(rax, rax); a.setcc(cE, rax); a.movzx8(rax, rax)
+    a.jmp fin
+    a.Label fail
+    a.xor32(rax, rax)
+    a.Label fin
     epilogue a f

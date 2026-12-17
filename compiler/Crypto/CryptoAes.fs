@@ -1259,3 +1259,102 @@ let aesKeyUnwrap (a: Asm) =
     a.Label bad
     a.xor32(rax, rax)
     epilogue a f
+
+// ============================================================================
+// Bluetooth LE Secure Connections (Core 5.3 Vol 3 Part H 2.2.5-2.2.9, 2.2.2):
+// f4, f5, f6, g2 (AES-CMAC) and ah (AES-128). Inputs and outputs are byte
+// strings most significant octet first, as in the spec text (SMP PDUs carry
+// them little endian: the caller reverses). Keys live only in the routine's
+// frame (zeroed on exit).
+// ============================================================================
+let private leFrame = AES_CTX_SIZE + 128            // ctx | message (<= 80) | T (16)
+let private leMsg = AES_CTX_SIZE
+let private leT = AES_CTX_SIZE + 96
+
+/// copy n bytes from register src to [rsp + off] (clobbers rdi, rsi, rcx)
+let private leCopy (a: Asm) (off: int) (src: Mem) (n: int) =
+    a.lea(rdi, m rsp off); a.ld(rsi, src); a.movi(rcx, n); a.repMovsb()
+
+/// key init from [key] (16 bytes) then CMAC over [rsp+leMsg, len) into out
+let private leCmac (a: Asm) (key: Mem) (out: Mem) (len: int) (feat: Mem) =
+    a.mov(rdi, rsp); a.ld(rsi, key); a.movi(rdx, 16); a.ld(rcx, feat); a.call "crypto_aes_init"
+    a.mov(rdi, rsp); a.ld(rsi, out); a.lea(rdx, m rsp leMsg); a.movi(rcx, len); a.ld(r8, feat); a.call "crypto_aes_cmac"
+
+/// Save the register args to the frame (slots at leT + 16 + 8k) so helpers can use them as memory operands.
+let private leArgs (a: Asm) (n: int) =
+    let regs = [| rdi; rsi; rdx; rcx; r8; r9 |]
+    for k in 0 .. min n 6 - 1 do a.st(m rsp (leT + 16 + 8 * k), regs.[k])
+    for k in 6 .. n - 1 do (a.ld(rax, stackArg (k - 6)); a.st(m rsp (leT + 16 + 8 * k), rax))
+let private arg k = m rsp (leT + 16 + 8 * k)
+
+/// crypto_le_f4(out16, u32, v32, x16, z, feat) = AES-CMAC_X(U || V || Z)
+let leF4 (a: Asm) =
+    let f = prologue a calleeSaved (leFrame + 128)
+    leArgs a 6
+    leCopy a leMsg (arg 1) 32; leCopy a (leMsg + 32) (arg 2) 32
+    a.ld(rax, arg 4); a.st8(m rsp (leMsg + 64), rax)
+    leCmac a (arg 3) (arg 0) 65 (arg 5)
+    zeroBytes a rsp 0 (leFrame + 128)
+    a.movi(rax, 1)
+    epilogue a f
+
+/// crypto_le_f5(out32 = MacKey || LTK, w32, n1, n2, a1 (7), a2 (7), feat)
+let leF5 (a: Asm) =
+    let salt = a.L "salt"
+    a.Data(salt, System.Convert.FromHexString "6C888391AAF5A53860370BDB5A6083BE")
+    let f = prologue a calleeSaved (leFrame + 128)
+    leArgs a 7
+    // T = AES-CMAC_SALT(W)
+    leCopy a leMsg (arg 1) 32
+    a.lea(rax, rip salt); a.st(m rsp (leT + 8), rax); a.lea(rax, m rsp leT); a.st(m rsp (leT + 16 + 8 * 7), rax)
+    leCmac a (m rsp (leT + 8)) (arg 7) 32 (arg 6)
+    // M = counter || "btle" || N1 || N2 || A1 || A2 || 0x0100
+    a.sti8(m rsp leMsg, 0); a.sti32(m rsp (leMsg + 1), 0x656c7462)
+    leCopy a (leMsg + 5) (arg 2) 16; leCopy a (leMsg + 21) (arg 3) 16
+    leCopy a (leMsg + 37) (arg 4) 7; leCopy a (leMsg + 44) (arg 5) 7
+    a.sti8(m rsp (leMsg + 51), 1); a.sti8(m rsp (leMsg + 52), 0)
+    leCmac a (arg 7) (arg 0) 53 (arg 6)
+    a.sti8(m rsp leMsg, 1)
+    a.ld(rax, arg 0); a.addi(rax, 16); a.st(m rsp (leT + 8), rax)
+    a.mov(rdi, rsp); a.ld(rsi, m rsp (leT + 8)); a.lea(rdx, m rsp leMsg); a.movi(rcx, 53); a.ld(r8, arg 6); a.call "crypto_aes_cmac"
+    zeroBytes a rsp 0 (leFrame + 128)
+    a.movi(rax, 1)
+    epilogue a f
+
+/// crypto_le_f6(out16, w16, n1, n2, r16, iocap3, a1 (7), a2 (7), feat)
+///   = AES-CMAC_W(N1 || N2 || R || IOcap || A1 || A2)
+let leF6 (a: Asm) =
+    let f = prologue a calleeSaved (leFrame + 128)
+    leArgs a 9
+    leCopy a leMsg (arg 2) 16; leCopy a (leMsg + 16) (arg 3) 16; leCopy a (leMsg + 32) (arg 4) 16
+    leCopy a (leMsg + 48) (arg 5) 3; leCopy a (leMsg + 51) (arg 6) 7; leCopy a (leMsg + 58) (arg 7) 7
+    leCmac a (arg 1) (arg 0) 65 (arg 8)
+    zeroBytes a rsp 0 (leFrame + 128)
+    a.movi(rax, 1)
+    epilogue a f
+
+/// crypto_le_g2(u32, v32, x16, y16, feat) -> AES-CMAC_X(U || V || Y) mod 2^32
+/// (the 6-digit comparison value is result % 1000000)
+let leG2 (a: Asm) =
+    let f = prologue a calleeSaved (leFrame + 128)
+    leArgs a 5
+    leCopy a leMsg (arg 0) 32; leCopy a (leMsg + 32) (arg 1) 32; leCopy a (leMsg + 64) (arg 3) 16
+    a.lea(rax, m rsp leT); a.st(m rsp (leT + 16 + 8 * 5), rax)
+    leCmac a (arg 2) (arg 5) 80 (arg 4)
+    a.ld32(rbx, m rsp (leT + 12)); a.bswap32 rbx
+    zeroBytes a rsp 0 (leFrame + 128)
+    a.mov32(rax, rbx)
+    epilogue a f
+
+/// crypto_le_ah(out3, irk16, r3, feat): ah = e(IRK, 0^104 || r) mod 2^24
+let leAh (a: Asm) =
+    let f = prologue a calleeSaved (leFrame + 128)
+    leArgs a 4
+    a.mov(rdi, rsp); a.ld(rsi, arg 1); a.movi(rdx, 16); a.ld(rcx, arg 3); a.call "crypto_aes_init"
+    zeroBytes a rsp leMsg 16
+    leCopy a (leMsg + 13) (arg 2) 3
+    a.mov(rdi, rsp); a.lea(rsi, m rsp leMsg); a.lea(rdx, m rsp leT); a.movi(rcx, 1); a.ld(r8, arg 3); a.call "crypto_aes_ecb_encrypt"
+    a.ld(rdi, arg 0); a.lea(rsi, m rsp (leT + 13)); a.movi(rcx, 3); a.repMovsb()
+    zeroBytes a rsp 0 (leFrame + 128)
+    a.movi(rax, 1)
+    epilogue a f

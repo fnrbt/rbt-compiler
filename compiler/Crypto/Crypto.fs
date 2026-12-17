@@ -25,6 +25,12 @@
 /// accumulator. Branches exist only on public values (lengths, algorithm and
 /// feature arguments, round counts, MAC addresses, verification inputs).
 /// harness/cryptotest `timing` is a dudect-style smoke test of this.
+/// Signature verification (ECDSA P-256, RSA PKCS#1 v1.5 / PSS) handles only
+/// public data; the RSA code branches on it freely (ECDSA reuses the
+/// constant-time ladder anyway).
+///
+/// STACK: routines use at most ~6 KiB of the caller's stack (RSA public op:
+/// a 3.6 KiB frame under the PSS/PKCS#1 frames).
 ///
 /// XMM: routines clobber xmm registers. Native procs are cooperative, so a
 /// routine is never interrupted by a switch; a preempted ring-3 caller would
@@ -217,6 +223,11 @@ let routines : (string * int * (Asm -> unit)) list = [
     "crypto_aes_xts_encrypt", 7, xtsEntry 0
     "crypto_aes_xts_decrypt", 7, xtsEntry 1
     "crypto_aes_cmac", 5, aesCmac
+    "crypto_le_f4", 6, leF4
+    "crypto_le_f5", 7, leF5
+    "crypto_le_f6", 9, leF6
+    "crypto_le_g2", 5, leG2
+    "crypto_le_ah", 4, leAh
     "crypto_aes_keywrap", 5, aesKeyWrap
     "crypto_aes_keyunwrap", 5, aesKeyUnwrap
     // ChaCha20 / Poly1305
@@ -259,6 +270,7 @@ let routines : (string * int * (Asm -> unit)) list = [
     "crypto_p256_reduce", 4, p256Reduce
     "crypto_p256_scalar_add", 3, p256ScalarAdd
     "crypto_p256_scalar_check", 1, p256ScalarCheck
+    "crypto_p256_ecdsa_verify", 4, p256EcdsaVerify
     "crypto_sae_pwe_hnp", 6, saePweHnp
     "crypto_sae_pt", 8, saePt
     "crypto_sae_pwe_h2e", 5, saePweH2e
@@ -270,6 +282,14 @@ let routines : (string * int * (Asm -> unit)) list = [
     "crypto_ed25519_pubkey", 3, edPubkey
     "crypto_ed25519_sign", 5, edSign
     "crypto_ed25519_verify", 5, edVerify
+    "bn_mont_mul", 4, bnMontMul
+    "bn_from_be", 4, bnFromBe
+    "bn_to_be", 3, bnToBe
+    "bn_lt", 3, bnLt
+    "bn_dbl_mod", 2, bnDblMod
+    "crypto_rsa_public", 6, rsaPublic
+    "crypto_rsa_pkcs1_verify", 7, rsaPkcs1Verify
+    "crypto_rsa_pss_verify", 10, rsaPssVerify
 ]
 
 /// Public aliases for streaming internals (same code, crypto_ names)

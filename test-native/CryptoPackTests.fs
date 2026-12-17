@@ -177,7 +177,41 @@ let private otherCases : Case list =
                 let out = ar.Alloc 64
                 run (call "crypto_rand_fill" [ out; 64L; 0L ]) = 1L && ar.Get(out, 64) |> Array.exists (fun b -> b <> 0uy) } ]
 
-let private cases = hashCases @ macCases @ aesCases @ otherCases
+// Same Bluetooth Core D.2–D.7 and Wycheproof inputs as the OS crypto self-test.
+let private osCases : Case list =
+    [ { Name = "Bluetooth LE f4/f5/f6/g2/ah"
+        Run = fun ar feat ->
+            let i = ar.Put (unhex "20b003d2f297be2c5e2c83a7e9f9a5b9eff49111acf4fddbcc0301480e359de655188b3d32f6bb9a900afcfbeed4e72a59cb9ac2f19d7cfb6b4fdd49f47fc5fdd5cb8454d177733effffb2ec712baeaba6e8e7cc25a75f6e216583f7ff3dc4cfec0234a357c8ad05341010a60a397d9b99796b13b4f866f1868d34f373bfa6980056123737bfce0000a713702dcfc10012a3343bb453bb5408da42d20c2d0fc801010200000000000000000000000000ec0234a357c8ad05341010a60a397d9b708194")
+            let f4, f5, f6, ah = ar.Alloc 16, ar.Alloc 32, ar.Alloc 16, ar.Alloc 3
+            let g2 =
+                run (calls [ call "crypto_le_f4" [ f4; i; i+32L; i+64L; 0L; feat ]
+                             call "crypto_le_f5" [ f5; i+96L; i+64L; i+80L; i+128L; i+136L; feat ]
+                             call "crypto_le_f6" [ f6; f5; i+64L; i+80L; i+144L; i+160L; i+128L; i+136L; feat ]
+                             call "crypto_le_ah" [ ah; i+176L; i+192L; feat ]
+                             call "crypto_le_g2" [ i; i+32L; i+64L; i+80L; feat ] ])
+            g2 = 0x2f9ed5baL && ar.Get(f4,16) = unhex "f2c916f107a9bd1cf1eda1bea974872d"
+            && ar.Get(f5,32) = unhex "2965f176a1084a02fd3f6a20ce636e206986791169d7cd23980522b594750a38"
+            && ar.Get(f6,16) = unhex "e3c473989cd0e8c5d26c0b09da958f61" && ar.Get(ah,3) = unhex "0dfbaa" }
+      { Name = "P-256 ECDSA and RSA PKCS1/PSS accept valid and reject wrong digest"
+        Run = fun ar feat ->
+            let verify name args hash =
+                let digest = unhex hash
+                let p = ar.Put digest
+                let check () = run (call name (args p))
+                let valid = check ()
+                Marshal.WriteByte(nativeint p, digest.[0] ^^^ 1uy)
+                valid = 1L && check () = 0L
+            let p256 = ar.Put (unhex "2927b10512bae3eddcfe467828128bad2903269919f7086069c8c4df6c732838c7787964eaac00e5921fb1498a60f4606766b3d9685001558d1a974e7341513e")
+            let sigEc = ar.Put (unhex "2ba3a8be6b94d5ec80a6d9d1190a436effe50d85a1eee859b8cc6af9bd5c2e184cd60b855d442f5b3c7b11eb6c4e0ae7525fe710fab9aa7c77a67f79e6fadd76")
+            let n = ar.Put (unhex "a2b451a07d0aa5f96e455671513550514a8a5b462ebef717094fa1fee82224e637f9746d3f7cafd31878d80325b6ef5a1700f65903b469429e89d6eac8845097b5ab393189db92512ed8a7711a1253facd20f79c15e8247f3d3e42e46e48c98e254a2fe9765313a03eff8f17e1a029397a1fa26a8dce26f490ed81299615d9814c22da610428e09c7d9658594266f5c021d0fceca08d945a12be82de4d1ece6b4c03145b5d3495d4ed5411eb878daf05fd7afc3e09ada0f1126422f590975a1969816f48698bcbba1b4d9cae79d460d8f9f85e7975005d9bc22c4e5ac0f7c1a45d12569a62807d3b9a02e5a530e773066f453d1f5b4c2e9cf7820283f742b9d5")
+            let pkcs = ar.Put (unhex "8a1b220cb2ab415dc760eb7f5bb10335a3cca269d7dbbf7d0962ba79f9cf7b43a5fc09c99a1584f07403473d6c189a836897a5b6f8ea9fa22d601e6ba5f7411fe27c638b81b1a22363583a80fce8c7df3e40fb51bd0e60d0a6653f79f3bcb7ec3e9dc14cfb5b31ab1735bca692d50ac03f979dda92747c6430f8045efa3513ba6e0ce3e9e35570e1c30c8ebe589b44192e1344ca83dfa576fc6fdc7bf1cd7cee875b001c8c02ce8d602769e4bd9d241c4857182a0089a8b67644e73eef105c550efa47a40874289395ac0c4e02fd4ba98e130a4c2d1b95521c6af4a002ac3bdc6e52122ae4c08cc3da1c896e059acbddec574ac0432f6103dd97273d8803c102")
+            let pss = ar.Put (unhex "0658c68fe0895646056d9bca422a64fe48813b4e14f0c8c4122e56d345b6813dc6286ffde014617e351c7af0a0d2c0f285def79cb734e1e055a25fa6fddc1c07da17b4b235c637413b1849c24311fa72331f4c0458c364a4916de8619b884d7e37288fad12926fc091f4851686a04fd0a504dbce3db370663a6ea6128fea86c2ca94c63e0d34d7f2c845b5d71d9a5e544451f524a451acb85c49bba7864e0a34a48613a819caf3dfd0d510c940f1df21c3373915be1f3509a557fa4d5a4e9f273e85467961133e2482c0907386454228fb0246638616fc31bbb6fa7c2361b8035994eec69a923f4c0bb0ba8696dfe8b1400c2398d7b343fdf498b1116c8de602")
+            let hash = "de47c9b27eb8d300dbb5f2c353e632c393262cf06340c4fa7f1b40c4cbd36f90"
+            verify "crypto_p256_ecdsa_verify" (fun h -> [sigEc; p256; h; 32L]) "bb5a52f42f9c9261ed4361f59422a1e30036e7c32b270c8807a419feca605023"
+            && verify "crypto_rsa_pkcs1_verify" (fun h -> [pkcs; 256L; n; 256L; 65537L; h; 3L]) hash
+            && verify "crypto_rsa_pss_verify" (fun h -> [pss; 256L; n; 256L; 65537L; h; 3L; 3L; 32L; feat]) hash } ]
+
+let private cases = hashCases @ macCases @ aesCases @ otherCases @ osCases
 
 /// Intrinsic stubs through the F# front end: computed arguments, 11 of them.
 let private stubSource =
