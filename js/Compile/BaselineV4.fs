@@ -6000,6 +6000,61 @@ let private compileArrayFromStackWord (jit: JitCompiler) =
     buf.Return()
     writePerfMappedBuffer jit "b4_compileArrayFromStackWord" buf
 
+/// Probe up to 4 entries of a 72-byte PolyIC slot keyed by 64-bit `keyReg` (with
+/// `(keyReg & 7) == 1`). On hit at entry k, loads the 32-bit cached value at
+/// `[icSlotReg + 16 + k*16]` into `valueReg` and jumps to the returned hit sites.
+/// Preserves `icSlotReg` and `keyReg`; clobbers `scratchReg` (which may alias `valueReg`).
+let private emitPolyKeyProbe4 (buf: B4Asm) (icSlotReg: Reg) (keyReg: Reg) (valueReg: Reg) (scratchReg: Reg) : Site list =
+    let hitPatches = ResizeArray<Site>()
+    for entry = 0 to 3 do
+        buf.Load(scratchReg, icSlotReg, int32 icSlotShapeIdOffset + entry * icSlotEntrySize)
+        let jne = buf.Branch(C.cmpR Ne keyReg scratchReg)
+        buf.Load32(valueReg, icSlotReg, int32 icSlotByteOffsetOffset + entry * icSlotEntrySize)
+        hitPatches.Add(buf.Jump())
+        buf.PatchHere(jne)
+    hitPatches |> Seq.toList
+
+/// Populate a 4-entry PolyIC slot on miss for keys satisfying `(keyReg & 7) == 1`.
+/// Scans entries 0..3 for an invalid/empty slot (`(storedKey & 7) != 1`) so monomorphic
+/// sites always populate entry 0; if all 4 entries are occupied, evicts entry
+/// `[icSlotReg + 4] & 3` round-robin and advances the cursor. Always sets
+/// `ProtoValidity = 0` so GC never traces young references.
+/// Preserves `icSlotReg`, `keyReg`, `valueReg`, and all other non-scratch registers.
+let private emitPolyKeyPopulate4 (buf: B4Asm) (icSlotReg: Reg) (keyReg: Reg) (valueReg: Reg) (scratch1: Reg) (scratch2: Reg) =
+    let donePatches = ResizeArray<Site>()
+    for entry = 0 to 3 do
+        let keyDisp = int32 icSlotShapeIdOffset + entry * icSlotEntrySize
+        let valDisp = int32 icSlotByteOffsetOffset + entry * icSlotEntrySize
+        let pvDisp = int32 icSlotProtoValidityOffset + entry * icSlotEntrySize
+        buf.Load(scratch1, icSlotReg, keyDisp)
+        buf.And(scratch1, 7)
+        let occupied = buf.Branch(C.cmpI Eq scratch1 1)
+        buf.Store(icSlotReg, keyDisp, keyReg)
+        buf.Store32(icSlotReg, valDisp, valueReg)
+        buf.Zero(scratch1)
+        buf.Store32(icSlotReg, pvDisp, scratch1)
+        if entry = 0 then
+            buf.Store32(icSlotReg, int32 icSlotStateOffset, scratch1)
+        buf.MovImm32(scratch1, uint32 (entry + 1))
+        buf.Store32(icSlotReg, int32 icSlotEntryCountOffset, scratch1)
+        donePatches.Add(buf.Jump())
+        buf.PatchHere(occupied)
+
+    buf.Load32(scratch1, icSlotReg, int32 icSlotStateOffset)
+    buf.And(scratch1, 3)
+    buf.Lea(scratch2, scratch1, 1)
+    buf.And(scratch2, 3)
+    buf.Store32(icSlotReg, int32 icSlotStateOffset, scratch2)
+    buf.MovImm32(scratch2, 4u)
+    buf.Store32(icSlotReg, int32 icSlotEntryCountOffset, scratch2)
+    buf.Shl(scratch1, 4)
+    buf.AddR(scratch1, icSlotReg)
+    buf.Store(scratch1, int32 icSlotShapeIdOffset, keyReg)
+    buf.Store32(scratch1, int32 icSlotByteOffsetOffset, valueReg)
+    buf.Zero(scratch2)
+    buf.Store32(scratch1, int32 icSlotProtoValidityOffset, scratch2)
+    buf.PatchAllHere(donePatches)
+
 let private compileCallFromStackWord (jit: JitCompiler) hasReceiver =
     // Input: R8 = actual JS argument count, R2 = callICSlotAddr.
     let buf = B4Asm.Word(true)
@@ -6025,7 +6080,7 @@ let private compileCallFromStackWord (jit: JitCompiler) hasReceiver =
     else buf.MovImm(Reg.R1, int64 ((uint64 Js.Value.Tagged.jsUndefined)))
     buf.Store(heapBase, allocPtrDisp, allocPtr)
 
-    // Fast monomorphic Call-Site IC + direct JS-closure dispatch.
+    // Fast 4-entry polymorphic Call-Site IC + direct JS-closure dispatch.
     // Preserves R7 (count), R9 (srcEnd), R1 (this), R2 (icSlotAddr) until fast dispatch;
     // bails to rootedStackCallEntry for non-callables, Proxies, or invalid targets.
     let slowPatches = ResizeArray<Site>()
@@ -6055,19 +6110,12 @@ let private compileCallFromStackWord (jit: JitCompiler) hasReceiver =
     buf.And(Reg.R0, 7)
     slowPatches.Add(buf.Branch(C.cmpI Ne Reg.R0 1))
 
-    // Check per-site Call IC: [icSlot + 8] = cachedFuncIdxSmi, [icSlot + 16] = cachedEnvFlag.
-    buf.Load(Reg.R11, Reg.R2, 8)
-    let icMiss = buf.Branch(C.cmpR Ne Reg.R8 Reg.R11)
-    buf.Load32(Reg.R15, Reg.R2, 16)
-    buf.Mov(Reg.R11, Reg.R8)
-    buf.And(Reg.R11, -8)
-    buf.MovImm(Reg.R6, int64 (uint64 (Js.Runtime.FuncTable.baseAddress())))
-    buf.LoadX(W64, false, Reg.R6, Reg.R6, Reg.R11, 1, 0)
-    slowPatches.Add(buf.Branch(C.cmpI LeU Reg.R6 4096))
-    let jmpHaveCode = buf.Jump()
+    // Check per-site 4-entry Call PolyIC:
+    //   [icSlot + 8 + k*16]  = cachedFuncIdxSmi ((key & 7) == 1)
+    //   [icSlot + 16 + k*16] = cachedEnvFlag
+    let hitPatches = emitPolyKeyProbe4 buf Reg.R2 Reg.R8 Reg.R15 Reg.R11
 
-    // IC miss: decode closure envFlag, look up FuncTable, then populate IC slot.
-    buf.PatchHere(icMiss)
+    // IC miss: decode closure envFlag, look up FuncTable, then populate 4-entry PolyIC.
     buf.MovImm(Reg.R15, 1L)
     let decodedPatches = ResizeArray<Site>()
     let decodeMeta (disp: int) =
@@ -6100,8 +6148,15 @@ let private compileCallFromStackWord (jit: JitCompiler) hasReceiver =
     buf.MovImm(Reg.R6, int64 (uint64 (Js.Runtime.FuncTable.baseAddress())))
     buf.LoadX(W64, false, Reg.R6, Reg.R6, Reg.R11, 1, 0)
     slowPatches.Add(buf.Branch(C.cmpI LeU Reg.R6 4096))
-    buf.Store32(Reg.R2, 16, Reg.R15)
-    buf.Store(Reg.R2, 8, Reg.R8)
+    emitPolyKeyPopulate4 buf Reg.R2 Reg.R8 Reg.R15 Reg.R0 Reg.R11
+    let jmpHaveCode = buf.Jump()
+
+    buf.PatchAllHere(hitPatches)
+    buf.Mov(Reg.R11, Reg.R8)
+    buf.And(Reg.R11, -8)
+    buf.MovImm(Reg.R6, int64 (uint64 (Js.Runtime.FuncTable.baseAddress())))
+    buf.LoadX(W64, false, Reg.R6, Reg.R6, Reg.R11, 1, 0)
+    slowPatches.Add(buf.Branch(C.cmpI LeU Reg.R6 4096))
 
     // Fast JsCall dispatch: [SP] this, [SP+8] argCount, [SP+16] [closure], args...
     buf.PatchHere(jmpHaveCode)
@@ -6264,20 +6319,16 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     slowPatches.Add(buf.Branch(C.notZero Reg.R0))
     buf.Load32(Reg.R1, Reg.R15, 4)
 
-    // Check Construct IC: [icSlot+8] == (companionShapeId << 32) | funcIdxSmi,
-    // [icSlot+16] == protoPropsOffset (ProtoValidity == 0 so GC sees no young heap ref).
+    // Check 4-entry Construct PolyIC:
+    //   [icSlot + 8 + k*16]  = (companionShapeId << 32) | funcIdxSmi ((key & 7) == 1)
+    //   [icSlot + 16 + k*16] = protoPropsOffset (ProtoValidity == 0 so GC sees no young heap ref).
     buf.Mov32(Reg.R0, Reg.R1)
     buf.Shl(Reg.R0, 32)
     buf.Mov32(Reg.R11, Reg.R8)
     buf.OrR(Reg.R0, Reg.R11)
-    buf.Load(Reg.R11, Reg.R2, 8)
-    let icMiss = buf.Branch(C.cmpR Ne Reg.R0 Reg.R11)
-    buf.Load32(Reg.R11, Reg.R2, 16)
-    slowPatches.Add(buf.Branch(C.cmpI Lt Reg.R11 4))
-    let jmpHaveProtoOffset = buf.Jump()
+    let hitPatches = emitPolyKeyProbe4 buf Reg.R2 Reg.R0 Reg.R11 Reg.R11
 
     // IC miss: fast-handle FuncProtoCompanionShape or scan block 0 of companion shape for "prototype".
-    buf.PatchHere(icMiss)
     let notDefaultCompShape = buf.Branch(C.cmpI Ne Reg.R1 (int Js.Object.Shape.registry.FuncProtoCompanionShape.Id))
     buf.MovImm32(Reg.R11, 4u)
     let jmpPopulateIC = buf.Jump()
@@ -6316,13 +6367,11 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     buf.OrR(Reg.R0, Reg.R6)
 
     buf.PatchHere(jmpPopulateIC)
-    buf.Store(Reg.R2, 8, Reg.R0)
-    buf.Store32(Reg.R2, 16, Reg.R11)
-    buf.Zero(Reg.R0)
-    buf.Store32(Reg.R2, 20, Reg.R0)
-    buf.MovImm32(Reg.R0, 1u)
-    buf.Store32(Reg.R2, 0, Reg.R0)
-    buf.Store32(Reg.R2, 4, Reg.R0)
+    emitPolyKeyPopulate4 buf Reg.R2 Reg.R0 Reg.R11 Reg.R1 Reg.R6
+    let jmpHaveProtoOffset = buf.Jump()
+
+    buf.PatchAllHere(hitPatches)
+    slowPatches.Add(buf.Branch(C.cmpI Lt Reg.R11 4))
 
     // Load live ctor.prototype and verify it is object-like (tag 2..6).
     buf.PatchHere(jmpHaveProtoOffset)

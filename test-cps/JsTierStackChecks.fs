@@ -498,6 +498,172 @@ let private asyncQueueTier depth =
         Js.IR.Linearity.packProgramPasses <- oldPasses
         Js.Program.resetForNavigation()
 
+let private callConstructPolyIc (_depth: int) =
+    let jit = Js.Program.ensureJitInitialized()
+    let options =
+        [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","0"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+    let source = """
+// 1. Monomorphic Call (no-this and method)
+function monoFn(x) { return x + 7; }
+var monoCallSum = 0;
+for (var i = 0; i < 6; i++) {
+    monoCallSum = monoCallSum + monoFn(i);
+}
+var monoHolder = { m: function(x) { return x * 3 + 1; } };
+var monoMethodSum = 0;
+for (var i = 0; i < 6; i++) {
+    monoMethodSum = monoMethodSum + monoHolder.m(i);
+}
+
+// 2. Monomorphic ConstructNoThis
+function MonoCtor(x) { this.v = x + 10; }
+MonoCtor.prototype.get = function() { return this.v; };
+var monoCtorSum = 0;
+for (var i = 0; i < 6; i++) {
+    var inst = new MonoCtor(i);
+    monoCtorSum = monoCtorSum + inst.get();
+}
+
+// 3. Polymorphic CallNoThis (2..5 targets, mixing closure-env and non-env functions)
+function cf0(x) { return x + 1; }
+function makeCf1(k) { return function(x) { return x + k; }; }
+var cf1 = makeCf1(10);
+function cf2(x) { return x * 2; }
+function makeCf3(a, b) { return function(x) { return x + a + b; }; }
+var cf3 = makeCf3(20, 30);
+function cf4(x) { return x - 3; }
+
+var fns2 = [cf0, cf1];
+var fns3 = [cf0, cf1, cf2];
+var fns4 = [cf0, cf1, cf2, cf3];
+var fns5 = [cf0, cf1, cf2, cf3, cf4];
+
+function runPolyCallNoThis(arr, rounds) {
+    var sum = 0;
+    var n = arr.length;
+    for (var r = 0; r < rounds; r++) {
+        for (var j = 0; j < n; j++) {
+            var fn = arr[j];
+            sum = sum + fn(r + j);
+        }
+    }
+    return sum;
+}
+var call2Sum = runPolyCallNoThis(fns2, 3);
+var call3Sum = runPolyCallNoThis(fns3, 3);
+var call4Sum = runPolyCallNoThis(fns4, 3);
+var call5Sum = runPolyCallNoThis(fns5, 4);
+
+// 4. Polymorphic Call with receiver (2..5 targets, mixing closure-env and non-env methods)
+var recvs5 = [
+    { base: 1, m: function(x) { return this.base + x; } },
+    { base: 2, m: makeCf1(100) },
+    { base: 3, m: function(x) { return this.base * 2 + x; } },
+    { base: 4, m: makeCf3(5, 6) },
+    { base: 5, m: function(x) { return this.base + x * 3; } }
+];
+var callRecvSum = 0;
+for (var r = 0; r < 4; r++) {
+    for (var j = 0; j < 5; j++) {
+        callRecvSum = callRecvSum + recvs5[j].m(r);
+    }
+}
+
+// 5. Polymorphic ConstructNoThis (2..5 targets, mixed companion shapes & prototype offsets)
+function C0(x) { this.v = x + 1; }
+C0.prototype.tag = 1;
+C0.prototype.read = function() { return this.v + this.tag; };
+
+function C1(x) { this.v = x + 2; }
+C1.prototype = { tag: 10, read: function() { return this.v + this.tag; } };
+
+function C2(x) { this.v = x + 3; }
+C2.meta = 77;
+C2.prototype = { tag: 20, read: function() { return this.v + this.tag; } };
+
+function C3(x) { this.v = x + 4; }
+C3.a = 1;
+C3.b = 2;
+C3.prototype = { tag: 30, read: function() { return this.v + this.tag; } };
+
+function makeC4(k) { return function(x) { this.v = x + k; }; }
+var C4 = makeC4(5);
+C4.a = 1;
+C4.b = 2;
+C4.c = 3;
+C4.prototype = { tag: 40, read: function() { return this.v + this.tag; } };
+
+function runPolyCtor(ctors, rounds) {
+    var sum = 0;
+    var n = ctors.length;
+    for (var r = 0; r < rounds; r++) {
+        for (var j = 0; j < n; j++) {
+            var C = ctors[j];
+            var obj = new C(r);
+            sum = sum + obj.read();
+        }
+    }
+    return sum;
+}
+var ctor2Sum = runPolyCtor([C0, C1], 3);
+var ctor3Sum = runPolyCtor([C0, C1, C2], 3);
+var ctor4Sum = runPolyCtor([C0, C1, C2, C3], 3);
+var ctor5Sum = runPolyCtor([C0, C1, C2, C3, C4], 4);
+
+// Live prototype mutation on an already-cached constructor shape must be observed on IC hit.
+C2.prototype = { tag: 200, read: function() { return this.v + this.tag; } };
+var ctor5MutSum = runPolyCtor([C0, C1, C2, C3, C4], 2);
+
+monoCallSum + monoMethodSum + monoCtorSum + call2Sum + call3Sum + call4Sum + call5Sum + callRecvSum + ctor2Sum + ctor3Sum + ctor4Sum + ctor5Sum + ctor5MutSum
+"""
+    let expectedTotal = 57 + 51 + 75 + 42 + 60 + 222 + 316 + 534 + 48 + 120 + 225 + 494 + 597
+    let slotBase = Js.Compile.IcSlots.getICDataBase ()
+    let slotSize = int64 Js.Runtime.Context.ICDataSlotSize
+    let inspectPolyCallOrCtorSlots (beforeSlot: int64) (afterSlot: int64) =
+        let mutable monoFound = false
+        let mutable evictedFound = false
+        for idx = int beforeSlot to int afterSlot - 1 do
+            let addr = nativeint (slotBase + int64 idx * slotSize)
+            let count = Marshal.ReadInt32(addr, 0)
+            let state = Marshal.ReadInt32(addr, 4)
+            let keys = [| for k in 0..3 -> Marshal.ReadInt64(addr, 8 + k * 16) |]
+            let pvs = [| for k in 0..3 -> Marshal.ReadInt32(addr, 20 + k * 16) |]
+            if pvs |> Array.forall ((=) 0) then
+                if count = 1 && (keys.[0] &&& 7L) = 1L && (keys.[1] &&& 7L) <> 1L then
+                    monoFound <- true
+                if count = 4 && state > 0 && (keys |> Array.forall (fun k -> (k &&& 7L) = 1L)) then
+                    evictedFound <- true
+        expect "expected at least one monomorphic Call/Construct PolyIC slot (entryCount=1)" monoFound
+        expect "expected at least one evicted 4-entry Call/Construct PolyIC slot (entryCount=4, state>0)" evictedFound
+    try
+        environment options (fun () ->
+            let beforeSlot = Js.Compile.IcSlots.getICSlotCount ()
+            let entry = Engine.compilePageScript jit source
+            let afterSlot = Js.Compile.IcSlots.getICSlotCount ()
+            let r1 = Engine.runWithHeapNamedWithoutCheckpoint "b4-polyic-run1" entry
+            expectNumber "callConstructPolyIc run1" expectedTotal r1
+            inspectPolyCallOrCtorSlots beforeSlot afterSlot
+
+            // Invalidate all IC slots mid-test and re-execute the exact same compiled code.
+            Js.Compile.IcSlots.invalidateAllICSlots ()
+            for idx = int beforeSlot to int afterSlot - 1 do
+                let addr = nativeint (slotBase + int64 idx * slotSize)
+                expect "invalidated slot entryCount <> 0" (Marshal.ReadInt32(addr, 0) = 0)
+                expect "invalidated slot state <> 0" (Marshal.ReadInt32(addr, 4) = 0)
+                for k = 0 to 3 do
+                    expect "invalidated slot key <> 0xDEADBEEF" (Marshal.ReadInt64(addr, 8 + k * 16) = 0xDEADBEEFL)
+            let r2 = Engine.runWithHeapNamedWithoutCheckpoint "b4-polyic-run2-post-invalidate" entry
+            expectNumber "callConstructPolyIc run2 post-invalidate" expectedTotal r2
+            inspectPolyCallOrCtorSlots beforeSlot afterSlot
+
+            // Trigger minor/full GC stress across another invalidation + re-execution pass.
+            Js.Compile.IcSlots.invalidateAllICSlots ()
+            environment (options @ [ "JS_GC_STRESS","1" ]) (fun () ->
+                let r3 = Engine.runWithHeapNamedWithoutCheckpoint "b4-polyic-run3-gc-stress" entry
+                expectNumber "callConstructPolyIc run3 gc-stress" expectedTotal r3))
+    finally
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
@@ -508,4 +674,5 @@ let cases : (string * (int -> unit)) list =
       "js-tier-global-lexical-invalidation",globalLexicalInvalidation
       "js-tier-prefilter-skip",prefilterSkipsNonTierable
       "js-tier-async-queue",asyncQueueTier
+      "js-b4-call-construct-polyic",callConstructPolyIc
       "js-hl-receiver-dags",receiverDags; "js-ir-dump",shapeDump; "js-hl-with",withChain; "js-hl-ic-seed",icSeed; "js-compiler-thread",compilerThread ]
