@@ -47,8 +47,8 @@
 
 
     <!-- Language: JS → AST -->
-    <Compile Include="Lang\Ast.fs" />
     <Compile Include="Lang\Lexer.fs" />
+    <Compile Include="Lang\Ast.fs" />
     <Compile Include="Lang\Parser.fs" />
 
     <!-- Compile: JS AST → HighLang -->

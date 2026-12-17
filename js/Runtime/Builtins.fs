@@ -257,7 +257,7 @@ type BuiltinPerfSnapshot = {
 // across processes (baked into compiled-builtin JIT bytes as int64
 // immediates).  Allocate from the StableAlloc fixed-address pool instead
 // of AllocHGlobal so addresses are consistent across runs.
-let private builtinPerfSlotCount = 185
+let private builtinPerfSlotCount = 186
 let private builtinPerfEnabledSlot = 36
 // Slot 38: "current write is syntactically computed" flag (1 = computed o[expr],
 // 0 = named o.foo). Set by the BaselineV4 by-val write word at the computed-write
@@ -527,6 +527,7 @@ do
 // (clearShapeTableRange, a world reset) sets it to 0. With JS_GC_VERIFY the blocks below it are
 // checked too (FATAL reason 11).
 let gcShapeScanFromSlot = 184
+let private shapeGetLastSlotIndexSlot = 185
 let shapeTableRewound () = Marshal.WriteInt64(builtinPerfBuf + nativeint (gcShapeScanFromSlot * 8), 0L)
 let gcShapeScanMark () = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcShapeScanFromSlot * 8))
 let gcWeakCounts () : int64 * int64 =
@@ -745,6 +746,7 @@ let private dynMapSetInsertAddr = builtinPerfAddr dynMapSetInsertSlot
 let private dynMapSetGrowAddr = builtinPerfAddr dynMapSetGrowSlot
 let private dynMapSetProbesAddr = builtinPerfAddr dynMapSetProbesSlot
 let private dynMapGetLastPairIndexAddr = builtinPerfAddr dynMapGetLastPairIndexSlot
+let private shapeGetLastSlotIndexAddr = builtinPerfAddr shapeGetLastSlotIndexSlot
 let private dynMapGetLastKeyStrAddr = builtinPerfAddr dynMapGetLastKeyStrSlot
 let private dataViewGetUint8FastAddr = builtinPerfAddr dataViewGetUint8FastSlot
 let private dataViewGetUint8SlowAddr = builtinPerfAddr dataViewGetUint8SlowSlot
@@ -869,6 +871,153 @@ let private emitMarkIcYoungQ (ctxAddr: int64) =
         else
             (ptr<int64> overflowAddr) *<- 1L
         0L @>
+
+/// Pure typed-pointer shape descriptor lookup: linear scan for propCount <= 8,
+/// lazy O(1) open-addressing hash side-table (in ShapePropDir/ShapePropPool) for propCount > 8.
+/// Returns native PropDescriptor address or 0L if absent.
+let private emitShapeFindDescriptorQ (ctxAddr: int64) =
+    let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+    let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+    let maxPB = int64 MaxPropsPerBlock
+    let dirOffset = ShapePropDirOffset
+    let dirCapacity = ShapePropDirCapacity
+    let poolMetaOffset = ShapePropPoolMetaOffset
+    let poolOffset = ShapePropPoolOffset
+    let poolBytes = ShapePropPoolBytes
+    <@ fun (tableIdx: int64) (descAddr: int64) (propHash: int64) ->
+        let hdr = Shape.header descAddr
+        let propCount = int64 (Shape.propCountPtr hdr |> deref)
+        if propCount <= 0L then
+            0L
+        elif propCount <= 8L then
+            let mutable blkAddr = descAddr
+            let mutable blk = hdr
+            let mutable bj = 0L
+            let mutable pi = 0L
+            let mutable found = 0L
+            while pi < propCount && found = 0L do
+                if bj >= maxPB then
+                    let nextBlk = (Shape.nextBlockPtr blk) |> deref
+                    if nextBlk = 0L then
+                        pi <- propCount
+                    else
+                        blkAddr <- nextBlk
+                        blk <- Shape.header nextBlk
+                        bj <- 0L
+                else
+                    let desc = Shape.propPtr blk bj
+                    if ((ShapeProp.nameHashPtr desc) |> deref) = propHash then
+                        found <- blkAddr + shapeHeaderSize + bj * propDescSize
+                    bj <- bj + 1L
+                    pi <- pi + 1L
+            found
+        else
+            let ctx = ptr<RuntimeContext> ctxAddr
+            let bucketsBase = (ctx .*-> fun c -> c.ShapeTransitionBucketsBase) |> deref
+            let mutable tablePtr = 0L
+            if bucketsBase <> 0L && tableIdx >= 0L && tableIdx < dirCapacity then
+                let dirSlot = ptr<int32> (bucketsBase + dirOffset + tableIdx * 4L)
+                let off = int64 (dirSlot |> deref)
+                let mutable validTable = 0L
+                if off > 0L && off < poolBytes then
+                    let tbl = bucketsBase + poolOffset + off
+                    let builtCount = int64 ((ptr<int32> (tbl + 4L)) |> deref)
+                    if builtCount = propCount then
+                        tablePtr <- tbl
+                        validTable <- 1L
+                if validTable = 0L then
+                    let mutable cap = 16L
+                    while cap < propCount * 2L do
+                        cap <- cap * 2L
+                    let neededBytes = 8L + cap * 16L
+                    let cursorPtr = ptr<int64> (bucketsBase + poolMetaOffset)
+                    let mutable curOff = cursorPtr |> deref
+                    if curOff = 0L then curOff <- 8L
+                    if curOff + neededBytes <= poolBytes then
+                        cursorPtr *<- (curOff + neededBytes)
+                        let maxIdxPtr = ptr<int64> (bucketsBase + poolMetaOffset + 8L)
+                        let prevMax = maxIdxPtr |> deref
+                        if tableIdx + 1L > prevMax then
+                            maxIdxPtr *<- (tableIdx + 1L)
+                        let tbl = bucketsBase + poolOffset + curOff
+                        let mask = cap - 1L
+                        (ptr<int32> tbl) *<- int32 mask
+                        (ptr<int32> (tbl + 4L)) *<- int32 propCount
+                        let mutable zi = 0L
+                        while zi < cap do
+                            let ep = tbl + 8L + zi * 16L
+                            (ptr<int64> ep) *<- 0L
+                            (ptr<int64> (ep + 8L)) *<- 0L
+                            zi <- zi + 1L
+                        let mutable blkAddr = descAddr
+                        let mutable blk = hdr
+                        let mutable bj = 0L
+                        let mutable pi = 0L
+                        while pi < propCount do
+                            if bj >= maxPB then
+                                let nextBlk = (Shape.nextBlockPtr blk) |> deref
+                                if nextBlk = 0L then
+                                    pi <- propCount
+                                else
+                                    blkAddr <- nextBlk
+                                    blk <- Shape.header nextBlk
+                                    bj <- 0L
+                            else
+                                let desc = Shape.propPtr blk bj
+                                let h = (ShapeProp.nameHashPtr desc) |> deref
+                                let dAddr = blkAddr + shapeHeaderSize + bj * propDescSize
+                                let mutable idx = h &&& mask
+                                let mutable placed = false
+                                while not placed do
+                                    let ep = tbl + 8L + idx * 16L
+                                    if (ptr<int64> (ep + 8L) |> deref) = 0L then
+                                        (ptr<int64> ep) *<- h
+                                        (ptr<int64> (ep + 8L)) *<- dAddr
+                                        placed <- true
+                                    else
+                                        idx <- (idx + 1L) &&& mask
+                                bj <- bj + 1L
+                                pi <- pi + 1L
+                        dirSlot *<- int32 curOff
+                        tablePtr <- tbl
+            if tablePtr <> 0L then
+                let mask = int64 ((ptr<int32> tablePtr) |> deref)
+                let mutable idx = propHash &&& mask
+                let mutable found = 0L
+                let mutable searching = true
+                while searching do
+                    let ep = tablePtr + 8L + idx * 16L
+                    let dAddr = (ptr<int64> (ep + 8L)) |> deref
+                    if dAddr = 0L then
+                        searching <- false
+                    elif (ptr<int64> ep |> deref) = propHash then
+                        found <- dAddr
+                        searching <- false
+                    else
+                        idx <- (idx + 1L) &&& mask
+                found
+            else
+                let mutable blkAddr = descAddr
+                let mutable blk = hdr
+                let mutable bj = 0L
+                let mutable pi = 0L
+                let mutable found = 0L
+                while pi < propCount && found = 0L do
+                    if bj >= maxPB then
+                        let nextBlk = (Shape.nextBlockPtr blk) |> deref
+                        if nextBlk = 0L then
+                            pi <- propCount
+                        else
+                            blkAddr <- nextBlk
+                            blk <- Shape.header nextBlk
+                            bj <- 0L
+                    else
+                        let desc = Shape.propPtr blk bj
+                        if ((ShapeProp.nameHashPtr desc) |> deref) = propHash then
+                            found <- blkAddr + shapeHeaderSize + bj * propDescSize
+                        bj <- bj + 1L
+                        pi <- pi + 1L
+                found @>
 
 let private regexCompileTraceCapacity = 4096
 let private regexCompileTraceCapacityL = int64 regexCompileTraceCapacity
@@ -1319,18 +1468,12 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
     let descNameSymbolOffset1 = int64 (Marshal.OffsetOf<PropDescriptor>("NameSymbol"))
     // ICDataAllocator uses PolyICData layout even for monomorphic IC
-    // Entry0.ShapeId is at offset 8, Entry0.ByteOffset is at offset 16, Entry0.ProtoValidity is at offset 20
-    let icShapeIdOffset = 8L  // PolyICData.Entry0.ShapeId
-    let icByteOffsetOffset = 16L  // PolyICData.Entry0.ByteOffset
-    let icProtoValidityOffset = 20L  // PolyICData.Entry0.ProtoValidity
-    let icReceiverProtoOffset = 24L  // MonoIC inherited-hit receiver [[Prototype]] guard
-    let icAccessorFlagOffset = 28L  // MonoIC inherited-hit kind: 0 = cached data value, 1 = cached getter function
-    let objDynMapRefOffsetIC = Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef
-    let validityCellLimitOffset = Js.Runtime.Context.ContextOffsets.ValidityCellLimit
+    // Entry0..3: [0:8]=ShapeId, [8:4]=ByteOffset, [12:4]=ProtoValidity
     let icEntryCountOffset = 0L
     let icStateOffset = 4L
     let icEntry0Offset = 8L
     let icEntrySize = 16L
+    let validityCellLimitOffset = Js.Runtime.Context.ContextOffsets.ValidityCellLimit
     let shapeDescSize = int64 ShapeDescriptorSize
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
@@ -1344,6 +1487,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let icDataSlotSize = int64 ICDataSlotSize
     let youngLimitOffsetIC = int64 (Marshal.OffsetOf<RuntimeContext>("YoungLimit"))
     let markIcYoungQ = emitMarkIcYoungQ ctxAddr
+    let shapeFindDescIC = emitShapeFindDescriptorQ ctxAddr
 
     let functionProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("FunctionProtoAddr"))
     let stringProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("StringProtoAddr"))
@@ -1386,6 +1530,9 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
     let functionPrototypeICGuardId = ICGuardSentinel.FunctionPrototype
     let ownAccessorICGuardId = ICGuardSentinel.OwnAccessor
+    let inheritedEntryFlag = ICGuardSentinel.InheritedEntryFlag
+    let inheritedAccessorFlag = ICGuardSentinel.InheritedAccessorFlag
+    let inheritedCellMask = ICGuardSentinel.InheritedCellMask
     let dynMapGetLastPairIndexCounterAddr = dynMapGetLastPairIndexAddr
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
 
@@ -1532,56 +1679,38 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         else 3L
                     store32i(icDataAddr + icStateOffset) (int32 state) |> ignore
 
-            let cacheEntry0 (shapeId: int64) (byteOrValue: int64) (protoValidity: int64) (receiverProto: int64) (accessorFlag: int64) =
-                if icAddrOk <> 0L then
-                    let isPolyInherited =
-                        receiverProto <> 0L
-                        && protoValidity <> 0L
-                        && protoValidity <> ownDynMapICGuardId
-                        && protoValidity <> ownAccessorICGuardId
-                        && int64 (load32int(icDataAddr + icEntryCountOffset)) = 1L
-                        && (int64 (load32i(icDataAddr + icProtoValidityOffset)) &&& 0xFFFFFFFFL) = (protoValidity &&& 0xFFFFFFFFL)
-                        && (int64 (load32i(icDataAddr + icByteOffsetOffset)) &&& 0xFFFFFFFFL) = (byteOrValue &&& 0xFFFFFFFFL)
-                        && (int64 (load32i(icDataAddr + icReceiverProtoOffset)) &&& 0xFFFFFFFFL) = (receiverProto &&& 0xFFFFFFFFL)
-                        && (int64 (load32i(icDataAddr + icAccessorFlagOffset)) &&& 0xFFFFFFFFL) = (accessorFlag &&& 0xFFFFFFFFL)
-                    if isPolyInherited then
-                        let shape32 = shapeId &&& 0xFFFFFFFFL
-                        let curShape0 = load64i(icDataAddr + icShapeIdOffset) &&& 0xFFFFFFFFL
-                        let mutable extraCount = int64 (load32int(icDataAddr + 32L))
-                        if extraCount < 0L || extraCount > 4L then extraCount <- 0L
-                        let alreadyCached =
-                            shape32 = curShape0
-                            || (extraCount >= 1L && (int64 (load32i(icDataAddr + 40L)) &&& 0xFFFFFFFFL) = shape32)
-                            || (extraCount >= 2L && (int64 (load32i(icDataAddr + 44L)) &&& 0xFFFFFFFFL) = shape32)
-                            || (extraCount >= 3L && (int64 (load32i(icDataAddr + 56L)) &&& 0xFFFFFFFFL) = shape32)
-                            || (extraCount >= 4L && (int64 (load32i(icDataAddr + 60L)) &&& 0xFFFFFFFFL) = shape32)
-                        if not alreadyCached then
-                            if extraCount = 0L then
-                                store32i(icDataAddr + 40L) (int32 shape32) |> ignore
-                                store32i(icDataAddr + 32L) 1 |> ignore
-                                store32i(icDataAddr + icStateOffset) 2 |> ignore
-                            elif extraCount = 1L then
-                                store32i(icDataAddr + 44L) (int32 shape32) |> ignore
-                                store32i(icDataAddr + 32L) 2 |> ignore
-                                store32i(icDataAddr + icStateOffset) 2 |> ignore
-                            elif extraCount = 2L then
-                                store32i(icDataAddr + 56L) (int32 shape32) |> ignore
-                                store32i(icDataAddr + 32L) 3 |> ignore
-                                store32i(icDataAddr + icStateOffset) 2 |> ignore
-                            elif extraCount = 3L then
-                                store32i(icDataAddr + 60L) (int32 shape32) |> ignore
-                                store32i(icDataAddr + 32L) 4 |> ignore
-                                store32i(icDataAddr + icStateOffset) 2 |> ignore
-                            else
-                                store64i(icDataAddr + icShapeIdOffset) shapeId |> ignore
+            let hasLiveDynMapEntriesAt (objAbs: int64) =
+                if objAbs = 0L || (int64 (JsObject.packed (JsObject.header objAbs)) &&& 0xFFL) <> 2L then
+                    false
+                else
+                    let objHdr = JsObject.header objAbs
+                    let mutable mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
+                    if mapRef = 0L || (mapRef &&& 7L) <> 0L then
+                        false
                     else
+                        let mutable mapHdr = heapPtr<JsDynMapHeader> mapRef
+                        let mutable mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                        while mapTag = 7L do
+                            mapRef <- int64 (JsObject.shapeId (heapPtr<JsObjectHeader> mapRef))
+                            mapHdr <- heapPtr<JsDynMapHeader> mapRef
+                            mapTag <- int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                        if mapTag <> dynMapTag then
+                            false
+                        else
+                            (int64 ((mapHdr .*-> fun h -> h.Reserved0) |> deref)) >>> 3 > 0L
+
+            let cacheInheritedPoly (shapeId: int64) (valOrGetter: int64) (cellIdx: int64) (receiverProto: int64) (accessorFlag: int64) =
+                if icAddrOk <> 0L then
+                    if receiverProto = 0L then
+                        // Non-ordinary prototype / function companion monomorphic Entry0 caching
+                        // (StringPrimitivePrototype, ArrayPrototype, FunctionPrototype, function companion).
                         store32i(icDataAddr + icEntryCountOffset) 1 |> ignore
                         store32i(icDataAddr + icStateOffset) 1 |> ignore
-                        store64i(icDataAddr + icShapeIdOffset) shapeId |> ignore
-                        store32i(icDataAddr + icByteOffsetOffset) (int32 byteOrValue) |> ignore
-                        store32i(icDataAddr + icProtoValidityOffset) (int32 protoValidity) |> ignore
-                        store32i(icDataAddr + icReceiverProtoOffset) (int32 receiverProto) |> ignore
-                        store32i(icDataAddr + icAccessorFlagOffset) (int32 accessorFlag) |> ignore
+                        let entry0 = icDataAddr + icEntry0Offset
+                        store64i entry0 shapeId |> ignore
+                        store32i(entry0 + 8L) (int32 valOrGetter) |> ignore
+                        store32i(entry0 + 12L) (int32 cellIdx) |> ignore
+                        store64i(icDataAddr + 24L) 0L |> ignore
                         store32i(icDataAddr + 32L) 0 |> ignore
                         store32i(icDataAddr + 36L) 0 |> ignore
                         store64i(icDataAddr + 40L) 0L |> ignore
@@ -1590,13 +1719,61 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         store64i(icDataAddr + 56L) 0L |> ignore
                         store32i(icDataAddr + 64L) 0 |> ignore
                         store32i(icDataAddr + 68L) 0 |> ignore
-                        if protoValidity <> 0L && protoValidity <> ownAccessorICGuardId then
+                        if cellIdx <> 0L && cellIdx <> ownAccessorICGuardId then
                             let yl = load64i(ctxAddr + youngLimitOffsetIC)
-                            let valRef = byteOrValue &&& 0xFFFFFFFFL
-                            let protoRef = receiverProto &&& 0xFFFFFFFFL
-                            if (valRef > 0L && (valRef &&& 7L) = 0L && valRef < yl)
-                               || (protoRef > 0L && (protoRef &&& 7L) = 0L && protoRef < yl) then
+                            let valRef = valOrGetter &&& 0xFFFFFFFFL
+                            if valRef > 0L && (valRef &&& 7L) = 0L && valRef < yl then
                                 (%markIcYoungQ) icDataAddr |> ignore
+                    elif cellIdx > 0L && (cellIdx &&& inheritedCellMask) = cellIdx then
+                        let packedShapeId = (shapeId &&& 0xFFFFFFFFL) ||| ((receiverProto &&& 0xFFFFFFFFL) <<< 32)
+                        let guard =
+                            (cellIdx &&& inheritedCellMask)
+                            ||| inheritedEntryFlag
+                            ||| (if accessorFlag <> 0L then inheritedAccessorFlag else 0L)
+                        let mutable entryCount = int64 (load32int(icDataAddr + icEntryCountOffset))
+                        if entryCount < 0L || entryCount > 4L then entryCount <- 0L
+
+                        let mutable foundIndex = -1L
+                        let mutable scanIndex = 0L
+                        while scanIndex < entryCount && foundIndex < 0L do
+                            let scanAddr = icDataAddr + icEntry0Offset + scanIndex * icEntrySize
+                            let scanGuard = int64 (load32i(scanAddr + 12L))
+                            if load64i scanAddr = packedShapeId && (scanGuard &&& inheritedEntryFlag) <> 0L then
+                                foundIndex <- scanIndex
+                            scanIndex <- scanIndex + 1L
+
+                        if foundIndex <> 0L then
+                            let mutable shiftIndex =
+                                if foundIndex > 0L then foundIndex
+                                elif entryCount < 4L then entryCount
+                                else 3L
+                            while shiftIndex > 0L do
+                                let dst = icDataAddr + icEntry0Offset + shiftIndex * icEntrySize
+                                let src = icDataAddr + icEntry0Offset + (shiftIndex - 1L) * icEntrySize
+                                store64i dst (load64i src) |> ignore
+                                store32i(dst + 8L) (int32 (load32i(src + 8L))) |> ignore
+                                store32i(dst + 12L) (int32 (load32i(src + 12L))) |> ignore
+                                shiftIndex <- shiftIndex - 1L
+                            if foundIndex < 0L && entryCount < 4L then
+                                entryCount <- entryCount + 1L
+                                store32i(icDataAddr + icEntryCountOffset) (int32 entryCount) |> ignore
+
+                        let entry0 = icDataAddr + icEntry0Offset
+                        store64i entry0 packedShapeId |> ignore
+                        store32i(entry0 + 8L) (int32 valOrGetter) |> ignore
+                        store32i(entry0 + 12L) (int32 guard) |> ignore
+                        let yl = load64i(ctxAddr + youngLimitOffsetIC)
+                        let valRef = valOrGetter &&& 0xFFFFFFFFL
+                        let protoRef = receiverProto &&& 0xFFFFFFFFL
+                        if (valRef > 0L && (valRef &&& 7L) = 0L && valRef < yl)
+                           || (protoRef > 0L && (protoRef &&& 7L) = 0L && protoRef < yl) then
+                            (%markIcYoungQ) icDataAddr |> ignore
+                        let state =
+                            if entryCount <= 0L then 0L
+                            elif entryCount = 1L then 1L
+                            elif entryCount < 4L then 2L
+                            else 3L
+                        store32i(icDataAddr + icStateOffset) (int32 state) |> ignore
 
             // The validity cell of an inherited hit. Every prototype from the first one
             // (firstAbs: the receiver's [[Prototype]], or the primitive's prototype) up to
@@ -1861,7 +2038,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                             compBj <- compBj + 1L
                                             compI <- compI + 1L
                                         if cacheByteOff >= 0L then
-                                            cacheEntry0 compShapeId cacheByteOff 0L 0L 0L
+                                            cacheInheritedPoly compShapeId cacheByteOff 0L 0L 0L
                                 if hasHeapCompanion = 0L
                                    && propHash <> prototypeHash
                                    && propHash <> protoNameHash
@@ -1895,7 +2072,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                                     store32i(vcBase + cellIdx) 1 |> ignore
                                                     store32i(fnProtoDescAddr + validityCellIdxFieldOffset) (int32 cellIdx) |> ignore
                                                 bumpCounter icSlowProtoShapeHitCounterAddr
-                                                cacheEntry0 functionPrototypeICGuardId (int64 protoOwn) cellIdx 0L 0L
+                                                cacheInheritedPoly functionPrototypeICGuardId (int64 protoOwn) cellIdx 0L 0L
                             protoOff <- -1L
                     else
                         protoOff <- functionProtoOffset
@@ -1985,7 +2162,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                 if icAddrOk <> 0L && protoCacheGuardId <> 0L then
                                     let cellIdx = chainValidityCell (protoRaw + heapBaseP) curProtoAbs
                                     if cellIdx > 0L then
-                                        cacheEntry0 protoCacheGuardId pFound cellIdx 0L 0L
+                                        cacheInheritedPoly protoCacheGuardId pFound cellIdx 0L 0L
                             chainWalking <- 0L
                         else
                             // Check if this proto has __proto__ (HAS_PROTO flag)
@@ -2064,20 +2241,10 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     let bucket = (idx ^^^ (idx >>> 8) ^^^ propHash) &&& missCacheMask
                     buckets + missCacheOffset + bucket * missEntrySize
                 if entry <> 0L && load64i entry = key && load64i(entry + 8L) = propHash then 0L else
-                let mutable block = descAddr
-                let mutable j = 0L
-                let mutable i = 0L
-                let mutable found = 0L
-                while i < count && found = 0L do
-                    if j >= maxPB then
-                        block <- load64i(block + shapeHeaderSize + maxPB * propDescSize)
-                        j <- 0L
-                    let d = block + shapeHeaderSize + j * propDescSize
-                    if load64i(d + descNameHashOffset) = propHash then found <- d
-                    j <- j + 1L
-                    i <- i + 1L
+                let found = (%shapeFindDescIC) idx descAddr propHash
                 if load64i perfEnabledAddr <> 0L then
-                    store64i descriptorStepsAddr (load64i descriptorStepsAddr + i) |> ignore
+                    let steps = if count <= 8L then count else 1L
+                    store64i descriptorStepsAddr (load64i descriptorStepsAddr + steps) |> ignore
                 if found = 0L && entry <> 0L then
                     store64i (entry + 8L) propHash |> ignore
                     store64i entry key |> ignore
@@ -2238,7 +2405,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                     && (shapeFlags &&& 0x800L) = 0L
                                     && rpGuard > 0L
                                     && (rpGuard &&& 7L) = 0L
-                                    && int64 (load32i(ptr + objDynMapRefOffsetIC)) = 0L
+                                    && not (hasLiveDynMapEntriesAt ptr)
                                 if pfIsGetter <> 0L then
                                     // Getter on prototype: fn=pf, this=original obj. Cached
                                     // as the getter function with the accessor flag; a hit
@@ -2246,7 +2413,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                     if cacheable && pf > 0L && (pf &&& 7L) = 0L then
                                         let cellIdx = chainValidityCell (rpGuard + QMarkers.heapBase()) nextAbs
                                         if cellIdx > 0L then
-                                            cacheEntry0 shapeIdRaw pf cellIdx rpGuard 1L
+                                            cacheInheritedPoly shapeIdRaw pf cellIdx rpGuard 1L
                                     store64i(ctxAddr + accessorGetterFnOffset) pf |> ignore
                                     store64i(ctxAddr + accessorThisObjOffset) (int64 obj) |> ignore
                                     protoResult <- Val 7  // accessor sentinel (tag 7, Reserved2)
@@ -2258,7 +2425,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                     if cacheable then
                                         let cellIdx = chainValidityCell (rpGuard + QMarkers.heapBase()) nextAbs
                                         if cellIdx > 0L then
-                                            cacheEntry0 shapeIdRaw pf cellIdx rpGuard 0L
+                                            cacheInheritedPoly shapeIdRaw pf cellIdx rpGuard 0L
                                     protoResult <- Val (int32 pf)
                                     protoFound <- 1L
                                     bumpCounter icSlowProtoShapeHitCounterAddr
@@ -2280,18 +2447,18 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                         && (shapeFlags &&& 0x800L) = 0L
                                         && rpGuard > 0L
                                         && (rpGuard &&& 7L) = 0L
-                                        && int64 (load32i(ptr + objDynMapRefOffsetIC)) = 0L
+                                        && not (hasLiveDynMapEntriesAt ptr)
                                     if cacheableDynProto then
                                         if int64 dynP = 7L then
                                             let getterFn = load64i(ctxAddr + accessorGetterFnOffset)
                                             if getterFn > 0L && (getterFn &&& 7L) = 0L && getterFn < 0x80000000L then
                                                 let cellIdx = chainValidityCell (rpGuard + QMarkers.heapBase()) nextAbs
                                                 if cellIdx > 0L then
-                                                    cacheEntry0 shapeIdRaw getterFn cellIdx rpGuard 1L
+                                                    cacheInheritedPoly shapeIdRaw getterFn cellIdx rpGuard 1L
                                         else
                                             let cellIdx = chainValidityCell (rpGuard + QMarkers.heapBase()) nextAbs
                                             if cellIdx > 0L then
-                                                cacheEntry0 shapeIdRaw (int64 dynP) cellIdx rpGuard 0L
+                                                cacheInheritedPoly shapeIdRaw (int64 dynP) cellIdx rpGuard 0L
                                     protoResult <- dynP
                                     protoFound <- 1L
                                     bumpCounter icSlowProtoDynHitCounterAddr
@@ -2309,11 +2476,11 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         && (shapeFlags &&& 0x802L) = 0L
                         && rpGuard > 0L
                         && (rpGuard &&& 7L) = 0L
-                        && int64 (load32i(ptr + objDynMapRefOffsetIC)) = 0L
+                        && not (hasLiveDynMapEntriesAt ptr)
                     if negCacheable then
                         let cellIdx = chainValidityCell (rpGuard + QMarkers.heapBase()) 0L
                         if cellIdx > 0L then
-                            cacheEntry0 shapeIdRaw 3L cellIdx rpGuard 0L
+                            cacheInheritedPoly shapeIdRaw 3L cellIdx rpGuard 0L
                     bumpCounter icSlowMissingCounterAddr
                 int64 protoResult
     @>
@@ -2356,6 +2523,7 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
     let protoNameHashPop = hashPropertyName "__proto__"
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let markIcYoungPop = emitMarkIcYoungQ ctxAddr
+    let shapeFindDescPop = emitShapeFindDescriptorQ ctxAddr
     let quot = <@
         fun (obj: int64) (icDataAddr: int64) (oldShapeId: int64) ->
             let ctx = ptr<RuntimeContext> ctxAddr
@@ -2419,37 +2587,55 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
                             let icData = ptr<NamedICData> icDataAddr
                             let propHash = (icData .*-> fun ic -> ic.PropHash) |> deref
                             let nameStr = Val (int32 ((icData .*-> fun ic -> ic.NameStr) |> deref))
+                            let shapeDescAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize
                             let propCount = int64 (Shape.propCountPtr shapeHdr |> deref)
-                            let mutable blk = shapeHdr
-                            let mutable bj = 0L
-                            let mutable pi = 0L
                             let mutable found = 0L
                             let mutable cacheableSlot = -1L
-                            while pi < propCount && found = 0L do
-                                if bj >= maxPB then
-                                    let nextBlk = (Shape.nextBlockPtr blk) |> deref
-                                    if nextBlk = 0L then
-                                        pi <- propCount
+                            if propCount > 8L then
+                                let dAddr = (%shapeFindDescPop) (shapeId >>> 8) shapeDescAddr propHash
+                                if dAddr <> 0L then
+                                    found <- 1L
+                                    let desc = ptr<NativePropDescriptor> dAddr
+                                    let rawSlot = int64 ((ShapeProp.slotIndexPtr desc) |> deref)
+                                    let slotIndex = rawSlot &&& 0xFFFFL
+                                    let rawFlags = (rawSlot >>> 16) &&& 0xFFL
+                                    let hasAccessor = (rawFlags &&& accessorFlagsMask) <> 0L
+                                    let writable =
+                                        (rawFlags &&& flagsPresentMask) = 0L ||
+                                        (rawFlags &&& writableFlag) <> 0L
+                                    let slot = JsObject.slotPtr objHdr slotIndex
+                                    let slotValue = int64 (((slot .*-> fun s -> s.Value) |> deref))
+                                    if slotValue <> deletedSentinel && not hasAccessor && writable then
+                                        cacheableSlot <- slotIndex
+                            else
+                                let mutable blk = shapeHdr
+                                let mutable bj = 0L
+                                let mutable pi = 0L
+                                while pi < propCount && found = 0L do
+                                    if bj >= maxPB then
+                                        let nextBlk = (Shape.nextBlockPtr blk) |> deref
+                                        if nextBlk = 0L then
+                                            pi <- propCount
+                                        else
+                                            blk <- Shape.header nextBlk
+                                            bj <- 0L
                                     else
-                                        blk <- Shape.header nextBlk
-                                        bj <- 0L
-                                else
-                                    let desc = Shape.propPtr blk bj
-                                    if ((ShapeProp.nameHashPtr desc) |> deref) = propHash then
-                                        found <- 1L
-                                        let rawSlot = int64 ((ShapeProp.slotIndexPtr desc) |> deref)
-                                        let slotIndex = rawSlot &&& 0xFFFFL
-                                        let rawFlags = (rawSlot >>> 16) &&& 0xFFL
-                                        let hasAccessor = (rawFlags &&& accessorFlagsMask) <> 0L
-                                        let writable =
-                                            (rawFlags &&& flagsPresentMask) = 0L ||
-                                            (rawFlags &&& writableFlag) <> 0L
-                                        let slot = JsObject.slotPtr objHdr slotIndex
-                                        let slotValue = int64 (((slot .*-> fun s -> s.Value) |> deref))
-                                        if slotValue <> deletedSentinel && not hasAccessor && writable then
-                                            cacheableSlot <- slotIndex
-                                    bj <- bj + 1L
-                                    pi <- pi + 1L
+                                        let desc = Shape.propPtr blk bj
+                                        if ((ShapeProp.nameHashPtr desc) |> deref) = propHash then
+                                            found <- 1L
+                                            let rawSlot = int64 ((ShapeProp.slotIndexPtr desc) |> deref)
+                                            let slotIndex = rawSlot &&& 0xFFFFL
+                                            let rawFlags = (rawSlot >>> 16) &&& 0xFFL
+                                            let hasAccessor = (rawFlags &&& accessorFlagsMask) <> 0L
+                                            let writable =
+                                                (rawFlags &&& flagsPresentMask) = 0L ||
+                                                (rawFlags &&& writableFlag) <> 0L
+                                            let slot = JsObject.slotPtr objHdr slotIndex
+                                            let slotValue = int64 (((slot .*-> fun s -> s.Value) |> deref))
+                                            if slotValue <> deletedSentinel && not hasAccessor && writable then
+                                                cacheableSlot <- slotIndex
+                                        bj <- bj + 1L
+                                        pi <- pi + 1L
 
                             let cacheOwnDynMapEntry () =
                                 if int32 nameStr = 0 || curEntryCount > 0L then
@@ -2964,13 +3150,16 @@ let createICPopulateOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
     let shapeDescSize = int64 ShapeDescriptorSize
     let proxyShapeFlag = 2L
     let accessorFlagsMask = 0x18L
+    let flagsPresentMask = 0x80L
     let writableFlag = 0x1L
     let deletedSentinel = 7L
     let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
-    let ownAccessorICGuardIdTryDyn = ICGuardSentinel.OwnAccessor
+    let computedOwnShapeICGuardId = ICGuardSentinel.ComputedOwnShape
+    let protoNameHashPopKey = hashPropertyName "__proto__"
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let youngLimitOffsetPopKey = int64 (Marshal.OffsetOf<RuntimeContext>("YoungLimit"))
     let markIcYoungPopKey = emitMarkIcYoungQ ctxAddr
+    let shapeFindDescPopKey = emitShapeFindDescriptorQ ctxAddr
     let quot = <@
         fun (obj: int64) (keyStr: int64) (icDataAddr: int64) ->
             let ctx = ptr<RuntimeContext> ctxAddr
@@ -3052,11 +3241,85 @@ let createICPopulateOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                             else
                                 let shapeId = int64 (JsObject.shapeId objHdr)
                                 let shapeTableBase = (ctx .*-> fun c -> c.ShapeTableBase) |> deref
-                                let shapeHdr = Shape.header (shapeTableBase + (shapeId >>> 8) * shapeDescSize)
+                                let shapeDescAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize
+                                let shapeHdr = Shape.header shapeDescAddr
                                 let shapeFlags = int64 (Shape.flagsPtr shapeHdr |> deref)
                                 if (shapeFlags &&& proxyShapeFlag) <> 0L then
                                     0L
                                 else
+                                    let propHash = stringHash liveKey
+                                    let cacheEntry4MRU (guardId: int64) (payloadVal: int32) =
+                                        let icData = ptr<NamedICData> icDataAddr
+                                        let payload = icData .*-> fun ic -> ic.Payload
+                                        let packedShapeId = (shapeId &&& 0xFFFFFFFFL) ||| ((liveKey &&& 0xFFFFFFFFL) <<< 32)
+                                        let mutable entryCount = int64 ((payload .*-> fun p -> p.EntryCount) |> deref)
+                                        if entryCount < 0L || entryCount > 4L then entryCount <- 0L
+                                        let mutable foundIndex = -1L
+                                        let mutable scanIndex = 0L
+                                        while scanIndex < entryCount && foundIndex < 0L do
+                                            let scan = ptr<PolyICEntry> (icDataAddr + 8L + scanIndex * 16L)
+                                            let scanPacked = (scan .*-> fun e -> e.ShapeId) |> deref
+                                            let scanOff = (scan .*-> fun e -> e.ByteOffset) |> deref
+                                            let scanProto = int64 ((scan .*-> fun e -> e.ProtoValidity) |> deref)
+                                            if scanProto = guardId
+                                               && (scanPacked &&& 0xFFFFFFFFL) = (shapeId &&& 0xFFFFFFFFL)
+                                               && scanOff = payloadVal then
+                                                foundIndex <- scanIndex
+                                            scanIndex <- scanIndex + 1L
+                                        if foundIndex <> 0L then
+                                            let mutable shiftIndex =
+                                                if foundIndex > 0L then foundIndex
+                                                elif entryCount < 4L then entryCount
+                                                else 3L
+                                            while shiftIndex > 0L do
+                                                let dst = ptr<PolyICEntry> (icDataAddr + 8L + shiftIndex * 16L)
+                                                let src = ptr<PolyICEntry> (icDataAddr + 8L + (shiftIndex - 1L) * 16L)
+                                                (dst .*-> fun e -> e.ShapeId) *<- ((src .*-> fun e -> e.ShapeId) |> deref)
+                                                (dst .*-> fun e -> e.ByteOffset) *<- ((src .*-> fun e -> e.ByteOffset) |> deref)
+                                                (dst .*-> fun e -> e.ProtoValidity) *<- ((src .*-> fun e -> e.ProtoValidity) |> deref)
+                                                shiftIndex <- shiftIndex - 1L
+                                            if foundIndex < 0L && entryCount < 4L then
+                                                entryCount <- entryCount + 1L
+                                                (payload .*-> fun p -> p.EntryCount) *<- int32 entryCount
+                                        let entry0 = payload .*-> fun p -> p.Entry0
+                                        (entry0 .*-> fun e -> e.ShapeId) *<- packedShapeId
+                                        (entry0 .*-> fun e -> e.ByteOffset) *<- payloadVal
+                                        (entry0 .*-> fun e -> e.ProtoValidity) *<- int32 guardId
+                                        let keyRef = liveKey &&& 0xFFFFFFFFL
+                                        let ylPopKey = (ctx .*-> fun c -> c.YoungLimit) |> deref
+                                        if keyRef > 0L && (keyRef &&& 7L) = 0L && keyRef < ylPopKey then
+                                            (%markIcYoungPopKey) icDataAddr |> ignore
+                                        let newState =
+                                            if entryCount <= 0L then 0
+                                            elif entryCount = 1L then 1
+                                            elif entryCount < 4L then 2
+                                            else 3
+                                        (payload .*-> fun p -> p.State) *<- newState
+                                        1L
+
+                                    let mutable cachedShapeResult = 0L
+                                    if propHash <> protoNameHashPopKey then
+                                        let dAddr = (%shapeFindDescPopKey) (shapeId >>> 8) shapeDescAddr propHash
+                                        if dAddr <> 0L then
+                                            let desc = ptr<NativePropDescriptor> dAddr
+                                            let descName = int64 ((ShapeProp.nameStrPtr desc) |> deref)
+                                            if descName <> 0L && stringEquals liveKey descName then
+                                                let rawSlot = int64 ((ShapeProp.slotIndexPtr desc) |> deref)
+                                                let slotIndex = rawSlot &&& 0xFFFFL
+                                                let rawFlags = (rawSlot >>> 16) &&& 0xFFL
+                                                let hasAccessor = (rawFlags &&& accessorFlagsMask) <> 0L
+                                                let writable =
+                                                    (rawFlags &&& flagsPresentMask) = 0L ||
+                                                    (rawFlags &&& writableFlag) <> 0L
+                                                let slot = JsObject.slotPtr objHdr slotIndex
+                                                let slotValue = int64 ((slot .*-> fun s -> s.Value) |> deref)
+                                                if slotValue <> deletedSentinel && not hasAccessor && writable then
+                                                    let byteOff = int32 (Offsets.ObjectSlots + slotIndex * Sizes.ObjectSlot)
+                                                    cachedShapeResult <- cacheEntry4MRU computedOwnShapeICGuardId byteOff
+
+                                    if cachedShapeResult <> 0L then
+                                        cachedShapeResult
+                                    else
                                     let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
                                     if mapRef = 0L || (mapRef &&& 7L) <> 0L then
                                         0L
@@ -3072,7 +3335,7 @@ let createICPopulateOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                             let mutable pairIndex = -1L
                                             if cap > 0L then
                                                 let mask = cap - 1L
-                                                let mutable idx = stringHash liveKey &&& mask
+                                                let mutable idx = propHash &&& mask
                                                 let mutable probes = 0L
                                                 let mutable searching = 1L
                                                 while probes < cap && searching <> 0L && pairIndex < 0L do
@@ -3106,20 +3369,7 @@ let createICPopulateOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                                     0L
                                                 else
                                                     ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) *<- int32 liveKey
-                                                    let icData = ptr<NamedICData> icDataAddr
-                                                    let payload = icData .*-> fun ic -> ic.Payload
-                                                    let entry0 = payload .*-> fun p -> p.Entry0
-                                                    let packedShapeId = (shapeId &&& 0xFFFFFFFFL) ||| ((liveKey &&& 0xFFFFFFFFL) <<< 32)
-                                                    (entry0 .*-> fun e -> e.ShapeId) *<- packedShapeId
-                                                    (entry0 .*-> fun e -> e.ByteOffset) *<- int32 pairIndex
-                                                    (entry0 .*-> fun e -> e.ProtoValidity) *<- int32 ownDynMapICGuardId
-                                                    let receiverProtoGuard = (payload .*-> fun p -> p.Entry1) .*-> fun e -> e.ShapeId
-                                                    receiverProtoGuard *<- 0L
-                                                    let keyRef = liveKey &&& 0xFFFFFFFFL
-                                                    let ylPopKey = (ctx .*-> fun c -> c.YoungLimit) |> deref
-                                                    if keyRef > 0L && (keyRef &&& 7L) = 0L && keyRef < ylPopKey then
-                                                        (%markIcYoungPopKey) icDataAddr |> ignore
-                                                    1L
+                                                    cacheEntry4MRU ownDynMapICGuardId (int32 pairIndex)
     @>
     defineLowLevelBuiltin "ic_populate_own_dynmap_key" quot.Raw
 
@@ -3214,64 +3464,70 @@ let createICTrySetOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                 else
                                     let icData = ptr<NamedICData> icDataAddr
                                     let payload = icData .*-> fun ic -> ic.Payload
-                                    let entry0 = payload .*-> fun p -> p.Entry0
-                                    let entryProto = int64 ((entry0 .*-> fun e -> e.ProtoValidity) |> deref)
-                                    if entryProto <> ownDynMapICGuardId then
+                                    let mutable entryCount = int64 ((payload .*-> fun p -> p.EntryCount) |> deref)
+                                    if entryCount < 0L || entryCount > 4L then entryCount <- 0L
+                                    let mutable matchedPairIndex = -1L
+                                    let mutable scanI = 0L
+                                    while scanI < entryCount && matchedPairIndex < 0L do
+                                        let entryPtr = ptr<PolyICEntry> (icDataAddr + 8L + scanI * 16L)
+                                        let entryProto = int64 ((entryPtr .*-> fun e -> e.ProtoValidity) |> deref)
+                                        if entryProto = ownDynMapICGuardId then
+                                            let packedShapeId = (entryPtr .*-> fun e -> e.ShapeId) |> deref
+                                            let cachedShapeId = packedShapeId &&& 0xFFFFFFFFL
+                                            let cachedKey = (packedShapeId >>> 32) &&& 0xFFFFFFFFL
+                                            if cachedShapeId = (shapeId &&& 0xFFFFFFFFL) &&
+                                               cachedKey <> 0L &&
+                                               stringEquals liveKey cachedKey then
+                                                matchedPairIndex <- int64 ((entryPtr .*-> fun e -> e.ByteOffset) |> deref)
+                                        scanI <- scanI + 1L
+                                    if matchedPairIndex < 0L then
                                         0L
                                     else
-                                        let packedShapeId = (entry0 .*-> fun e -> e.ShapeId) |> deref
-                                        let cachedShapeId = packedShapeId &&& 0xFFFFFFFFL
-                                        let cachedKey = (packedShapeId >>> 32) &&& 0xFFFFFFFFL
-                                        if cachedShapeId <> (shapeId &&& 0xFFFFFFFFL) ||
-                                           cachedKey = 0L ||
-                                           not (stringEquals liveKey cachedKey) then
+                                        let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
+                                        if mapRef = 0L || (mapRef &&& 7L) <> 0L then
                                             0L
                                         else
-                                            let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
-                                            if mapRef = 0L || (mapRef &&& 7L) <> 0L then
+                                            let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                                            let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                                            if mapTag <> dynMapTag then
                                                 0L
                                             else
-                                                let mapHdr = heapPtr<JsDynMapHeader> mapRef
-                                                let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
-                                                if mapTag <> dynMapTag then
+                                                let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
+                                                let pairIndex = matchedPairIndex
+                                                if pairIndex < 0L || pairIndex + 1L >= cap * 2L then
                                                     0L
                                                 else
-                                                    let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
-                                                    let pairIndex = int64 ((entry0 .*-> fun e -> e.ByteOffset) |> deref)
-                                                    if pairIndex < 0L || pairIndex + 1L >= cap * 2L then
+                                                    let bucketsAbs = Arr.open_ (Val ((mapHdr .*-> fun h -> h.Buckets) |> deref))
+                                                    let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> bucketsAbs) cap
+                                                    let bucketKey = int64 (((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) |> deref)
+                                                    let bucketValue = int64 (((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) |> deref)
+                                                    if bucketKey = 0L ||
+                                                       bucketValue = deletedSentinel ||
+                                                       not (stringEquals liveKey bucketKey) then
                                                         0L
                                                     else
-                                                        let bucketsAbs = Arr.open_ (Val ((mapHdr .*-> fun h -> h.Buckets) |> deref))
-                                                        let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> bucketsAbs) cap
-                                                        let bucketKey = int64 (((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) |> deref)
-                                                        let bucketValue = int64 (((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) |> deref)
-                                                        if bucketKey = 0L ||
-                                                           bucketValue = deletedSentinel ||
-                                                           not (stringEquals liveKey bucketKey) then
+                                                        let mutable flagsOk = 1L
+                                                        let flagsRef = int64 ((mapHdr .*-> fun h -> h.Reserved1) |> deref)
+                                                        if flagsRef <> 0L && (flagsRef &&& 7L) = 0L then
+                                                            let flagsAbs = Arr.open_ (Val (int32 flagsRef))
+                                                            let encoded = int64 (Arr.get flagsAbs (pairIndex / 2L))
+                                                            if encoded <> 0L then
+                                                                let rawFlags =
+                                                                    if (encoded &&& 7L) = 1L then (encoded >>> 3) &&& 0x7FL
+                                                                    else encoded &&& 0x7FL
+                                                                if rawFlags <> 7L &&
+                                                                   ((rawFlags &&& accessorFlagsMask) <> 0L ||
+                                                                    (rawFlags &&& writableFlag) = 0L) then
+                                                                    flagsOk <- 0L
+                                                        if flagsOk = 0L then
                                                             0L
                                                         else
-                                                            let mutable flagsOk = 1L
-                                                            let flagsRef = int64 ((mapHdr .*-> fun h -> h.Reserved1) |> deref)
-                                                            if flagsRef <> 0L && (flagsRef &&& 7L) = 0L then
-                                                                let flagsAbs = Arr.open_ (Val (int32 flagsRef))
-                                                                let encoded = int64 (Arr.get flagsAbs (pairIndex / 2L))
-                                                                if encoded <> 0L then
-                                                                    let rawFlags =
-                                                                        if (encoded &&& 7L) = 1L then (encoded >>> 3) &&& 0x7FL
-                                                                        else encoded &&& 0x7FL
-                                                                    if rawFlags <> 7L &&
-                                                                       ((rawFlags &&& accessorFlagsMask) <> 0L ||
-                                                                        (rawFlags &&& writableFlag) = 0L) then
-                                                                        flagsOk <- 0L
-                                                            if flagsOk = 0L then
-                                                                0L
-                                                            else
-                                                                // A prototype read may cache this value under the owner's validity cell.
-                                                                let cellIdx = int64 (Shape.validityCellIdxPtr shapeHdr |> deref)
-                                                                if cellIdx > 0L then
-                                                                    ptr<int32> (((ctx .*-> fun c -> c.ValidityCellBase) |> deref) + cellIdx) *<- 0
-                                                                ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) *<- int32 value
-                                                                1L
+                                                            // A prototype read may cache this value under the owner's validity cell.
+                                                            let cellIdx = int64 (Shape.validityCellIdxPtr shapeHdr |> deref)
+                                                            if cellIdx > 0L then
+                                                                ptr<int32> (((ctx .*-> fun c -> c.ValidityCellBase) |> deref) + cellIdx) *<- 0
+                                                            ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) *<- int32 value
+                                                            1L
     @>
     defineLowLevelBuiltin "ic_try_set_own_dynmap_key" quot.Raw
 
@@ -3352,6 +3608,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let oldGenBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("OldGenBase"))
     let oldAllocPtrOffset = int64 (Marshal.OffsetOf<RuntimeContext>("OldAllocPtr"))
     let oldGenEndOffset = int64 (Marshal.OffsetOf<RuntimeContext>("OldGenEnd"))
+    let youngLimitOffset = int64 (Marshal.OffsetOf<RuntimeContext>("YoungLimit"))
     let cardTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CardTableBase"))
     let cardSummaryBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CardSummaryBase"))
     let gcRootSpillBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GcRootSpillBase"))
@@ -3476,6 +3733,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let objectBitsOffset = Js.IR.RuntimeContextLayout.GcObjectBitsBase
     let objectCoverOffset = Js.IR.RuntimeContextLayout.GcObjectCoverBase
     let pendingLargeOffset = Js.IR.RuntimeContextLayout.GcPendingLarge
+    let gcYoungSurvivorEndOffset = Js.IR.RuntimeContextLayout.GcYoungSurvivorEnd
+    let youngToAllocPtrAddr = ctxAddr + gcYoungSurvivorEndOffset
     let cardShift = Js.IR.RuntimeContextLayout.CardShift
     let summaryShift = Js.IR.RuntimeContextLayout.CardSummaryShift
     let icPayloadOff = int64 (Marshal.OffsetOf<NamedICData>("Payload"))
@@ -3485,6 +3744,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let validityCellIdxFieldOffsetGc = int64 (Marshal.OffsetOf<ShapeHeader>("ValidityCellIdx"))
     // An own-accessor entry holds a slot offset, not a reference (the getter is read live).
     let ownAccessorICGuardIdGc = ICGuardSentinel.OwnAccessor
+    let computedOwnShapeICGuardIdGc = ICGuardSentinel.ComputedOwnShape
+    let inheritedEntryFlagGc = ICGuardSentinel.InheritedEntryFlag
     let writeTransitionICFlagGc = ICGuardSentinel.WriteTransitionFlag
     let gcPauseRingBase = gcPauseRingAddr
     let gcPauseRecordBytes = int64 (GcPauseRecordWords * 8)
@@ -3570,12 +3831,24 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 store64i oldAllocPtrAddr toStart |> ignore
                 store64i (ctxAddr + oldCurBaseOffset) oldCurBase |> ignore
             let oldScanStart = load64i oldAllocPtrAddr
+            let gcYoungLimit = oldGenBase - heapBase
+            let reserve = if youngSize >= 8L * 65536L then 65536L else youngSize / 8L
+            let allocLimit = youngToEnd - reserve
+            let rawSurvivorEnd = load64i (ctxAddr + gcYoungSurvivorEndOffset)
+            let age1Cutoff =
+                if isFull then youngFromEnd
+                elif rawSurvivorEnd >= youngFromBase && rawSurvivorEnd <= youngFromEnd then rawSurvivorEnd
+                else youngFromBase
+            let cap0 = youngToBase + (youngSize / 2L)
+            let cap1 = allocLimit - pendingLarge
+            let youngToSurvivorCap = if isFull then 0L elif cap0 < cap1 then cap0 else cap1
             // The mutator's next nursery. In trap mode at the first whole page: the
             // protection covers whole pages only, and an object in the partial first page
             // would stay readable through a stale reference.
             let toSpaceStart =
                 if trapMode then (youngToBase + 4095L) &&& ~~~4095L
                 else youngToBase + 8L
+            store64i youngToAllocPtrAddr toSpaceStart |> ignore
             store64i (ctxAddr + youngFromBaseOffset) youngToBase |> ignore
             store64i (ctxAddr + youngToBaseOffset) youngFromBase |> ignore
 
@@ -3655,7 +3928,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     || tag = dynMapTag
                     || (tag = forwardMarker && slotCount <> 0L))
 
-            let rec gcForwardVal (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (oldVal: int64) : int64 =
+            let rec gcForwardVal (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (age1Cutoff: int64) (youngToSurvivorCap: int64) (forceOld: int64) (oldVal: int64) : int64 =
                 if oldVal = 0L || (oldVal &&& 7L) <> 0L then oldVal
                 else
                     let absPtr = oldVal + heapBase
@@ -3666,35 +3939,61 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         if htag = forwardMarker then
                             let forwarded = int64 (load32i (absPtr + 4L))
                             if forwarded <> oldVal then
-                                gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd forwarded
+                                gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap forceOld forwarded
                             else
                                 forwarded
                         elif not (gcIsValidForwardableHeader header) then
                             oldVal
                         else
                             let objSize = gcObjectSizeAt heapBase absPtr
-                            let newAbsPtr = load64i oldAllocPtrAddr
-                            if objSize <= 0L || newAbsPtr + objSize > oldCurEnd then
-                                // Old space is full: the live data does not fit. There is
-                                // no way to go on (the object would stay behind in the
-                                // space the mutator overwrites).
+                            if objSize <= 0L then
                                 store64i gcExhaustedObjectAddr absPtr |> ignore
                                 gc_heap_exhausted 1L |> ignore
                                 oldVal
                             else
-                                // Eight bytes at a time (an object size is a multiple of 8).
-                                gc_copy newAbsPtr absPtr objSize |> ignore
-                                store64i oldAllocPtrAddr (newAbsPtr + objSize) |> ignore
-                                store32i absPtr (int32 forwardMarker) |> ignore
-                                let newCompressed = newAbsPtr - heapBase
-                                store32i (absPtr + 4L) (int32 newCompressed) |> ignore
-                                newCompressed
+                                let isYoungCondemned = absPtr >= c0Lo && absPtr < c0Hi
+                                let youngAllocPtr = load64i youngToAllocPtrAddr
+                                let shouldPromote =
+                                    forceOld <> 0L
+                                    || not isYoungCondemned
+                                    || absPtr < age1Cutoff
+                                    || youngAllocPtr + objSize > youngToSurvivorCap
+                                if shouldPromote then
+                                    let newAbsPtr = load64i oldAllocPtrAddr
+                                    if newAbsPtr + objSize > oldCurEnd then
+                                        // Old space is full: the live data does not fit. There is
+                                        // no way to go on (the object would stay behind in the
+                                        // space the mutator overwrites).
+                                        store64i gcExhaustedObjectAddr absPtr |> ignore
+                                        gc_heap_exhausted 1L |> ignore
+                                        oldVal
+                                    else
+                                        // Eight bytes at a time (an object size is a multiple of 8).
+                                        gc_copy newAbsPtr absPtr objSize |> ignore
+                                        store64i oldAllocPtrAddr (newAbsPtr + objSize) |> ignore
+                                        store32i absPtr (int32 forwardMarker) |> ignore
+                                        let newCompressed = newAbsPtr - heapBase
+                                        store32i (absPtr + 4L) (int32 newCompressed) |> ignore
+                                        newCompressed
+                                else
+                                    gc_copy youngAllocPtr absPtr objSize |> ignore
+                                    store64i youngToAllocPtrAddr (youngAllocPtr + objSize) |> ignore
+                                    store32i absPtr (int32 forwardMarker) |> ignore
+                                    let newCompressed = youngAllocPtr - heapBase
+                                    store32i (absPtr + 4L) (int32 newCompressed) |> ignore
+                                    newCompressed
+
+            let rec gcMarkCardIfYoung (heapBase: int64) (youngLimit: int64) (slotAddr: int64) (nv: int64) =
+                if nv > 0L && (nv &&& 7L) = 0L && nv < youngLimit then
+                    let rel = slotAddr - heapBase
+                    store8i (load64i (ctxAddr + cardTableBaseOffset) + (rel >>> cardShift)) 1L |> ignore
+                    store8i (load64i (ctxAddr + cardSummaryBaseOffset) + (rel >>> summaryShift)) 1L |> ignore
 
             let rec gcOldGenBaseOf (heapBase: int64) : int64 = load64i (ctxAddr + oldGenBaseOffset)
 
-            let rec gcRewriteRoot32 (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (slotAddr: int64) =
+            let rec gcRewriteRoot32 (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (age1Cutoff: int64) (youngToSurvivorCap: int64) (forceOld: int64) (slotAddr: int64) =
                 let oldVal = int64 (load32i slotAddr)
-                let newVal = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd oldVal
+                let newVal = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap forceOld oldVal
                 if newVal <> oldVal then store32i slotAddr (int32 newVal) |> ignore
 
             // JS_GC_VERIFY: a slot of a stack map holds a register stated a JS value, so a value
@@ -3743,21 +4042,21 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         store64i gcVerifyValueAddr oldVal |> ignore
                         gc_heap_exhausted 9L |> ignore
 
-            let rec gcRewriteRoot64 (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (slotAddr: int64) =
+            let rec gcRewriteRoot64 (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (age1Cutoff: int64) (youngToSurvivorCap: int64) (slotAddr: int64) =
                 let oldVal = load64i slotAddr
                 if load64i gcVerifyAddr <> 0L then gcVerifyNativeRoot heapBase slotAddr oldVal
-                let newVal = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd oldVal
+                let newVal = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap 0L oldVal
                 if newVal <> oldVal then store64i slotAddr newVal |> ignore
 
             // B4 roots are compressed values in the low 32 bits of native slots;
             // reads/writes of a local or eval operand need not define its high word.
-            let rec gcRewriteBaselineSlot (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (slotAddr: int64) =
+            let rec gcRewriteBaselineSlot (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (age1Cutoff: int64) (youngToSurvivorCap: int64) (slotAddr: int64) =
                 if load64i gcVerifyAddr <> 0L then gcVerifyNativeRoot heapBase slotAddr (int64 (load32i slotAddr))
-                gcRewriteRoot32 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd slotAddr
+                gcRewriteRoot32 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap 0L slotAddr
 
             // Mode 0 updates a slot; mode 1 is the verifier: nothing may still point
             // into a condemned space, or into the nursery the mutator is about to fill.
-            let rec gcVisitSlot (mode: int64) (objPtr: int64) (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (slotAddr: int64) =
+            let rec gcVisitSlot (mode: int64) (objPtr: int64) (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (age1Cutoff: int64) (youngToSurvivorCap: int64) (markCards: int64) (slotAddr: int64) =
                 if mode = 0L then
                     // JS_GC_VERIFY: a slot of an object being promoted that points into the
                     // nursery evacuated by the previous collection was written after that
@@ -3771,7 +4070,11 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                             store64i gcVerifySlotAddr slotAddr |> ignore
                             store64i gcVerifyValueAddr v0 |> ignore
                             gc_heap_exhausted 8L |> ignore
-                    gcRewriteRoot32 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd slotAddr
+                    let oldVal = int64 (load32i slotAddr)
+                    let newVal = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap 0L oldVal
+                    if newVal <> oldVal then store32i slotAddr (int32 newVal) |> ignore
+                    if markCards <> 0L then
+                        gcMarkCardIfYoung heapBase (load64i (ctxAddr + youngLimitOffset)) slotAddr newVal
                 else
                     let v = int64 (load32i slotAddr)
                     if v <> 0L && (v &&& 7L) = 0L then
@@ -3785,23 +4088,32 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                             store64i gcVerifySlotAddr slotAddr |> ignore
                             store64i gcVerifyValueAddr v |> ignore
                             gc_heap_exhausted 6L |> ignore
+                        let youngLim = load64i (ctxAddr + youngLimitOffset)
+                        if markCards <> 0L && slotAddr >= heapBase + youngLim && v < youngLim then
+                            let rel = slotAddr - heapBase
+                            if load8i (load64i (ctxAddr + cardTableBaseOffset) + (rel >>> cardShift)) = 0L
+                               || load8i (load64i (ctxAddr + cardSummaryBaseOffset) + (rel >>> summaryShift)) = 0L then
+                                store64i gcExhaustedObjectAddr objPtr |> ignore
+                                store64i gcVerifySlotAddr slotAddr |> ignore
+                                store64i gcVerifyValueAddr v |> ignore
+                                gc_heap_exhausted 6L |> ignore
 
-            let rec gcScanObject (mode: int64) (clipLo: int64) (clipHi: int64) (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (scanPtr: int64) =
+            let rec gcScanObject (mode: int64) (clipLo: int64) (clipHi: int64) (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (age1Cutoff: int64) (youngToSurvivorCap: int64) (markCards: int64) (scanPtr: int64) =
                 let header = int64 (load32i scanPtr)
                 let tag = header &&& 0xFFL
                 let magic = (header >>> 8) &&& 0xFFL
                 let slotCount = (header >>> 16) &&& 0xFFFFL
                 if tag = forwardMarker then
                     if scanPtr + 4L >= clipLo && scanPtr + 4L < clipHi then
-                        gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (scanPtr + 4L)
+                        gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards (scanPtr + 4L)
                 elif tag = 6L then
                     if scanPtr + 12L >= clipLo && scanPtr + 12L < clipHi then
-                        gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (scanPtr + 12L)
+                        gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards (scanPtr + 12L)
                     // The expando slot after the bytecode.
                     let bcLen = int64 (load32i (scanPtr + 8L))
                     let expandoSlot = scanPtr + ((16L + bcLen + 7L) &&& ~~~7L)
                     if expandoSlot >= clipLo && expandoSlot < clipHi then
-                        gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd expandoSlot
+                        gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards expandoSlot
                 elif tag = 2L && magic = 0x43L then
                     // Baseline env object (BaselineV4.b4EnvHeaderBits): the parent env
                     // link at +4, then the captured-variable slots. slotCount counts
@@ -3810,7 +4122,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     while envSlot < slotCount do
                         let slotAddr = scanPtr + 4L + envSlot * 4L
                         if slotAddr >= clipLo && slotAddr < clipHi then
-                            gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd slotAddr
+                            gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards slotAddr
                         envSlot <- envSlot + 1L
                 elif tag = 4L && magic = rawPayloadMagic then
                     // Raw data (Arr.createRaw, the backing store of an ArrayBuffer): the elements are bytes,
@@ -3834,7 +4146,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     while fieldIndex < fieldCount - 1L do
                         let slotAddr = dataStart + fieldIndex * 4L
                         if ((rootMask >>> int fieldIndex) &&& 1L) <> 0L && slotAddr >= clipLo && slotAddr < clipHi then
-                            gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd slotAddr
+                            gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards slotAddr
                         fieldIndex <- fieldIndex + 1L
                     if fieldCount >= 2L && dataStart >= clipLo && dataStart < clipHi then
                         if mode = 0L && load64i gcWeakOffAddr = 0L then
@@ -3842,7 +4154,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                             store64i gcWeakChainAddr (scanPtr - heapBase) |> ignore
                             store64i gcWeakFoundAddr (load64i gcWeakFoundAddr + 1L) |> ignore
                         else
-                            gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd dataStart
+                            gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards dataStart
                 elif magic = 0x42L || (tag = 3L && magic = 0x43L) then
                     let mutable startOff = 0L
                     let mutable scanCount = 0L
@@ -3891,6 +4203,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         let fastFields = mode = 0L && load64i gcVerifyAddr = 0L
                         let dataStart = scanPtr + fsharpAggregateDataOff
                         let dataEnd = dataStart + fieldCount * 4L
+                        let youngLim = load64i (ctxAddr + youngLimitOffset)
                         if fastFields && clipLo <= dataStart && clipHi >= dataEnd then
                             // Not clipped (a collection's own walk): gc_next_ref with the root mask.
                             let mutable p = dataStart
@@ -3899,8 +4212,9 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                                 let hit = gc_next_ref p dataEnd heapBase c0Lo c0Hi c1Lo c1Hi m dataStart
                                 if hit < dataEnd then
                                     let v = int64 (load32i hit)
-                                    let nv = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd v
+                                    let nv = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap 0L v
                                     if nv <> v then store32i hit (int32 nv) |> ignore
+                                    if markCards <> 0L then gcMarkCardIfYoung heapBase youngLim hit nv
                                     p <- hit + 4L
                                 else
                                     p <- dataEnd
@@ -3913,10 +4227,11 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                                     if v <> 0L && (v &&& 7L) = 0L then
                                         let a = v + heapBase
                                         if (a >= c0Lo && a < c0Hi) || (a >= c1Lo && a < c1Hi) then
-                                            let nv = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd v
+                                            let nv = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap 0L v
                                             if nv <> v then store32i slotAddr (int32 nv) |> ignore
+                                            if markCards <> 0L then gcMarkCardIfYoung heapBase youngLim slotAddr nv
                                 else
-                                    gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd slotAddr
+                                    gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards slotAddr
                             fieldIndex <- fieldIndex + 1L
                             bit <- bit <<< 1
                     elif tag = slotsBlockTag then
@@ -3943,32 +4258,34 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     if mode = 0L && load64i gcVerifyAddr = 0L then
                         // The collection proper with the verifier off: gc_next_ref skips the slots that hold no
                         // reference into a condemned space; only the others need the call.
+                        let youngLim = load64i (ctxAddr + youngLimitOffset)
                         let endP = first + scanEnd * 4L
                         let mutable p = first + i * 4L
                         while p < endP do
                             let hit = gc_next_ref p endP heapBase c0Lo c0Hi c1Lo c1Hi (-1L) first
                             if hit < endP then
                                 let v = int64 (load32i hit)
-                                let nv = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd v
+                                let nv = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap 0L v
                                 if nv <> v then store32i hit (int32 nv) |> ignore
+                                if markCards <> 0L then gcMarkCardIfYoung heapBase youngLim hit nv
                                 p <- hit + 4L
                             else
                                 p <- endP
                     else
                         while i < scanEnd do
-                            gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (first + i * 4L)
+                            gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards (first + i * 4L)
                             i <- i + 1L
 
             // One card through the object maps: the object over the card's first byte,
             // then every object that starts in it, clipped to the card.
-            let rec gcScanCard (mode: int64) (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (cardAbs: int64) (limit: int64) =
+            let rec gcScanCard (mode: int64) (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (age1Cutoff: int64) (youngToSurvivorCap: int64) (markCards: int64) (cardAbs: int64) (limit: int64) =
                 let clipHi = if cardAbs + (1L <<< cardShift) < limit then cardAbs + (1L <<< cardShift) else limit
                 let off = cardAbs - load64i (ctxAddr + oldGenBaseOffset)
                 let bits = load64i (load64i (ctxAddr + objectBitsOffset) + (off >>> 6))
                 if (bits &&& 1L) = 0L then
                     let covering = int64 (load32i (load64i (ctxAddr + objectCoverOffset) + (off >>> cardShift) * 4L))
                     if covering <> 0L then
-                        gcScanObject mode cardAbs clipHi heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (covering + heapBase)
+                        gcScanObject mode cardAbs clipHi heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards (covering + heapBase)
                 if bits <> 0L then
                     let mutable rem = bits
                     let mutable bitIdx = 0L
@@ -3980,13 +4297,105 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                             if (rem &&& 1L) <> 0L then
                                 let objAbs = cardAbs + bitIdx * 8L
                                 if objAbs < clipHi then
-                                    gcScanObject mode cardAbs clipHi heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd objAbs
+                                    gcScanObject mode cardAbs clipHi heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards objAbs
                             rem <- (rem >>> 1) &&& 0x7FFFFFFFFFFFFFFFL
                             bitIdx <- bitIdx + 1L
 
-            gcRewriteRoot32 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + globalThisOffset)
-            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + microtaskQueueHeadOffset)
-            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + microtaskQueueTailOffset)
+            let rec gcCheneyScanObject (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (age1Cutoff: int64) (youngToSurvivorCap: int64) (youngLimit: int64) (markCards: int64) (updateMaps: int64) (scanPtr: int64) : int64 =
+                let fastWalk = load64i gcVerifyAddr = 0L
+                let hdr = int64 (load32i scanPtr)
+                let tag = hdr &&& 0xFFL
+                let magic = (hdr >>> 8) &&& 0xFFL
+                let slotCount = (hdr >>> 16) &&& 0xFFFFL
+                // 0: the general path; otherwise where the slots start and how many there are
+                let mutable walkFrom = 0L
+                let mutable walkCount = 0L
+                let mutable walkMask = -1L
+                let mutable walkSize = 0L
+                if fastWalk then
+                    if tag = 2L && magic = 0x42L then
+                        walkFrom <- scanPtr + 8L
+                        walkCount <- if slotCount > 0L then slotCount - 1L else 0L
+                    elif tag = 3L && (magic = 0x42L || magic = 0x43L) then
+                        walkFrom <- scanPtr + 8L
+                        walkCount <- if slotCount > 0L then slotCount - 1L else 0L
+                    elif tag = 8L && magic = 0x42L then
+                        walkFrom <- scanPtr + 4L
+                        walkCount <- slotCount
+                    elif tag = fsharpAggregateTag && magic = 0x42L then
+                        walkFrom <- scanPtr + fsharpAggregateDataOff
+                        walkCount <- if slotCount > 0L then slotCount - 1L else 0L
+                        let rootMask = (int64 (load32i (scanPtr + fsharpAggregateMetaOff))) &&& 0xFFFFFFFFL
+                        walkMask <- if rootMask = 0xFFFFFFFFL then -1L else rootMask
+                    elif hdr = slotsBlockHeader then
+                        walkFrom <- scanPtr + blockDataOff
+                        walkCount <- (int64 (load32int (scanPtr + blockLengthOff))) &&& 0xFFFFFFFFL
+                        walkSize <- (blockDataOff + walkCount * 4L + 7L) &&& ~~~7L
+                let objSize =
+                    if walkSize <> 0L then walkSize
+                    elif walkFrom <> 0L then (4L + slotCount * 4L + 7L) &&& ~~~7L
+                    else gcObjectSizeAt heapBase scanPtr
+                if updateMaps <> 0L then
+                    let oldGenBase = load64i (ctxAddr + oldGenBaseOffset)
+                    let mapBitsBase = load64i (ctxAddr + objectBitsOffset)
+                    let mapCoverBase = load64i (ctxAddr + objectCoverOffset)
+                    let mapCardMask = (1L <<< cardShift) - 1L
+                    let mapOff = scanPtr - oldGenBase
+                    let mapBitsAddr = mapBitsBase + (mapOff >>> 6)
+                    store8i mapBitsAddr (load8i mapBitsAddr ||| (1L <<< int ((mapOff >>> 3) &&& 7L))) |> ignore
+                    let mapRef = int32 (scanPtr - heapBase)
+                    let mutable mapCard = (mapOff + mapCardMask) >>> cardShift
+                    let mapLastCard = (mapOff + objSize - 1L) >>> cardShift
+                    while mapCard <= mapLastCard do
+                        store32i (mapCoverBase + mapCard * 4L) mapRef |> ignore
+                        mapCard <- mapCard + 1L
+                if walkFrom <> 0L then
+                    let walkEnd = walkFrom + walkCount * 4L
+                    let mutable p = walkFrom
+                    while p < walkEnd do
+                        let hit = gc_next_ref p walkEnd heapBase c0Lo c0Hi c1Lo c1Hi walkMask walkFrom
+                        if hit < walkEnd then
+                            let v = int64 (load32i hit)
+                            let nv = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap 0L v
+                            if nv <> v then store32i hit (int32 nv) |> ignore
+                            if markCards <> 0L then gcMarkCardIfYoung heapBase youngLimit hit nv
+                            p <- hit + 4L
+                        else
+                            p <- walkEnd
+                else
+                    gcScanObject 0L 0L 0x7FFFFFFFFFFFFFFFL heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards scanPtr
+                scanPtr + objSize
+
+            // Scan shapeTable name slots FIRST with forceOld = 1L so every name string
+            // promotes directly to old space (preserving the gcShapeScanFromAddr invariant
+            // that blocks < scanFrom never hold young strings).
+            let shapeTableBase = load64i (ctxAddr + shapeTableBaseOffset)
+            let shapeCount = load64i (ctxAddr + shapeCountOffset)
+            let scanFromRecorded = load64i gcShapeScanFromAddr
+            let scanFrom = if isFull || scanFromRecorded > shapeCount then 0L else scanFromRecorded
+            let mutable shapeIdx = if load64i gcVerifyAddr <> 0L then 0L else scanFrom
+            while shapeIdx < shapeCount do
+                let blockBase = shapeTableBase + shapeIdx * shapeDescSize
+                let namesEnd = blockBase + shapeHeaderSize + descSlotsPerShapeBlock * propDescSize
+                let mutable nameSlot = blockBase + shapeHeaderSize + descNameStrOffset
+                while nameSlot < namesEnd do
+                    let hit = gc_next_ref_strided nameSlot namesEnd heapBase c0Lo c0Hi c1Lo c1Hi propDescSize
+                    if hit < namesEnd then
+                        if shapeIdx < scanFrom then
+                            // JS_GC_VERIFY: a young name in a block older than the last collection.
+                            store64i gcExhaustedObjectAddr blockBase |> ignore
+                            store64i gcVerifySlotAddr hit |> ignore
+                            store64i gcVerifyValueAddr (int64 (load32int hit)) |> ignore
+                            gc_heap_exhausted 11L |> ignore
+                        gcRewriteRoot32 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap 1L hit
+                        nameSlot <- hit + propDescSize
+                    else nameSlot <- namesEnd
+                shapeIdx <- shapeIdx + 1L
+            store64i gcShapeScanFromAddr shapeCount |> ignore
+
+            gcRewriteRoot32 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap 0L (ctxAddr + globalThisOffset)
+            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (ctxAddr + microtaskQueueHeadOffset)
+            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (ctxAddr + microtaskQueueTailOffset)
 
             let mutable protoIdx = 0L
             while protoIdx < 11L do
@@ -4002,7 +4411,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     elif protoIdx = 8L then accessorGetterFnOffset
                     elif protoIdx = 9L then accessorThisObjOffset
                     else regexpProtoOffset
-                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + off)
+                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (ctxAddr + off)
                 protoIdx <- protoIdx + 1L
 
             let mutable accIdx = 0L
@@ -4011,7 +4420,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     if accIdx = 0L then accessorSetterFnOffset
                     elif accIdx = 1L then accessorSetterThisObjOffset
                     else accessorSetterValueOffset
-                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + off)
+                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (ctxAddr + off)
                 accIdx <- accIdx + 1L
 
             let mutable proxyIdx = 0L
@@ -4020,7 +4429,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     if proxyIdx = 0L then proxyTargetOffset
                     elif proxyIdx = 1L then proxyPropKeyOffset
                     else proxyReceiverOffset
-                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + off)
+                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (ctxAddr + off)
                 proxyIdx <- proxyIdx + 1L
 
             let mutable scratchIdx = 0L
@@ -4033,14 +4442,14 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     elif scratchIdx = 4L then runtimeScratchRoot4Offset
                     elif scratchIdx = 5L then runtimeScratchRoot5Offset
                     else runtimeScratchRoot6Offset
-                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + off)
+                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (ctxAddr + off)
                 scratchIdx <- scratchIdx + 1L
 
-            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + rangeErrorValueOffset)
-            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + Js.Runtime.Context.ContextOffsets.RegexLegacyInput)
-            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + typedArraySetFnOffset)
-            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + typedArraySubarrayFnOffset)
-            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + typedArraySliceFnOffset)
+            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (ctxAddr + rangeErrorValueOffset)
+            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (ctxAddr + Js.Runtime.Context.ContextOffsets.RegexLegacyInput)
+            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (ctxAddr + typedArraySetFnOffset)
+            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (ctxAddr + typedArraySubarrayFnOffset)
+            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (ctxAddr + typedArraySliceFnOffset)
 
             // Every context slot holding a JS value MUST be in one of these
             // lists. A missed slot is not an immediate crash: the stale ref
@@ -4064,7 +4473,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     elif bridgeCallbackIdx = 10L then bridgeSymbolCeUpOffset
                     elif bridgeCallbackIdx = 11L then bridgeSymbolHostHandleOffset
                     else bridgeSymbolAttrStoreOffset
-                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + off)
+                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (ctxAddr + off)
                 bridgeCallbackIdx <- bridgeCallbackIdx + 1L
 
             let mutable symbolSlotIdx = 0L
@@ -4075,12 +4484,12 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     elif symbolSlotIdx = 2L then symbolToPrimitiveValueOffset
                     elif symbolSlotIdx = 3L then symbolToStringTagValueOffset
                     else symbolHasInstanceValueOffset
-                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + off)
+                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (ctxAddr + off)
                 symbolSlotIdx <- symbolSlotIdx + 1L
 
-            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd
+            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap
                 (ctxAddr + Js.IR.RuntimeContextLayout.EmbedderStateRoot)
-            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd
+            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap
                 (ctxAddr + Js.IR.RuntimeContextLayout.EmbedderModuleRoot)
 
             let mutable contextSlotIdx = 0L
@@ -4093,6 +4502,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     c1Hi
                     oldAllocPtrAddr
                     oldCurEnd
+                    age1Cutoff
+                    youngToSurvivorCap
                     (ctxAddr + runtimeContextHeapSlotsBaseOffset + contextSlotIdx * 8L)
                 contextSlotIdx <- contextSlotIdx + 1L
 
@@ -4100,7 +4511,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             let nativeRootCount = load64i (ctxAddr + nativeRootCountOffset)
             let mutable nri = 0L
             while nri < nativeRootCount do
-                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (nativeRootBase + nri * 8L)
+                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (nativeRootBase + nri * 8L)
                 nri <- nri + 1L
 
             let accessorSetterOverflowEntriesBase = load64i (ctxAddr + accessorSetterOverflowEntriesBaseOffset)
@@ -4108,9 +4519,9 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             let mutable accessorSetterOverflowIdx = 0L
             while accessorSetterOverflowIdx < accessorSetterOverflowCount do
                 let entry = accessorSetterOverflowEntriesBase + accessorSetterOverflowIdx * int64 NativeAccessorSetterOverflowEntrySize
-                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (entry + 8L)
-                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (entry + 16L)
-                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (entry + 24L)
+                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (entry + 8L)
+                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (entry + 16L)
+                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (entry + 24L)
                 accessorSetterOverflowIdx <- accessorSetterOverflowIdx + 1L
 
             let mutable rootFrame = load64i (ctxAddr + gcRootSpillBaseOffset)
@@ -4134,7 +4545,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                             let slotIndex = wi * 64L + bit
                             if slotIndex < slotCount && (word &&& mask) <> 0L then
                                 gcVerifyStackMapRoot heapBase newerFrameRbp (frameRbp + baseOffset - slotIndex * 8L)
-                                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (frameRbp + baseOffset - slotIndex * 8L)
+                                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (frameRbp + baseOffset - slotIndex * 8L)
                             mask <- mask <<< 1
                             bit <- bit + 1L
                         wi <- wi + 1L
@@ -4145,63 +4556,33 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     // caller pushed, so `this` and the arguments are updated in place.
                     let frameRbp = load64i (rootFrame + 16L)
                     let argCount = load64i (rootFrame + 24L)
-                    gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (frameRbp + 16L)
+                    gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (frameRbp + 16L)
                     let mutable ai = 0L
                     while ai < argCount do
-                        gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (frameRbp + 32L + ai * 8L)
+                        gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (frameRbp + 32L + ai * 8L)
                         ai <- ai + 1L
                 elif rootCount = BaselineFrame.Kind then
                     let fp = load64i (rootFrame + BaselineFrame.FramePointerOffset)
                     let evalEnd = load64i (rootFrame + BaselineFrame.EvalEndOffset)
                     let mutable p = load64i (fp + int64 BaselineFrame.EvalBaseDisp)
                     while p < evalEnd do
-                        gcRewriteBaselineSlot heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd p
+                        gcRewriteBaselineSlot heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap p
                         p <- p + 8L
-                    gcRewriteBaselineSlot heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (fp + int64 BaselineFrame.EnvDisp)
+                    gcRewriteBaselineSlot heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (fp + int64 BaselineFrame.EnvDisp)
                     let table = load64i (fp + int64 BaselineFrame.LocalTableDisp)
                     let count = load64i (fp + int64 BaselineFrame.LocalCountDisp)
                     let mutable i = 0L
                     while i < count do
                         let disp = signExtend32 (int64 (load32int (table + 4L * i)))
-                        gcRewriteBaselineSlot heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (fp + disp)
+                        gcRewriteBaselineSlot heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (fp + disp)
                         i <- i + 1L
                     newerFrameRbp <- fp
                 else
                     let mutable gri = 0L
                     while gri < rootCount do
-                        gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (rootFrame + 16L + gri * 8L)
+                        gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (rootFrame + 16L + gri * 8L)
                         gri <- gri + 1L
                 rootFrame <- prevFrame
-
-            let shapeTableBase = load64i (ctxAddr + shapeTableBaseOffset)
-            let shapeCount = load64i (ctxAddr + shapeCountOffset)
-            // Every descriptor's name slot of every block (a world reset can leave names past
-            // PropCount). Nearly all are old (property names outlive a nursery): the hand-assembled
-            // strided scan finds the few that point into condemned space, one call per block.
-            // A nursery collection starts at the first block made since the last collection
-            // (slot 184): the blocks below it hold old names only, and with the DOM bindings
-            // there are thousands of them (3.5 MB read per collection otherwise).
-            let scanFromRecorded = load64i gcShapeScanFromAddr
-            let scanFrom = if isFull || scanFromRecorded > shapeCount then 0L else scanFromRecorded
-            let mutable shapeIdx = if load64i gcVerifyAddr <> 0L then 0L else scanFrom
-            while shapeIdx < shapeCount do
-                let blockBase = shapeTableBase + shapeIdx * shapeDescSize
-                let namesEnd = blockBase + shapeHeaderSize + descSlotsPerShapeBlock * propDescSize
-                let mutable nameSlot = blockBase + shapeHeaderSize + descNameStrOffset
-                while nameSlot < namesEnd do
-                    let hit = gc_next_ref_strided nameSlot namesEnd heapBase c0Lo c0Hi c1Lo c1Hi propDescSize
-                    if hit < namesEnd then
-                        if shapeIdx < scanFrom then
-                            // JS_GC_VERIFY: a young name in a block older than the last collection.
-                            store64i gcExhaustedObjectAddr blockBase |> ignore
-                            store64i gcVerifySlotAddr hit |> ignore
-                            store64i gcVerifyValueAddr (int64 (load32int hit)) |> ignore
-                            gc_heap_exhausted 11L |> ignore
-                        gcRewriteRoot32 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd hit
-                        nameSlot <- hit + propDescSize
-                    else nameSlot <- namesEnd
-                shapeIdx <- shapeIdx + 1L
-            store64i gcShapeScanFromAddr shapeCount |> ignore
 
             if pauseRecord <> 0L then gcPauseStamp (pauseRecord + 8L)
             let cardsInHeap = (oldGenBase + 2L * oldSpaceSize - heapBase) >>> cardShift
@@ -4231,95 +4612,40 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                                         dirtyCards <- dirtyCards + 1L
                                         let cardAbs = heapBase + (card <<< cardShift)
                                         if (not isFull) && cardAbs >= oldCurBase0 && cardAbs < oldUsedEnd then
-                                            gcScanCard 0L heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd cardAbs oldUsedEnd
+                                            gcScanCard 0L heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap 1L cardAbs oldUsedEnd
                                     card <- card + 1L
                     summaryIdx <- summaryIdx + 1L
             if pauseRecord <> 0L then
                 store64i (pauseRecord + 88L) dirtyCards |> ignore
                 gcPauseStamp (pauseRecord + 112L)
-            // Cheney over what this collection copied. This walk also builds the object maps of
-            // the copied objects (a start bit per 8 bytes, and per card the object over its first
-            // byte): the copied objects are exactly [oldScanStart, allocation pointer), each seen
-            // once in address order, and nothing reads their maps before the walk is done (the
-            // dirty cards scanned above lie below oldScanStart).
-            let mapBitsBase = load64i (ctxAddr + objectBitsOffset)
-            let mapCoverBase = load64i (ctxAddr + objectCoverOffset)
-            let mapCardMask = (1L <<< cardShift) - 1L
-            // Lookahead: the objects the copied ones refer to are scattered over the condemned space and
-            // mostly not in the cache, and every one costs a miss when it is copied. The slots of the objects
-            // copied since the last request, up to `gcPrefetchAhead` bytes ahead of the walk, are read
-            // here first and their referents prefetched, so by the time the walk gets there they are near.
+            // Alternating Cheney over promoted old objects [oldScanStart, oldAllocPtr) and
+            // age-1 survivors [toSpaceStart, youngToAllocPtr). Old objects update objectBits/
+            // objectCover and mark cards for young references; survivors do not touch object maps
+            // or cards.
             let mutable pfPtr = oldScanStart
             let mutable oldScanPtr = oldScanStart
-            // With the verifier off, the common kinds are walked here without the calls of the general
-            // path: objects and closures (header word, then slots from +8), property arrays (slots from
-            // +4), F# aggregates (the root mask) and slots blocks (capacity at +4, slots from +8).
-            // Everything else, and every walk with the verifier on,
-            // takes gcObjectSizeAt and gcScanObject as before.
-            let fastWalk = load64i gcVerifyAddr = 0L
-            while oldScanPtr < load64i oldAllocPtrAddr do
-                let pfEnd0 = oldScanPtr + gcPrefetchAhead
-                let pfEnd = if pfEnd0 < load64i oldAllocPtrAddr then pfEnd0 else load64i oldAllocPtrAddr
-                if pfPtr < oldScanPtr then pfPtr <- oldScanPtr
-                if pfEnd - pfPtr >= 256L then
-                    gc_prefetch_range pfPtr pfEnd heapBase c0Lo c0Hi c1Lo c1Hi |> ignore
-                    pfPtr <- pfEnd
-                let hdr = int64 (load32i oldScanPtr)
-                let tag = hdr &&& 0xFFL
-                let magic = (hdr >>> 8) &&& 0xFFL
-                let slotCount = (hdr >>> 16) &&& 0xFFFFL
-                // 0: the general path; otherwise where the slots start and how many there are
-                let mutable walkFrom = 0L
-                let mutable walkCount = 0L
-                let mutable walkMask = -1L
-                let mutable walkSize = 0L
-                if fastWalk then
-                    if tag = 2L && magic = 0x42L then
-                        walkFrom <- oldScanPtr + 8L
-                        walkCount <- if slotCount > 0L then slotCount - 1L else 0L
-                    elif tag = 3L && (magic = 0x42L || magic = 0x43L) then
-                        walkFrom <- oldScanPtr + 8L
-                        walkCount <- if slotCount > 0L then slotCount - 1L else 0L
-                    elif tag = 8L && magic = 0x42L then
-                        walkFrom <- oldScanPtr + 4L
-                        walkCount <- slotCount
-                    elif tag = fsharpAggregateTag && magic = 0x42L then
-                        walkFrom <- oldScanPtr + fsharpAggregateDataOff
-                        walkCount <- if slotCount > 0L then slotCount - 1L else 0L
-                        let rootMask = (int64 (load32i (oldScanPtr + fsharpAggregateMetaOff))) &&& 0xFFFFFFFFL
-                        walkMask <- if rootMask = 0xFFFFFFFFL then -1L else rootMask
-                    elif hdr = slotsBlockHeader then
-                        walkFrom <- oldScanPtr + blockDataOff
-                        walkCount <- (int64 (load32int (oldScanPtr + blockLengthOff))) &&& 0xFFFFFFFFL
-                        walkSize <- (blockDataOff + walkCount * 4L + 7L) &&& ~~~7L
-                let objSize =
-                    if walkSize <> 0L then walkSize
-                    elif walkFrom <> 0L then (4L + slotCount * 4L + 7L) &&& ~~~7L
-                    else gcObjectSizeAt heapBase oldScanPtr
-                let mapOff = oldScanPtr - oldGenBase
-                let mapBitsAddr = mapBitsBase + (mapOff >>> 6)
-                store8i mapBitsAddr (load8i mapBitsAddr ||| (1L <<< int ((mapOff >>> 3) &&& 7L))) |> ignore
-                let mapRef = int32 (oldScanPtr - heapBase)
-                let mutable mapCard = (mapOff + mapCardMask) >>> cardShift
-                let mapLastCard = (mapOff + objSize - 1L) >>> cardShift
-                while mapCard <= mapLastCard do
-                    store32i (mapCoverBase + mapCard * 4L) mapRef |> ignore
-                    mapCard <- mapCard + 1L
-                if walkFrom <> 0L then
-                    let walkEnd = walkFrom + walkCount * 4L
-                    let mutable p = walkFrom
-                    while p < walkEnd do
-                        let hit = gc_next_ref p walkEnd heapBase c0Lo c0Hi c1Lo c1Hi walkMask walkFrom
-                        if hit < walkEnd then
-                            let v = int64 (load32i hit)
-                            let nv = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd v
-                            if nv <> v then store32i hit (int32 nv) |> ignore
-                            p <- hit + 4L
-                        else
-                            p <- walkEnd
-                else
-                    gcScanObject 0L 0L 0x7FFFFFFFFFFFFFFFL heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd oldScanPtr
-                oldScanPtr <- oldScanPtr + objSize
+            let mutable youngPfPtr = toSpaceStart
+            let mutable youngScanPtr = toSpaceStart
+            let cheneyMarkCards = if isFull then 0L else 1L
+            while oldScanPtr < load64i oldAllocPtrAddr || youngScanPtr < load64i youngToAllocPtrAddr do
+                while oldScanPtr < load64i oldAllocPtrAddr do
+                    let curOldEnd = load64i oldAllocPtrAddr
+                    let pfEnd0 = oldScanPtr + gcPrefetchAhead
+                    let pfEnd = if pfEnd0 < curOldEnd then pfEnd0 else curOldEnd
+                    if pfPtr < oldScanPtr then pfPtr <- oldScanPtr
+                    if pfEnd - pfPtr >= 256L then
+                        gc_prefetch_range pfPtr pfEnd heapBase c0Lo c0Hi c1Lo c1Hi |> ignore
+                        pfPtr <- pfEnd
+                    oldScanPtr <- gcCheneyScanObject heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap gcYoungLimit cheneyMarkCards 1L oldScanPtr
+                while youngScanPtr < load64i youngToAllocPtrAddr do
+                    let curYoungEnd = load64i youngToAllocPtrAddr
+                    let pfEnd0 = youngScanPtr + gcPrefetchAhead
+                    let pfEnd = if pfEnd0 < curYoungEnd then pfEnd0 else curYoungEnd
+                    if youngPfPtr < youngScanPtr then youngPfPtr <- youngScanPtr
+                    if pfEnd - youngPfPtr >= 256L then
+                        gc_prefetch_range youngPfPtr pfEnd heapBase c0Lo c0Hi c1Lo c1Hi |> ignore
+                        youngPfPtr <- pfEnd
+                    youngScanPtr <- gcCheneyScanObject heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap gcYoungLimit 0L 0L youngScanPtr
 
             if pauseRecord <> 0L then gcPauseStamp (pauseRecord + 16L)
             // Weak keys, now that everything live has been copied: a key in a condemned space was
@@ -4336,18 +4662,23 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     let keyAbs = key + heapBase
                     if (keyAbs >= c0Lo && keyAbs < c0Hi) || (keyAbs >= c1Lo && keyAbs < c1Hi) then
                         if load8i keyAbs = forwardMarker then
-                            store32i keyAddr (int32 (load32i (keyAbs + 4L))) |> ignore
+                            let newKey = int64 (load32i (keyAbs + 4L))
+                            store32i keyAddr (int32 newKey) |> ignore
+                            if (not isFull) && keyAddr >= oldGenBase then
+                                gcMarkCardIfYoung heapBase gcYoungLimit keyAddr newKey
                         else
                             store32i keyAddr 0 |> ignore
                             store64i gcWeakClearedAddr (load64i gcWeakClearedAddr + 1L) |> ignore
                 weakRef <- int64 (load32i (keyAddr + (weakFields - 1L) * 4L))
             if load64i gcVerifyAddr <> 0L && (load64i gcCountAddr % load64i gcVerifyAddr) = 0L then
+                let verifyMarkCards = if isFull then 0L else 1L
                 let verifyEnd = load64i oldAllocPtrAddr
                 let mutable verifyCard = oldCurBase
                 while verifyCard < verifyEnd do
-                    gcScanCard 1L heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd verifyCard verifyEnd
+                    gcScanCard 1L heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap verifyMarkCards verifyCard verifyEnd
                     verifyCard <- verifyCard + (1L <<< cardShift)
                 if load64i gcPoisonAddr = 0L then
+                    let mapBitsBase = load64i (ctxAddr + objectBitsOffset)
                     let mutable vp = oldCurBase
                     let mutable prevVp = 0L
                     let mutable prevSz = 0L
@@ -4366,10 +4697,31 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                             store64i gcVerifySlotAddr prevVp |> ignore
                             store64i gcVerifyValueAddr prevSz |> ignore
                             gc_heap_exhausted 7L |> ignore
-                        gcScanObject 1L 0L 0x7FFFFFFFFFFFFFFFL heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd vp
+                        gcScanObject 1L 0L 0x7FFFFFFFFFFFFFFFL heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap verifyMarkCards vp
                         prevVp <- vp
                         prevSz <- sz
                         vp <- vp + sz
+                    let youngVerifyEnd = load64i youngToAllocPtrAddr
+                    let mutable yvp = toSpaceStart
+                    let mutable prevYvp = 0L
+                    let mutable prevYsz = 0L
+                    while yvp < youngVerifyEnd do
+                        let hdr = int64 (load32int yvp)
+                        if not (gcIsValidForwardableHeader hdr) then
+                            store64i gcExhaustedObjectAddr yvp |> ignore
+                            store64i gcVerifySlotAddr prevYvp |> ignore
+                            store64i gcVerifyValueAddr prevYsz |> ignore
+                            gc_heap_exhausted 7L |> ignore
+                        let sz = gcObjectSizeAt heapBase yvp
+                        if sz <= 0L then
+                            store64i gcExhaustedObjectAddr yvp |> ignore
+                            store64i gcVerifySlotAddr prevYvp |> ignore
+                            store64i gcVerifyValueAddr prevYsz |> ignore
+                            gc_heap_exhausted 7L |> ignore
+                        gcScanObject 1L 0L 0x7FFFFFFFFFFFFFFFL heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap 0L yvp
+                        prevYvp <- yvp
+                        prevYsz <- sz
+                        yvp <- yvp + sz
             // Thin-DOM weak wrapper table cleaner (no finalizer, no revive; see
             // docs/DOM-BATCHED-BOUNDARY-DESIGN.md §6). After evacuation settles,
             // walk the weak table: refs into from-space either forwarded (update
@@ -4420,20 +4772,26 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             let youngLimit = oldGenBase - heapBase
             let rec gcHoldsYoung (entryAddr: int64) (youngLimit: int64) : bool =
                 let guard = int64 (load32i (entryAddr + 12L))
-                let cached =
-                    if guard = ownDynMapICGuardId then int64 (load32i (entryAddr + 4L))
-                    else int64 (load32i (entryAddr + 8L))
-                guard <> 0L && guard <> ownAccessorICGuardIdGc && (guard &&& writeTransitionICFlagGc) = 0L && cached > 0L && (cached &&& 7L) = 0L && cached < youngLimit
-            // An inherited Entry0 also keeps the receiver's [[Prototype]] at payload+24 as
-            // its guard: a young prototype moves, and another object could later be
-            // allocated at its old address and pass the guard.
+                if (guard &&& inheritedEntryFlagGc) <> 0L then
+                    let cachedVal = int64 (load32i (entryAddr + 8L))
+                    let protoRef = int64 (load32i (entryAddr + 4L))
+                    (cachedVal > 0L && (cachedVal &&& 7L) = 0L && cachedVal < youngLimit)
+                    || (protoRef > 0L && (protoRef &&& 7L) = 0L && protoRef < youngLimit)
+                else
+                    let cached =
+                        if guard = ownDynMapICGuardId || guard = computedOwnShapeICGuardIdGc then int64 (load32i (entryAddr + 4L))
+                        else int64 (load32i (entryAddr + 8L))
+                    guard <> 0L && guard <> ownAccessorICGuardIdGc && (guard &&& writeTransitionICFlagGc) = 0L && cached > 0L && (cached &&& 7L) = 0L && cached < youngLimit
+            // A WriteTransition Entry0 keeps the receiver's [[Prototype]] at payload+24
+            // (Entry1.ShapeId). Self-contained inherited entries keep their own
+            // receiverProto in Entry[i].ShapeId[32..63], checked above by gcHoldsYoung.
             let rec gcReceiverProtoYoung (payloadAddr: int64) (youngLimit: int64) : bool =
                 let guard = int64 (load32i (payloadAddr + 20L))
                 let proto = int64 (load32i (payloadAddr + 24L))
-                guard <> 0L && guard <> ownDynMapICGuardId && guard <> ownAccessorICGuardIdGc && proto > 0L && (proto &&& 7L) = 0L && proto < youngLimit
+                (guard &&& inheritedEntryFlagGc) = 0L && (guard &&& writeTransitionICFlagGc) <> 0L && proto > 0L && (proto &&& 7L) = 0L && proto < youngLimit
             let icDataBase = load64i (ctxAddr + icDataBaseOffset)
             let icSlotCount = load64i (ctxAddr + icSlotCountOffset)
-            let rec gcCheckAndClearIcSlot (ici: int64) (forceClear: bool) =
+            let rec gcCheckAndClearIcSlot (icDataBase: int64) (youngLimit: int64) (ici: int64) (forceClear: bool) =
                 let icAddr = icDataBase + ici * int64 ICDataSlotSize
                 let icData = ptr<NamedICData> icAddr
                 let payload = icData .*-> fun ic -> ic.Payload
@@ -4441,7 +4799,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 // Computed-write caches use Entry0 directly without publishing
                 // the generic polymorphic State field.
                 if int64 (load32i (payloadAddr + 4L)) <> 0L
-                   || int64 (load32i (payloadAddr + 20L)) = ownDynMapICGuardId then
+                   || int64 (load32i (payloadAddr + 20L)) = ownDynMapICGuardId
+                   || int64 (load32i (payloadAddr + 20L)) = computedOwnShapeICGuardIdGc then
                     if forceClear
                        || gcHoldsYoung (payloadAddr + 8L) youngLimit
                        || gcReceiverProtoYoung payloadAddr youngLimit
@@ -4463,7 +4822,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             if isFull || load64i icOverflowAddr <> 0L then
                 let mutable ici = 0L
                 while ici < icSlotCount do
-                    gcCheckAndClearIcSlot ici isFull
+                    gcCheckAndClearIcSlot icDataBase youngLimit ici isFull
                     ici <- ici + 1L
                 store64i icAnyDirtyAddr 0L |> ignore
                 store64i icOverflowAddr 0L |> ignore
@@ -4486,7 +4845,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                                 let slotStop0 = (bi + 1L) <<< 6
                                 let slotStop = if slotStop0 < icSlotCount then slotStop0 else icSlotCount
                                 while slot < slotStop do
-                                    gcCheckAndClearIcSlot slot false
+                                    gcCheckAndClearIcSlot icDataBase youngLimit slot false
                                     slot <- slot + 1L
                             bi <- bi + 1L
                 if load64i gcVerifyAddr <> 0L then
@@ -4495,7 +4854,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         let icAddr = icDataBase + vi * int64 ICDataSlotSize
                         let payloadAddr = icAddr + icPayloadOff
                         if int64 (load32i (payloadAddr + 4L)) <> 0L
-                           || int64 (load32i (payloadAddr + 20L)) = ownDynMapICGuardId then
+                           || int64 (load32i (payloadAddr + 20L)) = ownDynMapICGuardId
+                           || int64 (load32i (payloadAddr + 20L)) = computedOwnShapeICGuardIdGc then
                             if gcHoldsYoung (payloadAddr + 8L) youngLimit
                                || gcReceiverProtoYoung payloadAddr youngLimit
                                || gcHoldsYoung (payloadAddr + 24L) youngLimit
@@ -4583,21 +4943,21 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     poisonAt <- poisonAt + 8L
             // The allocation limit is the nursery reserve below the end of the space
             // (Context.nurseryReserveBytes).
-            let reserve = if youngSize >= 8L * 65536L then 65536L else youngSize / 8L
-            let allocLimit = youngToEnd - reserve
+            let finalYoungAllocPtr = if isFull then toSpaceStart else load64i youngToAllocPtrAddr
+            store64i (ctxAddr + gcYoungSurvivorEndOffset) finalYoungAllocPtr |> ignore
             store64i (ctxAddr + allocEndOffset) allocLimit |> ignore
             // JS_GC_STRESS: the next collection is `stress` bytes of allocation away.
             let stress = load64i gcStressAddr
-            if stress > 0L && toSpaceStart + stress - 1L < allocLimit then
-                store64i (ctxAddr + allocEndOffset) (toSpaceStart + stress - 1L) |> ignore
+            if stress > 0L && finalYoungAllocPtr + stress - 1L < allocLimit then
+                store64i (ctxAddr + allocEndOffset) (finalYoungAllocPtr + stress - 1L) |> ignore
             if pauseRecord <> 0L then
-                store64i (pauseRecord + 80L) (load64i oldAllocPtrAddr - oldScanStart) |> ignore
+                store64i (pauseRecord + 80L) ((load64i oldAllocPtrAddr - oldScanStart) + (finalYoungAllocPtr - toSpaceStart)) |> ignore
                 store64i (pauseRecord + 96L) (load64i oldAllocPtrAddr - oldCurBase) |> ignore
                 store64i (pauseRecord + 104L) (if isFull then 1L else 0L) |> ignore
                 gcPauseStamp (pauseRecord + 48L)
                 store64i (pauseRecord + 64L) (gc_clock 3L) |> ignore
             // Last: every builtin call above stored the stale allocation-pointer register.
-            store64i freePtrAddr toSpaceStart |> ignore
+            store64i freePtrAddr finalYoungAllocPtr |> ignore
             0L
     @>
     defineBuiltin "gc_collect_minor" quot.Raw
@@ -5729,6 +6089,7 @@ let createObjGetShapeChainBuiltin (ctxAddr: int64) : Builtin =
     let dataDescriptorShapeId = int64 Js.Object.Shape.registry.DataDescriptorShape.Id
     let objGetArrayByNameCell = Js.QuoteLang.JsHeap.objGetArrayByNameCellAddress
     let objGetByNameCell = Js.QuoteLang.JsHeap.objGetByNameCellAddress
+    let shapeFindDescChain = emitShapeFindDescriptorQ ctxAddr
     let enumerableHash = hashPropertyName "enumerable"
     let configurableHash = hashPropertyName "configurable"
     let valueHash = hashPropertyName "value"
@@ -5886,50 +6247,86 @@ let createObjGetShapeChainBuiltin (ctxAddr: int64) : Builtin =
                     let mutable found = -1L
                     if not missCached && propCount > 0L then
                         let mutable sawHashMatch = false
-                        let mutable blk = descHdr
-                        let mutable bj = 0L
-                        let mutable pi = 0L
-                        while pi < propCount && found < 0L do
-                            if bj >= maxPB then
-                                blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
-                                bj <- 0L
-                            let pd = blk + shapeHeaderSize + bj * propDescSize
-                            let descNameSymbol = int64 (load32int(pd + descNameSymbolOffset))
-                            let hashMatches = load64i pd = nameHash
-                            if hashMatches then sawHashMatch <- true
-                            let nameStringMatches =
-                                if not hashMatches then
-                                    false
-                                elif int32 activeNameStr = 0 then
-                                    true
-                                else
-                                    let descNameStr = normalizeHeapBits (load32i(pd + descNameStrOffset))
-                                    if int32 descNameStr = 0 then
-                                        true
-                                    elif (int32 descNameStr &&& 7) <> 0 then
+                        let mutable needLinearFallback = propCount <= 8L
+                        if propCount > 8L then
+                            let pdFast = (%shapeFindDescChain) shapeIdx descHdr nameHash
+                            if pdFast <> 0L then
+                                sawHashMatch <- true
+                                let descNameSymbol = int64 (load32int(pdFast + descNameSymbolOffset))
+                                let nameStringMatches =
+                                    if int32 activeNameStr = 0 then
                                         true
                                     else
-                                        let descNameAbs = toAbsolute (Val (int32 descNameStr))
-                                        let descNameTag = int64 (load32int descNameAbs) &&& 0xFFL
-                                        descNameTag <> 1L || stringEquals activeNameStr descNameStr
-                            let descriptorMatches =
-                                nameStringMatches ||
-                                (hashMatches && activeNameSymbolMatchesHash && descNameSymbol <> 0L && descNameSymbol = activeNameSymbol)
-                            if descriptorMatches then
-                                let rawSI = int64 (load32i(pd + 8L))
-                                let si = rawSI &&& 0xFFFFL
-                                let propFlags = (rawSI >>> 16) &&& 0xFFL
-                                let sv = int64 (load32i(int64 (load32i(curAbs + 8L)) + QMarkers.heapBase() + 4L + si * 4L))
-                                if sv = 7L && (propFlags &&& 8L) = 0L then
-                                    pi <- propCount
+                                        let descNameStr = normalizeHeapBits (load32i(pdFast + descNameStrOffset))
+                                        if int32 descNameStr = 0 then
+                                            true
+                                        elif (int32 descNameStr &&& 7) <> 0 then
+                                            true
+                                        else
+                                            let descNameAbs = toAbsolute (Val (int32 descNameStr))
+                                            let descNameTag = int64 (load32int descNameAbs) &&& 0xFFL
+                                            descNameTag <> 1L || stringEquals activeNameStr descNameStr
+                                let descriptorMatches =
+                                    nameStringMatches ||
+                                    (activeNameSymbolMatchesHash && descNameSymbol <> 0L && descNameSymbol = activeNameSymbol)
+                                if descriptorMatches then
+                                    let rawSI = int64 (load32i(pdFast + 8L))
+                                    let si = rawSI &&& 0xFFFFL
+                                    let propFlags = (rawSI >>> 16) &&& 0xFFL
+                                    let sv = int64 (load32i(int64 (load32i(curAbs + 8L)) + QMarkers.heapBase() + 4L + si * 4L))
+                                    if not (sv = 7L && (propFlags &&& 8L) = 0L) then
+                                        found <- sv
+                                        lookupFound <- 1L
+                                        if (propFlags &&& 8L) <> 0L then
+                                            isGetter <- 1L
                                 else
-                                    found <- sv
-                                    lookupFound <- 1L
-                                    if (propFlags &&& 8L) <> 0L then
-                                        isGetter <- 1L
-                            else
-                                bj <- bj + 1L
-                                pi <- pi + 1L
+                                    sawHashMatch <- false
+                                    needLinearFallback <- true
+                        if needLinearFallback then
+                            let mutable blk = descHdr
+                            let mutable bj = 0L
+                            let mutable pi = 0L
+                            while pi < propCount && found < 0L do
+                                if bj >= maxPB then
+                                    blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                                    bj <- 0L
+                                let pd = blk + shapeHeaderSize + bj * propDescSize
+                                let descNameSymbol = int64 (load32int(pd + descNameSymbolOffset))
+                                let hashMatches = load64i pd = nameHash
+                                if hashMatches then sawHashMatch <- true
+                                let nameStringMatches =
+                                    if not hashMatches then
+                                        false
+                                    elif int32 activeNameStr = 0 then
+                                        true
+                                    else
+                                        let descNameStr = normalizeHeapBits (load32i(pd + descNameStrOffset))
+                                        if int32 descNameStr = 0 then
+                                            true
+                                        elif (int32 descNameStr &&& 7) <> 0 then
+                                            true
+                                        else
+                                            let descNameAbs = toAbsolute (Val (int32 descNameStr))
+                                            let descNameTag = int64 (load32int descNameAbs) &&& 0xFFL
+                                            descNameTag <> 1L || stringEquals activeNameStr descNameStr
+                                let descriptorMatches =
+                                    nameStringMatches ||
+                                    (hashMatches && activeNameSymbolMatchesHash && descNameSymbol <> 0L && descNameSymbol = activeNameSymbol)
+                                if descriptorMatches then
+                                    let rawSI = int64 (load32i(pd + 8L))
+                                    let si = rawSI &&& 0xFFFFL
+                                    let propFlags = (rawSI >>> 16) &&& 0xFFL
+                                    let sv = int64 (load32i(int64 (load32i(curAbs + 8L)) + QMarkers.heapBase() + 4L + si * 4L))
+                                    if sv = 7L && (propFlags &&& 8L) = 0L then
+                                        pi <- propCount
+                                    else
+                                        found <- sv
+                                        lookupFound <- 1L
+                                        if (propFlags &&& 8L) <> 0L then
+                                            isGetter <- 1L
+                                else
+                                    bj <- bj + 1L
+                                    pi <- pi + 1L
                         if lookupFound = 0L && not sawHashMatch && missEntry <> 0L then
                             store64i (missEntry + 8L) nameHash |> ignore
                             store64i missEntry missKey |> ignore
@@ -6019,10 +6416,13 @@ let createObjGetShapeOwnBuiltin (ctxAddr: int64) : Builtin =
     let accessorGetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorGetterFn"))
     let accessorThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorThisObj"))
     let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
+    let shapeGetLastSlotIndexCounterAddr = shapeGetLastSlotIndexAddr
+    let shapeFindDescOwn = emitShapeFindDescriptorQ ctxAddr
 
     let quot = <@
         fun (startAbs: int64) (nameHash: int64) (receiver: Val) (nameStr: Val) ->
             store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
+            store64i shapeGetLastSlotIndexCounterAddr -1L |> ignore
             let normalizeHeapBits (bits: Val) : Val =
                 if int32 bits = 0 || (int32 bits &&& 7) <> 0 then bits
                 else
@@ -6085,54 +6485,93 @@ let createObjGetShapeOwnBuiltin (ctxAddr: int64) : Builtin =
                 Val 3
             else
                 let shapeId = int64 (load32i(curAbs + 4L))
-                let descHdr = shapeTableBase + (shapeId >>> 8) * shapeDescSize
+                let shapeIdx = shapeId >>> 8
+                let descHdr = shapeTableBase + shapeIdx * shapeDescSize
                 let propCount = int64 (Shape.propCountPtr (Shape.header descHdr) |> deref)
                 let mutable found = Val 3
                 let mutable foundFlag = 0L
                 let mutable isGetter = 0L
-                let mutable blk = descHdr
-                let mutable bj = 0L
-                let mutable pi = 0L
-                while pi < propCount && foundFlag = 0L do
-                    if bj >= maxPB then
-                        blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
-                        bj <- 0L
-                    let pd = blk + shapeHeaderSize + bj * propDescSize
-                    let descNameSymbol = int64 (load32int(pd + descNameSymbolOffset))
-                    let hashMatches = load64i pd = nameHash
-                    let nameStringMatches =
-                        if not hashMatches then
-                            false
-                        elif int32 activeNameStr = 0 then
-                            true
-                        else
-                            let descNameStr = normalizeHeapBits (load32i(pd + descNameStrOffset))
-                            if int32 descNameStr = 0 then
-                                true
-                            elif (int32 descNameStr &&& 7) <> 0 then
+                let mutable needLinearFallback = propCount <= 8L
+                if propCount > 8L then
+                    let pdFast = (%shapeFindDescOwn) shapeIdx descHdr nameHash
+                    if pdFast <> 0L then
+                        let descNameSymbol = int64 (load32int(pdFast + descNameSymbolOffset))
+                        let nameStringMatches =
+                            if int32 activeNameStr = 0 then
                                 true
                             else
-                                let descNameAbs = toAbsolute (Val (int32 descNameStr))
-                                let descNameTag = int64 (load32int descNameAbs) &&& 0xFFL
-                                descNameTag <> 1L || stringEquals activeNameStr descNameStr
-                    let descriptorMatches =
-                        nameStringMatches ||
-                        (hashMatches && activeNameSymbolMatchesHash && descNameSymbol <> 0L && descNameSymbol = activeNameSymbol)
-                    if descriptorMatches then
-                        let rawSI = int64 (load32i(pd + 8L))
-                        let si = rawSI &&& 0xFFFFL
-                        let propFlags = (rawSI >>> 16) &&& 0xFFL
-                        let sv = int64 (load32i(int64 (load32i(curAbs + 8L)) + QMarkers.heapBase() + 4L + si * 4L))
-                        if sv = 7L && (propFlags &&& 8L) = 0L then
-                            pi <- propCount
+                                let descNameStr = normalizeHeapBits (load32i(pdFast + descNameStrOffset))
+                                if int32 descNameStr = 0 then
+                                    true
+                                elif (int32 descNameStr &&& 7) <> 0 then
+                                    true
+                                else
+                                    let descNameAbs = toAbsolute (Val (int32 descNameStr))
+                                    let descNameTag = int64 (load32int descNameAbs) &&& 0xFFL
+                                    descNameTag <> 1L || stringEquals activeNameStr descNameStr
+                        let descriptorMatches =
+                            nameStringMatches ||
+                            (activeNameSymbolMatchesHash && descNameSymbol <> 0L && descNameSymbol = activeNameSymbol)
+                        if descriptorMatches then
+                            let rawSI = int64 (load32i(pdFast + 8L))
+                            let si = rawSI &&& 0xFFFFL
+                            let propFlags = (rawSI >>> 16) &&& 0xFFL
+                            let sv = int64 (load32i(int64 (load32i(curAbs + 8L)) + QMarkers.heapBase() + 4L + si * 4L))
+                            if not (sv = 7L && (propFlags &&& 8L) = 0L) then
+                                found <- Val (int32 sv)
+                                foundFlag <- 1L
+                                if (propFlags &&& 8L) <> 0L then
+                                    isGetter <- 1L
+                                elif (propFlags &&& 0x18L) = 0L then
+                                    store64i shapeGetLastSlotIndexCounterAddr si |> ignore
                         else
-                            found <- Val (int32 sv)
-                            foundFlag <- 1L
-                            if (propFlags &&& 8L) <> 0L then
-                                isGetter <- 1L
-                    else
-                        bj <- bj + 1L
-                        pi <- pi + 1L
+                            needLinearFallback <- true
+                if needLinearFallback then
+                    let mutable blk = descHdr
+                    let mutable bj = 0L
+                    let mutable pi = 0L
+                    while pi < propCount && foundFlag = 0L do
+                        if bj >= maxPB then
+                            blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                            bj <- 0L
+                        let pd = blk + shapeHeaderSize + bj * propDescSize
+                        let descNameSymbol = int64 (load32int(pd + descNameSymbolOffset))
+                        let hashMatches = load64i pd = nameHash
+                        let nameStringMatches =
+                            if not hashMatches then
+                                false
+                            elif int32 activeNameStr = 0 then
+                                true
+                            else
+                                let descNameStr = normalizeHeapBits (load32i(pd + descNameStrOffset))
+                                if int32 descNameStr = 0 then
+                                    true
+                                elif (int32 descNameStr &&& 7) <> 0 then
+                                    true
+                                else
+                                    let descNameAbs = toAbsolute (Val (int32 descNameStr))
+                                    let descNameTag = int64 (load32int descNameAbs) &&& 0xFFL
+                                    descNameTag <> 1L || stringEquals activeNameStr descNameStr
+                        let descriptorMatches =
+                            nameStringMatches ||
+                            (hashMatches && activeNameSymbolMatchesHash && descNameSymbol <> 0L && descNameSymbol = activeNameSymbol)
+                        if descriptorMatches then
+                            let rawSI = int64 (load32i(pd + 8L))
+                            let si = rawSI &&& 0xFFFFL
+                            let propFlags = (rawSI >>> 16) &&& 0xFFL
+                            let sv = int64 (load32i(int64 (load32i(curAbs + 8L)) + QMarkers.heapBase() + 4L + si * 4L))
+                            if sv = 7L && (propFlags &&& 8L) = 0L then
+                                pi <- propCount
+                            else
+                                found <- Val (int32 sv)
+                                foundFlag <- 1L
+                                if (propFlags &&& 8L) <> 0L then
+                                    isGetter <- 1L
+                                elif (propFlags &&& 0x18L) = 0L then
+                                    store64i shapeGetLastSlotIndexCounterAddr si |> ignore
+                        else
+                            bj <- bj + 1L
+                            pi <- pi + 1L
                 if foundFlag <> 0L then
                     if isGetter <> 0L then
                         store64i(ctxAddr + accessorGetterFnOffset) (int64 found) |> ignore
@@ -7026,6 +7465,7 @@ let createObjSetNamedObjectPropExistingBuiltin (ctxAddr: int64) : Builtin =
     let perfEnabledAddr = builtinPerfEnabledAddr
     let objSetNamedExistingCallsCounterAddr = objSetNamedExistingCallsAddr
     let objSetNamedExistingShapeScanStepsCounterAddr = objSetNamedExistingShapeScanStepsAddr
+    let shapeFindDescExisting = emitShapeFindDescriptorQ ctxAddr
     let quot = <@
         fun (obj: Val) (nameStr: Val) (value: Val) ->
             let perfEnabled = load64i perfEnabledAddr <> 0L
@@ -7039,7 +7479,8 @@ let createObjSetNamedObjectPropExistingBuiltin (ctxAddr: int64) : Builtin =
                 rawAbsPtr <- fwd + QMarkers.heapBase()
                 headerTag <- int64 (load32int rawAbsPtr) &&& 0xFFL
             let liveObjOff = toOffset rawAbsPtr
-            let curShapeId = int64 (load32i(rawAbsPtr + 4L))
+            let liveObjAbsPtr = rawAbsPtr
+            let curShapeId = int64 (load32i(liveObjAbsPtr + 4L))
             let curShapeIdx = curShapeId >>> 8
             if curShapeIdx < 0L then
                 -1L
@@ -7065,42 +7506,57 @@ let createObjSetNamedObjectPropExistingBuiltin (ctxAddr: int64) : Builtin =
                 nameTableBase <> 0L &&
                 int64 (load32i(nameTableBase + activeNameSymbol * nameEntrySize + nameEntryStringBitsOffset)) = int64 nameStr
             let curDescHdr = Shape.header curDescAddr
-            let rec scanExisting (blk: Ptr<NativeShapeHeader>) (bj: int64) (j: int64) : int64 =
-                if j < curPropCount then
+            let mutable matchedFound = 0L
+            let mutable matchedRawSI = 0L
+            if curPropCount > 8L then
+                if perfEnabled then
+                    store64i objSetNamedExistingShapeScanStepsCounterAddr (load64i objSetNamedExistingShapeScanStepsCounterAddr + 1L) |> ignore
+                let dAddr = (%shapeFindDescExisting) curShapeIdx curDescAddr hash
+                if dAddr <> 0L then
+                    matchedRawSI <- int64 (ShapeProp.slotIndexPtr (ptr<NativePropDescriptor> dAddr) |> deref)
+                    matchedFound <- 1L
+            else
+                let mutable blk = curDescHdr
+                let mutable bj = 0L
+                let mutable j = 0L
+                while j < curPropCount && matchedFound = 0L do
                     if bj >= int64 Sizes.ShapePropsPerBlock then
-                        let nextBlk = Shape.nextBlockPtr blk |> deref |> Shape.header
-                        scanExisting nextBlk 0L j
+                        blk <- Shape.nextBlockPtr blk |> deref |> Shape.header
+                        bj <- 0L
                     else
                         if perfEnabled then
                             store64i objSetNamedExistingShapeScanStepsCounterAddr (load64i objSetNamedExistingShapeScanStepsCounterAddr + 1L) |> ignore
                         let desc = Shape.propPtr blk bj
                         let h = ShapeProp.nameHashPtr desc |> deref
-                        let descAddr = raw blk + shapeHeaderSize + bj * propDescSize
                         if h = hash then
-                            let rawSI = int64 (ShapeProp.slotIndexPtr desc |> deref)
-                            let si = rawSI &&& 0xFFFFL
-                            let propFlags = (rawSI >>> 16) &&& 0xFFL
-                            if (propFlags &&& 24L) <> 0L then
-                                if (propFlags &&& 16L) <> 0L then
-                                    let setterFn = obj_get_accessor_setter liveObjOff nameStr
-                                    store64i(ctxAddr + accessorSetterFnOffset) (int64 setterFn) |> ignore
-                                    store64i(ctxAddr + accessorSetterThisObjOffset) (int64 liveObjOff) |> ignore
-                                    store64i(ctxAddr + accessorSetterValueOffset) (int64 value) |> ignore
-                                    0x7L
-                                else ((int64 value) &&& 0xFFFFFFFFL)
-                            else
-                                if (propFlags &&& 0x80L) <> 0L && (propFlags &&& 1L) = 0L then ((int64 value) &&& 0xFFFFFFFFL)
-                                else
-                                    let slotAddr = int64 (load32i(rawAbsPtr + 8L)) + QMarkers.heapBase() + 4L + si * 4L
-                                    store32i slotAddr (int32 value) |> ignore
-                                    let cellIdx = int64 (Shape.validityCellIdxPtr curDescHdr |> deref)
-                                    if cellIdx > 0L then
-                                        let vcBase = load64i(ctxAddr + validityCellBaseOffset)
-                                        store32i(vcBase + cellIdx) 0 |> ignore
-                                    ((int64 value) &&& 0xFFFFFFFFL)
-                        else scanExisting blk (bj + 1L) (j + 1L)
-                else -1L
-            scanExisting curDescHdr 0L 0L
+                            matchedRawSI <- int64 (ShapeProp.slotIndexPtr desc |> deref)
+                            matchedFound <- 1L
+                        else
+                            bj <- bj + 1L
+                            j <- j + 1L
+            if matchedFound = 0L then
+                -1L
+            else
+                let si = matchedRawSI &&& 0xFFFFL
+                let propFlags = (matchedRawSI >>> 16) &&& 0xFFL
+                if (propFlags &&& 24L) <> 0L then
+                    if (propFlags &&& 16L) <> 0L then
+                        let setterFn = obj_get_accessor_setter liveObjOff nameStr
+                        store64i(ctxAddr + accessorSetterFnOffset) (int64 setterFn) |> ignore
+                        store64i(ctxAddr + accessorSetterThisObjOffset) (int64 liveObjOff) |> ignore
+                        store64i(ctxAddr + accessorSetterValueOffset) (int64 value) |> ignore
+                        0x7L
+                    else ((int64 value) &&& 0xFFFFFFFFL)
+                else
+                    if (propFlags &&& 0x80L) <> 0L && (propFlags &&& 1L) = 0L then ((int64 value) &&& 0xFFFFFFFFL)
+                    else
+                        let slotAddr = int64 (load32i(liveObjAbsPtr + 8L)) + QMarkers.heapBase() + 4L + si * 4L
+                        store32i slotAddr (int32 value) |> ignore
+                        let cellIdx = int64 (Shape.validityCellIdxPtr curDescHdr |> deref)
+                        if cellIdx > 0L then
+                            let vcBase = load64i(ctxAddr + validityCellBaseOffset)
+                            store32i(vcBase + cellIdx) 0 |> ignore
+                        ((int64 value) &&& 0xFFFFFFFFL)
     @>
     defineBuiltin "objSetNamedObjectPropExisting" quot.Raw
 
@@ -7122,6 +7578,7 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
     let perfEnabledAddr = builtinPerfEnabledAddr
     let dynMapGetFlagsProtoSetterCounterAddr = dynMapGetFlagsProtoSetterAddr
     let objGetByNameCell = Js.QuoteLang.JsHeap.objGetByNameCellAddress
+    let shapeFindDescChain = emitShapeFindDescriptorQ ctxAddr
     let quot = <@
         fun (obj: Val) (nameStr: Val) (value: Val) ->
             let liveValue = value
@@ -8341,6 +8798,7 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
     let nameTableCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NameTableCount"))
     let nameEntrySize = int64 NameSymbols.EntrySize
     let nameEntryStringBitsOffset = int64 NameSymbols.StringBitsOffset
+    let shapeFindDescDefineOwn = emitShapeFindDescriptorQ ctxAddr
     let nameEntryHashOffset = int64 NameSymbols.HashOffset
     let allocPtrOffset = 0L
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
@@ -8619,6 +9077,7 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
     let nameTableCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NameTableCount"))
     let nameEntrySize = int64 NameSymbols.EntrySize
     let nameEntryStringBitsOffset = int64 NameSymbols.StringBitsOffset
+    let shapeFindDescDefineOwn = emitShapeFindDescriptorQ ctxAddr
     let nameEntryHashOffset = int64 NameSymbols.HashOffset
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let perfEnabledAddr = builtinPerfEnabledAddr
@@ -8815,6 +9274,7 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
     let icDataSlotSize = int64 ICDataSlotSize
     let youngLimitOffsetIC = int64 (Marshal.OffsetOf<RuntimeContext>("YoungLimit"))
     let markIcYoungQ = emitMarkIcYoungQ ctxAddr
+    let shapeFindDescIC = emitShapeFindDescriptorQ ctxAddr
     let icEntryCountOffset = 0L
     let icStateOffset = 4L
     let icEntry0Offset = 8L
@@ -8826,7 +9286,7 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
     let icNameMagicOffset = int64 ICDataNameMagicOffset
     let icPropHashOffset = int64 ICDataPropHashOffset
     let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
-    let ownAccessorICGuardIdTryDyn = ICGuardSentinel.OwnAccessor
+    let computedOwnShapeICGuardId = ICGuardSentinel.ComputedOwnShape
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let perfEnabledAddr = builtinPerfEnabledAddr
     let computedDynMapGetCallCounterAddr = computedDynMapGetCallAddr
@@ -8835,6 +9295,7 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
     let computedDynMapGetOwnDynFallbackHitCounterAddr = computedDynMapGetOwnDynFallbackHitAddr
     let computedDynMapGetGenericFallbackCounterAddr = computedDynMapGetGenericFallbackAddr
     let dynMapGetLastPairIndexCounterAddr = dynMapGetLastPairIndexAddr
+    let shapeGetLastSlotIndexCounterAddr = shapeGetLastSlotIndexAddr
     let protoHash = hashPropertyName "__proto__"
     let youngLimitOffsetByVal = int64 (Marshal.OffsetOf<RuntimeContext>("YoungLimit"))
     let markIcYoungByVal = emitMarkIcYoungQ ctxAddr
@@ -8933,10 +9394,9 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
                         store32i(icDataAddr + icNameMagicOffset) 0x344E4943 |> ignore
                         store64i(icDataAddr + icPropHashOffset) propHash |> ignore
 
-                    store64i(ctxAddr + currentNameSymbolOffset) (name_symbol_try_find_by_string liveKey) |> ignore
-
                     let liveObj = normalizeHeapBits obj
                     if int32 liveObj = 0 || (int32 liveObj &&& 7) <> 0 then
+                        store64i(ctxAddr + currentNameSymbolOffset) (name_symbol_try_find_by_string liveKey) |> ignore
                         genericFallback obj liveKey
                     else
                         let objAbs = int64 liveObj + hb
@@ -8950,6 +9410,7 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
                             store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
                             int64 (mkSmi (int32 (Str.length str)))
                         elif objTag <> 2L || propHash = protoHash then
+                            store64i(ctxAddr + currentNameSymbolOffset) (name_symbol_try_find_by_string liveKey) |> ignore
                             genericFallback liveObj liveKey
                         else
                             let shapeId = int64 (load32i(objAbs + 4L))
@@ -8957,126 +9418,156 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
                             let descHdr = shapeTableBase + (shapeId >>> 8) * shapeDescSize
                             let shapeFlags = int64 (load32int(descHdr + flagsOffset))
                             if (shapeFlags &&& 2L) <> 0L then
+                                store64i(ctxAddr + currentNameSymbolOffset) (name_symbol_try_find_by_string liveKey) |> ignore
                                 genericFallback liveObj liveKey
                             else
                                 let objHdr = ptr<JsObjectHeader> objAbs
-                                let tryCachedDynMap () =
+                                let mutable cached = 0x7L
+                                if icAddrOk <> 0L then
                                     let mutable found = 0L
-                                    let mutable result = Val 3
-                                    if icAddrOk <> 0L then
-                                        let mutable entryCount = int64 (load32int(icDataAddr + icEntryCountOffset))
-                                        if entryCount < 0L || entryCount > 4L then entryCount <- 0L
-                                        let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
-                                        if mapRef <> 0L && (mapRef &&& 7L) = 0L then
-                                            let mapHdr = heapPtr<JsDynMapHeader> mapRef
-                                            let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
-                                            if mapTag = dynMapTag then
-                                                let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
-                                                let buckets = Arr.open_ (Val ((mapHdr .*-> fun h -> h.Buckets) |> deref))
-                                                let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> buckets) cap
-                                                let mutable i = 0L
-                                                while i < entryCount && found = 0L do
-                                                    let entry = icDataAddr + icEntry0Offset + i * icEntrySize
-                                                    let entryProto = int64 (load32i(entry + icEntryProtoOffset))
-                                                    let entryShape = load64i(entry + icEntryShapeIdOffset) &&& 0xFFFFFFFFL
-                                                    if entryProto = ownDynMapICGuardId && entryShape = (shapeId &&& 0xFFFFFFFFL) then
-                                                        let pairIndex = int64 (load32int(entry + icEntryPairIndexOffset))
-                                                        if pairIndex >= 0L && pairIndex + 1L < cap * 2L then
-                                                            let bucketKey = int64 (((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) |> deref)
-                                                            if bucketKey <> 0L && stringEquals liveKey (Val (int32 bucketKey)) then
-                                                                let flagsRef = int64 ((mapHdr .*-> fun h -> h.Reserved1) |> deref)
-                                                                let flags =
-                                                                    if flagsRef = 0L || (flagsRef &&& 7L) <> 0L then 7L
-                                                                    else
-                                                                        let encoded = int64 (Arr.get (Arr.open_ (Val (int32 flagsRef))) (pairIndex >>> 1))
-                                                                        if encoded = 0L then 7L
-                                                                        elif (encoded &&& 7L) = 1L then (encoded >>> 3) &&& 0x7FL
-                                                                        else encoded &&& 0x7FL
-                                                                let bucketValue = int64 (((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) |> deref)
-                                                                if bucketValue <> 7L && (flags &&& 24L) = 0L then
-                                                                    store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
-                                                                    if perfEnabled then
-                                                                        store64i computedDynMapGetCacheHitCounterAddr (load64i computedDynMapGetCacheHitCounterAddr + 1L) |> ignore
-                                                                    result <- normalizeHeapBits (Val (int32 bucketValue))
-                                                                    found <- 1L
-                                                    i <- i + 1L
-                                    if found <> 0L then int64 result else 0x7L
+                                    let mutable entryCount = int64 (load32int(icDataAddr + icEntryCountOffset))
+                                    if entryCount < 0L || entryCount > 4L then entryCount <- 0L
+                                    let mutable mapChecked = 0L
+                                    let mutable mapOk = 0L
+                                    let mutable mapCap = 0L
+                                    let mutable mapEntriesAddr = 0L
+                                    let mutable mapFlagsRef = 0L
+                                    let mutable i = 0L
+                                    while i < entryCount && found = 0L do
+                                        let entry = icDataAddr + icEntry0Offset + i * icEntrySize
+                                        let entryProto = int64 (load32i(entry + icEntryProtoOffset))
+                                        let entryShape = load64i(entry + icEntryShapeIdOffset) &&& 0xFFFFFFFFL
+                                        if entryProto = computedOwnShapeICGuardId && entryShape = (shapeId &&& 0xFFFFFFFFL) then
+                                            let cachedKey = (load64i(entry + icEntryShapeIdOffset) >>> 32) &&& 0xFFFFFFFFL
+                                            if cachedKey <> 0L && stringEquals liveKey (Val (int32 cachedKey)) then
+                                                let byteOff = int64 (load32int(entry + icEntryPairIndexOffset))
+                                                let propsOff = int64 (load32i(objAbs + 8L))
+                                                if propsOff <> 0L && (propsOff &&& 7L) = 0L && byteOff >= 8L then
+                                                    let sv = int64 (load32i(propsOff + hb + byteOff - 4L))
+                                                    if sv <> 7L then
+                                                        let packed = (shapeId &&& 0xFFFFFFFFL) ||| ((int64 liveKey &&& 0xFFFFFFFFL) <<< 32)
+                                                        store64i(entry + icEntryShapeIdOffset) packed |> ignore
+                                                        let keyRef = (int64 liveKey) &&& 0xFFFFFFFFL
+                                                        if keyRef > 0L && (keyRef &&& 7L) = 0L && keyRef < load64i(ctxAddr + youngLimitOffsetByVal) then
+                                                            (%markIcYoungByVal) icDataAddr |> ignore
+                                                        store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
+                                                        if perfEnabled then
+                                                            store64i computedDynMapGetCacheHitCounterAddr (load64i computedDynMapGetCacheHitCounterAddr + 1L) |> ignore
+                                                        cached <- int64 (normalizeHeapBits (Val (int32 sv)))
+                                                        found <- 1L
+                                        elif entryProto = ownDynMapICGuardId && entryShape = (shapeId &&& 0xFFFFFFFFL) then
+                                            if mapChecked = 0L then
+                                                mapChecked <- 1L
+                                                let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
+                                                if mapRef <> 0L && (mapRef &&& 7L) = 0L then
+                                                    let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                                                    let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                                                    if mapTag = dynMapTag then
+                                                        mapCap <- (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
+                                                        mapEntriesAddr <- Arr.open_ (Val ((mapHdr .*-> fun h -> h.Buckets) |> deref))
+                                                        mapFlagsRef <- int64 ((mapHdr .*-> fun h -> h.Reserved1) |> deref)
+                                                        mapOk <- 1L
+                                            if mapOk <> 0L then
+                                                let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> mapEntriesAddr) mapCap
+                                                let pairIndex = int64 (load32int(entry + icEntryPairIndexOffset))
+                                                if pairIndex >= 0L && pairIndex + 1L < mapCap * 2L then
+                                                    let bucketKey = int64 (((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) |> deref)
+                                                    if bucketKey <> 0L && stringEquals liveKey (Val (int32 bucketKey)) then
+                                                        let flags =
+                                                            if mapFlagsRef = 0L || (mapFlagsRef &&& 7L) <> 0L then 7L
+                                                            else
+                                                                let encoded = int64 (Arr.get (Arr.open_ (Val (int32 mapFlagsRef))) (pairIndex >>> 1))
+                                                                if encoded = 0L then 7L
+                                                                elif (encoded &&& 7L) = 1L then (encoded >>> 3) &&& 0x7FL
+                                                                else encoded &&& 0x7FL
+                                                        let bucketValue = int64 (((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) |> deref)
+                                                        if bucketValue <> 7L && (flags &&& 24L) = 0L then
+                                                            store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
+                                                            if perfEnabled then
+                                                                store64i computedDynMapGetCacheHitCounterAddr (load64i computedDynMapGetCacheHitCounterAddr + 1L) |> ignore
+                                                            cached <- int64 (normalizeHeapBits (Val (int32 bucketValue)))
+                                                            found <- 1L
+                                        i <- i + 1L
 
-                                let cacheOwnDynMap (pairIndex: int64) =
-                                    if icAddrOk <> 0L && pairIndex >= 0L then
-                                        let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
-                                        if mapRef <> 0L && (mapRef &&& 7L) = 0L then
-                                            let mapHdr = heapPtr<JsDynMapHeader> mapRef
-                                            let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
-                                            if mapTag = dynMapTag then
-                                                let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
-                                                if pairIndex + 1L < cap * 2L then
-                                                    let buckets = Arr.open_ (Val ((mapHdr .*-> fun h -> h.Buckets) |> deref))
-                                                    let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> buckets) cap
-                                                    ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) *<- int32 liveKey
-
-                                                    let packedShapeId =
-                                                        (shapeId &&& 0xFFFFFFFFL) ||| ((int64 liveKey &&& 0xFFFFFFFFL) <<< 32)
-                                                    let mutable entryCount = int64 (load32int(icDataAddr + icEntryCountOffset))
-                                                    if entryCount < 0L || entryCount > 4L then entryCount <- 0L
-                                                    let mutable foundIndex = -1L
-                                                    let mutable scanIndex = 0L
-                                                    while scanIndex < entryCount && foundIndex < 0L do
-                                                        let scan = icDataAddr + icEntry0Offset + scanIndex * icEntrySize
-                                                        let scanPacked = load64i(scan + icEntryShapeIdOffset)
-                                                        let scanPair = int64 (load32int(scan + icEntryPairIndexOffset))
-                                                        let scanProto = int64 (load32i(scan + icEntryProtoOffset))
-                                                        if scanProto = ownDynMapICGuardId
-                                                           && (scanPacked &&& 0xFFFFFFFFL) = (shapeId &&& 0xFFFFFFFFL)
-                                                           && scanPair = pairIndex then
-                                                            foundIndex <- scanIndex
-                                                        scanIndex <- scanIndex + 1L
-
-                                                    if foundIndex <> 0L then
-                                                        let mutable shiftIndex =
-                                                            if foundIndex > 0L then foundIndex
-                                                            elif entryCount < 4L then entryCount
-                                                            else 3L
-                                                        while shiftIndex > 0L do
-                                                            let dst = icDataAddr + icEntry0Offset + shiftIndex * icEntrySize
-                                                            let src = icDataAddr + icEntry0Offset + (shiftIndex - 1L) * icEntrySize
-                                                            store64i dst (load64i src) |> ignore
-                                                            store32i(dst + 8L) (int32 (load32i(src + 8L))) |> ignore
-                                                            store32i(dst + 12L) (int32 (load32i(src + 12L))) |> ignore
-                                                            shiftIndex <- shiftIndex - 1L
-                                                        if foundIndex < 0L && entryCount < 4L then
-                                                            entryCount <- entryCount + 1L
-                                                            store32i(icDataAddr + icEntryCountOffset) (int32 entryCount) |> ignore
-
-                                                    let entry0 = icDataAddr + icEntry0Offset
-                                                    store64i entry0 packedShapeId |> ignore
-                                                    store32i(entry0 + 8L) (int32 pairIndex) |> ignore
-                                                    store32i(entry0 + 12L) (int32 ownDynMapICGuardId) |> ignore
-                                                    let keyRef = (int64 liveKey) &&& 0xFFFFFFFFL
-                                                    if keyRef > 0L && (keyRef &&& 7L) = 0L && keyRef < load64i(ctxAddr + youngLimitOffsetByVal) then
-                                                        (%markIcYoungByVal) icDataAddr |> ignore
-                                                    let state =
-                                                        if entryCount <= 0L then 0L
-                                                        elif entryCount = 1L then 1L
-                                                        elif entryCount < 4L then 2L
-                                                        else 3L
-                                                    store32i(icDataAddr + icStateOffset) (int32 state) |> ignore
-
-                                let cached = tryCachedDynMap()
                                 if cached <> 0x7L then
                                     cached
                                 else
+                                    let cacheComputedEntry (icOk: int64) (guardId: int64) (payloadVal: int64) =
+                                        if icOk <> 0L && payloadVal >= 0L then
+                                            let packedShapeId =
+                                                (shapeId &&& 0xFFFFFFFFL) ||| ((int64 liveKey &&& 0xFFFFFFFFL) <<< 32)
+                                            let mutable entryCount = int64 (load32int(icDataAddr + icEntryCountOffset))
+                                            if entryCount < 0L || entryCount > 4L then entryCount <- 0L
+                                            let mutable foundIndex = -1L
+                                            let mutable scanIndex = 0L
+                                            while scanIndex < entryCount && foundIndex < 0L do
+                                                let scan = icDataAddr + icEntry0Offset + scanIndex * icEntrySize
+                                                let scanPacked = load64i(scan + icEntryShapeIdOffset)
+                                                let scanPayload = int64 (load32int(scan + icEntryPairIndexOffset))
+                                                let scanProto = int64 (load32i(scan + icEntryProtoOffset))
+                                                if scanProto = guardId
+                                                   && (scanPacked &&& 0xFFFFFFFFL) = (shapeId &&& 0xFFFFFFFFL)
+                                                   && scanPayload = payloadVal then
+                                                    foundIndex <- scanIndex
+                                                scanIndex <- scanIndex + 1L
+
+                                            if foundIndex <> 0L then
+                                                let mutable shiftIndex =
+                                                    if foundIndex > 0L then foundIndex
+                                                    elif entryCount < 4L then entryCount
+                                                    else 3L
+                                                while shiftIndex > 0L do
+                                                    let dst = icDataAddr + icEntry0Offset + shiftIndex * icEntrySize
+                                                    let src = icDataAddr + icEntry0Offset + (shiftIndex - 1L) * icEntrySize
+                                                    store64i dst (load64i src) |> ignore
+                                                    store32i(dst + 8L) (int32 (load32i(src + 8L))) |> ignore
+                                                    store32i(dst + 12L) (int32 (load32i(src + 12L))) |> ignore
+                                                    shiftIndex <- shiftIndex - 1L
+                                                if foundIndex < 0L && entryCount < 4L then
+                                                    entryCount <- entryCount + 1L
+                                                    store32i(icDataAddr + icEntryCountOffset) (int32 entryCount) |> ignore
+
+                                            let entry0 = icDataAddr + icEntry0Offset
+                                            store64i entry0 packedShapeId |> ignore
+                                            store32i(entry0 + 8L) (int32 payloadVal) |> ignore
+                                            store32i(entry0 + 12L) (int32 guardId) |> ignore
+                                            let keyRef = (int64 liveKey) &&& 0xFFFFFFFFL
+                                            if keyRef > 0L && (keyRef &&& 7L) = 0L && keyRef < load64i(ctxAddr + youngLimitOffsetByVal) then
+                                                (%markIcYoungByVal) icDataAddr |> ignore
+                                            let state =
+                                                if entryCount <= 0L then 0L
+                                                elif entryCount = 1L then 1L
+                                                elif entryCount < 4L then 2L
+                                                else 3L
+                                            store32i(icDataAddr + icStateOffset) (int32 state) |> ignore
+
+                                    store64i(ctxAddr + currentNameSymbolOffset) (name_symbol_try_find_by_string liveKey) |> ignore
                                     let ownShape = objGetShapeOwn objAbs propHash liveObj liveKey
                                     if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
                                         if perfEnabled then
                                             store64i computedDynMapGetOwnShapeHitCounterAddr (load64i computedDynMapGetOwnShapeHitCounterAddr + 1L) |> ignore
+                                        let lastSi = load64i shapeGetLastSlotIndexCounterAddr
+                                        if int64 ownShape <> 7L && lastSi >= 0L then
+                                            cacheComputedEntry icAddrOk computedOwnShapeICGuardId (8L + lastSi * 4L)
                                         int64 ownShape
                                     else
                                         let ownDyn = objDynMapRead liveObj liveKey liveObj
                                         if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
                                             if perfEnabled then
                                                 store64i computedDynMapGetOwnDynFallbackHitCounterAddr (load64i computedDynMapGetOwnDynFallbackHitCounterAddr + 1L) |> ignore
-                                            cacheOwnDynMap (load64i dynMapGetLastPairIndexCounterAddr)
+                                            let pairIndex = load64i dynMapGetLastPairIndexCounterAddr
+                                            if icAddrOk <> 0L && pairIndex >= 0L then
+                                                let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
+                                                if mapRef <> 0L && (mapRef &&& 7L) = 0L then
+                                                    let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                                                    let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                                                    if mapTag = dynMapTag then
+                                                        let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
+                                                        if pairIndex + 1L < cap * 2L then
+                                                            let buckets = Arr.open_ (Val ((mapHdr .*-> fun h -> h.Buckets) |> deref))
+                                                            let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> buckets) cap
+                                                            ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) *<- int32 liveKey
+                                                            cacheComputedEntry icAddrOk ownDynMapICGuardId pairIndex
                                             int64 ownDyn
                                         else
                                             genericFallback liveObj liveKey
@@ -9917,6 +10408,7 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let objGetByNameCounterAddr = builtinPerfAddr 1
     let getReflectCounterAddr = builtinPerfAddr 16
     let perfEnabledAddr = builtinPerfEnabledAddr
+    let shapeFindDescGetName = emitShapeFindDescriptorQ ctxAddr
 
     let quotInner = <@
         fun (obj: Val) (nameStr: Val) ->
@@ -9955,15 +10447,9 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                             let pc0 = int64 (Shape.propCountPtr (Shape.header descAddr0) |> deref)
                             let propsOff0 = int64 (load32i(objAbs0 + 8L))
                             if propsOff0 <> 0L && (propsOff0 &&& 7L) = 0L then
-                                let mutable blk0 = descAddr0
-                                let mutable bj0 = 0L
-                                let mutable i0 = 0L
-                                while i0 < pc0 && not fastReturned do
-                                    if bj0 >= maxPB then
-                                        blk0 <- load64i(blk0 + shapeHeaderSize + maxPB * propDescSize)
-                                        bj0 <- 0L
-                                    let pd0 = blk0 + shapeHeaderSize + bj0 * propDescSize
-                                    if load64i pd0 = h0 then
+                                if pc0 > 8L then
+                                    let pd0 = (%shapeFindDescGetName) (shapeId0 >>> 8) descAddr0 h0
+                                    if pd0 <> 0L then
                                         let rawSI0 = int64 (load32int(pd0 + 8L))
                                         let si0 = rawSI0 &&& 0xFFFFL
                                         let pf0 = (rawSI0 >>> 16) &&& 0xFFL
@@ -9974,8 +10460,28 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                                             store64i(ctxAddr + propertyLookupFoundOffset3) 1L |> ignore
                                             fastResult <- Val (int32 sv0)
                                             fastReturned <- true
-                                    bj0 <- bj0 + 1L
-                                    i0 <- i0 + 1L
+                                else
+                                    let mutable blk0 = descAddr0
+                                    let mutable bj0 = 0L
+                                    let mutable i0 = 0L
+                                    while i0 < pc0 && not fastReturned do
+                                        if bj0 >= maxPB then
+                                            blk0 <- load64i(blk0 + shapeHeaderSize + maxPB * propDescSize)
+                                            bj0 <- 0L
+                                        let pd0 = blk0 + shapeHeaderSize + bj0 * propDescSize
+                                        if load64i pd0 = h0 then
+                                            let rawSI0 = int64 (load32int(pd0 + 8L))
+                                            let si0 = rawSI0 &&& 0xFFFFL
+                                            let pf0 = (rawSI0 >>> 16) &&& 0xFFL
+                                            let isAcc0 = (pf0 &&& 0x80L) <> 0L && (pf0 &&& 0x18L) <> 0L
+                                            let sv0 = int64 (load32i(propsOff0 + hb0 + 4L + si0 * 4L))
+                                            if not isAcc0 && sv0 <> 7L then
+                                                store64i(ctxAddr + accessorGetterFnOffset) 0L |> ignore
+                                                store64i(ctxAddr + propertyLookupFoundOffset3) 1L |> ignore
+                                                fastResult <- Val (int32 sv0)
+                                                fastReturned <- true
+                                        bj0 <- bj0 + 1L
+                                        i0 <- i0 + 1L
             if fastReturned then
                 fastResult
             else
@@ -10279,6 +10785,7 @@ let createNameSymbolTryFindByStringBuiltin (ctxAddr: int64) : Builtin =
     let nameMapCapacityOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NameMapCapacity"))
     let nameEntrySize = int64 NameSymbols.EntrySize
     let nameEntryStringBitsOffset = int64 NameSymbols.StringBitsOffset
+    let shapeFindDescDefineOwn = emitShapeFindDescriptorQ ctxAddr
     let mapEntrySize = int64 NameSymbols.MapEntrySize
     let mapHashOffset = int64 NameSymbols.MapHashOffset
     let mapSymbolOffset = int64 NameSymbols.MapSymbolOffset
@@ -16061,6 +16568,7 @@ let createObjSetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
     let shapeAllocPropFlagsCounterAddr = shapeAllocPropFlagsAddr
     let perfEnabledAddr = builtinPerfEnabledAddr
     let protoNameHash = hashPropertyName "__proto__"
+    let shapeFindDescSetFlags = emitShapeFindDescriptorQ ctxAddr
 
     let quot = <@
         fun (obj: int64) (nameStr: int64) (flags: int64) ->
@@ -16167,23 +16675,33 @@ let createObjSetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                 // Check if property exists on this shape.
                 let mutable found = 0L
                 let mutable foundEffectiveFlags = -1L
-                let mutable srcBlk0 = curHdr
-                let mutable srcJ0 = 0L
-                let mutable i0 = 0L
-                while i0 < curPropCount && found = 0L do
-                    if srcJ0 >= maxPB then
-                        srcBlk0 <- Shape.nextBlockPtr srcBlk0 |> deref |> Shape.header
-                        srcJ0 <- 0L
-                    let srcDesc0 = Shape.propPtr srcBlk0 srcJ0
-                    if (ShapeProp.nameHashPtr srcDesc0 |> deref) = hash then
+                if curPropCount > 8L then
+                    let dAddr0 = (%shapeFindDescSetFlags) curTableIdx curDescAddr hash
+                    if dAddr0 <> 0L then
                         found <- 1L
-                        let rawSlotIndex0 = int64 (ShapeProp.slotIndexPtr srcDesc0 |> deref)
+                        let rawSlotIndex0 = int64 (ShapeProp.slotIndexPtr (ptr<NativePropDescriptor> dAddr0) |> deref)
                         let rawFlags0 = (rawSlotIndex0 >>> 16) &&& 0xFFL
                         foundEffectiveFlags <-
                             if (rawFlags0 &&& 0x80L) <> 0L then rawFlags0 &&& 0x7FL
                             else 7L
-                    srcJ0 <- srcJ0 + 1L
-                    i0 <- i0 + 1L
+                else
+                    let mutable srcBlk0 = curHdr
+                    let mutable srcJ0 = 0L
+                    let mutable i0 = 0L
+                    while i0 < curPropCount && found = 0L do
+                        if srcJ0 >= maxPB then
+                            srcBlk0 <- Shape.nextBlockPtr srcBlk0 |> deref |> Shape.header
+                            srcJ0 <- 0L
+                        let srcDesc0 = Shape.propPtr srcBlk0 srcJ0
+                        if (ShapeProp.nameHashPtr srcDesc0 |> deref) = hash then
+                            found <- 1L
+                            let rawSlotIndex0 = int64 (ShapeProp.slotIndexPtr srcDesc0 |> deref)
+                            let rawFlags0 = (rawSlotIndex0 >>> 16) &&& 0xFFL
+                            foundEffectiveFlags <-
+                                if (rawFlags0 &&& 0x80L) <> 0L then rawFlags0 &&& 0x7FL
+                                else 7L
+                        srcJ0 <- srcJ0 + 1L
+                        i0 <- i0 + 1L
 
                 if found = 0L then
                     objDynMapSetFlags (Val (int32 (heapRef absPtr))) (Val (int32 liveNameStr)) ((desiredFlags <<< 3) ||| 1L) |> ignore
@@ -16863,6 +17381,7 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
     let missCacheOffsetPF = DescriptorMissCacheOffset
     let missCacheMaskPF = DescriptorMissCacheCapacity - 1L
     let missEntrySizePF = DescriptorMissCacheEntrySize
+    let shapeFindDescGetFlags = emitShapeFindDescriptorQ ctxAddr
 
     let quot = <@
         fun (obj: Val) (nameStr: Val) ->
@@ -16897,28 +17416,44 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                                 let bucket0 = (idx0 ^^^ (idx0 >>> 8) ^^^ h0) &&& missCacheMaskPF
                                 buckets0 + missCacheOffsetPF + bucket0 * missEntrySizePF
                         let missCached0 = missEntry0 <> 0L && load64i missEntry0 = key0 && load64i(missEntry0 + 8L) = h0
-                        let mutable blk0 = desc0
-                        let mutable bj0 = 0L
-                        let mutable j0 = if missCached0 then pc0 else 0L
-                        while j0 < pc0 && not fastDone do
-                            if bj0 >= maxPB then
-                                blk0 <- load64i(blk0 + shapeHeaderSize + maxPB * propDescSize)
-                                bj0 <- 0L
-                            let d0 = blk0 + shapeHeaderSize + bj0 * propDescSize
-                            if load64i(d0 + descNameHashOffset) = h0 then
-                                let rawSI0 = int64 (load32int(d0 + descSlotIndexOffset))
-                                let si0 = rawSI0 &&& 0xFFFFL
-                                let rawF0 = (rawSI0 >>> 16) &&& 0xFFL
-                                let hasAcc0 = (rawF0 &&& 0x80L) <> 0L && (rawF0 &&& 0x18L) <> 0L
-                                let sv0 =
-                                    if propsOff0 <> 0L && (propsOff0 &&& 7L) = 0L then
-                                        int64 (load32i(propsOff0 + hb0 + 4L + si0 * 4L))
-                                    else 7L
-                                if sv0 <> 7L || hasAcc0 then
-                                    fastRet <- if (rawF0 &&& 0x80L) <> 0L then int64 (mkSmi (int32 (rawF0 &&& 0x7FL))) else int64 (mkSmi 7)
-                                fastDone <- true
-                            bj0 <- bj0 + 1L
-                            j0 <- j0 + 1L
+                        if not missCached0 && pc0 > 0L then
+                            if pc0 > 8L then
+                                let d0 = (%shapeFindDescGetFlags) idx0 desc0 h0
+                                if d0 <> 0L then
+                                    let rawSI0 = int64 (load32int(d0 + descSlotIndexOffset))
+                                    let si0 = rawSI0 &&& 0xFFFFL
+                                    let rawF0 = (rawSI0 >>> 16) &&& 0xFFL
+                                    let hasAcc0 = (rawF0 &&& 0x80L) <> 0L && (rawF0 &&& 0x18L) <> 0L
+                                    let sv0 =
+                                        if propsOff0 <> 0L && (propsOff0 &&& 7L) = 0L then
+                                            int64 (load32i(propsOff0 + hb0 + 4L + si0 * 4L))
+                                        else 7L
+                                    if sv0 <> 7L || hasAcc0 then
+                                        fastRet <- if (rawF0 &&& 0x80L) <> 0L then int64 (mkSmi (int32 (rawF0 &&& 0x7FL))) else int64 (mkSmi 7)
+                                    fastDone <- true
+                            else
+                                let mutable blk0 = desc0
+                                let mutable bj0 = 0L
+                                let mutable j0 = 0L
+                                while j0 < pc0 && not fastDone do
+                                    if bj0 >= maxPB then
+                                        blk0 <- load64i(blk0 + shapeHeaderSize + maxPB * propDescSize)
+                                        bj0 <- 0L
+                                    let d0 = blk0 + shapeHeaderSize + bj0 * propDescSize
+                                    if load64i(d0 + descNameHashOffset) = h0 then
+                                        let rawSI0 = int64 (load32int(d0 + descSlotIndexOffset))
+                                        let si0 = rawSI0 &&& 0xFFFFL
+                                        let rawF0 = (rawSI0 >>> 16) &&& 0xFFL
+                                        let hasAcc0 = (rawF0 &&& 0x80L) <> 0L && (rawF0 &&& 0x18L) <> 0L
+                                        let sv0 =
+                                            if propsOff0 <> 0L && (propsOff0 &&& 7L) = 0L then
+                                                int64 (load32i(propsOff0 + hb0 + 4L + si0 * 4L))
+                                            else 7L
+                                        if sv0 <> 7L || hasAcc0 then
+                                            fastRet <- if (rawF0 &&& 0x80L) <> 0L then int64 (mkSmi (int32 (rawF0 &&& 0x7FL))) else int64 (mkSmi 7)
+                                        fastDone <- true
+                                    bj0 <- bj0 + 1L
+                                    j0 <- j0 + 1L
                         if not fastDone then
                             if not missCached0 && missEntry0 <> 0L then
                                 store64i (missEntry0 + 8L) h0 |> ignore
@@ -17124,6 +17659,29 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                         let missHit = missEntry <> 0L && load64i missEntry = missKey && load64i(missEntry + 8L) = hash
                         let scanOutcome =
                             if curPropCount = 0L || missHit then -2L
+                            elif curPropCount > 8L then
+                                if load64i perfEnabledAddr <> 0L then
+                                    store64i objGetPropFlagsShapeScanStepsCounterAddr (load64i objGetPropFlagsShapeScanStepsCounterAddr + 1L) |> ignore
+                                let dAddr = (%shapeFindDescGetFlags) curTableIdx curBlk0 hash
+                                if dAddr <> 0L then
+                                    let rawSI = int64 (load32int(dAddr + descSlotIndexOffset))
+                                    let si = rawSI &&& 0xFFFFL
+                                    let slotVal = int64 (load32i(int64 (load32i(absPtr + 8L)) + QMarkers.heapBase() + 4L + si * 4L))
+                                    let rawFlags = (rawSI >>> 16) &&& 0xFFL
+                                    let hasAccessor =
+                                        (rawFlags &&& 0x80L) <> 0L && (rawFlags &&& 0x18L) <> 0L
+                                    if slotVal = 7L && not hasAccessor then
+                                        int64 (mkSmi (-1))
+                                    else
+                                        if (rawFlags &&& 0x80L) <> 0L then
+                                            int64 (mkSmi (int32 (rawFlags &&& 0x7FL)))
+                                        else
+                                            int64 (mkSmi 7)
+                                else
+                                    if missEntry <> 0L then
+                                        store64i (missEntry + 8L) hash |> ignore
+                                        store64i missEntry missKey |> ignore
+                                    -2L
                             else
                                 let r = scanProps curBlk0 0L 0L
                                 if r = -2L && missEntry <> 0L then
@@ -22218,6 +22776,7 @@ let createObjDefineOwnDataByNameBuiltin (ctxAddr: int64) : Builtin =
     let currentNameSymbolOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CurrentNameSymbol"))
     let nameEntrySize = int64 NameSymbols.EntrySize
     let nameEntryStringBitsOffset = int64 NameSymbols.StringBitsOffset
+    let shapeFindDescDefineOwn = emitShapeFindDescriptorQ ctxAddr
     let quot = <@
         fun (obj: int64) (nameStr: Val) (value: Val) ->
             if obj = 0L || (obj &&& 7L) <> 0L then
@@ -22300,30 +22859,45 @@ let createObjDefineOwnDataByNameBuiltin (ctxAddr: int64) : Builtin =
                     nameTableBase <> 0L &&
                     int64 (load32i(nameTableBase + activeNameSymbol * nameEntrySize + nameEntryStringBitsOffset)) = (int64 nameStr)
                 let curShapeId = int64 (load32i(rawAbsPtr + 4L))
-                let curDescAddr = shapeTableBase + ((curShapeId >>> 8) * shapeDescSize)
+                let curShapeIdx = curShapeId >>> 8
+                let curDescAddr = shapeTableBase + (curShapeIdx * shapeDescSize)
                 let curDescHdr = Shape.header curDescAddr
                 let curPropCount = int64 (Shape.propCountPtr (Shape.header curDescAddr) |> deref)
-                let rec scanExisting (blk: Ptr<NativeShapeHeader>) (bj: int64) (j: int64) : int64 =
-                    if j < curPropCount then
-                        if bj >= int64 Sizes.ShapePropsPerBlock then
-                            let nextBlk = Shape.nextBlockPtr blk |> deref |> Shape.header
-                            scanExisting nextBlk 0L j
-                        else
-                            let desc = Shape.propPtr blk bj
-                            let h = ShapeProp.nameHashPtr desc |> deref
-                            let descAddr = raw blk + shapeHeaderSize + bj * propDescSize
-                            if h = hash then
-                                let rawSI = int64 (ShapeProp.slotIndexPtr desc |> deref)
-                                let si = rawSI &&& 0xFFFFL
-                                store32i (int64 (load32i(rawAbsPtr + 8L)) + QMarkers.heapBase() + 4L + si * 4L) (int32 value) |> ignore
-                                let cellIdx = int64 (Shape.validityCellIdxPtr curDescHdr |> deref)
-                                if cellIdx > 0L then
-                                    let vcBase = load64i(ctxAddr + validityCellBaseOffset)
-                                    store32i(vcBase + cellIdx) 0 |> ignore
-                                (int64 value)
-                            else scanExisting blk (bj + 1L) (j + 1L)
-                    else -1L
-                let existing = scanExisting curDescHdr 0L 0L
+                let existing =
+                    if curPropCount > 8L then
+                        let dAddr = (%shapeFindDescDefineOwn) curShapeIdx curDescAddr hash
+                        if dAddr <> 0L then
+                            let desc = ptr<NativePropDescriptor> dAddr
+                            let rawSI = int64 (ShapeProp.slotIndexPtr desc |> deref)
+                            let si = rawSI &&& 0xFFFFL
+                            store32i (int64 (load32i(rawAbsPtr + 8L)) + QMarkers.heapBase() + 4L + si * 4L) (int32 value) |> ignore
+                            let cellIdx = int64 (Shape.validityCellIdxPtr curDescHdr |> deref)
+                            if cellIdx > 0L then
+                                let vcBase = load64i(ctxAddr + validityCellBaseOffset)
+                                store32i(vcBase + cellIdx) 0 |> ignore
+                            (int64 value)
+                        else -1L
+                    else
+                        let rec scanExisting (blk: Ptr<NativeShapeHeader>) (bj: int64) (j: int64) : int64 =
+                            if j < curPropCount then
+                                if bj >= int64 Sizes.ShapePropsPerBlock then
+                                    let nextBlk = Shape.nextBlockPtr blk |> deref |> Shape.header
+                                    scanExisting nextBlk 0L j
+                                else
+                                    let desc = Shape.propPtr blk bj
+                                    let h = ShapeProp.nameHashPtr desc |> deref
+                                    if h = hash then
+                                        let rawSI = int64 (ShapeProp.slotIndexPtr desc |> deref)
+                                        let si = rawSI &&& 0xFFFFL
+                                        store32i (int64 (load32i(rawAbsPtr + 8L)) + QMarkers.heapBase() + 4L + si * 4L) (int32 value) |> ignore
+                                        let cellIdx = int64 (Shape.validityCellIdxPtr curDescHdr |> deref)
+                                        if cellIdx > 0L then
+                                            let vcBase = load64i(ctxAddr + validityCellBaseOffset)
+                                            store32i(vcBase + cellIdx) 0 |> ignore
+                                        (int64 value)
+                                    else scanExisting blk (bj + 1L) (j + 1L)
+                            else -1L
+                        scanExisting curDescHdr 0L 0L
                 let written =
                     if existing >= 0L then existing
                     else

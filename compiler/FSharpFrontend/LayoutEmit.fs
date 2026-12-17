@@ -807,7 +807,7 @@ let compactRecordTwoSlotGet fieldShape (fieldIsMutable: bool) (receiver: HL.Expr
 /// Write a two-slot field.
 let compactRecordTwoSlotSet (receiver: HL.Expr) (slot: int64) (bitsExpr: HL.Expr) =
     let recvId = inlineF64Ident "set2_recv"
-    let bitsId = inlineF64Ident "set2_bits"
+    let bitsId = inlineF64Ident "set2_bits" |> Js.IR.Ident.withKind ValueKind.Int
     let recv = HL.Var recvId
     let bits = HL.Var bitsId
     HL.Let(

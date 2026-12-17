@@ -203,6 +203,7 @@ let clearPropNameStringCache () =
 /// This prevents runtime-created shapes from reusing stale descriptor blocks.
 let clearShapeTableRange (startIndex: int64) (endIndexExclusive: int64) =
     Js.Runtime.Builtins.shapeTableRewound ()
+    Js.Runtime.Context.clearShapePropHashRange startIndex endIndexExclusive
     if endIndexExclusive > startIndex then
         let blockBytes = int64 ShapeDescriptorSize
         for tableIndex in startIndex .. endIndexExclusive - 1L do

@@ -4323,7 +4323,7 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
     // the exceptional path, before the exception is thrown again.
     | TryFinally(body, finalizer, _, _) ->
         let exnId = freshOfShape "finally_exn" UnknownValue
-        let resultId = freshIdent "finally_result"
+        let resultId = freshOfShape "finally_result" (shapeOf env e)
         let! loweredBody = lower env body
         let! onThrow = lower env finalizer
         let! onNormal = lower env finalizer

@@ -172,6 +172,9 @@ let privateNameBinding (n: int) = sprintf "%%%%private_%d" n
 /// its opening token, not by its position in a subsequently rebuilt syntax tree.
 type DeferredBody = {
     Source: string
+    Tokens: Js.Lang.Lexer.TokenInfo[]
+    StartToken: int
+    EndToken: int
     Start: int
     Finish: int
     StartLine: int

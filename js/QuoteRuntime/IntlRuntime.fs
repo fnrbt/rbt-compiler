@@ -29,6 +29,14 @@ type CollatorBrand = CollatorBrand
 type CollatorOptionsBrand = CollatorOptionsBrand
 type DurationFormatBrand = DurationFormatBrand
 type DurationFormatOptionsBrand = DurationFormatOptionsBrand
+type LocaleBrand = LocaleBrand
+type WeekInfoBrand = WeekInfoBrand
+type SegmenterBrand = SegmenterBrand
+type SegmenterOptionsBrand = SegmenterOptionsBrand
+type SegmentsBrand = SegmentsBrand
+type SegmentDataBrand = SegmentDataBrand
+type SegmentIteratorBrand = SegmentIteratorBrand
+type FormatPartBrand = FormatPartBrand
 
 let intlGlobalsQuotation : Expr<JsHeap.Value> =
     <@
@@ -94,6 +102,16 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
 
         and sameString (left: JsHeap.Value) (right: JsHeap.Value) =
             JsHeap.kind (JsHeap.strictEquals left right) = JsHeap.ValueKind.true_
+
+        and pushPart (parts: JsHeap.Value) (partType: JsHeap.Value) (partValue: JsHeap.Value) =
+            if usable parts then
+                let obj =
+                    JsObjectDef.defineDefault<FormatPartBrand> [
+                        JsObjectDef.data (JsHeap.nameLiteral "type") partType
+                        JsObjectDef.data (JsHeap.nameLiteral "value") partValue
+                    ]
+                    |> JsObjectDef.value
+                JsHeap.arrayPush parts obj |> ignore
 
         and dtfOptStr (options: JsHeap.Value) (name: JsHeap.Name) =
             if usable options then
@@ -283,7 +301,7 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                 prevSunday <= 0L
             else false
 
-        and dateTimeFormatFormat (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        and dateTimeFormatCore (thisArg: JsHeap.Value) (value: JsHeap.Value) (parts: JsHeap.Value) =
             let rawMs = extractEpochMs value
             let tz = JsHeap.get thisArg (JsHeap.nameLiteral "__timeZone")
             let stdOff = timeZoneOffsetHours tz
@@ -366,9 +384,19 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             let mutable datePart = JsHeap.stringLiteral ""
             if wordMonth then
                 let mutable md = monthText
+                if usable optWeekday then
+                    pushPart parts (JsHeap.stringLiteral "weekday") weekdayText
+                    pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral ", ")
+                if usable optMonth then
+                    pushPart parts (JsHeap.stringLiteral "month") monthText
                 if usable optDay then
+                    if usable optMonth then
+                        pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral " ")
+                    pushPart parts (JsHeap.stringLiteral "day") dayText
                     md <- JsHeap.concat md (JsHeap.concat (JsHeap.stringLiteral " ") dayText)
                 if usable optYear then
+                    pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral ", ")
+                    pushPart parts (JsHeap.stringLiteral "year") yearText
                     md <- JsHeap.concat md (JsHeap.concat (JsHeap.stringLiteral ", ") yearText)
                 if usable optWeekday then
                     datePart <- JsHeap.concat weekdayText (JsHeap.concat (JsHeap.stringLiteral ", ") md)
@@ -376,11 +404,31 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                     datePart <- md
             elif isIsoLocale then
                 let mutable numDate = JsHeap.stringLiteral ""
-                if usable optYear then numDate <- yearText
+                if usable optWeekday then
+                    pushPart parts (JsHeap.stringLiteral "weekday") weekdayText
+                if usable optYear then
+                    if usable optWeekday then
+                        pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral ", ")
+                    pushPart parts (JsHeap.stringLiteral "year") yearText
+                    numDate <- yearText
                 if usable optMonth then
-                    numDate <- if JsHeap.stringLength numDate > 0L then JsHeap.concat numDate (JsHeap.concat (JsHeap.stringLiteral "-") monthText) else monthText
+                    if JsHeap.stringLength numDate > 0L then
+                        pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral "-")
+                        numDate <- JsHeap.concat numDate (JsHeap.concat (JsHeap.stringLiteral "-") monthText)
+                    else
+                        if usable optWeekday then
+                            pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral ", ")
+                        numDate <- monthText
+                    pushPart parts (JsHeap.stringLiteral "month") monthText
                 if usable optDay then
-                    numDate <- if JsHeap.stringLength numDate > 0L then JsHeap.concat numDate (JsHeap.concat (JsHeap.stringLiteral "-") dayText) else dayText
+                    if JsHeap.stringLength numDate > 0L then
+                        pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral "-")
+                        numDate <- JsHeap.concat numDate (JsHeap.concat (JsHeap.stringLiteral "-") dayText)
+                    else
+                        if usable optWeekday then
+                            pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral ", ")
+                        numDate <- dayText
+                    pushPart parts (JsHeap.stringLiteral "day") dayText
                 if usable optWeekday then
                     datePart <-
                         if JsHeap.stringLength numDate > 0L then JsHeap.concat weekdayText (JsHeap.concat (JsHeap.stringLiteral ", ") numDate)
@@ -389,11 +437,31 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                     datePart <- numDate
             else
                 let mutable numDate = JsHeap.stringLiteral ""
-                if usable optMonth then numDate <- monthText
+                if usable optWeekday then
+                    pushPart parts (JsHeap.stringLiteral "weekday") weekdayText
+                if usable optMonth then
+                    if usable optWeekday then
+                        pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral ", ")
+                    pushPart parts (JsHeap.stringLiteral "month") monthText
+                    numDate <- monthText
                 if usable optDay then
-                    numDate <- if JsHeap.stringLength numDate > 0L then JsHeap.concat numDate (JsHeap.concat (JsHeap.stringLiteral "/") dayText) else dayText
+                    if JsHeap.stringLength numDate > 0L then
+                        pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral "/")
+                        numDate <- JsHeap.concat numDate (JsHeap.concat (JsHeap.stringLiteral "/") dayText)
+                    else
+                        if usable optWeekday then
+                            pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral ", ")
+                        numDate <- dayText
+                    pushPart parts (JsHeap.stringLiteral "day") dayText
                 if usable optYear then
-                    numDate <- if JsHeap.stringLength numDate > 0L then JsHeap.concat numDate (JsHeap.concat (JsHeap.stringLiteral "/") yearText) else yearText
+                    if JsHeap.stringLength numDate > 0L then
+                        pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral "/")
+                        numDate <- JsHeap.concat numDate (JsHeap.concat (JsHeap.stringLiteral "/") yearText)
+                    else
+                        if usable optWeekday then
+                            pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral ", ")
+                        numDate <- yearText
+                    pushPart parts (JsHeap.stringLiteral "year") yearText
                 if usable optWeekday then
                     datePart <-
                         if JsHeap.stringLength numDate > 0L then JsHeap.concat weekdayText (JsHeap.concat (JsHeap.stringLiteral ", ") numDate)
@@ -402,48 +470,83 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                     datePart <- numDate
 
             let tzNameOpt = JsHeap.get thisArg (JsHeap.nameLiteral "__timeZoneName")
-            let tzSuffix =
+            let tzAbbr =
                 if not (usable tzNameOpt) then JsHeap.stringLiteral ""
-                else
-                    let abbr =
-                        if effectiveOff = -4L then JsHeap.stringLiteral "EDT"
-                        elif effectiveOff = -5L then
-                            if stdOff = -5L then JsHeap.stringLiteral "EST" else JsHeap.stringLiteral "CDT"
-                        elif effectiveOff = -6L then
-                            if stdOff = -6L then JsHeap.stringLiteral "CST" else JsHeap.stringLiteral "MDT"
-                        elif effectiveOff = -7L then
-                            if stdOff = -7L then JsHeap.stringLiteral "MST" else JsHeap.stringLiteral "PDT"
-                        elif effectiveOff = -8L then JsHeap.stringLiteral "PST"
-                        else JsHeap.stringLiteral "UTC"
-                    JsHeap.concat (JsHeap.stringLiteral " ") abbr
+                elif effectiveOff = -4L then JsHeap.stringLiteral "EDT"
+                elif effectiveOff = -5L then
+                    if stdOff = -5L then JsHeap.stringLiteral "EST" else JsHeap.stringLiteral "CDT"
+                elif effectiveOff = -6L then
+                    if stdOff = -6L then JsHeap.stringLiteral "CST" else JsHeap.stringLiteral "MDT"
+                elif effectiveOff = -7L then
+                    if stdOff = -7L then JsHeap.stringLiteral "MST" else JsHeap.stringLiteral "PDT"
+                elif effectiveOff = -8L then JsHeap.stringLiteral "PST"
+                else JsHeap.stringLiteral "UTC"
+            let tzSuffix =
+                if JsHeap.stringLength tzAbbr > 0L then JsHeap.concat (JsHeap.stringLiteral " ") tzAbbr
+                else JsHeap.stringLiteral ""
 
             let hasTime = usable optHour || usable optMinute || usable optSecond
             if not hasTime then
                 if JsHeap.stringLength tzSuffix > 0L && JsHeap.stringLength datePart > 0L then
+                    pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral " ")
+                    pushPart parts (JsHeap.stringLiteral "timeZoneName") tzAbbr
                     JsHeap.concat datePart tzSuffix
                 else datePart
             else
+                if JsHeap.stringLength datePart > 0L then
+                    pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral ", ")
                 let h12Flag = JsHeap.get thisArg (JsHeap.nameLiteral "__hour12")
                 let use12 = JsHeap.kind h12Flag <> JsHeap.ValueKind.false_
                 let mutable hVal = hour
-                let ampm =
+                let dayPeriodWord =
                     if not use12 then JsHeap.stringLiteral ""
                     elif hour >= 12L then
                         hVal <- if hour > 12L then hour - 12L else 12L
-                        JsHeap.stringLiteral " PM"
+                        JsHeap.stringLiteral "PM"
                     else
                         hVal <- if hour = 0L then 12L else hour
-                        JsHeap.stringLiteral " AM"
+                        JsHeap.stringLiteral "AM"
+                let ampm =
+                    if JsHeap.stringLength dayPeriodWord > 0L then JsHeap.concat (JsHeap.stringLiteral " ") dayPeriodWord
+                    else JsHeap.stringLiteral ""
                 let mutable timePart = JsHeap.stringLiteral ""
                 if usable optHour then
-                    timePart <- if sameString optHour (JsHeap.stringLiteral "2-digit") then pad2 hVal else numStr hVal
+                    let hourText = if sameString optHour (JsHeap.stringLiteral "2-digit") then pad2 hVal else numStr hVal
+                    pushPart parts (JsHeap.stringLiteral "hour") hourText
+                    timePart <- hourText
                 if usable optMinute then
-                    timePart <- if JsHeap.stringLength timePart > 0L then JsHeap.concat timePart (JsHeap.concat (JsHeap.stringLiteral ":") (pad2 minute)) else pad2 minute
+                    let minText = pad2 minute
+                    if JsHeap.stringLength timePart > 0L then
+                        pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral ":")
+                        timePart <- JsHeap.concat timePart (JsHeap.concat (JsHeap.stringLiteral ":") minText)
+                    else
+                        timePart <- minText
+                    pushPart parts (JsHeap.stringLiteral "minute") minText
                 if usable optSecond then
-                    timePart <- if JsHeap.stringLength timePart > 0L then JsHeap.concat timePart (JsHeap.concat (JsHeap.stringLiteral ":") (pad2 second)) else pad2 second
+                    let secText = pad2 second
+                    if JsHeap.stringLength timePart > 0L then
+                        pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral ":")
+                        timePart <- JsHeap.concat timePart (JsHeap.concat (JsHeap.stringLiteral ":") secText)
+                    else
+                        timePart <- secText
+                    pushPart parts (JsHeap.stringLiteral "second") secText
+                if JsHeap.stringLength dayPeriodWord > 0L then
+                    pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral " ")
+                    pushPart parts (JsHeap.stringLiteral "dayPeriod") dayPeriodWord
+                if JsHeap.stringLength tzAbbr > 0L then
+                    pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral " ")
+                    pushPart parts (JsHeap.stringLiteral "timeZoneName") tzAbbr
                 timePart <- JsHeap.concat timePart (JsHeap.concat ampm tzSuffix)
                 if JsHeap.stringLength datePart > 0L then JsHeap.concat datePart (JsHeap.concat (JsHeap.stringLiteral ", ") timePart)
                 else timePart
+
+        and dateTimeFormatFormat (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            dateTimeFormatCore thisArg value (JsHeap.undefined())
+
+        and dateTimeFormatFormatToParts (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            let parts = JsHeap.newArray 0L
+            dateTimeFormatCore thisArg value parts |> ignore
+            parts
 
         and numberFormatConstructor (thisArg: JsHeap.Value) (locales: JsHeap.Value) (options: JsHeap.Value) =
             let target = constructorTarget thisArg (JsHeap.nameLiteral "NumberFormat")
@@ -532,9 +635,21 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                 out <- JsHeap.concat (JsHeap.stringLiteral "0") out
             out
 
-        // Rounded half up to maximumFractionDigits (at most 3), trailing zeros kept down to
+        // Rounded half up to maximumFractionDigits (0..20), trailing zeros kept down to
         // minimumFractionDigits, the integer part grouped in threes (useGrouping).
-        and numberFormatFormat (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        and emitGroupedIntegerParts (parts: JsHeap.Value) (digits: JsHeap.Value) =
+            if usable parts then
+                let len = JsHeap.stringLength digits
+                let rem = len % 3L
+                let mutable pos = 0L
+                while pos < len do
+                    let chunkLen = if pos = 0L && rem <> 0L then rem else 3L
+                    if pos > 0L then
+                        pushPart parts (JsHeap.stringLiteral "group") (JsHeap.stringLiteral ",")
+                    pushPart parts (JsHeap.stringLiteral "integer") (JsHeap.stringSlice digits pos chunkLen)
+                    pos <- pos + chunkLen
+
+        and numberFormatCore (thisArg: JsHeap.Value) (value: JsHeap.Value) (parts: JsHeap.Value) =
             let bits = JsHeap.float64Bits value
             let plain = JsHeap.toString (JsHeap.numberFromFloat64Bits bits)
             let zero = Float.fromInt 0L
@@ -542,7 +657,21 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             let absBits = if negative then Float.sub zero bits else bits
             let million = Float.fromInt 1000000L
             let limit = Float.mul million (Float.fromInt 1000000000L)
-            if not (isPlainDecimal plain) || Float.cmp absBits limit > 0L then plain
+            if not (isPlainDecimal plain) || Float.cmp absBits limit > 0L then
+                if usable parts then
+                    if sameString plain (JsHeap.stringLiteral "NaN") then
+                        pushPart parts (JsHeap.stringLiteral "nan") plain
+                    elif sameString plain (JsHeap.stringLiteral "Infinity") then
+                        pushPart parts (JsHeap.stringLiteral "infinity") plain
+                    elif sameString plain (JsHeap.stringLiteral "-Infinity") then
+                        pushPart parts (JsHeap.stringLiteral "minusSign") (JsHeap.stringLiteral "-")
+                        pushPart parts (JsHeap.stringLiteral "infinity") (JsHeap.stringLiteral "Infinity")
+                    elif negative && JsHeap.stringLength plain > 1L then
+                        pushPart parts (JsHeap.stringLiteral "minusSign") (JsHeap.stringLiteral "-")
+                        pushPart parts (JsHeap.stringLiteral "integer") (JsHeap.stringSlice plain 1L (JsHeap.stringLength plain - 1L))
+                    else
+                        pushPart parts (JsHeap.stringLiteral "integer") plain
+                plain
             else
                 let storedMaxFraction = storedInt thisArg (JsHeap.nameLiteral "__maximumFractionDigits") 3L
                 let minFraction = storedInt thisArg (JsHeap.nameLiteral "__minimumFractionDigits") 0L
@@ -551,21 +680,35 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                     if usable s then s else JsHeap.stringLiteral "decimal"
                 let isPercent = sameString style (JsHeap.stringLiteral "percent")
                 let workAbsBits = if isPercent then Float.mul absBits (Float.fromInt 100L) else absBits
-                let half = Float.div (Float.fromInt 1L) (Float.fromInt 2L)
                 let notation = JsHeap.get thisArg (JsHeap.nameLiteral "__notation")
                 let isCompact = sameString notation (JsHeap.stringLiteral "compact")
-                let formatFraction (fraction: int64) (effMaxFraction: int64) =
-                    let mutable fractionText =
-                        if effMaxFraction = 0L then JsHeap.stringLiteral ""
-                        else padInteger (JsHeap.toString (JsHeap.int fraction)) effMaxFraction
-                    while JsHeap.stringLength fractionText < minFraction do
-                        fractionText <- JsHeap.concat fractionText (JsHeap.stringLiteral "0")
-                    let mutable keep = JsHeap.stringLength fractionText
-                    while keep > minFraction && sameString (JsHeap.stringSlice fractionText (keep - 1L) 1L) (JsHeap.stringLiteral "0") do
+                let fixedDotIndex (text: JsHeap.Value) =
+                    let fixedLen = JsHeap.stringLength text
+                    let mutable dotPos = -1L
+                    let mutable di = 0L
+                    while di < fixedLen && dotPos < 0L do
+                        if JsHeap.stringCharCodeAt text di = 46L then
+                            dotPos <- di
+                        di <- di + 1L
+                    dotPos
+                let fixedIntPart (text: JsHeap.Value) (dotPos: int64) =
+                    if dotPos >= 0L then JsHeap.stringSlice text 0L dotPos
+                    else text
+                let fixedFracPart (text: JsHeap.Value) (dotPos: int64) =
+                    let fixedLen = JsHeap.stringLength text
+                    let mutable fracDigits =
+                        if dotPos >= 0L && dotPos + 1L < fixedLen then
+                            JsHeap.stringSlice text (dotPos + 1L) (fixedLen - dotPos - 1L)
+                        else JsHeap.stringLiteral ""
+                    while JsHeap.stringLength fracDigits < minFraction do
+                        fracDigits <- JsHeap.concat fracDigits (JsHeap.stringLiteral "0")
+                    let mutable keep = JsHeap.stringLength fracDigits
+                    while keep > minFraction && JsHeap.stringCharCodeAt fracDigits (keep - 1L) = 48L do
                         keep <- keep - 1L
-                    fractionText <- JsHeap.stringSlice fractionText 0L keep
-                    if keep = 0L then JsHeap.stringLiteral ""
-                    else JsHeap.concat (JsHeap.stringLiteral ".") fractionText
+                    JsHeap.stringSlice fracDigits 0L keep
+                let formatFixedText (valBits: int64) (effMaxFraction: int64) =
+                    let cappedFrac = if effMaxFraction < 0L then 0L elif effMaxFraction > 20L then 20L else effMaxFraction
+                    JsHeap.numberFormat (JsHeap.numberFromFloat64Bits valBits) JsHeap.NumFormatMode.fixed_ cappedFrac
                 if isCompact then
                     let t12 = Float.mul million million
                     let t9 = Float.mul (Float.fromInt 1000L) million
@@ -590,66 +733,89 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                         elif Float.cmp scaledVal (Float.fromInt 10L) >= 0L then 0L
                         else 1L
                     let effMaxFraction = if effMaxFraction0 < minFraction then minFraction else effMaxFraction0
-                    let effFrac = if effMaxFraction > 9L then 9L else effMaxFraction
-                    let mutable scale = 1L
-                    let mutable si = 0L
-                    while si < effFrac do
-                        scale <- scale * 10L
-                        si <- si + 1L
-                    let mutable integerPart = Float.toInt scaledVal
-                    let fracBits = Float.sub scaledVal (Float.fromInt integerPart)
-                    let mutable fraction = Float.toInt (Float.add (Float.mul fracBits (Float.fromInt scale)) half)
-                    if fraction >= scale then
-                        fraction <- 0L
-                        integerPart <- integerPart + 1L
-                    if integerPart >= 1000L && tier < 4L then
+                    let effFrac = if effMaxFraction > 20L then 20L else effMaxFraction
+                    let fixedText0 = formatFixedText scaledVal effFrac
+                    let dotPos0 = fixedDotIndex fixedText0
+                    let mutable rawIntDigits = fixedIntPart fixedText0 dotPos0
+                    let mutable fracDigits = fixedFracPart fixedText0 dotPos0
+                    if JsHeap.stringLength rawIntDigits >= 4L && tier < 4L then
                         tier <- tier + 1L
-                        integerPart <- 1L
-                        fraction <- 0L
-                    let digits = padInteger (JsHeap.toString (JsHeap.int integerPart)) (minimumIntegerDigits thisArg)
-                    let grouped =
-                        if tier = 0L && isTrue (JsHeap.get thisArg (JsHeap.nameLiteral "__useGrouping")) then groupDigits digits else digits
-                    let fracPart = formatFraction fraction effFrac
+                        rawIntDigits <- JsHeap.stringLiteral "1"
+                        let fixedZero = formatFixedText (Float.fromInt 1L) effFrac
+                        fracDigits <- fixedFracPart fixedZero (fixedDotIndex fixedZero)
+                    let digits = padInteger rawIntDigits (minimumIntegerDigits thisArg)
+                    let useGrouping = tier = 0L && isTrue (JsHeap.get thisArg (JsHeap.nameLiteral "__useGrouping"))
+                    let grouped = if useGrouping then groupDigits digits else digits
+                    let fracPart =
+                        if JsHeap.stringLength fracDigits = 0L then JsHeap.stringLiteral ""
+                        else JsHeap.concat (JsHeap.stringLiteral ".") fracDigits
                     let compactDisplay = JsHeap.get thisArg (JsHeap.nameLiteral "__compactDisplay")
                     let isLong = sameString compactDisplay (JsHeap.stringLiteral "long")
-                    let suffix =
-                        if tier = 4L then (if isLong then JsHeap.stringLiteral " trillion" else JsHeap.stringLiteral "T")
-                        elif tier = 3L then (if isLong then JsHeap.stringLiteral " billion" else JsHeap.stringLiteral "B")
-                        elif tier = 2L then (if isLong then JsHeap.stringLiteral " million" else JsHeap.stringLiteral "M")
-                        elif tier = 1L then (if isLong then JsHeap.stringLiteral " thousand" else JsHeap.stringLiteral "K")
+                    let compactWord =
+                        if tier = 4L then (if isLong then JsHeap.stringLiteral "trillion" else JsHeap.stringLiteral "T")
+                        elif tier = 3L then (if isLong then JsHeap.stringLiteral "billion" else JsHeap.stringLiteral "B")
+                        elif tier = 2L then (if isLong then JsHeap.stringLiteral "million" else JsHeap.stringLiteral "M")
+                        elif tier = 1L then (if isLong then JsHeap.stringLiteral "thousand" else JsHeap.stringLiteral "K")
                         else JsHeap.stringLiteral ""
+                    let suffix =
+                        if JsHeap.stringLength compactWord = 0L then JsHeap.stringLiteral ""
+                        elif isLong then JsHeap.concat (JsHeap.stringLiteral " ") compactWord
+                        else compactWord
+                    if usable parts then
+                        if negative then
+                            pushPart parts (JsHeap.stringLiteral "minusSign") (JsHeap.stringLiteral "-")
+                        if useGrouping then
+                            emitGroupedIntegerParts parts digits
+                        else
+                            pushPart parts (JsHeap.stringLiteral "integer") digits
+                        if JsHeap.stringLength fracDigits > 0L then
+                            pushPart parts (JsHeap.stringLiteral "decimal") (JsHeap.stringLiteral ".")
+                            pushPart parts (JsHeap.stringLiteral "fraction") fracDigits
+                        if JsHeap.stringLength compactWord > 0L then
+                            if isLong then
+                                pushPart parts (JsHeap.stringLiteral "literal") (JsHeap.stringLiteral " ")
+                            pushPart parts (JsHeap.stringLiteral "compact") compactWord
+                        if isPercent then
+                            pushPart parts (JsHeap.stringLiteral "percentSign") (JsHeap.stringLiteral "%")
                     let body0 = JsHeap.concat (JsHeap.concat grouped fracPart) suffix
                     let body = if isPercent then JsHeap.concat body0 (JsHeap.stringLiteral "%") else body0
                     if negative then JsHeap.concat (JsHeap.stringLiteral "-") body else body
                 else
-                    let maxFraction = storedMaxFraction
-                    let effFrac = if maxFraction > 9L then 9L else maxFraction
-                    let mutable scale = 1L
-                    let mutable si = 0L
-                    while si < effFrac do
-                        scale <- scale * 10L
-                        si <- si + 1L
-                    let mutable hi = Float.toInt (Float.div workAbsBits million)
-                    let loBits0 = Float.sub workAbsBits (Float.mul (Float.fromInt hi) million)
-                    let loBits = if Float.cmp loBits0 zero < 0L then zero else loBits0
-                    let mutable loInt = Float.toInt loBits
-                    let fracBits = Float.sub loBits (Float.fromInt loInt)
-                    let mutable fraction = Float.toInt (Float.add (Float.mul fracBits (Float.fromInt scale)) half)
-                    if fraction >= scale then
-                        fraction <- 0L
-                        loInt <- loInt + 1L
-                    if loInt >= 1000000L then
-                        hi <- hi + 1L
-                        loInt <- loInt - 1000000L
-                    let rawDigits =
-                        if hi = 0L then JsHeap.toString (JsHeap.int loInt)
-                        else JsHeap.concat (JsHeap.toString (JsHeap.int hi)) (padInteger (JsHeap.toString (JsHeap.int loInt)) 6L)
-                    let digits = padInteger rawDigits (minimumIntegerDigits thisArg)
-                    let grouped =
-                        if isTrue (JsHeap.get thisArg (JsHeap.nameLiteral "__useGrouping")) then groupDigits digits else digits
-                    let body0 = JsHeap.concat grouped (formatFraction fraction effFrac)
+                    let maxFraction = if storedMaxFraction < minFraction then minFraction else storedMaxFraction
+                    let effFrac = if maxFraction > 20L then 20L else maxFraction
+                    let fixedText = formatFixedText workAbsBits effFrac
+                    let dotPos = fixedDotIndex fixedText
+                    let rawIntDigits = fixedIntPart fixedText dotPos
+                    let fracDigits = fixedFracPart fixedText dotPos
+                    let digits = padInteger rawIntDigits (minimumIntegerDigits thisArg)
+                    let useGrouping = isTrue (JsHeap.get thisArg (JsHeap.nameLiteral "__useGrouping"))
+                    let grouped = if useGrouping then groupDigits digits else digits
+                    let fracPart =
+                        if JsHeap.stringLength fracDigits = 0L then JsHeap.stringLiteral ""
+                        else JsHeap.concat (JsHeap.stringLiteral ".") fracDigits
+                    if usable parts then
+                        if negative then
+                            pushPart parts (JsHeap.stringLiteral "minusSign") (JsHeap.stringLiteral "-")
+                        if useGrouping then
+                            emitGroupedIntegerParts parts digits
+                        else
+                            pushPart parts (JsHeap.stringLiteral "integer") digits
+                        if JsHeap.stringLength fracDigits > 0L then
+                            pushPart parts (JsHeap.stringLiteral "decimal") (JsHeap.stringLiteral ".")
+                            pushPart parts (JsHeap.stringLiteral "fraction") fracDigits
+                        if isPercent then
+                            pushPart parts (JsHeap.stringLiteral "percentSign") (JsHeap.stringLiteral "%")
+                    let body0 = JsHeap.concat grouped fracPart
                     let body = if isPercent then JsHeap.concat body0 (JsHeap.stringLiteral "%") else body0
                     if negative then JsHeap.concat (JsHeap.stringLiteral "-") body else body
+
+        and numberFormatFormat (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            numberFormatCore thisArg value (JsHeap.undefined())
+
+        and numberFormatFormatToParts (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            let parts = JsHeap.newArray 0L
+            numberFormatCore thisArg value parts |> ignore
+            parts
 
         and throwIntlError (ctorName: JsHeap.Name) (msg: JsHeap.Value) =
             let ctor = JsHeap.get (JsHeap.globalThis()) ctorName
@@ -830,7 +996,7 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             target
 
         // "a", "a and b", "a, b, and c" ("or" for a disjunction; a unit list has no word).
-        and listFormatFormat (thisArg: JsHeap.Value) (list: JsHeap.Value) =
+        and listFormatCore (thisArg: JsHeap.Value) (list: JsHeap.Value) (parts: JsHeap.Value) =
             let kind = JsHeap.get thisArg (JsHeap.nameLiteral "__type")
             let isUnit = sameString kind (JsHeap.stringLiteral "unit")
             let word =
@@ -841,14 +1007,32 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             let mutable i = 0L
             while i < length do
                 let item = JsHeap.toString (JsHeap.arrayGetIndex list i)
-                if i = 0L then out <- item
-                elif isUnit then out <- JsHeap.concat (JsHeap.concat out (JsHeap.stringLiteral ", ")) item
+                if i = 0L then
+                    out <- item
+                elif isUnit then
+                    let sep = JsHeap.stringLiteral ", "
+                    pushPart parts (JsHeap.stringLiteral "literal") sep
+                    out <- JsHeap.concat (JsHeap.concat out sep) item
                 elif i = length - 1L then
                     let separator = if length = 2L then JsHeap.stringLiteral " " else JsHeap.stringLiteral ", "
-                    out <- JsHeap.concat (JsHeap.concat (JsHeap.concat (JsHeap.concat out separator) word) (JsHeap.stringLiteral " ")) item
-                else out <- JsHeap.concat (JsHeap.concat out (JsHeap.stringLiteral ", ")) item
+                    let lit = JsHeap.concat (JsHeap.concat separator word) (JsHeap.stringLiteral " ")
+                    pushPart parts (JsHeap.stringLiteral "literal") lit
+                    out <- JsHeap.concat (JsHeap.concat out lit) item
+                else
+                    let sep = JsHeap.stringLiteral ", "
+                    pushPart parts (JsHeap.stringLiteral "literal") sep
+                    out <- JsHeap.concat (JsHeap.concat out sep) item
+                pushPart parts (JsHeap.stringLiteral "element") item
                 i <- i + 1L
             out
+
+        and listFormatFormat (thisArg: JsHeap.Value) (list: JsHeap.Value) =
+            listFormatCore thisArg list (JsHeap.undefined())
+
+        and listFormatFormatToParts (thisArg: JsHeap.Value) (list: JsHeap.Value) =
+            let parts = JsHeap.newArray 0L
+            listFormatCore thisArg list parts |> ignore
+            parts
 
         and relativeTimeFormatConstructor (thisArg: JsHeap.Value) (locales: JsHeap.Value) (options: JsHeap.Value) =
             let target = constructorTarget thisArg (JsHeap.nameLiteral "RelativeTimeFormat")
@@ -1216,6 +1400,746 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.setGlobal name value |> ignore
             value
 
+        and isAsciiUpper (c: int64) = c >= 65L && c <= 90L
+
+        and isAsciiLower (c: int64) = c >= 97L && c <= 122L
+
+        and isAsciiAlpha (c: int64) = isAsciiUpper c || isAsciiLower c
+
+        and isAsciiDigit (c: int64) = c >= 48L && c <= 57L
+
+        and isAsciiAlnum (c: int64) = isAsciiAlpha c || isAsciiDigit c
+
+        and isAllAlpha (s: JsHeap.Value) (start: int64) (len: int64) =
+            let mutable ok = len > 0L && start + len <= JsHeap.stringLength s
+            let mutable i = 0L
+            while ok && i < len do
+                if not (isAsciiAlpha (JsHeap.stringCharCodeAt s (start + i))) then ok <- false
+                i <- i + 1L
+            ok
+
+        and isAllDigits (s: JsHeap.Value) (start: int64) (len: int64) =
+            let mutable ok = len > 0L && start + len <= JsHeap.stringLength s
+            let mutable i = 0L
+            while ok && i < len do
+                if not (isAsciiDigit (JsHeap.stringCharCodeAt s (start + i))) then ok <- false
+                i <- i + 1L
+            ok
+
+        and isAllAlnum (s: JsHeap.Value) (start: int64) (len: int64) =
+            let mutable ok = len > 0L && start + len <= JsHeap.stringLength s
+            let mutable i = 0L
+            while ok && i < len do
+                if not (isAsciiAlnum (JsHeap.stringCharCodeAt s (start + i))) then ok <- false
+                i <- i + 1L
+            ok
+
+        and toTitleAscii (s: JsHeap.Value) =
+            let len = JsHeap.stringLength s
+            if len = 0L then s
+            else
+                let first = JsHeap.stringAsciiUpper (JsHeap.stringSlice s 0L 1L)
+                let rest = if len > 1L then JsHeap.stringAsciiLower (JsHeap.stringSlice s 1L (len - 1L)) else JsHeap.stringLiteral ""
+                JsHeap.concat first rest
+
+        and requireOptionsObject (options: JsHeap.Value) =
+            if JsHeap.kind options <> JsHeap.ValueKind.undefined && not (isObjectLike options) then
+                throwIntlError (JsHeap.nameLiteral "TypeError") (JsHeap.stringLiteral "Options must be an object") |> ignore
+
+        and splitDashSubtags (tag: JsHeap.Value) =
+            let len = JsHeap.stringLength tag
+            if len = 0L then
+                throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.stringLiteral "Incorrect locale information provided") |> ignore
+            let subtags = JsHeap.newArray 0L
+            let mutable start = 0L
+            let mutable i = 0L
+            while i <= len do
+                if i = len || JsHeap.stringCharCodeAt tag i = 45L then
+                    let partLen = i - start
+                    if partLen <= 0L || not (isAllAlnum tag start partLen) then
+                        throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.concat (JsHeap.stringLiteral "Incorrect locale information provided: ") tag) |> ignore
+                    JsHeap.arrayPush subtags (JsHeap.stringSlice tag start partLen) |> ignore
+                    start <- i + 1L
+                i <- i + 1L
+            subtags
+
+        and isValidLangSubtag (s: JsHeap.Value) =
+            let len = JsHeap.stringLength s
+            ((len = 2L || len = 3L || (len >= 5L && len <= 8L)) && isAllAlpha s 0L len)
+
+        and isValidScriptSubtag (s: JsHeap.Value) =
+            JsHeap.stringLength s = 4L && isAllAlpha s 0L 4L
+
+        and isValidRegionSubtag (s: JsHeap.Value) =
+            let len = JsHeap.stringLength s
+            (len = 2L && isAllAlpha s 0L 2L) || (len = 3L && isAllDigits s 0L 3L)
+
+        and isValidVariantSubtag (s: JsHeap.Value) =
+            let len = JsHeap.stringLength s
+            if not (isAllAlnum s 0L len) then false
+            elif len >= 5L && len <= 8L then true
+            elif len = 4L && isAsciiDigit (JsHeap.stringCharCodeAt s 0L) then true
+            else false
+
+        and isValidExtensionType (s: JsHeap.Value) =
+            let len = JsHeap.stringLength s
+            if len = 0L then false
+            else
+                let mutable ok = true
+                let mutable start = 0L
+                let mutable i = 0L
+                while ok && i <= len do
+                    if i = len || JsHeap.stringCharCodeAt s i = 45L then
+                        let plen = i - start
+                        if plen < 3L || plen > 8L || not (isAllAlnum s start plen) then ok <- false
+                        start <- i + 1L
+                    i <- i + 1L
+                ok
+
+        and isValidHourCycle (s: JsHeap.Value) =
+            sameString s (JsHeap.stringLiteral "h11")
+            || sameString s (JsHeap.stringLiteral "h12")
+            || sameString s (JsHeap.stringLiteral "h23")
+            || sameString s (JsHeap.stringLiteral "h24")
+
+        and isValidCaseFirst (s: JsHeap.Value) =
+            sameString s (JsHeap.stringLiteral "upper")
+            || sameString s (JsHeap.stringLiteral "lower")
+            || sameString s (JsHeap.stringLiteral "false")
+
+        and localeConstructor (thisArg: JsHeap.Value) (tagArg: JsHeap.Value) (options: JsHeap.Value) =
+            let mutable rawTag = JsHeap.undefined()
+            if JsHeap.kind tagArg = JsHeap.ValueKind.string then
+                rawTag <- tagArg
+            elif isObjectLike tagArg then
+                let existingTag = JsHeap.get tagArg (JsHeap.nameLiteral "__localeTag")
+                if usable existingTag && JsHeap.kind existingTag = JsHeap.ValueKind.string then
+                    rawTag <- existingTag
+                else
+                    rawTag <- JsHeap.toString tagArg
+            else
+                throwIntlError (JsHeap.nameLiteral "TypeError") (JsHeap.stringLiteral "First argument to Intl.Locale constructor can't be empty or missing") |> ignore
+            requireOptionsObject options
+            let subtags = splitDashSubtags rawTag
+            let count = JsHeap.arrayLength subtags
+            let langRaw = JsHeap.arrayGetIndex subtags 0L
+            if not (isValidLangSubtag langRaw) then
+                throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.concat (JsHeap.stringLiteral "Incorrect locale information provided: ") rawTag) |> ignore
+            let mutable lang = JsHeap.stringAsciiLower langRaw
+            let mutable idx = 1L
+            let mutable script = JsHeap.undefined()
+            if idx < count then
+                let cand = JsHeap.arrayGetIndex subtags idx
+                if isValidScriptSubtag cand then
+                    script <- toTitleAscii cand
+                    idx <- idx + 1L
+            let mutable region = JsHeap.undefined()
+            if idx < count then
+                let cand = JsHeap.arrayGetIndex subtags idx
+                if isValidRegionSubtag cand then
+                    region <- JsHeap.stringAsciiUpper cand
+                    idx <- idx + 1L
+            let variants = JsHeap.newArray 0L
+            while idx < count && JsHeap.stringLength (JsHeap.arrayGetIndex subtags idx) > 1L do
+                let v = JsHeap.arrayGetIndex subtags idx
+                if not (isValidVariantSubtag v) then
+                    throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.concat (JsHeap.stringLiteral "Incorrect locale information provided: ") rawTag) |> ignore
+                JsHeap.arrayPush variants (JsHeap.stringAsciiLower v) |> ignore
+                idx <- idx + 1L
+            let mutable calendar = JsHeap.undefined()
+            let mutable caseFirst = JsHeap.undefined()
+            let mutable collation = JsHeap.undefined()
+            let mutable hourCycle = JsHeap.undefined()
+            let mutable numberingSystem = JsHeap.undefined()
+            let mutable numeric = false
+            let mutable hasNumeric = false
+            let mutable seenU = false
+            while idx < count do
+                let singleton = JsHeap.stringAsciiLower (JsHeap.arrayGetIndex subtags idx)
+                if JsHeap.stringLength singleton <> 1L then
+                    throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.concat (JsHeap.stringLiteral "Incorrect locale information provided: ") rawTag) |> ignore
+                if sameString singleton (JsHeap.stringLiteral "x") then
+                    if idx + 1L >= count then
+                        throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.concat (JsHeap.stringLiteral "Incorrect locale information provided: ") rawTag) |> ignore
+                    idx <- count
+                elif sameString singleton (JsHeap.stringLiteral "u") then
+                    if seenU then
+                        throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.concat (JsHeap.stringLiteral "Duplicate unicode extension in locale: ") rawTag) |> ignore
+                    seenU <- true
+                    idx <- idx + 1L
+                    if idx >= count || JsHeap.stringLength (JsHeap.arrayGetIndex subtags idx) = 1L then
+                        throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.concat (JsHeap.stringLiteral "Incorrect locale information provided: ") rawTag) |> ignore
+                    while idx < count && JsHeap.stringLength (JsHeap.arrayGetIndex subtags idx) >= 3L do
+                        idx <- idx + 1L
+                    while idx < count && JsHeap.stringLength (JsHeap.arrayGetIndex subtags idx) > 1L do
+                        let k = JsHeap.stringAsciiLower (JsHeap.arrayGetIndex subtags idx)
+                        if JsHeap.stringLength k <> 2L then
+                            throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.concat (JsHeap.stringLiteral "Incorrect locale information provided: ") rawTag) |> ignore
+                        idx <- idx + 1L
+                        let mutable kval = JsHeap.stringLiteral ""
+                        while idx < count && JsHeap.stringLength (JsHeap.arrayGetIndex subtags idx) >= 3L do
+                            let part = JsHeap.stringAsciiLower (JsHeap.arrayGetIndex subtags idx)
+                            kval <- if JsHeap.stringLength kval = 0L then part else JsHeap.concat (JsHeap.concat kval (JsHeap.stringLiteral "-")) part
+                            idx <- idx + 1L
+                        if sameString k (JsHeap.stringLiteral "ca") && JsHeap.stringLength kval > 0L then
+                            if not (usable calendar) then calendar <- kval
+                        elif sameString k (JsHeap.stringLiteral "co") && JsHeap.stringLength kval > 0L then
+                            if not (usable collation) then collation <- kval
+                        elif sameString k (JsHeap.stringLiteral "hc") && JsHeap.stringLength kval > 0L then
+                            if not (usable hourCycle) && isValidHourCycle kval then hourCycle <- kval
+                        elif sameString k (JsHeap.stringLiteral "kf") && JsHeap.stringLength kval > 0L then
+                            if not (usable caseFirst) && isValidCaseFirst kval then caseFirst <- kval
+                        elif sameString k (JsHeap.stringLiteral "kn") then
+                            if not hasNumeric then
+                                hasNumeric <- true
+                                if JsHeap.stringLength kval = 0L || sameString kval (JsHeap.stringLiteral "true") then
+                                    numeric <- true
+                                elif sameString kval (JsHeap.stringLiteral "false") then
+                                    numeric <- false
+                        elif sameString k (JsHeap.stringLiteral "nu") && JsHeap.stringLength kval > 0L then
+                            if not (usable numberingSystem) then numberingSystem <- kval
+                else
+                    idx <- idx + 1L
+                    if idx >= count || JsHeap.stringLength (JsHeap.arrayGetIndex subtags idx) = 1L then
+                        throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.concat (JsHeap.stringLiteral "Incorrect locale information provided: ") rawTag) |> ignore
+                    while idx < count && JsHeap.stringLength (JsHeap.arrayGetIndex subtags idx) > 1L do
+                        idx <- idx + 1L
+            if usable options then
+                let optLang = JsHeap.get options (JsHeap.nameLiteral "language")
+                if JsHeap.kind optLang <> JsHeap.ValueKind.undefined then
+                    let s = JsHeap.toString optLang
+                    if not (isValidLangSubtag s) then
+                        throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.stringLiteral "Invalid language option") |> ignore
+                    lang <- JsHeap.stringAsciiLower s
+                let optScript = JsHeap.get options (JsHeap.nameLiteral "script")
+                if JsHeap.kind optScript <> JsHeap.ValueKind.undefined then
+                    let s = JsHeap.toString optScript
+                    if not (isValidScriptSubtag s) then
+                        throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.stringLiteral "Invalid script option") |> ignore
+                    script <- toTitleAscii s
+                let optRegion = JsHeap.get options (JsHeap.nameLiteral "region")
+                if JsHeap.kind optRegion <> JsHeap.ValueKind.undefined then
+                    let s = JsHeap.toString optRegion
+                    if not (isValidRegionSubtag s) then
+                        throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.stringLiteral "Invalid region option") |> ignore
+                    region <- JsHeap.stringAsciiUpper s
+                let optCal = JsHeap.get options (JsHeap.nameLiteral "calendar")
+                if JsHeap.kind optCal <> JsHeap.ValueKind.undefined then
+                    let s = JsHeap.stringAsciiLower (JsHeap.toString optCal)
+                    if not (isValidExtensionType s) then
+                        throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.stringLiteral "Invalid calendar option") |> ignore
+                    calendar <- s
+                let optKf = JsHeap.get options (JsHeap.nameLiteral "caseFirst")
+                if JsHeap.kind optKf <> JsHeap.ValueKind.undefined then
+                    let s = JsHeap.toString optKf
+                    if not (isValidCaseFirst s) then
+                        throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.stringLiteral "Invalid caseFirst option") |> ignore
+                    caseFirst <- s
+                let optCol = JsHeap.get options (JsHeap.nameLiteral "collation")
+                if JsHeap.kind optCol <> JsHeap.ValueKind.undefined then
+                    let s = JsHeap.stringAsciiLower (JsHeap.toString optCol)
+                    if not (isValidExtensionType s) then
+                        throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.stringLiteral "Invalid collation option") |> ignore
+                    collation <- s
+                let optHc = JsHeap.get options (JsHeap.nameLiteral "hourCycle")
+                if JsHeap.kind optHc <> JsHeap.ValueKind.undefined then
+                    let s = JsHeap.toString optHc
+                    if not (isValidHourCycle s) then
+                        throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.stringLiteral "Invalid hourCycle option") |> ignore
+                    hourCycle <- s
+                let optNu = JsHeap.get options (JsHeap.nameLiteral "numberingSystem")
+                if JsHeap.kind optNu <> JsHeap.ValueKind.undefined then
+                    let s = JsHeap.stringAsciiLower (JsHeap.toString optNu)
+                    if not (isValidExtensionType s) then
+                        throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.stringLiteral "Invalid numberingSystem option") |> ignore
+                    numberingSystem <- s
+                let optKn = JsHeap.get options (JsHeap.nameLiteral "numeric")
+                if JsHeap.kind optKn <> JsHeap.ValueKind.undefined then
+                    let boolCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Boolean")
+                    numeric <- isTrue (JsHeap.call1 boolCtor (JsHeap.undefined()) optKn)
+                    hasNumeric <- true
+            let mutable baseName = lang
+            if usable script then
+                baseName <- JsHeap.concat (JsHeap.concat baseName (JsHeap.stringLiteral "-")) script
+            if usable region then
+                baseName <- JsHeap.concat (JsHeap.concat baseName (JsHeap.stringLiteral "-")) region
+            let vLen = JsHeap.arrayLength variants
+            let mutable vi = 0L
+            while vi < vLen do
+                baseName <- JsHeap.concat (JsHeap.concat baseName (JsHeap.stringLiteral "-")) (JsHeap.arrayGetIndex variants vi)
+                vi <- vi + 1L
+            let mutable uExt = JsHeap.stringLiteral ""
+            if usable calendar then
+                uExt <- JsHeap.concat uExt (JsHeap.concat (JsHeap.stringLiteral "-ca-") calendar)
+            if usable collation then
+                uExt <- JsHeap.concat uExt (JsHeap.concat (JsHeap.stringLiteral "-co-") collation)
+            if usable hourCycle then
+                uExt <- JsHeap.concat uExt (JsHeap.concat (JsHeap.stringLiteral "-hc-") hourCycle)
+            if usable caseFirst then
+                uExt <- JsHeap.concat uExt (JsHeap.concat (JsHeap.stringLiteral "-kf-") caseFirst)
+            if hasNumeric then
+                uExt <- JsHeap.concat uExt (if numeric then JsHeap.stringLiteral "-kn" else JsHeap.stringLiteral "-kn-false")
+            if usable numberingSystem then
+                uExt <- JsHeap.concat uExt (JsHeap.concat (JsHeap.stringLiteral "-nu-") numberingSystem)
+            let fullTag =
+                if JsHeap.stringLength uExt > 0L then JsHeap.concat (JsHeap.concat baseName (JsHeap.stringLiteral "-u")) uExt
+                else baseName
+            let target = constructorTarget thisArg (JsHeap.nameLiteral "Locale")
+            JsHeap.set target (JsHeap.nameLiteral "__localeTag") fullTag |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__baseName") baseName |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__language") lang |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__script") script |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__region") region |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__calendar") calendar |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__caseFirst") caseFirst |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__collation") collation |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__hourCycle") hourCycle |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__numberingSystem") numberingSystem |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__numeric") (JsHeap.bool numeric) |> ignore
+            target
+
+        and requireLocaleThis (thisArg: JsHeap.Value) =
+            if not (isObjectLike thisArg) || not (usable (JsHeap.get thisArg (JsHeap.nameLiteral "__localeTag"))) then
+                throwIntlError (JsHeap.nameLiteral "TypeError") (JsHeap.stringLiteral "Method Intl.Locale getter called on incompatible receiver") |> ignore
+
+        and localeGetBaseName (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            JsHeap.get thisArg (JsHeap.nameLiteral "__baseName")
+
+        and localeGetLanguage (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            JsHeap.get thisArg (JsHeap.nameLiteral "__language")
+
+        and localeGetScript (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            JsHeap.get thisArg (JsHeap.nameLiteral "__script")
+
+        and localeGetRegion (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            JsHeap.get thisArg (JsHeap.nameLiteral "__region")
+
+        and localeGetCalendar (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            JsHeap.get thisArg (JsHeap.nameLiteral "__calendar")
+
+        and localeGetCaseFirst (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            JsHeap.get thisArg (JsHeap.nameLiteral "__caseFirst")
+
+        and localeGetCollation (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            JsHeap.get thisArg (JsHeap.nameLiteral "__collation")
+
+        and localeGetHourCycle (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            JsHeap.get thisArg (JsHeap.nameLiteral "__hourCycle")
+
+        and localeGetNumberingSystem (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            JsHeap.get thisArg (JsHeap.nameLiteral "__numberingSystem")
+
+        and localeGetNumeric (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            JsHeap.get thisArg (JsHeap.nameLiteral "__numeric")
+
+        and localeToString (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            JsHeap.get thisArg (JsHeap.nameLiteral "__localeTag")
+
+        and likelySubtagFor (lang: JsHeap.Value) (script: JsHeap.Value) (region: JsHeap.Value) =
+            let table = JsHeap.stringLiteral "|en=en-Latn-US|es=es-Latn-ES|fr=fr-Latn-FR|de=de-Latn-DE|it=it-Latn-IT|pt=pt-Latn-BR|pt-PT=pt-Latn-PT|nl=nl-Latn-NL|ru=ru-Cyrl-RU|uk=uk-Cyrl-UA|ja=ja-Jpan-JP|ko=ko-Kore-KR|zh=zh-Hans-CN|zh-TW=zh-Hant-TW|zh-HK=zh-Hant-HK|zh-MO=zh-Hant-MO|zh-Hant=zh-Hant-TW|zh-Hans=zh-Hans-CN|ar=ar-Arab-EG|hi=hi-Deva-IN|he=he-Hebr-IL|el=el-Grek-GR|th=th-Thai-TH|tr=tr-Latn-TR|pl=pl-Latn-PL|sv=sv-Latn-SE|da=da-Latn-DK|fi=fi-Latn-FI|nb=nb-Latn-NO|nn=nn-Latn-NO|no=no-Latn-NO|cs=cs-Latn-CZ|hu=hu-Latn-HU|ro=ro-Latn-RO|vi=vi-Latn-VN|id=id-Latn-ID|ms=ms-Latn-MY|fa=fa-Arab-IR|ur=ur-Arab-PK|bn=bn-Beng-BD|ta=ta-Taml-IN|te=te-Telu-IN|sr=sr-Cyrl-RS|sr-Latn=sr-Latn-RS|bg=bg-Cyrl-BG|hr=hr-Latn-HR|sk=sk-Latn-SK|sl=sl-Latn-SI|et=et-Latn-EE|lv=lv-Latn-LV|lt=lt-Latn-LT|is=is-Latn-IS|fil=fil-Latn-PH|sw=sw-Latn-TZ|und=en-Latn-US|"
+            let mutable hit = JsHeap.undefined()
+            if usable script then
+                hit <- findMappedDisplayName table (JsHeap.concat (JsHeap.concat lang (JsHeap.stringLiteral "-")) script)
+            if not (usable hit) && usable region then
+                hit <- findMappedDisplayName table (JsHeap.concat (JsHeap.concat lang (JsHeap.stringLiteral "-")) region)
+            if not (usable hit) then
+                hit <- findMappedDisplayName table lang
+            if usable hit then hit
+            else JsHeap.concat lang (JsHeap.stringLiteral "-Latn-US")
+
+        and localeExtractExt (tag: JsHeap.Value) (baseName: JsHeap.Value) =
+            let fullLen = JsHeap.stringLength tag
+            let baseLen = JsHeap.stringLength baseName
+            if fullLen > baseLen then JsHeap.stringSlice tag baseLen (fullLen - baseLen)
+            else JsHeap.stringLiteral ""
+
+        and localeMaximize (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            let lang0 = JsHeap.get thisArg (JsHeap.nameLiteral "__language")
+            let script0 = JsHeap.get thisArg (JsHeap.nameLiteral "__script")
+            let region0 = JsHeap.get thisArg (JsHeap.nameLiteral "__region")
+            let likely = splitDashSubtags (likelySubtagFor lang0 script0 region0)
+            let maxLang = if sameString lang0 (JsHeap.stringLiteral "und") then JsHeap.arrayGetIndex likely 0L else lang0
+            let maxScript = if usable script0 then script0 else JsHeap.arrayGetIndex likely 1L
+            let maxRegion = if usable region0 then region0 else JsHeap.arrayGetIndex likely 2L
+            let maxBase = JsHeap.concat (JsHeap.concat (JsHeap.concat maxLang (JsHeap.stringLiteral "-")) maxScript) (JsHeap.concat (JsHeap.stringLiteral "-") maxRegion)
+            let ext = localeExtractExt (JsHeap.get thisArg (JsHeap.nameLiteral "__localeTag")) (JsHeap.get thisArg (JsHeap.nameLiteral "__baseName"))
+            localeConstructor (JsHeap.newObjectWithPrototype (prototypeFor (JsHeap.nameLiteral "Locale"))) (JsHeap.concat maxBase ext) (JsHeap.undefined())
+
+        and localeMinimize (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            let lang0 = JsHeap.get thisArg (JsHeap.nameLiteral "__language")
+            let script0 = JsHeap.get thisArg (JsHeap.nameLiteral "__script")
+            let region0 = JsHeap.get thisArg (JsHeap.nameLiteral "__region")
+            let likely = splitDashSubtags (likelySubtagFor lang0 script0 region0)
+            let lScript = JsHeap.arrayGetIndex likely 1L
+            let lRegion = JsHeap.arrayGetIndex likely 2L
+            let langOnly = splitDashSubtags (likelySubtagFor lang0 (JsHeap.undefined()) (JsHeap.undefined()))
+            let defaultScript = JsHeap.arrayGetIndex langOnly 1L
+            let defaultRegion = JsHeap.arrayGetIndex langOnly 2L
+            let keepScript = usable script0 && not (sameString script0 defaultScript)
+            let keepRegion =
+                if not (usable region0) then false
+                elif keepScript then not (sameString region0 lRegion)
+                else not (sameString region0 defaultRegion)
+            let mutable minBase = lang0
+            if keepScript then
+                minBase <- JsHeap.concat (JsHeap.concat minBase (JsHeap.stringLiteral "-")) script0
+            if keepRegion then
+                minBase <- JsHeap.concat (JsHeap.concat minBase (JsHeap.stringLiteral "-")) region0
+            let ext = localeExtractExt (JsHeap.get thisArg (JsHeap.nameLiteral "__localeTag")) (JsHeap.get thisArg (JsHeap.nameLiteral "__baseName"))
+            localeConstructor (JsHeap.newObjectWithPrototype (prototypeFor (JsHeap.nameLiteral "Locale"))) (JsHeap.concat minBase ext) (JsHeap.undefined())
+
+        and localeSingleItemArray (v: JsHeap.Value) (fallback: JsHeap.Value) =
+            let arr = JsHeap.newArray 0L
+            JsHeap.arrayPush arr (if usable v then v else fallback) |> ignore
+            arr
+
+        and localeGetCalendars (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            localeSingleItemArray (JsHeap.get thisArg (JsHeap.nameLiteral "__calendar")) (JsHeap.stringLiteral "gregory")
+
+        and localeGetCollations (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            localeSingleItemArray (JsHeap.get thisArg (JsHeap.nameLiteral "__collation")) (JsHeap.stringLiteral "default")
+
+        and localeGetHourCycles (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            let region = JsHeap.get thisArg (JsHeap.nameLiteral "__region")
+            let fallback = if usable region && sameString region (JsHeap.stringLiteral "US") then JsHeap.stringLiteral "h12" else JsHeap.stringLiteral "h23"
+            localeSingleItemArray (JsHeap.get thisArg (JsHeap.nameLiteral "__hourCycle")) fallback
+
+        and localeGetNumberingSystems (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            localeSingleItemArray (JsHeap.get thisArg (JsHeap.nameLiteral "__numberingSystem")) (JsHeap.stringLiteral "latn")
+
+        and localeGetTimeZones (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            let region = JsHeap.get thisArg (JsHeap.nameLiteral "__region")
+            if not (usable region) then
+                JsHeap.undefined()
+            else
+                let tz =
+                    if sameString region (JsHeap.stringLiteral "US") then JsHeap.stringLiteral "America/New_York"
+                    elif sameString region (JsHeap.stringLiteral "GB") then JsHeap.stringLiteral "Europe/London"
+                    elif sameString region (JsHeap.stringLiteral "DE") then JsHeap.stringLiteral "Europe/Berlin"
+                    elif sameString region (JsHeap.stringLiteral "FR") then JsHeap.stringLiteral "Europe/Paris"
+                    elif sameString region (JsHeap.stringLiteral "JP") then JsHeap.stringLiteral "Asia/Tokyo"
+                    elif sameString region (JsHeap.stringLiteral "CN") then JsHeap.stringLiteral "Asia/Shanghai"
+                    elif sameString region (JsHeap.stringLiteral "CA") then JsHeap.stringLiteral "America/Toronto"
+                    elif sameString region (JsHeap.stringLiteral "AU") then JsHeap.stringLiteral "Australia/Sydney"
+                    else JsHeap.stringLiteral "UTC"
+                let arr = JsHeap.newArray 0L
+                JsHeap.arrayPush arr tz |> ignore
+                arr
+
+        and localeGetWeekInfo (thisArg: JsHeap.Value) =
+            requireLocaleThis thisArg
+            let region = JsHeap.get thisArg (JsHeap.nameLiteral "__region")
+            let firstDay =
+                if usable region && (sameString region (JsHeap.stringLiteral "US") || sameString region (JsHeap.stringLiteral "CA") || sameString region (JsHeap.stringLiteral "JP")) then 7L
+                else 1L
+            let minimalDays =
+                if usable region && (sameString region (JsHeap.stringLiteral "DE") || sameString region (JsHeap.stringLiteral "FR") || sameString region (JsHeap.stringLiteral "GB") || sameString region (JsHeap.stringLiteral "NL") || sameString region (JsHeap.stringLiteral "SE")) then 4L
+                else 1L
+            let weekend = JsHeap.newArray 0L
+            JsHeap.arrayPush weekend (JsHeap.int 6L) |> ignore
+            JsHeap.arrayPush weekend (JsHeap.int 7L) |> ignore
+            JsObjectDef.defineDefault<WeekInfoBrand> [
+                JsObjectDef.data (JsHeap.nameLiteral "firstDay") (JsHeap.int firstDay)
+                JsObjectDef.data (JsHeap.nameLiteral "weekend") weekend
+                JsObjectDef.data (JsHeap.nameLiteral "minimalDays") (JsHeap.int minimalDays)
+            ]
+            |> JsObjectDef.value
+
+        and segmenterIteratorIdentity (thisArg: JsHeap.Value) =
+            thisArg
+
+        and ensureIteratorPrototype () =
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+            if JsHeap.kind existing = JsHeap.ValueKind.array then
+                JsHeap.arrayGetIndex existing JsHeap.IteratorIntrinsic.iteratorPrototype
+            else
+                let created = JsHeap.newArray JsHeap.IteratorIntrinsic.count
+                let mutable i = 0L
+                while i < JsHeap.IteratorIntrinsic.count do
+                    JsHeap.arraySet created i (JsHeap.undefined()) |> ignore
+                    i <- i + 1L
+                let prototype = JsHeap.newObject()
+                JsHeap.defineOwnData prototype (JsHeap.nameLiteral "@@1")
+                    (JsHeap.functionValue segmenterIteratorIdentity (JsHeap.nameLiteral "[Symbol.iterator]")) |> ignore
+                JsHeap.setOwnPropertyFlagsByValue prototype (JsHeap.stringLiteral "@@1") 5L |> ignore
+                JsHeap.arraySet created JsHeap.IteratorIntrinsic.iteratorPrototype prototype |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.iteratorIntrinsics created |> ignore
+                prototype
+
+        and isHighSurrogate (c: int64) = c >= 0xD800L && c <= 0xDBFFL
+
+        and isLowSurrogateExact (c: int64) = c >= 0xDC00L && c <= 0xDFFFL
+
+        and nextCodePointEnd (text: JsHeap.Value) (pos: int64) (len: int64) =
+            if pos >= len then len
+            else
+                let c0 = JsHeap.stringCharCodeAt text pos
+                if isHighSurrogate c0 && pos + 1L < len && isLowSurrogateExact (JsHeap.stringCharCodeAt text (pos + 1L)) then
+                    pos + 2L
+                else
+                    pos + 1L
+
+        and codePointAt (text: JsHeap.Value) (pos: int64) (len: int64) =
+            let c0 = JsHeap.stringCharCodeAt text pos
+            if isHighSurrogate c0 && pos + 1L < len then
+                let c1 = JsHeap.stringCharCodeAt text (pos + 1L)
+                if isLowSurrogateExact c1 then
+                    0x10000L + ((c0 - 0xD800L) <<< 10) + (c1 - 0xDC00L)
+                else c0
+            else c0
+
+        and isRegionalIndicator (cp: int64) = cp >= 0x1F1E6L && cp <= 0x1F1FFL
+
+        and isGraphemeExtend (cp: int64) =
+            (cp >= 0x0300L && cp <= 0x036FL)
+            || (cp >= 0x1AB0L && cp <= 0x1AFFL)
+            || (cp >= 0x1DC0L && cp <= 0x1DFFL)
+            || (cp >= 0x20D0L && cp <= 0x20FFL)
+            || (cp >= 0xFE00L && cp <= 0xFE0FL)
+            || (cp >= 0xFE20L && cp <= 0xFE2FL)
+            || (cp >= 0x1F3FBL && cp <= 0x1F3FFL)
+            || (cp >= 0xE0100L && cp <= 0xE01EFL)
+            || cp = 0x200CL
+
+        and graphemeEnd (text: JsHeap.Value) (start: int64) (len: int64) =
+            if start >= len then len
+            else
+                let c0 = JsHeap.stringCharCodeAt text start
+                if c0 = 13L && start + 1L < len && JsHeap.stringCharCodeAt text (start + 1L) = 10L then
+                    start + 2L
+                else
+                    let mutable endPos = nextCodePointEnd text start len
+                    let mutable riCount = if isRegionalIndicator (codePointAt text start len) then 1L else 0L
+                    let mutable extending = true
+                    while endPos < len && extending do
+                        let cp = codePointAt text endPos len
+                        if cp = 0x200DL then
+                            endPos <- nextCodePointEnd text endPos len
+                            if endPos < len then
+                                endPos <- nextCodePointEnd text endPos len
+                        elif isRegionalIndicator cp && riCount = 1L then
+                            endPos <- nextCodePointEnd text endPos len
+                            riCount <- 2L
+                        elif isGraphemeExtend cp then
+                            endPos <- nextCodePointEnd text endPos len
+                        else
+                            extending <- false
+                    endPos
+
+        and isWordCoreChar (cp: int64) =
+            isAsciiAlpha cp
+            || isAsciiDigit cp
+            || (cp >= 0x00C0L && cp <= 0x02BFL && cp <> 0x00D7L && cp <> 0x00F7L)
+            || (cp >= 0x0370L && cp <= 0x1FFFL)
+            || (cp >= 0x3040L && cp <= 0x30FFL)
+            || (cp >= 0x3400L && cp <= 0x9FFFL)
+            || (cp >= 0xAC00L && cp <= 0xD7AFL)
+
+        and isHorizontalSpace (cp: int64) =
+            cp = 32L || cp = 9L || cp = 0x00A0L || cp = 0x3000L
+
+        and isWordJoiner (cp: int64) =
+            cp = 39L || cp = 0x2019L || cp = 46L || cp = 95L
+
+        and wordEnd (text: JsHeap.Value) (start: int64) (len: int64) =
+            let firstEnd = graphemeEnd text start len
+            let cp0 = codePointAt text start len
+            if isWordCoreChar cp0 || (cp0 = 95L && firstEnd < len && isWordCoreChar (codePointAt text firstEnd len)) then
+                let mutable endPos = firstEnd
+                let mutable cont = true
+                while cont && endPos < len do
+                    let nextCp = codePointAt text endPos len
+                    if isWordCoreChar nextCp then
+                        endPos <- graphemeEnd text endPos len
+                    elif isWordJoiner nextCp then
+                        let afterJ = nextCodePointEnd text endPos len
+                        if afterJ < len && (isWordCoreChar (codePointAt text afterJ len) || (nextCp = 95L && codePointAt text afterJ len = 95L)) then
+                            endPos <- graphemeEnd text afterJ len
+                        else
+                            cont <- false
+                    else
+                        cont <- false
+                endPos
+            elif isHorizontalSpace cp0 then
+                let mutable endPos = firstEnd
+                while endPos < len && isHorizontalSpace (codePointAt text endPos len) do
+                    endPos <- graphemeEnd text endPos len
+                endPos
+            else
+                firstEnd
+
+        and isWordLikeSegment (text: JsHeap.Value) (segStart: int64) (segEnd: int64) =
+            let mutable pos = segStart
+            let mutable found = false
+            while pos < segEnd && not found do
+                if isWordCoreChar (codePointAt text pos segEnd) then
+                    found <- true
+                pos <- nextCodePointEnd text pos segEnd
+            found
+
+        and isSentenceTerm (cp: int64) =
+            cp = 46L || cp = 33L || cp = 63L || cp = 0x3002L || cp = 0xFF01L || cp = 0xFF1FL
+
+        and isSentenceCloser (cp: int64) =
+            cp = 34L || cp = 39L || cp = 41L || cp = 93L || cp = 0x201DL || cp = 0x2019L || cp = 0x00BBL
+
+        and sentenceEnd (text: JsHeap.Value) (start: int64) (len: int64) =
+            let mutable endPos = start
+            let mutable doneSeg = false
+            while endPos < len && not doneSeg do
+                let cp = codePointAt text endPos len
+                let stepEnd = graphemeEnd text endPos len
+                endPos <- stepEnd
+                if cp = 10L || cp = 13L then
+                    doneSeg <- true
+                elif isSentenceTerm cp then
+                    let isDecimal =
+                        cp = 46L
+                        && endPos < len
+                        && isAsciiDigit (JsHeap.stringCharCodeAt text endPos)
+                        && stepEnd - 2L >= start
+                        && isAsciiDigit (JsHeap.stringCharCodeAt text (stepEnd - 2L))
+                    if not isDecimal then
+                        while endPos < len && isSentenceTerm (codePointAt text endPos len) do
+                            endPos <- graphemeEnd text endPos len
+                        while endPos < len && isSentenceCloser (codePointAt text endPos len) do
+                            endPos <- graphemeEnd text endPos len
+                        while endPos < len && isHorizontalSpace (codePointAt text endPos len) do
+                            endPos <- graphemeEnd text endPos len
+                        doneSeg <- true
+            endPos
+
+        and segmentEnd (granularity: JsHeap.Value) (text: JsHeap.Value) (start: int64) (len: int64) =
+            if sameString granularity (JsHeap.stringLiteral "word") then
+                wordEnd text start len
+            elif sameString granularity (JsHeap.stringLiteral "sentence") then
+                sentenceEnd text start len
+            else
+                graphemeEnd text start len
+
+        and createSegmentData (granularity: JsHeap.Value) (text: JsHeap.Value) (segStart: int64) (segEnd: int64) =
+            let seg = JsHeap.stringSlice text segStart (segEnd - segStart)
+            let data =
+                JsObjectDef.defineDefault<SegmentDataBrand> [
+                    JsObjectDef.data (JsHeap.nameLiteral "segment") seg
+                    JsObjectDef.data (JsHeap.nameLiteral "index") (JsHeap.int segStart)
+                    JsObjectDef.data (JsHeap.nameLiteral "input") text
+                ]
+                |> JsObjectDef.value
+            if sameString granularity (JsHeap.stringLiteral "word") then
+                let wordLike = isWordLikeSegment text segStart segEnd
+                JsHeap.defineOwnData data (JsHeap.nameLiteral "isWordLike") (JsHeap.bool wordLike) |> ignore
+            data
+
+        and segmenterConstructor (thisArg: JsHeap.Value) (locales: JsHeap.Value) (options: JsHeap.Value) =
+            requireOptionsObject options
+            let granularity =
+                if usable options then
+                    let gRaw = JsHeap.get options (JsHeap.nameLiteral "granularity")
+                    if usable gRaw then
+                        let g = JsHeap.toString gRaw
+                        if not (sameString g (JsHeap.stringLiteral "grapheme")
+                                || sameString g (JsHeap.stringLiteral "word")
+                                || sameString g (JsHeap.stringLiteral "sentence")) then
+                            throwIntlError (JsHeap.nameLiteral "RangeError") (JsHeap.concat (JsHeap.stringLiteral "Invalid granularity: ") g) |> ignore
+                        g
+                    else JsHeap.stringLiteral "grapheme"
+                else JsHeap.stringLiteral "grapheme"
+            let target = constructorTarget thisArg (JsHeap.nameLiteral "Segmenter")
+            storeLocale target locales |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__granularity") granularity |> ignore
+            target
+
+        and requireSegmenterThis (thisArg: JsHeap.Value) =
+            if not (isObjectLike thisArg) || not (usable (JsHeap.get thisArg (JsHeap.nameLiteral "__granularity"))) then
+                throwIntlError (JsHeap.nameLiteral "TypeError") (JsHeap.stringLiteral "Method Intl.Segmenter.prototype called on incompatible receiver") |> ignore
+
+        and segmenterResolvedOptions (thisArg: JsHeap.Value) =
+            requireSegmenterThis thisArg
+            JsObjectDef.defineDefault<SegmenterOptionsBrand> [
+                JsObjectDef.data (JsHeap.nameLiteral "locale") (storedLocale thisArg)
+                JsObjectDef.data (JsHeap.nameLiteral "granularity") (JsHeap.get thisArg (JsHeap.nameLiteral "__granularity"))
+            ]
+            |> JsObjectDef.value
+
+        and segmenterSegment (thisArg: JsHeap.Value) (input: JsHeap.Value) =
+            requireSegmenterThis thisArg
+            let text = JsHeap.toString input
+            let granularity = JsHeap.get thisArg (JsHeap.nameLiteral "__granularity")
+            let segProto = JsHeap.hiddenGet (prototypeFor (JsHeap.nameLiteral "Segmenter")) 230L
+            let segments = JsHeap.newObjectWithPrototype segProto
+            JsHeap.set segments (JsHeap.nameLiteral "__input") text |> ignore
+            JsHeap.set segments (JsHeap.nameLiteral "__granularity") granularity |> ignore
+            segments
+
+        and segmentsContaining (thisArg: JsHeap.Value) (indexArg: JsHeap.Value) =
+            if not (isObjectLike thisArg) || not (usable (JsHeap.get thisArg (JsHeap.nameLiteral "__input"))) then
+                throwIntlError (JsHeap.nameLiteral "TypeError") (JsHeap.stringLiteral "Method Segments.prototype.containing called on incompatible receiver") |> ignore
+            let text = JsHeap.get thisArg (JsHeap.nameLiteral "__input")
+            let granularity = JsHeap.get thisArg (JsHeap.nameLiteral "__granularity")
+            let len = JsHeap.stringLength text
+            let bits = JsHeap.float64Bits indexArg
+            let pos =
+                if (bits &&& 0x7FF0000000000000L) = 0x7FF0000000000000L then
+                    if (bits &&& 0x000FFFFFFFFFFFFFL) <> 0L then 0L else -1L
+                else
+                    Float.toInt bits
+            if pos < 0L || pos >= len then
+                JsHeap.undefined()
+            else
+                let mutable segStart = 0L
+                let mutable segEnd = segmentEnd granularity text 0L len
+                while segEnd <= pos && segEnd < len do
+                    segStart <- segEnd
+                    segEnd <- segmentEnd granularity text segStart len
+                createSegmentData granularity text segStart segEnd
+
+        and segmentsIterator (thisArg: JsHeap.Value) =
+            if not (isObjectLike thisArg) || not (usable (JsHeap.get thisArg (JsHeap.nameLiteral "__input"))) then
+                throwIntlError (JsHeap.nameLiteral "TypeError") (JsHeap.stringLiteral "Method Segments.prototype[Symbol.iterator] called on incompatible receiver") |> ignore
+            let iterProto = JsHeap.hiddenGet (prototypeFor (JsHeap.nameLiteral "Segmenter")) 231L
+            let iter = JsHeap.newObjectWithPrototype iterProto
+            JsHeap.set iter (JsHeap.nameLiteral "__input") (JsHeap.get thisArg (JsHeap.nameLiteral "__input")) |> ignore
+            JsHeap.set iter (JsHeap.nameLiteral "__granularity") (JsHeap.get thisArg (JsHeap.nameLiteral "__granularity")) |> ignore
+            JsHeap.set iter (JsHeap.nameLiteral "__index") (JsHeap.int 0L) |> ignore
+            iter
+
+        and segmentIteratorNext (thisArg: JsHeap.Value) =
+            if not (isObjectLike thisArg) || not (usable (JsHeap.get thisArg (JsHeap.nameLiteral "__input"))) then
+                throwIntlError (JsHeap.nameLiteral "TypeError") (JsHeap.stringLiteral "Method SegmentIterator.prototype.next called on incompatible receiver") |> ignore
+            let text = JsHeap.get thisArg (JsHeap.nameLiteral "__input")
+            let granularity = JsHeap.get thisArg (JsHeap.nameLiteral "__granularity")
+            let len = JsHeap.stringLength text
+            let pos = storedInt thisArg (JsHeap.nameLiteral "__index") 0L
+            let result = JsHeap.newObject()
+            if pos >= len then
+                JsHeap.defineOwnData result (JsHeap.nameLiteral "value") (JsHeap.undefined()) |> ignore
+                JsHeap.defineOwnData result (JsHeap.nameLiteral "done") (JsHeap.bool true) |> ignore
+            else
+                let segEnd = segmentEnd granularity text pos len
+                JsHeap.set thisArg (JsHeap.nameLiteral "__index") (JsHeap.int segEnd) |> ignore
+                JsHeap.defineOwnData result (JsHeap.nameLiteral "value") (createSegmentData granularity text pos segEnd) |> ignore
+                JsHeap.defineOwnData result (JsHeap.nameLiteral "done") (JsHeap.bool false) |> ignore
+            result
+
         let dateTimeFormatClass =
             JsClass.defineNamedClass<DateTimeFormatBrand, _>
                 (JsHeap.nameLiteral "DateTimeFormat")
@@ -1230,6 +2154,10 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "format")
                 (JsHeap.nameLiteral "Intl.DateTimeFormat.prototype.format")
                 dateTimeFormatFormat
+            |> JsClass.defineNamedClassMethod
+                (JsHeap.nameLiteral "formatToParts")
+                (JsHeap.nameLiteral "Intl.DateTimeFormat.prototype.formatToParts")
+                dateTimeFormatFormatToParts
             |> JsClass.defineNamedStaticMethod
                 (JsHeap.nameLiteral "supportedLocalesOf")
                 (JsHeap.nameLiteral "Intl.DateTimeFormat.supportedLocalesOf")
@@ -1245,6 +2173,10 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "format")
                 (JsHeap.nameLiteral "Intl.NumberFormat.prototype.format")
                 numberFormatFormat
+            |> JsClass.defineNamedClassMethod
+                (JsHeap.nameLiteral "formatToParts")
+                (JsHeap.nameLiteral "Intl.NumberFormat.prototype.formatToParts")
+                numberFormatFormatToParts
             |> JsClass.defineNamedClassMethod
                 (JsHeap.nameLiteral "resolvedOptions")
                 (JsHeap.nameLiteral "Intl.NumberFormat.prototype.resolvedOptions")
@@ -1302,6 +2234,10 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "format")
                 (JsHeap.nameLiteral "Intl.ListFormat.prototype.format")
                 listFormatFormat
+            |> JsClass.defineNamedClassMethod
+                (JsHeap.nameLiteral "formatToParts")
+                (JsHeap.nameLiteral "Intl.ListFormat.prototype.formatToParts")
+                listFormatFormatToParts
             |> JsClass.defineNamedStaticMethod
                 (JsHeap.nameLiteral "supportedLocalesOf")
                 (JsHeap.nameLiteral "Intl.ListFormat.supportedLocalesOf")
@@ -1360,6 +2296,114 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "Intl.DurationFormat.supportedLocalesOf")
                 supportedLocalesOf
 
+        let localeClass =
+            JsClass.defineNamedClass<LocaleBrand, _>
+                (JsHeap.nameLiteral "Locale")
+                (JsHeap.nameLiteral "Intl.Locale")
+                localeConstructor
+                (objectPrototype())
+            |> JsClass.defineNamedClassMethod
+                (JsHeap.nameLiteral "maximize")
+                (JsHeap.nameLiteral "Intl.Locale.prototype.maximize")
+                localeMaximize
+            |> JsClass.defineNamedClassMethod
+                (JsHeap.nameLiteral "minimize")
+                (JsHeap.nameLiteral "Intl.Locale.prototype.minimize")
+                localeMinimize
+            |> JsClass.defineNamedClassMethod
+                (JsHeap.nameLiteral "toString")
+                (JsHeap.nameLiteral "Intl.Locale.prototype.toString")
+                localeToString
+            |> JsClass.defineNamedClassMethod
+                (JsHeap.nameLiteral "getCalendars")
+                (JsHeap.nameLiteral "Intl.Locale.prototype.getCalendars")
+                localeGetCalendars
+            |> JsClass.defineNamedClassMethod
+                (JsHeap.nameLiteral "getCollations")
+                (JsHeap.nameLiteral "Intl.Locale.prototype.getCollations")
+                localeGetCollations
+            |> JsClass.defineNamedClassMethod
+                (JsHeap.nameLiteral "getHourCycles")
+                (JsHeap.nameLiteral "Intl.Locale.prototype.getHourCycles")
+                localeGetHourCycles
+            |> JsClass.defineNamedClassMethod
+                (JsHeap.nameLiteral "getNumberingSystems")
+                (JsHeap.nameLiteral "Intl.Locale.prototype.getNumberingSystems")
+                localeGetNumberingSystems
+            |> JsClass.defineNamedClassMethod
+                (JsHeap.nameLiteral "getTimeZones")
+                (JsHeap.nameLiteral "Intl.Locale.prototype.getTimeZones")
+                localeGetTimeZones
+            |> JsClass.defineNamedClassMethod
+                (JsHeap.nameLiteral "getWeekInfo")
+                (JsHeap.nameLiteral "Intl.Locale.prototype.getWeekInfo")
+                localeGetWeekInfo
+
+        JsObjectDef.ofPrototype (JsClass.classPrototype localeClass)
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "Intl.Locale") false false true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "baseName")
+            (JsHeap.functionValue localeGetBaseName (JsHeap.nameLiteral "get baseName")) false true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "language")
+            (JsHeap.functionValue localeGetLanguage (JsHeap.nameLiteral "get language")) false true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "script")
+            (JsHeap.functionValue localeGetScript (JsHeap.nameLiteral "get script")) false true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "region")
+            (JsHeap.functionValue localeGetRegion (JsHeap.nameLiteral "get region")) false true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "calendar")
+            (JsHeap.functionValue localeGetCalendar (JsHeap.nameLiteral "get calendar")) false true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "caseFirst")
+            (JsHeap.functionValue localeGetCaseFirst (JsHeap.nameLiteral "get caseFirst")) false true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "collation")
+            (JsHeap.functionValue localeGetCollation (JsHeap.nameLiteral "get collation")) false true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "hourCycle")
+            (JsHeap.functionValue localeGetHourCycle (JsHeap.nameLiteral "get hourCycle")) false true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "numberingSystem")
+            (JsHeap.functionValue localeGetNumberingSystem (JsHeap.nameLiteral "get numberingSystem")) false true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "numeric")
+            (JsHeap.functionValue localeGetNumeric (JsHeap.nameLiteral "get numeric")) false true
+        |> JsObjectDef.value
+        |> ignore
+
+        let segmenterClass =
+            JsClass.defineNamedClass<SegmenterBrand, _>
+                (JsHeap.nameLiteral "Segmenter")
+                (JsHeap.nameLiteral "Intl.Segmenter")
+                segmenterConstructor
+                (objectPrototype())
+            |> JsClass.defineNamedClassMethod
+                (JsHeap.nameLiteral "segment")
+                (JsHeap.nameLiteral "Intl.Segmenter.prototype.segment")
+                segmenterSegment
+            |> JsClass.defineNamedClassMethod
+                (JsHeap.nameLiteral "resolvedOptions")
+                (JsHeap.nameLiteral "Intl.Segmenter.prototype.resolvedOptions")
+                segmenterResolvedOptions
+            |> JsClass.defineNamedStaticMethod
+                (JsHeap.nameLiteral "supportedLocalesOf")
+                (JsHeap.nameLiteral "Intl.Segmenter.supportedLocalesOf")
+                supportedLocalesOf
+
+        let segmentsProto =
+            JsObjectDef.createDefault<SegmentsBrand>()
+            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "containing") (JsHeap.nameLiteral "Segments.prototype.containing") segmentsContaining
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@1")
+                (JsHeap.functionValue segmentsIterator (JsHeap.nameLiteral "[Symbol.iterator]")) true false true
+            |> JsObjectDef.value
+
+        let segmentIteratorProto =
+            JsObjectDef.create<SegmentIteratorBrand>(ensureIteratorPrototype())
+            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "next") (JsHeap.nameLiteral "SegmentIterator.prototype.next") segmentIteratorNext
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "Segmenter String Iterator") false false true
+            |> JsObjectDef.value
+
+        let segmenterProtoVal = JsClass.prototypeValue (JsClass.classPrototype segmenterClass)
+        JsObjectDef.ofValue<SegmenterBrand> segmenterProtoVal
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "Intl.Segmenter") false false true
+        |> JsObjectDef.value
+        |> ignore
+        JsHeap.hiddenSet segmenterProtoVal 230L segmentsProto |> ignore
+        JsHeap.hiddenSet segmenterProtoVal 231L segmentIteratorProto |> ignore
+
         let intl =
             JsObjectDef.defineDefault<IntlBrand> [
                 JsObjectDef.data (JsHeap.nameLiteral "DateTimeFormat") (JsClass.classConstructor dateTimeFormatClass)
@@ -1370,6 +2414,8 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                 JsObjectDef.data (JsHeap.nameLiteral "RelativeTimeFormat") (JsClass.classConstructor relativeTimeFormatClass)
                 JsObjectDef.data (JsHeap.nameLiteral "Collator") (JsClass.classConstructor collatorClass)
                 JsObjectDef.data (JsHeap.nameLiteral "DurationFormat") (JsClass.classConstructor durationFormatClass)
+                JsObjectDef.data (JsHeap.nameLiteral "Locale") (JsClass.classConstructor localeClass)
+                JsObjectDef.data (JsHeap.nameLiteral "Segmenter") (JsClass.classConstructor segmenterClass)
                 JsObjectDef.namedMethod (JsHeap.nameLiteral "supportedValuesOf") (JsHeap.nameLiteral "Intl.supportedValuesOf") intlSupportedValuesOf
                 JsObjectDef.property (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "Intl") false false true
             ]

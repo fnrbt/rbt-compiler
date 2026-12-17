@@ -308,6 +308,8 @@ module private C =
     let testINZ (x: Reg) (imm: int) = CTest(false, W64, x, Imm(int64 imm))
     let testZ32 (x: Reg) (y: Reg) = CTest(true, W32, x, Rg y)
     let testNZ32 (x: Reg) (y: Reg) = CTest(false, W32, x, Rg y)
+    let testIZ32 (x: Reg) (imm: int) = CTest(true, W32, x, Imm(int64 imm))
+    let testINZ32 (x: Reg) (imm: int) = CTest(false, W32, x, Imm(int64 imm))
     let isZero (r: Reg) = CTest(true, W64, r, Rg r)
     let notZero (r: Reg) = CTest(false, W64, r, Rg r)
 
@@ -757,25 +759,23 @@ let private typedArrayIcByteOffset =
                   - Js.QuoteLang.TypedPtr.HiddenSlotICLayout.PrivateFieldEntries
                   - Js.QuoteLang.TypedPtr.HiddenSlotICLayout.TypedArrayEntries) * 24L)
 let private nameEntryStringBitsOffset = Js.Runtime.NameSymbols.StringBitsOffset
-/// Named IC payload layout. Own data-property reads use the four PolyIC entries:
+/// Named IC payload layout. All four PolyIC entries are self-contained:
 ///   [icSlot+0]  entry count
 ///   [icSlot+4]  state
-///   [icSlot+8]  entry0 shape ID
-///   [icSlot+16] entry0 byte offset within obj, or dyn-map pair index
-///   [icSlot+20] entry0 proto validity cell index (0 = own property,
-///               OwnDynMapEntry = own dyn-map bucket)
-///   [icSlot+24] entry1 shape ID
-/// Inherited-property caches remain conservative and use only entry0; the
-/// receiver prototype guard is stored at +24 while entry count is 1, and +28
-/// (the high word of entry1's shape ID, unused then) says what +16 caches:
-/// 0 the property's value, 1 its getter function (an accessor on a prototype).
+///   [icSlot+8]  entry0 (16B): [0:8]=ShapeId, [8:4]=ByteOffset, [12:4]=ProtoValidity
+///   [icSlot+24] entry1 (16B)
+///   [icSlot+40] entry2 (16B)
+///   [icSlot+56] entry3 (16B)
+/// For own-shape data, ShapeId is receiverShape32, ByteOffset is slot offset,
+/// ProtoValidity is 0. For inherited / negative missing / inherited accessor,
+/// ShapeId[0..31] is receiverShape32, ShapeId[32..63] is receiverProto32,
+/// ByteOffset is cachedVal32 (3 for undefined, or getter fn if InheritedAccessorFlag),
+/// and ProtoValidity is cellOffset ||| InheritedEntryFlag (||| InheritedAccessorFlag).
 let private icSlotEntryCountOffset = 0
 let private icSlotStateOffset = 4
 let private icSlotShapeIdOffset = 8
 let private icSlotByteOffsetOffset = 16
 let private icSlotProtoValidityOffset = 20
-let private icSlotReceiverProtoOffset = 24
-let private icSlotInheritedAccessorOffset = 28
 let private icSlotEntrySize = 16
 let private globalICVerifiedLexEpochOffset = 56 // entry3.ShapeId (unused by global ICs)
 let private globalLexicalEpochAddr : int64 =
@@ -788,8 +788,12 @@ let private bumpGlobalLexicalEpoch () =
 let private stringPrimitiveProtoICGuardId = Js.Runtime.Context.ICGuardSentinel.StringPrimitivePrototype
 let private arrayPrototypeICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.ArrayPrototype
 let private ownDynMapICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.OwnDynMapEntry
+let private computedOwnShapeICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.ComputedOwnShape
 let private ownAccessorICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.OwnAccessor
 let private functionPrototypeICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.FunctionPrototype
+let private inheritedEntryFlag = int32 Js.Runtime.Context.ICGuardSentinel.InheritedEntryFlag
+let private inheritedAccessorFlag = int32 Js.Runtime.Context.ICGuardSentinel.InheritedAccessorFlag
+let private inheritedCellMask = int32 Js.Runtime.Context.ICGuardSentinel.InheritedCellMask
 let mutable private wordPushGlobalThisAddr = 0L
 let mutable private wordLoadEnvSlotAddr = 0L
 let mutable private wordDropAddr = 0L
@@ -2728,24 +2732,81 @@ let private emitDynMapReadAccessorGuard
     accessorSlowPatches.Add(buf.Branch(C.notZero Reg.R11))
     buf.PatchHere(noFlagsPatch)
 
-/// The end of an inherited entry-0 hit, after its receiver-prototype and validity
-/// guards: the receiver (R8 abs, RDI value) must have no dynamic map (an own entry can
-/// appear there without a shape change), then the cached value is loaded into EAX. A
-/// data entry continues inline; a getter entry publishes the getter and the receiver as
-/// the slow path does and leaves EAX = 7 (the accessor sentinel) for the caller's
-/// accessor call. Returns (dynamic-map miss patch, accessor jump patch).
-let private emitInheritedEntryLoad (buf: B4Asm) =
-    buf.Load32(Reg.R11, Reg.R8, (int32 Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef))
-    let jneDynMapPatch = buf.Branch(C.notZero Reg.R11)
-    buf.Load32(Reg.R0, Reg.R9, (int32 icSlotByteOffsetOffset))
-    buf.Load32(Reg.R11, Reg.R9, (int32 icSlotInheritedAccessorOffset))
-    let jeDataPatch = buf.Branch(C.isZero Reg.R11)
+/// Self-contained 4-slot inherited/negative/accessor PolyIC hit after `entry`'s
+/// ShapeId[0..31] matched and `(ProtoValidity &&& InheritedEntryFlag) <> 0`.
+/// R2 holds `Entry[entry].ProtoValidity`; R0 (`symbol_idx`), R7 (`obj`), R8 (`objAbs`),
+/// and R9 (`icSlotAddr`) are preserved across all bailouts. On bailout, resumes search
+/// at `continueSearchPos entry` (reloading R2=EntryCount, R1=obj.shapeId) or branches
+/// to `icMissPatches` for entry 3.
+let private emitSelfContainedInheritedHit
+    (buf: B4Asm)
+    (entry: int)
+    (entryShapeOffset: int -> int32)
+    (entryByteOffset: int -> int32)
+    (continueSearchPos: int -> int option)
+    (icMissPatches: ResizeArray<Site>)
+    (inheritedAccessorJumpPatches: ResizeArray<Site>)
+    (emitDataTail: unit -> unit) =
+    let objDynMapRefDisp = int32 Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef
+    let dynMapTag = int32 Js.QuoteLang.TypedPtr.Offsets.DynMapTag
+    let dynMapLiveCountSmiDisp = int32 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsDynMapHeader>("Reserved0"))
+    let entryMissPatches = ResizeArray<Site>()
+
+    // 1. Verify receiver [[Prototype]] against ShapeId[32..63] (`entry + 4`).
+    buf.Load32(Reg.R11, Reg.R9, (entryShapeOffset entry + 4))
+    entryMissPatches.Add(buf.Branch(C.isZero Reg.R11))
+    buf.Load32(Reg.R1, Reg.R8, 8)
+    entryMissPatches.Add(buf.Branch(C.isZero Reg.R1))
+    buf.AddR(Reg.R1, heapBase)
+    buf.Load32(Reg.R1, Reg.R1, 4)
+    entryMissPatches.Add(buf.Branch(C.cmpR32 Ne Reg.R1 Reg.R11))
+
+    // 2. Empty-DynMap Witness: ObjDynMapRef == 0 OR (DynMapTag && Reserved0 == 1 (Smi 0)).
+    buf.Load32(Reg.R11, Reg.R8, objDynMapRefDisp)
+    let jeNoDynMapPatch = buf.Branch(C.isZero Reg.R11)
+    buf.Mov(Reg.R10, Reg.R11)
+    buf.And(Reg.R10, 7)
+    entryMissPatches.Add(buf.Branch(C.notZero Reg.R10))
+    buf.AddR(Reg.R11, heapBase)
+    buf.Load32(Reg.R10, Reg.R11, 0)
+    buf.And(Reg.R10, 0xFF)
+    entryMissPatches.Add(buf.Branch(C.cmpI Ne Reg.R10 dynMapTag))
+    buf.Load32(Reg.R10, Reg.R11, dynMapLiveCountSmiDisp)
+    entryMissPatches.Add(buf.Branch(C.cmpI Ne Reg.R10 1))
+    buf.PatchHere(jeNoDynMapPatch)
+
+    // 3. Validity cell check: validityCellBase[guard & InheritedCellMask] != 0.
+    buf.Mov(Reg.R1, Reg.R2)
+    buf.And32(Reg.R1, inheritedCellMask)
+    entryMissPatches.Add(buf.Branch(C.isZero Reg.R1))
+    buf.Load(Reg.R11, heapBase, validityCellBaseDisp)
+    buf.LoadX(W32, false, Reg.R11, Reg.R11, Reg.R1, 1, 0)
+    entryMissPatches.Add(buf.Branch(C.isZero Reg.R11))
+
+    // 4. Accessor vs data value / negative missing (3).
+    let jeDataPatch = buf.Branch(C.testIZ32 Reg.R2 inheritedAccessorFlag)
+    buf.Store(heapBase, currentNameSymbolDisp, Reg.R0)
+    buf.Load32(Reg.R0, Reg.R9, (entryByteOffset entry))
     buf.Store(heapBase, accessorGetterFnDisp, Reg.R0)
     buf.Store(heapBase, accessorThisObjDisp, Reg.R7)
     buf.MovImm32(Reg.R0, 7u)
-    let jmpAccessorPatch = buf.Jump()
+    inheritedAccessorJumpPatches.Add(buf.Jump())
+
     buf.PatchHere(jeDataPatch)
-    jneDynMapPatch, jmpAccessorPatch
+    buf.Load32(Reg.R0, Reg.R9, (entryByteOffset entry))
+    emitDataTail ()
+
+    match continueSearchPos entry with
+    | Some targetPos ->
+        let resumeSearchPos = buf.Position
+        for patch in entryMissPatches do
+            buf.PatchTo(patch, resumeSearchPos)
+        buf.Load32(Reg.R2, Reg.R9, (int32 icSlotEntryCountOffset))
+        buf.Load32(Reg.R1, Reg.R8, 4)
+        buf.JumpTo(targetPos)
+    | None ->
+        for patch in entryMissPatches do
+            icMissPatches.Add patch
 
 /// An own-accessor entry hit (ProtoValidity = OwnAccessor): the receiver (R8 abs, RDI
 /// value) matched the entry's shape, whose slot at ByteOffset holds the getter. It is
@@ -2796,29 +2857,6 @@ let private emitInvalidateShapeValidityCell (buf: B4Asm) =
 /// which performs the property lookup AND updates the IC slot for next time.
 /// The propHash needed by ic_slow_get is pre-baked into the IC slot's metadata
 /// tail by allocNamedReadICSlot.
-/// Emit polymorphic inherited/negative receiver shape check when EntryCount == 1
-/// and Entry0.ShapeId missed. Uses extra shape IDs packed at +40, +44, +56, +60
-/// (with extraCount at +32) when Entry0 is an inherited/negative validity-cell entry.
-let private emitInheritedExtraShapeCheck (buf: B4Asm) (icMissPatches: ResizeArray<Site>) (inheritedHitPatches: ResizeArray<Site>) =
-    buf.Load32(Reg.R10, Reg.R9, 32)
-    icMissPatches.Add(buf.Branch(C.isZero Reg.R10))
-    buf.Load32(Reg.R2, Reg.R9, (int32 icSlotProtoValidityOffset))
-    icMissPatches.Add(buf.Branch(C.isZero Reg.R2))
-    icMissPatches.Add(buf.Branch(C.cmpI Eq Reg.R2 (int32 ownDynMapICGuardId)))
-    icMissPatches.Add(buf.Branch(C.cmpI Eq Reg.R2 (int32 ownAccessorICGuardId)))
-    buf.Load32(Reg.R11, Reg.R9, 40)
-    inheritedHitPatches.Add(buf.Branch(C.cmpR32 Eq Reg.R1 Reg.R11))
-    icMissPatches.Add(buf.Branch(C.cmpI Le Reg.R10 1))
-    buf.Load32(Reg.R11, Reg.R9, 44)
-    inheritedHitPatches.Add(buf.Branch(C.cmpR32 Eq Reg.R1 Reg.R11))
-    icMissPatches.Add(buf.Branch(C.cmpI Le Reg.R10 2))
-    buf.Load32(Reg.R11, Reg.R9, 56)
-    inheritedHitPatches.Add(buf.Branch(C.cmpR32 Eq Reg.R1 Reg.R11))
-    icMissPatches.Add(buf.Branch(C.cmpI Le Reg.R10 3))
-    buf.Load32(Reg.R11, Reg.R9, 60)
-    inheritedHitPatches.Add(buf.Branch(C.cmpR32 Eq Reg.R1 Reg.R11))
-    icMissPatches.Add(buf.Jump())
-
 let private compileNamedReadICWord (jit: JitCompiler) =
     let buf = B4Asm.Word(true)
     let typeErrorThrowAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
@@ -2946,11 +2984,11 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     // helper; neither shape hits nor trap results may enter this IC.
     let jeProxySemanticReadPatch = buf.Branch(C.cmpI Eq Reg.R1 (int Js.Object.Shape.registry.ProxyShape.Id))
 
-    // --- Polymorphic own-data IC search. Entry0 may also hold the conservative
-    // inherited-property cache; entries 1-3 are own-data only.
+    // --- Polymorphic IC search across all 4 self-contained entries.
     let icMissPatches = ResizeArray<Site>()
     let icAccessorSlowPatches = ResizeArray<Site>()
     let ownAccessorJumpPatches = ResizeArray<Site>()
+    let inheritedAccessorJumpPatches = ResizeArray<Site>()
     let entryShapeOffset entry = int32 icSlotShapeIdOffset + entry * icSlotEntrySize
     let entryByteOffset entry = int32 icSlotByteOffsetOffset + entry * icSlotEntrySize
     let entryProtoOffset entry = int32 icSlotProtoValidityOffset + entry * icSlotEntrySize
@@ -2964,7 +3002,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     let jeEntry0DynMapShapeMissPatch = buf.Branch(C.cmpI Eq Reg.R11 ownDynMapICGuardId)
 
     let entry1SearchPos = buf.Position
-    let jleEntry1InheritedExtraPatch = buf.Branch(C.cmpI Le Reg.R2 1)
+    icMissPatches.Add(buf.Branch(C.cmpI Le Reg.R2 1))
     buf.Load32(Reg.R11, Reg.R9, (entryShapeOffset 1))
     let jeEntry1Patch = buf.Branch(C.cmpR32 Eq Reg.R1 Reg.R11)
     buf.Load32(Reg.R11, Reg.R9, (entryProtoOffset 1))
@@ -3114,79 +3152,55 @@ let private compileNamedReadICWord (jit: JitCompiler) =
             for patch in dynMissPatches do
                 icMissPatches.Add patch
 
-    let emitEntryHit entry inheritedForEntry0 =
+    let emitEntryHit entry =
         buf.Load32(Reg.R2, Reg.R9, (entryProtoOffset entry))
         let jeOwnShapePatch = buf.Branch(C.isZero Reg.R2)
         let jeDynMapPatch = buf.Branch(C.cmpI Eq Reg.R2 ownDynMapICGuardId)
+        icMissPatches.Add(buf.Branch(C.cmpI Eq Reg.R2 computedOwnShapeICGuardId))
         // An own accessor: call the getter the shape slot holds.
         let jneNotOwnAccessorPatch = buf.Branch(C.cmpI Ne Reg.R2 ownAccessorICGuardId)
         buf.Store(heapBase, currentNameSymbolDisp, Reg.R0)
         ownAccessorJumpPatches.Add(emitOwnAccessorEntryLoad buf (entryByteOffset entry) icMissPatches)
         buf.PatchHere(jneNotOwnAccessorPatch)
-        if inheritedForEntry0 then
-            let inheritedPatch = buf.Jump()
-            let ownShapePos = buf.Position
-            buf.PatchTo(jeOwnShapePatch, ownShapePos)
-            emitOwnShapeEntryHit entry
-            let dynMapPos = buf.Position
-            buf.PatchTo(jeDynMapPatch, dynMapPos)
-            patchDynMapShapeMiss entry dynMapPos
-            emitOwnDynMapEntryHit entry
-            Some inheritedPatch
-        else
-            icMissPatches.Add(buf.Jump())
-            let ownShapePos = buf.Position
-            buf.PatchTo(jeOwnShapePatch, ownShapePos)
-            emitOwnShapeEntryHit entry
-            let dynMapPos = buf.Position
-            buf.PatchTo(jeDynMapPatch, dynMapPos)
-            patchDynMapShapeMiss entry dynMapPos
-            emitOwnDynMapEntryHit entry
-            None
+        let jInheritedPatch = buf.Branch(C.testINZ32 Reg.R2 inheritedEntryFlag)
+        icMissPatches.Add(buf.Jump())
+        let ownShapePos = buf.Position
+        buf.PatchTo(jeOwnShapePatch, ownShapePos)
+        emitOwnShapeEntryHit entry
+        let dynMapPos = buf.Position
+        buf.PatchTo(jeDynMapPatch, dynMapPos)
+        patchDynMapShapeMiss entry dynMapPos
+        emitOwnDynMapEntryHit entry
+        let inheritedPos = buf.Position
+        buf.PatchTo(jInheritedPatch, inheritedPos)
+        emitSelfContainedInheritedHit
+            buf
+            entry
+            entryShapeOffset
+            entryByteOffset
+            dynMapContinueSearchPos
+            icMissPatches
+            inheritedAccessorJumpPatches
+            (fun () ->
+                buf.Store(evalSp, 0, Reg.R0)
+                buf.Add(evalSp, 8)
+                buf.Return())
 
     let entry0Pos = buf.Position
     buf.PatchTo(jeEntry0Patch, entry0Pos)
-    let entry0InheritedPatch =
-        match emitEntryHit 0 true with
-        | Some patch -> patch
-        | None -> failwith "entry0 IC hit must expose inherited patch"
+    emitEntryHit 0
 
     let entry1Pos = buf.Position
     buf.PatchTo(jeEntry1Patch, entry1Pos)
-    emitEntryHit 1 false |> ignore
+    emitEntryHit 1
 
     let entry2Pos = buf.Position
     buf.PatchTo(jeEntry2Patch, entry2Pos)
-    emitEntryHit 2 false |> ignore
+    emitEntryHit 2
 
     let entry3Pos = buf.Position
     buf.PatchTo(jeEntry3Patch, entry3Pos)
-    emitEntryHit 3 false |> ignore
-
-    let inheritedExtraCheckPos = buf.Position
-    buf.PatchTo(jleEntry1InheritedExtraPatch, inheritedExtraCheckPos)
-    let inheritedHitPatches = ResizeArray<Site>()
-    emitInheritedExtraShapeCheck buf icMissPatches inheritedHitPatches
-
-    // --- Inherited-property path: check validity cell at base+RDX.  If
-    // the cell is non-zero, the cached value at slot+16 is still good. ---
-    let inheritedPos = buf.Position
-    buf.PatchTo(entry0InheritedPatch, inheritedPos)
-    buf.PatchAllTo(inheritedHitPatches, inheritedPos)
-    buf.Store(heapBase, currentNameSymbolDisp, Reg.R0)
-    buf.Load32(Reg.R11, Reg.R9, (int32 icSlotReceiverProtoOffset))
-    let jeMissingProtoGuardPatch = buf.Branch(C.isZero Reg.R11)
-    buf.Load32(Reg.R1, Reg.R8, 8)
-    buf.AddR(Reg.R1, heapBase)
-    buf.Load32(Reg.R1, Reg.R1, 4)
-    let jneProtoGuardPatch = buf.Branch(C.cmpR32 Ne Reg.R1 Reg.R11)
-    buf.Load(Reg.R11, heapBase, validityCellBaseDisp)
-    buf.LoadX(W32, false, Reg.R11, Reg.R11, Reg.R2, 1, 0)      // R11 = validityCellBase[RDX]
-    let jeInvalidCellPatch = buf.Branch(C.isZero Reg.R11)
-    let jneInheritedDynMapPatch, jmpInheritedAccessorPatch = emitInheritedEntryLoad buf
-    buf.Store(evalSp, 0, Reg.R0)
-    buf.Add(evalSp, 8)
-    buf.Return()
+    emitEntryHit 3
 
     // --- Non-object slow path: primitives/arrays use the canonical name-aware
     // heap accessor. Function receivers have their own direct helper below;
@@ -3251,10 +3265,6 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     let ownDynProbePos = buf.Position
     for patch in icMissPatches do
         buf.PatchTo(patch, ownDynProbePos)
-    buf.PatchTo(jeMissingProtoGuardPatch, ownDynProbePos)
-    buf.PatchTo(jneProtoGuardPatch, ownDynProbePos)
-    buf.PatchTo(jeInvalidCellPatch, ownDynProbePos)
-    buf.PatchTo(jneInheritedDynMapPatch, ownDynProbePos)
 
     let ownDynProbeMissPatches = ResizeArray<Site>()
     buf.Load32(Reg.R11, Reg.R8, objDynMapRefDisp)
@@ -3332,7 +3342,8 @@ let private compileNamedReadICWord (jit: JitCompiler) =
 
     let afterSlowLookupPos = buf.Position
     buf.PatchTo(namedSlowDoneJump, afterSlowLookupPos)
-    buf.PatchTo(jmpInheritedAccessorPatch, afterSlowLookupPos)
+    for patch in inheritedAccessorJumpPatches do
+        buf.PatchTo(patch, afterSlowLookupPos)
     for patch in ownAccessorJumpPatches do
         buf.PatchTo(patch, afterSlowLookupPos)
     buf.PatchTo(functionSlowDoneJump, afterSlowLookupPos)
@@ -3456,11 +3467,11 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Load32(Reg.R1, Reg.R8, 4)
     let jeProxySemanticMethodReadPatch = buf.Branch(C.cmpI Eq Reg.R1 (int Js.Object.Shape.registry.ProxyShape.Id))
 
-    // --- Polymorphic own-data IC search. Entry0 may also be the conservative
-    // inherited-property cache; entries 1-3 are own-data only.
+    // --- Polymorphic IC search across all 4 self-contained entries.
     let icMissPatches = ResizeArray<Site>()
     let icAccessorSlowPatches = ResizeArray<Site>()
     let ownAccessorJumpPatches = ResizeArray<Site>()
+    let inheritedAccessorJumpPatches = ResizeArray<Site>()
     let entryShapeOffset entry = int32 icSlotShapeIdOffset + entry * icSlotEntrySize
     let entryByteOffset entry = int32 icSlotByteOffsetOffset + entry * icSlotEntrySize
     let entryProtoOffset entry = int32 icSlotProtoValidityOffset + entry * icSlotEntrySize
@@ -3474,7 +3485,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     let jeEntry0DynMapShapeMissPatch = buf.Branch(C.cmpI Eq Reg.R11 ownDynMapICGuardId)
 
     let entry1SearchPos = buf.Position
-    let jleEntry1InheritedExtraPatch = buf.Branch(C.cmpI Le Reg.R2 1)
+    icMissPatches.Add(buf.Branch(C.cmpI Le Reg.R2 1))
     buf.Load32(Reg.R11, Reg.R9, (entryShapeOffset 1))
     let jeEntry1Patch = buf.Branch(C.cmpR32 Eq Reg.R1 Reg.R11)
     buf.Load32(Reg.R11, Reg.R9, (entryProtoOffset 1))
@@ -3614,76 +3625,52 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
             for patch in dynMissPatches do
                 icMissPatches.Add patch
 
-    let emitEntryHit entry inheritedForEntry0 =
+    let emitEntryHit entry =
         buf.Load32(Reg.R2, Reg.R9, (entryProtoOffset entry))
         let jeOwnShapePatch = buf.Branch(C.isZero Reg.R2)
         let jeDynMapPatch = buf.Branch(C.cmpI Eq Reg.R2 ownDynMapICGuardId)
+        icMissPatches.Add(buf.Branch(C.cmpI Eq Reg.R2 computedOwnShapeICGuardId))
         // An own accessor: call the getter the shape slot holds.
         let jneNotOwnAccessorPatch = buf.Branch(C.cmpI Ne Reg.R2 ownAccessorICGuardId)
         buf.Store(heapBase, currentNameSymbolDisp, Reg.R0)
         ownAccessorJumpPatches.Add(emitOwnAccessorEntryLoad buf (entryByteOffset entry) icMissPatches)
         buf.PatchHere(jneNotOwnAccessorPatch)
-        if inheritedForEntry0 then
-            let inheritedPatch = buf.Jump()
-            let ownShapePos = buf.Position
-            buf.PatchTo(jeOwnShapePatch, ownShapePos)
-            emitOwnShapeEntryHit entry
-            let dynMapPos = buf.Position
-            buf.PatchTo(jeDynMapPatch, dynMapPos)
-            patchDynMapShapeMiss entry dynMapPos
-            emitOwnDynMapEntryHit entry
-            Some inheritedPatch
-        else
-            icMissPatches.Add(buf.Jump())
-            let ownShapePos = buf.Position
-            buf.PatchTo(jeOwnShapePatch, ownShapePos)
-            emitOwnShapeEntryHit entry
-            let dynMapPos = buf.Position
-            buf.PatchTo(jeDynMapPatch, dynMapPos)
-            patchDynMapShapeMiss entry dynMapPos
-            emitOwnDynMapEntryHit entry
-            None
+        let jInheritedPatch = buf.Branch(C.testINZ32 Reg.R2 inheritedEntryFlag)
+        icMissPatches.Add(buf.Jump())
+        let ownShapePos = buf.Position
+        buf.PatchTo(jeOwnShapePatch, ownShapePos)
+        emitOwnShapeEntryHit entry
+        let dynMapPos = buf.Position
+        buf.PatchTo(jeDynMapPatch, dynMapPos)
+        patchDynMapShapeMiss entry dynMapPos
+        emitOwnDynMapEntryHit entry
+        let inheritedPos = buf.Position
+        buf.PatchTo(jInheritedPatch, inheritedPos)
+        emitSelfContainedInheritedHit
+            buf
+            entry
+            entryShapeOffset
+            entryByteOffset
+            dynMapContinueSearchPos
+            icMissPatches
+            inheritedAccessorJumpPatches
+            emitResultWithReceiver
 
     let entry0Pos = buf.Position
     buf.PatchTo(jeEntry0Patch, entry0Pos)
-    let entry0InheritedPatch =
-        match emitEntryHit 0 true with
-        | Some patch -> patch
-        | None -> failwith "entry0 method IC hit must expose inherited patch"
+    emitEntryHit 0
 
     let entry1Pos = buf.Position
     buf.PatchTo(jeEntry1Patch, entry1Pos)
-    emitEntryHit 1 false |> ignore
+    emitEntryHit 1
 
     let entry2Pos = buf.Position
     buf.PatchTo(jeEntry2Patch, entry2Pos)
-    emitEntryHit 2 false |> ignore
+    emitEntryHit 2
 
     let entry3Pos = buf.Position
     buf.PatchTo(jeEntry3Patch, entry3Pos)
-    emitEntryHit 3 false |> ignore
-
-    let inheritedExtraCheckPos = buf.Position
-    buf.PatchTo(jleEntry1InheritedExtraPatch, inheritedExtraCheckPos)
-    let inheritedHitPatches = ResizeArray<Site>()
-    emitInheritedExtraShapeCheck buf icMissPatches inheritedHitPatches
-
-    // --- Inherited-property hit via validity cell. ---
-    let inheritedPos = buf.Position
-    buf.PatchTo(entry0InheritedPatch, inheritedPos)
-    buf.PatchAllTo(inheritedHitPatches, inheritedPos)
-    buf.Store(heapBase, currentNameSymbolDisp, Reg.R0)
-    buf.Load32(Reg.R11, Reg.R9, (int32 icSlotReceiverProtoOffset))
-    let jeMissingProtoGuardPatch = buf.Branch(C.isZero Reg.R11)
-    buf.Load32(Reg.R1, Reg.R8, 8)
-    buf.AddR(Reg.R1, heapBase)
-    buf.Load32(Reg.R1, Reg.R1, 4)
-    let jneProtoGuardPatch = buf.Branch(C.cmpR32 Ne Reg.R1 Reg.R11)
-    buf.Load(Reg.R11, heapBase, validityCellBaseDisp)
-    buf.LoadX(W32, false, Reg.R11, Reg.R11, Reg.R2, 1, 0)
-    let jeInvalidCellPatch = buf.Branch(C.isZero Reg.R11)
-    let jneInheritedDynMapPatch, jmpInheritedAccessorPatch = emitInheritedEntryLoad buf
-    emitResultWithReceiver ()
+    emitEntryHit 3
 
     // --- Non-object slow path: primitives/arrays use the canonical name-aware
     // heap accessor. Function receivers have their own direct helper below;
@@ -3749,10 +3736,6 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     let ownDynProbePos = buf.Position
     for patch in icMissPatches do
         buf.PatchTo(patch, ownDynProbePos)
-    buf.PatchTo(jeMissingProtoGuardPatch, ownDynProbePos)
-    buf.PatchTo(jneProtoGuardPatch, ownDynProbePos)
-    buf.PatchTo(jeInvalidCellPatch, ownDynProbePos)
-    buf.PatchTo(jneInheritedDynMapPatch, ownDynProbePos)
 
     let ownDynProbeMissPatches = ResizeArray<Site>()
     buf.Load32(Reg.R11, Reg.R8, objDynMapRefDisp)
@@ -3823,7 +3806,8 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
 
     let afterSlowLookupPos = buf.Position
     buf.PatchTo(namedSlowDoneJump, afterSlowLookupPos)
-    buf.PatchTo(jmpInheritedAccessorPatch, afterSlowLookupPos)
+    for patch in inheritedAccessorJumpPatches do
+        buf.PatchTo(patch, afterSlowLookupPos)
     for patch in ownAccessorJumpPatches do
         buf.PatchTo(patch, afterSlowLookupPos)
     buf.PatchTo(functionSlowDoneJump, afterSlowLookupPos)
@@ -5079,9 +5063,10 @@ let private compilePropertyReadWordCore (jit: JitCompiler) (depth: int) =
     routePotentialElementString buf genericGetPatches
     // A Proxy cannot use the computed own-data cache. Route it through the
     // value-key semantic helper, which resolves the current handler per read.
-    buf.Mov(Reg.R8, Reg.R7)
-    buf.And(Reg.R8, 7)
-    genericGetPatches.Add(buf.Branch(C.notZero Reg.R8))
+    genericGetPatches.Add(buf.Branch(C.isZero Reg.R7))
+    buf.Mov(Reg.R0, Reg.R7)
+    buf.And(Reg.R0, 7)
+    genericGetPatches.Add(buf.Branch(C.notZero Reg.R0))
     buf.Mov(Reg.R8, Reg.R7)
     buf.AddR(Reg.R8, heapBase)
     let computedReceiverFwdPos = buf.Position
@@ -5092,9 +5077,46 @@ let private compilePropertyReadWordCore (jit: JitCompiler) (depth: int) =
     buf.AddR(Reg.R8, heapBase)
     buf.JumpTo(computedReceiverFwdPos)
     buf.PatchHere(jneComputedReceiverLivePatch)
-    buf.Load32(Reg.R8, Reg.R8, 4)
-    genericGetPatches.Add(buf.Branch(C.cmpI Eq Reg.R8 (int Js.Object.Shape.registry.ProxyShape.Id)))
 
+    let computedBuiltinPatches = System.Collections.Generic.List<Site>()
+    computedBuiltinPatches.Add(buf.Branch(C.cmpI Ne Reg.R1 2))
+    buf.Load32(Reg.R1, Reg.R8, 4)
+    genericGetPatches.Add(buf.Branch(C.cmpI Eq Reg.R1 (int Js.Object.Shape.registry.ProxyShape.Id)))
+
+    // Inline ComputedOwnShape IC fast path: Entry0..3 match (ProtoValidity == ComputedOwnShape,
+    // ShapeId_lo32 == objShapeId, ShapeId_hi32 == keyStr). Preserves R7, R6, R2 on miss.
+    buf.Mov32(Reg.R9, Reg.R6)
+    buf.Shl(Reg.R9, 32)
+    buf.OrR(Reg.R9, Reg.R1)
+    buf.Load32(Reg.R10, Reg.R2, int32 icSlotEntryCountOffset)
+    computedBuiltinPatches.Add(buf.Branch(C.cmpI Le Reg.R10 0))
+    computedBuiltinPatches.Add(buf.Branch(C.cmpI Gt Reg.R10 4))
+    let computedShapeReadHitPatches = System.Collections.Generic.List<Site>()
+    for entry = 0 to 3 do
+        if entry > 0 then
+            computedBuiltinPatches.Add(buf.Branch(C.cmpI Le Reg.R10 entry))
+        buf.Load32(Reg.R11, Reg.R2, int32 icSlotProtoValidityOffset + entry * icSlotEntrySize)
+        let jneProto = buf.Branch(C.cmpI Ne Reg.R11 computedOwnShapeICGuardId)
+        buf.Load(Reg.R11, Reg.R2, int32 icSlotShapeIdOffset + entry * icSlotEntrySize)
+        let jneKeyShape = buf.Branch(C.cmpR Ne Reg.R11 Reg.R9)
+        buf.Load32(Reg.R11, Reg.R2, int32 icSlotByteOffsetOffset + entry * icSlotEntrySize)
+        computedShapeReadHitPatches.Add(buf.Jump())
+        buf.PatchHere(jneProto)
+        buf.PatchHere(jneKeyShape)
+    computedBuiltinPatches.Add(buf.Jump())
+
+    let computedShapeReadHitPos = buf.Position
+    buf.PatchAllTo(computedShapeReadHitPatches, computedShapeReadHitPos)
+    buf.Load32(Reg.R10, Reg.R8, 8)
+    computedBuiltinPatches.Add(buf.Branch(C.isZero Reg.R10))
+    buf.AddR(Reg.R10, heapBase)
+    buf.Sub(Reg.R11, 4)
+    buf.LoadX(W32, false, Reg.R0, Reg.R10, Reg.R11, 1, 0)
+    computedBuiltinPatches.Add(buf.Branch(C.cmpI Eq Reg.R0 7))
+    let computedShapeReadDonePatch = buf.Jump()
+
+    let computedBuiltinCallPos = buf.Position
+    buf.PatchAllTo(computedBuiltinPatches, computedBuiltinCallPos)
     buf.Store(heapBase, allocPtrDisp, allocPtr)
     emitRootedRawBuiltinCall buf 16 3 "computed_string_dynmap_get_ic"
     buf.Load(allocPtr, heapBase, allocPtrDisp)
@@ -5112,6 +5134,7 @@ let private compilePropertyReadWordCore (jit: JitCompiler) (depth: int) =
 
     let getDonePos = buf.Position
     buf.PatchTo(namedGetDonePatch, getDonePos)
+    buf.PatchTo(computedShapeReadDonePatch, getDonePos)
     if depth = 0 then
         buf.Store(evalSp, 0, Reg.R0)
     buf.Add(evalSp, 8)
@@ -5387,27 +5410,71 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     // instead of churning a new shape. obj_set_prop reads+resets it at entry.
     // RAX/RCX are scratch here (baseline_named_set re-reads its args from R13).
     if computedStringIC then
-        // Fast path: the per-site slot caches one own dynamic-map data bucket.
-        // Validate the current runtime key against the cached bucket before
-        // storing, since computed writes are not tied to one source name.
+        // Fast path: the per-site polymorphic IC caches ComputedOwnShape and OwnDynMapEntry slots.
         buf.AdjustSp(-16)
         buf.Store(Reg.SP, 0, Reg.R9)
-        // Skip guaranteed-miss ic_try_set_own_dynmap_key when ordinary object has ObjDynMapRef == 0.
+        let dynWriteNotOrdinaryPatches = System.Collections.Generic.List<Site>()
+        let dynWriteComputedMissPatches = System.Collections.Generic.List<Site>()
         buf.Mov(Reg.R0, Reg.R7)
         buf.And(Reg.R0, 7)
-        let jnzDynObj = buf.Branch(C.notZero Reg.R0)
-        let jzDynObj = buf.Branch(C.isZero Reg.R7)
+        dynWriteNotOrdinaryPatches.Add(buf.Branch(C.notZero Reg.R0))
+        dynWriteNotOrdinaryPatches.Add(buf.Branch(C.isZero Reg.R7))
         buf.Mov(Reg.R8, Reg.R7)
         buf.AddR(Reg.R8, heapBase)
+        let computedWriteFwdPos = buf.Position
         buf.Load32(Reg.R0, Reg.R8, 0)
         buf.And(Reg.R0, 0xFF)
-        let jneDynObj = buf.Branch(C.cmpI Ne Reg.R0 2)
+        let jneComputedWriteLivePatch = buf.Branch(C.cmpI Ne Reg.R0 7)
+        buf.Load32(Reg.R8, Reg.R8, 4)
+        buf.AddR(Reg.R8, heapBase)
+        buf.JumpTo(computedWriteFwdPos)
+        buf.PatchHere(jneComputedWriteLivePatch)
+        dynWriteNotOrdinaryPatches.Add(buf.Branch(C.cmpI Ne Reg.R0 2))
+        buf.Load32(Reg.R1, Reg.R8, 4)
+        dynWriteNotOrdinaryPatches.Add(buf.Branch(C.cmpI Eq Reg.R1 (int Js.Object.Shape.registry.ProxyShape.Id)))
+
+        // Inline ComputedOwnShape IC fast path: match (ProtoValidity == ComputedOwnShape,
+        // ShapeId_lo32 == shapeId, ShapeId_hi32 == keyStr).
+        buf.Mov32(Reg.R10, Reg.R6)
+        buf.Shl(Reg.R10, 32)
+        buf.OrR(Reg.R10, Reg.R1)
+        buf.Load32(Reg.R0, Reg.R9, int32 icSlotEntryCountOffset)
+        dynWriteComputedMissPatches.Add(buf.Branch(C.cmpI Le Reg.R0 0))
+        dynWriteComputedMissPatches.Add(buf.Branch(C.cmpI Gt Reg.R0 4))
+        let computedShapeWriteHitPatches = System.Collections.Generic.List<Site>()
+        for entry = 0 to 3 do
+            if entry > 0 then
+                dynWriteComputedMissPatches.Add(buf.Branch(C.cmpI Le Reg.R0 entry))
+            buf.Load32(Reg.R11, Reg.R9, int32 icSlotProtoValidityOffset + entry * icSlotEntrySize)
+            let jneProto = buf.Branch(C.cmpI Ne Reg.R11 computedOwnShapeICGuardId)
+            buf.Load(Reg.R11, Reg.R9, int32 icSlotShapeIdOffset + entry * icSlotEntrySize)
+            let jneKeyShape = buf.Branch(C.cmpR Ne Reg.R11 Reg.R10)
+            buf.Load32(Reg.R11, Reg.R9, int32 icSlotByteOffsetOffset + entry * icSlotEntrySize)
+            computedShapeWriteHitPatches.Add(buf.Jump())
+            buf.PatchHere(jneProto)
+            buf.PatchHere(jneKeyShape)
+        dynWriteComputedMissPatches.Add(buf.Jump())
+
+        let computedShapeWriteHitPos = buf.Position
+        buf.PatchAllTo(computedShapeWriteHitPatches, computedShapeWriteHitPos)
+        buf.Load32(Reg.R0, Reg.R8, 8)
+        dynWriteComputedMissPatches.Add(buf.Branch(C.isZero Reg.R0))
+        buf.AddR(Reg.R0, heapBase)
+        buf.Sub(Reg.R11, 4)
+        buf.AddR(Reg.R0, Reg.R11)
+        buf.Load32(Reg.R11, Reg.R0, 0)
+        dynWriteComputedMissPatches.Add(buf.Branch(C.cmpI Eq Reg.R11 7))
+        buf.Store32(Reg.R0, 0, Reg.R2)
+        Js.IR.HeapCodegen.Barrier.emit buf.Asm Reg.R0 Reg.R2 Reg.R11
+        emitInvalidateShapeValidityCell buf
+        buf.AdjustSp(16)
+        emitWriteSlowReturnFromValSlot ()
+
+        let computedShapeWriteMissPos = buf.Position
+        buf.PatchAllTo(dynWriteComputedMissPatches, computedShapeWriteMissPos)
+        // Skip guaranteed-miss ic_try_set_own_dynmap_key when ordinary object has ObjDynMapRef == 0.
         buf.Load32(Reg.R0, Reg.R8, (int Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef))
         let dynWriteZeroSkipPatch = buf.Branch(C.isZero Reg.R0)
-        let checkDynObjDone = buf.Position
-        buf.PatchTo(jnzDynObj, checkDynObjDone)
-        buf.PatchTo(jzDynObj, checkDynObjDone)
-        buf.PatchTo(jneDynObj, checkDynObjDone)
         buf.Mov(Reg.R1, Reg.R2)           // arg3 = value
         buf.Mov(Reg.R2, Reg.R9)            // arg2 = ic slot
         buf.Store(heapBase, allocPtrDisp, allocPtr)
@@ -5418,6 +5485,7 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
         emitWriteSlowReturnFromValSlot ()
 
         let dynWriteICMissPos = buf.Position
+        buf.PatchAllTo(dynWriteNotOrdinaryPatches, dynWriteICMissPos)
         buf.PatchTo(dynWriteZeroSkipPatch, dynWriteICMissPos)
         buf.PatchTo(jeDynWriteICMissPatch, dynWriteICMissPos)
         buf.Load(Reg.R9, Reg.SP, 0)

@@ -49,9 +49,6 @@ type Token =
     | TTemplateNoSub of string * string   // `hello`   -> cooked, raw
     // Regex literal
     | TRegex of string * string  // /pattern/flags
-    // Only the replay lexer produces this token, at a validated function-body
-    // boundary. It has no spelling and is never parsed as a JS expression.
-    | TDeferredBody of usesArguments:bool * canDivide:bool
     // End of file
     | TEof
 
@@ -67,6 +64,13 @@ type TokenInfo = {
     EndOffset: int
 }
 
+[<Struct>]
+type IdentCacheEntry = {
+    mutable Hash: int
+    mutable Name: string
+    mutable Tok: Token
+}
+
 /// Lexer state
 type LexerState = {
     Input: string
@@ -77,11 +81,13 @@ type LexerState = {
     /// Stack of template brace depths. When non-empty, we're inside template interpolations.
     /// Each entry tracks the brace nesting depth for that template level.
     TemplateBraceDepth: System.Collections.Generic.Stack<int>
+    mutable IdentCache: IdentCacheEntry[]
 }
 
 let private createRange input start finish =
     { Input = input; Limit = finish; Pos = start; Line = 1; Column = 1
-      TemplateBraceDepth = System.Collections.Generic.Stack<int>() }
+      TemplateBraceDepth = System.Collections.Generic.Stack<int>()
+      IdentCache = null }
 
 /// Create lexer state
 let create (input: string) = createRange input 0 input.Length
@@ -113,34 +119,66 @@ let private advance state =
 
 /// Skip whitespace and comments
 let private skipWhitespace state =
+    let input = state.Input
+    let limit = state.Limit
+    let mutable p = state.Pos
+    let mutable line = state.Line
+    let mutable col = state.Column
     let mutable cont = true
-    while cont && not (atEnd state) do
-        match peek state with
-        | ' ' | '\t' | '\r' | '\n' | '\011' | '\012' ->
-            advance state |> ignore
-        | '\u2028' | '\u2029' ->
-            // LINE SEPARATOR / PARAGRAPH SEPARATOR: line terminators.
-            advance state |> ignore
-            state.Line <- state.Line + 1
-            state.Column <- 1
-        | c when int c > 127 && (c = '\uFEFF' || Globalization.CharUnicodeInfo.GetUnicodeCategory c = Globalization.UnicodeCategory.SpaceSeparator) ->
-            advance state |> ignore
-        | '/' when peekNext state = '/' ->
-            // Single-line comment
-            advance state |> ignore
-            advance state |> ignore
-            while not (atEnd state) && peek state <> '\n' && peek state <> '\r' && peek state <> '\u2028' && peek state <> '\u2029' do
-                advance state |> ignore
-        | '/' when peekNext state = '*' ->
-            // Multi-line comment
-            advance state |> ignore
-            advance state |> ignore
-            while not (atEnd state) && not (peek state = '*' && peekNext state = '/') do
-                advance state |> ignore
-            if not (atEnd state) then
-                advance state |> ignore  // *
-                advance state |> ignore  // /
-        | _ -> cont <- false
+    while cont && p < limit do
+        let c = input.[p]
+        if c = ' ' || c = '\t' || c = '\r' || c = '\011' || c = '\012' then
+            p <- p + 1
+            col <- col + 1
+        elif c = '\n' then
+            p <- p + 1
+            line <- line + 1
+            col <- 1
+        elif c = '/' then
+            if p + 1 < limit then
+                let c2 = input.[p + 1]
+                if c2 = '/' then
+                    p <- p + 2
+                    col <- col + 2
+                    while p < limit && (let ch = input.[p] in ch <> '\n' && ch <> '\r' && ch <> '\u2028' && ch <> '\u2029') do
+                        p <- p + 1
+                        col <- col + 1
+                elif c2 = '*' then
+                    p <- p + 2
+                    col <- col + 2
+                    while p < limit && not (input.[p] = '*' && p + 1 < limit && input.[p + 1] = '/') do
+                        let ch = input.[p]
+                        p <- p + 1
+                        if ch = '\n' then
+                            line <- line + 1
+                            col <- 1
+                        else
+                            col <- col + 1
+                    if p + 1 < limit then
+                        p <- p + 2
+                        col <- col + 2
+                    elif p < limit then
+                        p <- p + 1
+                        col <- col + 1
+                else
+                    cont <- false
+            else
+                cont <- false
+        elif int c > 127 then
+            if c = '\u2028' || c = '\u2029' then
+                p <- p + 1
+                line <- line + 1
+                col <- 1
+            elif c = '\uFEFF' || Globalization.CharUnicodeInfo.GetUnicodeCategory c = Globalization.UnicodeCategory.SpaceSeparator then
+                p <- p + 1
+                col <- col + 1
+            else
+                cont <- false
+        else
+            cont <- false
+    state.Pos <- p
+    state.Line <- line
+    state.Column <- col
 
 /// Check if character is digit
 let private isDigit c = c >= '0' && c <= '9'
@@ -551,69 +589,117 @@ let private asciiIdentPart =
         let c = char i
         (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c = '_' || c = '$')
 
-let private identTokenSpan (span: ReadOnlySpan<char>) (input: string) (start: int) (len: int) : Token =
+[<Literal>]
+let private identCacheSize = 4096
+[<Literal>]
+let private identCacheMask = 4095
+
+let private internIdentToken (state: LexerState) (span: ReadOnlySpan<char>) (input: string) (start: int) (len: int) : Token =
+    let cache = state.IdentCache
+    if isNull cache || len > 32 then
+        TIdent (input.Substring(start, len))
+    else
+        let mutable h = 2166136261u
+        for i = 0 to len - 1 do
+            h <- (h ^^^ uint32 span.[i]) * 16777619u
+        let hash = int h
+        let slot0 = hash &&& identCacheMask
+        let e0 = cache.[slot0]
+        if not (isNull e0.Name) && e0.Hash = hash && span.SequenceEqual(e0.Name.AsSpan()) then
+            e0.Tok
+        else
+            let slot1 = (slot0 + 1) &&& identCacheMask
+            let e1 = cache.[slot1]
+            if not (isNull e1.Name) && e1.Hash = hash && span.SequenceEqual(e1.Name.AsSpan()) then
+                e1.Tok
+            else
+                let name = input.Substring(start, len)
+                let tok = TIdent name
+                let targetSlot = if isNull e0.Name || not (isNull e1.Name) then slot0 else slot1
+                cache.[targetSlot] <- { Hash = hash; Name = name; Tok = tok }
+                tok
+
+let private identTokenSpan (state: LexerState) (span: ReadOnlySpan<char>) (input: string) (start: int) (len: int) : Token =
+    let c0 = span.[0]
     match len with
     | 2 ->
-        if span.SequenceEqual("if".AsSpan()) then TIf
-        elif span.SequenceEqual("in".AsSpan()) then TIn
-        elif span.SequenceEqual("of".AsSpan()) then TOf
-        elif span.SequenceEqual("do".AsSpan()) then TDo
-        elif span.SequenceEqual("as".AsSpan()) then TAs
-        else TIdent (input.Substring(start, len))
+        let c1 = span.[1]
+        if c0 = 'i' then
+            if c1 = 'f' then TIf
+            elif c1 = 'n' then TIn
+            else internIdentToken state span input start len
+        elif c0 = 'o' && c1 = 'f' then TOf
+        elif c0 = 'd' && c1 = 'o' then TDo
+        elif c0 = 'a' && c1 = 's' then TAs
+        else internIdentToken state span input start len
     | 3 ->
-        if span.SequenceEqual("var".AsSpan()) then TVar
-        elif span.SequenceEqual("let".AsSpan()) then TLet
-        elif span.SequenceEqual("for".AsSpan()) then TFor
-        elif span.SequenceEqual("new".AsSpan()) then TNew
-        elif span.SequenceEqual("try".AsSpan()) then TTry
-        else TIdent (input.Substring(start, len))
+        match c0 with
+        | 'v' when span.SequenceEqual("var".AsSpan()) -> TVar
+        | 'l' when span.SequenceEqual("let".AsSpan()) -> TLet
+        | 'f' when span.SequenceEqual("for".AsSpan()) -> TFor
+        | 'n' when span.SequenceEqual("new".AsSpan()) -> TNew
+        | 't' when span.SequenceEqual("try".AsSpan()) -> TTry
+        | _ -> internIdentToken state span input start len
     | 4 ->
-        if span.SequenceEqual("this".AsSpan()) then TThis
-        elif span.SequenceEqual("else".AsSpan()) then TElse
-        elif span.SequenceEqual("true".AsSpan()) then TTrue
-        elif span.SequenceEqual("null".AsSpan()) then TNull
-        elif span.SequenceEqual("void".AsSpan()) then TVoid
-        elif span.SequenceEqual("case".AsSpan()) then TCase
-        elif span.SequenceEqual("from".AsSpan()) then TFrom
-        else TIdent (input.Substring(start, len))
+        match c0 with
+        | 't' ->
+            if span.SequenceEqual("this".AsSpan()) then TThis
+            elif span.SequenceEqual("true".AsSpan()) then TTrue
+            else internIdentToken state span input start len
+        | 'e' when span.SequenceEqual("else".AsSpan()) -> TElse
+        | 'n' when span.SequenceEqual("null".AsSpan()) -> TNull
+        | 'v' when span.SequenceEqual("void".AsSpan()) -> TVoid
+        | 'c' when span.SequenceEqual("case".AsSpan()) -> TCase
+        | 'f' when span.SequenceEqual("from".AsSpan()) -> TFrom
+        | _ -> internIdentToken state span input start len
     | 5 ->
-        if span.SequenceEqual("const".AsSpan()) then TConst
-        elif span.SequenceEqual("while".AsSpan()) then TWhile
-        elif span.SequenceEqual("false".AsSpan()) then TFalse
-        elif span.SequenceEqual("break".AsSpan()) then TBreak
-        elif span.SequenceEqual("throw".AsSpan()) then TThrow
-        elif span.SequenceEqual("catch".AsSpan()) then TCatch
-        elif span.SequenceEqual("async".AsSpan()) then TAsync
-        elif span.SequenceEqual("await".AsSpan()) then TAwait
-        elif span.SequenceEqual("yield".AsSpan()) then TYield
-        elif span.SequenceEqual("class".AsSpan()) then TClass
-        elif span.SequenceEqual("super".AsSpan()) then TSuper
-        else TIdent (input.Substring(start, len))
+        match c0 with
+        | 'c' ->
+            if span.SequenceEqual("const".AsSpan()) then TConst
+            elif span.SequenceEqual("catch".AsSpan()) then TCatch
+            elif span.SequenceEqual("class".AsSpan()) then TClass
+            else internIdentToken state span input start len
+        | 'a' ->
+            if span.SequenceEqual("async".AsSpan()) then TAsync
+            elif span.SequenceEqual("await".AsSpan()) then TAwait
+            else internIdentToken state span input start len
+        | 'w' when span.SequenceEqual("while".AsSpan()) -> TWhile
+        | 'f' when span.SequenceEqual("false".AsSpan()) -> TFalse
+        | 'b' when span.SequenceEqual("break".AsSpan()) -> TBreak
+        | 't' when span.SequenceEqual("throw".AsSpan()) -> TThrow
+        | 'y' when span.SequenceEqual("yield".AsSpan()) -> TYield
+        | 's' when span.SequenceEqual("super".AsSpan()) -> TSuper
+        | _ -> internIdentToken state span input start len
     | 6 ->
-        if span.SequenceEqual("return".AsSpan()) then TReturn
-        elif span.SequenceEqual("typeof".AsSpan()) then TTypeOf
-        elif span.SequenceEqual("switch".AsSpan()) then TSwitch
-        elif span.SequenceEqual("static".AsSpan()) then TStatic
-        elif span.SequenceEqual("delete".AsSpan()) then TDelete
-        elif span.SequenceEqual("import".AsSpan()) then TImport
-        elif span.SequenceEqual("export".AsSpan()) then TExport
-        else TIdent (input.Substring(start, len))
+        match c0 with
+        | 's' ->
+            if span.SequenceEqual("switch".AsSpan()) then TSwitch
+            elif span.SequenceEqual("static".AsSpan()) then TStatic
+            else internIdentToken state span input start len
+        | 'r' when span.SequenceEqual("return".AsSpan()) -> TReturn
+        | 't' when span.SequenceEqual("typeof".AsSpan()) -> TTypeOf
+        | 'd' when span.SequenceEqual("delete".AsSpan()) -> TDelete
+        | 'i' when span.SequenceEqual("import".AsSpan()) -> TImport
+        | 'e' when span.SequenceEqual("export".AsSpan()) -> TExport
+        | _ -> internIdentToken state span input start len
     | 7 ->
-        if span.SequenceEqual("finally".AsSpan()) then TFinally
-        elif span.SequenceEqual("default".AsSpan()) then TDefault
-        elif span.SequenceEqual("extends".AsSpan()) then TExtends
-        else TIdent (input.Substring(start, len))
+        match c0 with
+        | 'f' when span.SequenceEqual("finally".AsSpan()) -> TFinally
+        | 'd' when span.SequenceEqual("default".AsSpan()) -> TDefault
+        | 'e' when span.SequenceEqual("extends".AsSpan()) -> TExtends
+        | _ -> internIdentToken state span input start len
     | 8 ->
-        if span.SequenceEqual("function".AsSpan()) then TFunction
-        elif span.SequenceEqual("continue".AsSpan()) then TContinue
-        else TIdent (input.Substring(start, len))
+        match c0 with
+        | 'f' when span.SequenceEqual("function".AsSpan()) -> TFunction
+        | 'c' when span.SequenceEqual("continue".AsSpan()) -> TContinue
+        | _ -> internIdentToken state span input start len
     | 9 ->
-        if span.SequenceEqual("undefined".AsSpan()) then TUndefined
-        else TIdent (input.Substring(start, len))
+        if c0 = 'u' && span.SequenceEqual("undefined".AsSpan()) then TUndefined
+        else internIdentToken state span input start len
     | 10 ->
-        if span.SequenceEqual("instanceof".AsSpan()) then TInstanceOf
-        else TIdent (input.Substring(start, len))
-    | _ -> TIdent (input.Substring(start, len))
+        if c0 = 'i' && span.SequenceEqual("instanceof".AsSpan()) then TInstanceOf
+        else internIdentToken state span input start len
+    | _ -> internIdentToken state span input start len
 
 /// The IdentifierName characters from the lexer position (the first one is an
 /// IdentifierStartChar or a backslash): code points with ID_Start (the first) or
@@ -695,7 +781,7 @@ let private readIdent state =
             state.Pos <- p
             state.Column <- state.Column + len
             if len = 1 then asciiIdentifiers.[int first]
-            else identTokenSpan (input.AsSpan(start, len)) input start len
+            else identTokenSpan state (input.AsSpan(start, len)) input start len
     else
     let struct (name, escaped) = readIdentifierName state
     if escaped = 0 then
@@ -721,191 +807,200 @@ let private nextAfterTrivia state : TokenInfo =
     let column = state.Column
     let offset = state.Pos
 
-    if atEnd state then
+    if offset >= state.Limit then
         { Token = TEof; Line = line; Column = column; Offset = offset; EndOffset = offset }
     else
-        let c = peek state
+        let input = state.Input
+        let c = input.[offset]
         let token =
-            match c with
-            | c when isDigit c -> readNumber state
-            | c when isIdentStart c || (c = '\\' && peekNext state = 'u') -> readIdent state
-            | c when int c > 127 && (let struct (cp, _) = codePointAt state in isIdStart cp) -> readIdent state
-            | '`' -> advance state |> ignore; readTemplateSegment state true
-            | '"' | '\'' -> readString state c
-            | '+' ->
-                advance state |> ignore
-                if peek state = '+' then
-                    advance state |> ignore; TPlusPlus
-                elif peek state = '=' then
-                    advance state |> ignore; TPlusAssign
-                else TPlus
-            | '-' ->
-                advance state |> ignore
-                if peek state = '-' then
-                    advance state |> ignore; TMinusMinus
-                elif peek state = '=' then
-                    advance state |> ignore; TMinusAssign
-                else TMinus
-            | '*' ->
-                advance state |> ignore
-                if peek state = '*' then
-                    advance state |> ignore
-                    if peek state = '=' then
-                        advance state |> ignore; TStarStarAssign
-                    else TStarStar
-                elif peek state = '=' then
-                    advance state |> ignore; TStarAssign
-                else TStar
-            | '/' ->
-                advance state |> ignore
-                if peek state = '=' then
-                    advance state |> ignore; TSlashAssign
-                else TSlash
-            | '%' ->
-                advance state |> ignore
-                if peek state = '=' then
-                    advance state |> ignore; TPercentAssign
-                else TPercent
-            | '~' -> advance state |> ignore; TBitNot
-            | '^' ->
-                advance state |> ignore
-                if peek state = '=' then
-                    advance state |> ignore; TBitXorAssign
-                else TBitXor
-            | '<' ->
-                advance state |> ignore
-                if peek state = '<' then
-                    advance state |> ignore
-                    if peek state = '=' then
-                        advance state |> ignore; TLeftShiftAssign
-                    else TLeftShift
-                elif peek state = '=' then
-                    advance state |> ignore; TLe
-                else TLt
-            | '>' ->
-                advance state |> ignore
-                if peek state = '>' then
-                    advance state |> ignore
-                    if peek state = '>' then
-                        advance state |> ignore
-                        if peek state = '=' then
-                            advance state |> ignore; TUnsignedRightShiftAssign
-                        else TUnsignedRightShift
-                    elif peek state = '=' then
-                        advance state |> ignore; TRightShiftAssign
-                    else TRightShift
-                elif peek state = '=' then
-                    advance state |> ignore; TGe
-                else TGt
-            | '=' ->
-                advance state |> ignore
-                if peek state = '=' then
-                    advance state |> ignore
-                    if peek state = '=' then
-                        advance state |> ignore; TStrictEq
-                    else TEq
-                elif peek state = '>' then
-                    advance state |> ignore; TArrow
-                else TAssign
-            | '!' ->
-                advance state |> ignore
-                if peek state = '=' then
-                    advance state |> ignore
-                    if peek state = '=' then
-                        advance state |> ignore; TStrictNe
-                    else TNe
-                else TNot
-            | '&' ->
-                advance state |> ignore
-                if peek state = '&' then
-                    advance state |> ignore
-                    if peek state = '=' then
-                        advance state |> ignore; TAndAssign
-                    else TAnd
-                elif peek state = '=' then
-                    advance state |> ignore; TBitAndAssign
-                else TBitAnd
-            | '|' ->
-                advance state |> ignore
-                if peek state = '|' then
-                    advance state |> ignore
-                    if peek state = '=' then
-                        advance state |> ignore; TOrAssign
-                    else TOr
-                elif peek state = '=' then
-                    advance state |> ignore; TBitOrAssign
-                else TBitOr
-            | '(' -> advance state |> ignore; TLParen
-            | ')' -> advance state |> ignore; TRParen
-            | '{' ->
-                advance state |> ignore
-                // Track brace depth inside template interpolations
-                if state.TemplateBraceDepth.Count > 0 then
-                    let d = state.TemplateBraceDepth.Pop()
-                    state.TemplateBraceDepth.Push(d + 1)
-                TLBrace
-            | '}' ->
-                if state.TemplateBraceDepth.Count > 0 && state.TemplateBraceDepth.Peek() = 0 then
-                    // End of template interpolation - continue scanning template
-                    state.TemplateBraceDepth.Pop() |> ignore
-                    advance state |> ignore  // consume }
-                    readTemplateSegment state false
-                else
-                    advance state |> ignore
+            if isAsciiIdentStart c then
+                readIdent state
+            elif isDigit c then
+                readNumber state
+            else
+                match c with
+                | '(' -> state.Pos <- offset + 1; state.Column <- column + 1; TLParen
+                | ')' -> state.Pos <- offset + 1; state.Column <- column + 1; TRParen
+                | '{' ->
+                    state.Pos <- offset + 1
+                    state.Column <- column + 1
+                    // Track brace depth inside template interpolations
                     if state.TemplateBraceDepth.Count > 0 then
                         let d = state.TemplateBraceDepth.Pop()
-                        state.TemplateBraceDepth.Push(d - 1)
-                    TRBrace
-            | '[' -> advance state |> ignore; TLBracket
-            | ']' -> advance state |> ignore; TRBracket
-            | ',' -> advance state |> ignore; TComma
-            | ':' -> advance state |> ignore; TColon
-            | ';' -> advance state |> ignore; TSemi
-            | '.' ->
-                advance state |> ignore
-                if peek state = '.' && peekNext state = '.' then
-                    advance state |> ignore; advance state |> ignore; TDotDotDot
-                elif not (atEnd state) && isDigit (peek state) then
-                    // .1 style numeric literal
-                    let separated = readDigits state isDigit
-                    let separated = readExponent state || separated
-                    let text = state.Input.Substring(offset, state.Pos - offset)
-                    let text = if separated then text.Replace("_", "") else text
-                    match Double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-                    | true, n -> TNumber n
-                    | false, _ -> TNumber 0.0
-                else TDot
-            | '?' ->
-                advance state |> ignore
-                if peek state = '?' then
-                    advance state |> ignore
+                        state.TemplateBraceDepth.Push(d + 1)
+                    TLBrace
+                | '}' ->
+                    if state.TemplateBraceDepth.Count > 0 && state.TemplateBraceDepth.Peek() = 0 then
+                        // End of template interpolation - continue scanning template
+                        state.TemplateBraceDepth.Pop() |> ignore
+                        state.Pos <- offset + 1
+                        state.Column <- column + 1
+                        readTemplateSegment state false
+                    else
+                        state.Pos <- offset + 1
+                        state.Column <- column + 1
+                        if state.TemplateBraceDepth.Count > 0 then
+                            let d = state.TemplateBraceDepth.Pop()
+                            state.TemplateBraceDepth.Push(d - 1)
+                        TRBrace
+                | '[' -> state.Pos <- offset + 1; state.Column <- column + 1; TLBracket
+                | ']' -> state.Pos <- offset + 1; state.Column <- column + 1; TRBracket
+                | ',' -> state.Pos <- offset + 1; state.Column <- column + 1; TComma
+                | ':' -> state.Pos <- offset + 1; state.Column <- column + 1; TColon
+                | ';' -> state.Pos <- offset + 1; state.Column <- column + 1; TSemi
+                | '~' -> state.Pos <- offset + 1; state.Column <- column + 1; TBitNot
+                | '@' -> state.Pos <- offset + 1; state.Column <- column + 1; TIdent("@")
+                | '"' | '\'' -> readString state c
+                | '`' -> state.Pos <- offset + 1; state.Column <- column + 1; readTemplateSegment state true
+                | '=' ->
+                    state.Pos <- offset + 1; state.Column <- column + 1
                     if peek state = '=' then
-                        advance state |> ignore; TQuestionQuestionAssign
-                    else TQuestionQuestion
-                elif peek state = '.' && not (isDigit (peekNext state)) then
-                    advance state |> ignore; TQuestionDot
-                else TQuestion
-            | '\\' ->
-                // Backslash outside strings: usually inside a regex literal that will be re-lexed.
-                // Consume backslash + next char to avoid crashing the lexer pass.
-                advance state |> ignore
-                if not (atEnd state) then advance state |> ignore
-                TIdent("\\")
-            | '#' ->
-                advance state |> ignore
-                // PrivateIdentifier: `#` IdentifierName (`#$x`, `#_x`, `#℘`, `#\u{6F}`).
-                if not (atEnd state) &&
-                   (isIdentStart (peek state) || (peek state = '\\' && peekNext state = 'u') ||
-                    (int (peek state) > 127 && (let struct (cp, _) = codePointAt state in isIdStart cp))) then
-                    let struct (name, escaped) = readIdentifierName state
-                    if escaped = 2 then failwith "Invalid escape in private name"
-                    TPrivateIdent name
-                else
-                    TIdent("#")
-            | '@' ->
-                advance state |> ignore
-                TIdent("@")
-            | _ -> failwithf "Unexpected character: %c at line %d, column %d" c line column
+                        advance state |> ignore
+                        if peek state = '=' then
+                            advance state |> ignore; TStrictEq
+                        else TEq
+                    elif peek state = '>' then
+                        advance state |> ignore; TArrow
+                    else TAssign
+                | '.' ->
+                    state.Pos <- offset + 1; state.Column <- column + 1
+                    if peek state = '.' && peekNext state = '.' then
+                        advance state |> ignore; advance state |> ignore; TDotDotDot
+                    elif not (atEnd state) && isDigit (peek state) then
+                        // .1 style numeric literal
+                        let separated = readDigits state isDigit
+                        let separated = readExponent state || separated
+                        let text = state.Input.Substring(offset, state.Pos - offset)
+                        let text = if separated then text.Replace("_", "") else text
+                        match Double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                        | true, n -> TNumber n
+                        | false, _ -> TNumber 0.0
+                    else TDot
+                | '+' ->
+                    state.Pos <- offset + 1; state.Column <- column + 1
+                    if peek state = '+' then
+                        advance state |> ignore; TPlusPlus
+                    elif peek state = '=' then
+                        advance state |> ignore; TPlusAssign
+                    else TPlus
+                | '-' ->
+                    state.Pos <- offset + 1; state.Column <- column + 1
+                    if peek state = '-' then
+                        advance state |> ignore; TMinusMinus
+                    elif peek state = '=' then
+                        advance state |> ignore; TMinusAssign
+                    else TMinus
+                | '*' ->
+                    state.Pos <- offset + 1; state.Column <- column + 1
+                    if peek state = '*' then
+                        advance state |> ignore
+                        if peek state = '=' then
+                            advance state |> ignore; TStarStarAssign
+                        else TStarStar
+                    elif peek state = '=' then
+                        advance state |> ignore; TStarAssign
+                    else TStar
+                | '/' ->
+                    state.Pos <- offset + 1; state.Column <- column + 1
+                    if peek state = '=' then
+                        advance state |> ignore; TSlashAssign
+                    else TSlash
+                | '%' ->
+                    state.Pos <- offset + 1; state.Column <- column + 1
+                    if peek state = '=' then
+                        advance state |> ignore; TPercentAssign
+                    else TPercent
+                | '^' ->
+                    state.Pos <- offset + 1; state.Column <- column + 1
+                    if peek state = '=' then
+                        advance state |> ignore; TBitXorAssign
+                    else TBitXor
+                | '<' ->
+                    state.Pos <- offset + 1; state.Column <- column + 1
+                    if peek state = '<' then
+                        advance state |> ignore
+                        if peek state = '=' then
+                            advance state |> ignore; TLeftShiftAssign
+                        else TLeftShift
+                    elif peek state = '=' then
+                        advance state |> ignore; TLe
+                    else TLt
+                | '>' ->
+                    state.Pos <- offset + 1; state.Column <- column + 1
+                    if peek state = '>' then
+                        advance state |> ignore
+                        if peek state = '>' then
+                            advance state |> ignore
+                            if peek state = '=' then
+                                advance state |> ignore; TUnsignedRightShiftAssign
+                            else TUnsignedRightShift
+                        elif peek state = '=' then
+                            advance state |> ignore; TRightShiftAssign
+                        else TRightShift
+                    elif peek state = '=' then
+                        advance state |> ignore; TGe
+                    else TGt
+                | '!' ->
+                    state.Pos <- offset + 1; state.Column <- column + 1
+                    if peek state = '=' then
+                        advance state |> ignore
+                        if peek state = '=' then
+                            advance state |> ignore; TStrictNe
+                        else TNe
+                    else TNot
+                | '&' ->
+                    state.Pos <- offset + 1; state.Column <- column + 1
+                    if peek state = '&' then
+                        advance state |> ignore
+                        if peek state = '=' then
+                            advance state |> ignore; TAndAssign
+                        else TAnd
+                    elif peek state = '=' then
+                        advance state |> ignore; TBitAndAssign
+                    else TBitAnd
+                | '|' ->
+                    state.Pos <- offset + 1; state.Column <- column + 1
+                    if peek state = '|' then
+                        advance state |> ignore
+                        if peek state = '=' then
+                            advance state |> ignore; TOrAssign
+                        else TOr
+                    elif peek state = '=' then
+                        advance state |> ignore; TBitOrAssign
+                    else TBitOr
+                | '?' ->
+                    state.Pos <- offset + 1; state.Column <- column + 1
+                    if peek state = '?' then
+                        advance state |> ignore
+                        if peek state = '=' then
+                            advance state |> ignore; TQuestionQuestionAssign
+                        else TQuestionQuestion
+                    elif peek state = '.' && not (isDigit (peekNext state)) then
+                        advance state |> ignore; TQuestionDot
+                    else TQuestion
+                | '\\' ->
+                    if peekNext state = 'u' then
+                        readIdent state
+                    else
+                        // Backslash outside strings: usually inside a regex literal that will be re-lexed.
+                        // Consume backslash + next char to avoid crashing the lexer pass.
+                        advance state |> ignore
+                        if not (atEnd state) then advance state |> ignore
+                        TIdent("\\")
+                | '#' ->
+                    state.Pos <- offset + 1; state.Column <- column + 1
+                    // PrivateIdentifier: `#` IdentifierName (`#$x`, `#_x`, `#℘`, `#\u{6F}`).
+                    if not (atEnd state) &&
+                       (isIdentStart (peek state) || (peek state = '\\' && peekNext state = 'u') ||
+                        (int (peek state) > 127 && (let struct (cp, _) = codePointAt state in isIdStart cp))) then
+                        let struct (name, escaped) = readIdentifierName state
+                        if escaped = 2 then failwith "Invalid escape in private name"
+                        TPrivateIdent name
+                    else
+                        TIdent("#")
+                | _ when int c > 127 && (let struct (cp, _) = codePointAt state in isIdStart cp) ->
+                    readIdent state
+                | _ -> failwithf "Unexpected character: %c at line %d, column %d" c line column
 
         { Token = token; Line = line; Column = column; Offset = offset; EndOffset = state.Pos }
 
@@ -979,16 +1074,18 @@ let internal isDivisionContext (prevToken: Token) =
     | TIdent _ | TNumber _ | TBigInt _ | TString _ | TTrue | TFalse | TNull | TUndefined | TThis
     | TRParen | TRBracket | TPlusPlus | TMinusMinus
     | TRegex _ | TTemplateNoSub _ | TTemplateTail _ -> true
-    | TDeferredBody(_,canDivide) -> canDivide
     | _ -> false
 
-let private tokenizeRange input start finish line column (children:Ast.DeferredBody list) : TokenInfo array =
+let private tokenizeRange input start finish line column : TokenInfo array =
     let state = { createRange input start finish with Line=line; Column=column }
     let mutable prevToken = TEof  // Start with TEof (not after expression)
     // Positions live inline, not in one managed object per token. Keep only the
     // exact-size result; the growable scratch must not retain lexeme strings.
     let pool = System.Buffers.ArrayPool<TokenInfo>.Shared
+    let identPool = System.Buffers.ArrayPool<IdentCacheEntry>.Shared
     let mutable buffer = pool.Rent (max 32 (min 65536 ((finish - start) / 2 + 8)))
+    let identCache = identPool.Rent identCacheSize
+    state.IdentCache <- identCache
     let mutable count = 0
     let add item =
         if count = buffer.Length then
@@ -1011,31 +1108,15 @@ let private tokenizeRange input start finish line column (children:Ast.DeferredB
             prevToken <- other
             add tok
     try
-        // A complete child body has balanced delimiters (also inside template
-        // interpolations). Leave the enclosing template stack untouched. The
-        // next token's saved location also skips trailing whitespace/comments.
-        for child in children do
-            skipWhitespace state
-            while state.Pos < child.Start do
-                consume (nextAfterTrivia state)
-                skipWhitespace state
-            if state.Pos <> child.Start then invalidOp "overlapping deferred body intervals"
-            let token = TDeferredBody(child.UsesArguments || child.HasDirectEval, child.EndsDivisionContext)
-            add { Token=token; Offset=child.Start; EndOffset=child.Finish; Line=child.StartLine; Column=child.StartColumn }
-            prevToken <- token
-            state.Pos <- min finish child.ResumeOffset
-            state.Line <- child.ResumeLine
-            state.Column <- child.ResumeColumn
         while keepGoing do consume (nextToken state)
         Array.sub buffer 0 count
     finally
+        state.IdentCache <- null
+        identPool.Return(identCache, clearArray = true)
         pool.Return(buffer, clearArray = true)
 
 let tokenizeArray (input: string) : TokenInfo array =
-    tokenizeRange input 0 input.Length 1 1 []
-
-let internal tokenizeBodyRange (body:Ast.DeferredBody) =
-    tokenizeRange body.Source body.Start body.Finish body.StartLine body.StartColumn body.Children
+    tokenizeRange input 0 input.Length 1 1
 
 let tokenize (input: string) : TokenInfo list =
     tokenizeArray input |> Array.toList

@@ -1320,7 +1320,8 @@ let validateForPublication (path: string) (requiredThunkLabels: string[]) : unit
     let savedKey = r.ReadBytes(32)
     phaseProbe "snapshot.validate.header"
     if savedKey.Length <> 32
-       || not (System.Linq.Enumerable.SequenceEqual(savedKey, computeSnapshotKey ())) then
+       || (not (allowStaleSnapshotForFastIteration ())
+           && not (System.Linq.Enumerable.SequenceEqual(savedKey, computeSnapshotKey ()))) then
         invalid "build or heap-geometry key mismatch"
     phaseProbe "snapshot.validate.key"
 

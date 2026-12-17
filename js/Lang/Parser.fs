@@ -71,6 +71,8 @@ type DeclarationRegion(parent: DeclarationRegion, parameters: ParameterHeader, m
 
 type ParserState = {
     Tokens: TokenInfo array
+    BaseOffset: int
+    Limit: int
     mutable Pos: int
     /// Original input for regex re-lexing
     OriginalInput: string
@@ -250,17 +252,19 @@ let private parseTask = ParseBuilder()
 
 let private parseProduction = parseTask
 
-let private createState tokens input lazyPreparse =
-    { Tokens = tokens; Pos = 0; OriginalInput = input; SourceId = -1
+let private createState tokens baseOffset limit input lazyPreparse =
+    { Tokens = tokens; BaseOffset = baseOffset; Limit = limit; Pos = baseOffset; OriginalInput = input; SourceId = -1
       ModuleUrl = ValueNone; UsesImportMeta = false; MatchingParens = null; ArgumentsTokens = null
       LazyPreparse = lazyPreparse; Scope = null; Header = null; Children = ResizeArray(); SavedChildren = Array.empty; SavedChildCursor = 0
       Declarations = DeclarationRegion(null,null,false)
       Strict = false; HasDirectEval = false; UsesThis = false; HasAwait = false; FunctionDepth = 0; TopLevelAwait = false; ProbablyIife = false; DeferredBodies = 0; DeferredBodyUnits = 0
       CoverPending = 0; CoverAllowed = false; GuardRecords = ResizeArray() }
-let create (tokens: TokenInfo list) = createState (Array.ofList tokens) "" false
+let create (tokens: TokenInfo list) =
+    let arr = Array.ofList tokens
+    createState arr 0 arr.Length "" false
 
 let createWithInputArray (tokens: TokenInfo array) (input: string) =
-    createState tokens input false
+    createState tokens 0 tokens.Length input false
 
 /// The arrow probe only needs the close of its opening parenthesis. Cache all
 /// pairs on first use so a run of nested groups never rescans the same prefix.
@@ -268,25 +272,52 @@ let createWithInputArray (tokens: TokenInfo array) (input: string) =
 /// defaults); parameter grammar still validates brackets, braces, and contents.
 let private matchingParen state opening =
     if isNull state.MatchingParens then
-        let matches = Array.create state.Tokens.Length -1
+        let len = max 0 (state.Limit - state.BaseOffset)
+        let matches = Array.create len -1
         let opens = System.Collections.Generic.Stack<int>()
-        for i = 0 to state.Tokens.Length - 1 do
-            match state.Tokens.[i].Token with
-            | TLParen -> opens.Push i
-            | TRParen when opens.Count > 0 -> matches.[opens.Pop()] <- i
-            | _ -> ()
+        let children = state.SavedChildren
+        let mutable childIdx = 0
+        let mutable i = state.BaseOffset
+        while i < state.Limit do
+            while childIdx < children.Length && children.[childIdx].StartToken < i do
+                childIdx <- childIdx + 1
+            if childIdx < children.Length && children.[childIdx].StartToken = i then
+                i <- children.[childIdx].EndToken
+                childIdx <- childIdx + 1
+            else
+                match state.Tokens.[i].Token with
+                | TLParen -> opens.Push i
+                | TRParen when opens.Count > 0 ->
+                    matches.[opens.Pop() - state.BaseOffset] <- i
+                | _ -> ()
+                i <- i + 1
         state.MatchingParens <- matches
-    state.MatchingParens.[opening]
+    let rel = opening - state.BaseOffset
+    if rel < 0 || rel >= state.MatchingParens.Length then -1
+    else state.MatchingParens.[rel]
 
 /// A negative token witness avoids traversing a function AST. The index is
 /// shared by overlapping nested functions and defaults.
 let private mayUseArguments state start =
     if isNull state.ArgumentsTokens then
         let positions = ResizeArray<int>()
-        for i = 0 to state.Tokens.Length - 1 do
-            match state.Tokens.[i].Token with
-            | TIdent "arguments" | TIdent "eval" | TDeferredBody(true, _) -> positions.Add i
-            | _ -> ()
+        let children = state.SavedChildren
+        let mutable childIdx = 0
+        let mutable i = state.BaseOffset
+        while i < state.Limit do
+            while childIdx < children.Length && children.[childIdx].StartToken < i do
+                childIdx <- childIdx + 1
+            if childIdx < children.Length && children.[childIdx].StartToken = i then
+                let child = children.[childIdx]
+                if child.UsesArguments || child.HasDirectEval then
+                    positions.Add i
+                i <- child.EndToken
+                childIdx <- childIdx + 1
+            else
+                match state.Tokens.[i].Token with
+                | TIdent "arguments" | TIdent "eval" -> positions.Add i
+                | _ -> ()
+                i <- i + 1
         state.ArgumentsTokens <- positions.ToArray()
     let positions = state.ArgumentsTokens
     let mutable index = System.Array.BinarySearch(positions, start)
@@ -347,20 +378,23 @@ let private resolvePrivateIdent (name: string) =
         | None -> failwithf "Private field #%s used outside of class body" name
 
 let private atEnd state =
-    state.Pos >= state.Tokens.Length || state.Tokens.[state.Pos].Token = TEof
+    state.Pos >= state.Limit || state.Tokens.[state.Pos].Token = TEof
 
 let private peek state =
-    if state.Pos >= state.Tokens.Length then TEof
+    if state.Pos >= state.Limit then TEof
     else state.Tokens.[state.Pos].Token
 
 let private currentTokenInfo state =
-    if state.Tokens.Length = 0 then
+    if state.Limit <= 0 || state.Tokens.Length = 0 then
         { Token = TEof; Line = 1; Column = 1; Offset = 0; EndOffset = 0 }
+    elif state.Pos < state.Limit then
+        state.Tokens.[state.Pos]
+    elif state.Limit < state.Tokens.Length then
+        { state.Tokens.[state.Limit] with Token = TEof }
     else
-        let index =
-            if state.Pos < state.Tokens.Length then state.Pos
-            else state.Tokens.Length - 1
-        state.Tokens.[index]
+        let last = state.Tokens.[state.Limit - 1]
+        if last.Token = TEof then last
+        else { last with Token = TEof; Offset = last.EndOffset; EndOffset = last.EndOffset }
 
 let private failAt state message =
     let info = currentTokenInfo state
@@ -389,7 +423,7 @@ let private deferredBodyMaterializer : (DeferredBody -> Stmt list) ref = ref (fu
 /// the source (a deferred body is parsed again at each lowering). Each `eval` registers
 /// its source anew, so its sites are new ones.
 let private templateSiteKey state (tokenIndex: int) =
-    if state.OriginalInput.Length = 0 || tokenIndex >= state.Tokens.Length then
+    if state.OriginalInput.Length = 0 || tokenIndex >= state.Limit then
         EString(sprintf "u%d" (System.Threading.Interlocked.Increment(&anonymousTemplateSites)))
     else
         if state.SourceId < 0 then state.SourceId <- Js.Runtime.FuncTable.registerSource state.OriginalInput
@@ -401,16 +435,16 @@ let private templateSiteKey state (tokenIndex: int) =
 /// `startTok` is the index of the function's first token; the span ends with the
 /// token consumed last.
 let private withFunctionSpan state (startTok: int) (body: Stmt list) : Stmt list =
-    if state.OriginalInput.Length = 0 || startTok < 0 || startTok >= state.Tokens.Length || state.Pos <= startTok then body
+    if state.OriginalInput.Length = 0 || startTok < 0 || startTok >= state.Limit || state.Pos <= startTok then body
     else
         if state.SourceId < 0 then state.SourceId <- Js.Runtime.FuncTable.registerSource state.OriginalInput
         let startOffset = state.Tokens.[startTok].Offset
-        let endOffset = state.Tokens.[min (state.Pos - 1) (state.Tokens.Length - 1)].EndOffset
+        let endOffset = state.Tokens.[min (state.Pos - 1) (state.Limit - 1)].EndOffset
         FunctionInfo.spanStmt state.SourceId startOffset endOffset :: body
 
 let private checkAt state offset tok =
     let index = state.Pos + offset
-    index < state.Tokens.Length && state.Tokens.[index].Token = tok
+    index < state.Limit && state.Tokens.[index].Token = tok
 
 let private matchTok state tok =
     if check state tok then
@@ -1233,9 +1267,9 @@ and private parsePrimaryNested state = parseProduction {
                         true
                     else
                         let outerClose = matchingParen state state.Pos
-                        if outerClose > state.Pos && outerClose + 1 < state.Tokens.Length && state.Tokens.[outerClose + 1].Token = TLParen then
+                        if outerClose > state.Pos && outerClose + 1 < state.Limit && state.Tokens.[outerClose + 1].Token = TLParen then
                             let isIdent1 = match state.Tokens.[state.Pos + 1].Token with TIdent _ -> true | _ -> false
-                            let isIdent2 = state.Pos + 2 < state.Tokens.Length && (match state.Tokens.[state.Pos + 2].Token with TIdent _ -> true | _ -> false)
+                            let isIdent2 = state.Pos + 2 < state.Limit && (match state.Tokens.[state.Pos + 2].Token with TIdent _ -> true | _ -> false)
                             (isIdent1 && checkAt state 2 TArrow)
                             || (checkAt state 1 TAsync && isIdent2 && checkAt state 3 TArrow)
                             || (checkAt state 1 TLParen && (let innerClose = matchingParen state (state.Pos + 1) in innerClose > state.Pos + 1 && checkAt state (innerClose - state.Pos + 1) TArrow))
@@ -1283,8 +1317,8 @@ and private parsePrimaryNested state = parseProduction {
             noteReference state (privateNameBinding id)
             return buildExpr state (fun () -> EPrivateSymbol id)
         | _ ->
-            let pos = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Line else -1
-            let col = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Column else -1
+            let pos = if state.Pos < state.Limit then state.Tokens.[state.Pos].Line else -1
+            let col = if state.Pos < state.Limit then state.Tokens.[state.Pos].Column else -1
             return failwithf "Unexpected token %A at line %d col %d" (peek state) pos col
 }
 
@@ -1306,7 +1340,7 @@ and private parseRegexLiteral state =
         // The lexer state position is now past the closing / and flags.
         let endPos = lexerState.Pos
         let mutable skipping = true
-        while skipping && state.Pos < state.Tokens.Length &&
+        while skipping && state.Pos < state.Limit &&
               state.Tokens.[state.Pos].Token <> TEof do
             let curTok = state.Tokens.[state.Pos]
             if curTok.Offset < endPos then
@@ -1496,7 +1530,7 @@ and private parseAsyncFunctionExpr state = parseProduction {
     expect state TAsync
     // `async` is contextual: without `function` on the same line or an arrow after it,
     // it is an ordinary identifier (`if (async)`, `async(x)`, `cond ? async : y`).
-    let sameLine = state.Pos < state.Tokens.Length && state.Tokens.[state.Pos].Line = state.Tokens.[start].Line
+    let sameLine = state.Pos < state.Limit && state.Tokens.[state.Pos].Line = state.Tokens.[start].Line
     if sameLine && matchTok state TFunction then
         let constructor = if matchTok state TStar then EAsyncGeneratorFunction else EAsyncFunction
         return! parseFunctionValue state start (tryConsumeIdent state) false constructor
@@ -1513,7 +1547,7 @@ and private tryParseArrowFunction state isAsync start = parseTask {
         | TIdent _ -> checkAt state 1 TArrow
         | TLParen ->
             let closing = matchingParen state paramStart
-            closing >= 0 && closing + 1 < state.Tokens.Length && state.Tokens.[closing + 1].Token = TArrow
+            closing >= 0 && closing + 1 < state.Limit && state.Tokens.[closing + 1].Token = TArrow
         | _ -> false
     if not isArrow then return None
     else
@@ -1710,7 +1744,7 @@ and private parseCallSuffix state baseExpr = parseProduction {
                         let! args = parseCallArgs()
                         current <- buildExpr state (fun () -> ECall(tree current, args))
                     | TQuestionDot when not (summarizing state)
-                                        && state.Pos + 1 < state.Tokens.Length
+                                        && state.Pos + 1 < state.Limit
                                         && state.Tokens.[state.Pos + 1].Token = TLParen
                                         && (match current with Tree(EProperty _ | EIndex _) -> true | _ -> false) ->
                         // `a?.b?.()` (the member read inside a chain): the optional call keeps
@@ -2690,9 +2724,34 @@ and private parseBlock state =
         return body
     })
 
+and private tryConsumeSavedChild state =
+    let arr = state.SavedChildren
+    if arr.Length = 0 then ValueNone
+    else
+        let cur = state.SavedChildCursor
+        if cur < arr.Length && arr.[cur].StartToken = state.Pos then
+            state.SavedChildCursor <- cur + 1
+            ValueSome arr.[cur]
+        else
+            let mutable lo = 0
+            let mutable hi = arr.Length - 1
+            let mutable foundIdx = -1
+            while lo <= hi && foundIdx < 0 do
+                let mid = (lo + hi) >>> 1
+                let s = arr.[mid].StartToken
+                if s = state.Pos then foundIdx <- mid
+                elif s < state.Pos then lo <- mid + 1
+                else hi <- mid - 1
+            if foundIdx >= 0 then
+                state.SavedChildCursor <- foundIdx + 1
+                ValueSome arr.[foundIdx]
+            else
+                ValueNone
+
 and private parseFunctionBody state expressionBody = parseTask {
     let isIife = state.ProbablyIife
     state.ProbablyIife <- false
+    let firstTokenIndex = state.Pos
     let first = currentTokenInfo state
     let enclosingStrict = state.Strict
     let outerSummary = summarizing state
@@ -2718,37 +2777,21 @@ and private parseFunctionBody state expressionBody = parseTask {
             state.Declarations <- outer
             return result
     }
-    match first.Token with
-    | TDeferredBody _ when state.LazyPreparse ->
-        let arr = state.SavedChildren
-        let cur = state.SavedChildCursor
-        let child =
-            if cur < arr.Length && arr.[cur].Start = first.Offset then
-                state.SavedChildCursor <- cur + 1
-                arr.[cur]
-            else
-                let mutable lo = 0
-                let mutable hi = arr.Length - 1
-                let mutable foundIdx = -1
-                while lo <= hi && foundIdx < 0 do
-                    let mid = (lo + hi) >>> 1
-                    let s = arr.[mid].Start
-                    if s = first.Offset then foundIdx <- mid
-                    elif s < first.Offset then lo <- mid + 1
-                    else hi <- mid - 1
-                if foundIdx < 0 then
-                    failwithf "Missing saved deferred child at offset %d" first.Offset
-                state.SavedChildCursor <- foundIdx + 1
-                arr.[foundIdx]
-        advance state |> ignore
+    let savedChild =
+        if state.LazyPreparse then tryConsumeSavedChild state
+        else ValueNone
+    match savedChild with
+    | ValueSome child ->
+        state.Pos <- child.EndToken
         ParserThreadState.PrivateScopeCounter <- child.PrivateFinish
         return [SDeferredBody child]
-    | _ when not state.LazyPreparse || (isIife && not outerSummary) ->
-        let! struct(body,strictDirective) = parseContents ()
-        validateParameterHeader state strictDirective
-        state.Strict <- enclosingStrict
-        return body
-    | _ ->
+    | ValueNone ->
+        if not state.LazyPreparse || (isIife && not outerSummary) then
+            let! struct(body,strictDirective) = parseContents ()
+            validateParameterHeader state strictDirective
+            state.Strict <- enclosingStrict
+            return body
+        else
             let privateStart = ParserThreadState.PrivateScopeCounter
             let outerChildren = state.Children
             let outerEval, outerThis, outerAwait = state.HasDirectEval, state.UsesThis, state.HasAwait
@@ -2771,10 +2814,12 @@ and private parseFunctionBody state expressionBody = parseTask {
             let vars = scopeNames state
             let struct (references, assigned, hasPat) = popScope state
             if state.SourceId < 0 then state.SourceId <- Js.Runtime.FuncTable.registerSource state.OriginalInput
-            let last = state.Tokens.[state.Pos-1]
+            let endTokenIndex = state.Pos
+            let last = state.Tokens.[endTokenIndex - 1]
             let next = currentTokenInfo state
             let span = {
-                Source = state.OriginalInput; Start = first.Offset; Finish = last.EndOffset
+                Source = state.OriginalInput; Tokens = state.Tokens; StartToken = firstTokenIndex; EndToken = endTokenIndex
+                Start = first.Offset; Finish = last.EndOffset
                 StartLine = first.Line; StartColumn = first.Column
                 ResumeOffset = next.Offset; ResumeLine = next.Line; ResumeColumn = next.Column
                 EndsDivisionContext = Lexer.isDivisionContext last.Token
@@ -2804,7 +2849,7 @@ and private parseFunctionBody state expressionBody = parseTask {
 and private recordStatementPosition state (start: int) (stmt: Stmt) =
     match stmt with
     | SEmpty | SUseStrict | SDeferredBody _ -> ()
-    | _ when start < 0 || start >= state.Tokens.Length -> ()
+    | _ when start < 0 || start >= state.Limit -> ()
     | _ ->
         if state.SourceId < 0 then state.SourceId <- Js.Runtime.FuncTable.registerSource state.OriginalInput
         let token = state.Tokens.[start]
@@ -2872,7 +2917,7 @@ and private parseStmtNested state : Parse<Stmt option> = parseProduction {
     | TLBrace ->
         let! body = parseBlock state
         return emitStmt state (fun () -> SBlock body)
-    | TIdent "with" when state.Pos + 1 < state.Tokens.Length && state.Tokens.[state.Pos + 1].Token = TLParen ->
+    | TIdent "with" when state.Pos + 1 < state.Limit && state.Tokens.[state.Pos + 1].Token = TLParen ->
         advance state |> ignore  // consume 'with'
         if state.Strict then failAt state "with is not allowed in strict code"
         if summarizing state then state.HasDirectEval <- true
@@ -2885,7 +2930,7 @@ and private parseStmtNested state : Parse<Stmt option> = parseProduction {
             match body.Value with
             | SBlock statements -> SWith(tree expr, statements)
             | statement -> SWith(tree expr, [ statement ]))
-    | TIdent _ when state.Pos + 1 < state.Tokens.Length && state.Tokens.[state.Pos + 1].Token = TColon ->
+    | TIdent _ when state.Pos + 1 < state.Limit && state.Tokens.[state.Pos + 1].Token = TColon ->
         // Gather contiguous labels before parsing their shared statement.
         let labels = ResizeArray<string>()
         while (match peek state with
@@ -3591,7 +3636,7 @@ and private forTargetHead state =
     // a classic init (`a ? b in c : d`); one after the `:` is not (`a ? b : c in d`),
     // and takes the for-in path, which rejects the conditional as a target.
     let mutable openConditionals = 0
-    while result.IsNone && i < state.Tokens.Length do
+    while result.IsNone && i < state.Limit do
         match state.Tokens.[i].Token with
         | TLBracket | TLBrace | TLParen -> depth <- depth + 1
         | TRBracket | TRBrace | TRParen ->
@@ -3742,26 +3787,37 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
     do
         let mutable depth = 0
         let mutable i = state.Pos
+        let children = state.SavedChildren
+        let mutable childIdx = 0
         let mutable prev: TokenInfo option = None
-        while i < state.Tokens.Length && depth >= 0 do
-            let info = state.Tokens.[i]
-            match info.Token with
-            | TLBrace | TLParen | TLBracket -> depth <- depth + 1
-            | TRBrace | TRParen | TRBracket -> depth <- depth - 1
-            | TPrivateIdent name when depth = 0 ->
-                let atMemberStart =
-                    match prev with
-                    | None -> true
-                    | Some p ->
-                        p.Line < info.Line
-                        || (match p.Token with
-                            | TLBrace | TSemi | TRBrace | TDeferredBody _ | TStatic | TAsync | TStar | TIdent _ -> true
-                            | _ -> false)
-                if atMemberStart then getOrCreatePrivateSymbol name |> ignore
-            | TEof -> depth <- -1
-            | _ -> ()
-            prev <- Some info
-            i <- i + 1
+        while i < state.Limit && depth >= 0 do
+            while childIdx < children.Length && children.[childIdx].StartToken < i do
+                childIdx <- childIdx + 1
+            if childIdx < children.Length && children.[childIdx].StartToken = i then
+                let child = children.[childIdx]
+                if child.EndToken > child.StartToken then
+                    prev <- Some state.Tokens.[child.EndToken - 1]
+                i <- child.EndToken
+                childIdx <- childIdx + 1
+            else
+                let info = state.Tokens.[i]
+                match info.Token with
+                | TLBrace | TLParen | TLBracket -> depth <- depth + 1
+                | TRBrace | TRParen | TRBracket -> depth <- depth - 1
+                | TPrivateIdent name when depth = 0 ->
+                    let atMemberStart =
+                        match prev with
+                        | None -> true
+                        | Some p ->
+                            p.Line < info.Line
+                            || (match p.Token with
+                                | TLBrace | TSemi | TRBrace | TStatic | TAsync | TStar | TIdent _ -> true
+                                | _ -> false)
+                    if atMemberStart then getOrCreatePrivateSymbol name |> ignore
+                | TEof -> depth <- -1
+                | _ -> ()
+                prev <- Some info
+                i <- i + 1
     let mutable constructorParams = []
     let mutable constructorBody = []
     let mutable methods: (string * bool * bool * bool * string list * Stmt list) list = []
@@ -3807,14 +3863,14 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
         // Skip semicolons (empty statements in class body)
         if matchTok state TSemi then () else
         let startsModifiedMember () =
-            state.Pos + 1 < state.Tokens.Length &&
+            state.Pos + 1 < state.Limit &&
             (match state.Tokens.[state.Pos + 1].Token with
              | TPrivateIdent _ | TLBracket | TStar -> true
              | tok -> isLiteralPropertyName tok)
         // `static { ... }`: a static initialization block, run with `this` the class.
         if check state TStatic && isUnescapedWord 6 (currentTokenInfo state) &&
-           state.Pos + 1 < state.Tokens.Length &&
-           (match state.Tokens.[state.Pos + 1].Token with TLBrace | TDeferredBody _ -> true | _ -> false) then
+           state.Pos + 1 < state.Limit &&
+           (match state.Tokens.[state.Pos + 1].Token with TLBrace -> true | _ -> false) then
             advance state |> ignore
             let blockStart = state.Pos
             let! parameters, body = staticBlockBody blockStart
@@ -3871,7 +3927,7 @@ and private parseClassBody state className (visibleName: Expr) = parseTask {
                 if isStatic then staticComputedMethods <- Set.add computedMethods.Length staticComputedMethods
                 computedMethods <- computedMethods @ [(tree keyExpr, parameters, body)]
         elif not isAsync && not isGenerator && isAccessorPrefix (currentTokenInfo state) &&
-             state.Pos + 1 < state.Tokens.Length && state.Tokens.[state.Pos + 1].Token = TLBracket then
+             state.Pos + 1 < state.Limit && state.Tokens.[state.Pos + 1].Token = TLBracket then
             // `get [expr]() {}` / `set [expr](v) {}`
             let isGetter = isUnescapedWord 3 (currentTokenInfo state) && (peek state = TIdent "get")
             advance state |> ignore  // get / set
@@ -4235,8 +4291,7 @@ let parseDeferredBody (span: DeferredBody) : Stmt list =
         ParserThreadState.PrivateScopeCounter <- span.PrivateStart
         ParserThreadState.PrivateSymbolMap <- span.PrivateNames
         ParserThreadState.PrivateSymbolStack <- span.PrivateScopes
-        let tokens = Lexer.tokenizeBodyRange span
-        let state = createState tokens span.Source true
+        let state = createState span.Tokens span.StartToken span.EndToken span.Source true
         state.Strict <- span.IsStrict
         state.SourceId <- span.SourceId
         state.ModuleUrl <- span.ModuleUrl
@@ -4312,7 +4367,7 @@ let parseDynamicFunction (isAsync: bool) (name: string) (parameters: DynamicPara
                { synthetic TEof source.Length (lastLine + 1) with EndOffset = source.Length } |] ]
     let closeParen = 1 + parameterTokens.Length
     let closeBrace = closeParen + 2 + bodyTokens.Length
-    let state = createState tokens source false
+    let state = createState tokens 0 tokens.Length source false
     let parsed =
         parseRun (parseFunctionHeaderScope state None false (fun () -> parseTask {
             let! parameterList, defaults = parseParametersWithDefaults state
@@ -4339,7 +4394,7 @@ let private parseSource defaultDefer inheritedStrict moduleUrl importBaseUrl (in
         | "1" -> true
         | "0" -> false
         | _ -> defaultDefer
-    let state = createState tokens input lazyPreparse
+    let state = createState tokens 0 tokens.Length input lazyPreparse
     state.ModuleUrl <- moduleUrl
     if moduleUrl.IsSome then state.Declarations <- DeclarationRegion(null,null,true)
     state.Strict <- inheritedStrict || moduleUrl.IsSome

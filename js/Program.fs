@@ -532,6 +532,7 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.YoungFromBase) (int64 youngFromBase)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.YoungToBase) (int64 youngToBase)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.YoungSize) (int64 heap.SpaceSize)
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.GcYoungSurvivorEnd) (int64 imageAllocPtr)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.OldGenBase) (int64 (heap.OldGenBase()))
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.OldAllocPtr) (int64 oldCurBase + image.OldUsedBytes)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.OldGenEnd) (int64 (heap.OldGenEnd()))

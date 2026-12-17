@@ -238,7 +238,7 @@ type RuntimeContext =
     val mutable ValidityCellLimit: int64          // [560:8] Byte size of the validity cell array (allocation limit)
     [<Js.IR.StructLayout.TaggedValue>] val mutable RegexLegacyInput: int64 // [568:8] subject of RegExp.$1…$9
     val mutable StackLimit: int64                 // [576:8] lowest RSP JS function entry may run at (0: no check)
-    val mutable Unused584: int64                  // [584:8] unused
+    val mutable GcYoungSurvivorEnd: int64         // [584:8] end of age-1 survivors in active nursery
     val mutable Unused592: int64                  // [592:8] unused
     val mutable JsonParseNext: int64              // [600:8] next input offset from JSON parser helpers
     val mutable JsonParseSourceSlot: int64        // [608:8] native root slot for active JSON source string
@@ -418,6 +418,7 @@ module ContextOffsets =
     let RegexLegacyInput = 568L
     /// The baseline prologue throws RangeError below it (StackGuard, Compile.runWithHeapNamedCore).
     let StackLimit = 576L
+    let GcYoungSurvivorEnd = Js.IR.RuntimeContextLayout.GcYoungSurvivorEnd
     let JsonParseNext = 600L
     let JsonParseSourceSlot = 608L
     let FetchResponseFactory = 616L
@@ -513,6 +514,14 @@ let NativeShapeTransitionEntrySize = 32
 let DescriptorMissCacheOffset = int64 NativeShapeTransitionBucketCapacity * int64 NativeShapeTransitionBucketSize
 let DescriptorMissCacheCapacity = 4096L
 let DescriptorMissCacheEntrySize = 16L
+// Lazy per-shape open-addressing property hash side-table (for propCount > 8).
+// Appended to the transition-bucket mapping so resets/snapshots start clean automatically.
+let ShapePropDirOffset = DescriptorMissCacheOffset + DescriptorMissCacheCapacity * DescriptorMissCacheEntrySize
+let ShapePropDirCapacity = 1048576L
+let ShapePropDirBytes = ShapePropDirCapacity * 4L
+let ShapePropPoolMetaOffset = ShapePropDirOffset + ShapePropDirBytes
+let ShapePropPoolOffset = ShapePropPoolMetaOffset + 16L
+let ShapePropPoolBytes = 32L * 1024L * 1024L
 
 [<Literal>]
 let NativeHiddenShapeTransitionBucketCapacity = HiddenShapeLayout.TransitionBucketCapacity
@@ -673,11 +682,17 @@ let initNativeHiddenShapeTable () =
     Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.HiddenSlotICEntryCapacity), int64 NativeHiddenSlotICEntryCapacity)
 
 let initNativeShapeTransitionTable () =
-    let bucketRegionBytes = DescriptorMissCacheOffset + DescriptorMissCacheCapacity * DescriptorMissCacheEntrySize
+    let bucketRegionBytes = ShapePropPoolOffset + ShapePropPoolBytes
     if nativeShapeTransitionBuckets = 0n then
         nativeShapeTransitionBuckets <- NativeVirtualMemory.allocateZeroed bucketRegionBytes
     else
-        NativeVirtualMemory.clear nativeShapeTransitionBuckets bucketRegionBytes
+        NativeVirtualMemory.clear nativeShapeTransitionBuckets ShapePropDirOffset
+        let maxIdx = Marshal.ReadInt64(nativeShapeTransitionBuckets + nativeint (ShapePropPoolMetaOffset + 8L))
+        if maxIdx > 0L then
+            let clearDirBytes = min ShapePropDirBytes (maxIdx * 4L)
+            NativeVirtualMemory.clear (nativeShapeTransitionBuckets + nativeint ShapePropDirOffset) clearDirBytes
+        Marshal.WriteInt64(nativeShapeTransitionBuckets + nativeint ShapePropPoolMetaOffset, 0L)
+        Marshal.WriteInt64(nativeShapeTransitionBuckets + nativeint (ShapePropPoolMetaOffset + 8L), 0L)
 
     if nativeShapeTransitionEntries = 0n then
         nativeShapeTransitionEntries <-
@@ -689,6 +704,18 @@ let initNativeShapeTransitionTable () =
     Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ShapeTransitionEntriesBase), int64 nativeShapeTransitionEntries)
     Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ShapeTransitionEntryCapacity), int64 NativeShapeTransitionEntryCapacity)
     Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ShapeTransitionCount), 0L)
+
+let clearShapePropHashRange (startIndex: int64) (endIndexExclusive: int64) =
+    if nativeShapeTransitionBuckets <> 0n then
+        let s = max 0L startIndex
+        let e = min ShapePropDirCapacity endIndexExclusive
+        if e > s then
+            NativeVirtualMemory.clear
+                (nativeShapeTransitionBuckets + nativeint (ShapePropDirOffset + s * 4L))
+                ((e - s) * 4L)
+        if s = 0L then
+            Marshal.WriteInt64(nativeShapeTransitionBuckets + nativeint ShapePropPoolMetaOffset, 0L)
+            Marshal.WriteInt64(nativeShapeTransitionBuckets + nativeint (ShapePropPoolMetaOffset + 8L), 0L)
 
 /// One process-wide native table as part of a runtime image: the used entries and
 /// the non-empty bucket heads as (bucket index, head) pairs.
@@ -884,6 +911,8 @@ module ICGuardSentinel =
     [<Literal>]
     let OwnDynMapEntry = 0x444D5901L
     [<Literal>]
+    let ComputedOwnShape = 0x434F5301L
+    [<Literal>]
     let FunctionPrototype = 0x46504E01L
     /// ProtoValidity of a named-read entry for an own accessor in a shape slot: the entry's
     /// ByteOffset names the slot, which holds the getter (read live at each hit). Own-data
@@ -894,6 +923,12 @@ module ICGuardSentinel =
     let WriteTransitionFlag = 0x40000000L
     [<Literal>]
     let WriteTransitionCellMask = 0x3FFFFFFFL
+    [<Literal>]
+    let InheritedEntryFlag = 0x80000000L
+    [<Literal>]
+    let InheritedAccessorFlag = 0x40000000L
+    [<Literal>]
+    let InheritedCellMask = 0x3FFFFFFFL
 
 /// IC state constants
 module ICState =

@@ -386,6 +386,7 @@ module Context =
     let OldGenEnd = 104
     let CardSummaryBase = 376
     let YoungLimit = 384
+    let GcYoungSurvivorEnd = int RuntimeContextLayout.GcYoungSurvivorEnd
     let CardShift = RuntimeContextLayout.CardShift
     let CardSummaryShift = RuntimeContextLayout.CardSummaryShift
     let GcOldCurBase = int RuntimeContextLayout.GcOldCurBase

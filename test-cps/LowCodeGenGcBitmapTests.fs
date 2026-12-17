@@ -190,8 +190,10 @@ let private testTaggedWordStoreBarrier wide =
     let collectAndCheck =
         setAllocEndToCurrent
             (LetJsNewArray(r 6, [Lit 1L],
-                LetHeapLoad(r 7, W32, Vreg (r 0), slot,
-                    Return(Vreg (r 7)))))
+                setAllocEndToCurrent
+                    (LetJsNewArray(r 8, [Lit 1L],
+                        LetHeapLoad(r 7, W32, Vreg (r 0), slot,
+                            Return(Vreg (r 7)))))))
     let store =
         if wide then
             LetJsNewArray(r 2, [Lit (smi 42L)],
@@ -205,10 +207,11 @@ let private testTaggedWordStoreBarrier wide =
                         HeapStore(W32, Vreg (r 0), slot, Vreg (r 2), collectAndCheck))))
     let main =
         LetJsNewArray(r 0, [Lit 1L; Lit 1L],
-            setAllocEndToCurrent (LetJsNewArray(r 1, [Lit 1L], store)))
+            setAllocEndToCurrent (LetJsNewArray(r 1, [Lit 1L],
+                setAllocEndToCurrent (LetJsNewArray(r 5, [Lit 1L], store)))))
     let run = runLow name main
     let youngLimit = Js.Runtime.Context.readCtx64 (int ContextOffsets.YoungLimit)
-    require (run.GcDelta >= 2L && run.Result >= youngLimit && run.Result &&& 7L = 0L)
+    require (run.GcDelta >= 4L && run.Result >= youngLimit && run.Result &&& 7L = 0L)
         (sprintf "%s: expected a promoted child, got 0x%X after %d collections" name run.Result run.GcDelta)
     let heapBase = Js.Runtime.Context.readCtx64 (int ContextOffsets.HeapBase)
     requireEq name (smi 42L) (int64 (Marshal.ReadInt32(nativeint (heapBase + run.Result) + 8n)))
@@ -248,9 +251,13 @@ let private testNurseryInitThenOldMutation () =
                         LetPrim(ri 8, LowOp(IAdd W64), [Vreg (r 5); Vreg (r 7)], Return(Vreg (ri 8)))))))
     let mutateOld =
         setAllocEndToCurrent
-            (LetJsNewArray(next, [Lit (smi 42L)],
-                HeapStore(W32, Vreg owner, 12L, Vreg next,
-                    setAllocEndToCurrent (LetJsNewArray(r 9, [Lit 1L], readBoth)))))
+            (LetJsNewArray(r 12, [Lit 1L],
+                setAllocEndToCurrent
+                    (LetJsNewArray(next, [Lit (smi 42L)],
+                        HeapStore(W32, Vreg owner, 12L, Vreg next,
+                            setAllocEndToCurrent
+                                (LetJsNewArray(r 9, [Lit 1L],
+                                    setAllocEndToCurrent (LetJsNewArray(r 13, [Lit 1L], readBoth)))))))))
     let init =
         HeapStore(W32, Vreg owner, 0L, Lit (int64 (0x4204 ||| (2 <<< 16))),
             HeapStore(W32, Vreg owner, 4L, Lit 0L,
@@ -262,7 +269,7 @@ let private testNurseryInitThenOldMutation () =
                 LetPrim(owner, LowBuiltin "heap_ref_from_abs_ptr", [Vreg (ra 10)],
                     LetPtrAdd(ra 11, Vreg (ra 10), Lit 16L, SetAllocPtr(Vreg (ra 11), init)))))
     let run = runLow name main
-    require (run.GcDelta >= 2L) (sprintf "%s: expected two collections" name)
+    require (run.GcDelta >= 4L) (sprintf "%s: expected four collections" name)
     requireEq name (smi 11L + smi 42L) run.Result
     printOk name run
 

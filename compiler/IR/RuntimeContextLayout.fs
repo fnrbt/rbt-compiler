@@ -12,6 +12,9 @@ let MicrotaskQueueHead = 120L
 let MicrotaskQueueTail = 128L
 
 [<Literal>]
+let GcYoungSurvivorEnd = 584L
+
+[<Literal>]
 let ShapeTransitionBucketsBase = 680L
 
 [<Literal>]
