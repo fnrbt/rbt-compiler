@@ -14,10 +14,30 @@ module Layout = Js.QuoteLang.CoroutineLayout
 module AsyncGen = Js.QuoteLang.CoroutineLayout.AsyncGenerator
 
 type PromiseBrand = PromiseBrand
-type PromiseReactionBrand = PromiseReactionBrand
 type PromiseCapabilityBrand = PromiseCapabilityBrand
 type PromiseSettledResultBrand = PromiseSettledResultBrand
 type PromiseRejectionEventBrand = PromiseRejectionEventBrand
+
+module private ReactionSlot =
+    let kind = 0L
+    let slotA = 1L
+    let slotB = 2L
+    let slotC = 3L
+    let state = 4L
+    let value = 5L
+    let count = 6L
+
+module private ReactionKind =
+    let plain = 0L
+    let await = 1L
+    let thenable = 2L
+
+module private ControllerSlot =
+    let result = 0L
+    let values = 1L
+    let remaining = 2L
+    let settled = 3L
+    let count = 4L
 
 let promiseGlobalsQuotation : Expr<JsHeap.Value> =
     <@
@@ -49,6 +69,8 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 elif speciesKind = JsHeap.ValueKind.function_ then species
                 else typeError (JsHeap.stringLiteral "Promise species is not a constructor")
 
+        let unhandledDrainCell = JsHeap.newArray 1L
+
         let rec isUndefinedOrNull (value: JsHeap.Value) =
             let kind = JsHeap.kind value
             kind = JsHeap.ValueKind.undefined || kind = JsHeap.ValueKind.null_
@@ -58,14 +80,6 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
 
         and isFunction (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.function_
-
-        and intProp (obj: JsHeap.Value) (name: JsHeap.Name) =
-            let value = JsHeap.get obj name
-            if JsHeap.kind value = JsHeap.ValueKind.number then JsHeap.intValue value else 0L
-
-        and setIntProp (obj: JsHeap.Value) (name: JsHeap.Name) (value: int64) =
-            JsHeap.set obj name (JsHeap.int value) |> ignore
-            value
 
         and publish (name: JsHeap.Name) (value: JsHeap.Value) =
             let globalObj = JsHeap.globalThis()
@@ -230,13 +244,20 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         /// Runs once the microtask queue holds nothing else (HTML notifies about rejected
         /// promises at the end of a microtask checkpoint): it moves itself to the back while
         /// other microtasks are queued, so a handler attached by any of them still counts.
+        and unhandledDrainCallback () =
+            let existing = JsHeap.arrayGetIndex unhandledDrainCell 0L
+            if isFunction existing then
+                existing
+            else
+                let callback = JsHeap.functionValue drainUnhandledRejections (JsHeap.nameLiteral "Promise.drainUnhandledRejections")
+                JsHeap.arraySet unhandledDrainCell 0L callback |> ignore
+                callback
+
         and drainUnhandledRejections (_thisArg: JsHeap.Value) =
             let empty = HostTimer.microtaskEmpty()
             let vmMode = JsHeap.kind (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.domState) = JsHeap.ValueKind.object
             if vmMode && HostTimer.microtaskHead() <> empty then
-                HostTimer.enqueueMicrotask
-                    (JsHeap.functionValue drainUnhandledRejections (JsHeap.nameLiteral "Promise.drainUnhandledRejections"))
-                |> ignore
+                HostTimer.enqueueMicrotask (unhandledDrainCallback()) |> ignore
             else
                 let queue = unhandledQueue()
                 let len = JsHeap.arrayLength queue
@@ -254,11 +275,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             let first = JsHeap.arrayLength queue = 0L
             JsHeap.arrayPush queue promise |> ignore
             if first then
-                HostTimer.enqueueMicrotask
-                    (JsHeap.functionValue
-                        drainUnhandledRejections
-                        (JsHeap.nameLiteral "Promise.drainUnhandledRejections"))
-                |> ignore
+                HostTimer.enqueueMicrotask (unhandledDrainCallback()) |> ignore
             JsHeap.undefined()
 
         and reactionDrainCallback () =
@@ -275,43 +292,47 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and queueReaction (reaction: JsHeap.Value) (state: int64) (value: JsHeap.Value) =
-            JsHeap.set reaction (JsHeap.nameLiteral "state") (JsHeap.int state) |> ignore
-            JsHeap.set reaction (JsHeap.nameLiteral "value") value |> ignore
+            JsHeap.arraySet reaction ReactionSlot.state (JsHeap.int state) |> ignore
+            JsHeap.arraySet reaction ReactionSlot.value value |> ignore
             let queued = reactionQueue()
+            let wasEmpty = JsHeap.arrayLength queued = 0L
             JsHeap.arrayPush queued reaction |> ignore
-            scheduleReactionDrain() |> ignore
+            if wasEmpty then
+                scheduleReactionDrain() |> ignore
             JsHeap.undefined()
 
-        /// A queue entry whose `child` is null is an engine job (stage S4), not a
+        /// A queue entry whose `kind` is not `plain` is an engine job (stage S4), not a
         /// `then` reaction: the continuation of an `await`, or the job that calls a
         /// thenable's `then`. They take their turn in the same FIFO queue.
         and runReaction (reaction: JsHeap.Value) =
-            if JsHeap.kind (JsHeap.get reaction (JsHeap.nameLiteral "child")) = JsHeap.ValueKind.null_ then
-                runEngineJob reaction
-            else
+            let kind = JsHeap.intValue (JsHeap.arrayGetIndex reaction ReactionSlot.kind)
+            if kind = ReactionKind.plain then
                 runPlainReaction reaction
+            else
+                runEngineJob reaction kind
 
-        and runEngineJob (reaction: JsHeap.Value) =
-            let stateValue = JsHeap.get reaction (JsHeap.nameLiteral "state")
-            let state = if JsHeap.kind stateValue = JsHeap.ValueKind.number then JsHeap.intValue stateValue else 0L
-            let act = JsHeap.get reaction (JsHeap.nameLiteral "activation")
-            if JsHeap.kind act = JsHeap.ValueKind.array then
+        and runEngineJob (reaction: JsHeap.Value) (kind: int64) =
+            let state = JsHeap.intValue (JsHeap.arrayGetIndex reaction ReactionSlot.state)
+            if kind = ReactionKind.await then
                 // The awaited promise settled: resume the async function with the
                 // value (Next) or raise the reason at the await (Throw).
+                let act = JsHeap.arrayGetIndex reaction ReactionSlot.slotA
+                let resume = JsHeap.arrayGetIndex reaction ReactionSlot.slotB
+                let value = JsHeap.arrayGetIndex reaction ReactionSlot.value
                 let mode = if state = 2L then Layout.modeThrow else Layout.modeNext
                 JsHeap.call3
-                    (JsHeap.get reaction (JsHeap.nameLiteral "resume"))
+                    resume
                     (JsHeap.undefined())
                     act
                     (JsHeap.int mode)
-                    (JsHeap.get reaction (JsHeap.nameLiteral "value"))
+                    value
                 |> ignore
             else
                 // NewPromiseResolveThenableJob: thenable.then(resolve, reject) with a
                 // fresh pair of resolving functions of which only the first call counts.
-                let target = JsHeap.get reaction (JsHeap.nameLiteral "target")
-                let thenable = JsHeap.get reaction (JsHeap.nameLiteral "thenable")
-                let thenFn = JsHeap.get reaction (JsHeap.nameLiteral "thenFn")
+                let target = JsHeap.arrayGetIndex reaction ReactionSlot.slotA
+                let thenable = JsHeap.arrayGetIndex reaction ReactionSlot.slotB
+                let thenFn = JsHeap.arrayGetIndex reaction ReactionSlot.slotC
                 let flag = JsHeap.newArray 1L
                 JsHeap.arraySet flag 0L (JsHeap.bool false) |> ignore
                 let resolveCallback (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
@@ -338,15 +359,14 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and runPlainReaction (reaction: JsHeap.Value) =
-            let stateValue = JsHeap.get reaction (JsHeap.nameLiteral "state")
-            let state = if JsHeap.kind stateValue = JsHeap.ValueKind.number then JsHeap.intValue stateValue else 0L
-            let value = JsHeap.get reaction (JsHeap.nameLiteral "value")
-            let child = JsHeap.get reaction (JsHeap.nameLiteral "child")
+            let state = JsHeap.intValue (JsHeap.arrayGetIndex reaction ReactionSlot.state)
+            let value = JsHeap.arrayGetIndex reaction ReactionSlot.value
+            let child = JsHeap.arrayGetIndex reaction ReactionSlot.slotC
             let handler =
                 if state = 1L then
-                    JsHeap.get reaction (JsHeap.nameLiteral "onFulfilled")
+                    JsHeap.arrayGetIndex reaction ReactionSlot.slotA
                 else
-                    JsHeap.get reaction (JsHeap.nameLiteral "onRejected")
+                    JsHeap.arrayGetIndex reaction ReactionSlot.slotB
             if isFunction handler then
                 let mapped = JsHeap.call1Protected handler (JsHeap.undefined()) value
                 if JsHeap.hasException() then
@@ -440,10 +460,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 if JsHeap.hasException() then
                     settlePromise promise 2L (JsHeap.takeException())
                 elif isFunction thenFn then
-                    let job = makeReaction (JsHeap.undefined()) (JsHeap.undefined()) (JsHeap.null_())
-                    JsHeap.set job (JsHeap.nameLiteral "target") promise |> ignore
-                    JsHeap.set job (JsHeap.nameLiteral "thenable") value |> ignore
-                    JsHeap.set job (JsHeap.nameLiteral "thenFn") thenFn |> ignore
+                    let job = makeReaction ReactionKind.thenable promise value thenFn
                     queueReaction job 1L (JsHeap.undefined()) |> ignore
                     promise
                 else
@@ -480,9 +497,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
 
         and awaitContinuation (value: JsHeap.Value) (act: JsHeap.Value) (resume: JsHeap.Value) =
             let awaited = promiseResolveIntrinsic value
-            let reaction = makeReaction (JsHeap.undefined()) (JsHeap.undefined()) (JsHeap.null_())
-            JsHeap.set reaction (JsHeap.nameLiteral "activation") act |> ignore
-            JsHeap.set reaction (JsHeap.nameLiteral "resume") resume |> ignore
+            let reaction = makeReaction ReactionKind.await act resume (JsHeap.null_())
             markPromiseHandled awaited |> ignore
             let state = stateOf awaited
             if state = 0L then
@@ -491,41 +506,46 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 queueReaction reaction state (valueOf awaited) |> ignore
             JsHeap.undefined()
 
-        and makeReaction (onFulfilled: JsHeap.Value) (onRejected: JsHeap.Value) (child: JsHeap.Value) =
-            JsObjectDef.defineDefault<PromiseReactionBrand> [
-                JsObjectDef.data (JsHeap.nameLiteral "onFulfilled") onFulfilled
-                JsObjectDef.data (JsHeap.nameLiteral "onRejected") onRejected
-                JsObjectDef.data (JsHeap.nameLiteral "child") child
-            ]
-            |> JsObjectDef.value
+        and makeReaction (kind: int64) (slotA: JsHeap.Value) (slotB: JsHeap.Value) (slotC: JsHeap.Value) =
+            let reaction = JsHeap.newArray ReactionSlot.count
+            JsHeap.arraySet reaction ReactionSlot.kind (JsHeap.int kind) |> ignore
+            JsHeap.arraySet reaction ReactionSlot.slotA slotA |> ignore
+            JsHeap.arraySet reaction ReactionSlot.slotB slotB |> ignore
+            JsHeap.arraySet reaction ReactionSlot.slotC slotC |> ignore
+            JsHeap.arraySet reaction ReactionSlot.state (JsHeap.int 0L) |> ignore
+            JsHeap.arraySet reaction ReactionSlot.value (JsHeap.undefined()) |> ignore
+            reaction
 
         and makeController (result: JsHeap.Value) (values: JsHeap.Value) (remaining: int64) =
-            let controller = JsHeap.newObject()
-            JsHeap.set controller (JsHeap.nameLiteral "result") result |> ignore
-            JsHeap.set controller (JsHeap.nameLiteral "values") values |> ignore
-            JsHeap.set controller (JsHeap.nameLiteral "remaining") (JsHeap.int remaining) |> ignore
-            JsHeap.set controller (JsHeap.nameLiteral "done") (JsHeap.int 0L) |> ignore
+            let controller = JsHeap.newArray ControllerSlot.count
+            JsHeap.arraySet controller ControllerSlot.result result |> ignore
+            JsHeap.arraySet controller ControllerSlot.values values |> ignore
+            JsHeap.arraySet controller ControllerSlot.remaining (JsHeap.int remaining) |> ignore
+            JsHeap.arraySet controller ControllerSlot.settled (JsHeap.bool false) |> ignore
             controller
 
         and controllerDone (controller: JsHeap.Value) =
-            intProp controller (JsHeap.nameLiteral "done") <> 0L
+            JsHeap.arrayGetIndex controller ControllerSlot.settled = JsHeap.bool true
 
         and markControllerDone (controller: JsHeap.Value) =
-            setIntProp controller (JsHeap.nameLiteral "done") 1L |> ignore
+            JsHeap.arraySet controller ControllerSlot.settled (JsHeap.bool true) |> ignore
 
         and controllerResult (controller: JsHeap.Value) =
-            JsHeap.get controller (JsHeap.nameLiteral "result")
+            JsHeap.arrayGetIndex controller ControllerSlot.result
 
         and controllerValues (controller: JsHeap.Value) =
-            JsHeap.get controller (JsHeap.nameLiteral "values")
+            JsHeap.arrayGetIndex controller ControllerSlot.values
+
+        and controllerRemaining (controller: JsHeap.Value) =
+            JsHeap.intValue (JsHeap.arrayGetIndex controller ControllerSlot.remaining)
 
         and decrementRemaining (controller: JsHeap.Value) =
-            let next = intProp controller (JsHeap.nameLiteral "remaining") - 1L
-            setIntProp controller (JsHeap.nameLiteral "remaining") next |> ignore
+            let next = controllerRemaining controller - 1L
+            JsHeap.arraySet controller ControllerSlot.remaining (JsHeap.int next) |> ignore
             next
 
         and resolveControllerIfDone (controller: JsHeap.Value) =
-            if not (controllerDone controller) && intProp controller (JsHeap.nameLiteral "remaining") <= 0L then
+            if not (controllerDone controller) && controllerRemaining controller <= 0L then
                 markControllerDone controller
                 resolvePromise (controllerResult controller) (controllerValues controller) |> ignore
             JsHeap.undefined()
@@ -869,7 +889,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         /// PerformPromiseThen with an intrinsic result promise, without consulting @@species.
         and chainReactions (thisArg: JsHeap.Value) (onFulfilled: JsHeap.Value) (onRejected: JsHeap.Value) =
             let child = makePromise 0L (JsHeap.undefined())
-            let reaction = makeReaction onFulfilled onRejected child
+            let reaction = makeReaction ReactionKind.plain onFulfilled onRejected child
             let state = stateOf thisArg
             if state = 0L || state = 1L || state = 2L then
                 markPromiseHandled thisArg |> ignore
@@ -1230,8 +1250,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                             JsHeap.undefined()
                         let onRejected (_thisArg: JsHeap.Value) (_reason: JsHeap.Value) =
                             if not (controllerDone controller) then
-                                decrementRemaining controller |> ignore
-                                if intProp controller (JsHeap.nameLiteral "remaining") <= 0L then
+                                if decrementRemaining controller <= 0L then
                                     rejectController controller (makeAnyError()) |> ignore
                             JsHeap.undefined()
                         subscribeMemberThen
@@ -1360,6 +1379,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             Layout.ContextSlot.promiseAwait
             (JsHeap.functionValue promiseAwaitIntrinsic (JsHeap.nameLiteral "promiseAwait")) |> ignore
         JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseReactionDrain (reactionDrainCallback()) |> ignore
+        unhandledDrainCallback() |> ignore
         publish (JsHeap.nameLiteral "Promise") (JsClass.classConstructor promiseClass)
     @>
 
@@ -1417,10 +1437,15 @@ let promiseRestoreTimerReactionsQuotation : Expr<JsHeap.Value> =
             let len = JsHeap.arrayLength deferred
             if len > 0L then
                 let queue = reactionQueue()
+                let wasEmpty = JsHeap.arrayLength queue = 0L
                 let mutable i = 0L
                 while i < len do
                     JsHeap.arrayPush queue (JsHeap.arrayGetIndex deferred i) |> ignore
                     i <- i + 1L
                 JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseDeferredReactionQueue (JsHeap.newArray 0L) |> ignore
+                if wasEmpty then
+                    let drain = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseReactionDrain
+                    if JsHeap.kind drain = JsHeap.ValueKind.function_ then
+                        HostTimer.enqueueMicrotask drain |> ignore
         JsHeap.undefined()
     @>
