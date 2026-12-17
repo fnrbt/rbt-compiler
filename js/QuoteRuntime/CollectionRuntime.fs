@@ -473,7 +473,7 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                         else
                             let numTable = collNumberIndexTable coll keysSlot
                             if usable numTable then
-                                JsHeap.internalSetByValue numTable (JsHeap.toString key) (JsHeap.int len) |> ignore
+                                JsHeap.internalSetByValue numTable (JsHeap.toString (normalizedZeroKey key)) (JsHeap.int len) |> ignore
             JsHeap.undefined()
 
         /// Rebuild the arrays without tombstones and install a new table.
