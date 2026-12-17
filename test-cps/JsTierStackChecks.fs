@@ -1869,6 +1869,134 @@ let private argumentsAndIntrinsicsTier depth =
         Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
         Js.Program.resetForNavigation()
 
+let private icArrayCompanionAccessorTier depth =
+    let spine = String.replicate depth "-1"
+    Js.Program.ensureJitInitialized() |> ignore
+    // Verify strict arguments.callee lowers to HL.ICGet so this test directly exercises
+    // ic_slow_get's array-companion accessor path.
+    let makeArgsStmt =
+        SExpr(ECall(ERead(EIntrinsic Js.Lang.Ast.DirectEval, Computed(ELiteral(LNumber(float Js.QuoteLang.JsHeap.IteratorIntrinsic.makeArguments))), false), Some(ELiteral LUndefined), [EVar "arguments"; EVar "%callee"; ELiteral(LBool false)], Plain, false))
+    let strictCalleeAst =
+        { fn 901 [] [ makeArgsStmt; SReturn(Some(ERead(EVar "arguments", Named "callee", false))) ] with
+            RestParameter = Some "arguments"
+            CalleeBinding = Some "%callee" }
+    match Tier.tryCompileTierFunction strictCalleeAst with
+    | Error why -> failwith why
+    | Ok (hlProg, _) ->
+        let seeded = Js.Compile.HlIcSeed.seedHotModule (Js.Object.Shape.ShapeRegistry()) hlProg
+        let rec hasICGet expr =
+            match expr with
+            | HL.ICGet _ -> true
+            | HL.Let(_, rhs, body) -> hasICGet rhs || hasICGet body
+            | HL.LetRec(defs, body) -> List.exists (fun (_, _, _, b) -> hasICGet b) defs || hasICGet body
+            | HL.Seq(a, b) -> hasICGet a || hasICGet b
+            | HL.Return es -> List.exists hasICGet es
+            | _ -> false
+        expect "strict arguments.callee must seed to HL.ICGet" (hasICGet seeded.Main)
+
+    let hadPoison = not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("JS_GC_POISON")))
+    let oldPoison = if hadPoison then false else Js.Runtime.Builtins.setGcPoison true
+    try
+        let opts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+              "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+        let source =
+            "function strictCallee() {" +
+            "  'use strict';" +
+            "  return arguments.callee;" +
+            "}" +
+            "function readArrayAccessor(a) {" +
+            "  return a.g + (a.s === undefined ? 10 : 0);" +
+            "}" +
+            "function readPropMap(a) {" +
+            "  return a.map;" +
+            "}" +
+            "function readArrayMapFallback(a) {" +
+            "  return a.map(function(x) { return x + 1; });" +
+            "}" +
+            "function exerciseByVal(obj, ta, f64, keys, idx) {" +
+            "  var sum = 0;" +
+            "  obj[keys[0]] = idx + 1;" +
+            "  obj[keys[1]] = idx + 2;" +
+            "  obj[0] = idx + 3;" +
+            "  sum += obj['a'] + obj['b'] + obj[0];" +
+            "  sum += (obj[99] === undefined ? 1 : 0);" +
+            "  sum += (obj['missing'] === undefined ? 1 : 0);" +
+            "  obj[1.5] = 7;" +
+            "  sum += obj[1.5];" +
+            "  ta[0] = idx + 10;" +
+            "  ta['1'] = idx + 20;" +
+            "  ta[1.0] = ta[1.0] + 5;" +
+            "  f64[0] = 2.5;" +
+            "  f64[1] = 3.5;" +
+            "  var oob = (ta[99] === undefined && ta[-1] === undefined) ? 1 : 0;" +
+            "  ta[99] = 123;" +
+            "  return sum + ta[0] + ta['1'] + f64[0] + f64[1] + oob;" +
+            "}" +
+            "function readCleanObj(o, k) {" +
+            "  return o[k] + (o[0] === undefined ? 1 : 0) + (o['missing'] === undefined ? 1 : 0);" +
+            "}" +
+            "function churnGc(n) {" +
+            "  var tmp = [];" +
+            "  for (var i = 0; i < n; i++) tmp.push([i, { k: i, v: 's' + i }]);" +
+            "  return tmp.length;" +
+            "}" +
+            "function runAll() {" +
+            "  var strictHits = 0;" +
+            "  for (var i = 0; i < 4; i++) {" +
+            "    try { strictCallee(); return 9001; }" +
+            "    catch (e) { if (!(e instanceof TypeError)) return 9002; strictHits++; }" +
+            "  }" +
+            "  var setterVal = 0;" +
+            "  var arr = [10, 20];" +
+            "  arr.base = 40;" +
+            "  Object.defineProperty(arr, 'g', { get: function() { return this.base + 2; }, configurable: true });" +
+            "  Object.defineProperty(arr, 's', { set: function(v) { setterVal = v; }, configurable: true });" +
+            "  arr.s = 9;" +
+            "  var accRes = 0;" +
+            "  for (var j = 0; j < 3; j++) { churnGc(40); accRes = readArrayAccessor(arr); }" +
+            "  arr.map = 123;" +
+            "  var ownMapVal = 0;" +
+            "  for (var m = 0; m < 3; m++) { ownMapVal = readPropMap(arr); }" +
+            "  delete arr.map;" +
+            "  churnGc(60);" +
+            "  var mapped = null;" +
+            "  for (var m2 = 0; m2 < 3; m2++) { mapped = readArrayMapFallback(arr); }" +
+            "  var big = [5, 6];" +
+            "  big.base = 40;" +
+            "  Object.defineProperty(big, 'g', { get: function() { return this.base + 2; }, configurable: true });" +
+            "  Object.defineProperty(big, 's', { set: function(v) { setterVal = v; }, configurable: true });" +
+            "  big.map = 77;" +
+            "  big.length = 70000;" +
+            "  delete big.map;" +
+            "  churnGc(40);" +
+            "  var bigAcc = readArrayAccessor(big);" +
+            "  var bigMapped = readArrayMapFallback(big);" +
+            "  if (bigMapped[0] !== 6 || bigMapped[1] !== 7) return 9003;" +
+            "  var plainObj = {};" +
+            "  var ta = new Uint8Array(4);" +
+            "  var f64 = new Float64Array(2);" +
+            "  var keys = ['a', 'b'];" +
+            "  var byValRes = 0;" +
+            "  for (var b = 0; b < 3; b++) { churnGc(30); byValRes = exerciseByVal(plainObj, ta, f64, keys, 5); }" +
+            "  var cleanObj = { a: 10, b: 20 };" +
+            "  var cleanRes = 0;" +
+            "  for (var c = 0; c < 3; c++) { cleanRes = readCleanObj(cleanObj, 'a'); }" +
+            "  return strictHits + accRes + setterVal + ownMapVal + (mapped[0] + mapped[1]) + (bigAcc + big[0]) + (byValRes + cleanRes)" + spine + ";" +
+            "}" +
+            "runAll()"
+        let actual, trace = runTieredPageScript "stack-js-tier-ic-array-companion-accessor" opts source
+        expect "icArrayCompanionAccessorTier expected strictCallee call tier entry" (trace.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
+        expect "icArrayCompanionAccessorTier expected readArrayAccessor call tier entry" (trace.Contains("[tier-enter] call FuncId=2 ",StringComparison.Ordinal))
+        expect "icArrayCompanionAccessorTier expected readArrayMapFallback call tier entry" (trace.Contains("[tier-enter] call FuncId=4 ",StringComparison.Ordinal))
+        let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+        expect (sprintf "expected verify-errors=0, got slot=%d val=%d" verifySlot verifyVal) (verifySlot = 0L && verifyVal = 0L)
+        expectNumber "icArrayCompanionAccessorTier result" (371 - depth) actual
+    finally
+        if not hadPoison then Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
@@ -1895,4 +2023,5 @@ let cases : (string * (int -> unit)) list =
       "js-primitive-string-write-guard",primitiveStringWriteGuard
       "js-proxy-gopd-gc-poison",proxyGetOwnPropertyDescriptorGcPoison
       "js-tier-rest-params",restParametersTier
+      "js-tier-ic-array-companion-accessor",icArrayCompanionAccessorTier
       "js-hl-receiver-dags",receiverDags; "js-ir-dump",shapeDump; "js-hl-with",withChain; "js-hl-ic-seed",icSeed; "js-compiler-thread",compilerThread ]
