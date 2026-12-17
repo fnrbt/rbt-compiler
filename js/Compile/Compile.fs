@@ -3103,12 +3103,10 @@ let private measureCompileUnitTicks enabled (work: unit -> unit) =
         work()
         0L
 
-/// B4 closures always supply themselves at [rbp+32], even when the closed
-/// optimized function doesn't capture anything. State the extra slot on the
-/// function, not the closure: JS metadata and every existing callee stay intact.
-/// The generic JS prologue handles missing and surplus arguments from argc.
-let private baselineCallableEntry witness (f: Low.FunDef) =
-    let mutable maxReg = (List.maxBy (fun (r: Low.VReg) -> r.Id) f.Params).Id
+let private scanMaxRegAndReturns (f: Low.FunDef) =
+    let mutable maxReg =
+        if List.isEmpty f.Params then 0
+        else (List.maxBy (fun (r: Low.VReg) -> r.Id) f.Params).Id
     let mutable returns = 0
     let work = System.Collections.Generic.Stack<Low.Expr>()
     let note (r: Low.VReg) = maxReg <- max maxReg r.Id
@@ -3119,6 +3117,28 @@ let private baselineCallableEntry witness (f: Low.FunDef) =
         match node with
         | Low.Return _ -> returns <- returns + 1
         | _ -> for child in snd (Low.exprStep node) do work.Push child
+    maxReg, returns
+
+let private wrapReturnAllocPtr (lastReg: int) (allocSlot: Low.Atom) (body: Low.Expr) =
+    // Some page callers (Function.prototype.call, B4 threaded words) reload R12
+    // from context at return. Other internal JIT callers consume live R12. Keep
+    // both current without copying the JS arguments into a wrapper frame.
+    let mutable last = lastReg
+    Low.rewriteBottomUp (fun changed child node ->
+        match node with
+        | Low.Return _ ->
+            let ptr = Low.VReg.stated last ValueKind.RawAddr
+            last <- last - 1
+            Low.LetAllocPtr(ptr, Low.Store(Js.IR.Types.W64, allocSlot, Low.Vreg ptr, node))
+        | _ when changed -> Low.mapChildren child node
+        | _ -> node) body
+
+/// B4 closures always supply themselves at [rbp+32], even when the closed
+/// optimized function doesn't capture anything. State the extra slot on the
+/// function, not the closure: JS metadata and every existing callee stay intact.
+/// The generic JS prologue handles missing and surplus arguments from argc.
+let private baselineCallableEntry witness (f: Low.FunDef) =
+    let maxReg, returns = scanMaxRegAndReturns f
     // Closure conversion can already have inserted an unused env parameter
     // in an escaping, capture-free function. In that case the original B4
     // callee slot is exactly that parameter; inserting another shifts all args.
@@ -3126,35 +3146,37 @@ let private baselineCallableEntry witness (f: Low.FunDef) =
         if f.EnvParam then f.Params
         else f.Params.Head :: Low.VReg.stated (maxReg + 1) ValueKind.Value :: f.Params.Tail
     let envParam = parameters.[1]
-    // Some page callers (Function.prototype.call, B4 threaded words) reload R12
-    // from context at return. Other internal JIT callers consume live R12. Keep
-    // both current without copying the JS arguments into a wrapper frame.
     let allocSlot = Low.Lit (int64 contextPtr + int64 ContextOffsets.AllocPtr)
-    // rewriteBottomUp visits siblings right-to-left. Number its returns
-    // backwards so the leftmost still receives the first fresh register.
-    let mutable last = maxReg + (if f.EnvParam then 0 else 1) + returns
     let isEnvSlotBuiltin prim =
         match Low.primopBuiltinName prim with
         | Some ("baseline_env_slot_get" | "baseline_env_slot_set") -> true
         | _ -> false
-    let body =
+    let bodyWithEnv =
         Low.rewriteBottomUp (fun changed child node ->
             match node with
-            | Low.Return _ ->
-                let ptr = Low.VReg.stated last ValueKind.RawAddr
-                last <- last - 1
-                Low.LetAllocPtr(ptr, Low.Store(Js.IR.Types.W64, allocSlot, Low.Vreg ptr, node))
             | Low.LetPrim(dst, prim, Low.Lit 0L :: restArgs, cont) when isEnvSlotBuiltin prim ->
                 Low.LetPrim(dst, prim, Low.Vreg envParam :: restArgs, child cont)
             | Low.LetPrim(_, prim, args, _) when isEnvSlotBuiltin prim ->
                 failwithf "baselineCallableEntry: expected placeholder 0L first arg for env builtin, got %A" args
             | _ when changed -> Low.mapChildren child node
             | _ -> node) f.Body
+    // rewriteBottomUp visits siblings right-to-left. Number its returns
+    // backwards so the leftmost still receives the first fresh register.
+    let last = maxReg + (if f.EnvParam then 0 else 1) + returns
+    let body = wrapReturnAllocPtr last allocSlot bodyWithEnv
     let witnessed =
         match witness with
         | Some address -> Low.Store(Js.IR.Types.W64, Low.Lit address, Low.Lit -1L, body)
         | None -> body
     { f with EnvParam = true; Params = parameters; Body = witnessed }
+
+/// Escaping pure child closures created inside a tiered function keep their
+/// ClosureConvert-derived ABI (matching their CallMeta), but must still sync
+/// AllocPtr before returning in case a BaselineV4 word called them directly.
+let private wrapEscapingChildEntry (f: Low.FunDef) =
+    let maxReg, returns = scanMaxRegAndReturns f
+    let allocSlot = Low.Lit (int64 contextPtr + int64 ContextOffsets.AllocPtr)
+    { f with Body = wrapReturnAllocPtr (maxReg + returns) allocSlot f.Body }
 
 /// Compile only the selected FuncDef/continuation, never its containing script.
 /// The isolated module returns its single entry as an escaping closure. Its
@@ -3211,8 +3233,12 @@ let private preparePageTierCode
                                     | _ -> ()
                                     if not found then Low.iterExprSteps work.Push node
                                 found
-                            match Map.toList slots with
-                            | [entryLabel, _] ->
+                            let entryLabelOpt =
+                                if Map.containsKey sourceLabel slots then Some sourceLabel
+                                elif slots.Count = 1 then slots |> Map.toSeq |> Seq.tryHead |> Option.map fst
+                                else None
+                            match entryLabelOpt with
+                            | Some entryLabel ->
                                 let entry = low.Functions |> List.find (fun f -> f.Name = entryLabel)
                                 let frame = sprintf "this=%b env=%b direct=%b params=%d args=%d"
                                                 entry.ThisParam entry.EnvParam entry.DirectCallAbi entry.Params.Length arity
@@ -3228,7 +3254,9 @@ let private preparePageTierCode
                                 else
                                     let functions =
                                         low.Functions |> List.map (fun f ->
-                                            if f.Name = entryLabel then baselineCallableEntry witness f else f)
+                                            if f.Name = entryLabel then baselineCallableEntry witness f
+                                            elif Map.containsKey f.Name slots then wrapEscapingChildEntry f
+                                            else f)
                                     let program = { low with Functions = functions }
                                     let bytes, patches, labels =
                                         compileProgramToBytesWithSites (Js.Asm.Backend.current ()) (getBuiltinRegistry()) program true
@@ -3241,8 +3269,12 @@ let private preparePageTierCode
                                             let addr = int64 (writeCodeWithSites jit bytes patches)
                                             registerCodeBlock addr bytes.Length labels
                                             registerExternalPerfMapCodeBlock addr bytes.Length (Map.ofList [sourceLabel, offset])
+                                            for KeyValue(lbl, ftIdx) in slots do
+                                                match Map.tryFind lbl labels with
+                                                | Some lblOffset -> Js.Runtime.FuncTable.patch ftIdx (addr + int64 lblOffset)
+                                                | None -> ()
                                             addr + int64 offset)
-                            | _ -> Error (sprintf "%s: expected one escaping entry, found %d" sourceLabel slots.Count))
+                            | None -> Error (sprintf "%s: missing escaping tier entry in %d slots" sourceLabel slots.Count))
 
 let mutable private suppressPageTieringDepth = 0
 
@@ -3296,8 +3328,8 @@ let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
                    Trace = Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1"
                    PrepareFunction = fun heapBase fn allowedGlobals parentEnvs witness checkGen ->
                         preparePageTierCode jit heapBase fn.Parameters.Length witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunctionWithEnv allowedGlobals parentEnvs fn)
-                   PrepareLoop = fun heapBase fn loop locals allowedGlobals witness checkGen ->
-                        preparePageTierCode jit heapBase locals.Length witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoopWithGlobals allowedGlobals fn loop locals) }
+                   PrepareLoop = fun heapBase fn loop locals allowedGlobals parentEnvs witness checkGen ->
+                        preparePageTierCode jit heapBase locals.Length witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoopWithEnv allowedGlobals parentEnvs fn loop locals) }
 
 let private compileBaselineV4
     (jit: JitCompiler)

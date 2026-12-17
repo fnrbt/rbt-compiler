@@ -1625,7 +1625,30 @@ let compileProgram (program: Program) : HL.Module =
 /// might be a parent environment cell or a script lexical from an earlier script.
 /// Never guess based on the spelling of a name. Properties on supplied JS values
 /// use the normal dynamic JS operations, not a transfer-specific representation.
-let private checkTierBody (scope: Set<string>) (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (body: Stmt list) : Result<bool, string> =
+let rec private validatePureChildFunction (allowedGlobals: Set<string>) (fn: FuncDef) : Result<unit, string> =
+    let fn = materializeFunction fn
+    if fn.Kind <> Ordinary then Error "suspendable child function"
+    elif fn.RestParameter.IsSome then Error "rest argument child function"
+    elif fn.CalleeBinding.IsSome then Error "callee binding child function"
+    else
+        let paramSet = Set.ofList fn.Parameters
+        if paramSet.Count <> List.length fn.Parameters then Error "duplicate child parameter"
+        else
+            match fn.SelfBinding with
+            | Some name when Set.contains name (mentionedNames fn.Body) -> Error "child callee self binding"
+            | _ ->
+                let declared = Set.union paramSet (collectDeclaredNames fn.Body)
+                let childScope =
+                    match fn.Name with
+                    | Some name -> Set.add name declared
+                    | None -> declared
+                match checkTierBody childScope allowedGlobals Map.empty fn.Body with
+                | Error reason -> Error reason
+                | Ok readsReceiver ->
+                    if fn.IsArrow && readsReceiver then Error "arrow child function captures this"
+                    else Ok ()
+
+and private checkTierBody (scope: Set<string>) (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (body: Stmt list) : Result<bool, string> =
     let mutable readsReceiver = false
     let mutable errorReason : string option = None
     let fail reason =
@@ -1655,7 +1678,10 @@ let private checkTierBody (scope: Set<string>) (allowedGlobals: Set<string>) (pa
             for arg in args do push (Walk.Expression arg)
             true
         | Walk.Expression(EIntrinsic _ | EBuiltinCall _) -> fail "intrinsic or builtin call"
-        | Walk.Expression(EFunction _) | Walk.Statement(SFunctionDecl _) -> fail "nested function environment"
+        | Walk.Expression(EFunction fn) | Walk.Statement(SFunctionDecl(_, fn)) ->
+            match validatePureChildFunction allowedGlobals fn with
+            | Ok () -> true
+            | Error reason -> fail reason
         | Walk.Expression(EAwait _ | EYield _ | EYieldStar _) -> fail "suspension"
         | Walk.Statement(SLoop(_, (ForOf | ForIn), init, cond, _, _)) ->
             let validTarget =
@@ -1690,7 +1716,6 @@ let private validateTierFunction (allowedGlobals: Set<string>) (parentEnvs: Map<
     if fn.Kind <> Ordinary then Error "suspendable function"
     elif fn.RestParameter.IsSome then Error "rest argument frame"
     elif fn.CalleeBinding.IsSome then Error "callee binding (an Arguments object)"
-    elif not (Traversal.collectChildFunctions fn.Body).IsEmpty then Error "nested function environment"
     else
         let paramSet = Set.ofList fn.Parameters
         if paramSet.Count <> List.length fn.Parameters then Error "duplicate entry parameter"
@@ -1706,16 +1731,22 @@ let private validateTierFunction (allowedGlobals: Set<string>) (parentEnvs: Map<
                     match checkTierBody declared allowedGlobals parentEnvs fn.Body with
                     | Error reason -> Error reason
                     | Ok readsReceiver ->
-                        Ok (fn, sprintf "tier_call_%d" fn.FuncId, fn.Parameters, initialized, fn.Body, true, readsReceiver, parentEnvs)
+                        Ok (fn, sprintf "tier_call_%d" fn.FuncId, fn.Parameters, initialized, hoistFunctionDeclarations fn.Body, true, readsReceiver, parentEnvs)
 
-let private validateTierLoop (allowedGlobals: Set<string>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
+let private validateTierLoop (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
     let fn = materializeFunction fn
     if fn.Kind <> Ordinary then Error "suspendable function"
     elif fn.RestParameter.IsSome then Error "rest argument frame"
-    // A child even in an already-executed prefix can retain a binding in this
-    // frame. Copying the value instead of sharing the cell would break writes.
-    elif not (Traversal.collectChildFunctions fn.Body).IsEmpty then Error "nested function environment"
     else
+        let invalidChild =
+            Traversal.collectChildFunctions fn.Body
+            |> List.tryPick (fun child ->
+                match validatePureChildFunction allowedGlobals child with
+                | Ok () -> None
+                | Error reason -> Some reason)
+        match invalidChild with
+        | Some reason -> Error reason
+        | None ->
         let siteOpt =
             match loop with
             | SLoop(site, _, _, _, _, _) -> Some site
@@ -1739,10 +1770,13 @@ let private validateTierLoop (allowedGlobals: Set<string>) (fn: FuncDef) (loop: 
                 if localSet.Count <> List.length locals then Error "duplicate entry parameter"
                 elif localSet <> expected then Error "incomplete or mismatched local frame"
                 else
-                    match checkTierBody localSet allowedGlobals Map.empty tailBody with
-                    | Error reason -> Error reason
-                    | Ok readsReceiver ->
-                        Ok (fn, sprintf "tier_backedge_%d_%d" fn.FuncId site, locals, Set.empty, tailBody, false, readsReceiver, Map.empty)
+                    match localSet |> Set.toSeq |> Seq.tryFind (fun name -> Map.containsKey name parentEnvs) with
+                    | Some overlap -> Error (sprintf "parent env overlaps local binding: %s" overlap)
+                    | None ->
+                        match checkTierBody localSet allowedGlobals parentEnvs tailBody with
+                        | Error reason -> Error reason
+                        | Ok readsReceiver ->
+                            Ok (fn, sprintf "tier_backedge_%d_%d" fn.FuncId site, locals, Set.empty, tailBody, false, readsReceiver, parentEnvs)
 
 let checkTierFunctionEligibilityWithEnv (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : Result<unit, string> =
     match validateTierFunction allowedGlobals parentEnvs fn with
@@ -1760,15 +1794,21 @@ let checkTierFunctionEligibility (allowedGlobals: Set<string>) (fn: FuncDef) : R
 let isTierFunctionEligible (allowedGlobals: Set<string>) (fn: FuncDef) : bool =
     isTierFunctionEligibleWithEnv allowedGlobals Map.empty fn
 
-let checkTierLoopEligibility (allowedGlobals: Set<string>) (fn: FuncDef) (loop: Stmt) (locals: string list) : Result<unit, string> =
-    match validateTierLoop allowedGlobals fn loop locals with
+let checkTierLoopEligibilityWithEnv (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) : Result<unit, string> =
+    match validateTierLoop allowedGlobals parentEnvs fn loop locals with
     | Ok _ -> Ok ()
     | Error reason -> Error reason
 
-let isTierLoopEligible (allowedGlobals: Set<string>) (fn: FuncDef) (loop: Stmt) (locals: string list) : bool =
-    match validateTierLoop allowedGlobals fn loop locals with
+let isTierLoopEligibleWithEnv (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) : bool =
+    match validateTierLoop allowedGlobals parentEnvs fn loop locals with
     | Ok _ -> true
     | Error _ -> false
+
+let checkTierLoopEligibility (allowedGlobals: Set<string>) (fn: FuncDef) (loop: Stmt) (locals: string list) : Result<unit, string> =
+    checkTierLoopEligibilityWithEnv allowedGlobals Map.empty fn loop locals
+
+let isTierLoopEligible (allowedGlobals: Set<string>) (fn: FuncDef) (loop: Stmt) (locals: string list) : bool =
+    isTierLoopEligibleWithEnv allowedGlobals Map.empty fn loop locals
 
 let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initialized, body, normalizeThis, readsReceiver, parentEnvs) =
     try
@@ -1813,10 +1853,13 @@ let tryCompileTierFunction (fn: FuncDef) =
 /// minus its initializer, followed by the original continuation. Thus `continue`
 /// still flows through the update; a do-while starts at its already-tested body.
 /// A nested site would also need its enclosing control/handler continuation.
-let tryCompileTierLoopWithGlobals (allowedGlobals: Set<string>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
-    match validateTierLoop allowedGlobals fn loop locals with
+let tryCompileTierLoopWithEnv (allowedGlobals: Set<string>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
+    match validateTierLoop allowedGlobals parentEnvs fn loop locals with
     | Error reason -> Error reason
     | Ok validated -> compileValidatedTierEntry validated
+
+let tryCompileTierLoopWithGlobals (allowedGlobals: Set<string>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
+    tryCompileTierLoopWithEnv allowedGlobals Map.empty fn loop locals
 
 let tryCompileTierLoop (fn: FuncDef) (loop: Stmt) (locals: string list) =
     tryCompileTierLoopWithGlobals Set.empty fn loop locals

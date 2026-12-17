@@ -861,6 +861,341 @@ let private nonLocalEnvConstAndTdz _depth =
     finally
         Js.Program.resetForNavigation()
 
+let private nonLocalEnvBackedgeOsr depth =
+    let spine = String.replicate depth "-1"
+    // Unit checks for ParentEnv loop eligibility.
+    let loopStmt = SLoop(1, While, None, Some(EBinary(Js.Lang.Ast.Lt, EVar "i", num 5)), None, [SExpr(EAssign(EVar "c", EBinary(Js.Lang.Ast.Add, EVar "c", EVar "i"))); SExpr(EAssign(EVar "i", EBinary(Js.Lang.Ast.Add, EVar "i", num 1)))])
+    let loopReadOnlyStmt = SLoop(1, While, None, Some(EBinary(Js.Lang.Ast.Lt, EVar "i", num 5)), None, [SExpr(EAssign(EVar "acc", EBinary(Js.Lang.Ast.Add, EVar "acc", EVar "c"))); SExpr(EAssign(EVar "i", EBinary(Js.Lang.Ast.Add, EVar "i", num 1)))])
+    let loopMutFn = fn 301 ["n"] [SVarDecl [{ Name = "i"; Kind = Var; Value = Some(num 0) }]; loopStmt; SReturn(Some(EVar "c"))]
+    let loopReadFn = fn 302 ["n"] [SVarDecl [{ Name = "i"; Kind = Var; Value = Some(num 0) }]; SVarDecl [{ Name = "acc"; Kind = Var; Value = Some(num 0) }]; loopReadOnlyStmt; SReturn(Some(EVar "acc"))]
+    let constParent = Map.ofList [ "c", (0, 0, true) ]
+    let mutParent = Map.ofList [ "c", (0, 0, false) ]
+    expect "mutable ParentEnv loop should be OSR-eligible" (Tier.isTierLoopEligibleWithEnv Set.empty mutParent loopMutFn loopStmt ["n"; "i"])
+    expect "const ParentEnv write loop must be rejected" (not (Tier.isTierLoopEligibleWithEnv Set.empty constParent loopMutFn loopStmt ["n"; "i"]))
+    expect "const ParentEnv read-only loop should be OSR-eligible" (Tier.isTierLoopEligibleWithEnv Set.empty constParent loopReadFn loopReadOnlyStmt ["n"; "i"; "acc"])
+
+    try
+        let options = [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","0"; "JS_HOT_BACKEDGE","1"
+                        "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+                        "JS_GC_STRESS","1" ]
+        // Depth 0 ParentEnv backedge OSR across GC allocations.
+        let src0 =
+            "(function(){" +
+            "var acc = 5; const step = 3; let box = { v: 1 };" +
+            "function hotLoop(n){" +
+            "  var local = 0;" +
+            "  for (var i = 0; i < n; i++) {" +
+            "    var tmp = [i, { x: i + 1 }];" +
+            "    acc = acc + step + (tmp[1].x - tmp[0]);" +
+            "    box = { v: box.v + 2 };" +
+            "    local = local + box.v" + spine + ";" +
+            "  }" +
+            "  return acc + box.v + local;" +
+            "}" +
+            "return hotLoop(12);" +
+            "})()"
+        let r0, t0 = runTieredPageScript "stack-js-tier-nonlocal-osr-d0" options src0
+        expect "nonLocalEnvBackedgeOsr expected depth-0 backedge tier entry" (t0.Contains("[tier-enter] backedge FuncId=2 ",StringComparison.Ordinal))
+        // i=0..11 (12 iters):
+        // step=3, tmp[1].x - tmp[0] = 1 -> each iter acc += 4 -> final acc = 5 + 48 = 53
+        // box.v goes 3, 5, 7, ..., 25 -> sum(box.v) = 12*(3+25)/2 = 168, final box.v = 25
+        // local = 168 - 12*depth; total = 53 + 25 + 168 - 12*depth = 246 - 12*depth
+        expectNumber "nonLocalEnvBackedgeOsr depth 0 result" (246 - 12*depth) r0
+        Js.Program.resetForNavigation()
+
+        // Depth 1+ ParentEnv backedge OSR through a no-env passthrough frame.
+        let src1 =
+            "(function(){" +
+            "var outerAcc = 10;" +
+            "return (function(){" +
+            "  let midCount = 1;" +
+            "  function passThrough(){" +
+            "    function workerLoop(n){" +
+            "      var s = 0;" +
+            "      for (var i = 0; i < n; i++) {" +
+            "        var pad = { a: i, b: [i, i + 1] };" +
+            "        outerAcc = outerAcc + pad.b[0] + 1;" +
+            "        midCount = midCount + 2;" +
+            "        s = s + outerAcc + midCount" + spine + ";" +
+            "      }" +
+            "      return s;" +
+            "    }" +
+            "    return workerLoop(10);" +
+            "  }" +
+            "  return passThrough();" +
+            "})();" +
+            "})()"
+        let r1, t1 = runTieredPageScript "stack-js-tier-nonlocal-osr-d1" options src1
+        expect "nonLocalEnvBackedgeOsr expected depth-1 backedge tier entry" (t1.Contains("[tier-enter] backedge FuncId=4 ",StringComparison.Ordinal))
+        let mutable expOuter = 10
+        let mutable expMid = 1
+        let mutable expS = 0
+        for i = 0 to 9 do
+            expOuter <- expOuter + i + 1
+            expMid <- expMid + 2
+            expS <- expS + expOuter + expMid - depth
+        expectNumber "nonLocalEnvBackedgeOsr depth 1 result" expS r1
+    finally
+        Js.Program.resetForNavigation()
+
+let private pureChildFunctionsTier depth =
+    let spine = String.replicate depth "-1"
+    // Unit checks for pure vs capturing / unsafe child functions.
+    let pureChild = fn 401 ["x"] [SReturn(Some(EBinary(Js.Lang.Ast.Add, EVar "x", num 1)))]
+    let capLocalChild = fn 402 ["x"] [SReturn(Some(EBinary(Js.Lang.Ast.Add, EVar "x", EVar "outerVar")))]
+    let arrowThisChild = { fn 403 [] [SReturn(Some EThis)] with IsArrow = true }
+    let plainThisChild = fn 404 [] [SReturn(Some EThis)]
+    let restChild = { fn 405 [] [SReturn(Some(num 1))] with RestParameter = Some "r" }
+
+    let outerPureFn = fn 410 ["outerVar"] [SExpr(EFunction pureChild); SReturn(Some(EVar "outerVar"))]
+    let outerCapFn = fn 411 ["outerVar"] [SExpr(EFunction capLocalChild); SReturn(Some(EVar "outerVar"))]
+    let outerArrowThisFn = fn 412 ["outerVar"] [SExpr(EFunction arrowThisChild); SReturn(Some(EVar "outerVar"))]
+    let outerPlainThisFn = fn 413 ["outerVar"] [SExpr(EFunction plainThisChild); SReturn(Some(EVar "outerVar"))]
+    let outerRestFn = fn 414 ["outerVar"] [SExpr(EFunction restChild); SReturn(Some(EVar "outerVar"))]
+
+    expect "pure child function should be call-tier eligible" (Tier.isTierFunctionEligible Set.empty outerPureFn)
+    expect "capturing child function must be rejected" (not (Tier.isTierFunctionEligible Set.empty outerCapFn))
+    expect "arrow child reading EThis must be rejected" (not (Tier.isTierFunctionEligible Set.empty outerArrowThisFn))
+    expect "non-arrow child reading EThis should be eligible" (Tier.isTierFunctionEligible Set.empty outerPlainThisFn)
+    expect "rest-param child function must be rejected" (not (Tier.isTierFunctionEligible Set.empty outerRestFn))
+
+    // Pure child inside a ParentEnv function: allowed; child referencing ParentEnv: rejected.
+    let parentEnvMap = Map.ofList [ "p", (0, 0, false) ]
+    let parentWithPureChild = fn 415 ["a"] [SExpr(EFunction pureChild); SReturn(Some(EBinary(Js.Lang.Ast.Add, EVar "a", EVar "p")))]
+    let childReadsParent = fn 416 ["x"] [SReturn(Some(EBinary(Js.Lang.Ast.Add, EVar "x", EVar "p")))]
+    let parentWithCapChild = fn 417 ["a"] [SExpr(EFunction childReadsParent); SReturn(Some(EVar "a"))]
+    expect "ParentEnv + pure child should be eligible" (Tier.isTierFunctionEligibleWithEnv Set.empty parentEnvMap parentWithPureChild)
+    expect "ParentEnv + capturing child must be rejected" (not (Tier.isTierFunctionEligibleWithEnv Set.empty parentEnvMap parentWithCapChild))
+
+    try
+        let callOpts = [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+                         "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+                         "JS_GC_STRESS","1" ]
+        let callSrc =
+            "(function(){" +
+            "var acc = 10;" +
+            "function process(xs){" +
+            "  function dbl(y){ return y * 2; }" +
+            "  var mapped = xs.map(x => ({ v: x + 1 }));" +
+            "  var sum = 0;" +
+            "  for (var i = 0; i < mapped.length; i++) sum += dbl(mapped[i].v);" +
+            "  acc += sum;" +
+            "  return sum" + spine + ";" +
+            "}" +
+            "var a = process([1, 2, 3]);" +
+            "var b = process([4, 5]);" +
+            "var c = process([10]);" +
+            "return a + b + c + acc;" +
+            "})()"
+        let rCall, tCall = runTieredPageScript "stack-js-tier-pure-child-call" callOpts callSrc
+        expect "pureChildFunctionsTier expected process tier entry" (tCall.Contains("[tier-enter] call FuncId=2 ",StringComparison.Ordinal))
+        // process([1,2,3]) -> dbl(2)+dbl(3)+dbl(4) = 18; process([4,5]) -> dbl(5)+dbl(6) = 22; process([10]) -> dbl(11) = 22.
+        // sum = 62, acc = 10 + 62 = 72; total = 62 - 3*depth + 72 = 134 - 3*depth
+        expectNumber "pureChildFunctionsTier call result" (134 - 3*depth) rCall
+        Js.Program.resetForNavigation()
+
+        // Also test escaping pure child returned from tiered function and called directly from B4.
+        let escapeOpts = [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+                           "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+                           "JS_GC_STRESS","1" ]
+        let escapeSrc =
+            "function makeBoxer(flag){" +
+            "  if (flag) return x => ({ v: x + 7, arr: [x, x + 1] });" +
+            "  return function(x){ return { v: x + 3, arr: [x, x + 2] }; };" +
+            "}" +
+            "var f1 = makeBoxer(true);" +
+            "var f2 = makeBoxer(true);" +
+            "var f3 = makeBoxer(false);" +
+            "var o1 = f1(10); var o2 = f2(20); var o3 = f3(30);" +
+            "o1.v + o1.arr[1] + o2.v + o2.arr[1] + o3.v + o3.arr[1]" + spine
+        let rEsc, tEsc = runTieredPageScript "stack-js-tier-pure-child-escape" escapeOpts escapeSrc
+        expect "pureChildFunctionsTier expected makeBoxer tier entry" (tEsc.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
+        // o1: 17+11=28, o2: 27+21=48, o3: 33+32=65 -> 141 - depth
+        expectNumber "pureChildFunctionsTier escaped child result" (141 - depth) rEsc
+        Js.Program.resetForNavigation()
+
+        // OSR backedge loop containing a pure child callback + ParentEnv access.
+        let osrOpts = [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","0"; "JS_HOT_BACKEDGE","1"
+                        "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+                        "JS_GC_STRESS","1" ]
+        let osrSrc =
+            "(function(){" +
+            "var outer = 2;" +
+            "function runOsr(n){" +
+            "  function inc(y){ return y + 1; }" +
+            "  var total = 0;" +
+            "  for (var i = 0; i < n; i++) {" +
+            "    var ys = [i, i + 1].map(x => x * 2);" +
+            "    outer = outer + 1;" +
+            "    total = total + inc(ys[0]) + ys[1] + outer" + spine + ";" +
+            "  }" +
+            "  return total;" +
+            "}" +
+            "return runOsr(8);" +
+            "})()"
+        let rOsr, tOsr = runTieredPageScript "stack-js-tier-pure-child-osr" osrOpts osrSrc
+        expect "pureChildFunctionsTier expected runOsr backedge tier entry" (tOsr.Contains("[tier-enter] backedge FuncId=2 ",StringComparison.Ordinal))
+        // i=0..7: ys = [2i, 2i+2], inc(2i) = 2i+1, outer = 3+i -> iter = 5i + 6 - depth
+        // sum_{i=0..7} (5i + 6) = 5*28 + 48 = 188
+        expectNumber "pureChildFunctionsTier OSR result" (188 - 8*depth) rOsr
+    finally
+        Js.Program.resetForNavigation()
+
+let private propPolyIc _depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let options = [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","0"; "JS_HOT_BACKEDGE","0" ]
+    let source = """
+var s0 = { a: 1, x: 10 };
+var s1 = { b: 1, x: 20 };
+var s2 = { c: 1, x: 30 };
+var s3 = { d: 1, x: 40 };
+var s4 = { e: 1, x: 50 };
+
+function readPoly(arr, rounds) {
+    var sum = 0;
+    for (var r = 0; r < rounds; r++) {
+        for (var i = 0; i < arr.length; i++) {
+            sum = sum + arr[i].x;
+        }
+    }
+    return sum;
+}
+var r2 = readPoly([s0, s1], 3);
+var r3 = readPoly([s0, s1, s2], 3);
+var r4 = readPoly([s0, s1, s2, s3], 3);
+var r5 = readPoly([s0, s1, s2, s3, s4], 4);
+
+var m0 = { a: 1, m: function(k) { return k + 1; } };
+var m1 = { b: 1, m: function(k) { return k + 2; } };
+var m2 = { c: 1, m: function(k) { return k + 3; } };
+var m3 = { d: 1, m: function(k) { return k + 4; } };
+var m4 = { e: 1, m: function(k) { return k + 5; } };
+
+function methodPoly(arr, rounds) {
+    var sum = 0;
+    for (var r = 0; r < rounds; r++) {
+        for (var i = 0; i < arr.length; i++) {
+            sum = sum + arr[i].m(r);
+        }
+    }
+    return sum;
+}
+var mr4 = methodPoly([m0, m1, m2, m3], 3);
+var mr5 = methodPoly([m0, m1, m2, m3, m4], 3);
+
+function writePoly(arr, rounds) {
+    var sum = 0;
+    for (var r = 0; r < rounds; r++) {
+        for (var i = 0; i < arr.length; i++) {
+            arr[i].x = i + r + 1;
+            sum = sum + arr[i].x;
+        }
+    }
+    return sum;
+}
+var w0 = { a: 1, x: 0 };
+var w1 = { b: 1, x: 0 };
+var w2 = { c: 1, x: 0 };
+var w3 = { d: 1, x: 0 };
+var w4 = { e: 1, x: 0 };
+var wr4 = writePoly([w0, w1, w2, w3], 3);
+var wr5 = writePoly([w0, w1, w2, w3, w4], 3);
+
+// WriteTransition: adding property `.z` while preserving expectedProtoRef at [icSlot+24].
+function WTBase(v) { this.base = v; }
+WTBase.prototype = { pval: 7 };
+function addZ(o, val) {
+    o.z = val;
+    return o.z + o.pval;
+}
+var wtSum = 0;
+for (var i = 0; i < 6; i++) {
+    var obj = new WTBase(i);
+    wtSum = wtSum + addZ(obj, i + 10);
+    // Overwrite on already-transitioned shape (exercises newShapeId match on WriteTransition IC).
+    wtSum = wtSum + addZ(obj, i + 20);
+}
+// Mutate prototype after WriteTransition IC warmed: must invalidate WriteTransition validity cell.
+WTBase.prototype = { pval: 100 };
+var wtMutObj = new WTBase(99);
+wtSum = wtSum + addZ(wtMutObj, 5);
+
+// Dynamic property read & write PolyIC across multiple shapes and keys.
+function dynPoly(arr, keys, rounds) {
+    var sum = 0;
+    for (var r = 0; r < rounds; r++) {
+        for (var i = 0; i < arr.length; i++) {
+            var k = keys[i];
+            arr[i][k] = arr[i][k] + 1;
+            sum = sum + arr[i][k];
+        }
+    }
+    return sum;
+}
+var d0 = { k0: 1 };
+var d1 = { p: 0, k1: 2 };
+var d2 = { q: 0, k2: 3 };
+var d3 = { r: 0, k3: 4 };
+var d4 = { s: 0, k4: 5 };
+var dr = dynPoly([d0, d1, d2, d3, d4], ['k0', 'k1', 'k2', 'k3', 'k4'], 3);
+
+r2 + r3 + r4 + r5 + mr4 + mr5 + wr4 + wr5 + wtSum + dr
+"""
+    // Expected:
+    // r2 = 3*(10+20) = 90
+    // r3 = 3*(10+20+30) = 180
+    // r4 = 3*(10+20+30+40) = 300
+    // r5 = 4*(10+20+30+40+50) = 600
+    // mr4: r=0..2: (1+2+3+4) + 4*r -> 10+14+18 = 42
+    // mr5: r=0..2: (1+2+3+4+5) + 5*r -> 15+20+25 = 60
+    // wr4: r=0..2: sum_{i=0..3}(i+r+1) = 10 + 14 + 18 = 42
+    // wr5: r=0..2: sum_{i=0..4}(i+r+1) = 15 + 20 + 25 = 60
+    // wtSum: i=0..5: (i+10+7) + (i+20+7) = 2i+44 -> 6*44 + 2*15 = 294; + (5+100) = 399
+    // dr: d_i starts at i+1, incremented 3 times: (i+2)+(i+3)+(i+4) = 3i+9; sum_{i=0..4} (3i+9) = 30+45 = 75
+    let expectedTotal = 90 + 180 + 300 + 600 + 42 + 60 + 42 + 60 + 399 + 75
+    let slotBase = Js.Compile.IcSlots.getICDataBase ()
+    let slotSize = int64 Js.Runtime.Context.ICDataSlotSize
+    let wtFlag = int32 Js.Runtime.Context.ICGuardSentinel.WriteTransitionFlag
+    let computedFlag = int32 Js.Runtime.Context.ICGuardSentinel.ComputedOwnShape
+    let inspectSlots (beforeSlot: int64) (afterSlot: int64) =
+        let mutable polyNamedFound = false
+        let mutable wtIntactFound = false
+        let mutable polyDynFound = false
+        for idx = int beforeSlot to int afterSlot - 1 do
+            let addr = nativeint (slotBase + int64 idx * slotSize)
+            let count = Marshal.ReadInt32(addr, 0)
+            let pv0 = Marshal.ReadInt32(addr, 20)
+            let s1 = Marshal.ReadInt64(addr, 24)
+            if count >= 2 && count <= 4 && pv0 = 0 then
+                polyNamedFound <- true
+            if count >= 2 && count <= 4 && pv0 = computedFlag then
+                polyDynFound <- true
+            if (pv0 &&& wtFlag) <> 0 && s1 <> 0xDEADBEEFL && s1 <> 0L then
+                wtIntactFound <- true
+        expect "expected at least one 2..4-entry polymorphic Named IC slot" polyNamedFound
+        expect "expected at least one 2..4-entry polymorphic Computed/Dynamic IC slot" polyDynFound
+        expect "expected WriteTransition IC slot with intact expectedProtoRef at +24" wtIntactFound
+    try
+        environment options (fun () ->
+            let beforeSlot = Js.Compile.IcSlots.getICSlotCount ()
+            let entry = Engine.compilePageScript jit source
+            let afterSlot = Js.Compile.IcSlots.getICSlotCount ()
+            let r1 = Engine.runWithHeapNamedWithoutCheckpoint "b4-prop-polyic-run1" entry
+            expectNumber "propPolyIc run1" expectedTotal r1
+            inspectSlots beforeSlot afterSlot
+
+            Js.Compile.IcSlots.invalidateAllICSlots ()
+            let r2 = Engine.runWithHeapNamedWithoutCheckpoint "b4-prop-polyic-run2-post-invalidate" entry
+            expectNumber "propPolyIc run2 post-invalidate" expectedTotal r2
+            inspectSlots beforeSlot afterSlot
+
+            Js.Compile.IcSlots.invalidateAllICSlots ()
+            environment (options @ [ "JS_GC_STRESS","1" ]) (fun () ->
+                let r3 = Engine.runWithHeapNamedWithoutCheckpoint "b4-prop-polyic-run3-gc-stress" entry
+                expectNumber "propPolyIc run3 gc-stress" expectedTotal r3))
+    finally
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
@@ -874,6 +1209,9 @@ let cases : (string * (int -> unit)) list =
       "js-tier-nonlocal-depth1",nonLocalEnvDepth1PlusTier
       "js-tier-nonlocal-gc-stress",nonLocalEnvGcStress
       "js-tier-nonlocal-const-tdz",nonLocalEnvConstAndTdz
+      "js-tier-nonlocal-backedge-osr",nonLocalEnvBackedgeOsr
+      "js-tier-pure-child-functions",pureChildFunctionsTier
       "js-tier-async-queue",asyncQueueTier
       "js-b4-call-construct-polyic",callConstructPolyIc
+      "js-b4-prop-polyic",propPolyIc
       "js-hl-receiver-dags",receiverDags; "js-ir-dump",shapeDump; "js-hl-with",withChain; "js-hl-ic-seed",icSeed; "js-compiler-thread",compilerThread ]

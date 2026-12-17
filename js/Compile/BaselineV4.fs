@@ -461,7 +461,7 @@ type TieringOptions = {
     /// The optional native cell is an execution witness, present only in trace mode.
     /// Produces a main-thread publisher (writes code, registers blocks/perfmap, returns entry addr).
     PrepareFunction: int64 -> FuncDef -> Set<string> -> Map<string, int * int * bool> -> int64 option -> (unit -> bool) -> Result<PreparedTierPublish, string>
-    PrepareLoop: int64 -> FuncDef -> Stmt -> string list -> Set<string> -> int64 option -> (unit -> bool) -> Result<PreparedTierPublish, string>
+    PrepareLoop: int64 -> FuncDef -> Stmt -> string list -> Set<string> -> Map<string, int * int * bool> -> int64 option -> (unit -> bool) -> Result<PreparedTierPublish, string>
 }
 
 type private ThreadedEmitter = {
@@ -2107,10 +2107,16 @@ let private writeNamedICMetadata (name: string) (addr: int64) =
     Marshal.WriteInt32(nativeint addr + nativeint Js.Runtime.Context.ICDataNameMagicOffset, 0x344E4943)
     Marshal.WriteInt64(nativeint addr + nativeint Js.Runtime.Context.ICDataPropHashOffset, propHash)
 
-let private allocNamedICSlot (name: string) : int64 =
+let private allocEmptyICSlot () : int64 =
     let addr = int64 (Js.Compile.IcSlots.allocICSlot())
-    writeNamedICMetadata name addr
+    Marshal.WriteInt32(nativeint addr + 0n, 0)
+    Marshal.WriteInt32(nativeint addr + 4n, 0)
     allNamedICSlots.Add addr
+    addr
+
+let private allocNamedICSlot (name: string) : int64 =
+    let addr = allocEmptyICSlot()
+    writeNamedICMetadata name addr
     addr
 
 /// Get or allocate the shared global-binding IC slot. Pre-loads metadata in
@@ -2120,38 +2126,26 @@ let private getOrAllocGlobalICSlot (name: string) : int64 =
     match globalICSlotByName.TryGetValue name with
     | true, addr -> addr
     | _ ->
-        let addr = int64 (Js.Compile.IcSlots.allocICSlot())
+        let addr = allocEmptyICSlot()
         writeNamedICMetadata name addr
-        allNamedICSlots.Add addr
         globalICSlotByName.[name] <- addr
         addr
 
-/// Allocate one named property IC slot for this emitted read/write/method
-/// site. The runtime payload remains monomorphic, but the monomorphism is now
-/// local to the call site instead of global to the property name.
+/// Allocate one named property IC slot for this emitted read/write/method site.
 let private allocNamedReadICSlot (name: string) : int64 =
     allocNamedICSlot name
 
 let private allocNamedWriteICSlot (name: string) : int64 =
-    let addr = allocNamedICSlot name
-    Marshal.WriteInt32(nativeint addr + 0n, 0)
-    Marshal.WriteInt32(nativeint addr + 4n, 0)
-    addr
+    allocNamedICSlot name
 
 let private allocDynamicReadICSlot () : int64 =
-    let addr = int64 (Js.Compile.IcSlots.allocICSlot())
-    allNamedICSlots.Add addr
-    addr
+    allocEmptyICSlot()
 
 let private allocDynamicWriteICSlot () : int64 =
-    let addr = int64 (Js.Compile.IcSlots.allocICSlot())
-    allNamedICSlots.Add addr
-    addr
+    allocEmptyICSlot()
 
 let private allocCallICSlot () : int64 =
-    let addr = int64 (Js.Compile.IcSlots.allocICSlot())
-    allNamedICSlots.Add addr
-    addr
+    allocEmptyICSlot()
 
 /// Invalidate all monomorphic IC slots — called when the world is reset
 /// (JS_RUNTEST_RESET_WORLD, navigation) since shape IDs get re-used and a
@@ -3403,6 +3397,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
             let resumeSearchPos = buf.Position
             for patch in dynMissPatches do
                 buf.PatchTo(patch, resumeSearchPos)
+            buf.Load32(Reg.R0, heapBase, currentNameSymbolDisp)
             buf.Load32(Reg.R2, Reg.R9, (int32 icSlotEntryCountOffset))
             buf.Load32(Reg.R1, Reg.R8, 4)
             buf.JumpTo(continueSearchPos)
@@ -3876,6 +3871,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
             let resumeSearchPos = buf.Position
             for patch in dynMissPatches do
                 buf.PatchTo(patch, resumeSearchPos)
+            buf.Load32(Reg.R0, heapBase, currentNameSymbolDisp)
             buf.Load32(Reg.R2, Reg.R9, (int32 icSlotEntryCountOffset))
             buf.Load32(Reg.R1, Reg.R8, 4)
             buf.JumpTo(continueSearchPos)
@@ -4690,13 +4686,20 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
     buf.And(Reg.R1, 7)
     let jneNonHeapPatch = buf.Branch(C.notZero Reg.R1)
 
-    // --- Convert to abs, then ensure this is an ordinary object.  Other heap
-    // layouts do not have a shape id at +4 and must use the generic setter.
+    // --- Convert to abs, follow forwarding headers (tag 7), then ensure this is an ordinary object.
     buf.Mov(Reg.R8, Reg.R7)
     buf.AddR(Reg.R8, heapBase)                // R8 = abs(obj)
+    let fwdLoopPos = buf.Position
     buf.Load32(Reg.R1, Reg.R8, 0)
     buf.Mov(Reg.R11, Reg.R1)
     buf.And(Reg.R11, 0xFF)
+    let jneNotForwardedPatch = buf.Branch(C.cmpI Ne Reg.R11 7)
+    buf.Load32s(Reg.R11, Reg.R8, 4)
+    buf.Mov(Reg.R7, Reg.R11)
+    buf.Mov(Reg.R8, Reg.R11)
+    buf.AddR(Reg.R8, heapBase)
+    buf.JumpTo(fwdLoopPos)
+    buf.PatchHere(jneNotForwardedPatch)
     let jneNonOrdinaryHeapPatch = buf.Branch(C.cmpI Ne Reg.R11 2)
     buf.Load32(Reg.R1, Reg.R8, 4)          // RCX = obj shape ID
     let jeProxyPatch = buf.Branch(C.cmpI Eq Reg.R1 (int Js.Object.Shape.registry.ProxyShape.Id))
@@ -4760,6 +4763,13 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
     let ownShapeHitPos = buf.Position
     for p in jmpOwnShapeStorePatches do
         buf.PatchTo(p, ownShapeHitPos)
+    buf.Load32(Reg.R10, Reg.R8, 8)          // Props ref
+    missOrdinaryPatches.Add(buf.Branch(C.isZero Reg.R10))
+    buf.AddR(Reg.R10, heapBase)             // props abs
+    buf.Mov(Reg.R11, Reg.R6)                // old object byteOffset = 8 + slot*4
+    buf.Sub(Reg.R11, 4)                     // props slot offset = 4 + slot*4
+    buf.LoadX(W32, false, Reg.R10, Reg.R10, Reg.R11, 1, 0)
+    missOrdinaryPatches.Add(buf.Branch(C.cmpI Eq Reg.R10 7))
     emitInvalidateShapeValidityCell buf
     buf.Load32(Reg.R0, Reg.R8, 8)          // Props ref
     buf.AddR(Reg.R0, heapBase)               // props abs
@@ -9231,9 +9241,7 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
         let reason =
             if fn.Kind <> Ordinary || fn.RestParameter.IsSome then Some "suspendable or rest-parameter frame"
             elif emitter.ActiveExceptionHandlers <> 0 || not emitter.FinallyStack.IsEmpty then Some "live handler"
-            elif emitter.Layout.NeedsEnv ||
-                 (emitter.Layout.Bindings.Values |> Seq.exists (function ParentEnv _ -> true | _ -> false)) then
-                Some "captured or parent environment"
+            elif emitter.Layout.NeedsEnv then Some "captured environment"
             elif not (fn.Body |> List.exists (function SLoop(id, _, _, _, _, _) -> id = siteId | _ -> false)) then
                 Some "not a direct function-body loop"
             else None
@@ -9242,70 +9250,75 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
             if options.Trace then
                 eprintfn "[tier-skip] backedge FuncId=%d siteId=%d: %s" fn.FuncId siteId why
         | None ->
-            let names = emitter.SnapshotLocals
-            let allowedGlobals = allowedGlobalsForLayout emitter.Layout
-            let eligible =
-                if Js.Compile.JsIRToHL.isTierLoopEligible allowedGlobals fn loop names then
-                    true
-                else
-                    if options.Trace then
-                        match Js.Compile.JsIRToHL.checkTierLoopEligibility allowedGlobals fn loop names with
-                        | Error why -> eprintfn "[tier-skip] backedge FuncId=%d siteId=%d: %s" fn.FuncId siteId why
-                        | Ok () -> ()
-                    false
-            if eligible then
-                let site =
-                    registerTierSite options.BackedgeThreshold fn.FuncId ftIdx (Some siteId) None options.Trace allowedGlobals
-                        (fun heapBase witness checkGen -> options.PrepareLoop heapBase fn loop names allowedGlobals witness checkGen) ignore
-                let buf = emitter.Buffer
-                emitFlushStackCache emitter
-                emitValueStackAtBaseCheck buf
-                // Both caller-pushed values are live at the transfer, including
-                // across any collecting call made earlier in the baseline body.
-                markThisRooted emitter
-                markLocalRootDisp emitter 32
-                buf.MovImm(Reg.R11, int64 ((uint64 (tierCellAddress site))))
-                buf.Load(Reg.R0, Reg.R11, 8)
-                let alreadyCompiled = buf.Branch(C.notZero Reg.R0)
-                buf.Load(Reg.R1, Reg.R11, 0)
-                let disabled = buf.Branch(C.cmpI Le Reg.R1 0)
-                buf.Sub(Reg.R1, 1)
-                buf.Store(Reg.R11, 0, Reg.R1)
-                let cold = buf.Branch(C.notZero Reg.R1)
+            match parentEnvsForLayout emitter.Layout with
+            | Error why ->
+                if options.Trace then
+                    eprintfn "[tier-skip] backedge FuncId=%d siteId=%d: %s" fn.FuncId siteId why
+            | Ok parentEnvs ->
+                let names = emitter.SnapshotLocals
+                let allowedGlobals = allowedGlobalsForLayout emitter.Layout
+                let eligible =
+                    if Js.Compile.JsIRToHL.isTierLoopEligibleWithEnv allowedGlobals parentEnvs fn loop names then
+                        true
+                    else
+                        if options.Trace then
+                            match Js.Compile.JsIRToHL.checkTierLoopEligibilityWithEnv allowedGlobals parentEnvs fn loop names with
+                            | Error why -> eprintfn "[tier-skip] backedge FuncId=%d siteId=%d: %s" fn.FuncId siteId why
+                            | Ok () -> ()
+                        false
+                if eligible then
+                    let site =
+                        registerTierSite options.BackedgeThreshold fn.FuncId ftIdx (Some siteId) None options.Trace allowedGlobals
+                            (fun heapBase witness checkGen -> options.PrepareLoop heapBase fn loop names allowedGlobals parentEnvs witness checkGen) ignore
+                    let buf = emitter.Buffer
+                    emitFlushStackCache emitter
+                    emitValueStackAtBaseCheck buf
+                    // Both caller-pushed values are live at the transfer, including
+                    // across any collecting call made earlier in the baseline body.
+                    markThisRooted emitter
+                    markLocalRootDisp emitter 32
+                    buf.MovImm(Reg.R11, int64 ((uint64 (tierCellAddress site))))
+                    buf.Load(Reg.R0, Reg.R11, 8)
+                    let alreadyCompiled = buf.Branch(C.notZero Reg.R0)
+                    buf.Load(Reg.R1, Reg.R11, 0)
+                    let disabled = buf.Branch(C.cmpI Le Reg.R1 0)
+                    buf.Sub(Reg.R1, 1)
+                    buf.Store(Reg.R11, 0, Reg.R1)
+                    let cold = buf.Branch(C.notZero Reg.R1)
 
-                // Compilation may allocate. Re-read the receiver, callee and
-                // every binding from the rewritten frame, not from old registers.
-                emitPushValueStackRootFrame buf 0
-                emitTierCompileCall buf site
-                emitPopRootDescriptor buf
-                let declined = buf.Branch(C.isZero Reg.R0)
-                buf.PatchHere(alreadyCompiled)
+                    // Compilation may allocate. Re-read the receiver, callee and
+                    // every binding from the rewritten frame, not from old registers.
+                    emitPushValueStackRootFrame buf 0
+                    emitTierCompileCall buf site
+                    emitPopRootDescriptor buf
+                    let declined = buf.Branch(C.isZero Reg.R0)
+                    buf.PatchHere(alreadyCompiled)
 
-                // JS-call entry: receiver, count (including the closure), closure,
-                // then the canonical locals. No JS heap allocation or safepoint
-                // occurs while building this area. Past the call, the baseline
-                // activation needs only its native return metadata; the optimized
-                // frame owns and traces the live JS values.
-                // Slot k = k-th word from SP: this, count, closure, locals.
-                let pushed = names.Length + 3
-                let area = buf.CallPadFor pushed + Abi.pushSize pushed
-                buf.AdjustSp(-area)
-                buf.Load32(Reg.R1, Reg.FP, thisFrameDisp)
-                buf.Store(Reg.SP, 0, Reg.R1)
-                buf.MovImm(Reg.R1, int64 ((uint64 (names.Length + 1))))
-                buf.Store(Reg.SP, 8, Reg.R1)
-                buf.Load32(Reg.R1, Reg.FP, 32)
-                buf.Store(Reg.SP, 16, Reg.R1)
-                names |> List.iteri (fun i name ->
-                    buf.Load32(Reg.R1, Reg.FP, (localRootDisp emitter name))
-                    buf.Sext32(Reg.R1, Reg.R1)
-                    buf.Store(Reg.SP, 24 + 8 * i, Reg.R1))
-                buf.Store(heapBase, allocPtrDisp, allocPtr)
-                buf.CallReg(Reg.R0)
-                buf.AdjustSp(area)
-                buf.Mov32(Reg.R0, Reg.R0)
-                emitReturnRaxWithEpilogue emitter
-                buf.PatchAllHere([disabled; cold; declined])
+                    // JS-call entry: receiver, count (including the closure), closure,
+                    // then the canonical locals. No JS heap allocation or safepoint
+                    // occurs while building this area. Past the call, the baseline
+                    // activation needs only its native return metadata; the optimized
+                    // frame owns and traces the live JS values.
+                    // Slot k = k-th word from SP: this, count, closure, locals.
+                    let pushed = names.Length + 3
+                    let area = buf.CallPadFor pushed + Abi.pushSize pushed
+                    buf.AdjustSp(-area)
+                    buf.Load32(Reg.R1, Reg.FP, thisFrameDisp)
+                    buf.Store(Reg.SP, 0, Reg.R1)
+                    buf.MovImm(Reg.R1, int64 ((uint64 (names.Length + 1))))
+                    buf.Store(Reg.SP, 8, Reg.R1)
+                    buf.Load32(Reg.R1, Reg.FP, 32)
+                    buf.Store(Reg.SP, 16, Reg.R1)
+                    names |> List.iteri (fun i name ->
+                        buf.Load32(Reg.R1, Reg.FP, (localRootDisp emitter name))
+                        buf.Sext32(Reg.R1, Reg.R1)
+                        buf.Store(Reg.SP, 24 + 8 * i, Reg.R1))
+                    buf.Store(heapBase, allocPtrDisp, allocPtr)
+                    buf.CallReg(Reg.R0)
+                    buf.AdjustSp(area)
+                    buf.Mov32(Reg.R0, Reg.R0)
+                    emitReturnRaxWithEpilogue emitter
+                    buf.PatchAllHere([disabled; cold; declined])
     | _ -> ()
 
 // ---------------------------------------------------------------------------
