@@ -232,9 +232,12 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         and appendFlatMappedOrValue (result: JsHeap.Value) (value: JsHeap.Value) =
             if isArraySpec value then
                 let len = lengthOf value
+                let valIsArr = isArray value
                 let mutable i = 0L
                 while i < len do
-                    if hasItem value i then
+                    if valIsArr && JsHeap.arrayHasIndex value i then
+                        JsHeap.arrayPush result (JsHeap.arrayGetIndex value i) |> ignore
+                    elif hasItem value i then
                         JsHeap.arrayPush result (itemAt value i) |> ignore
                     i <- i + 1L
             else
@@ -353,9 +356,12 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         and arrayForEach (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let len = lengthOf thisArg
             requireCallback callback
+            let thisIsArr = isArray thisArg
             let mutable i = 0L
             while i < len do
-                if hasItem thisArg i then
+                if thisIsArr && JsHeap.arrayHasIndex thisArg i then
+                    callback3 callback callbackThis (JsHeap.arrayGetIndex thisArg i) i thisArg |> ignore
+                elif hasItem thisArg i then
                     callback3 callback callbackThis (itemAt thisArg i) i thisArg |> ignore
                 i <- i + 1L
             JsHeap.undefined()
@@ -422,9 +428,13 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let len = lengthOf thisArg
             requireCallback callback
             let result = speciesEmpty thisArg
+            let thisIsArr = isArray thisArg
             let mutable i = 0L
             while i < len do
-                if hasItem thisArg i then
+                if thisIsArr && JsHeap.arrayHasIndex thisArg i then
+                    let mapped = callback3 callback callbackThis (JsHeap.arrayGetIndex thisArg i) i thisArg
+                    appendFlatMappedOrValue result mapped |> ignore
+                elif hasItem thisArg i then
                     let mapped = callback3 callback callbackThis (itemAt thisArg i) i thisArg
                     appendFlatMappedOrValue result mapped |> ignore
                 i <- i + 1L
@@ -433,9 +443,12 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         and appendFlat (result: JsHeap.Value) (value: JsHeap.Value) (depth: int64) =
             if depth > 0L && isArraySpec value then
                 let len = lengthOf value
+                let valIsArr = isArray value
                 let mutable i = 0L
                 while i < len do
-                    if hasItem value i then
+                    if valIsArr && JsHeap.arrayHasIndex value i then
+                        appendFlat result (JsHeap.arrayGetIndex value i) (depth - 1L) |> ignore
+                    elif hasItem value i then
                         appendFlat result (itemAt value i) (depth - 1L) |> ignore
                     i <- i + 1L
             else
@@ -450,9 +463,12 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     intOrZero depthArg
             let len = lengthOf thisArg
             let result = speciesEmpty thisArg
+            let thisIsArr = isArray thisArg
             let mutable i = 0L
             while i < len do
-                if hasItem thisArg i then
+                if thisIsArr && JsHeap.arrayHasIndex thisArg i then
+                    appendFlat result (JsHeap.arrayGetIndex thisArg i) depth |> ignore
+                elif hasItem thisArg i then
                     appendFlat result (itemAt thisArg i) depth |> ignore
                 i <- i + 1L
             result
@@ -592,9 +608,13 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         and arrayIndexOf (thisArg: JsHeap.Value) (search: JsHeap.Value) (fromIndex: JsHeap.Value) =
             let len = lengthOf thisArg
             let mutable i = clampIndex len 0L fromIndex
+            let thisIsArr = isArray thisArg
             let mutable result = -1L
             while i < len && result < 0L do
-                if hasItem thisArg i && strictEqual (itemAt thisArg i) search then
+                if thisIsArr && JsHeap.arrayHasIndex thisArg i then
+                    if strictEqual (JsHeap.arrayGetIndex thisArg i) search then
+                        result <- i
+                elif hasItem thisArg i && strictEqual (itemAt thisArg i) search then
                     result <- i
                 i <- i + 1L
             JsHeap.int result
@@ -602,9 +622,15 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         and arrayIncludes (thisArg: JsHeap.Value) (search: JsHeap.Value) (fromIndex: JsHeap.Value) =
             let len = lengthOf thisArg
             let mutable i = clampIndex len 0L fromIndex
+            let thisIsArr = isArray thisArg
             let mutable found = false
             while i < len && not found do
-                if sameValueZero (itemAt thisArg i) search then
+                let value =
+                    if thisIsArr && JsHeap.arrayHasIndex thisArg i then
+                        JsHeap.arrayGetIndex thisArg i
+                    else
+                        itemAt thisArg i
+                if sameValueZero value search then
                     found <- true
                 i <- i + 1L
             JsHeap.bool found
@@ -684,28 +710,36 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let len = lengthOf thisArg
             let startIndex = clampIndex len 0L startArg
             let endIndex = clampIndex len len endArg
-            let created = speciesTarget thisArg (if endIndex > startIndex then endIndex - startIndex else 0L)
+            let sliceLen = if endIndex > startIndex then endIndex - startIndex else 0L
+            let created = speciesTarget thisArg sliceLen
+            let thisIsArr = isArray thisArg
             if isArray created then
                 // A species array: elements by index (holes stay absent), then the length.
                 let mutable n = 0L
                 let mutable i = startIndex
                 while i < endIndex do
-                    if hasItem thisArg i then
+                    if thisIsArr && JsHeap.arrayHasIndex thisArg i then
+                        setItem created n (JsHeap.arrayGetIndex thisArg i)
+                    elif hasItem thisArg i then
                         setItem created n (itemAt thisArg i)
                     i <- i + 1L
                     n <- n + 1L
                 setLength created n
                 created
+            elif sliceLen = 0L then
+                JsHeap.newArray 0L
             else
-            let result = JsHeap.newArray 0L
-            let mutable i = startIndex
-            while i < endIndex do
-                if hasItem thisArg i then
-                    JsHeap.arrayPush result (itemAt thisArg i) |> ignore
-                else
-                    appendHole result
-                i <- i + 1L
-            result
+                let result = newArrayWithLength sliceLen
+                let mutable i = startIndex
+                if thisIsArr && startIndex = 0L && endIndex = JsHeap.arrayLength thisArg then
+                    i <- JsHeap.arrayCopyDenseRange result 0L thisArg
+                while i < endIndex do
+                    if thisIsArr && JsHeap.arrayHasIndex thisArg i then
+                        JsHeap.arraySet result (i - startIndex) (JsHeap.arrayGetIndex thisArg i) |> ignore
+                    elif hasItem thisArg i then
+                        JsHeap.arraySet result (i - startIndex) (itemAt thisArg i) |> ignore
+                    i <- i + 1L
+                result
 
         and arrayReverse (thisArg: JsHeap.Value) =
             let len = lengthOf thisArg
@@ -888,18 +922,28 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let source = if isString receiver then receiver else self
             let len = lengthOf source
             requireCallback callback
+            let sourceIsArr = isArray source
             let mutable i = if step > 0L then 0L else len - 1L
             let stop = if step > 0L then len else -1L
             let mutable accumulator = initial
             if not seeded then
-                while i <> stop && not (hasItem source i) do
-                    i <- i + step
-                if i = stop then
+                let mutable foundSeed = false
+                while i <> stop && not foundSeed do
+                    if sourceIsArr && JsHeap.arrayHasIndex source i then
+                        accumulator <- JsHeap.arrayGetIndex source i
+                        foundSeed <- true
+                    elif hasItem source i then
+                        accumulator <- itemAt source i
+                        foundSeed <- true
+                    else
+                        i <- i + step
+                if not foundSeed then
                     JsHeap.throwValue (typeError (JsHeap.stringLiteral "Reduce of empty array with no initial value")) |> ignore
-                accumulator <- itemAt source i
                 i <- i + step
             while i <> stop do
-                if hasItem source i then
+                if sourceIsArr && JsHeap.arrayHasIndex source i then
+                    accumulator <- callback4 callback (JsHeap.undefined()) accumulator (JsHeap.arrayGetIndex source i) i self
+                elif hasItem source i then
                     accumulator <- callback4 callback (JsHeap.undefined()) accumulator (itemAt source i) i self
                 i <- i + step
             accumulator
@@ -913,11 +957,16 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         and findValue (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) (step: int64) =
             let len = lengthOf thisArg
             requireCallback callback
+            let thisIsArr = isArray thisArg
             let mutable i = if step > 0L then 0L else len - 1L
             let stop = if step > 0L then len else -1L
             let mutable result = JsHeap.undefined()
             while i <> stop do
-                let value = itemAt thisArg i
+                let value =
+                    if thisIsArr && JsHeap.arrayHasIndex thisArg i then
+                        JsHeap.arrayGetIndex thisArg i
+                    else
+                        itemAt thisArg i
                 if truthy (callback3 callback callbackThis value i thisArg) then
                     // The predicate can mutate or delete the element, or it can be a getter.
                     result <- value
@@ -929,41 +978,46 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         and arrayFind (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             findValue thisArg callback callbackThis 1L
 
-        and arrayFindIndex (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
+        and findIndexInDirection (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) (step: int64) =
             let len = lengthOf thisArg
             requireCallback callback
+            let thisIsArr = isArray thisArg
+            let mutable i = if step > 0L then 0L else len - 1L
+            let stop = if step > 0L then len else -1L
             let mutable result = -1L
-            let mutable found = false
-            let mutable i = 0L
-            while i < len && not found do
-                if truthy (callback3 callback callbackThis (itemAt thisArg i) i thisArg) then
+            while i <> stop do
+                let value =
+                    if thisIsArr && JsHeap.arrayHasIndex thisArg i then
+                        JsHeap.arrayGetIndex thisArg i
+                    else
+                        itemAt thisArg i
+                if truthy (callback3 callback callbackThis value i thisArg) then
                     result <- i
-                    found <- true
-                i <- i + 1L
+                    i <- stop
+                else
+                    i <- i + step
             JsHeap.int result
+
+        and arrayFindIndex (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
+            findIndexInDirection thisArg callback callbackThis 1L
 
         and arrayFindLast (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             findValue thisArg callback callbackThis -1L
 
         and arrayFindLastIndex (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
-            let mutable i = lengthOf thisArg - 1L
-            requireCallback callback
-            let mutable result = -1L
-            let mutable found = false
-            while i >= 0L && not found do
-                if truthy (callback3 callback callbackThis (itemAt thisArg i) i thisArg) then
-                    result <- i
-                    found <- true
-                i <- i - 1L
-            JsHeap.int result
+            findIndexInDirection thisArg callback callbackThis -1L
 
         and arrayEvery (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let len = lengthOf thisArg
             requireCallback callback
+            let thisIsArr = isArray thisArg
             let mutable result = true
             let mutable i = 0L
             while i < len && result do
-                if hasItem thisArg i && not (truthy (callback3 callback callbackThis (itemAt thisArg i) i thisArg)) then
+                if thisIsArr && JsHeap.arrayHasIndex thisArg i then
+                    if not (truthy (callback3 callback callbackThis (JsHeap.arrayGetIndex thisArg i) i thisArg)) then
+                        result <- false
+                elif hasItem thisArg i && not (truthy (callback3 callback callbackThis (itemAt thisArg i) i thisArg)) then
                     result <- false
                 i <- i + 1L
             JsHeap.bool result
@@ -971,10 +1025,14 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         and arraySome (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let len = lengthOf thisArg
             requireCallback callback
+            let thisIsArr = isArray thisArg
             let mutable result = false
             let mutable i = 0L
             while i < len && not result do
-                if hasItem thisArg i && truthy (callback3 callback callbackThis (itemAt thisArg i) i thisArg) then
+                if thisIsArr && JsHeap.arrayHasIndex thisArg i then
+                    if truthy (callback3 callback callbackThis (JsHeap.arrayGetIndex thisArg i) i thisArg) then
+                        result <- true
+                elif hasItem thisArg i && truthy (callback3 callback callbackThis (itemAt thisArg i) i thisArg) then
                     result <- true
                 i <- i + 1L
             JsHeap.bool result

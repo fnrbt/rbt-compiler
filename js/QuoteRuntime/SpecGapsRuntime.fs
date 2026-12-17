@@ -303,32 +303,74 @@ let specGapsQuotation : Expr<JsHeap.Value> =
 
         let originalGetOwnPropertySymbols = JsHeap.get objectCtor (JsHeap.nameLiteral "getOwnPropertySymbols")
 
+        let rec listFromArrayLikeWithLen (argumentsList: JsHeap.Value) (len: int64) =
+            if len >= Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel then
+                JsHeap.throwValue (rangeError (JsHeap.stringLiteral "Maximum call argument count exceeded"))
+            else
+                let list = JsHeap.newArray len
+                let isArr = JsHeap.kind argumentsList = JsHeap.ValueKind.array
+                let mutable i = 0L
+                while i < len do
+                    let elem =
+                        if isArr && JsHeap.arrayHasIndex argumentsList i then
+                            JsHeap.arrayGetIndex argumentsList i
+                        else
+                            let key = JsHeap.toString (JsHeap.int i)
+                            JsHeap.getByStringInvokingAccessors argumentsList key
+                    JsHeap.arraySet list i elem |> ignore
+                    i <- i + 1L
+                list
+
+        and arrayLikeElement (argumentsList: JsHeap.Value) (isArr: bool) (index: int64) (keyLiteral: JsHeap.Value) =
+            if isArr && JsHeap.arrayHasIndex argumentsList index then
+                JsHeap.arrayGetIndex argumentsList index
+            else
+                JsHeap.getByStringInvokingAccessors argumentsList keyLiteral
+
         /// The usual Array path passes its rooted storage straight to the JS call adapter.
         /// Other objects need indexed Gets, not array-header decoding or the iterator protocol.
-        let rec listFromArrayLike (argumentsList: JsHeap.Value) =
+        and listFromArrayLike (argumentsList: JsHeap.Value) =
             if ordinaryArray argumentsList then argumentsList
-            else
-                let len = arrayLikeLength argumentsList
-                if len >= Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel then
-                    JsHeap.throwValue (rangeError (JsHeap.stringLiteral "Maximum call argument count exceeded"))
-                else
-                    let list = JsHeap.newArray len
-                    let mutable i = 0L
-                    while i < len do
-                        let key = JsHeap.toString (JsHeap.int i)
-                        JsHeap.arraySet list i (JsHeap.getByStringInvokingAccessors argumentsList key) |> ignore
-                        i <- i + 1L
-                    list
+            else listFromArrayLikeWithLen argumentsList (arrayLikeLength argumentsList)
 
         and applyTo (target: JsHeap.Value) (thisArgument: JsHeap.Value) (argumentsList: JsHeap.Value) allowEmpty =
             if JsHeap.kind target <> JsHeap.ValueKind.function_ then
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "Function.prototype.apply was called on a value that is not a function"))
             elif allowEmpty && not (usable argumentsList) then
-                JsHeap.call target thisArgument (JsHeap.undefined())
+                JsHeap.call0 target thisArgument
             elif not (isObjectLike argumentsList) then
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "CreateListFromArrayLike called on non-object"))
+            elif ordinaryArray argumentsList then
+                let len = JsHeap.arrayLength argumentsList
+                if len = 0L then
+                    JsHeap.call0 target thisArgument
+                elif len = 1L && JsHeap.arrayHasIndex argumentsList 0L then
+                    JsHeap.call1 target thisArgument (JsHeap.arrayGetIndex argumentsList 0L)
+                elif len = 2L && JsHeap.arrayHasIndex argumentsList 0L && JsHeap.arrayHasIndex argumentsList 1L then
+                    JsHeap.call2 target thisArgument (JsHeap.arrayGetIndex argumentsList 0L) (JsHeap.arrayGetIndex argumentsList 1L)
+                elif len = 3L && JsHeap.arrayHasIndex argumentsList 0L && JsHeap.arrayHasIndex argumentsList 1L && JsHeap.arrayHasIndex argumentsList 2L then
+                    JsHeap.call3 target thisArgument (JsHeap.arrayGetIndex argumentsList 0L) (JsHeap.arrayGetIndex argumentsList 1L) (JsHeap.arrayGetIndex argumentsList 2L)
+                else
+                    JsHeap.call target thisArgument argumentsList
             else
-                JsHeap.call target thisArgument (listFromArrayLike argumentsList)
+                let isArr = JsHeap.kind argumentsList = JsHeap.ValueKind.array
+                let len = arrayLikeLength argumentsList
+                if len = 0L then
+                    JsHeap.call0 target thisArgument
+                elif len = 1L then
+                    let a0 = arrayLikeElement argumentsList isArr 0L (JsHeap.stringLiteral "0")
+                    JsHeap.call1 target thisArgument a0
+                elif len = 2L then
+                    let a0 = arrayLikeElement argumentsList isArr 0L (JsHeap.stringLiteral "0")
+                    let a1 = arrayLikeElement argumentsList isArr 1L (JsHeap.stringLiteral "1")
+                    JsHeap.call2 target thisArgument a0 a1
+                elif len = 3L then
+                    let a0 = arrayLikeElement argumentsList isArr 0L (JsHeap.stringLiteral "0")
+                    let a1 = arrayLikeElement argumentsList isArr 1L (JsHeap.stringLiteral "1")
+                    let a2 = arrayLikeElement argumentsList isArr 2L (JsHeap.stringLiteral "2")
+                    JsHeap.call3 target thisArgument a0 a1 a2
+                else
+                    JsHeap.call target thisArgument (listFromArrayLikeWithLen argumentsList len)
 
         and functionApply (target: JsHeap.Value) (thisArgument: JsHeap.Value) (argumentsList: JsHeap.Value) =
             applyTo target thisArgument argumentsList true

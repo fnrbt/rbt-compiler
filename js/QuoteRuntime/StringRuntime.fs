@@ -484,6 +484,9 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 if isGlobalRegex then
                     regexSetLastIndex searchArg 0L
                 let strLen = JsHeap.stringLength str
+                let callableReplace = isCallable replacementArg
+                let replaceStr = if callableReplace then JsHeap.undefined() else stringOf replacementArg
+                let literalReplace = not callableReplace && findFrom replaceStr (JsHeap.stringLiteral "$") 0L < 0L
                 // The pieces are joined at the end: appending them to the text built so far
                 // copied it at every match (quadratic in the result).
                 let parts = JsHeap.newArray 0L
@@ -494,10 +497,9 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 let mutable appendStart = 0L
                 let mutable doneReplacing = false
                 // Named groups give each match a groups object ($<name>, the callback's last argument).
-                let source = JsHeap.regexGetSource searchArg
-                let named =
-                    JsHeap.kind source = JsHeap.ValueKind.string
-                    && findFrom source (JsHeap.stringLiteral "(?<") 0L >= 0L
+                // Checked lazily on the first match when callback or $-template replacement can observe it.
+                let mutable namedChecked = literalReplace
+                let mutable named = false
                 while not doneReplacing && searchStart <= strLen do
                     let matchArr = regexExecFrom searchArg str searchStart
                     if matchArr = JsHeap.null_() then
@@ -509,13 +511,23 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                         // The match's own index: searching for its text again found an earlier
                         // occurrence ("a/b/".replace(/\/$/, "") removed the first slash).
                         let matchPos = JsHeap.regex_exec_index ()
-                        if named then
-                            JsHeap.set matchArr (JsHeap.nameLiteral "groups") ((%JsHeap.regexGroupsQuotation) searchArg matchArr) |> ignore
                         if matchPos < 0L then
                             doneReplacing <- true
                         else
+                            if not namedChecked then
+                                let source = JsHeap.regexGetSource searchArg
+                                named <-
+                                    JsHeap.kind source = JsHeap.ValueKind.string
+                                    && findFrom source (JsHeap.stringLiteral "(?<") 0L >= 0L
+                                namedChecked <- true
+                            if named then
+                                JsHeap.set matchArr (JsHeap.nameLiteral "groups") ((%JsHeap.regexGroupsQuotation) searchArg matchArr) |> ignore
                             JsHeap.arrayPush parts (sliceByLength str appendStart (matchPos - appendStart)) |> ignore
-                            JsHeap.arrayPush parts (replacementText replacementArg matchArr str matchPos) |> ignore
+                            let repl =
+                                if literalReplace then replaceStr
+                                elif callableReplace then callbackReplacement replacementArg matchArr str matchPos
+                                else templateReplacement replaceStr matchArr str matchPos
+                            JsHeap.arrayPush parts repl |> ignore
                             appendStart <- matchPos + matchLen
                             if isGlobalRegex then
                                 searchStart <- appendStart
@@ -525,16 +537,26 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                                 doneReplacing <- true
                 if isGlobalRegex || (isStickyRegex && searchStart > strLen) then
                     regexSetLastIndex searchArg 0L
-                JsHeap.arrayPush parts (sliceByLength str appendStart (strLen - appendStart)) |> ignore
-                joinParts parts
+                if JsHeap.arrayLength parts = 0L then
+                    str
+                else
+                    JsHeap.arrayPush parts (sliceByLength str appendStart (strLen - appendStart)) |> ignore
+                    joinParts parts
             else
                 let searchText = stringOf searchArg
                 let pos = findFrom str searchText 0L
                 if pos < 0L then
                     str
                 else
-                    let matchArr = singleMatchArray searchText
-                    let repl = replacementText replacementArg matchArr str pos
+                    let repl =
+                        if isCallable replacementArg then
+                            callbackReplacement replacementArg (singleMatchArray searchText) str pos
+                        else
+                            let replaceStr = stringOf replacementArg
+                            if findFrom replaceStr (JsHeap.stringLiteral "$") 0L < 0L then
+                                replaceStr
+                            else
+                                templateReplacement replaceStr (singleMatchArray searchText) str pos
                     JsHeap.concat
                         (JsHeap.concat (sliceByLength str 0L pos) repl)
                         (sliceByLength str (pos + JsHeap.stringLength searchText) (JsHeap.stringLength str - pos - JsHeap.stringLength searchText))
@@ -890,22 +912,45 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     let regex = regexCompile source (JsHeap.stringLiteral "g")
                     JsHeap.call1 (JsHeap.getInvokingAccessors regex (JsHeap.nameLiteral "@@0")) regex str
 
+        and charFromCodeArg (arg: JsHeap.Value) =
+            let expMask = 9218868437227405312L
+            let bits = JsHeap.float64Bits arg
+            let code =
+                if (bits &&& expMask) = expMask then
+                    0L
+                else
+                    (Float.toInt bits) &&& 65535L
+            JsHeap.stringFromCodeUnit code
+
         and stringFromCharCode (_thisArg: JsHeap.Value) =
             let args = JsArgs.current()
             let argc = JsArgs.count args
-            let expMask = 9218868437227405312L
-            let parts = JsHeap.newArray 0L
-            let mutable i = 0L
-            while i < argc do
-                let bits = JsHeap.float64Bits (JsArgs.at args i)
-                let code =
-                    if (bits &&& expMask) = expMask then
-                        0L
-                    else
-                        (Float.toInt bits) &&& 65535L
-                JsHeap.arrayPush parts (JsHeap.stringFromCodeUnit code) |> ignore
-                i <- i + 1L
-            joinParts parts
+            if argc = 0L then
+                emptyString()
+            elif argc = 1L then
+                charFromCodeArg (JsArgs.at args 0L)
+            elif argc = 2L then
+                let c0 = charFromCodeArg (JsArgs.at args 0L)
+                let c1 = charFromCodeArg (JsArgs.at args 1L)
+                JsHeap.concat c0 c1
+            elif argc = 3L then
+                let c0 = charFromCodeArg (JsArgs.at args 0L)
+                let c1 = charFromCodeArg (JsArgs.at args 1L)
+                let c2 = charFromCodeArg (JsArgs.at args 2L)
+                JsHeap.concat (JsHeap.concat c0 c1) c2
+            elif argc = 4L then
+                let c0 = charFromCodeArg (JsArgs.at args 0L)
+                let c1 = charFromCodeArg (JsArgs.at args 1L)
+                let c2 = charFromCodeArg (JsArgs.at args 2L)
+                let c3 = charFromCodeArg (JsArgs.at args 3L)
+                JsHeap.concat (JsHeap.concat c0 c1) (JsHeap.concat c2 c3)
+            else
+                let parts = JsHeap.newArray argc
+                let mutable i = 0L
+                while i < argc do
+                    JsHeap.arraySet parts i (charFromCodeArg (JsArgs.at args i)) |> ignore
+                    i <- i + 1L
+                joinParts parts
 
         let stringProto = JsHeap.intrinsicStringPrototype()
         if usable stringProto then
