@@ -4374,7 +4374,7 @@ let parse input = parsePage false input
 let parseEval inheritedStrict input = parseSource false inheritedStrict ValueNone "" input
 
 let private defaultDeferForSourceLength (sourceLength: int) =
-    let defaultThreshold = 64 * 1024
+    let defaultThreshold = 8 * 1024
     match Environment.GetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES") with
     | "1" -> true
     | "0" -> false

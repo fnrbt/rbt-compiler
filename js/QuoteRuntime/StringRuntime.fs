@@ -235,12 +235,11 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             if needleLen = 0L then
                 result <- fromIndex
             elif needleLen <= len then
-                let maxStart = if fromIndex > len - needleLen then len - needleLen else fromIndex
-                let mutable i = 0L
-                while i <= maxStart do
+                let mutable i = if fromIndex > len - needleLen then len - needleLen else fromIndex
+                while i >= 0L && result = -1L do
                     if equalAt str needle i then
                         result <- i
-                    i <- i + 1L
+                    i <- i - 1L
             JsHeap.int result
 
         // The result in one allocation. (Appending one code unit at a time copied the text

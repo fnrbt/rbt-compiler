@@ -5490,10 +5490,10 @@ let private compilePropertyWriteICWord (jit: JitCompiler) (strict: bool) =
 let private compileCreateObjectWord (jit: JitCompiler) =
     let buf = B4Asm.Word(true)
     // New layout: fixed 24-byte object [packed][shapeId][Props][DynMap][Hidden] (gc=4)
-    // + out-of-line props array (cap=16). proto = props[0]. RDX=objAddr, RAX=objOff.
-    let cap = 16
-    let propsBytes = align8 (4 + cap * 4)   // 72
-    let totalSize = 24 + propsBytes          // 96
+    // + out-of-line props array (cap=4). proto = props[0]. RDX=objAddr, RAX=objOff.
+    let cap = 4
+    let propsBytes = align8 (4 + cap * 4)   // 24
+    let totalSize = 24 + propsBytes          // 48
     let objectHeader = 2L ||| (0x42L <<< 8) ||| (4L <<< 16)
     let propsHeader = 8L ||| (0x42L <<< 8) ||| (int64 cap <<< 16)
     let protoBaseShapeId = int64 Js.Object.Shape.registry.ProtoBaseShape.Id
@@ -5699,7 +5699,7 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
 let private compileObjectLiteralStaticWord (jit: JitCompiler) =
     // Input: R8 = descriptorAddr.
     let buf = B4Asm.Word(true)
-    let minPropsCapacity = 16
+    let minPropsCapacity = 4
     let objectHeader = 2L ||| (0x42L <<< 8) ||| (4L <<< 16)
     let propsHeaderBase = 8L ||| (0x42L <<< 8)
 

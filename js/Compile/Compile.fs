@@ -54,7 +54,7 @@ let private baselineCompilerEnabled () =
     useBaselineJIT || baselineV4Enabled()
 
 let private baselineV4DeferBodiesForSourceLength (sourceLength: int) =
-    let defaultThreshold = 64 * 1024
+    let defaultThreshold = 8 * 1024
     match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES") with
     | "1" -> true
     | "0" -> false
@@ -72,7 +72,7 @@ let private parseForBaseline (source: string) =
 
 /// Page scripts at least this long are parsed on a worker thread while earlier
 /// scripts run.
-let private preparseMinLength = 500_000
+let private preparseMinLength = 100_000
 
 let private preparsedPageScripts =
     System.Collections.Concurrent.ConcurrentDictionary<string, System.Threading.Tasks.Task<Result<Js.Lang.Ast.Program, exn>>>()
@@ -3241,16 +3241,17 @@ let private compileBaselineV4
     | null | "" -> ()
     | dumpPath ->
         try System.IO.File.WriteAllBytes(dumpPath, result.Code) with _ -> ()
-    eprintfn
-        "[compile-baseline-v4] lower=%dms emit=%dms total=%dms code=%d words=%d unsupported=%d deferBodies=%b base=0x%X"
-        lowerMs
-        emitMs
-        totalMs
-        result.Code.Length
-        result.WordCount
-        result.UnsupportedCount
-        deferFunctionBodies
-        addr
+    if profileEnabled || System.Environment.GetEnvironmentVariable("JS_TIER_TRACE") = "1" then
+        eprintfn
+            "[compile-baseline-v4] lower=%dms emit=%dms total=%dms code=%d words=%d unsupported=%d deferBodies=%b base=0x%X"
+            lowerMs
+            emitMs
+            totalMs
+            result.Code.Length
+            result.WordCount
+            result.UnsupportedCount
+            deferFunctionBodies
+            addr
     if profileEnabled then
         // The size denominator walks deferred bodies too; only the profiler consumes it.
         let jsirNodes, nodeCountTicks =
@@ -3847,10 +3848,11 @@ let private compilePageScriptCore (_allowGlobalConstFold: bool) (jit: JitCompile
                 if profileEnabled then System.Diagnostics.Stopwatch.GetTimestamp() else 0L
             let compileShapes = createCompileShapeRegistry ()
             let ast, parseTicks = parseWithPreparseCache profileEnabled source
-            let preview =
-                if source.Length <= 220 then source
-                else source.Substring(0, 220) + "..."
-            eprintfn "[page-baseline-v4] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
+            if profileEnabled || System.Environment.GetEnvironmentVariable("JS_TIER_TRACE") = "1" then
+                let preview =
+                    if source.Length <= 220 then source
+                    else source.Substring(0, 220) + "..."
+                eprintfn "[page-baseline-v4] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
             let result, baselineTicks =
                 measureCompileTicks profileEnabled (fun () ->
                     compileBaselineV4
