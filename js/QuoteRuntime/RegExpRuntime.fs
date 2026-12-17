@@ -54,24 +54,62 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
 
         and regexFlagsTextFromBits (flagValue: JsHeap.Value) =
             let flags = JsHeap.intValue flagValue &&& 255L
-            let mutable text = JsHeap.stringLiteral ""
-            if flags &&& 128L <> 0L then
-                text <- JsHeap.concat text (JsHeap.stringLiteral "d")
-            if flags &&& 1L <> 0L then
-                text <- JsHeap.concat text (JsHeap.stringLiteral "g")
-            if flags &&& 2L <> 0L then
-                text <- JsHeap.concat text (JsHeap.stringLiteral "i")
-            if flags &&& 4L <> 0L then
-                text <- JsHeap.concat text (JsHeap.stringLiteral "m")
-            if flags &&& 8L <> 0L then
-                text <- JsHeap.concat text (JsHeap.stringLiteral "s")
-            if flags &&& 32L <> 0L then
-                text <- JsHeap.concat text (JsHeap.stringLiteral "u")
-            if flags &&& 64L <> 0L then
-                text <- JsHeap.concat text (JsHeap.stringLiteral "v")
-            if flags &&& 16L <> 0L then
-                text <- JsHeap.concat text (JsHeap.stringLiteral "y")
-            text
+            if flags = 0L then JsHeap.stringLiteral ""
+            elif flags = 1L then JsHeap.stringLiteral "g"
+            elif flags = 2L then JsHeap.stringLiteral "i"
+            elif flags = 3L then JsHeap.stringLiteral "gi"
+            elif flags = 4L then JsHeap.stringLiteral "m"
+            elif flags = 5L then JsHeap.stringLiteral "gm"
+            elif flags = 6L then JsHeap.stringLiteral "im"
+            elif flags = 7L then JsHeap.stringLiteral "gim"
+            elif flags = 8L then JsHeap.stringLiteral "s"
+            elif flags = 9L then JsHeap.stringLiteral "gs"
+            elif flags = 10L then JsHeap.stringLiteral "is"
+            elif flags = 11L then JsHeap.stringLiteral "gis"
+            elif flags = 12L then JsHeap.stringLiteral "ms"
+            elif flags = 13L then JsHeap.stringLiteral "gms"
+            elif flags = 15L then JsHeap.stringLiteral "gims"
+            elif flags = 16L then JsHeap.stringLiteral "y"
+            elif flags = 17L then JsHeap.stringLiteral "gy"
+            elif flags = 18L then JsHeap.stringLiteral "iy"
+            elif flags = 19L then JsHeap.stringLiteral "giy"
+            elif flags = 20L then JsHeap.stringLiteral "my"
+            elif flags = 21L then JsHeap.stringLiteral "gmy"
+            elif flags = 32L then JsHeap.stringLiteral "u"
+            elif flags = 33L then JsHeap.stringLiteral "gu"
+            elif flags = 34L then JsHeap.stringLiteral "iu"
+            elif flags = 35L then JsHeap.stringLiteral "giu"
+            elif flags = 36L then JsHeap.stringLiteral "mu"
+            elif flags = 37L then JsHeap.stringLiteral "gmu"
+            elif flags = 38L then JsHeap.stringLiteral "imu"
+            elif flags = 39L then JsHeap.stringLiteral "gimu"
+            elif flags = 40L then JsHeap.stringLiteral "su"
+            elif flags = 41L then JsHeap.stringLiteral "gsu"
+            elif flags = 48L then JsHeap.stringLiteral "uy"
+            elif flags = 49L then JsHeap.stringLiteral "guy"
+            elif flags = 64L then JsHeap.stringLiteral "v"
+            elif flags = 65L then JsHeap.stringLiteral "gv"
+            elif flags = 128L then JsHeap.stringLiteral "d"
+            elif flags = 129L then JsHeap.stringLiteral "dg"
+            else
+                let mutable text = JsHeap.stringLiteral ""
+                if flags &&& 128L <> 0L then
+                    text <- JsHeap.concat text (JsHeap.stringLiteral "d")
+                if flags &&& 1L <> 0L then
+                    text <- JsHeap.concat text (JsHeap.stringLiteral "g")
+                if flags &&& 2L <> 0L then
+                    text <- JsHeap.concat text (JsHeap.stringLiteral "i")
+                if flags &&& 4L <> 0L then
+                    text <- JsHeap.concat text (JsHeap.stringLiteral "m")
+                if flags &&& 8L <> 0L then
+                    text <- JsHeap.concat text (JsHeap.stringLiteral "s")
+                if flags &&& 32L <> 0L then
+                    text <- JsHeap.concat text (JsHeap.stringLiteral "u")
+                if flags &&& 64L <> 0L then
+                    text <- JsHeap.concat text (JsHeap.stringLiteral "v")
+                if flags &&& 16L <> 0L then
+                    text <- JsHeap.concat text (JsHeap.stringLiteral "y")
+                text
 
         and regexFlagsText (thisArg: JsHeap.Value) =
             regexFlagsTextFromBits (regexFlagsValue thisArg)
