@@ -4984,8 +4984,31 @@ let private compilePropertyReadWordCore (jit: JitCompiler) (depth: int) =
     buf.LoadX(W32, false, Reg.R0, Reg.R8, Reg.R0, 4, int Js.QuoteLang.TypedPtr.Offsets.LargeArrayData)
     emitReturnLoadedArrayElement ()
 
-    // --- TypedArray inline fast path (heap tag 2 -> TypedArrayFastCache) ---
+    // --- String inline fast path (heap tag 1, non-negative Smi index < length, ASCII < 128) ---
     buf.PatchHere(jneNotArrayRead)
+    let jneNotStringRead = buf.Branch(C.cmpI Ne Reg.R0 1)
+    buf.Shr(Reg.R1, 8)
+    buf.Mov(Reg.R0, Reg.R6)
+    buf.Sext32(Reg.R0, Reg.R0)
+    buf.Sar(Reg.R0, 3)
+    slowPatches.Add(buf.Branch(C.cmpI Lt Reg.R0 0))
+    slowPatches.Add(buf.Branch(C.cmpR Ge Reg.R0 Reg.R1))
+    buf.LoadX(W16, false, Reg.R1, Reg.R8, Reg.R0, 2, int Js.QuoteLang.TypedPtr.Offsets.StringData)
+    slowPatches.Add(buf.Branch(C.cmpI Ge Reg.R1 128))
+    buf.Lea(Reg.R10, allocPtr, 16)
+    buf.Load(Reg.R11, heapBase, allocEndDisp)
+    slowPatches.Add(buf.Branch(C.cmpR Gt Reg.R10 Reg.R11))
+    buf.Mov(Reg.R0, allocPtr)
+    buf.SubR(Reg.R0, heapBase)
+    buf.MovImm32(Reg.R10, 0x101u)
+    buf.Store32(allocPtr, 0, Reg.R10)  // gc-store: fresh 1-char string header
+    buf.Store32(allocPtr, 4, Reg.R1)   // gc-store: fresh UTF-16 code unit + 0 pad
+    buf.Add(allocPtr, 8)
+    buf.Store(heapBase, allocPtrDisp, allocPtr)
+    emitReadFastReturn ()
+
+    // --- TypedArray inline fast path (heap tag 2 -> TypedArrayFastCache) ---
+    buf.PatchHere(jneNotStringRead)
     slowPatches.Add(buf.Branch(C.cmpI Ne Reg.R0 2))
     emitResolveTypedArrayCached buf slowPatches
     buf.Mov(Reg.R0, Reg.R6)
@@ -5172,6 +5195,7 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     compilePropertyReadWordCore jit 0
 
 let private compileMethodValueReadWord (jit: JitCompiler) =
+    // Inputs: R2 = icSlotAddr, [evalSp-16] = recv, [evalSp-8] = key.
     let buf = B4Asm.Word(true)
     let emitResultWithReceiver () =
         buf.Load(Reg.R7, evalSp, -16)
@@ -5183,6 +5207,7 @@ let private compileMethodValueReadWord (jit: JitCompiler) =
     buf.Load(Reg.R6, evalSp, -8)
 
     let genericMethodGetPatches = System.Collections.Generic.List<Site>()
+    let namedMethodSlowPatches = System.Collections.Generic.ResizeArray<Site>()
 
     buf.Mov(Reg.R0, Reg.R6)
     buf.And(Reg.R0, 7)
@@ -5193,7 +5218,71 @@ let private compileMethodValueReadWord (jit: JitCompiler) =
     buf.Load32(Reg.R1, Reg.R8, 0)
     buf.And(Reg.R1, 0xFF)
     genericMethodGetPatches.Add(buf.Branch(C.cmpI Ne Reg.R1 1))
+    routePotentialElementString buf namedMethodSlowPatches
 
+    // Ordinary non-Proxy receiver check (following forwarding tag-7).
+    namedMethodSlowPatches.Add(buf.Branch(C.isZero Reg.R7))
+    buf.Mov(Reg.R0, Reg.R7)
+    buf.And(Reg.R0, 7)
+    namedMethodSlowPatches.Add(buf.Branch(C.notZero Reg.R0))
+    buf.Mov(Reg.R8, Reg.R7)
+    buf.AddR(Reg.R8, heapBase)
+    let fwdLoopPos = buf.Position
+    buf.Load32(Reg.R1, Reg.R8, 0)
+    buf.And(Reg.R1, 0xFF)
+    let jneLiveRecvPatch = buf.Branch(C.cmpI Ne Reg.R1 7)
+    buf.Load32(Reg.R8, Reg.R8, 4)
+    buf.AddR(Reg.R8, heapBase)
+    buf.JumpTo(fwdLoopPos)
+    buf.PatchHere(jneLiveRecvPatch)
+
+    let computedBuiltinPatches = System.Collections.Generic.List<Site>()
+    computedBuiltinPatches.Add(buf.Branch(C.cmpI Ne Reg.R1 2))
+    buf.Load32(Reg.R1, Reg.R8, 4)
+    namedMethodSlowPatches.Add(buf.Branch(C.cmpI Eq Reg.R1 (int Js.Object.Shape.registry.ProxyShape.Id)))
+
+    // Inline ComputedOwnShape IC fast path: Entry0..3 match (ProtoValidity == ComputedOwnShape,
+    // ShapeId_lo32 == objShapeId, ShapeId_hi32 == keyStr). Preserves R7, R6, R2 on miss.
+    buf.Mov32(Reg.R9, Reg.R6)
+    buf.Shl(Reg.R9, 32)
+    buf.OrR(Reg.R9, Reg.R1)
+    buf.Load32(Reg.R10, Reg.R2, int32 icSlotEntryCountOffset)
+    computedBuiltinPatches.Add(buf.Branch(C.cmpI Le Reg.R10 0))
+    computedBuiltinPatches.Add(buf.Branch(C.cmpI Gt Reg.R10 4))
+    let computedShapeReadHitPatches = System.Collections.Generic.List<Site>()
+    for entry = 0 to 3 do
+        if entry > 0 then
+            computedBuiltinPatches.Add(buf.Branch(C.cmpI Le Reg.R10 entry))
+        buf.Load32(Reg.R11, Reg.R2, int32 icSlotProtoValidityOffset + entry * icSlotEntrySize)
+        let jneProto = buf.Branch(C.cmpI Ne Reg.R11 computedOwnShapeICGuardId)
+        buf.Load(Reg.R11, Reg.R2, int32 icSlotShapeIdOffset + entry * icSlotEntrySize)
+        let jneKeyShape = buf.Branch(C.cmpR Ne Reg.R11 Reg.R9)
+        buf.Load32(Reg.R11, Reg.R2, int32 icSlotByteOffsetOffset + entry * icSlotEntrySize)
+        computedShapeReadHitPatches.Add(buf.Jump())
+        buf.PatchHere(jneProto)
+        buf.PatchHere(jneKeyShape)
+    computedBuiltinPatches.Add(buf.Jump())
+
+    let computedShapeReadHitPos = buf.Position
+    buf.PatchAllTo(computedShapeReadHitPatches, computedShapeReadHitPos)
+    buf.Load32(Reg.R10, Reg.R8, 8)
+    computedBuiltinPatches.Add(buf.Branch(C.isZero Reg.R10))
+    buf.AddR(Reg.R10, heapBase)
+    buf.Sub(Reg.R11, 4)
+    buf.LoadX(W32, false, Reg.R0, Reg.R10, Reg.R11, 1, 0)
+    computedBuiltinPatches.Add(buf.Branch(C.cmpI Eq Reg.R0 7))
+    emitResultWithReceiver ()
+
+    let computedBuiltinCallPos = buf.Position
+    buf.PatchAllTo(computedBuiltinPatches, computedBuiltinCallPos)
+    buf.Store(heapBase, allocPtrDisp, allocPtr)
+    emitRootedRawBuiltinCall buf 0 3 "computed_string_dynmap_get_ic"
+    buf.Load(allocPtr, heapBase, allocPtrDisp)
+    emitInvokeAccessorGetterIfNeeded buf 0
+    let computedMethodGetDonePatch = buf.Jump()
+
+    let namedMethodSlowPos = buf.Position
+    buf.PatchAllHere(namedMethodSlowPatches)
     buf.Store(heapBase, allocPtrDisp, allocPtr)
     emitRootedRawBuiltinCall buf 0 2 "baseline_named_get"
     buf.Load(allocPtr, heapBase, allocPtrDisp)
@@ -5208,6 +5297,7 @@ let private compileMethodValueReadWord (jit: JitCompiler) =
     emitInvokeAccessorGetterIfNeeded buf 0
 
     let methodGetDonePos = buf.Position
+    buf.PatchTo(computedMethodGetDonePatch, methodGetDonePos)
     buf.PatchTo(namedMethodGetDonePatch, methodGetDonePos)
     emitResultWithReceiver ()
     writePerfMappedBuffer jit "b4_compileMethodValueReadWord" buf
@@ -5818,10 +5908,316 @@ let private compileCallFromStackWord (jit: JitCompiler) hasReceiver =
     buf.Return()
     writePerfMappedBuffer jit (if hasReceiver then "b4_compileCallFromStackWord" else "b4_compileCallNoThisFromStackWord") buf
 
+let private metaSlowConstruct = 0x80000
+
+let private bodyHasDeferredStatements (stmts: Stmt list) =
+    stmts |> List.exists (function SDeferredBody _ -> true | _ -> false)
+
+let private fnUsesNewTarget (fn: FuncDef) =
+    not (Walk.run (Walk.body fn.Body) (fun push node ->
+        match node with
+        | Walk.Expression(RealmIntrinsicCall Js.Lang.Ast.NewTarget _) -> false
+        | Walk.Function nested when not nested.IsArrow -> true
+        | _ -> Walk.children push node; true))
+
 let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
-    // Input: R8 = actual JS argument count.
+    // Input: R8 = actual JS argument count, R2 = constructICSlotAddr.
     let buf = B4Asm.Word(true)
     emitValueStackDepthCheckCountedSlots buf 1 Reg.R8
+
+    buf.AdjustSp(-16)
+    buf.Asm.Emit(buf.Masm.Store(W64, Mem.at Reg.FP -8, Reg.R15))
+    buf.Mov(Reg.R7, Reg.R8)
+    emitPushValueStackRootFrame buf 0
+    buf.Mov(Reg.R9, evalSp)
+    buf.Mov(Reg.R0, Reg.R7)
+    buf.Shl(Reg.R0, 3)
+    buf.SubR(evalSp, Reg.R0)
+    buf.Sub(evalSp, 8)
+    buf.Asm.Emit(buf.Masm.Store(W64, Mem.at Reg.FP -16, evalSp))
+    buf.Store(heapBase, allocPtrDisp, allocPtr)
+
+    // Ensure room for the 96-byte thisObj before resolving heap pointers or reading
+    // the IC slot so a GC (including JS_GC_STRESS/FULL) never invalidates them mid-flight.
+    buf.Lea(Reg.R0, allocPtr, 96)
+    buf.Load(Reg.R11, heapBase, allocEndDisp)
+    let allocRoomOk = buf.Branch(C.cmpR Le Reg.R0 Reg.R11)
+    buf.Load(evalSp, Reg.SP, 24)
+    emitWordAllocationSlowPath buf [ Reg.R7; Reg.R2 ]
+    buf.Asm.Emit(buf.Masm.Load(W64, false, evalSp, Mem.at Reg.FP -16))
+    buf.Load(Reg.R9, Reg.SP, 24)
+    buf.PatchHere(allocRoomOk)
+
+    // Validate plain non-derived JS HeapTag.Function constructor (tag=3, magic=0x42, slotCount<6).
+    let slowPatches = ResizeArray<Site>()
+    buf.Load32(Reg.R10, evalSp, 0)
+    slowPatches.Add(buf.Branch(C.testINZ Reg.R10 7))
+    slowPatches.Add(buf.Branch(C.isZero Reg.R10))
+    buf.Mov(Reg.R6, Reg.R10)
+    buf.AddR(Reg.R6, heapBase)
+    buf.Load(Reg.R11, heapBase, oldGenEndDisp)
+    let ctorFwdLoop = buf.Position
+    slowPatches.Add(buf.Branch(C.cmpR LtU Reg.R6 heapBase))
+    buf.Lea(Reg.R0, Reg.R6, 8)
+    slowPatches.Add(buf.Branch(C.cmpR GtU Reg.R0 Reg.R11))
+    buf.Load32(Reg.R1, Reg.R6, 0)
+    buf.Mov(Reg.R0, Reg.R1)
+    buf.And(Reg.R0, 0xFF)
+    let ctorNotFwd = buf.Branch(C.cmpI Ne Reg.R0 7)
+    buf.Load32(Reg.R10, Reg.R6, 4)
+    slowPatches.Add(buf.Branch(C.isZero Reg.R10))
+    slowPatches.Add(buf.Branch(C.testINZ Reg.R10 7))
+    buf.Mov(Reg.R6, Reg.R10)
+    buf.AddR(Reg.R6, heapBase)
+    buf.JumpTo(ctorFwdLoop)
+    buf.PatchHere(ctorNotFwd)
+    slowPatches.Add(buf.Branch(C.cmpI Ne Reg.R0 3))
+    buf.Mov(Reg.R0, Reg.R1)
+    buf.Shr(Reg.R0, 8)
+    buf.And(Reg.R0, 0xFF)
+    slowPatches.Add(buf.Branch(C.cmpI Ne Reg.R0 0x42))
+    buf.Shr(Reg.R1, 16)
+    slowPatches.Add(buf.Branch(C.cmpI GeU Reg.R1 6))
+
+    // Validate funcIdxSmi and FuncTable.meta (must be plain constructible JS function without new.target).
+    buf.Load32s(Reg.R8, Reg.R6, 4)
+    buf.Mov(Reg.R0, Reg.R8)
+    buf.And(Reg.R0, 7)
+    slowPatches.Add(buf.Branch(C.cmpI Ne Reg.R0 1))
+    slowPatches.Add(buf.Branch(C.cmpI Lt Reg.R8 0))
+    buf.Mov(Reg.R11, Reg.R8)
+    buf.And(Reg.R11, -8)
+    buf.Shl(Reg.R11, 1)
+    buf.MovImm(Reg.R0, Js.Runtime.FuncTable.metaBaseAddress)
+    buf.LoadX(W32, false, Reg.R0, Reg.R0, Reg.R11, 1, 0)
+    buf.And(Reg.R0, (Js.Runtime.FuncTable.metaPresent ||| Js.Runtime.FuncTable.metaNoPrototype ||| metaSlowConstruct))
+    slowPatches.Add(buf.Branch(C.cmpI Ne Reg.R0 Js.Runtime.FuncTable.metaPresent))
+
+    // Validate materialized companion object (no Hidden storage -> no constructImplementation, no DynMap).
+    buf.Load32(Reg.R15, Reg.R6, 8)
+    slowPatches.Add(buf.Branch(C.testINZ Reg.R15 7))
+    slowPatches.Add(buf.Branch(C.isZero Reg.R15))
+    buf.AddR(Reg.R15, heapBase)
+    buf.Load(Reg.R11, heapBase, oldGenEndDisp)
+    let compFwdLoop = buf.Position
+    slowPatches.Add(buf.Branch(C.cmpR LtU Reg.R15 heapBase))
+    buf.Lea(Reg.R0, Reg.R15, 24)
+    slowPatches.Add(buf.Branch(C.cmpR GtU Reg.R0 Reg.R11))
+    buf.Load32(Reg.R1, Reg.R15, 0)
+    buf.Mov(Reg.R0, Reg.R1)
+    buf.And(Reg.R0, 0xFF)
+    let compNotFwd = buf.Branch(C.cmpI Ne Reg.R0 7)
+    buf.Load32(Reg.R15, Reg.R15, 4)
+    slowPatches.Add(buf.Branch(C.isZero Reg.R15))
+    slowPatches.Add(buf.Branch(C.testINZ Reg.R15 7))
+    buf.AddR(Reg.R15, heapBase)
+    buf.JumpTo(compFwdLoop)
+    buf.PatchHere(compNotFwd)
+    slowPatches.Add(buf.Branch(C.cmpI Ne Reg.R0 2))
+    buf.Load32(Reg.R0, Reg.R15, 16)
+    slowPatches.Add(buf.Branch(C.notZero Reg.R0))
+    buf.Load32(Reg.R0, Reg.R15, 12)
+    slowPatches.Add(buf.Branch(C.notZero Reg.R0))
+    buf.Load32(Reg.R1, Reg.R15, 4)
+
+    // Check Construct IC: [icSlot+8] == (companionShapeId << 32) | funcIdxSmi,
+    // [icSlot+16] == protoPropsOffset (ProtoValidity == 0 so GC sees no young heap ref).
+    buf.Mov32(Reg.R0, Reg.R1)
+    buf.Shl(Reg.R0, 32)
+    buf.Mov32(Reg.R11, Reg.R8)
+    buf.OrR(Reg.R0, Reg.R11)
+    buf.Load(Reg.R11, Reg.R2, 8)
+    let icMiss = buf.Branch(C.cmpR Ne Reg.R0 Reg.R11)
+    buf.Load32(Reg.R11, Reg.R2, 16)
+    slowPatches.Add(buf.Branch(C.cmpI Lt Reg.R11 4))
+    let jmpHaveProtoOffset = buf.Jump()
+
+    // IC miss: fast-handle FuncProtoCompanionShape or scan block 0 of companion shape for "prototype".
+    buf.PatchHere(icMiss)
+    let notDefaultCompShape = buf.Branch(C.cmpI Ne Reg.R1 (int Js.Object.Shape.registry.FuncProtoCompanionShape.Id))
+    buf.MovImm32(Reg.R11, 4u)
+    let jmpPopulateIC = buf.Jump()
+
+    buf.PatchHere(notDefaultCompShape)
+    buf.Mov(Reg.R11, Reg.R1)
+    buf.Shr(Reg.R11, 8)
+    buf.Shl(Reg.R11, int (System.Math.Log2(float Js.Runtime.Context.ShapeDescriptorSize)))
+    buf.Load(Reg.R6, heapBase, shapeTableBaseDisp)
+    buf.AddR(Reg.R11, Reg.R6)
+    buf.Load32(Reg.R1, Reg.R11, 0)
+    slowPatches.Add(buf.Branch(C.cmpI Le Reg.R1 0))
+    slowPatches.Add(buf.Branch(C.cmpI Gt Reg.R1 Js.Runtime.Context.MaxPropsPerBlock))
+    let prototypeSymbol = getNameSymbol "prototype"
+    buf.Load(Reg.R6, heapBase, nameTableBaseDisp)
+    buf.Load(Reg.R6, Reg.R6, (prototypeSymbol * Js.Runtime.NameSymbols.EntrySize + Js.Runtime.NameSymbols.HashOffset))
+    let shapeHeaderSize = Marshal.SizeOf<Js.Runtime.Context.ShapeHeader>()
+    let propDescSize = Marshal.SizeOf<Js.Runtime.Context.PropDescriptor>()
+    buf.Add(Reg.R11, shapeHeaderSize)
+    let scanLoop = buf.Position
+    buf.Load(Reg.R0, Reg.R11, 0)
+    let foundProp = buf.Branch(C.cmpR Eq Reg.R0 Reg.R6)
+    buf.Add(Reg.R11, propDescSize)
+    buf.Sub(Reg.R1, 1)
+    buf.BranchTo(C.notZero Reg.R1, scanLoop)
+    slowPatches.Add(buf.Jump())
+    buf.PatchHere(foundProp)
+    buf.Load32(Reg.R11, Reg.R11, 8)
+    slowPatches.Add(buf.Branch(C.testINZ32 Reg.R11 0x80000))
+    buf.And(Reg.R11, 0xFFFF)
+    buf.Shl(Reg.R11, 2)
+    buf.Add(Reg.R11, 4)
+    buf.Load32(Reg.R0, Reg.R15, 4)
+    buf.Shl(Reg.R0, 32)
+    buf.Mov32(Reg.R6, Reg.R8)
+    buf.OrR(Reg.R0, Reg.R6)
+
+    buf.PatchHere(jmpPopulateIC)
+    buf.Store(Reg.R2, 8, Reg.R0)
+    buf.Store32(Reg.R2, 16, Reg.R11)
+    buf.Zero(Reg.R0)
+    buf.Store32(Reg.R2, 20, Reg.R0)
+    buf.MovImm32(Reg.R0, 1u)
+    buf.Store32(Reg.R2, 0, Reg.R0)
+    buf.Store32(Reg.R2, 4, Reg.R0)
+
+    // Load live ctor.prototype and verify it is object-like (tag 2..6).
+    buf.PatchHere(jmpHaveProtoOffset)
+    buf.Load32(Reg.R6, Reg.R15, 8)
+    slowPatches.Add(buf.Branch(C.testINZ Reg.R6 7))
+    slowPatches.Add(buf.Branch(C.isZero Reg.R6))
+    buf.AddR(Reg.R6, heapBase)
+    buf.Load(Reg.R1, heapBase, oldGenEndDisp)
+    slowPatches.Add(buf.Branch(C.cmpR LtU Reg.R6 heapBase))
+    buf.LeaX(Reg.R0, Reg.R6, Reg.R11, 1, 4)
+    slowPatches.Add(buf.Branch(C.cmpR GtU Reg.R0 Reg.R1))
+    buf.Load8(Reg.R0, Reg.R6, 0)
+    slowPatches.Add(buf.Branch(C.cmpI Ne Reg.R0 (int32 Js.QuoteLang.TypedPtr.Offsets.PropsArrayTag)))
+    buf.LoadX(W32, false, Reg.R1, Reg.R6, Reg.R11, 1, 0)
+    slowPatches.Add(buf.Branch(C.testINZ Reg.R1 7))
+    slowPatches.Add(buf.Branch(C.isZero Reg.R1))
+    buf.Mov(Reg.R6, Reg.R1)
+    buf.AddR(Reg.R6, heapBase)
+    buf.Load(Reg.R11, heapBase, oldGenEndDisp)
+    let protoFwdLoop = buf.Position
+    slowPatches.Add(buf.Branch(C.cmpR LtU Reg.R6 heapBase))
+    buf.Lea(Reg.R0, Reg.R6, 8)
+    slowPatches.Add(buf.Branch(C.cmpR GtU Reg.R0 Reg.R11))
+    buf.Load8(Reg.R0, Reg.R6, 0)
+    let protoNotFwd = buf.Branch(C.cmpI Ne Reg.R0 7)
+    buf.Load32(Reg.R1, Reg.R6, 4)
+    slowPatches.Add(buf.Branch(C.isZero Reg.R1))
+    slowPatches.Add(buf.Branch(C.testINZ Reg.R1 7))
+    buf.Mov(Reg.R6, Reg.R1)
+    buf.AddR(Reg.R6, heapBase)
+    buf.JumpTo(protoFwdLoop)
+    buf.PatchHere(protoNotFwd)
+    slowPatches.Add(buf.Branch(C.cmpI Lt Reg.R0 2))
+    slowPatches.Add(buf.Branch(C.cmpI Gt Reg.R0 6))
+
+    // Resolve FuncTable[funcIdx] > 4096.
+    buf.Mov(Reg.R11, Reg.R8)
+    buf.And(Reg.R11, -8)
+    buf.MovImm(Reg.R6, int64 (uint64 (Js.Runtime.FuncTable.baseAddress())))
+    buf.LoadX(W64, false, Reg.R6, Reg.R6, Reg.R11, 1, 0)
+    slowPatches.Add(buf.Branch(C.cmpI LeU Reg.R6 4096))
+
+    // Inline 96-byte thisObj allocation matching obj_create(proto).
+    buf.Mov(Reg.R11, allocPtr)
+    buf.Mov(Reg.R0, allocPtr)
+    buf.SubR(Reg.R0, heapBase)
+    buf.MovImm32(Reg.R15, 0x00044202u)
+    buf.Store32(Reg.R11, 0, Reg.R15)  // gc-store: fresh object header
+    buf.MovImm32(Reg.R15, uint32 (int32 Js.Object.Shape.registry.ProtoBaseShape.Id))
+    buf.Store32(Reg.R11, 4, Reg.R15)  // gc-store: fresh ProtoBaseShape
+    buf.Lea(Reg.R15, Reg.R0, 24)
+    buf.Store32(Reg.R11, 8, Reg.R15)  // gc-store: fresh Props ref
+    buf.Zero(Reg.R15)
+    buf.Store32(Reg.R11, 12, Reg.R15) // gc-store: fresh DynMap=0
+    buf.Store32(Reg.R11, 16, Reg.R15) // gc-store: fresh Hidden=0
+    buf.Store32(Reg.R11, 20, Reg.R15) // gc-store: fresh ArrayCompanionCapacity=0
+    buf.MovImm32(Reg.R8, 0x00104208u)
+    buf.Store32(Reg.R11, 24, Reg.R8)  // gc-store: fresh Props header (cap=16)
+    buf.Store32(Reg.R11, 28, Reg.R1)  // gc-store: fresh props[0] = proto
+    for off in [ 32; 40; 48; 56; 64; 72; 80; 88 ] do
+        buf.Store(Reg.R11, off, Reg.R15) // gc-store: fresh zeroed props[1..15]
+    buf.Add(allocPtr, 96)
+    buf.Store(heapBase, allocPtrDisp, allocPtr)
+
+    // Keep thisObj rooted at [oldEvalSp] across the constructor invocation.
+    buf.Store(Reg.R9, 0, Reg.R0)
+    buf.Lea(Reg.R11, Reg.R9, 8)
+    buf.Store(Reg.SP, 24, Reg.R11)
+
+    // Direct JsCall dispatch: [SP] thisObj, [SP+8] argCount+1, [SP+16] ctor, args...
+    buf.Mov(Reg.R1, Reg.R0)
+    buf.Mov(Reg.R0, Reg.R7)
+    buf.Add(Reg.R0, 3)
+    buf.Shl(Reg.R0, 3)
+    buf.Add(Reg.R0, 15)
+    buf.And(Reg.R0, -16)
+    buf.Alu(Sub, W64, Reg.SP, Reg.SP, Rg Reg.R0)
+    buf.Store(Reg.SP, 0, Reg.R1)
+    buf.Mov(Reg.R0, Reg.R7)
+    buf.Add(Reg.R0, 1)
+    buf.Store(Reg.SP, 8, Reg.R0)
+    buf.Store(Reg.SP, 16, Reg.R10)
+    buf.Lea(Reg.R8, Reg.SP, 24)
+    buf.Mov(Reg.R10, Reg.R7)
+    let copyLoop = buf.Position
+    let copyDone = buf.Branch(C.isZero Reg.R10)
+    buf.Sub(Reg.R10, 1)
+    buf.Sub(Reg.R9, 8)
+    buf.Load32s(Reg.R0, Reg.R9, 0)
+    buf.StoreX(W64, Reg.R8, Reg.R10, 8, 0, Reg.R0)
+    buf.JumpTo(copyLoop)
+    buf.PatchHere(copyDone)
+    buf.CallReg(Reg.R6)
+    buf.Mov32(Reg.R0, Reg.R0)
+    buf.Asm.Emit(buf.Masm.Lea(Reg.R11, Mem.at Reg.FP -(16 + rootDescriptorBytes)))
+    buf.Mov(Reg.SP, Reg.R11)
+
+    // Return R0 if isObjectLike(R0), else return the rooted thisObj.
+    buf.Mov(Reg.R1, Reg.R0)
+    buf.And(Reg.R1, 7)
+    let notObj0 = buf.Branch(C.notZero Reg.R1)
+    let notObj1 = buf.Branch(C.isZero Reg.R0)
+    buf.Mov(Reg.R6, Reg.R0)
+    buf.AddR(Reg.R6, heapBase)
+    let retFwdLoop = buf.Position
+    buf.Load8(Reg.R1, Reg.R6, 0)
+    let retNotFwd = buf.Branch(C.cmpI Ne Reg.R1 7)
+    buf.Load32(Reg.R0, Reg.R6, 4)
+    buf.Mov(Reg.R6, Reg.R0)
+    buf.AddR(Reg.R6, heapBase)
+    buf.JumpTo(retFwdLoop)
+    buf.PatchHere(retNotFwd)
+    let notObj2 = buf.Branch(C.cmpI Lt Reg.R1 2)
+    let notObj3 = buf.Branch(C.cmpI Gt Reg.R1 6)
+    let jmpRetDone = buf.Jump()
+
+    buf.PatchAllHere([ notObj0; notObj1; notObj2; notObj3 ])
+    buf.Load(Reg.R11, Reg.SP, 24)
+    buf.Load(Reg.R0, Reg.R11, -8)
+
+    buf.PatchHere(jmpRetDone)
+    emitPopRootDescriptor buf
+    buf.Asm.Emit(buf.Masm.Load(W64, false, evalSp, Mem.at Reg.FP -16))
+    buf.Asm.Emit(buf.Masm.Load(W64, false, Reg.R15, Mem.at Reg.FP -8))
+    buf.AdjustSp(16)
+    buf.Load(allocPtr, heapBase, allocPtrDisp)
+    buf.Store(evalSp, 0, Reg.R0)
+    buf.Add(evalSp, 8)
+    buf.Return()
+
+    // Slow fallback: Proxy, boundFunction, class/constructImplementation, primitive .prototype, new.target, etc.
+    buf.PatchAllHere(slowPatches)
+    buf.Depth <- 64
+    buf.Load(evalSp, Reg.SP, 24)
+    buf.Mov(Reg.R8, Reg.R7)
+    emitPopRootDescriptor buf
+    buf.Asm.Emit(buf.Masm.Load(W64, false, Reg.R15, Mem.at Reg.FP -8))
+    buf.AdjustSp(16)
+    buf.Load(allocPtr, heapBase, allocPtrDisp)
 
     // Convert top N values into [newThis/proto/result][argsArray] above the ctor:
     // before: [ctor][arg0]...[argN-1]
@@ -7887,7 +8283,7 @@ let private emitCallFromStackInline emitter count =
 
 let private emitCallNoThisFromStackInline emitter count kind =
     match kind with
-    | Construct -> emitCountedCallInlineCore emitter count 1 (getConstructNoThisFromStackWord emitter.Jit) None
+    | Construct -> emitCountedCallInlineCore emitter count 1 (getConstructNoThisFromStackWord emitter.Jit) (Some (allocCallICSlot()))
     | _ -> emitCountedCallInlineCore emitter count 1 (getCallNoThisFromStackWord emitter.Jit) (Some (allocCallICSlot()))
 
 let private emitObjectLiteralStaticInline emitter descriptorAddr =
@@ -7902,7 +8298,10 @@ let private emitMethodNamedReadICInline emitter nameSymbol (icSlotAddr: int64) =
     emitThreadedCallNoLiveCache emitter (getMethodNamedReadICWord emitter.Jit)
 
 let private emitMethodValueReadInline emitter =
-    emitThreadedCall emitter (getMethodValueReadWord emitter.Jit)
+    let icSlotAddr = allocDynamicReadICSlot()
+    emitFlushStackCache emitter
+    emitter.Buffer.MovImm(Reg.R2, int64 (uint64 icSlotAddr))
+    emitThreadedCallNoLiveCache emitter (getMethodValueReadWord emitter.Jit)
 
 let private emitComputedWriteInlineStrictness jit emitter key strict =
     let icSlotAddr = allocDynamicWriteICSlot()
@@ -9183,6 +9582,12 @@ and private compileFunctionBodyIntoSlot
             analyzeFunctionTree (Some concrete) layout.Locals concrete.Body
             |> buildFunctionLayouts layout.Tiering layout.ParentEnvs
     let fn = concrete
+    let metaCell = nativeint (Js.Runtime.FuncTable.metaBaseAddress + int64 funcIdx * 16L)
+    let curMeta = Marshal.ReadInt32(metaCell)
+    let slowConstruct = fn.Kind <> Ordinary || fn.IsArrow || fn.IsMethod || fnUsesNewTarget fn
+    let updatedMeta = if slowConstruct then curMeta ||| metaSlowConstruct else curMeta &&& ~~~metaSlowConstruct
+    if updatedMeta <> curMeta then
+        Marshal.WriteInt32(metaCell, updatedMeta)
     let profileEnabled = profile.IsSome
     let valueStackSlots, _ = measureTicks profileEnabled (fun () -> stmtListValueStackSlots fn.Body)
     // A generator is suspendable: one code blob, a normal entry and a resume entry
@@ -9412,7 +9817,10 @@ and private compileFunctionBodyIntoSlot
 and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEmitter) (fn: FuncDef) (childLayout: FunctionLayout) (activationLazy: bool) = emitTask {
     let funcIdx = Js.Runtime.FuncTable.allocSlot()
     // length, own-property bits and source span: the same record the HL tier writes.
-    Js.Compile.JsIR.setFunctionMeta funcIdx (Js.Compile.JsIR.functionMeta fn)
+    let meta = Js.Compile.JsIR.functionMeta fn
+    if fn.Kind <> Ordinary || fn.IsArrow || fn.IsMethod || bodyHasDeferredStatements fn.Body || fnUsesNewTarget fn then
+        meta.[0] <- meta.[0] ||| int64 metaSlowConstruct
+    Js.Compile.JsIR.setFunctionMeta funcIdx meta
     if emitter.DeferFunctionBodies && activationLazy then
         registerDeferredFunctionBody jit emitter.ShapeRegistry emitter.SyncShapeTable emitter.LazyStubBatch emitter.DeferFunctionBodies funcIdx fn childLayout
     else
