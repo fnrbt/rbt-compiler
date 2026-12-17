@@ -3189,6 +3189,11 @@ let private pageTieringDisabledByKillswitch () =
     | "0" | "false" | "False" | "FALSE" -> true
     | _ -> false
 
+let private pageTieringOptIn () =
+    match Environment.GetEnvironmentVariable "JS_HOT_TIER" with
+    | "1" | "true" | "True" | "TRUE" -> true
+    | _ -> false
+
 let private isBootstrapOrSnapshotContext () =
     suppressPageTieringDepth > 0
     || not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable "JS_SNAPSHOT_SAVE"))
@@ -3209,7 +3214,8 @@ let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
                 | true, n when n > 0 -> n
                 | true, _ -> 0
                 | false, _ -> defaultValue
-        let calls, backedges = threshold "JS_HOT_CALL" 100, threshold "JS_HOT_BACKEDGE" 1000
+        let defaultCall, defaultBackedge = if pageTieringOptIn () then 100, 1000 else 0, 0
+        let calls, backedges = threshold "JS_HOT_CALL" defaultCall, threshold "JS_HOT_BACKEDGE" defaultBackedge
         if calls = 0 && backedges = 0 then None
         else
             Some { CallThreshold = calls; BackedgeThreshold = backedges
