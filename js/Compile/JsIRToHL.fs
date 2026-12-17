@@ -1787,11 +1787,11 @@ let compileProgram (program: Program) : HL.Module =
 let rec private validateChildFunction (allowedGlobals: Set<string>) (allowEnvCapture: bool) (inheritedCells: Set<string>) (inheritedEnvs: Map<string, int * int * bool>) (fn: FuncDef) : Result<unit, string> =
     let fn = materializeFunction fn
     if fn.Kind <> Ordinary then Error "suspendable child function"
-    elif fn.RestParameter.IsSome then Error "rest argument child function"
     elif fn.CalleeBinding.IsSome then Error "callee binding child function"
     else
-        let paramSet = Set.ofList fn.Parameters
-        if paramSet.Count <> List.length fn.Parameters then Error "duplicate child parameter"
+        let paramList = fn.Parameters @ Option.toList fn.RestParameter
+        let paramSet = Set.ofList paramList
+        if paramSet.Count <> List.length paramList then Error "duplicate child parameter"
         else
             match fn.SelfBinding with
             | Some name when Set.contains name (mentionedNames fn.Body) -> Error "child callee self binding"
@@ -1944,11 +1944,11 @@ and private checkTierBody
 let private validateTierFunction (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) =
     let fn = materializeFunction fn
     if fn.Kind <> Ordinary then Error "suspendable function"
-    elif fn.RestParameter.IsSome then Error "rest argument frame"
     elif fn.CalleeBinding.IsSome then Error "callee binding (an Arguments object)"
     else
-        let paramSet = Set.ofList fn.Parameters
-        if paramSet.Count <> List.length fn.Parameters then Error "duplicate entry parameter"
+        let paramList = fn.Parameters @ Option.toList fn.RestParameter
+        let paramSet = Set.ofList paramList
+        if paramSet.Count <> List.length paramList then Error "duplicate entry parameter"
         else
             match fn.SelfBinding with
             | Some name when Set.contains name (mentionedNames fn.Body) -> Error "callee self binding"
@@ -1967,8 +1967,11 @@ let private validateTierFunction (allowedGlobals: Set<string>) (localEnvs: Map<s
 let private validateTierLoop (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
     let fn = materializeFunction fn
     if fn.Kind <> Ordinary then Error "suspendable function"
-    elif fn.RestParameter.IsSome then Error "rest argument frame"
     else
+        let paramList = fn.Parameters @ Option.toList fn.RestParameter
+        let paramSet = Set.ofList paramList
+        if paramSet.Count <> List.length paramList then Error "duplicate entry parameter"
+        else
         let allowEnvCapture = not (Map.isEmpty localEnvs)
         let childEnvBindings =
             if allowEnvCapture then
@@ -2001,7 +2004,7 @@ let private validateTierLoop (allowedGlobals: Set<string>) (localEnvs: Map<strin
             match suffix fn.Body with
             | Error reason -> Error reason
             | Ok tailBody ->
-                let declared = Set.union (Set.ofList fn.Parameters) (collectDeclaredNames fn.Body)
+                let declared = Set.union paramSet (collectDeclaredNames fn.Body)
                 let expected =
                     match fn.SelfBinding with Some name -> Set.add name declared | None -> declared
                 let expectedStackLocals =
@@ -2070,7 +2073,19 @@ let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initializ
         let b4EnvIdentOpt = if needsEnv then Some (fresh "$b4$env") else None
         let stackInitialized = initialized |> Set.filter (fun name -> not (Map.containsKey name localEnvs))
         let stackParams = parameters |> List.filter (fun name -> not (Map.containsKey name localEnvs))
-        let scope = Set.union (Set.ofList stackParams) stackInitialized
+        let restInLocalEnv =
+            if isOsr then None
+            else
+                fn.RestParameter
+                |> Option.bind (fun name ->
+                    Map.tryFind name localEnvs |> Option.map (fun (slot, _) -> slot))
+        let stackRest =
+            if isOsr then Set.empty
+            else
+                match fn.RestParameter with
+                | Some name when not (Map.containsKey name localEnvs) -> Set.singleton name
+                | _ -> Set.empty
+        let scope = Set.union (Set.union (Set.ofList stackParams) stackInitialized) stackRest
         let ctx = {
             emptyCtx () with
                 ScopeNames = scope
@@ -2084,12 +2099,19 @@ let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initializ
         let withLocals =
             (stackInitialized, lowered)
             ||> Set.foldBack (fun name rest -> bindLocal ctx name (HL.Lit HL.LUndefined) rest)
+        let withRestAndLocals =
+            if isOsr then withLocals
+            else
+                match fn.RestParameter with
+                | Some name when not (Map.containsKey name localEnvs) ->
+                    HL.Let([id name], restParameterArray fn.Parameters.Length, withLocals)
+                | _ -> withLocals
         let paramIdents, withEnvSetup =
             match b4EnvIdentOpt with
             | None ->
-                List.map id parameters, withLocals
+                List.map id parameters, withRestAndLocals
             | Some b4EnvId when isOsr ->
-                (List.map id parameters) @ [b4EnvId], withLocals
+                (List.map id parameters) @ [b4EnvId], withRestAndLocals
             | Some b4EnvId ->
                 let paramPairs =
                     parameters
@@ -2100,8 +2122,13 @@ let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initializ
                             incomingParam, Some (slot, incomingParam)
                         | None ->
                             id name, None)
+                let withRestStores =
+                    match restInLocalEnv with
+                    | Some slot ->
+                        HL.Seq(writeB4EnvSlot b4EnvId 0 slot (restParameterArray fn.Parameters.Length), withRestAndLocals)
+                    | None -> withRestAndLocals
                 let withParamStores =
-                    (paramPairs, withLocals)
+                    (paramPairs, withRestStores)
                     ||> List.foldBack (fun (_, storeOpt) rest ->
                         match storeOpt with
                         | Some (slot, incomingParam) ->

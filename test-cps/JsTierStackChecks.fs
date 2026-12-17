@@ -1533,6 +1533,167 @@ let private intrinsicsAndBuiltinsTier depth =
         Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
         Js.Program.resetForNavigation()
 
+let private primitiveStringWriteGuard depth =
+    let spine = String.replicate depth "-1"
+    let oldPoison = Js.Runtime.Builtins.setGcPoison true
+    try
+        let opts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+              "JS_BASELINE_V4_DEFER_BODIES","0"
+              "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+        let source =
+            "function checkPrim() {" +
+            "  var s = 'Type' + 'Error';" +
+            "  s.foo = 123;" +
+            "  s[0] = 'X';" +
+            "  s['bar'] = 456;" +
+            "  s[1.5] = 789;" +
+            "  s[Symbol.toStringTag] = 'bad';" +
+            "  if (s !== 'TypeError' || s.charCodeAt(0) !== 84 || s.charCodeAt(1) !== 121 || s.length !== 9) throw new Error('corrupted: ' + s);" +
+            "  var threw1 = false;" +
+            "  try { Object.defineProperty(s, 'x', { value: 1 }); } catch (e) { threw1 = e instanceof TypeError; }" +
+            "  var threw2 = false;" +
+            "  try { Reflect.defineProperty(s, 'x', { value: 1 }); } catch (e) { threw2 = e instanceof TypeError; }" +
+            "  var threw3 = false;" +
+            "  try { Object.defineProperty(42, 'x', { value: 1 }); } catch (e) { threw3 = e instanceof TypeError; }" +
+            "  (42).foo = 1; (true)['bar'] = 2;" +
+            "  if (!threw1 || !threw2 || !threw3) throw new Error('missing TypeError');" +
+            "  if (s !== 'TypeError') throw new Error('corrupted after defineProperty: ' + s);" +
+            "  return 100" + spine + ";" +
+            "}" +
+            "checkPrim()"
+        let actual, _ = runTieredPageScript "stack-js-primitive-string-write-guard" opts source
+        expectNumber "primitiveStringWriteGuard result" (100 - depth) actual
+    finally
+        Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
+let private proxyGetOwnPropertyDescriptorGcPoison depth =
+    let spine = String.replicate depth "-1"
+    let oldPoison = Js.Runtime.Builtins.setGcPoison true
+    try
+        let opts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+              "JS_BASELINE_V4_DEFER_BODIES","0"
+              "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+        let source =
+            "function testProxyGopd() {" +
+            "  var target = { a: 1, b: 2 };" +
+            "  Object.defineProperty(target, 'locked', { value: 77, writable: false, enumerable: true, configurable: false });" +
+            "  var getterFn = function() { return 99; };" +
+            "  var calls = 0;" +
+            "  var p = new Proxy(target, {" +
+            "    getOwnPropertyDescriptor: function(t, prop) {" +
+            "      calls++;" +
+            "      var trash = [1, 2, 3, { k: prop }];" +
+            "      var tmp = {}; Object.defineProperty(tmp, 'z', { value: trash.length });" +
+            "      if (prop === 'a') return { value: t.a + tmp.z, enumerable: true, configurable: true };" +
+            "      if (prop === 'acc') return { get: getterFn, configurable: true };" +
+            "      if (prop === 'missing') return undefined;" +
+            "      if (prop === 'badNonConfig') return { value: 1, configurable: false };" +
+            "      if (prop === 'badType') return 42;" +
+            "      if (prop === 'locked') return { value: 78, writable: false, enumerable: true, configurable: false };" +
+            "      return undefined;" +
+            "    }" +
+            "  });" +
+            "  var d1 = Object.getOwnPropertyDescriptor(p, 'a');" +
+            "  var d2 = Reflect.getOwnPropertyDescriptor(p, 'a');" +
+            "  if (d1.value !== 5 || d1.writable !== false || d1.enumerable !== true || d1.configurable !== true) throw new Error('bad d1');" +
+            "  if (d2.value !== 5 || d2.writable !== false || calls !== 2) throw new Error('bad d2');" +
+            "  var da = Object.getOwnPropertyDescriptor(p, 'acc');" +
+            "  if (da.get !== getterFn || da.set !== undefined || da.enumerable !== false || da.configurable !== true) throw new Error('bad da');" +
+            "  if (Object.getOwnPropertyDescriptor(p, 'missing') !== undefined) throw new Error('bad missing');" +
+            "  var pFall = new Proxy(new Proxy(target, {}), {});" +
+            "  if (Reflect.getOwnPropertyDescriptor(pFall, 'b').value !== 2) throw new Error('bad fallthrough');" +
+            "  var t1 = false, t2 = false, t3 = false, t4 = false;" +
+            "  try { Object.getOwnPropertyDescriptor(p, 'locked'); } catch (e) { t1 = e instanceof TypeError; }" +
+            "  try { Reflect.getOwnPropertyDescriptor(p, 'badNonConfig'); } catch (e) { t2 = e instanceof TypeError; }" +
+            "  try { Object.getOwnPropertyDescriptor(p, 'badType'); } catch (e) { t3 = e instanceof TypeError; }" +
+            "  var pDrop = new Proxy(target, { getOwnPropertyDescriptor: function() { return undefined; } });" +
+            "  try { Object.getOwnPropertyDescriptor(pDrop, 'locked'); } catch (e) { t4 = e instanceof TypeError; }" +
+            "  if (!t1 || !t2 || !t3 || !t4) throw new Error('missing invariant TypeError: ' + t1 + ',' + t2 + ',' + t3 + ',' + t4);" +
+            "  return 200" + spine + ";" +
+            "}" +
+            "testProxyGopd()"
+        let actual, _ = runTieredPageScript "stack-js-proxy-gopd-gc-poison" opts source
+        expectNumber "proxyGetOwnPropertyDescriptorGcPoison result" (200 - depth) actual
+    finally
+        Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
+let private restParametersTier depth =
+    let spine = String.replicate depth "-1"
+    // Unit eligibility checks for rest parameter functions, child functions, and OSR loops.
+    let childRest = { fn 702 ["b"] [SReturn(Some(EBinary(Js.Lang.Ast.Add, EVar "b", ERead(EVar "cr", Named "length", false))))] with RestParameter = Some "cr" }
+    let outerRest =
+        { fn 701 ["a"]
+            [ SFunctionDecl("child", childRest)
+              SReturn(Some(EBinary(Js.Lang.Ast.Add, EBinary(Js.Lang.Ast.Add, EVar "a", ERead(EVar "r", Named "length", false)), call (EVar "child") [num 5; num 6; num 7]))) ]
+          with RestParameter = Some "r" }
+    let dupRest = { fn 703 ["r"] [SReturn(Some(EVar "r"))] with RestParameter = Some "r" }
+    let osrLoop = SLoop(1, For, Some(SVarDecl [{ Name = "i"; Kind = Var; Value = Some(num 0) }]), Some(EBinary(Js.Lang.Ast.Lt, EVar "i", ERead(EVar "r", Named "length", false))), Some(EAssign(EVar "i", EBinary(Js.Lang.Ast.Add, EVar "i", num 1))), [SExpr(EAssign(EVar "sum", EBinary(Js.Lang.Ast.Add, EVar "sum", ERead(EVar "r", Computed(EVar "i"), false))))])
+    let osrRestFn =
+        { fn 704 ["base"]
+            [ SVarDecl [{ Name = "sum"; Kind = Var; Value = Some(EVar "base") }; { Name = "i"; Kind = Var; Value = Some(num 0) }]
+              osrLoop
+              SReturn(Some(EVar "sum")) ]
+          with RestParameter = Some "r" }
+    expect "rest parameter outer + child should be tier-eligible" (Tier.isTierFunctionEligible Set.empty outerRest)
+    expect "duplicate rest parameter name must be rejected" (not (Tier.isTierFunctionEligible Set.empty dupRest))
+    expect "rest parameter loop should be OSR-eligible" (Tier.isTierLoopEligible Set.empty osrRestFn osrLoop ["base"; "r"; "sum"; "i"])
+
+    let oldPoison = Js.Runtime.Builtins.setGcPoison true
+    try
+        let callOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+              "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+        let callSource =
+            "function outerRest(a, ...rest) {" +
+            "  var pad = [a, rest.slice(), { n: rest.length }];" +
+            "  function inner(b, ...more) {" +
+            "    var tmp = [rest[0], more[0], more[1]];" +
+            "    return a + rest.length + rest[1] + b + more.length + tmp[1] + tmp[2];" +
+            "  }" +
+            "  return inner(pad[2].n, 20, 30) + pad[0];" +
+            "}" +
+            "function plainRest(x, ...ys) {" +
+            "  var arr = ys.map(function(v) { return v + 1; });" +
+            "  return x + ys.length + arr[0] + arr[1];" +
+            "}" +
+            "outerRest(10, 4, 5) + outerRest(10, 4, 5) + plainRest(1, 2, 3) + plainRest(1, 2, 3)" + spine
+        // outerRest(10, 4, 5): inner(2, 20, 30) = 10 + 2 + 5 + 2 + 2 + 20 + 30 = 71; + pad[0]=10 => 81.
+        // plainRest(1, 2, 3): 1 + 2 + 3 + 4 = 10.
+        // Total = 81 + 81 + 10 + 10 = 182.
+        let rCall, tCall = runTieredPageScript "stack-js-tier-rest-call" callOpts callSource
+        expect "restParametersTier expected outerRest call tier entry" (tCall.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
+        expect "restParametersTier expected plainRest call tier entry" (tCall.Contains("[tier-enter] call FuncId=3 ",StringComparison.Ordinal))
+        expectNumber "restParametersTier call result" (182 - depth) rCall
+        Js.Program.resetForNavigation()
+
+        let osrOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","0"; "JS_HOT_BACKEDGE","1"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+              "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+        let osrSource =
+            "function sumRestLoop(base, ...vals) {" +
+            "  var acc = base;" +
+            "  var getVals = function() { return vals; };" +
+            "  for (var i = 0; i < vals.length; i++) {" +
+            "    var trash = { i: i, arr: [i, vals[i]] };" +
+            "    acc += trash.arr[1] + getVals().length;" +
+            "  }" +
+            "  return acc" + spine + ";" +
+            "}" +
+            "sumRestLoop(10, 1, 2, 3, 4, 5, 6)"
+        // base=10, 6 vals (1..6 => sum=21), each iter adds getVals().length=6 => +36. Total = 67.
+        let rOsr, tOsr = runTieredPageScript "stack-js-tier-rest-osr" osrOpts osrSource
+        expect "restParametersTier expected sumRestLoop backedge tier entry" (tOsr.Contains("[tier-enter] backedge FuncId=1 ",StringComparison.Ordinal))
+        expectNumber "restParametersTier osr result" (67 - depth) rOsr
+    finally
+        Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
@@ -1555,4 +1716,7 @@ let cases : (string * (int -> unit)) list =
       "js-tier-async-queue",asyncQueueTier
       "js-b4-call-construct-polyic",callConstructPolyIc
       "js-b4-prop-polyic",propPolyIc
+      "js-primitive-string-write-guard",primitiveStringWriteGuard
+      "js-proxy-gopd-gc-poison",proxyGetOwnPropertyDescriptorGcPoison
+      "js-tier-rest-params",restParametersTier
       "js-hl-receiver-dags",receiverDags; "js-ir-dump",shapeDump; "js-hl-with",withChain; "js-hl-ic-seed",icSeed; "js-compiler-thread",compilerThread ]

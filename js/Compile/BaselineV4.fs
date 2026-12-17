@@ -9251,7 +9251,8 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
     match emitter.Tiering, emitter.Layout.Function, emitter.FunctionIndex with
     | Some options, Some fn, Some ftIdx when options.BackedgeThreshold > 0 ->
         let reason =
-            if fn.Kind <> Ordinary || fn.RestParameter.IsSome then Some "suspendable or rest-parameter frame"
+            if fn.Kind <> Ordinary then Some "suspendable function"
+            elif not (Set.isEmpty emitter.RestFrameReadNames) then Some "rest-frame-read frame"
             elif emitter.ActiveExceptionHandlers <> 0 || not emitter.FinallyStack.IsEmpty then Some "live handler"
             elif not (fn.Body |> List.exists (function SLoop(id, _, _, _, _, _) -> id = siteId | _ -> false)) then
                 Some "not a direct function-body loop"
