@@ -3142,7 +3142,8 @@ let private compilePageTier jit arity (witness: int64 option) produce =
     | Error reason -> Error reason
     | Ok (prog, sourceLabel) ->
         configureJsLowering jit
-        let compileShapes = createCompileShapeRegistry ()
+        let compileShapes = Js.Object.Shape.registry
+        compileShapes.SyncCounter(readCtx64 (int ContextOffsets.ShapeCount))
         let prog = Js.Compile.HlIcSeed.seedHotModule compileShapes prog
         syncShapeTable compileShapes
         let contract = ProgramOptimizationContract.openWorld
@@ -3176,20 +3177,47 @@ let private compilePageTier jit arity (witness: int64 option) produce =
                 Ok (addr + int64 offset)
         | _ -> Error (sprintf "%s: expected one escaping entry, found %d" sourceLabel slots.Count)
 
+let mutable private suppressPageTieringDepth = 0
+
+let withPageTieringSuppressed (f: unit -> 'T) : 'T =
+    suppressPageTieringDepth <- suppressPageTieringDepth + 1
+    try f ()
+    finally suppressPageTieringDepth <- suppressPageTieringDepth - 1
+
+let private pageTieringDisabledByKillswitch () =
+    match Environment.GetEnvironmentVariable "JS_HOT_TIER" with
+    | "0" | "false" | "False" | "FALSE" -> true
+    | _ -> false
+
+let private isBootstrapOrSnapshotContext () =
+    suppressPageTieringDepth > 0
+    || not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable "JS_SNAPSHOT_SAVE"))
+    || Js.Runtime.Builtins.noCollectionScopeLabel () <> "<none>"
+    || Js.Runtime.Context.contextPtr = 0n
+    || Js.Runtime.Heap.globalHeap.IsNone
+    || not (Js.Runtime.BuiltinRegistry.isBuiltin "obj_create_default")
+
 let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
-    let threshold name =
-        match Int32.TryParse(Environment.GetEnvironmentVariable name) with
-        | true, n when n > 0 -> n
-        | _ -> 0
-    let calls, backedges = threshold "JS_HOT_CALL", threshold "JS_HOT_BACKEDGE"
-    if calls = 0 && backedges = 0 then None
+    if pageTieringDisabledByKillswitch () || isBootstrapOrSnapshotContext () then
+        None
     else
-        Some { CallThreshold = calls; BackedgeThreshold = backedges
-               Trace = Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1"
-               CompileFunction = fun fn witness ->
-                    compilePageTier jit fn.Parameters.Length witness (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunction fn)
-               CompileLoop = fun fn loop locals witness ->
-                    compilePageTier jit locals.Length witness (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoop fn loop locals) }
+        let threshold name defaultValue =
+            match Environment.GetEnvironmentVariable name with
+            | null | "" -> defaultValue
+            | raw ->
+                match Int32.TryParse raw with
+                | true, n when n > 0 -> n
+                | true, _ -> 0
+                | false, _ -> defaultValue
+        let calls, backedges = threshold "JS_HOT_CALL" 100, threshold "JS_HOT_BACKEDGE" 1000
+        if calls = 0 && backedges = 0 then None
+        else
+            Some { CallThreshold = calls; BackedgeThreshold = backedges
+                   Trace = Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1"
+                   CompileFunction = fun fn witness ->
+                        compilePageTier jit fn.Parameters.Length witness (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunction fn)
+                   CompileLoop = fun fn loop locals witness ->
+                        compilePageTier jit locals.Length witness (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoop fn loop locals) }
 
 let private compileBaselineV4
     (jit: JitCompiler)

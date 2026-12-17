@@ -2353,7 +2353,7 @@ let private compileTierEntryStub jit site baselineAddr =
     let buf = B4Asm.Word(false)
     buf.MovImm(Reg.R11, tierCellAddress site)
     buf.Load(Reg.R0, Reg.R11, 0)
-    let disabled = buf.Branch(C.isZero Reg.R0)   // disabled (e.g. restored snapshot), or already tried
+    let disabled = buf.Branch(C.cmpI Le Reg.R0 0)   // disabled (e.g. restored snapshot), or already tried
     buf.Sub(Reg.R0, 1)
     buf.Store(Reg.R11, 0, Reg.R0)
     let cold = buf.Branch(C.notZero Reg.R0)

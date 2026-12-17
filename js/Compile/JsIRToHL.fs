@@ -539,15 +539,16 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = low
             match k with
             | Computed key ->
                 let! k = lowerExpr ctx key
+                let k, wrapKey = saveOperand ctx k
                 let! value = lowerExpr ctx v
-                return HL.JsPropSetDyn(obj,k,value)
+                return wrapKey (withOperand ctx value (fun value -> HL.JsPropSetDyn(obj,k,value)))
             | _ ->
                 let! value = lowerExpr ctx v
                 match k with
                 // A literal's member is defined (CreateDataPropertyOrThrow), never set:
                 // a setter or a read-only property up the prototype chain plays no part.
-                | Named name -> return builtin "obj_define_own_data_by_name" [obj; HL.Lit(HL.LString name); value]
-                | Private pid -> return HL.JsPropSetDyn(obj,HL.Lit(HL.LFloat(float pid)),value)
+                | Named name -> return withOperand ctx value (fun value -> builtin "obj_define_own_data_by_name" [obj; HL.Lit(HL.LString name); value])
+                | Private pid -> return withOperand ctx value (fun value -> HL.JsPropSetDyn(obj,HL.Lit(HL.LFloat(float pid)),value))
                 | Computed _ -> return failwith "computed key handled above" })
         // An object literal's [[Prototype]] is %Object.prototype% (the context's, not a
         // read of the global `Object`, which a page may replace).
@@ -1531,7 +1532,6 @@ let private checkTierBody scope body =
         | Walk.Expression(ERead(_, _, true) | ECall(_, _, _, _, true)) -> unsupported "optional access"
         | Walk.Expression(EAssign(EVar _, _)) -> ()
         | Walk.Expression(EAssign _) -> unsupported "non-binding assignment"
-        | Walk.Expression(EObject _) -> unsupported "object literal construction"
         | Walk.Expression(EGlobalThis | EIntrinsic _ | EBuiltinCall _) -> unsupported "intrinsic or global binding context"
         | Walk.Expression(EFunction _) | Walk.Statement(SFunctionDecl _) -> unsupported "nested function environment"
         | Walk.Expression(EAwait _ | EYield _ | EYieldStar _) -> unsupported "suspension"

@@ -130,6 +130,15 @@ let private environment pairs f =
     finally
         for name,value in old do Environment.SetEnvironmentVariable(name,value)
 
+let private captureTierTrace () =
+    let old = Console.Error
+    use captured = new StringWriter()
+    try
+        Console.SetError captured
+        B4.reportEnteredPageTiers()
+    finally Console.SetError old
+    captured.ToString()
+
 // Observe the witness written by native optimized code, not just compilation
 // or publication of an entry. These are integration witnesses; wideTier and
 // the direct B4 inputs above separately exercise ordinary-stack pass bodies.
@@ -144,15 +153,75 @@ let private promoted backedge depth =
     environment options (fun () ->
         let entry = Engine.compilePageScript jit source
         let actual = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-tier" entry
-        let old = Console.Error
-        use captured = new StringWriter()
-        try
-            Console.SetError captured
-            B4.reportEnteredPageTiers()
-        finally Console.SetError old
+        let trace = captureTierTrace ()
         let expected = if backedge then "[tier-enter] backedge FuncId=1 " else "[tier-enter] call FuncId=1 "
-        expect "expected optimized entry never ran" (captured.ToString().Contains(expected,StringComparison.Ordinal))
+        expect "expected optimized entry never ran" (trace.Contains(expected,StringComparison.Ordinal))
         expectNumber "promoted result" result actual)
+
+// Verify EObject lowering in tiered IR preserves computed-key evaluation order
+// and binds conditional property values so HLToCore never sees control flow in
+// value position.
+let private objectTierOperands _depth =
+    let obj =
+        EObject [
+            Computed(EVar "k"), ESequence [ EAssign(EVar "k", ELiteral(LString "bad")); num 42 ]
+            Named "c", EConditional(EBinary(Js.Lang.Ast.Gt, EVar "x", num 0), num 10, num 20)
+        ]
+    let source = fn 42 ["k"; "x"] [ SReturn(Some obj) ]
+    match Tier.tryCompileTierFunction source with
+    | Error why -> failwith why
+    | Ok (program, _) ->
+        match program.Main with
+        | HL.LetRec([_,_,_,HL.Let([ret],HL.Let([objId],HL.SemanticBuiltin(b,_),HL.Seq(firstWrite,HL.Seq(secondWrite,HL.Var objRet))),HL.Return [HL.Var returned])],_)
+            when ret = returned && b.Name = "obj_create_default" && objId = objRet ->
+            match firstWrite with
+            | HL.Let([kTmp], HL.Var kVar, HL.Let([vTmp], HL.Seq _, HL.JsPropSetDyn(HL.Var target, HL.Var kRef, HL.Var vRef)))
+                when kVar.Name = "k" && target = objId && kRef = kTmp && vRef = vTmp -> ()
+            | _ -> failwith "unexpected computed property lowering in EObject"
+            match secondWrite with
+            | HL.Let([vTmp], HL.IfTaggedBool _, HL.Let([_], HL.SemanticBuiltin(b2, [HL.Var target; HL.Lit(HL.LString "c"); HL.Var vRef]), HL.Var _))
+                when b2.Name = "obj_define_own_data_by_name" && target = objId && vRef = vTmp -> ()
+            | _ -> failwith "unexpected named conditional property lowering in EObject"
+        | _ -> failwith "unexpected EObject tier lowering shape"
+
+// Verify page-script tiering invalidates cleanly across navigations (both call
+// and backedge tiers) and respects the JS_HOT_TIER=0 killswitch.
+let private multiNavigation depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let spine = String.replicate depth "-1"
+    try
+        let nav1Options = ["JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"; "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"]
+        environment nav1Options (fun () ->
+            let source = "function worker(x){var o={a:x,b:x>0?x+1:0};return o.b"+spine+";}worker(10);worker(20);worker(30)"
+            let entry = Engine.compilePageScript jit source
+            let actual = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-nav-1" entry
+            let trace = captureTierTrace ()
+            expect "nav1 expected call tier entry" (trace.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
+            expectNumber "nav1 result" (31-depth) actual)
+        Js.Program.resetForNavigation()
+        expect "nav1 tier witnesses survived navigation reset" (captureTierTrace () = "")
+
+        let nav2Options = ["JS_HOT_CALL","0"; "JS_HOT_BACKEDGE","1"; "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"]
+        environment nav2Options (fun () ->
+            let source = "function worker(x){for(var i=0;i<4;i++){x=x+3;}return {v:x}.v"+spine+";}worker(30)"
+            let entry = Engine.compilePageScript jit source
+            let actual = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-nav-2" entry
+            let trace = captureTierTrace ()
+            expect "nav2 expected backedge tier entry" (trace.Contains("[tier-enter] backedge FuncId=1 ",StringComparison.Ordinal))
+            expectNumber "nav2 result" (42-depth) actual)
+        Js.Program.resetForNavigation()
+        expect "nav2 tier witnesses survived navigation reset" (captureTierTrace () = "")
+
+        let nav3Options = ["JS_HOT_TIER","0"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","1"; "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"]
+        environment nav3Options (fun () ->
+            let source = "function worker(x){return x"+spine+";}worker(10);worker(20);worker(30)"
+            let entry = Engine.compilePageScript jit source
+            let actual = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-nav-3" entry
+            let trace = captureTierTrace ()
+            expect "JS_HOT_TIER=0 killswitch did not disable page tiering" (not (trace.Contains("[tier-enter]",StringComparison.Ordinal)))
+            expectNumber "nav3 killswitch result" (30-depth) actual)
+    finally
+        Js.Program.resetForNavigation()
 
 let private suspended depth =
     let jit = Js.Program.ensureJitInitialized()
@@ -237,5 +306,6 @@ let private compilerThread depth =
 let cases : (string * (int -> unit)) list =
     [ "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
-      "js-tier-enter-backedge",promoted true; "js-baseline-suspend-finally",suspended
+      "js-tier-enter-backedge",promoted true; "js-tier-eobject-operands",objectTierOperands
+      "js-tier-multi-navigation",multiNavigation; "js-baseline-suspend-finally",suspended
       "js-hl-receiver-dags",receiverDags; "js-ir-dump",shapeDump; "js-hl-with",withChain; "js-hl-ic-seed",icSeed; "js-compiler-thread",compilerThread ]

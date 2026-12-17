@@ -59,7 +59,9 @@ type JsTabContext(heapSize: int) =
     /// Call before running any JS in this tab.
     member this.Activate() =
         if not (obj.ReferenceEquals(lastActive, this)) then
-            if not (isNull lastActive) then JsTabContext.ClearInlineCaches()
+            if not (isNull lastActive) then
+                JsTabContext.ClearInlineCaches()
+                Js.Compile.BaselineV4.invalidatePageTiers ()
             lastActive <- this
         Js.Runtime.Heap.globalHeap <- Some heap
         Js.Runtime.Context.contextPtr <- heap.ContextBase
@@ -96,24 +98,25 @@ type JsTabContext(heapSize: int) =
     /// The JIT compiler and builtins must already be initialized.
     member this.Initialize(jit: Js.Asm.Jit.JitCompiler) =
         this.Activate()
-        Js.Compile.Compile.initHeapStateForTab heap shapeTableBase
-        Js.Runtime.Gc.initGcFields heap.HeapBase heap.SpaceSize (heap.OldGenBase()) (heap.OldGenEnd())
-        Js.Runtime.Context.initConsoleOutput()
-        Js.Runtime.RuntimeWorld.initGlobalThis() |> ignore
-        Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
-        Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
-        Js.Runtime.ObjectDef.installRegisteredPrototypes jit
-        Js.Runtime.ObjectDef.installQuoteLangPrototypeRuntime jit
-        Js.Runtime.Roots.publishNativeRootTableToContext()
-        Js.Compile.Compile.dumpShapeTableSnapshot "post-bootstrap"
-        // Save checkpoint
-        let heapObj = Js.Runtime.Heap.get()
-        heapObj.SyncWithJitAllocPtr(Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr))
-        checkpointAllocPtr <- Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr)
-        checkpointShapeCount <- Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.ShapeCount)
-        checkpointValidityCell <- Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.NextValidityCell)
-        checkpointSaved <- true
-        initialized <- true
+        Js.Compile.Compile.withPageTieringSuppressed (fun () ->
+            Js.Compile.Compile.initHeapStateForTab heap shapeTableBase
+            Js.Runtime.Gc.initGcFields heap.HeapBase heap.SpaceSize (heap.OldGenBase()) (heap.OldGenEnd())
+            Js.Runtime.Context.initConsoleOutput()
+            Js.Runtime.RuntimeWorld.initGlobalThis() |> ignore
+            Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
+            Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
+            Js.Runtime.ObjectDef.installRegisteredPrototypes jit
+            Js.Runtime.ObjectDef.installQuoteLangPrototypeRuntime jit
+            Js.Runtime.Roots.publishNativeRootTableToContext()
+            Js.Compile.Compile.dumpShapeTableSnapshot "post-bootstrap"
+            // Save checkpoint
+            let heapObj = Js.Runtime.Heap.get()
+            heapObj.SyncWithJitAllocPtr(Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr))
+            checkpointAllocPtr <- Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr)
+            checkpointShapeCount <- Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.ShapeCount)
+            checkpointValidityCell <- Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.NextValidityCell)
+            checkpointSaved <- true
+            initialized <- true)
         this.Deactivate()
 
     /// Reset to post-prelude state (for navigation within tab).
@@ -133,6 +136,7 @@ type JsTabContext(heapSize: int) =
             // cell indexes), then free every validity cell and drop it from every shape
             // (no entry names one any more), as a full collection does.
             JsTabContext.ClearInlineCaches()
+            Js.Compile.BaselineV4.invalidatePageTiers ()
             let cellEnd = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.NextValidityCell)
             let cellBase = Js.Runtime.Context.validityCellPtr
             for off in 0L .. 4L .. min (cellEnd - 4L) (int64 (Js.Runtime.Context.getValidityCellSize ()) - 4L) do
