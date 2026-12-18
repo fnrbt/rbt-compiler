@@ -40,6 +40,28 @@ let main (x:int) =
             File.WriteAllText(jitPath, jitSource)
             let jit = AotFrontDoor.runNative (AotFrontDoor.defaultOptions [ jitPath ] "main") [ 4L ]
             check "JIT: measured arithmetic, char wrap and captured arguments in a closure array" (jit = 45L) (string jit)
+            let structPath = Path.Combine(dir, "structArrays.fs")
+            let structSource = """module StructArrays
+[<Struct>]
+type Field = { mutable Width: int; Mask: int64; Ratio: float; Label: string }
+[<Struct>]
+type Slot<'T> = { mutable Field: 'T }
+
+let main () =
+    let slots = Array.zeroCreate<Slot<Field>> 8
+    for i = 3 to 6 do
+        slots.[i] <- { Field = { Width = i; Mask = 42L; Ratio = 1.0; Label = "set" } }
+    slots.[0].Field.Width <- 9
+    let untouched = slots.[7].Field
+    let standalone = Unchecked.defaultof<Slot<Field>>
+    if slots.[6].Field.Width <> 6 || slots.[0].Field.Width <> 9 then 1
+    elif untouched.Width <> 0 || untouched.Mask <> 0L || untouched.Ratio <> 0.0 then 2
+    elif not (isNull untouched.Label) || standalone.Field.Width <> 0 then 3
+    else 0
+"""
+            File.WriteAllText(structPath, structSource)
+            let structResult = AotFrontDoor.runNative (AotFrontDoor.defaultOptions [ structPath ] "main") []
+            check "JIT: struct array defaults are zeroed and independent" (structResult = 0L) (string structResult)
             let path = Path.Combine(dir, "closures.fs")
             File.WriteAllText(path, "module A1\nlet apply (f: int -> int) (v: int) = f v + 1\nlet main (x: int) : int = apply (fun y -> y * 3) x + apply (fun y -> y + x) 100\n")
             let m = AotFrontDoor.compile { AotFrontDoor.defaultOptions [ path ] "main" with EntryArgs = [ 5L ] }

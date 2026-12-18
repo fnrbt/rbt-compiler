@@ -591,10 +591,7 @@ let private lowerResultCase (caseName: string) (tag: int64) (valueShape: ValueSh
 let private rawEq left right = HL.Op(ICmp(W64, Eq), [ left; right ])
 let private rawNe left right = HL.Op(ICmp(W64, Ne), [ left; right ])
 
-/// The default/zero value for a shape: 0 for scalars, raw/boxed 0.0 for floats, and the tagged
-/// JS null (dwJsNullLit, NOT 0) for references - because `isNull` compares against exactly that.
-/// Shared by `Unchecked.defaultof<'T>` (OpDefaultOf) and FCS's `DefaultValue` node, which stands
-/// for both `Unchecked.defaultof` and the default initialisation of an out-parameter / mutable.
+/// The default for a scalar or reference: raw zero, boxed 0.0, or the tagged null that `isNull` tests.
 let private zeroValueForShape (shape: ValueShape) : HL.Expr =
     match shape with
     | IntValue _
@@ -831,6 +828,40 @@ let private recordFieldStoreSlots (scanned: bool) (fieldShape: ValueShape) (valu
     if scanned then [ scannedFieldStoredValue fieldShape valueShape value ]
     elif compactRecordFieldIsTwoSlot fieldShape then inlineFloat64StoreSlots (twoSlotFieldBits fieldShape valueShape value)
     else [ compactRecordFieldStoredValue fieldShape valueShape value ]
+
+/// An ordinary struct record is a heap record, so a zero slot cannot stand for its default.
+let rec private tryStructRecordDefault (ty: FSharpType) shape =
+    match shape with
+    | RecordValue _
+    | GenericRecordValue _ ->
+        let ty = ty.StripAbbreviations()
+        if not ty.TypeDefinition.IsValueType || isSharedJsObjectRecord ty then None
+        else
+            let ent, fields, slotRoots, scanned = recordLayoutOfType ty
+            let mutable needsFresh = false
+            let elems =
+                fields
+                |> List.sortBy (fun (slot, _, _) -> slot)
+                |> List.collect (fun (_, field, fieldShape) ->
+                    needsFresh <- needsFresh || field.IsMutable
+                    let fieldTy = instantiatedFieldType ty field.FieldType
+                    let value =
+                        match tryStructRecordDefault fieldTy fieldShape with
+                        | Some(nested, nestedNeedsFresh) ->
+                            needsFresh <- needsFresh || nestedNeedsFresh
+                            nested
+                        | None ->
+                            match fieldShape with
+                            | OptionValue _ | ValueOptionValue _ -> lowerOptionNone ()
+                            | _ -> zeroValueForShape fieldShape
+                    recordFieldStoreSlots scanned fieldShape fieldShape value)
+            Some(fsharpRecordNewNamed (entityName ent) elems slotRoots, needsFresh)
+    | _ -> None
+
+let private zeroValueForType ty shape =
+    match tryStructRecordDefault ty shape with
+    | Some(value, _) -> value
+    | None -> zeroValueForShape shape
 
 /// The fields of one union case with their slots (slot 0 is the tag), and the root flags of the
 /// field slots in slot order.
@@ -4836,8 +4867,9 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
             return List.foldBack2 (fun id arg acc -> HL.Let([ id ], arg, acc)) ids loweredArgs body
 
     // `Unchecked.defaultof<'T>` and the default initialisation FCS emits for a mutable/out-param.
-    // FCS lowers `Unchecked.defaultof` to this node directly (not a Call), so it lands here.
-    | DefaultValue ty -> return zeroValueForShape (shapeOfIn env ty)
+    | DefaultValue ty ->
+        let ty = instantiate env ty
+        return zeroValueForType ty (shapeOfFSharpType ty)
 
     // An object constructor: a corpus class (allocate, then run its constructor body), an
     // exception (its message), or one of the BCL collections this pipeline models.
@@ -6992,11 +7024,8 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
             if isObj && isRawScalarShape resultShape then
                 { Expr = cellGetWith false [ resultShape ] 0 v.Expr; Shape = resultShape }
             else { v with Shape = resultShape })
-    // `Unchecked.defaultof<'T>`: the zero of the RESULT type's shape. Same table as the legacy
-    // fsharpDefaultValueForShape: 0 for scalars, raw/boxed 0.0 for floats, and the tagged JS null
-    // (dwJsNullLit, NOT 0) for references - because `isNull` below compares against exactly that.
     | SymbolKeys.OpDefaultOf, [] ->
-        pure { Expr = zeroValueForShape resultShape; Shape = resultShape }
+        pure { Expr = zeroValueForType (instantiate env e.Type) resultShape; Shape = resultShape }
     // `isNull x`: compare against the tagged JS null, exactly as the legacy FSharpCoreIsNull does.
     | SymbolKeys.OpIsNull, [ x ] ->
         one x (fun v -> { Expr = HL.Op(ICmp(W64, Eq), [ v.Expr; dwJsNullLit ]); Shape = int32Shape })
@@ -7769,9 +7798,24 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.ListSingleton, [ item ] ->
         one item (fun v -> { Expr = listConsWithHeadShape v.Expr listNilValue v.Shape; Shape = ListValue v.Shape })
     | SymbolKeys.ArrayZeroCreate, [ length ] ->
-        one length (fun n ->
-            let elem = arrayElementShape resultShape
-            lowerArrayCreateValue elem n { Expr = intLit 0L; Shape = elem })
+        lowering {
+            let! n = valueOf env length
+            let elemShape = arrayElementShape resultShape
+            let elemTy = (instantiate env e.Type).StripAbbreviations().GenericArguments[0]
+            match tryStructRecordDefault elemTy elemShape with
+            | None ->
+                return lowerArrayCreateValue elemShape n { Expr = intLit 0L; Shape = elemShape }
+            | Some(value, true) ->
+                // A field update to one element must not change any other element's default.
+                return! lowerArrayInitValue (fun _ _ -> pure { Expr = value; Shape = elemShape }) elemShape n
+            | Some(value, false) ->
+                // Immutable defaults can share one record. Don't allocate it for an empty array.
+                let lenId = freshIdent "array_zero_create_len"
+                let len = HL.Var lenId
+                let fill = HL.IfRawBool(HL.Op(ICmp(W32, Gt), [ len; intLit 0L ]), value, dwJsNullLit)
+                let result = lowerArrayCreateValue elemShape { n with Expr = len } { Expr = fill; Shape = elemShape }
+                return { result with Expr = HL.Let([ lenId ], n.Expr, result.Expr) }
+        }
     | SymbolKeys.ArraySub, [ source; start; count ] ->
         lowering {
             let! src = valueOf env source
