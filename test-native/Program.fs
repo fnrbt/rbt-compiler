@@ -14,6 +14,7 @@ let main _ =
     Js.IR.Backend.install Js.FSharpBackend.Pack.pack
     // The F# runtime builtins without the JS runtime (arrays, ...): NativeBuiltins packs.
     Js.FSharpBackend.NativeRuntime.register ()
+    Js.IR.Backend.install Js.NativeHostBackend.Pack.pack
     let groups =
         [ "CfgAssemblyTests", TestCps.CfgAssemblyTests.runAll
           "CpsEmitTests", TestCps.CpsEmitTests.runAll

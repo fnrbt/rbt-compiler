@@ -404,7 +404,6 @@ let private check name expected (run: unit -> int64) =
 
 let runAll () : int =
     printfn "\n  Native-host pack (context, calls, process_switch)"
-    Backend.install Js.NativeHostBackend.Pack.pack
     let scratch = Marshal.AllocHGlobal(65536)
     try
         // heapOk 1 + allocOk 10 + 4 * 100 + (5 * 3 + 7 + 8) * 1000
