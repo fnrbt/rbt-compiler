@@ -6349,7 +6349,7 @@ let private emitBumpSmallArray (a: Masm.Asm) (dst: Reg) (elems: Reg list) =
     let header = 4L ||| (0x42L <<< 8) ||| (int64 n <<< 16)
     a.MovI(Reg.R0, header)
     a.St32(Mem.at allocPtr 0, Reg.R0)                   // gc-store: fresh
-    a.Zero Reg.R0
+    a.MovI(Reg.R0, (int64 n <<< 3) ||| 1L)
     a.St32(Mem.at allocPtr 4, Reg.R0)                   // gc-store: fresh
     elems |> List.iteri (fun i r -> a.St32(Mem.at allocPtr (8 + 4 * i), r))  // gc-store: fresh
     a.Mov(dst, allocPtr)

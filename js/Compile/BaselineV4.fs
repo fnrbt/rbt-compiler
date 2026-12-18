@@ -6607,7 +6607,9 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     buf.Shl(Reg.R1, 16)
     buf.Or(Reg.R1, 0x4204)
     buf.Store32(Reg.R2, 0, Reg.R1)  // gc-store: fresh
-    buf.Zero(Reg.R1)
+    buf.Mov(Reg.R1, Reg.R8)
+    buf.Shl(Reg.R1, 3)
+    buf.Or(Reg.R1, 1)
     buf.Store32(Reg.R2, 4, Reg.R1)  // gc-store: fresh
 
     buf.Zero(Reg.R1)
