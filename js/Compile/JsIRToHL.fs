@@ -438,9 +438,7 @@ let private lowerNameWriteValue (ctx: LowerCtx) name valueExpr =
                                     valueExpr,
                                     HL.IfTaggedBool(
                                         builtin "js_in" [HL.Lit(HL.LString name); HL.Var gId],
-                                        HL.Seq(
-                                            builtin "js_strict_set_check" [HL.Var gId; HL.Lit(HL.LString name)],
-                                            HL.JsPropSet(HL.Var gId, name, HL.Var valId)),
+                                        builtin "baseline_named_set_strict" [HL.Var gId; HL.Lit(HL.LString name); HL.Var valId],
                                         throwMissingGlobalReferenceError name)))
                         else
                             HL.JsPropSet(globalThis (), name, valueExpr))
@@ -843,10 +841,10 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = low
         | Named name ->
             let obj, wrap = saveOperand ctx obj
             let! v = lowerExpr ctx value
-            // Strict code: a store OrdinarySet would refuse throws, checked once the
-            // value is evaluated (Builtins js_strict_set_check).
+            // Strict code: fast IC hits writable own properties and falls back to
+            // baseline_named_set_strict on non-writable/non-extensible/Proxy targets.
             let store v =
-                if isStrict then HL.Seq(builtin "js_strict_set_check" [obj; HL.Lit(HL.LString name)], HL.JsPropSet(obj,name,v))
+                if isStrict then builtin "baseline_named_set_strict" [obj; HL.Lit(HL.LString name); v]
                 else HL.JsPropSet(obj,name,v)
             return wrap (withOperand ctx v store)
         | Computed k ->
@@ -855,7 +853,7 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = low
             let k, wrapKey = saveOperand ctx k
             let! v = lowerExpr ctx value
             let store v =
-                if isStrict then HL.Seq(builtin "js_strict_set_check" [obj; k], HL.JsPropSetDyn(obj,k,v))
+                if isStrict then builtin "obj_set_by_val_strict" [obj; k; v]
                 else HL.JsPropSetDyn(obj,k,v)
             return wrapObj (wrapKey (withOperand ctx v store))
     | EDelete(baseExpr, key) ->

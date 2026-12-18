@@ -30,9 +30,18 @@ module Masm = Js.Asm.Masm
 module Abi = Js.Asm.Abi
 module JitConvention = Js.IR.JitConvention
 
+let private internedStringNames = System.Collections.Concurrent.ConcurrentDictionary<int64, string>()
+
 let private allocInternedStringLiteral (value: string) =
     let symbol = Js.Runtime.NameSymbols.internName value
-    int64 (Js.Runtime.NameSymbols.stringBits symbol)
+    let bits = int64 (Js.Runtime.NameSymbols.stringBits symbol)
+    internedStringNames.[bits] <- value
+    bits
+
+let private tryAllocNamedWriteICSlotByOffset (offset: int64) =
+    match internedStringNames.TryGetValue offset with
+    | true, name -> Some (Js.Compile.HlIcSeed.allocNamedICSlot name)
+    | false, _ -> None
 
 let private allocPermanentNumberLiteral (value: float) =
     int64 (Js.Runtime.Heap.get().AllocPermanentNumberValue(value).Bits)
@@ -919,19 +928,7 @@ let private compileIRToCode optimizationContract (backend: IBackend) jsCallConve
     let code, sites, labelOffsets = compileProgramToBytesWithSites backend (getBuiltinRegistry()) lowProg jsCallConvention
     code, sites, labelOffsets, t1, t2, t3
 
-let private configureJsLowering jit =
-    configureIndirectCallSafety jit
-    Js.IR.LowCodeGen.setProxyShapeId (int64 Js.Object.Shape.registry.ProxyShape.Id)
-    LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
-    LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
-    LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
-    LowerToLowIR.funcTableSetMeta <- Js.Compile.JsIR.setFunctionMeta
-    LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
-    LowerToLowIR.allocPermanentString <- allocInternedStringLiteral
-    Js.IR.CpsEmit.allocPermanentString <- allocInternedStringLiteral
-    Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
-
-let private configureJsLoweringForPageTier (heapBase: int64) =
+let private configureCommonJsLowering (heapBase: int64) =
     Js.IR.LowCodeGen.setProxyShapeId (int64 Js.Object.Shape.registry.ProxyShape.Id)
     LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
     LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
@@ -941,6 +938,22 @@ let private configureJsLoweringForPageTier (heapBase: int64) =
     LowerToLowIR.allocPermanentString <- allocInternedStringLiteral
     Js.IR.CpsEmit.allocPermanentString <- allocInternedStringLiteral
     Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
+
+let private configureJsLowering jit =
+    configureIndirectCallSafety jit
+    // Snapshot/prelude code must remain process-relocatable; keep process-local IC/FuncTable fast paths off here.
+    Js.IR.LowCodeGen.clearAllocCallICSlot ()
+    Js.IR.LowCodeGen.setFuncTableBase 0L
+    LowerToLowIR.allocNamedWriteICSlot <- None
+    LowerToLowIR.allocNamedWriteICSlotByOffset <- None
+    configureCommonJsLowering (readCtx64 (int ContextOffsets.HeapBase))
+
+let private configureJsLoweringForPageTier (heapBase: int64) =
+    Js.IR.LowCodeGen.setAllocCallICSlot (fun () -> int64 (Js.Compile.IcSlots.allocICSlot()))
+    Js.IR.LowCodeGen.setFuncTableBase (int64 (Js.Runtime.FuncTable.baseAddress()))
+    LowerToLowIR.allocNamedWriteICSlot <- Some Js.Compile.HlIcSeed.allocNamedICSlot
+    LowerToLowIR.allocNamedWriteICSlotByOffset <- Some tryAllocNamedWriteICSlotByOffset
+    configureCommonJsLowering heapBase
 
 let compileIRToMachineCodeWithOptimizationContractAndConvention
     (optimizationContract: ProgramOptimizationContract)

@@ -850,6 +850,7 @@ let private anyOperand test = function
     | CaseRawBool(a, _, _) | CaseTaggedBool(a, _, _) | PushCatchFrame(a, _, _, _) -> test a
     | Store(_, a, b, _) | HeapStore(_, a, _, b, _) | LetPtrAdd(_, a, b, _) | ThrowWithUnwind(a, b) ->
         test a || test b
+    | LetICSet(_, a, b, c, _, _, _, _) -> test a || test b || test c
     | Call(_, _, args, _) | CallDirect(_, _, args, _) | LetPrim(_, _, args, _)
     | LetJsNewArray(_, args, _) | LetHeapRecord(_, _, args, _) | GotoArgs(_, args) -> List.exists test args
     | Loop(_, args, a, _, _) -> List.exists test args || test a
@@ -871,7 +872,7 @@ type private Successors =
 let private successors = function
     | LetAtom(v, _, b) | LetPrim(v, _, _, b) | LetLoad(v, _, _, b) | LetHeapLoad(v, _, _, _, b)
     | LetPtrAdd(v, _, _, b) | LetAllocPtr(v, b) | LetFuncAddr(v, _, b) | LetArgsBase(v, b)
-    | LetArgCount(v, b) | LetICGet(v, _, _, _, b) | LetJsNewArray(v, _, b) | LetHeapRecord(v, _, _, b)
+    | LetArgCount(v, b) | LetICGet(v, _, _, _, b) | LetICSet(v, _, _, _, _, _, _, b) | LetJsNewArray(v, _, b) | LetHeapRecord(v, _, _, b)
     | Call(v, _, _, b) | CallIndirect(v, _, _, b) | CallDirect(v, _, _, b) | JsCall(v, _, _, _, b)
     | JsCallIndirect(v, _, _, _, b) -> OneBody(ValueSome v, b)
     | Store(_, _, _, b) | HeapStore(_, _, _, _, b) | SetAllocPtr(_, b) | PushCatch(_, b) | PopCatch b
@@ -1334,6 +1335,15 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                 frames.Add(fun b -> LetICGet(v, obj', propHash, icDataAddr, b))
                 current <- body
 
+            | LetICSet(v, obj, keyStr, value, propHash, icDataAddr, isStrict, body) ->
+                let obj' = subst obj
+                let keyStr' = subst keyStr
+                let value' = subst value
+                bind v
+                clearEffectFacts()
+                frames.Add(fun b -> LetICSet(v, obj', keyStr', value', propHash, icDataAddr, isStrict, b))
+                current <- body
+
 
 
 
@@ -1504,6 +1514,7 @@ let private collectReferencedLabels includeJumps expr =
         | LetArgCount(_, body)
         | LetArgsBase(_, body)
         | LetICGet(_, _, _, _, body)
+        | LetICSet(_, _, _, _, _, _, _, body)
         | Call(_, _, _, body)
         | CallIndirect(_, _, _, body)
         | CallDirect(_, _, _, body)
@@ -1703,6 +1714,7 @@ let private rebuildLiteralNode facts (children: ResizeArray<Expr>) node =
     | LetArgCount(v, _) -> LetArgCount(v, child())
     | LetArgsBase(v, _) -> LetArgsBase(v, child())
     | LetICGet(v, a, h, ic, _) -> LetICGet(v, atom a, h, ic, child())
+    | LetICSet(v, o, k, valAtom, h, ic, isStrict, _) -> LetICSet(v, atom o, atom k, atom valAtom, h, ic, isStrict, child())
     | Call(v, f, args, _) -> Call(v, f, atoms args, child())
     | CallDirect(v, addr, args, _) -> CallDirect(v, addr, atoms args, child())
     | CallIndirect(v, a, args, _) -> CallIndirect(v, atom a, atoms args, child())
@@ -2435,6 +2447,7 @@ let private collectProtectedVRegs expr =
         | PopCatch b
         | Label(_, b)
         | LetICGet(_, _, _, _, b)
+        | LetICSet(_, _, _, _, _, _, _, b)
         | Call(_, _, _, b)
         | CallIndirect(_, _, _, b)
         | CallDirect(_, _, _, b)
@@ -2666,6 +2679,15 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
                 let obj' = subst obj
                 bind v
                 frames.Add(fun (body', bodyFree) -> LetICGet(v, obj', propHash, icDataAddr, body'), addAtomFree obj' (removeFree v.Id bodyFree))
+                current <- body
+            | LetICSet(v, obj, keyStr, value, propHash, icDataAddr, isStrict, body) ->
+                let obj' = subst obj
+                let keyStr' = subst keyStr
+                let value' = subst value
+                bind v
+                frames.Add(fun (body', bodyFree) ->
+                    LetICSet(v, obj', keyStr', value', propHash, icDataAddr, isStrict, body'),
+                    addAtomFree obj' (addAtomFree keyStr' (addAtomFree value' (removeFree v.Id bodyFree))))
                 current <- body
             | PushCatch(handlerLabel, body) ->
                 frames.Add(fun (body', bodyFree) -> PushCatch(handlerLabel, body'), bodyFree)
