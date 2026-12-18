@@ -419,6 +419,269 @@ let private regexClassOctalAndSymbolWrapper (_depth: int) =
     finally
         Js.Program.resetForNavigation()
 
+// Batch 72 Track 1
+let private withGcVerifyAndStress (run: unit -> unit) =
+    let oldVerify = Js.Runtime.Builtins.setGcVerify 1L
+    let oldStress = Js.Runtime.Builtins.gcStressInterval ()
+    try
+        if oldStress = 0L || oldStress > 4096L then
+            Js.Runtime.Builtins.setGcStressInterval 4096L |> ignore
+        run ()
+    finally
+        Js.Runtime.Builtins.setGcStressInterval oldStress |> ignore
+        Js.Runtime.Builtins.setGcVerify oldVerify |> ignore
+
+let private withEnvVar name value (run: unit -> unit) =
+    let prev = Environment.GetEnvironmentVariable name
+    try
+        Environment.SetEnvironmentVariable(name, value)
+        run ()
+    finally
+        Environment.SetEnvironmentVariable(name, prev)
+
+let private jsOldSpaceArrayAndDynMapGcVerify (_depth: int) =
+    let jit = Js.Program.ensureJitInitialized()
+    let source = String.concat "\n" [
+        "(function () {"
+        "try {"
+        "function assertEq(label, got, want) {"
+        "  if (got !== want) throw new Error(label + ': got ' + String(got) + ', want ' + String(want));"
+        "}"
+        "function churnGc() {"
+        "  var trash = [];"
+        "  for (var c = 0; c < 120; c++) {"
+        "    trash.push({ k: c, s: 'churn_' + c });"
+        "  }"
+        "  return trash.length;"
+        "}"
+        "function makeRest0(a, ...rest) { return rest; }"
+        "// 1. Old-space JS arrays > 8 slots: grow, promote, shrink, then relocate via arr_set, obj_set_prop, push, unshift, and sparse->dense/large"
+        "var arrProp = [];"
+        "var arrSet = [];"
+        "var arrExpando = [];"
+        "var arrUnshift = [];"
+        "var arrToLarge = [];"
+        "var arrZeroShrink = [];"
+        "for (var i = 0; i < 14; i++) {"
+        "  arrProp.push({ id: i });"
+        "  arrSet.push({ id: i + 100 });"
+        "  arrExpando.push({ id: i + 200 });"
+        "  arrUnshift.push({ id: i + 300 });"
+        "  arrToLarge.push({ id: i + 400 });"
+        "  arrZeroShrink.push({ id: i + 500 });"
+        "}"
+        "arrExpando.tag = 'companion';"
+        "var rest0 = makeRest0(1);"
+        "churnGc();"
+        "churnGc();"
+        "// Shrink in old space while tail slots still hold object pointers"
+        "arrProp.splice(8, 6);"
+        "arrSet.length = 8;"
+        "arrExpando.pop(); arrExpando.pop(); arrExpando.pop(); arrExpando.pop(); arrExpando.pop(); arrExpando.pop();"
+        "arrUnshift.splice(8, 6);"
+        "arrToLarge.splice(8, 6);"
+        "arrZeroShrink.splice(0, 14);"
+        "// Relocate old-space arrays via string-key numeric write (obj_set_prop), arr_set, unshift, large grow, and 0-cap rest push"
+        "arrProp['20'] = { id: 901 };"
+        "arrSet[20] = { id: 902 };"
+        "for (var u = 0; u < 10; u++) arrUnshift.unshift({ id: 910 + u });"
+        "arrExpando['20'] = { id: 903 };"
+        "arrToLarge['65540'] = { id: 904 };"
+        "arrZeroShrink['20'] = { id: 905 };"
+        "rest0.push({ id: 906 });"
+        "churnGc();"
+        "// Also test sparse -> dense / slice / concat / flat across GCs"
+        "var sparse = [];"
+        "sparse[30] = { id: 907 };"
+        "churnGc();"
+        "sparse[0] = { id: 908 };"
+        "sparse.push({ id: 909 });"
+        "var sliced = arrProp.slice(0, 3);"
+        "var concatted = sliced.concat(rest0);"
+        "var nested = [[1, 2], [3, 4]];"
+        "var flat = nested.flat();"
+        "assertEq('arrProp.length', arrProp.length, 21);"
+        "assertEq('arrProp[7].id', arrProp[7].id, 7);"
+        "assertEq('arrProp[20].id', arrProp[20].id, 901);"
+        "assertEq('arrSet.length', arrSet.length, 21);"
+        "assertEq('arrSet[20].id', arrSet[20].id, 902);"
+        "assertEq('arrExpando.tag', arrExpando.tag, 'companion');"
+        "assertEq('arrExpando[20].id', arrExpando[20].id, 903);"
+        "assertEq('arrUnshift.length', arrUnshift.length, 18);"
+        "assertEq('arrToLarge.length', arrToLarge.length, 65541);"
+        "assertEq('arrToLarge[65540].id', arrToLarge[65540].id, 904);"
+        "assertEq('arrZeroShrink[20].id', arrZeroShrink[20].id, 905);"
+        "assertEq('rest0[0].id', rest0[0].id, 906);"
+        "assertEq('sparse[31].id', sparse[31].id, 909);"
+        "assertEq('concatted.length', concatted.length, 4);"
+        "assertEq('flat.length', flat.length, 4);"
+        "// 2. Old-space DynMap growth across multiple GCs"
+        "var dm = {};"
+        "for (var k = 0; k < 260; k++) {"
+        "  dm['dyn_key_' + k] = { v: k };"
+        "}"
+        "churnGc();"
+        "for (var k2 = 260; k2 < 520; k2++) {"
+        "  dm['dyn_key_' + k2] = { v: k2 };"
+        "}"
+        "churnGc();"
+        "assertEq('dm.dyn_key_0.v', dm['dyn_key_0'].v, 0);"
+        "assertEq('dm.dyn_key_519.v', dm['dyn_key_519'].v, 519);"
+        "return 888;"
+        "} catch (e) { console.log('JS ERR:', e && e.message ? e.message : String(e)); return -1; }"
+        "})()"
+    ]
+    for hotTier in [ "0"; "1" ] do
+        withEnvVar "JS_HOT_TIER" hotTier (fun () ->
+            withGcVerifyAndStress (fun () ->
+                try
+                    let gcBefore = Js.Runtime.Builtins.gcMinorCount()
+                    let entry = Js.Compile.Compile.compilePageScript jit source
+                    let actual = Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint ("stack-js-b72-t1-tier" + hotTier) entry
+                    let expected = uint32 (Js.Value.Tagged.mkSmi 888)
+                    if uint32 actual <> expected then
+                        failwithf "jsOldSpaceArrayAndDynMapGcVerify (JS_HOT_TIER=%s): expected 888 (0x%08X), got 0x%016X" hotTier expected actual
+                    let gcAfter = Js.Runtime.Builtins.gcMinorCount()
+                    if gcAfter - gcBefore < 3L then
+                        failwithf "jsOldSpaceArrayAndDynMapGcVerify (JS_HOT_TIER=%s): expected >= 3 collections, got %d" hotTier (gcAfter - gcBefore)
+                    Js.Runtime.Builtins.requestFullCollection()
+                    let postFullEntry = Js.Compile.Compile.compilePageScript jit "var x = []; for (var i = 0; i < 40; i++) x.push({ a: i }); x.length"
+                    let postActual = Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint ("stack-js-b72-t1-full-tier" + hotTier) postFullEntry
+                    if uint32 postActual <> uint32 (Js.Value.Tagged.mkSmi 40) then
+                        failwithf "jsOldSpaceArrayAndDynMapGcVerify post-full (JS_HOT_TIER=%s): unexpected result 0x%016X" hotTier postActual
+                    let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+                    if verifySlot <> 0L || verifyVal <> 0L then
+                        failwithf "jsOldSpaceArrayAndDynMapGcVerify (JS_HOT_TIER=%s): gc verify failed slot=%d val=%d" hotTier verifySlot verifyVal
+                finally
+                    Js.Program.resetForNavigation()))
+
+let private fsharpOldSpaceResizeArrayAndHashTableGcVerify (_depth: int) =
+    Js.Runtime.FSharpRuntimeBuiltins.install ()
+    let jit = Js.Program.ensureJitInitialized()
+    let openLow = Js.IR.LowIR.Expr.LetPrim
+    let smi (n: int64) = (n <<< 3) ||| 1L
+    let r n = TestRegs.r n
+    let ri n = TestRegs.ri n
+    let tupleCtor = Js.IR.LowIR.heapRecord "fsharp_tuple_new"
+    // Build a LowIR program matching F# ResizeArray / HashTable entry arrays (0x0003420A elements):
+    // 1. Allocate ResizeArray and push 12 FSharpAggregate (2-field) entries -> cap = 16.
+    // 2. Churn allocations so GC promotes the ResizeArray + its 12 entries to old space.
+    // 3. Splice length from 12 down to 8 (`method_arr_splice`, leaving entries 8..11 in tail).
+    // 4. Relocate old-space ResizeArray via `obj_set_prop` (index "20") AND another via `arr_set`.
+    // 5. Also allocate and grow a SlotsBlock + ResizeArray bucket table and churn GC again.
+    let pushLoop arrReg count =
+        let loopLabel = "push_loop"
+        let idx = ri 10
+        let agg = r 11
+        let nextIdx = ri 12
+        let cond = ri 13
+        let tmp = r 14
+        Js.IR.LowIR.Expr.LetAtom(idx, Js.IR.LowIR.Atom.Lit 0L,
+            Js.IR.LowIR.Expr.Label(loopLabel,
+                Js.IR.LowIR.Expr.LetPrim(cond, Js.IR.LowIR.Primop.LowOp(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Lt)), [Js.IR.LowIR.Atom.Vreg idx; Js.IR.LowIR.Atom.Lit count],
+                    Js.IR.LowIR.Expr.CaseRawBool(Js.IR.LowIR.Atom.Vreg cond,
+                        Js.IR.LowIR.Expr.LetPrim(nextIdx, Js.IR.LowIR.Primop.LowOp(Js.IR.Types.IAdd Js.IR.Types.W64), [Js.IR.LowIR.Atom.Vreg idx; Js.IR.LowIR.Atom.Lit 1L],
+                            Js.IR.LowIR.Expr.LetHeapRecord(agg, tupleCtor, [Js.IR.LowIR.Atom.Lit (smi 111L); Js.IR.LowIR.Atom.Lit (smi 222L)],
+                                openLow(tmp, Js.IR.LowIR.Primop.LowBuiltin "method_arr_push", [Js.IR.LowIR.Atom.Vreg arrReg; Js.IR.LowIR.Atom.Vreg agg],
+                                    Js.IR.LowIR.Expr.LetAtom(idx, Js.IR.LowIR.Atom.Vreg nextIdx,
+                                        Js.IR.LowIR.Expr.Goto loopLabel)))),
+                        Js.IR.LowIR.Expr.LetAtom(tmp, Js.IR.LowIR.Atom.Vreg arrReg,
+                            Js.IR.LowIR.Expr.Return(Js.IR.LowIR.Atom.Vreg tmp))))))
+
+    let churnBody (labelName: string) (baseId: int) cont =
+        let ci = ri baseId
+        let cNext = ri (baseId + 1)
+        let cCond = ri (baseId + 2)
+        let cTrash = r (baseId + 3)
+        let cDiscard = r (baseId + 4)
+        Js.IR.LowIR.Expr.LetAtom(ci, Js.IR.LowIR.Atom.Lit 0L,
+            Js.IR.LowIR.Expr.Label(labelName,
+                Js.IR.LowIR.Expr.LetPrim(cCond, Js.IR.LowIR.Primop.LowOp(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Lt)), [Js.IR.LowIR.Atom.Vreg ci; Js.IR.LowIR.Atom.Lit 200L],
+                    Js.IR.LowIR.Expr.CaseRawBool(Js.IR.LowIR.Atom.Vreg cCond,
+                        Js.IR.LowIR.Expr.LetPrim(cNext, Js.IR.LowIR.Primop.LowOp(Js.IR.Types.IAdd Js.IR.Types.W64), [Js.IR.LowIR.Atom.Vreg ci; Js.IR.LowIR.Atom.Lit 1L],
+                            Js.IR.LowIR.Expr.LetHeapRecord(cTrash, tupleCtor, [Js.IR.LowIR.Atom.Lit (smi 1L); Js.IR.LowIR.Atom.Lit (smi 2L)],
+                                openLow(cDiscard, Js.IR.LowIR.Primop.LowBuiltin "arr_alloc", [Js.IR.LowIR.Atom.Lit (smi 16L)],
+                                    Js.IR.LowIR.Expr.LetAtom(ci, Js.IR.LowIR.Atom.Vreg cNext,
+                                        Js.IR.LowIR.Expr.Goto labelName)))),
+                        cont))))
+
+    let arr1 = r 0
+    let arr2 = r 1
+    let extra1 = r 2
+    let extra2 = r 3
+    let slots = r 4
+    let strKey = r 5
+    let sp1 = r 6
+    let sp2 = r 7
+    let ign1 = r 8
+    let ign2 = r 9
+    let len1 = ri 30
+    let elem20 = r 31
+    let field0 = ri 32
+    let elem20b = r 33
+    let field20b = ri 34
+    let resPart = ri 35
+    let resSum = ri 36
+
+    let mainExpr =
+        Js.IR.LowIR.Expr.LetJsNewArray(arr1, [],
+            Js.IR.LowIR.Expr.LetJsNewArray(arr2, [],
+                // Push 12 0x0003420A tuples into arr1 and arr2 using a helper function
+                Js.IR.LowIR.Expr.Call(ign1, "push12", [Js.IR.LowIR.Atom.Vreg arr1],
+                    Js.IR.LowIR.Expr.Call(ign2, "push12", [Js.IR.LowIR.Atom.Vreg arr2],
+                        // Allocate a SlotsBlock (tag 12) for HashTable buckets too
+                        openLow(slots, Js.IR.LowIR.Primop.LowBuiltin "heap_slots_alloc", [Js.IR.LowIR.Atom.Lit 16L],
+                            // Churn GC so arr1, arr2, slots, and their 0x0003420A elements promote to old space
+                            churnBody "churn_promote" 100 (
+                                // Shrink both arr1 and arr2 from 12 down to 8 while slots 8..11 still hold 0x0003420A refs
+                                openLow(sp1, Js.IR.LowIR.Primop.LowBuiltin "method_arr_splice", [Js.IR.LowIR.Atom.Vreg arr1; Js.IR.LowIR.Atom.Lit (smi 8L); Js.IR.LowIR.Atom.Lit (smi 4L)],
+                                    openLow(sp2, Js.IR.LowIR.Primop.LowBuiltin "method_arr_splice", [Js.IR.LowIR.Atom.Vreg arr2; Js.IR.LowIR.Atom.Lit (smi 8L); Js.IR.LowIR.Atom.Lit (smi 4L)],
+                                        Js.IR.LowIR.Expr.LetHeapRecord(extra1, tupleCtor, [Js.IR.LowIR.Atom.Lit (smi 555L); Js.IR.LowIR.Atom.Lit (smi 666L)],
+                                            Js.IR.LowIR.Expr.LetHeapRecord(extra2, tupleCtor, [Js.IR.LowIR.Atom.Lit (smi 777L); Js.IR.LowIR.Atom.Lit (smi 888L)],
+                                                // Relocate arr1 via obj_set_prop("20", extra1) and arr2 via arr_set(20, extra2)
+                                                openLow(strKey, Js.IR.LowIR.Primop.LowBuiltin "to_string", [Js.IR.LowIR.Atom.Lit (smi 20L)],
+                                                    openLow(ign1, Js.IR.LowIR.Primop.LowBuiltin "obj_set_prop", [Js.IR.LowIR.Atom.Vreg arr1; Js.IR.LowIR.Atom.Vreg strKey; Js.IR.LowIR.Atom.Vreg extra1],
+                                                        openLow(ign2, Js.IR.LowIR.Primop.LowBuiltin "arr_set", [Js.IR.LowIR.Atom.Vreg arr2; Js.IR.LowIR.Atom.Lit (smi 20L); Js.IR.LowIR.Atom.Vreg extra2],
+                                                            // Churn GC again so gcVerify walks old space across the forwarded arr1/arr2 stubs
+                                                            churnBody "churn_verify" 200 (
+                                                                openLow(len1, Js.IR.LowIR.Primop.LowBuiltin "arr_len_smi", [Js.IR.LowIR.Atom.Vreg arr1],
+                                                                    openLow(elem20, Js.IR.LowIR.Primop.LowBuiltin "arr_get_index", [Js.IR.LowIR.Atom.Vreg arr1; Js.IR.LowIR.Atom.Lit 20L],
+                                                                        Js.IR.LowIR.Expr.LetHeapLoad(field0, Js.IR.Types.W32, Js.IR.LowIR.Atom.Vreg elem20, Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateData,
+                                                                            openLow(elem20b, Js.IR.LowIR.Primop.LowBuiltin "arr_get_index", [Js.IR.LowIR.Atom.Vreg arr2; Js.IR.LowIR.Atom.Lit 20L],
+                                                                                Js.IR.LowIR.Expr.LetHeapLoad(field20b, Js.IR.Types.W32, Js.IR.LowIR.Atom.Vreg elem20b, Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateData,
+                                                                                    Js.IR.LowIR.Expr.LetPrim(resPart, Js.IR.LowIR.Primop.LowOp(Js.IR.Types.IAdd Js.IR.Types.W64), [Js.IR.LowIR.Atom.Vreg len1; Js.IR.LowIR.Atom.Vreg field0],
+                                                                                        Js.IR.LowIR.Expr.LetPrim(resSum, Js.IR.LowIR.Primop.LowOp(Js.IR.Types.IAdd Js.IR.Types.W64), [Js.IR.LowIR.Atom.Vreg resPart; Js.IR.LowIR.Atom.Vreg field20b],
+                                                                                            Js.IR.LowIR.Expr.Return(Js.IR.LowIR.Atom.Vreg resSum))))))))))))))))))))))
+
+    let pushFn : Js.IR.LowIR.FunDef =
+        { Name = "push12"
+          Params = [ r 0 ]
+          ThisParam = false
+          EnvParam = false
+          DirectCallAbi = true
+          Body = pushLoop (r 0) 12L }
+
+    let prog : Js.IR.LowIR.Program =
+        { Functions = [ pushFn ]
+          Main = mainExpr }
+
+    withGcVerifyAndStress (fun () ->
+        try
+            let gcBefore = Js.Runtime.Builtins.gcMinorCount()
+            let func, _ = Js.Compile.Compile.compileLowProgramForTesting jit prog
+            let actual = Js.Compile.Compile.runWithHeapNamed "cps-b72-t1-fsharp-old-space" func
+            let expected = smi 21L + smi 555L + smi 777L
+            if actual <> expected then
+                failwithf "fsharpOldSpaceResizeArrayAndHashTableGcVerify: expected 0x%X, got 0x%X" expected actual
+            let gcAfter = Js.Runtime.Builtins.gcMinorCount()
+            if gcAfter - gcBefore < 3L then
+                failwithf "fsharpOldSpaceResizeArrayAndHashTableGcVerify: expected >= 3 GCs, got %d" (gcAfter - gcBefore)
+            let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+            if verifySlot <> 0L || verifyVal <> 0L then
+                failwithf "fsharpOldSpaceResizeArrayAndHashTableGcVerify: gc verify failed slot=%d val=%d" verifySlot verifyVal
+        finally
+            Js.Program.resetForNavigation())
+
 let cases : (string * (int -> unit)) list =
     [ "js-ast-arithmetic", arithmetic
       "js-ast-sequence", sequences
@@ -429,4 +692,6 @@ let cases : (string * (int -> unit)) list =
       "js-modules-file", fileModules
       "js-modules-url", urlModules
       "js-asi-restricted-productions", asiRestrictedProductions
-      "js-regex-class-octal-and-symbol-wrapper", regexClassOctalAndSymbolWrapper ]
+      "js-regex-class-octal-and-symbol-wrapper", regexClassOctalAndSymbolWrapper
+      "js-old-space-array-relocate-gc-verify", jsOldSpaceArrayAndDynMapGcVerify
+      "fsharp-old-space-resize-hashtable-dynmap-gc-verify", fsharpOldSpaceResizeArrayAndHashTableGcVerify ]

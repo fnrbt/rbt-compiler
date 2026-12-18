@@ -545,7 +545,7 @@ let registerBuiltinWithMode (mode: QLang.BuiltinMode option) (marker: Expr) (imp
     let (parameters, body) = extractParams impl
     let hlBody =
         match mode with
-        | Some mode -> QLang.compileBuiltinQuotationOnCompilerStack mode name body
+        | Some m -> QLang.compileBuiltinQuotationOnCompilerStack m name body
         | None -> QLang.compileTypedQuotationOnCompilerStack name body
     if profile then
         let kind =
@@ -624,6 +624,81 @@ let registerAlias aliasName targetName =
     | None ->
         failwithf "Cannot alias builtin '%s' to unknown target '%s'" aliasName targetName
 
+
+let internal arrCompanionCapExpr : Expr<int64 -> int64> =
+    let companionCapacityOffset = Js.QuoteLang.TypedPtr.Offsets.ArrayCompanionCapacity
+    <@ fun (capOrCompanion: int64) ->
+        let raw32 = int32 capOrCompanion
+        if (raw32 &&& 7) = 1 then
+            int64 (decodeSmi (Val raw32))
+        elif (raw32 &&& 7) = 0 && raw32 <> 0 then
+            let mutable compAbs = toAbsolute (Val raw32)
+            while load8i compAbs = 7L do
+                compAbs <- toAbsolute (load32i (compAbs + 4L))
+            if load8i compAbs = 2L then
+                let raw = int64 (load32int (compAbs + companionCapacityOffset))
+                if raw > 0L then raw else 0L
+            else 0L
+        else 0L
+    @>
+
+let internal arrLiveCompanionExpr : Expr<int64 -> int64> = <@
+    fun (companion: int64) ->
+        let raw32 = int32 companion
+        if (raw32 &&& 7) = 0 && raw32 <> 0 then
+            let mutable compOff = int64 raw32
+            let mutable compAbs = compOff + heapBase()
+            while load8i compAbs = 7L do
+                compOff <- int64 (load32i (compAbs + 4L))
+                compAbs <- compOff + heapBase()
+            compOff
+        else 0L
+@>
+
+/// Preserve true allocated capacity (not visible length) in tag-7 headers so
+/// gcObjectSizeAt / old-space linear verification stays aligned after shrink+relocate.
+let internal arrForwardOldExpr : Expr<int64 -> int64 -> int64> = <@
+    fun (oldArr: int64) (newArr: int64) ->
+        let oldHeader = int64 (load32i oldArr)
+        let oldLenBits = (oldHeader >>> 16) &&& 0xFFFFL
+        let oldCapBits =
+            if oldLenBits = 0xFFFFL then oldLenBits
+            else
+                let capFromComp = (%arrCompanionCapExpr) (int64 (load32i (oldArr + 4L)))
+                if capFromComp > oldLenBits then capFromComp else oldLenBits
+        store32i oldArr (int32 ((oldCapBits <<< 16) ||| (oldHeader &&& 0xFF00L) ||| 7L)) |> ignore
+        let newOffset = int32 (heapRef newArr)
+        store32i (oldArr + 4L) newOffset |> ignore
+        int64 newOffset
+@>
+
+/// Keep recorded small-array capacity >= length when growing in place at the nursery frontier.
+let internal arrUpdateInPlaceCapExpr : Expr<int64 -> int64 -> int64 -> unit> =
+    let companionCapacityOffset = Js.QuoteLang.TypedPtr.Offsets.ArrayCompanionCapacity
+    <@ fun (arrAbs: int64) (storedCap: int64) (newCap: int64) ->
+        if newCap > storedCap then
+            let compOrCap = int32 (load32i (arrAbs + 4L))
+            if (compOrCap &&& 7) = 0 && compOrCap <> 0 then
+                let mutable compAbs = toAbsolute (Val compOrCap)
+                while load8i compAbs = 7L do
+                    compAbs <- toAbsolute (load32i (compAbs + 4L))
+                if load8i compAbs = 2L then
+                    store32i (compAbs + companionCapacityOffset) (int32 newCap) |> ignore
+            else
+                store32i (arrAbs + 4L) (int32 (mkSmi (int32 newCap))) |> ignore
+    @>
+
+let internal arrUpdateCompCapAfterForwardExpr : Expr<int64 -> int64 -> unit> =
+    let companionCapacityOffset = Js.QuoteLang.TypedPtr.Offsets.ArrayCompanionCapacity
+    <@ fun (newArr: int64) (newCap: int64) ->
+        let compOrCap = int32 (load32i (newArr + 4L))
+        if (compOrCap &&& 7) = 0 && compOrCap <> 0 then
+            let mutable compAbs = toAbsolute (Val compOrCap)
+            while load8i compAbs = 7L do
+                compAbs <- toAbsolute (load32i (compAbs + 4L))
+            if load8i compAbs = 2L then
+                store32i (compAbs + companionCapacityOffset) (int32 newCap) |> ignore
+    @>
 
 /// Initialize the builtin registry
 /// Must be called before any builtin lookup.
@@ -1487,21 +1562,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let newArr = Arr.create newCap
                         let oldArr = Arr.open_ arr
                         let valueNow = Val (int32 (load64i (contextBase() + plainCtxValueOff)))
-                        let companion = load32i (oldArr + (if aLarge then 12L else 4L))
-                        let oldHeader = int64 (load32i oldArr)
-                        let oldLenBits = (oldHeader >>> 16) &&& 0xFFFFL
-                        let oldCapBits =
-                            if oldLenBits = 0xFFFFL then oldLenBits
-                            else
-                                let capFromComp =
-                                    if (int32 companion &&& 7) = 1 then int64 (decodeSmi companion)
-                                    elif (int32 companion &&& 7) = 0 && int32 companion <> 0 then
-                                        let raw = int64 (load32int (toAbsolute companion + companionCapacityOffset))
-                                        if raw > 0L then raw else 0L
-                                    else 0L
-                                if capFromComp > oldLenBits then capFromComp else oldLenBits
-                        if (int32 companion &&& 7) = 0 && int32 companion <> 0 then
-                            store32i (newArr + 12L) (int32 companion) |> ignore
+                        let compOff = (%arrLiveCompanionExpr) (int64 (load32i (oldArr + (if aLarge then 12L else 4L))))
+                        if compOff <> 0L then
+                            store32i (newArr + 12L) (int32 compOff) |> ignore
                         let mutable ci = 0L
                         while ci < len do
                             Arr.set newArr ci (Arr.get oldArr ci)
@@ -1514,9 +1577,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let newEnd = newArr + 16L + newCap * 4L
                         let newAligned = (newEnd + 7L) &&& -8L
                         allocPtrSet newAligned |> ignore
-                        store32i oldArr (int32 ((oldCapBits <<< 16) ||| (oldHeader &&& 0xFF00L) ||| 7L)) |> ignore
-                        let newOffset = int32 (heapRef newArr)
-                        store32i (oldArr + 4L) newOffset |> ignore
+                        (%arrForwardOldExpr) oldArr newArr |> ignore
                 else
                     // Extension write: check for collision like method_arr_push
                     let cur = allocPtr()
@@ -1524,13 +1585,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let pastEnd = a + 8L + newLen * 4L
                     let aligned = (pastEnd + 7L) &&& -8L
                     let allocEnd = load64i(contextBase() + allocEndOffset)
-                    let storedCapRaw = load32i (a + 4L)
-                    let storedCap =
-                        if (int32 storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw)
-                        elif int32 storedCapRaw <> 0 then
-                            let raw = int64 (load32int (toAbsolute storedCapRaw + companionCapacityOffset))
-                            if raw > 0L then raw else 0L
-                        else 0L
+                    let storedCap = (%arrCompanionCapExpr) (int64 (load32i (a + 4L)))
                     let cap = if storedCap > len then storedCap else len
                     let reservedEnd = (a + 8L + cap * 4L + 7L) &&& -8L
                     let withinReservedCapacity = newLen <= cap
@@ -1552,20 +1607,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         // root before reading or forwarding old contents.
                         let oldArr = Arr.open_ arr
                         let valueNow = Val (int32 (load64i (contextBase() + plainCtxValueOff)))
-                        let companion = load32i (oldArr + 4L)
-                        let oldHeader = int64 (load32i oldArr)
-                        let oldLenBits = (oldHeader >>> 16) &&& 0xFFFFL
-                        let oldCapBits =
-                            let capFromComp =
-                                if (int32 companion &&& 7) = 1 then int64 (decodeSmi companion)
-                                elif (int32 companion &&& 7) = 0 && int32 companion <> 0 then
-                                    let raw = int64 (load32int (toAbsolute companion + companionCapacityOffset))
-                                    if raw > 0L then raw else 0L
-                                else 0L
-                            if capFromComp > oldLenBits then capFromComp else oldLenBits
-                        if (int32 companion &&& 7) = 0 && int32 companion <> 0 then
-                            store32i (newArr + 4L) (int32 companion) |> ignore
-                            store32i (toAbsolute companion + companionCapacityOffset) (int32 newCap) |> ignore
+                        let compOff = (%arrLiveCompanionExpr) (int64 (load32i (oldArr + 4L)))
+                        if compOff <> 0L then
+                            store32i (newArr + 4L) (int32 compOff) |> ignore
                         else
                             store32i (newArr + 4L) (int32 (mkSmi (int32 newCap))) |> ignore
                         let mutable ci = 0L
@@ -1581,9 +1625,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let newEnd = newArr + 8L + newCap * 4L
                         let newAligned = (newEnd + 7L) &&& -8L
                         allocPtrSet newAligned |> ignore
-                        store32i oldArr (int32 ((oldCapBits <<< 16) ||| (oldHeader &&& 0xFF00L) ||| 7L)) |> ignore
-                        let newOffset = int32 (heapRef newArr)
-                        store32i (oldArr + 4L) newOffset |> ignore
+                        (%arrForwardOldExpr) oldArr newArr |> ignore
+                        (%arrUpdateCompCapAfterForwardExpr) newArr newCap
                     else
                         // No collision: write in place
                         // Zero gap between old length and new index with holes.
@@ -1593,6 +1636,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             zi <- zi + 1L
                         Arr.set a i value
                         Arr.setLength a (i + 1L)
+                        (%arrUpdateInPlaceCapExpr) a storedCap (i + 1L)
                         Arr.finish a |> ignore
             value
         @>
@@ -1650,21 +1694,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let newCap = if needed < 0xFFFFL then 0xFFFFL else needed
                         let newArr = Arr.create newCap
                         let oldArr = Arr.open_ arr
-                        let companion = load32i (oldArr + (if oldLarge then 12L else 4L))
-                        let oldHeader = int64 (load32i oldArr)
-                        let oldLenBits = (oldHeader >>> 16) &&& 0xFFFFL
-                        let oldCapBits =
-                            if oldLenBits = 0xFFFFL then oldLenBits
-                            else
-                                let capFromComp =
-                                    if (int32 companion &&& 7) = 1 then int64 (decodeSmi companion)
-                                    elif (int32 companion &&& 7) = 0 && int32 companion <> 0 then
-                                        let raw = int64 (load32int (toAbsolute companion + companionCapacityOffset))
-                                        if raw > 0L then raw else 0L
-                                    else 0L
-                                if capFromComp > oldLenBits then capFromComp else oldLenBits
-                        if (int32 companion &&& 7) = 0 && int32 companion <> 0 then
-                            store32i (newArr + 12L) (int32 companion) |> ignore
+                        let compOff = (%arrLiveCompanionExpr) (int64 (load32i (oldArr + (if oldLarge then 12L else 4L))))
+                        if compOff <> 0L then
+                            store32i (newArr + 12L) (int32 compOff) |> ignore
                         let mutable ci = 0L
                         while ci < len do
                             Arr.set newArr ci (Arr.get oldArr ci)
@@ -1676,23 +1708,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         Arr.setLength newArr newLen
                         let newEnd = newArr + 16L + newCap * 4L
                         allocPtrSet ((newEnd + 7L) &&& -8L) |> ignore
-                        store32i oldArr (int32 ((oldCapBits <<< 16) ||| (oldHeader &&& 0xFF00L) ||| 7L)) |> ignore
-                        let newOffset = int32 (heapRef newArr)
-                        store32i (oldArr + 4L) newOffset |> ignore
-                        store64i (ctx + ctxArrOff) (int64 newOffset) |> ignore
+                        let newOffset = (%arrForwardOldExpr) oldArr newArr
+                        store64i (ctx + ctxArrOff) newOffset |> ignore
                 else
                     let cur = allocPtr()
                     let newLen = i + 1L
                     let pastEnd = a + 8L + newLen * 4L
                     let aligned = (pastEnd + 7L) &&& -8L
                     let allocEnd = load64i(contextBase() + allocEndOffset)
-                    let storedCapRaw = load32i (a + 4L)
-                    let storedCap =
-                        if (int32 storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw)
-                        elif int32 storedCapRaw <> 0 then
-                            let raw = int64 (load32int (toAbsolute storedCapRaw + companionCapacityOffset))
-                            if raw > 0L then raw else 0L
-                        else 0L
+                    let storedCap = (%arrCompanionCapExpr) (int64 (load32i (a + 4L)))
                     let cap = if storedCap > len then storedCap else len
                     let reservedEnd = (a + 8L + cap * 4L + 7L) &&& -8L
                     let withinReservedCapacity = newLen <= cap
@@ -1704,20 +1728,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let newArr = Arr.create newCap
                         let oldArr = Arr.open_ arr
                         let valueNow = Val (int32 (load64i (ctx + ctxValueOff)))
-                        let companion = load32i (oldArr + 4L)
-                        let oldHeader = int64 (load32i oldArr)
-                        let oldLenBits = (oldHeader >>> 16) &&& 0xFFFFL
-                        let oldCapBits =
-                            let capFromComp =
-                                if (int32 companion &&& 7) = 1 then int64 (decodeSmi companion)
-                                elif (int32 companion &&& 7) = 0 && int32 companion <> 0 then
-                                    let raw = int64 (load32int (toAbsolute companion + companionCapacityOffset))
-                                    if raw > 0L then raw else 0L
-                                else 0L
-                            if capFromComp > oldLenBits then capFromComp else oldLenBits
-                        if (int32 companion &&& 7) = 0 && int32 companion <> 0 then
-                            store32i (newArr + 4L) (int32 companion) |> ignore
-                            store32i (toAbsolute companion + companionCapacityOffset) (int32 newCap) |> ignore
+                        let compOff = (%arrLiveCompanionExpr) (int64 (load32i (oldArr + 4L)))
+                        if compOff <> 0L then
+                            store32i (newArr + 4L) (int32 compOff) |> ignore
                         else
                             store32i (newArr + 4L) (int32 (mkSmi (int32 newCap))) |> ignore
                         let mutable ci = 0L
@@ -1732,9 +1745,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let newEnd = newArr + 8L + newCap * 4L
                         let newAligned = (newEnd + 7L) &&& -8L
                         allocPtrSet newAligned |> ignore
-                        store32i oldArr (int32 ((oldCapBits <<< 16) ||| (oldHeader &&& 0xFF00L) ||| 7L)) |> ignore
-                        let newOffset = int32 (heapRef newArr)
-                        store32i (oldArr + 4L) newOffset |> ignore
+                        let newOffset = (%arrForwardOldExpr) oldArr newArr
+                        (%arrUpdateCompCapAfterForwardExpr) newArr newCap
+                        store64i (ctx + ctxArrOff) newOffset |> ignore
                     else
                         let mutable zi = len
                         while zi < i do
@@ -1743,6 +1756,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let valueNow = Val (int32 (load64i (ctx + ctxValueOff)))
                         Arr.set a i valueNow
                         Arr.setLength a (i + 1L)
+                        (%arrUpdateInPlaceCapExpr) a storedCap (i + 1L)
                         Arr.finish a |> ignore
             int64 value
         @>
@@ -1814,9 +1828,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let newArr = Arr.create newCap
                     let oldArr = Arr.open_ arrLive
                     let valueNow = Val (int32 (load64i (contextBase() + plainCtxValueOff)))
-                    let companion = if aLarge then load32i (oldArr + 12L) else load32i (oldArr + 4L)
-                    if (int32 companion &&& 7) = 0 && int32 companion <> 0 then
-                        store32i (newArr + 12L) (int32 companion) |> ignore
+                    let compOff = (%arrLiveCompanionExpr) (int64 (load32i (oldArr + (if aLarge then 12L else 4L))))
+                    if compOff <> 0L then
+                        store32i (newArr + 12L) (int32 compOff) |> ignore
                     let mutable ci = 0L
                     while ci < oldLen do
                         Arr.set newArr ci (Arr.get oldArr ci)
@@ -1826,23 +1840,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let newEnd = newArr + 16L + newCap * 4L
                     let newAligned = (newEnd + 7L) &&& -8L
                     allocPtrSet newAligned |> ignore
-                    let oldHeader = int64 (load32i oldArr)
-                    store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
-                    let newOffset = int32 (heapRef newArr)
-                    store32i (oldArr + 4L) newOffset |> ignore
+                    (%arrForwardOldExpr) oldArr newArr |> ignore
                     mkSmi (int32 newLen)
             else
             let cur = allocPtr()
             let pastEnd = a + 8L + newLen * 4L
             let aligned = (pastEnd + 7L) &&& -8L
             let allocEnd = load64i(contextBase() + allocEndOffset)
-            let storedCapRaw = load32i (a + 4L)
-            let storedCap =
-                if (int32 storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw)
-                elif int32 storedCapRaw <> 0 then
-                    let raw = int64 (load32int (toAbsolute storedCapRaw + companionCapacityOffset))
-                    if raw > 0L then raw else 0L
-                else 0L
+            let storedCap = (%arrCompanionCapExpr) (int64 (load32i (a + 4L)))
             let cap = if storedCap > oldLen then storedCap else oldLen
             let reservedEnd = (a + 8L + cap * 4L + 7L) &&& -8L
             let withinReservedCapacity = newLen <= cap
@@ -1857,10 +1862,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 // root before reading/copying any old contents.
                 let oldArr = Arr.open_ arrLive
                 let valueNow = Val (int32 (load64i (contextBase() + plainCtxValueOff)))
-                let companion = load32i (oldArr + 4L)
-                if (int32 companion &&& 7) = 0 && int32 companion <> 0 then
-                    store32i (newArr + 4L) (int32 companion) |> ignore
-                    store32i (toAbsolute companion + companionCapacityOffset) (int32 newCap) |> ignore
+                let compOff = (%arrLiveCompanionExpr) (int64 (load32i (oldArr + 4L)))
+                if compOff <> 0L then
+                    store32i (newArr + 4L) (int32 compOff) |> ignore
                 else
                     store32i (newArr + 4L) (int32 (mkSmi (int32 newCap))) |> ignore
                 let mutable ci = 0L
@@ -1873,14 +1877,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let newEnd = newArr + 8L + newCap * 4L
                 let newAligned = (newEnd + 7L) &&& -8L
                 allocPtrSet newAligned |> ignore
-                let oldHeader = int64 (load32i oldArr)
-                store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
-                let newOffset = int32 (heapRef newArr)
-                store32i (oldArr + 4L) newOffset |> ignore
+                (%arrForwardOldExpr) oldArr newArr |> ignore
+                (%arrUpdateCompCapAfterForwardExpr) newArr newCap
             else
                 // No collision: write in place
                 Arr.set a oldLen valueLive
                 Arr.setLength a newLen
+                (%arrUpdateInPlaceCapExpr) a storedCap newLen
                 Arr.finish a |> ignore
                 if aligned > cur then
                     allocPtrSet aligned |> ignore
@@ -1994,9 +1997,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let newArr = Arr.create newCap
                     let oldArr = Arr.open_ arrLive
                     let valueNow = Val (int32 (load64i (contextBase() + plainCtxValueOff)))
-                    let companion = if aLarge then load32i (oldArr + 12L) else load32i (oldArr + 4L)
-                    if (int32 companion &&& 7) = 0 && int32 companion <> 0 then
-                        store32i (newArr + 12L) (int32 companion) |> ignore
+                    let compOff = (%arrLiveCompanionExpr) (int64 (load32i (oldArr + (if aLarge then 12L else 4L))))
+                    if compOff <> 0L then
+                        store32i (newArr + 12L) (int32 compOff) |> ignore
                     let mutable ci = 0L
                     while ci < oldLen do
                         Arr.set newArr ci (Arr.get oldArr ci)
@@ -2006,23 +2009,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let newEnd = newArr + 16L + newCap * 4L
                     let newAligned = (newEnd + 7L) &&& -8L
                     allocPtrSet newAligned |> ignore
-                    let oldHeader = int64 (load32i oldArr)
-                    store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
-                    let newOffset = int32 (heapRef newArr)
-                    store32i (oldArr + 4L) newOffset |> ignore
+                    (%arrForwardOldExpr) oldArr newArr |> ignore
                     mkSmi (int32 newLen)
             else
             let cur = allocPtr()
             let pastEnd = a + 8L + newLen * 4L
             let aligned = (pastEnd + 7L) &&& -8L
             let allocEnd = load64i(contextBase() + allocEndOffset)
-            let storedCapRaw = load32i (a + 4L)
-            let storedCap =
-                if (int32 storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw)
-                elif int32 storedCapRaw <> 0 then
-                    let raw = int64 (load32int (toAbsolute storedCapRaw + companionCapacityOffset))
-                    if raw > 0L then raw else 0L
-                else 0L
+            let storedCap = (%arrCompanionCapExpr) (int64 (load32i (a + 4L)))
             let cap = if storedCap > oldLen then storedCap else oldLen
             let reservedEnd = (a + 8L + cap * 4L + 7L) &&& -8L
             let withinReservedCapacity = newLen <= cap
@@ -2037,10 +2031,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 // root before reading/copying any old contents.
                 let oldArr = Arr.open_ arrLive
                 let valueNow = Val (int32 (load64i (contextBase() + plainCtxValueOff)))
-                let companion = load32i (oldArr + 4L)
-                if (int32 companion &&& 7) = 0 && int32 companion <> 0 then
-                    store32i (newArr + 4L) (int32 companion) |> ignore
-                    store32i (toAbsolute companion + companionCapacityOffset) (int32 newCap) |> ignore
+                let compOff = (%arrLiveCompanionExpr) (int64 (load32i (oldArr + 4L)))
+                if compOff <> 0L then
+                    store32i (newArr + 4L) (int32 compOff) |> ignore
                 else
                     store32i (newArr + 4L) (int32 (mkSmi (int32 newCap))) |> ignore
                 // Copy existing elements
@@ -2057,15 +2050,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let newAligned = (newEnd + 7L) &&& -8L
                 allocPtrSet newAligned |> ignore
                 // Write forwarding marker at old location: tag=7 at byte 0, new heap offset at +4
-                let oldHeader = int64 (load32i oldArr)
-                store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
-                let newOffset = int32 (heapRef newArr)
-                store32i (oldArr + 4L) newOffset |> ignore
+                (%arrForwardOldExpr) oldArr newArr |> ignore
+                (%arrUpdateCompCapAfterForwardExpr) newArr newCap
                 mkSmi (int32 newLen)
             else
                 // No collision: write in place (array is at allocation frontier)
                 Arr.set a oldLen valueLive
                 Arr.setLength a newLen
+                (%arrUpdateInPlaceCapExpr) a storedCap newLen
                 Arr.finish a |> ignore
                 if aligned > cur then
                     allocPtrSet aligned |> ignore
@@ -2110,9 +2102,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let newArr = Arr.create newCap
                     let oldArr = Arr.open_ arrLive
                     let valueNow = Val (int32 (load64i (contextBase() + plainCtxValueOff)))
-                    let companion = if aLarge then load32i (oldArr + 12L) else load32i (oldArr + 4L)
-                    if (int32 companion &&& 7) = 0 && int32 companion <> 0 then
-                        store32i (newArr + 12L) (int32 companion) |> ignore
+                    let compOff = (%arrLiveCompanionExpr) (int64 (load32i (oldArr + (if aLarge then 12L else 4L))))
+                    if compOff <> 0L then
+                        store32i (newArr + 12L) (int32 compOff) |> ignore
                     let mutable ci = 0L
                     while ci < oldLen do
                         Arr.set newArr ci (Arr.get oldArr ci)
@@ -2122,23 +2114,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let newEnd = newArr + 16L + newCap * 4L
                     let newAligned = (newEnd + 7L) &&& -8L
                     allocPtrSet newAligned |> ignore
-                    let oldHeader = int64 (load32i oldArr)
-                    store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
-                    let newOffset = int32 (heapRef newArr)
-                    store32i (oldArr + 4L) newOffset |> ignore
+                    let newOffset = (%arrForwardOldExpr) oldArr newArr
+                    store64i (ctx + ctxArrOff) newOffset |> ignore
                     mkSmi (int32 newLen)
             else
             let cur = allocPtr()
             let pastEnd = a + 8L + newLen * 4L
             let aligned = (pastEnd + 7L) &&& -8L
             let allocEnd = load64i(contextBase() + allocEndOffset)
-            let storedCapRaw = load32i (a + 4L)
-            let storedCap =
-                if (int32 storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw)
-                elif int32 storedCapRaw <> 0 then
-                    let raw = int64 (load32int (toAbsolute storedCapRaw + companionCapacityOffset))
-                    if raw > 0L then raw else 0L
-                else 0L
+            let storedCap = (%arrCompanionCapExpr) (int64 (load32i (a + 4L)))
             let cap = if storedCap > oldLen then storedCap else oldLen
             let reservedEnd = (a + 8L + cap * 4L + 7L) &&& -8L
             let withinReservedCapacity = newLen <= cap
@@ -2149,10 +2133,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let newArr = Arr.create newCap
                 let oldArr = Arr.open_ arrLive
                 let valueNow = Val (int32 (load64i (ctx + ctxValueOff)))
-                let companion = load32i (oldArr + 4L)
-                if (int32 companion &&& 7) = 0 && int32 companion <> 0 then
-                    store32i (newArr + 4L) (int32 companion) |> ignore
-                    store32i (toAbsolute companion + companionCapacityOffset) (int32 newCap) |> ignore
+                let compOff = (%arrLiveCompanionExpr) (int64 (load32i (oldArr + 4L)))
+                if compOff <> 0L then
+                    store32i (newArr + 4L) (int32 compOff) |> ignore
                 else
                     store32i (newArr + 4L) (int32 (mkSmi (int32 newCap))) |> ignore
                 let mutable ci = 0L
@@ -2165,15 +2148,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let newEnd = newArr + 8L + newCap * 4L
                 let newAligned = (newEnd + 7L) &&& -8L
                 allocPtrSet newAligned |> ignore
-                let oldHeader = int64 (load32i oldArr)
-                store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
-                let newOffset = int32 (heapRef newArr)
-                store32i (oldArr + 4L) newOffset |> ignore
-                store64i (ctx + ctxArrOff) (int64 newOffset) |> ignore
+                let newOffset = (%arrForwardOldExpr) oldArr newArr
+                (%arrUpdateCompCapAfterForwardExpr) newArr newCap
+                store64i (ctx + ctxArrOff) newOffset |> ignore
                 mkSmi (int32 newLen)
             else
                 Arr.set a oldLen valueLive
                 Arr.setLength a newLen
+                (%arrUpdateInPlaceCapExpr) a storedCap newLen
                 Arr.finish a |> ignore
                 if aligned > cur then
                     allocPtrSet aligned |> ignore
@@ -2235,14 +2217,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let pastEnd = a + 8L + newLen * 4L
             let aligned = (pastEnd + 7L) &&& -8L
             let allocEnd = load64i(contextBase() + allocEndOffset)
-            let storedCapRaw = if oldLarge then Val 0 else load32i (a + 4L)
             let storedCap =
                 if oldLarge then int64 (load32int (a + 8L))
-                elif (int32 storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw)
-                elif int32 storedCapRaw <> 0 then
-                    let raw = int64 (load32int (toAbsolute storedCapRaw + companionCapacityOffset))
-                    if raw > 0L then raw else 0L
-                else 0L
+                else (%arrCompanionCapExpr) (int64 (load32i (a + 4L)))
             let cap = if storedCap > oldLen then storedCap else oldLen
             let reservedEnd = (a + 8L + cap * 4L + 7L) &&& -8L
             let withinReservedCapacity = newLen <= cap
@@ -2263,9 +2240,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let newCap = if c0 < 0xFFFFL then 0xFFFFL else c0
                     let newArr = Arr.create newCap
                     let oldArr = Arr.open_ (Val (int32 (load64i (contextBase() + closureRoot0Off))))
-                    let oldMapOrCompanion = load32i (oldArr + (if oldLarge then 12L else 4L))
-                    if (int32 oldMapOrCompanion &&& 7) = 0 && int32 oldMapOrCompanion <> 0 then
-                        store32i (newArr + 12L) (int32 oldMapOrCompanion) |> ignore
+                    let compOff = (%arrLiveCompanionExpr) (int64 (load32i (oldArr + (if oldLarge then 12L else 4L))))
+                    if compOff <> 0L then
+                        store32i (newArr + 12L) (int32 compOff) |> ignore
                     let mutable j = 0L
                     while j < oldLen do
                         Arr.set newArr (j + 1L) (Arr.get oldArr j)
@@ -2273,10 +2250,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     Arr.set newArr 0L (Val (int32 (load64i (contextBase() + plainCtxValueOff))))
                     Arr.setLength newArr newLen
                     allocPtrSet ((newArr + 16L + newCap * 4L + 7L) &&& -8L) |> ignore
-                    let oldHeader = int64 (load32i oldArr)
-                    store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
-                    let newOffset = int32 (heapRef newArr)
-                    store32i (oldArr + 4L) newOffset |> ignore
+                    (%arrForwardOldExpr) oldArr newArr |> ignore
                     mkSmi (int32 newLen)
             elif (a < load64i (contextBase() + ContextOffsets.OldGenBase) && ((reservedEnd < cur && not withinReservedCapacity) || aligned > allocEnd)) || (a >= load64i (contextBase() + ContextOffsets.OldGenBase) && not withinReservedCapacity) then
                 // (An array in old space grows in place within its capacity and is relocated
@@ -2289,10 +2263,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let arrNow = Val (int32 (load64i (contextBase() + closureRoot0Off)))
                 let oldArr = Arr.open_ arrNow
                 let valueNow = Val (int32 (load64i (contextBase() + plainCtxValueOff)))
-                let companion = load32i (oldArr + 4L)
-                if (int32 companion &&& 7) = 0 && int32 companion <> 0 then
-                    store32i (newArr + 4L) (int32 companion) |> ignore
-                    store32i (toAbsolute companion + companionCapacityOffset) (int32 newCap) |> ignore
+                let compOff = (%arrLiveCompanionExpr) (int64 (load32i (oldArr + 4L)))
+                if compOff <> 0L then
+                    store32i (newArr + 4L) (int32 compOff) |> ignore
                 else
                     store32i (newArr + 4L) (int32 (mkSmi (int32 newCap))) |> ignore
                 // Copy existing elements shifted by 1
@@ -2309,10 +2282,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let newAligned = (newEnd + 7L) &&& -8L
                 allocPtrSet newAligned |> ignore
                 // Write forwarding marker at old location
-                let oldHeader = int64 (load32i oldArr)
-                store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
-                let newOffset = int32 (heapRef newArr)
-                store32i (oldArr + 4L) newOffset |> ignore
+                (%arrForwardOldExpr) oldArr newArr |> ignore
+                (%arrUpdateCompCapAfterForwardExpr) newArr newCap
                 mkSmi (int32 newLen)
             else
                 // No collision: shift in place
@@ -2324,6 +2295,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 shiftUp oldLen |> ignore
                 Arr.set a 0L valueLive |> ignore
                 Arr.setLength a newLen
+                (%arrUpdateInPlaceCapExpr) a storedCap newLen
                 Arr.finish a |> ignore
                 if aligned > cur then
                     allocPtrSet aligned |> ignore
@@ -2460,7 +2432,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Arr.finish emptyArr
             else
                 let newArr = Arr.create newLen
-                Arr.copy newArr 0L a startIdx newLen
+                let aLive = Arr.open_ arr
+                Arr.copy newArr 0L aLive startIdx newLen
                 Arr.finish newArr
         @>
 
@@ -2485,13 +2458,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let a2 = Arr.open_ other
                 let len2 = Arr.length a2
                 let newArr = Arr.create (len1 + len2)
-                Arr.copy newArr 0L a1 0L len1
-                Arr.copy newArr len1 a2 0L len2
+                let a1Live = Arr.open_ arr
+                let a2Live = Arr.open_ other
+                Arr.copy newArr 0L a1Live 0L len1
+                Arr.copy newArr len1 a2Live 0L len2
                 Arr.finish newArr
             else
                 // Scalar: append single element
                 let newArr = Arr.create (len1 + 1L)
-                Arr.copy newArr 0L a1 0L len1
+                let a1Live = Arr.open_ arr
+                Arr.copy newArr 0L a1Live 0L len1
                 Arr.set newArr len1 other
                 Arr.finish newArr
         @>
@@ -2520,13 +2496,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if dc > len - s then dc <- len - s
             // Copy removed elements to result
             let newArr = Arr.create dc
-            Arr.copy newArr 0L a s dc
+            let aLive = Arr.open_ arr
+            Arr.copy newArr 0L aLive s dc
             // Shift remaining elements left
             let mutable j = s
             while j < len - dc do
-                Arr.set a j (Arr.get a (j + dc))
+                Arr.set aLive j (Arr.get aLive (j + dc))
                 j <- j + 1L
-            Arr.setLength a (len - dc)
+            Arr.setLength aLive (len - dc)
             Arr.finish newArr
         @>
 
@@ -4722,10 +4699,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 i <- i + 1L
             // Allocate result and copy
             let newArr = Arr.create totalLen
+            let aLive = Arr.open_ arr
             let mutable writeIdx = 0L
             let mutable j = 0L
             while j < len do
-                let elem = Arr.get a j
+                let elem = Arr.get aLive j
                 let elemTag = int32 elem &&& 7
                 if elemTag = 0 && int32 elem <> 0 then
                     let heapTag = load8i (toAbsolute elem)
@@ -9953,7 +9931,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             store32i newAbs (int32 ((oldHeader &&& 0xFFFFL) ||| (newGcSlotCount <<< 16))) |> ignore
                             let oldOff = toOffset absObj
                             let newOff = toOffset newAbs
-                            store32i absObj 7 |> ignore
+                            let alignedOldSize = (oldObjSize + 7L) &&& ~~~7L
+                            let fwdSlots = (alignedOldSize - 8L) / 4L
+                            store32i absObj (int32 ((fwdSlots <<< 16) ||| (oldHeader &&& 0xFF00L) ||| 7L)) |> ignore
                             store32i(absObj + 4L) (int32 newOff) |> ignore
                             if load32i(contextBase() + globalThisOffset2) = oldOff then
                                 store32i(contextBase() + globalThisOffset2) (int32 newOff) |> ignore
@@ -10142,7 +10122,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             store32i newAbs (int32 ((oldHeader &&& 0xFFFFL) ||| (newGcSlotCount <<< 16))) |> ignore
                             let oldOff = toOffset absObj
                             let newOff = toOffset newAbs
-                            store32i absObj 7 |> ignore
+                            let alignedOldSize = (oldObjSize + 7L) &&& ~~~7L
+                            let fwdSlots = (alignedOldSize - 8L) / 4L
+                            store32i absObj (int32 ((fwdSlots <<< 16) ||| (oldHeader &&& 0xFF00L) ||| 7L)) |> ignore
                             store32i(absObj + 4L) (int32 newOff) |> ignore
                             if load32i(contextBase() + globalThisOffset2) = oldOff then
                                 store32i(contextBase() + globalThisOffset2) (int32 newOff) |> ignore
@@ -10403,12 +10385,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             store32i(load64i(contextBase() + validityCellBaseOffset2) + cellIdx) 0 |> ignore
                     else
                         let curPropCount = int64 (Shape.propCountPtr curDescHdr |> deref)
-                        let oldPropsRef = int64 (JsObject.propsRef objHdr)
-                        let oldPropsOk = oldPropsRef <> 0L && (oldPropsRef &&& 7L) = 0L
-                        let oldPropsHdr = JsObject.propsArray objHdr
                         let newCap = curPropCount + 17L
                         let newPropsBytes = (4L + newCap * 4L + 7L) &&& ~~~7L
                         let newPropsAbs = allocBytes newPropsBytes
+                        let mutable liveAbsObj = toAbsolute obj
+                        let mutable liveTag0 = load8i liveAbsObj
+                        while liveTag0 = 7L do
+                            liveAbsObj <- toAbsolute (load32i (liveAbsObj + 4L))
+                            liveTag0 <- load8i liveAbsObj
+                        let objHdr = JsObject.header liveAbsObj
+                        let oldPropsRef = int64 (JsObject.propsRef objHdr)
+                        let oldPropsOk = oldPropsRef <> 0L && (oldPropsRef &&& 7L) = 0L
+                        let oldPropsHdr = JsObject.propsArray objHdr
                         let newPropsHdr = JsPropsArray.header newPropsAbs
                         (newPropsHdr .*-> fun h -> h.Packed) *<- uint32 (8L ||| (0x42L <<< 8) ||| (newCap <<< 16))
                         let mutable slotI = 0L
@@ -10515,7 +10503,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         store32i(absObj + 8L) (int32 companionRaw) |> ignore
                         allocPtrSet companionEnd |> ignore
                     let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
-                    let compHdr = JsObject.header companionAbs
+                    let mutable compHdr = JsObject.header companionAbs
                     let curShapeId = int64 (JsObject.shapeId compHdr)
                     let curDescHdr = Shape.header (shapeTableBase + (curShapeId >>> 8) * shapeDescSize2)
                     let curPropCount = int64 (Shape.propCountPtr curDescHdr |> deref)
@@ -10547,15 +10535,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 JsPropsArray.capacity (JsObject.propsArray compHdr)
                             else
                                 0L
+                        let compVal = Val (int32 companionRaw)
                         if newSlotIdx >= curCap then
                             let newCap = if curCap * 2L > newSlotIdx + 1L then curCap * 2L else newSlotIdx + 17L
                             let newPropsBytes = (4L + newCap * 4L + 7L) &&& ~~~7L
                             let newPropsAbs = allocBytes newPropsBytes
+                            let liveCompAbs = toAbsolute compVal
+                            let compHdrNow = JsObject.header liveCompAbs
                             let newPropsHdr = JsPropsArray.header newPropsAbs
                             (newPropsHdr .*-> fun h -> h.Packed) *<- uint32 (8L ||| (0x42L <<< 8) ||| (newCap <<< 16))
                             let mutable slotI = 0L
                             if curCap > 0L then
-                                let oldPropsHdr = JsObject.propsArray compHdr
+                                let oldPropsHdr = JsObject.propsArray compHdrNow
                                 while slotI < curCap do
                                     let srcSlot = JsPropsArray.slotPtr oldPropsHdr slotI
                                     let dstSlot = JsPropsArray.slotPtr newPropsHdr slotI
@@ -10565,7 +10556,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let dstSlot = JsPropsArray.slotPtr newPropsHdr slotI
                                 (dstSlot .*-> fun s -> s.Value) *<- 0
                                 slotI <- slotI + 1L
-                            JsObject.propsRefPtr compHdr *<- int32 (toOffset newPropsAbs)
+                            JsObject.propsRefPtr compHdrNow *<- int32 (toOffset newPropsAbs)
+                            compHdr <- compHdrNow
                         // The name is allocated before the block is taken (see the path above).
                         let protoNameStr = Str.literal "__proto__"
                         let newShapeCounter = load64i(contextBase() + shapeCountOffset2)
@@ -10629,9 +10621,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         ShapeProp.slotIndexPtr newPropDesc *<- int32 newSlotIdx
                         ShapeProp.nameStrPtr newPropDesc *<- int32 protoNameStr
                         ShapeProp.nameSymbolPtr newPropDesc *<- 0
-                        (compHdr .*-> fun h -> h.ShapeId) *<- int32 newShapeId
-                        let propsHdr = JsObject.propsArray compHdr
-                        let protoSlot = JsObject.slotPtr compHdr newSlotIdx
+                        let compHdrFinal = JsObject.header (toAbsolute compVal)
+                        (compHdrFinal .*-> fun h -> h.ShapeId) *<- int32 newShapeId
+                        let propsHdr = JsObject.propsArray compHdrFinal
+                        let protoSlot = JsObject.slotPtr compHdrFinal newSlotIdx
                         (protoSlot .*-> fun s -> s.Value) *<- int32 proto
                     obj
                 else

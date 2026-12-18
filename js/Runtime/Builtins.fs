@@ -498,6 +498,10 @@ do Js.IR.LowCodeGen.setExhaustedObjectAddr (int64 (builtinPerfBuf + nativeint (g
 let gcVerifyFlagSlot = 173
 let gcVerifySlotSlot = 174
 let gcVerifyValueSlot = 175
+let setGcVerify (interval: int64) : int64 =
+    let current = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcVerifyFlagSlot * 8))
+    Marshal.WriteInt64(builtinPerfBuf + nativeint (gcVerifyFlagSlot * 8), interval)
+    current
 do
     // JS_GC_VERIFY=<n>: the walk of old space after every n-th collection (1: every one; the
     // walk costs time proportional to old space). The per-slot checks run at every collection.
@@ -4126,7 +4130,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     || (tag = bytesBlockTag && slotCount = 0L
                         && (magic = 1L || magic = 2L || magic = 4L || magic = 8L))
                     || tag = dynMapTag
-                    || (tag = forwardMarker && slotCount <> 0L))
+                    || (tag = forwardMarker && (slotCount <> 0L || magic = 0x42L || magic = rawPayloadMagic)))
 
             let rec gcForwardVal (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (age1Cutoff: int64) (youngToSurvivorCap: int64) (forceOld: int64) (oldVal: int64) : int64 =
                 if oldVal = 0L || (oldVal &&& 7L) <> 0L then oldVal
@@ -5570,9 +5574,9 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             while ci < arrLenL do
                                 Arr.set newArrL ci (Arr.get oldArrL ci)
                                 ci <- ci + 1L
-                            let oldMapOrCompanion = load32i(oldArrL + (if oldIsLarge then largeArrayMapRefOffset else 4L))
-                            if (int32 oldMapOrCompanion &&& 7) = 0 && int32 oldMapOrCompanion <> 0 then
-                                store32i (newArrL + largeArrayMapRefOffset) (int32 oldMapOrCompanion) |> ignore
+                            let compOffL = (%Js.Runtime.BuiltinRegistry.arrLiveCompanionExpr) (int64 (load32i(oldArrL + (if oldIsLarge then largeArrayMapRefOffset else 4L))))
+                            if compOffL <> 0L then
+                                store32i (newArrL + largeArrayMapRefOffset) (int32 compOffL) |> ignore
                             while ci < idx do
                                 Arr.set newArrL ci (Val 7)
                                 ci <- ci + 1L
@@ -5581,11 +5585,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             let newEndL = newArrL + 16L + newCapL * 4L
                             let newAlignedL = (newEndL + 7L) &&& -8L
                             (if newAlignedL < load64i(ctxAddr + oldGenBaseOffset) then store64i(ctxAddr + allocPtrOffset) newAlignedL |> ignore)
-                            let oldHeaderL = int64 (load32i oldArrL)
-                            store32i oldArrL (int32 ((oldHeaderL &&& ~~~0xFFL) ||| 7L)) |> ignore
-                            let newOffsetL = heapRef newArrL
-                            maybeMarkWrite oldArrL newOffsetL |> ignore
-                            store32i (oldArrL + 4L) (int32 newOffsetL) |> ignore
+                            (%Js.Runtime.BuiltinRegistry.arrForwardOldExpr) oldArrL newArrL |> ignore
                         int64 value
                     else
                     // Numeric index: write element
@@ -5600,11 +5600,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         // If anything was allocated after the array, we must relocate.
                         let cur = load64i(ctxAddr + allocPtrOffset)
                         let oldBase = load64i(ctxAddr + oldGenBaseOffset)
-                        let stored = load32i(rawAbsPtr + 4L)
-                        let storedCap =
-                            if (int32 stored &&& 7) = 1 then int64 (decodeSmi stored)
-                            elif int32 stored <> 0 then int64 (load32int (int64 stored + QMarkers.heapBase() + Js.QuoteLang.TypedPtr.Offsets.ArrayCompanionCapacity))
-                            else 0L
+                        let storedCap = (%Js.Runtime.BuiltinRegistry.arrCompanionCapExpr) (int64 (load32i(rawAbsPtr + 4L)))
                         let cap = if storedCap > arrLen then storedCap else arrLen
                         let reservedEnd = (rawAbsPtr + 8L + cap * 4L + 7L) &&& ~~~7L
                         let newLen = idx + 1L
@@ -5623,10 +5619,9 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             while ci < idx do
                                 Arr.set newArr ci (Val 7)
                                 ci <- ci + 1L
-                            let companion = load32i(oldArr + 4L)
-                            if (int32 companion &&& 7) = 0 && int32 companion <> 0 then
-                                store32i (newArr + 4L) (int32 companion) |> ignore
-                                store32i (int64 companion + QMarkers.heapBase() + Js.QuoteLang.TypedPtr.Offsets.ArrayCompanionCapacity) (int32 newCap) |> ignore
+                            let compOff = (%Js.Runtime.BuiltinRegistry.arrLiveCompanionExpr) (int64 (load32i(oldArr + 4L)))
+                            if compOff <> 0L then
+                                store32i (newArr + 4L) (int32 compOff) |> ignore
                             else
                                 store32i (newArr + 4L) (int32 (mkSmi (int32 newCap))) |> ignore
                             Arr.set newArr idx (Val (int32 value))
@@ -5634,11 +5629,8 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             let newEnd = newArr + 8L + newCap * 4L
                             let newAligned = (newEnd + 7L) &&& -8L
                             (if newAligned < load64i(ctxAddr + oldGenBaseOffset) then store64i(ctxAddr + allocPtrOffset) newAligned |> ignore)
-                            let oldHeader = int64 (load32i oldArr)
-                            store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
-                            let newOffset = int32 (heapRef newArr)
-                            maybeMarkWrite oldArr (int64 newOffset) |> ignore
-                            store32i (oldArr + 4L) newOffset |> ignore
+                            (%Js.Runtime.BuiltinRegistry.arrForwardOldExpr) oldArr newArr |> ignore
+                            (%Js.Runtime.BuiltinRegistry.arrUpdateCompCapAfterForwardExpr) newArr newCap
                         else
                             // No collision: write in place and grow length.
                             // Fill gap between old length and new index with array holes.
@@ -5652,6 +5644,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             let oldHeader = int64 (load32i rawAbsPtr)
                             let newHeader = (oldHeader &&& 0xFFFFL) ||| (newLen <<< 16)
                             store32i rawAbsPtr (int32 newHeader) |> ignore
+                            (%Js.Runtime.BuiltinRegistry.arrUpdateInPlaceCapExpr) rawAbsPtr storedCap newLen
                             let pastEnd = rawAbsPtr + 8L + newLen * 4L
                             let aligned = (pastEnd + 7L) &&& -8L
                             if rawAbsPtr < oldBase && aligned > cur then
@@ -9225,17 +9218,21 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                         let flagsDataOff = if newAuxLen <= 65534L then smallBucketDataOff else largeBucketDataOff
                         let bucketBytes = (ndataOff + nnb * 4L + 7L) &&& -8L
                         let auxBytes = (flagsDataOff + newAuxLen * 4L + 7L) &&& -8L
-                        let newBucketsAbs = allocBytes (bucketBytes + auxBytes)
+                        let newBucketsAbs0 = allocBytes bucketBytes
+                        if nnb <= 65534L then
+                            store32i newBucketsAbs0 (int32 (4L ||| (0x42L <<< 8) ||| (nnb <<< 16))) |> ignore
+                            store32i (newBucketsAbs0 + smallBucketCompanionOff) (int32 ((nnb <<< 3) ||| 1L)) |> ignore
+                        else
+                            store32i newBucketsAbs0 (int32 (4L ||| (0x42L <<< 8) ||| (0xFFFFL <<< 16))) |> ignore
+                            store32i (newBucketsAbs0 + largeBucketLengthOff) (int32 nnb) |> ignore
+                            store32i (newBucketsAbs0 + largeBucketCapacityOff) (int32 nnb) |> ignore
+                        // Keep buckets and aux in separate allocations so gc_old_alloc marks objectBits for each.
+                        let newBucketsVal = Val (int32 (heapRef newBucketsAbs0))
+                        let flagsAbs = allocBytes auxBytes
+                        let newBucketsAbs = Arr.open_ newBucketsVal
                         dictHdr <- heapPtr<JsDynMapHeader> (int64 dictRef)
                         bucketsAbs <- Arr.open_ (Val ((dictHdr .*-> fun h -> h.Buckets) |> deref))
                         flagsRef <- int64 ((dictHdr .*-> fun h -> h.Reserved1) |> deref)
-                        if nnb <= 65534L then
-                            store32i newBucketsAbs (int32 (4L ||| (0x42L <<< 8) ||| (nnb <<< 16))) |> ignore
-                            store32i (newBucketsAbs + smallBucketCompanionOff) (int32 ((nnb <<< 3) ||| 1L)) |> ignore
-                        else
-                            store32i newBucketsAbs (int32 (4L ||| (0x42L <<< 8) ||| (0xFFFFL <<< 16))) |> ignore
-                            store32i (newBucketsAbs + largeBucketLengthOff) (int32 nnb) |> ignore
-                            store32i (newBucketsAbs + largeBucketCapacityOff) (int32 nnb) |> ignore
                         let newMask = newCap - 1L
                         let oldFlagsAbs =
                             if flagsRef <> 0L && (flagsRef &&& 7L) = 0L then
@@ -9245,7 +9242,6 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                         // The old aux array carries order words only when it has the
                         // [flags | seq | nextSeq] layout.
                         let oldHasOrder = oldFlagsAbs <> 0L && Arr.length oldFlagsAbs > cap * 2L
-                        let flagsAbs = newBucketsAbs + bucketBytes
                         if newAuxLen <= 65534L then
                             store32i flagsAbs (int32 (4L ||| (0x42L <<< 8) ||| (newAuxLen <<< 16))) |> ignore
                             store32i (flagsAbs + smallBucketCompanionOff) (int32 ((newAuxLen <<< 3) ||| 1L)) |> ignore
