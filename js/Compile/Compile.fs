@@ -5793,10 +5793,10 @@ let compileJsBindAdapter (jit: JitCompiler) : int64 =
 /// Hand-assembled __fn_apply(fn, thisArg, argsArray) trampoline
 /// Calls fn with thisArg as the JsCall 'this' slot and argsArray elements as arguments
 /// Also used by the baseline call word via its private stack-source entry.
-let private compileFnApply (jit: JitCompiler) : int64 =
+let private compileFnApply (jit: JitCompiler) (proxyBaselineNamedGetSlot: int) : int64 =
     let a = Masm.Asm()
     // On entry (builtin calling convention): caller slots 0..2 = fn, thisArg, argsArray.
-    // Frame: [FP-8] R3, [FP-16] R15, two spare words.
+    // Frame: [FP-8] R3, [FP-16] R15, [FP-24]/[FP-32] spare words (used on Proxy slow path).
     let frameBytes = 32
     let prologue () =
         a.Enter()
@@ -5816,6 +5816,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     let dispatch = a.NewLabel()
     let bad = a.NewLabel()
     let epilogue = a.NewLabel()
+    let proxyCall = a.NewLabel()
     a.Bind dispatch
 
     // Validate fn looks like a heap-relative closure offset before dereference.
@@ -5825,15 +5826,13 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     a.Bind resolveCallee
     let abs = Reg.R6
     emitValidateCallTarget a fnReg abs bad
-    // Proxy callability is inherited from its target. Resolve the target before
-    // interpreting closure metadata; the Proxy's slots are not a closure.
+    // Proxy callability is inherited from its target and invokes handler.apply
+    // when present; otherwise unwraps to target.
     let notProxy = a.NewLabel()
     a.Ld8(Reg.R0, Mem.at abs 0)
     a.Branch(CCmp(Ne, W64, Reg.R0, Imm 2L), notProxy)
     a.Ld32(Reg.R0, Mem.at abs 4)
-    a.Branch(CCmp(Ne, W64, Reg.R0, Imm(int64 Js.Object.Shape.registry.ProxyShape.Id)), notProxy)
-    a.Ld32(fnReg, Mem.at abs 12)
-    a.Jump(resolveCallee)
+    a.Branch(CCmp(Eq, W64, Reg.R0, Imm(int64 Js.Object.Shape.registry.ProxyShape.Id)), proxyCall)
     a.Bind notProxy
     // A non-callable's first field (e.g. an array's capacity) can itself be
     // a valid Smi function index. Never interpret that field as closure metadata.
@@ -5959,6 +5958,210 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     emitNotCallableTypeError a fnReg
     a.MovI(jsResult, 3L)
     a.Jump(epilogue)
+
+    // Callable Proxy dispatch: verify target is callable (throwing TypeError before
+    // touching handler if not), root inputs, check handler.apply trap, and either
+    // invoke trap(target, thisArg, argsArray) or unwrap to target.
+    let followForwarding (refReg: Reg) (absReg: Reg) =
+        a.Lea(absReg, Mem.idx heapBase refReg 1 0)
+        let chk = a.NewLabel()
+        let doneFwd = a.NewLabel()
+        a.Bind chk
+        a.Ld8(Reg.R0, Mem.at absReg 0)
+        a.Branch(CCmp(Ne, W64, Reg.R0, Imm 7L), doneFwd)
+        a.Emit(Masm.load W32 true refReg (Mem.at absReg 4))
+        a.Lea(absReg, Mem.idx heapBase refReg 1 0)
+        a.Jump(chk)
+        a.Bind doneFwd
+
+    a.Bind proxyCall
+    a.St(fpMem -24, fnReg)
+    let proxyNotCallable = a.NewLabel()
+    let proxyTargetCheck = a.NewLabel()
+    let proxyTargetNonProxy = a.NewLabel()
+    a.Bind proxyTargetCheck
+    a.Ld32(fnReg, Mem.at abs 12)
+    a.Branch(CTest(false, W64, fnReg, Imm 7L), proxyNotCallable)
+    emitValidateCallTarget a fnReg abs proxyNotCallable
+    a.Ld8(Reg.R0, Mem.at abs 0)
+    a.Branch(CCmp(Ne, W64, Reg.R0, Imm 2L), proxyTargetNonProxy)
+    a.Ld32(Reg.R0, Mem.at abs 4)
+    a.Branch(CCmp(Eq, W64, Reg.R0, Imm(int64 Js.Object.Shape.registry.ProxyShape.Id)), proxyTargetCheck)
+    a.Bind proxyTargetNonProxy
+    a.Ld8(Reg.R0, Mem.at abs 0)
+    a.Branch(CCmp(Ne, W64, Reg.R0, Imm 3L), proxyNotCallable)
+    emitDecodeClosureCall a abs code envFlag proxyNotCallable
+
+    // Allocate counted GC root frame: [prev][count][proxy][this][args][handler][trap][stackArgs...]
+    a.MovI(Reg.R11, 5L)
+    a.SkipIf(CZero stride, fun () -> a.AddR(Reg.R11, count))
+    a.Mov(Reg.R0, Reg.R11)
+    a.AddI(Reg.R11, 2L)
+    a.ShlI(Reg.R11, 3)
+    a.AddI(Reg.R11, 15L)
+    a.AndI(Reg.R11, -16L)
+    a.Alu(Sub, Reg.SP, Reg.SP, Rg Reg.R11)
+    a.St(spMem 8, Reg.R0)
+    a.Ld(Reg.R0, fpMem -24)
+    a.St(spMem 16, Reg.R0)
+    a.St(spMem 24, thisReg)
+    a.St(spMem 32, argsReg)
+    a.StI(spMem 40, 0L)
+    a.StI(spMem 48, 0L)
+    a.St(fpMem -24, stride)
+    a.St(fpMem -32, count)
+    let rootArgsCopied = a.NewLabel()
+    let rootArgsLoop = a.NewLabel()
+    a.Branch(CZero stride, rootArgsCopied)
+    a.Lea(Reg.R11, spMem 56)
+    a.Mov(Reg.R0, count)
+    a.Bind rootArgsLoop
+    a.Branch(CZero Reg.R0, rootArgsCopied)
+    a.SubI(Reg.R0, 1L)
+    a.SubR(srcEnd, stride)
+    a.Emit(Masm.load W32 true Reg.R6 (Mem.at srcEnd 0))
+    a.St(Mem.idx Reg.R11 Reg.R0 8 0, Reg.R6)
+    a.Jump(rootArgsLoop)
+    a.Bind rootArgsCopied
+    a.Ld(Reg.R0, ctxMem ContextOffsets.GcRootSpillBase)
+    a.St(spMem 0, Reg.R0)
+    a.St(ctxMem ContextOffsets.GcRootSpillBase, Reg.SP)
+    a.Ld(allocPtr, ctxMem ContextOffsets.AllocPtr)
+
+    // Read handler = proxy.handler, then trap = baseline_named_get(handler, "apply")
+    a.Ld(Reg.R11, ctxMem ContextOffsets.GcRootSpillBase)
+    a.Ld32(Reg.R0, Mem.at Reg.R11 16)
+    followForwarding Reg.R0 Reg.R6
+    a.Ld32(Reg.R1, Mem.at Reg.R6 16)
+    a.St(Mem.at Reg.R11 40, Reg.R1)
+    let applySym = Js.Runtime.NameSymbols.internName "apply"
+    a.Ld(Reg.R0, ctxMem ContextOffsets.NameTableBase)
+    a.Ld32(Reg.R2, Mem.at Reg.R0 (applySym * Js.Runtime.NameSymbols.EntrySize + Js.Runtime.NameSymbols.StringBitsOffset))
+    a.MovI(Reg.R0, int64 (Js.Runtime.FuncTable.baseAddress()) + int64 (proxyBaselineNamedGetSlot * 8))
+    a.Ld(Reg.R0, Mem.at Reg.R0 0)
+    a.Push([ Reg.R2; Reg.R1 ])
+    a.CallReg Reg.R0
+    a.AdjustSp 16
+    a.Ld(allocPtr, ctxMem ContextOffsets.AllocPtr)
+    a.Mov32(Reg.R0, Reg.R0)
+    a.Ld(Reg.R11, ctxMem ContextOffsets.GcRootSpillBase)
+    a.St(Mem.at Reg.R11 48, Reg.R0)
+
+    let proxyHasTrap = a.NewLabel()
+    let proxyNoTrap = a.NewLabel()
+    a.Branch(CCmp(Eq, W64, Reg.R0, Imm undefinedBits), proxyNoTrap)
+    a.Branch(CCmp(Ne, W64, Reg.R0, Imm 2L), proxyHasTrap)
+
+    a.Bind proxyNoTrap
+    a.Ld(stride, fpMem -24)
+    a.Ld(count, fpMem -32)
+    a.Ld(thisReg, Mem.at Reg.R11 24)
+    a.Ld32(Reg.R0, Mem.at Reg.R11 16)
+    followForwarding Reg.R0 Reg.R6
+    a.Ld32(fnReg, Mem.at Reg.R6 12)
+    a.Ld(Reg.R0, Mem.at Reg.R11 0)
+    a.St(ctxMem ContextOffsets.GcRootSpillBase, Reg.R0)
+    let proxyNoTrapStack = a.NewLabel()
+    a.Branch(CNotZero stride, proxyNoTrapStack)
+    a.Ld(argsReg, Mem.at Reg.R11 32)
+    a.Mov(Reg.SP, Reg.FP)
+    a.AdjustSp(-frameBytes)
+    a.Jump(dispatch)
+    a.Bind proxyNoTrapStack
+    a.MovI(argsReg, undefinedBits)
+    a.MovI(stride, 8L)
+    a.Lea(srcEnd, Mem.idx Reg.R11 count 8 56)
+    a.Jump(dispatch)
+
+    a.Bind proxyHasTrap
+    let arrAllocAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_alloc"
+    let trapArgsReady = a.NewLabel()
+    let trapCheckArray = a.NewLabel()
+    let trapAllocEmptyArgs = a.NewLabel()
+    a.Ld(stride, fpMem -24)
+    a.Branch(CZero stride, trapCheckArray)
+    a.Ld(Reg.R0, fpMem -32)
+    a.ShlI(Reg.R0, 3)
+    a.OrI(Reg.R0, 1L)
+    a.CallJit(arrAllocAddr, [ Reg.R0 ])
+    a.Ld(allocPtr, ctxMem ContextOffsets.AllocPtr)
+    a.Ld(Reg.R11, ctxMem ContextOffsets.GcRootSpillBase)
+    a.St(Mem.at Reg.R11 32, Reg.R0)
+    a.Ld(count, fpMem -32)
+    a.Branch(CZero count, trapArgsReady)
+    a.Lea(Reg.R6, Mem.idx heapBase Reg.R0 1 0)
+    a.Ld32(Reg.R10, Mem.at Reg.R6 0)
+    a.ShrI(Reg.R10, 16)
+    let trapSmallArr = a.NewLabel()
+    let trapHaveBase = a.NewLabel()
+    a.Branch(CCmp(Ne, W64, Reg.R10, Imm(int64 Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel)), trapSmallArr)
+    a.AddI(Reg.R6, int64 Js.QuoteLang.TypedPtr.Offsets.LargeArrayData)
+    a.Jump(trapHaveBase)
+    a.Bind trapSmallArr
+    a.AddI(Reg.R6, int64 Js.QuoteLang.TypedPtr.Offsets.ArrayData)
+    a.Bind trapHaveBase
+    a.Zero Reg.R10
+    let trapCopyLoop = a.NewLabel()
+    a.Bind trapCopyLoop
+    a.Branch(CCmp(Ge, W64, Reg.R10, Rg count), trapArgsReady)
+    a.Ld32(Reg.R0, Mem.idx Reg.R11 Reg.R10 8 56)
+    a.St32(Mem.idx Reg.R6 Reg.R10 4 0, Reg.R0)
+    a.AddI(Reg.R10, 1L)
+    a.Jump(trapCopyLoop)
+
+    a.Bind trapCheckArray
+    a.Ld32(Reg.R0, Mem.at Reg.R11 32)
+    a.Branch(CTest(false, W64, Reg.R0, Imm 7L), trapAllocEmptyArgs)
+    a.Branch(CZero Reg.R0, trapAllocEmptyArgs)
+    a.Lea(Reg.R6, Mem.idx heapBase Reg.R0 1 0)
+    a.Ld(Reg.R10, ctxMem ContextOffsets.OldGenEnd)
+    a.Branch(CCmp(LtU, W64, Reg.R6, Rg heapBase), trapAllocEmptyArgs)
+    a.Lea(Reg.R0, Mem.at Reg.R6 8)
+    a.Branch(CCmp(GtU, W64, Reg.R0, Rg Reg.R10), trapAllocEmptyArgs)
+    let trapFollowArr = a.NewLabel()
+    let trapArrNotFwd = a.NewLabel()
+    a.Bind trapFollowArr
+    a.Ld8(Reg.R0, Mem.at Reg.R6 0)
+    a.Branch(CCmp(Ne, W64, Reg.R0, Imm 7L), trapArrNotFwd)
+    a.Emit(Masm.load W32 true Reg.R0 (Mem.at Reg.R6 4))
+    a.Lea(Reg.R6, Mem.idx heapBase Reg.R0 1 0)
+    a.Jump(trapFollowArr)
+    a.Bind trapArrNotFwd
+    a.Branch(CCmp(Eq, W64, Reg.R0, Imm 4L), trapArgsReady)
+    a.Bind trapAllocEmptyArgs
+    a.MovI(Reg.R0, 1L)
+    a.CallJit(arrAllocAddr, [ Reg.R0 ])
+    a.Ld(allocPtr, ctxMem ContextOffsets.AllocPtr)
+    a.Ld(Reg.R11, ctxMem ContextOffsets.GcRootSpillBase)
+    a.St(Mem.at Reg.R11 32, Reg.R0)
+
+    a.Bind trapArgsReady
+    a.MovI(Reg.R0, (3L <<< 3) ||| 1L)
+    a.CallJit(arrAllocAddr, [ Reg.R0 ])
+    a.Ld(allocPtr, ctxMem ContextOffsets.AllocPtr)
+    a.Mov32(argsReg, Reg.R0)
+    a.Ld(Reg.R11, ctxMem ContextOffsets.GcRootSpillBase)
+    a.Ld32(Reg.R0, Mem.at Reg.R11 16)
+    followForwarding Reg.R0 Reg.R6
+    a.Ld32(Reg.R0, Mem.at Reg.R6 12)
+    a.Lea(Reg.R6, Mem.idx heapBase argsReg 1 0)
+    a.St32(Mem.at Reg.R6 (int Js.QuoteLang.TypedPtr.Offsets.ArrayData), Reg.R0)
+    a.Ld32(Reg.R0, Mem.at Reg.R11 24)
+    a.St32(Mem.at Reg.R6 (int Js.QuoteLang.TypedPtr.Offsets.ArrayData + 4), Reg.R0)
+    a.Ld32(Reg.R0, Mem.at Reg.R11 32)
+    a.St32(Mem.at Reg.R6 (int Js.QuoteLang.TypedPtr.Offsets.ArrayData + 8), Reg.R0)
+    a.Ld32(fnReg, Mem.at Reg.R11 48)
+    a.Ld32(thisReg, Mem.at Reg.R11 40)
+    a.Zero stride
+    a.Ld(Reg.R0, Mem.at Reg.R11 0)
+    a.St(ctxMem ContextOffsets.GcRootSpillBase, Reg.R0)
+    a.Mov(Reg.SP, Reg.FP)
+    a.AdjustSp(-frameBytes)
+    a.Jump(dispatch)
+
+    a.Bind proxyNotCallable
+    a.Ld(fnReg, fpMem -24)
+    a.Jump(bad)
 
     // Private entry (only reached from the baseline call word and the bound-call
     // invoker): fn in R10, this in R1, user count in R7, end of rooted 8-byte slots in R9.
@@ -7067,7 +7270,8 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createJsObjectGetOwnPropertySymbolsBuiltin ()) 1 |> ignore
     compileSingleBuiltin jit (createObjPreventExtensionsBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjIsExtensibleBuiltin ctxAddr) 1 |> ignore
-    let fnApplyAddr = compileFnApply jit
+    let proxyBaselineNamedGetSlot = Js.Runtime.FuncTable.allocSlot()
+    let fnApplyAddr = compileFnApply jit proxyBaselineNamedGetSlot
     compileSingleBuiltin jit (createJsToBigIntBuiltin()) 1 |> ignore
     compileFnApplyProtected jit fnApplyAddr |> ignore
     Js.IR.LowCodeGen.setFnApply fnApplyAddr
@@ -7094,6 +7298,7 @@ let initializeIC (jit: JitCompiler) =
         for b in createBaselineNamedAccessBuiltins objGetByNameAddr objSetPropAddr proxyGetTargetAddr proxyGetHandlerAddr (Js.Runtime.BuiltinRegistry.getAddress "js_same_value") fnApplyAddr invokeAccessorGetterAddr invokeAccessorSetterAddr do
             yield (b, List.length b.Parameters)
     ]
+    Js.Runtime.FuncTable.patch proxyBaselineNamedGetSlot (Js.Runtime.BuiltinRegistry.getAddress "baseline_named_get")
     // The value-reading enumeration builtins run getters, so they are compiled once the
     // accessor trampoline exists. They read their keys through obj_keys_enum.
     compileSingleBuiltin jit (createJsObjectOwnValueByKeyBuiltin ctxAddr invokeAccessorGetterAddr (Js.Runtime.BuiltinRegistry.getAddress "js_get_by_val")) 2 |> ignore

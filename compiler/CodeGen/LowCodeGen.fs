@@ -1047,16 +1047,26 @@ let getToPrimNum () = toPrimNumAddr
 /// Offsets the inline-cache fast path reads: in the IC data block (as
 /// js/Runtime ic_slow_get writes it) and in an ordinary object.
 module private IcLayout =
-    let state = 0              // nonzero once the IC has an entry
-    let shape = 8              // the cached shape (64-bit compare)
-    let slotOffset = 16        // byte offset of the cached property in the slots block
-    let protoValidity = 20     // nonzero when the prototype chain changed
+    let entryCount = 0         // number of populated polymorphic entries (0..4)
+    let state = 4              // 0=uninit, 1=mono, 2=poly, 3=mega
+    let entrySize = 16         // bytes per PolyICEntry
+    let entryShapeOffset i = 8 + i * entrySize
+    let entryProto32Offset i = 12 + i * entrySize
+    let entryByteOffset i = 16 + i * entrySize
+    let entryProtoOffset i = 20 + i * entrySize
     let objShape = 4           // the object's shape id (after the header)
     let objSlots = 8           // the object's slots-block reference
+    let objDynMapRef = int Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef
+    let dynMapTag = int Js.QuoteLang.TypedPtr.Offsets.DynMapTag
+    let dynMapLiveCountSmiDisp = int (System.Runtime.InteropServices.Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsDynMapHeader>("Reserved0"))
     let slotFromEnd = -4       // the slot sits 4 bytes below slots + slotOffset
     let nameStrOffset = 72     // Context.ICDataNameStrOffset
     let nameMagicOffset = 76   // Context.ICDataNameMagicOffset
     let nameMagicValue = 0x344E4943
+    let ownAccessorGuardId = 0x4F574101
+    let inheritedAccessorFlag = 0x40000000
+    let inheritedCellMask = 0x3FFFFFFF
+    let validityCellBaseOffset = 144 // ContextOffsets.ValidityCellBase
 
 /// Load 32-bit shape ID from [rax+4]: mov ecx, [rax+4] (after uniform header)
 let icLoadShapeRax () = Mc.ld32 Reg.R1 Reg.R0 IcLayout.objShape
@@ -7749,9 +7759,11 @@ let private structuredSequence (acc: ResizeArray<S>) =
             | s -> result <- Seq(s, result)
         result
 
-/// A named read (LetICGet): inline monomorphic own-data fast path (shape match,
-/// ProtoValidity = 0, ordinary object tag 2, non-hole value) before entering
-/// the root frame or saving allocatable registers; misses fall back to ic_slow_get.
+/// A named read (LetICGet): inline 4-entry polymorphic fast path (own-data,
+/// own-accessor, and inherited/negative-missing/inherited-accessor with
+/// prototype + empty-dynmap + validity-cell guards; Proxy objects bypass to
+/// baseline_named_get) before entering the root frame or saving allocatable
+/// registers; misses fall back to ic_slow_get.
 let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRootFrame: GcStackMap option) (loc: Location) (obj: Atom) (propHash: int64) (icDataAddr: int64) (lbl: string -> string) (doneS: S) : S =
     let regsToSave = allocatableRegs
     let saveInstrs = [ Instr(Mc.push regsToSave) ]
@@ -7773,35 +7785,130 @@ let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRoo
         yield (lbl "f_htag", seqList [
             Instr(Mc.add Reg.R0 heapBaseReg)
             Instr(Mc.ld8 Reg.R2 Reg.R0 0)
-            Br(Cond.CNotEqualImm32(Reg.R2, 2), lbl "slow", lbl "f_ic")
+            Br(Cond.CNotEqualImm32(Reg.R2, 2), lbl "slow", lbl (if proxyShapeId <> 0L then "f_proxy" else "f_ic"))
         ])
+        if proxyShapeId <> 0L then
+            yield (lbl "f_proxy", seqList [
+                Instr(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                Br(Cond.CEqualImm32(Reg.R2, int proxyShapeId), lbl "slow", lbl "f_ic")
+            ])
         yield (lbl "f_ic", seqList [
             Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-            Instr(Mc.ld32 Reg.R2 Reg.R1 IcLayout.state)
-            Br(Cond.CZero Reg.R2, lbl "slow", lbl "f_proto")
+            Instr(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
+            Br(Cond.CZero Reg.R2, lbl "slow", lbl "f_e0_chk")
         ])
-        yield (lbl "f_proto", seqList [
-            Instr(Mc.ld32 Reg.R2 Reg.R1 IcLayout.protoValidity)
-            Br(Cond.CNotZero Reg.R2, lbl "slow", lbl "f_shape")
-        ])
-        yield (lbl "f_shape", seqList [
-            Instr(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
-            Instr(Mc.ld64 Reg.R1 Reg.R1 IcLayout.shape)
-            Br(Cond.CNotEqual(Reg.R2, Reg.R1), lbl "slow", lbl "f_read")
-        ])
-        yield (lbl "f_read", seqList [
-            Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-            Instr(Mc.ld32 Reg.R1 Reg.R1 IcLayout.slotOffset)
-            Instr(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objSlots)
-            Instr(Mc.add Reg.R0 heapBaseReg)
-            Instr(Mc.add Reg.R0 Reg.R1)
-            Instr(Mc.ld32 Reg.R0 Reg.R0 IcLayout.slotFromEnd)
-            Br(Cond.CEqualImm32(Reg.R0, 7), lbl "slow", lbl "f_hit")
-        ])
+        for entry in 0 .. 3 do
+            let p = sprintf "f_e%d" entry
+            let nextLbl = if entry < 3 then lbl (sprintf "f_e%d" (entry + 1)) else lbl "slow"
+            if entry > 0 then
+                yield (lbl p, seqList [
+                    Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
+                    Instr(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
+                    Br(Cond.CCmp(Machine.Le, Machine.W32, Reg.R2, Imm(int64 entry)), lbl "slow", lbl (p + "_chk"))
+                ])
+            yield (lbl (p + "_chk"), seqList [
+                Instr(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                Br(Cond.CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset entry)), nextLbl, lbl (p + "_kind"))
+            ])
+            yield (lbl (p + "_kind"), seqList [
+                Instr(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset entry))
+                Br(Cond.CZero Reg.R2, lbl (p + "_own"), lbl (p + "_nonown"))
+            ])
+            yield (lbl (p + "_nonown"), seqList [
+                Br(Cond.CCmp(Machine.Lt, Machine.W32, Reg.R2, Imm 0L), lbl (p + "_inh"), lbl (p + "_accchk"))
+            ])
+            yield (lbl (p + "_accchk"), seqList [
+                Br(Cond.CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm(int64 IcLayout.ownAccessorGuardId)), lbl (p + "_ownacc"), lbl "slow")
+            ])
+            yield (lbl (p + "_own"), seqList [
+                Instr(Mc.ld32 Reg.R1 Reg.R1 (IcLayout.entryByteOffset entry))
+                Instr(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objSlots)
+                Instr(Mc.add Reg.R0 heapBaseReg)
+                Instr(Mc.add Reg.R0 Reg.R1)
+                Instr(Mc.ld32 Reg.R0 Reg.R0 IcLayout.slotFromEnd)
+                Br(Cond.CEqualImm32(Reg.R0, 7), lbl "slow", lbl "f_hit")
+            ])
+            yield (lbl (p + "_ownacc"), seqList [
+                Instr(Mc.ld32 Reg.R1 Reg.R1 (IcLayout.entryByteOffset entry))
+                Instr(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objSlots)
+                Instr(Mc.add Reg.R2 heapBaseReg)
+                Instr(Mc.add Reg.R2 Reg.R1)
+                Instr(Mc.ld32 Reg.R2 Reg.R2 IcLayout.slotFromEnd)
+                Br(Cond.CZero Reg.R2, lbl "slow", lbl (p + "_ownacc_tag"))
+            ])
+            yield (lbl (p + "_ownacc_tag"), seqList [
+                Br(Cond.CTest(false, Machine.W64, Reg.R2, Imm 7L), lbl "slow", lbl "slow_getter_enter")
+            ])
+            yield (lbl (p + "_inh"), seqList [
+                Instr(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProto32Offset entry))
+                Br(Cond.CZero Reg.R2, nextLbl, lbl (p + "_inh_slots"))
+            ])
+            yield (lbl (p + "_inh_slots"), seqList [
+                Instr(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objSlots)
+                Br(Cond.CZero Reg.R1, nextLbl, lbl (p + "_inh_proto"))
+            ])
+            yield (lbl (p + "_inh_proto"), seqList [
+                Instr(Mc.add Reg.R1 heapBaseReg)
+                Instr(Mc.ld32 Reg.R1 Reg.R1 4)
+                Br(Cond.CNotEqual32(Reg.R1, Reg.R2), nextLbl, lbl (p + "_inh_dyn"))
+            ])
+            yield (lbl (p + "_inh_dyn"), seqList [
+                Instr(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objDynMapRef)
+                Br(Cond.CZero Reg.R1, lbl (p + "_inh_vc"), lbl (p + "_inh_dyntag"))
+            ])
+            yield (lbl (p + "_inh_dyntag"), seqList [
+                Br(Cond.CTest(false, Machine.W64, Reg.R1, Imm 7L), lbl "slow", lbl (p + "_inh_dynhdr"))
+            ])
+            yield (lbl (p + "_inh_dynhdr"), seqList [
+                Instr(Mc.add Reg.R1 heapBaseReg)
+                Instr(Mc.ld8 Reg.R2 Reg.R1 0)
+                Br(Cond.CNotEqualImm32(Reg.R2, IcLayout.dynMapTag), lbl "slow", lbl (p + "_inh_dyncnt"))
+            ])
+            yield (lbl (p + "_inh_dyncnt"), seqList [
+                Instr(Mc.ld32 Reg.R2 Reg.R1 IcLayout.dynMapLiveCountSmiDisp)
+                Br(Cond.CNotEqualImm32(Reg.R2, 1), lbl "slow", lbl (p + "_inh_vc"))
+            ])
+            yield (lbl (p + "_inh_vc"), seqList [
+                Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
+                Instr(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset entry))
+                Instr(Mc.mov Reg.R0 Reg.R2)
+                Instr(Mc.andImm Reg.R0 IcLayout.inheritedCellMask)
+                Br(Cond.CZero Reg.R0, lbl "slow", lbl (p + "_inh_vcload"))
+            ])
+            yield (lbl (p + "_inh_vcload"), seqList [
+                loadContextField Reg.R1 IcLayout.validityCellBaseOffset
+                Instr(Mc.add Reg.R1 Reg.R0)
+                Instr(Mc.ld32 Reg.R0 Reg.R1 0)
+                Br(Cond.CZero Reg.R0, lbl "slow", lbl (p + "_inh_res"))
+            ])
+            yield (lbl (p + "_inh_res"), seqList [
+                Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
+                Instr(Mc.ld32 Reg.R0 Reg.R1 (IcLayout.entryByteOffset entry))
+                Br(Cond.CTest(false, Machine.W32, Reg.R2, Imm(int64 IcLayout.inheritedAccessorFlag)), lbl (p + "_inh_acc"), lbl "f_hit")
+            ])
+            yield (lbl (p + "_inh_acc"), seqList [
+                Instr(Mc.mov Reg.R2 Reg.R0)
+                Br(Cond.CZero Reg.R2, lbl "slow", lbl (p + "_inh_acctag"))
+            ])
+            yield (lbl (p + "_inh_acctag"), seqList [
+                Br(Cond.CTest(false, Machine.W64, Reg.R2, Imm 7L), lbl "slow", lbl "slow_getter_enter")
+            ])
         yield (lbl "f_hit", seqList [
             storeTo ctx loc
             Goto (lbl "done")
         ])
+        yield (lbl "slow_getter_enter", seqList (
+            [ storeContextField Context.AccessorGetterFn Reg.R2
+              Instr(Mc.movImmFixed Reg.R1 0UL)
+              storeContextField Context.ProxyTarget Reg.R1
+              enterICGetRootFrame icRootFrame ] @
+            saveInstrs @
+            [ loadContextField Reg.R1 Context.AllocPtr
+              raiseAllocPtrToR1 ()
+              (Context.syncAllocPtr ())
+              loadAtom ctx obj
+              storeContextField Context.AccessorThisObj Reg.R0
+              Goto (lbl "getter") ]))
         yield (lbl "slow", seqList (
             [ enterICGetRootFrame icRootFrame ] @
             saveInstrs @

@@ -583,7 +583,7 @@ let compileLock = obj()
 let hlCompileLock = obj()
 
 [<Literal>]
-let private maxAsyncPendingJobs = 64
+let private maxAsyncPendingJobs = 32
 
 [<Literal>]
 let private compilerThreadStackSize = 16 * 1024 * 1024

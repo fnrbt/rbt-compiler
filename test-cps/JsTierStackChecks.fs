@@ -2739,9 +2739,375 @@ __runProxyBatch()"""
     finally
         Js.Program.resetForNavigation()
 
+// Batch 71 Track 1
+let private tier2FastCallsAndExceptions depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let spine = String.replicate depth "-1"
+    // 1. Verify Tier-2 lowering uses fn_call0..fn_call4 without JsNewArray for 0..4 args,
+    //    and falls back to fn_apply for 5+ args.
+    let rec containsExpr pred (e: HL.Expr) =
+        if pred e then true
+        else
+            match e with
+            | HL.Lit _ | HL.Var _ | HL.Continue _ -> false
+            | HL.Let(_, a, b) | HL.Seq(a, b) | HL.Store(_, a, b) | HL.JsPropSet(a, _, b)
+            | HL.JsPropGetDyn(a, b) ->
+                containsExpr pred a || containsExpr pred b
+            | HL.Set(_, v) | HL.Block v | HL.Loop v | HL.Load(_, _, v) | HL.JsPropGet(v, _) | HL.ICGet(v, _, _) | HL.Lambda(_, _, v) ->
+                containsExpr pred v
+            | HL.LetRec(bs, b) -> (bs |> List.exists (fun (_, _, _, v) -> containsExpr pred v)) || containsExpr pred b
+            | HL.IfRawBool(a, b, c) | HL.IfTaggedBool(a, b, c) | HL.JsPropSetDyn(a, b, c) ->
+                containsExpr pred a || containsExpr pred b || containsExpr pred c
+            | HL.Break(_, vs) | HL.Return vs | HL.Op(_, vs) | HL.JsOp(_, vs) | HL.JsNewArray vs
+            | HL.SemanticBuiltin(_, vs) | HL.Intrinsic(_, vs) | HL.Throw(_, vs) -> List.exists (containsExpr pred) vs
+            | HL.RuntimeCall(f, vs) | HL.JsCall(f, vs) | HL.PlainClosureCall(f, vs) | HL.WasmCall(f, vs) ->
+                containsExpr pred f || List.exists (containsExpr pred) vs
+            | HL.Try(b, cs, all) ->
+                containsExpr pred b
+                || (cs |> List.exists (fun (_, _, h) -> containsExpr pred h))
+                || (match all with Some a -> containsExpr pred a | None -> false)
+
+    for k in 0 .. 5 do
+        let argVars = List.init k (fun i -> EVar (sprintf "a%d" i))
+        let paramNames = "f" :: List.init k (fun i -> sprintf "a%d" i)
+        let callFn = fn (200 + k) paramNames [ SReturn(Some(ECall(EVar "f", None, argVars, Plain, false))) ]
+        match Tier.tryCompileTierFunction callFn with
+        | Error why -> failwithf "tier2FastCalls arity %d compile failed: %s" k why
+        | Ok (hlMod, _) ->
+            let hasNewArray = containsExpr (function HL.JsNewArray _ -> true | _ -> false) hlMod.Main
+            let expectedName = if k <= 4 then sprintf "fn_call%d" k else "fn_apply"
+            let hasExpected = containsExpr (function HL.SemanticBuiltin(b, _) when b.Name = expectedName -> true | _ -> false) hlMod.Main
+            let hasFnApply = containsExpr (function HL.SemanticBuiltin(b, _) when b.Name = "fn_apply" -> true | _ -> false) hlMod.Main
+            expect (sprintf "arity %d expected builtin %s" k expectedName) hasExpected
+            if k <= 4 then
+                expect (sprintf "arity %d must not allocate JsNewArray" k) (not hasNewArray)
+                expect (sprintf "arity %d must not call fn_apply" k) (not hasFnApply)
+            else
+                expect "arity 5 should allocate JsNewArray" hasNewArray
+
+    let oldPoison = Js.Runtime.Builtins.setGcPoison true
+    try
+        let asyncOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"
+              "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+        environment asyncOpts (fun () ->
+            let setupJs = """
+function assertEq(label, got, exp) {
+  if (got !== exp) throw new Error(label + ": expected " + exp + ", got " + got);
+}
+var order = "";
+function rec(tag, val) { order += tag; return val; }
+function f0() { "use strict"; return this === undefined ? 100 : -1; }
+function f0Sloppy() { return this === globalThis ? 101 : -2; }
+function f1(a) { return a + 10; }
+function f2(a, b) { return a * 10 + b; }
+function f3(a, b, c) { return a + b + c; }
+function f4(a, b, c, d) { return a + b * 2 + c * 3 + d * 4; }
+function f5(a, b, c, d, e) { return a + b + c + d + e; }
+function throwIfNeg(x, obj) { if (x < 0) throw { tag: "boom", val: obj.k }; return x + obj.k; }
+
+var recv = {
+  base: 7,
+  m0: function() { return this === recv ? this.base : -1; },
+  m1: function(a) { return this.base + a; },
+  m2: function(a, b) { return this.base + a + b; },
+  m3: function(a, b, c) { return this.base + a + b + c; },
+  m4: function(a, b, c, d) { return this.base + a + b + c + d; },
+  m5: function(a, b, c, d, e) { return this.base + a + b + c + d + e; }
+};
+var getCount = 0;
+function getRecv() { getCount++; return recv; }
+
+function runFastCalls(flag) {
+  order = "";
+  getCount = 0;
+  var total = 0;
+  total += f0() + f0Sloppy();
+  total += f1(5) + f2(3, 4) + f3(1, 2, 3) + f4(1, 2, 3, 4) + f5(1, 2, 3, 4, 5);
+  total += getRecv().m0() + getRecv().m1(1) + getRecv().m2(1, 2) + getRecv().m3(1, 2, 3) + getRecv().m4(1, 2, 3, 4) + getRecv().m5(1, 2, 3, 4, 5);
+  assertEq("getCount", getCount, 6);
+  var ordRes = f3(rec("a", 1), rec("b", 2), rec("c", 3));
+  assertEq("order", order, "abc");
+  assertEq("ordRes", ordRes, 6);
+  var target = { a: 1 };
+  Object.assign(target, { b: 2 });
+  assertEq("Object.assign", target.a + target.b, 3);
+  var liveObj = { k: 40 };
+  var caught = 0;
+  try {
+    caught += throwIfNeg(2, liveObj);
+    caught += throwIfNeg(flag ? -1 : 3, liveObj);
+  } catch (e) {
+    caught += e.val + liveObj.k;
+  } finally {
+    caught += 5;
+  }
+  var te = 0;
+  try {
+    var notFn = 42;
+    notFn(1, 2);
+  } catch (e) {
+    if (e instanceof TypeError) te = 1;
+  }
+  assertEq("TypeError", te, 1);
+  return total + caught;
+}
+runFastCalls(true)"""
+            let e1 = Engine.compilePageScript jit setupJs
+            let r1 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-b71-calls-1" e1
+            // f0=100, f0Sloppy=101, f1=15, f2=34, f3=6, f4=30, f5=15 => plain = 301
+            // m0=7, m1=8, m2=10, m3=13, m4=17, m5=22 => methods = 77
+            // caught = (2+40) + (40+40) + 5 = 127
+            // total + caught = 301 + 77 + 127 = 505
+            expectNumber "b71 fast calls warmup" 505 r1
+            expect "async compiler thread timed out (b71 calls)" (B4.waitForIdlePageTierCompilerForTesting 5000)
+            B4.drainCompletedPageTiers ()
+            let e2 = Engine.compilePageScript jit ("runFastCalls(true)" + spine)
+            let r2 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-b71-calls-2" e2
+            let t2 = captureTierTrace ()
+            expect "b71 fast calls expected tier entry" (t2.Contains("[tier-enter] call FuncId=", StringComparison.Ordinal))
+            expectNumber "b71 fast calls post-drain" (505 - depth) r2
+            let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+            expect (sprintf "b71 fast calls gcVerify expected 0, got slot=%d val=%d" verifySlot verifyVal) (verifySlot = 0L && verifyVal = 0L))
+    finally
+        Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
+let private tier2ProxyApplyAndReceiver depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let spine = String.replicate depth "-1"
+    let oldPoison = Js.Runtime.Builtins.setGcPoison true
+    try
+        let asyncOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"
+              "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+        environment asyncOpts (fun () ->
+            let setupJs = """
+function assertEq(label, got, exp) {
+  if (got !== exp) throw new Error(label + ": expected " + exp + ", got " + got);
+}
+function baseAdd(a, b) {
+  var tmp = { x: a, y: b };
+  return tmp.x + tmp.y + (this && this.bias ? this.bias : 0);
+}
+var pApply = new Proxy(baseAdd, {
+  apply(target, thisArg, args) {
+    var arr = [1, 2, 3, 4];
+    return target.apply(thisArg, args) * 10 + arr.length;
+  }
+});
+var pNoTrap = new Proxy(baseAdd, {});
+var pNested = new Proxy(new Proxy(baseAdd, {}), {
+  apply(target, thisArg, args) {
+    return target(args[0] + 1, args[1] + 2) + 100;
+  }
+});
+var pDynTrap = new Proxy(baseAdd, {
+  get apply() {
+    var alloc = { n: 5 };
+    return function(t, th, args) { return t(args[0], args[1]) + alloc.n; };
+  }
+});
+var pNotCallable = new Proxy({ a: 1 }, { apply() { throw new Error("must not invoke apply"); } });
+var host = { bias: 3, callProxy: pApply, callNoTrap: pNoTrap };
+var rx = new Proxy({ v: 11 }, { get(t, k, r) { return k === "v" ? t.v * 3 : 0; } });
+var ord = { v: 7 };
+
+function runProxyCalls() {
+  var a = pApply(2, 3);             // (2+3)*10 + 4 = 54
+  var b = host.callProxy(2, 3);     // (2+3+3)*10 + 4 = 84
+  var c = host.callNoTrap(4, 5);    // 4+5+3 = 12
+  var d = pNested(1, 2);            // (2+4) + 100 = 106
+  var e = pDynTrap(3, 4);           // 3+4+5 = 12
+  var f = 0;
+  for (var i = 0; i < 4; i++) {
+    var cur = (i % 2 === 0) ? ord : rx;
+    f += cur.v;                     // 7 + 33 + 7 + 33 = 80
+  }
+  var te = 0;
+  try { pNotCallable(1); } catch (err) { if (err instanceof TypeError) te = 1; }
+  assertEq("pNotCallable", te, 1);
+  return a + b + c + d + e + f;     // 54+84+12+106+12+80 = 348
+}
+runProxyCalls()"""
+            let e1 = Engine.compilePageScript jit setupJs
+            let r1 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-b71-proxy-1" e1
+            expectNumber "b71 proxy warmup" 348 r1
+            expect "async compiler thread timed out (b71 proxy)" (B4.waitForIdlePageTierCompilerForTesting 5000)
+            B4.drainCompletedPageTiers ()
+            let e2 = Engine.compilePageScript jit ("runProxyCalls()" + spine)
+            let r2 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-b71-proxy-2" e2
+            let t2 = captureTierTrace ()
+            expect "b71 proxy expected tier entry" (t2.Contains("[tier-enter] call FuncId=", StringComparison.Ordinal))
+            expectNumber "b71 proxy post-drain" (348 - depth) r2
+            let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+            expect (sprintf "b71 proxy gcVerify expected 0, got slot=%d val=%d" verifySlot verifyVal) (verifySlot = 0L && verifyVal = 0L))
+    finally
+        Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
+let private tier2PolyAndInheritedIcGet depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let spine = String.replicate depth "-1"
+    let oldPoison = Js.Runtime.Builtins.setGcPoison true
+    try
+        let asyncOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"
+              "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+        environment asyncOpts (fun () ->
+            let setupJs = """
+function assertEq(label, got, exp) {
+  if (got !== exp) throw new Error(label + ": expected " + exp + ", got " + got);
+}
+// 4 distinct shapes with `val` at different slot offsets, plus an own-getter shape
+var s1 = { val: 10 };
+var s2 = { pad1: 1, val: 20 };
+var s3 = { pad1: 1, pad2: 2, val: 30 };
+var s4 = { get val() { return this.secret; }, secret: 40 };
+
+function readPoly4(arr) {
+  var sum = 0;
+  for (var i = 0; i < arr.length; i++) {
+    sum += arr[i].val;
+  }
+  return sum;
+}
+
+var grandProto = { shared: 100, get computed() { return this.tag * 2; } };
+var protoA = Object.create(grandProto);
+protoA.tag = 5;
+var protoB = Object.create(grandProto);
+protoB.shared = 200;
+
+var inst1 = Object.create(protoA);
+inst1.tag = 7;
+var inst2 = Object.create(protoB);
+inst2.tag = 9;
+
+function readProtoChain(x) {
+  var s = 0;
+  for (var i = 0; i < 3; i++) {
+    s += x.shared + x.computed + (x.missing === undefined ? 1 : 1000);
+  }
+  return s;
+}
+
+function runIcSuite() {
+  var poly = [s1, s2, s3, s4];
+  var pSum = 0;
+  for (var i = 0; i < 4; i++) {
+    pSum += readPoly4(poly); // 100 * 4 = 400
+  }
+  var c1 = readProtoChain(inst1); // 3 * (100 + 14 + 1) = 345
+  var c2 = readProtoChain(inst2); // 3 * (200 + 18 + 1) = 657
+  return pSum + c1 + c2;          // 400 + 345 + 657 = 1402
+}
+runIcSuite()"""
+            let e1 = Engine.compilePageScript jit setupJs
+            let r1 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-b71-polyic-1" e1
+            expectNumber "b71 poly/proto IC warmup" 1402 r1
+            expect "async compiler thread timed out (b71 polyic)" (B4.waitForIdlePageTierCompilerForTesting 5000)
+            B4.drainCompletedPageTiers ()
+
+            // Run under Tier-2, then mutate prototype chain and verify immediate invalidation!
+            let runTieredJs =
+                ("""
+var pre = runIcSuite();
+assertEq("pre mutation", pre, 1402);
+// 1. Mutate grandProto.shared
+grandProto.shared = 110;
+var afterGrand = readProtoChain(inst1); // 3 * (110 + 14 + 1) = 375
+assertEq("afterGrand", afterGrand, 375);
+// 2. Shadow `shared` on intermediate protoA (previously only on grandProto)
+protoA.shared = 300;
+var afterShadow = readProtoChain(inst1); // 3 * (300 + 14 + 1) = 945
+assertEq("afterShadow", afterShadow, 945);
+// 3. Delete `shared` from protoA -> falls back to grandProto (110)
+delete protoA.shared;
+var afterDelete = readProtoChain(inst1); // 3 * (110 + 14 + 1) = 375
+assertEq("afterDelete", afterDelete, 375);
+// 4. Add previously missing property on grandProto
+grandProto.missing = 5;
+var afterMissing = readProtoChain(inst1); // 3 * (110 + 14 + 1000) = 3372
+assertEq("afterMissing", afterMissing, 3372);
+// Restore for clean return check
+delete grandProto.missing;
+grandProto.shared = 100;
+// 5. setPrototypeOf on inst1
+var altProto = { shared: 50, computed: 25 };
+Object.setPrototypeOf(inst1, altProto);
+var afterSetProto = readProtoChain(inst1); // 3 * (50 + 25 + 1) = 228
+assertEq("afterSetProto", afterSetProto, 228);
+Object.setPrototypeOf(inst1, protoA);
+afterSetProto""" + spine)
+            let e2 = Engine.compilePageScript jit runTieredJs
+            let r2 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-b71-polyic-2" e2
+            let t2 = captureTierTrace ()
+            expect "b71 poly/proto IC expected tier entry" (t2.Contains("[tier-enter] call FuncId=", StringComparison.Ordinal))
+            expectNumber "b71 poly/proto IC post-drain" (228 - depth) r2
+            let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+            expect (sprintf "b71 poly/proto IC gcVerify expected 0, got slot=%d val=%d" verifySlot verifyVal) (verifySlot = 0L && verifyVal = 0L))
+    finally
+        Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
+let private tier2SpeedBench (_depth: int) =
+    let jit = Js.Program.ensureJitInitialized()
+    let benchJs = """
+function ProtoBase() {}
+ProtoBase.prototype.bias = 3;
+function ShapeA(x) { this.x = x; }
+ShapeA.prototype = Object.create(ProtoBase.prototype);
+function ShapeB(x) { this.pad = 1; this.x = x; }
+ShapeB.prototype = Object.create(ProtoBase.prototype);
+function ShapeC(x) { this.p1 = 1; this.p2 = 2; this.x = x; }
+ShapeC.prototype = Object.create(ProtoBase.prototype);
+function step(a, b) { return a + b; }
+function hotBench() {
+  var objs = [new ShapeA(1), new ShapeB(2), new ShapeC(3)];
+  var acc = 0;
+  for (var i = 0; i < 60000; i++) {
+    var o = objs[i % 3];
+    acc = (acc + step(o.x, o.bias)) | 0;
+  }
+  return acc;
+}
+hotBench()"""
+    let measure label opts =
+        try
+            environment opts (fun () ->
+                let entry = Engine.compilePageScript jit benchJs
+                let sw = System.Diagnostics.Stopwatch.StartNew()
+                let res = Engine.runWithHeapNamedWithoutCheckpoint label entry
+                if opts |> List.exists (fun (k, v) -> k = "JS_HOT_TIER" && v = "1") then
+                    B4.waitForIdlePageTierCompilerForTesting 5000 |> ignore
+                    B4.drainCompletedPageTiers ()
+                    let entry2 = Engine.compilePageScript jit "hotBench()"
+                    sw.Restart()
+                    let res2 = Engine.runWithHeapNamedWithoutCheckpoint (label + "-hot") entry2
+                    sw.Stop()
+                    expectNumber (label + " result") 300000 res2
+                    sw.Elapsed.TotalMilliseconds
+                else
+                    sw.Stop()
+                    expectNumber (label + " result") 300000 res
+                    sw.Elapsed.TotalMilliseconds)
+        finally
+            Js.Program.resetForNavigation()
+    let b4Ms = measure "b71-bench-b4" [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","0"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+    let t2Ms = measure "b71-bench-t2" [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"; "JS_HOT_CALL","100"; "JS_HOT_BACKEDGE","100"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+    printfn "[b71-bench] BaselineV4=%.2fms Tier2-Async=%.2fms (speedup=%.2fx)" b4Ms t2Ms (if t2Ms > 0.0 then b4Ms / t2Ms else 1.0)
+
 let cases : (string * (int -> unit)) list =
     [ "gc-pushcatch-handler-phi", gcPushCatchHandlerPhiCase
       "js-idb-proxy-rest-spread", idbProxyRestAndSpreadTier
+      "js-b71-tier2-fast-calls", tier2FastCallsAndExceptions
+      "js-b71-tier2-proxy-apply", tier2ProxyApplyAndReceiver
+      "js-b71-tier2-poly-ic", tier2PolyAndInheritedIcGet
+      "js-b71-tier2-speed-bench", tier2SpeedBench
       "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
       "js-tier-enter-backedge",promoted true; "js-tier-eobject-operands",objectTierOperands

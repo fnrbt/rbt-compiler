@@ -545,8 +545,8 @@ let private withOperand (_ctx: LowerCtx) value next =
         let saved = fresh "operand"
         HL.Let([saved], value, next (HL.Var saved))
 
-let private arrayOfOperands ctx items =
-    if not ctx.FromBaseline then HL.JsNewArray items else
+let private bindOperands ctx items build =
+    if not ctx.FromBaseline then build items else
     let mutable bindings = []
     let operands =
         items |> List.map (function
@@ -555,8 +555,24 @@ let private arrayOfOperands ctx items =
                 let saved = fresh "operand"
                 bindings <- (saved, value) :: bindings
                 HL.Var saved)
-    (HL.JsNewArray operands, bindings)
+    (build operands, bindings)
     ||> List.fold (fun body (saved, value) -> HL.Let([saved], value, body))
+
+let private arrayOfOperands ctx items =
+    bindOperands ctx items HL.JsNewArray
+
+let private emitCallWithArgs ctx calleeId thisId argExprs =
+    let argCount = List.length argExprs
+    if argCount <= 4 then
+        let callBuiltin = sprintf "fn_call%d" argCount
+        bindOperands ctx argExprs (fun operands ->
+            builtin callBuiltin (HL.Var calleeId :: HL.Var thisId :: operands))
+    else
+        let argsId = fresh "callArgs"
+        HL.Let(
+            [argsId],
+            arrayOfOperands ctx argExprs,
+            builtin "fn_apply" [HL.Var calleeId; HL.Var thisId; HL.Var argsId])
 
 /// Every name mentioned (read, assigned, declared) anywhere in `stmts`, nested
 /// function bodies included. Total over the JsIR: there is no wildcard arm, so a new
@@ -934,7 +950,6 @@ and private lowerCall ctx target thisArg args kind = lower {
         // property is read from that receiver, then the arguments.
         let thisId = fresh "thisArg"
         let calleeId = fresh "callee"
-        let argsId = fresh "callArgs"
         let! calleeExpr =
             match key with
             | Named name -> lower.Return(HL.JsPropGet(HL.Var thisId, name))
@@ -948,10 +963,7 @@ and private lowerCall ctx target thisArg args kind = lower {
             HL.Let(
                 [calleeId],
                 calleeExpr,
-                HL.Let(
-                    [argsId],
-                    arrayOfOperands ctx argExprs,
-                    builtin "fn_apply" [HL.Var calleeId; HL.Var thisId; HL.Var argsId])))
+                emitCallWithArgs ctx calleeId thisId argExprs))
     | _ ->
         let calleeId = fresh "callee"
         let thisId = fresh "thisArg"
@@ -972,23 +984,16 @@ and private lowerCall ctx target thisArg args kind = lower {
                 | _ -> lower.Return(HL.Lit HL.LUndefined)
             | _, Some thisExpr -> lowerExpr ctx thisExpr
             | _ -> lower.Return callThisArg
-        // Calls go through the runtime's generic fn_apply:
-        // it dispatches BOTH compiled closures and native builtin methods with
-        // the correct this/args separation. A direct HL.JsCall(callee, this::args)
-        // is only honored by compiled JS closures — native method adapters read
-        // user args from the arg window and would see `this` as arg0 (observed:
-        // Object.assign treating `Object` itself as the copy target).
-        let argsId = fresh "callArgs"
+        // Dispatch 0..4-arg calls through zero-alloc fn_call0..fn_call4 (and 5+ args
+        // through fn_apply) so both compiled closures and native method adapters see
+        // the exact `this` / user-argument separation.
         return HL.Let(
             [calleeId],
             calleeExpr,
             HL.Let(
                 [thisId],
                 thisExpr,
-                HL.Let(
-                    [argsId],
-                    arrayOfOperands ctx argExprs,
-                    builtin "fn_apply" [HL.Var calleeId; HL.Var thisId; HL.Var argsId])))
+                emitCallWithArgs ctx calleeId thisId argExprs))
 }
 
 and private lowerUnary ctx op inner = lower {
@@ -2044,6 +2049,7 @@ and private checkTierBody
     let mutable visitedNodes = 0
     let mutable hasLoop = false
     let mutable callCount = 0
+    let mutable slowOpCount = 0
     let fail reason =
         errorReason <- Some reason
         false
@@ -2062,7 +2068,12 @@ and private checkTierBody
         if requireProfitable then
             match node with
             | Walk.Statement(SLoop _) -> hasLoop <- true
+            | Walk.Expression(ECall(_, _, _, CallKind.Construct, _)) ->
+                callCount <- callCount + 1
+                slowOpCount <- slowOpCount + 1
             | Walk.Expression(ECall _) -> callCount <- callCount + 1
+            | Walk.Expression(EWrite _ | ERead(_, Computed _, _) | EObject _) ->
+                slowOpCount <- slowOpCount + 1
             | _ -> ()
         match node with
         | Walk.Key(Private _) -> fail "private property"
@@ -2144,8 +2155,8 @@ and private checkTierBody
             true) |> ignore
     match errorReason with
     | Some reason -> Error reason
-    | None when requireProfitable && not hasLoop && (visitedNodes < 24 || (callCount > 0 && callCount * 16 >= visitedNodes)) ->
-        Error (if visitedNodes < 24 then "trivial loop-free function" else "call-dominated loop-free function")
+    | None when requireProfitable && not hasLoop && (visitedNodes < 48 || ((callCount + slowOpCount) > 0 && (callCount + slowOpCount) * 12 >= visitedNodes)) ->
+        Error (if visitedNodes < 48 then "trivial loop-free function" else "call-dominated loop-free function")
     | None -> Ok readsReceiver
 
 let private validateTierFunctionCore (materializeChildren: bool) (maxNodes: int) (requireProfitable: bool) (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) =
