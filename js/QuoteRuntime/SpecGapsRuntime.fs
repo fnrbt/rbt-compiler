@@ -117,24 +117,40 @@ let specGapsQuotation : Expr<JsHeap.Value> =
 
         // ---- Symbol.prototype.description / [Symbol.toPrimitive] ----
 
+        and isSymbolValue (value: JsHeap.Value) =
+            JsHeap.kind value = JsHeap.ValueKind.other && JsHeap.isRegex value <> JsHeap.bool true
+
+        and thisSymbolValue (thisArg: JsHeap.Value) =
+            if isSymbolValue thisArg then
+                thisArg
+            else
+                let stored =
+                    if JsHeap.kind thisArg = JsHeap.ValueKind.object then
+                        JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.primitiveValue
+                    else
+                        JsHeap.undefined()
+                if isSymbolValue stored then
+                    stored
+                else
+                    JsHeap.throwValue (typeError (JsHeap.stringLiteral "Symbol.prototype method requires that 'this' be a Symbol"))
+
         /// The description is an own data property of the symbol; a symbol created
         /// without one has no such property and reads this getter: undefined.
         and symbolDescriptionGetter (thisArg: JsHeap.Value) =
+            let sym = thisSymbolValue thisArg
             // The well-known symbols that are immediates have no object to hold the property.
-            if thisArg = JsHeap.wellKnownSymbol 1L then JsHeap.stringLiteral "Symbol.iterator"
-            elif thisArg = JsHeap.wellKnownSymbol 2L then JsHeap.stringLiteral "Symbol.toPrimitive"
-            elif thisArg = JsHeap.wellKnownSymbol 3L then JsHeap.stringLiteral "Symbol.toStringTag"
-            elif thisArg = JsHeap.wellKnownSymbol 4L then JsHeap.stringLiteral "Symbol.hasInstance"
-            elif thisArg = JsHeap.wellKnownSymbol 0L then JsHeap.stringLiteral "Symbol.matchAll"
-            elif usable thisArg then
-                let descriptor = JsHeap.getOwnPropertyDescriptor thisArg (JsHeap.stringLiteral "description")
+            if sym = JsHeap.wellKnownSymbol 1L then JsHeap.stringLiteral "Symbol.iterator"
+            elif sym = JsHeap.wellKnownSymbol 2L then JsHeap.stringLiteral "Symbol.toPrimitive"
+            elif sym = JsHeap.wellKnownSymbol 3L then JsHeap.stringLiteral "Symbol.toStringTag"
+            elif sym = JsHeap.wellKnownSymbol 4L then JsHeap.stringLiteral "Symbol.hasInstance"
+            elif sym = JsHeap.wellKnownSymbol 0L then JsHeap.stringLiteral "Symbol.matchAll"
+            else
+                let descriptor = JsHeap.getOwnPropertyDescriptor sym (JsHeap.stringLiteral "description")
                 if isObjectLike descriptor then JsHeap.get descriptor (JsHeap.nameLiteral "value")
                 else JsHeap.undefined()
-            else
-                JsHeap.undefined()
 
         and symbolToPrimitive (thisArg: JsHeap.Value) (_hint: JsHeap.Value) =
-            thisArg
+            thisSymbolValue thisArg
 
         and speciesGetter (thisArg: JsHeap.Value) =
             thisArg

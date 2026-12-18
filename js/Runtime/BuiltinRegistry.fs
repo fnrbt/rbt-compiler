@@ -5695,9 +5695,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                             if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
                                             elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
                                             elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
-                                            ppos <- ppos + 3L
-                                            if h1 >= 0L && h2 >= 0L then atomVal <- h1 * 16L + h2
-                                            else atomVal <- ec
+                                            if h1 >= 0L && h2 >= 0L then
+                                                ppos <- ppos + 3L
+                                                atomVal <- h1 * 16L + h2
+                                            else
+                                                ppos <- ppos + 1L
+                                                atomVal <- ec
                                         elif ec = 117L && ppos + 4L < patLen then  // \uNNNN
                                             let c1 = Str.get patStr (ppos + 1L)
                                             let c2 = Str.get patStr (ppos + 2L)
@@ -5719,11 +5722,35 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                             if c4 >= 48L && c4 <= 57L then h4 <- c4 - 48L
                                             elif c4 >= 65L && c4 <= 70L then h4 <- c4 - 55L
                                             elif c4 >= 97L && c4 <= 102L then h4 <- c4 - 87L
-                                            ppos <- ppos + 5L
                                             if h1 >= 0L && h2 >= 0L && h3 >= 0L && h4 >= 0L then
+                                                ppos <- ppos + 5L
                                                 atomVal <- h1 * 4096L + h2 * 256L + h3 * 16L + h4
-                                            else atomVal <- ec
+                                            else
+                                                ppos <- ppos + 1L
+                                                atomVal <- ec
+                                        elif (flagBits &&& 96L) = 0L && ec >= 48L && ec <= 55L then  // Annex B octal escape \0..\377
+                                            let mutable octVal = ec - 48L
+                                            ppos <- ppos + 1L
+                                            if ppos < patLen then
+                                                let d2 = Str.get patStr ppos
+                                                if d2 >= 48L && d2 <= 55L then
+                                                    octVal <- octVal * 8L + (d2 - 48L)
+                                                    ppos <- ppos + 1L
+                                                    if ec <= 51L && ppos < patLen then
+                                                        let d3 = Str.get patStr ppos
+                                                        if d3 >= 48L && d3 <= 55L then
+                                                            octVal <- octVal * 8L + (d3 - 48L)
+                                                            ppos <- ppos + 1L
+                                            atomVal <- octVal
                                         elif ec = 48L then ppos <- ppos + 1L; atomVal <- 0L    // \0
+                                        elif ec = 99L && ppos + 1L < patLen then  // \cX control escape
+                                            let ccCtrl = Str.get patStr (ppos + 1L)
+                                            if (ccCtrl >= 65L && ccCtrl <= 90L) || (ccCtrl >= 97L && ccCtrl <= 122L) then
+                                                ppos <- ppos + 2L
+                                                atomVal <- ccCtrl &&& 31L
+                                            else
+                                                ppos <- ppos + 1L
+                                                atomVal <- ec
                                         elif ec = 98L then ppos <- ppos + 1L; atomVal <- 8L    // \b
                                         elif ec = 102L then ppos <- ppos + 1L; atomVal <- 12L  // \f
                                         elif ec = 110L then ppos <- ppos + 1L; atomVal <- 10L  // \n
@@ -5885,9 +5912,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                                     if c2 >= 48L && c2 <= 57L then h2 <- c2 - 48L
                                                     elif c2 >= 65L && c2 <= 70L then h2 <- c2 - 55L
                                                     elif c2 >= 97L && c2 <= 102L then h2 <- c2 - 87L
-                                                    ppos <- ppos + 3L
-                                                    if h1 >= 0L && h2 >= 0L then hiVal <- h1 * 16L + h2
-                                                    else hiVal <- ec2
+                                                    if h1 >= 0L && h2 >= 0L then
+                                                        ppos <- ppos + 3L
+                                                        hiVal <- h1 * 16L + h2
+                                                    else
+                                                        ppos <- ppos + 1L
+                                                        hiVal <- ec2
                                                 elif ec2 = 117L && ppos + 4L < patLen then  // \uNNNN
                                                     let c1 = Str.get patStr (ppos + 1L)
                                                     let c2 = Str.get patStr (ppos + 2L)
@@ -5909,11 +5939,35 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                                     if c4 >= 48L && c4 <= 57L then h4 <- c4 - 48L
                                                     elif c4 >= 65L && c4 <= 70L then h4 <- c4 - 55L
                                                     elif c4 >= 97L && c4 <= 102L then h4 <- c4 - 87L
-                                                    ppos <- ppos + 5L
                                                     if h1 >= 0L && h2 >= 0L && h3 >= 0L && h4 >= 0L then
+                                                        ppos <- ppos + 5L
                                                         hiVal <- h1 * 4096L + h2 * 256L + h3 * 16L + h4
-                                                    else hiVal <- ec2
+                                                    else
+                                                        ppos <- ppos + 1L
+                                                        hiVal <- ec2
+                                                elif (flagBits &&& 96L) = 0L && ec2 >= 48L && ec2 <= 55L then
+                                                    let mutable octVal = ec2 - 48L
+                                                    ppos <- ppos + 1L
+                                                    if ppos < patLen then
+                                                        let d2 = Str.get patStr ppos
+                                                        if d2 >= 48L && d2 <= 55L then
+                                                            octVal <- octVal * 8L + (d2 - 48L)
+                                                            ppos <- ppos + 1L
+                                                            if ec2 <= 51L && ppos < patLen then
+                                                                let d3 = Str.get patStr ppos
+                                                                if d3 >= 48L && d3 <= 55L then
+                                                                    octVal <- octVal * 8L + (d3 - 48L)
+                                                                    ppos <- ppos + 1L
+                                                    hiVal <- octVal
                                                 elif ec2 = 48L then ppos <- ppos + 1L; hiVal <- 0L
+                                                elif ec2 = 99L && ppos + 1L < patLen then
+                                                    let ccCtrl = Str.get patStr (ppos + 1L)
+                                                    if (ccCtrl >= 65L && ccCtrl <= 90L) || (ccCtrl >= 97L && ccCtrl <= 122L) then
+                                                        ppos <- ppos + 2L
+                                                        hiVal <- ccCtrl &&& 31L
+                                                    else
+                                                        ppos <- ppos + 1L
+                                                        hiVal <- ec2
                                                 elif ec2 = 98L then ppos <- ppos + 1L; hiVal <- 8L
                                                 elif ec2 = 102L then ppos <- ppos + 1L; hiVal <- 12L
                                                 elif ec2 = 110L then ppos <- ppos + 1L; hiVal <- 10L
