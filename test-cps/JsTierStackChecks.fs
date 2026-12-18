@@ -2456,8 +2456,131 @@ let private unblockedTierEntriesGcPoison depth =
         if not hadPoison then Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
         Js.Program.resetForNavigation()
 
+// Batch 70 Track 2
+let private gcPushCatchHandlerPhiCase depth =
+    TestCps.LowCodeGenGcBitmapTests.runPushCatchHandlerPhiCase depth
+
+let private idbProxyRestAndSpreadTier depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let spine = String.replicate depth "-1"
+    try
+        let opts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","1"
+              "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+        let jsSource = """
+(function() {
+  var IDBDatabase = function(name) { this.name = name; this.objectStoreNames = ["s0"]; };
+  var IDBTransaction = function(storeNames) { this.objectStoreNames = storeNames; };
+  IDBTransaction.prototype.objectStore = function(name) { return new IDBObjectStore(name); };
+  var IDBObjectStore = function(name) { this.storeName = name; };
+  IDBObjectStore.prototype.get = function(k) { return { result: k + 10, _isReq: true }; };
+  IDBDatabase.prototype.transaction = function(storeName, mode) { return new IDBTransaction([storeName]); };
+  var IDBIndex = function() {};
+  var IDBCursor = function() {};
+  IDBCursor.prototype.advance = function() {};
+  IDBCursor.prototype.continue = function() {};
+  IDBCursor.prototype.continuePrimaryKey = function() {};
+  var t, o, d, u;
+  var tV = (n, e) => e.some(e => n instanceof e);
+  var tU = new WeakMap();
+  var tW = new WeakMap();
+  var tQ = new WeakMap();
+  var t$ = {
+    get(n, e, rec) {
+      if (n instanceof IDBTransaction) {
+        if ("done" === e) return tU.get(n);
+        if ("store" === e) return rec.objectStoreNames[1] ? void 0 : rec.objectStore(rec.objectStoreNames[0]);
+      }
+      return tG(n[e]);
+    },
+    set: (n, e, v) => (n[e] = v, !0),
+    has: (n, e) => n instanceof IDBTransaction && ("done" === e || "store" === e) || e in n
+  };
+  function tG(n) {
+    if (n && n._isReq) return n.result;
+    if (n && ("object" === typeof n || "function" === typeof n) && tW.has(n)) return tW.get(n);
+    let e = function(n) {
+      if ("function" == typeof n)
+        return (o || (o = [IDBCursor.prototype.advance, IDBCursor.prototype.continue, IDBCursor.prototype.continuePrimaryKey])).includes(n)
+          ? function(...e) { return n.apply(tZ(this), e), tG(this.request); }
+          : function(...e) { return tG(n.apply(tZ(this), e)); };
+      return (tV(n, t || (t = [IDBDatabase, IDBObjectStore, IDBIndex, IDBCursor, IDBTransaction]))) ? new Proxy(n, t$) : n;
+    }(n);
+    if (e !== n && n && ("object" === typeof n || "function" === typeof n)) { tW.set(n, e); tQ.set(e, n); }
+    return e;
+  }
+  var tZ = n => tQ.get(n);
+  var t0 = function(n, e) { return void 0; };
+  var t4 = function(n, e) { return false; };
+  var t8 = function() {};
+  t$ = { ...d = t$, get: (n, e, rec) => t0(n, e) || d.get(n, e, rec), has: (n, e) => !!t0(n, e) || d.has(n, e) };
+  t$ = { ...u = t$, get: (n, e, rec) => t4(n, e) ? t8 : u.get(n, e, rec), has: (n, e) => t4(n, e) || u.has(n, e) };
+  var rawDb = new IDBDatabase("duet");
+  var db = tG(rawDb);
+  var sum = 0;
+  for (var i = 0; i < 6; i++) {
+    var st = db.transaction("duet-last-read", "readonly").store;
+    sum += st.get(i);
+  }
+  return sum;
+})()"""
+        let actual, syncTrace = runTieredPageScript "stack-js-idb-proxy-rest-spread" opts (jsSource + spine)
+        // i=0..5 => 10+11+12+13+14+15 = 75
+        expectNumber "idbProxyRestAndSpreadTier result" (75 - depth) actual
+        expect "idbProxyRestAndSpreadTier expected tier entry for proxy trap" (syncTrace.Contains("[tier-enter] call FuncId=", StringComparison.Ordinal))
+        Js.Program.resetForNavigation()
+
+        // Also cover async tiering, Proxy without get trap, dynamically assigned get trap,
+        // and pre-filter profitability gating at production CallThreshold (>= 100).
+        let asyncOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"
+              "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+        environment asyncOpts (fun () ->
+            let setupJs = """
+var __h = {};
+var __p1 = new Proxy({ a: 20 }, __h);
+var __p2 = new Proxy({ a: 5 }, { get(t, k, r) { return t[k] * 2; } });
+function __readA(x) { return x.a; }
+function __runProxyBatch() {
+  var total = __readA(__p1) + __readA(__p2);
+  __h.get = function(t, k, r) { return t[k] + 3; };
+  total += __readA(__p1) + __readA(__p2);
+  delete __h.get;
+  return total;
+}
+__runProxyBatch()"""
+            let e1 = Engine.compilePageScript jit setupJs
+            let r1 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-idb-proxy-async-1" e1
+            expectNumber "idbProxy async warmup result" 63 r1
+            expect "async compiler thread timed out" (B4.waitForIdlePageTierCompilerForTesting 5000)
+            B4.drainCompletedPageTiers ()
+            let e2 = Engine.compilePageScript jit ("__runProxyBatch()" + spine)
+            let r2 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-idb-proxy-async-2" e2
+            let t2 = captureTierTrace ()
+            expect "idbProxy async expected call tier entry" (t2.Contains("[tier-enter] call FuncId=", StringComparison.Ordinal))
+            expectNumber "idbProxy async post-drain result" (63 - depth) r2)
+        Js.Program.resetForNavigation()
+
+        let loopFreeTinyFn = fn 101 ["x"] [ SReturn(Some(ERead(EVar "x", Named "a", false))) ]
+        let callHeavyFn = fn 102 ["x"] [ SReturn(Some(ECall(ERead(EVar "x", Named "m", false), Some(EVar "x"), [], Method, false))) ]
+        let hotLoopFn = fn 103 ["n"] [
+            SVarDecl [{ Name = "s"; Kind = BindingKind.Var; Value = Some(num 0) }]
+            SLoop(1, IterationKind.While, None, Some(EBinary(Js.Lang.Ast.Lt, EVar "n", num 10)), None, [ SExpr(EAssign(EVar "s", EBinary(Js.Lang.Ast.Add, EVar "s", num 1))) ])
+            SReturn(Some(EVar "s"))
+        ]
+        expect "explicit small threshold keeps tiny loop-free function eligible" (Tier.isTierFunctionPreEligibleForThresholdWithEnvs 2500 25 Set.empty Map.empty Map.empty loopFreeTinyFn)
+        expect "production threshold skips trivial loop-free function" (not (Tier.isTierFunctionPreEligibleForThresholdWithEnvs 2500 1000 Set.empty Map.empty Map.empty loopFreeTinyFn))
+        expect "production threshold skips call-dominated loop-free function" (not (Tier.isTierFunctionPreEligibleForThresholdWithEnvs 2500 1000 Set.empty Map.empty Map.empty callHeavyFn))
+        expect "production threshold keeps loop-containing function eligible" (Tier.isTierFunctionPreEligibleForThresholdWithEnvs 2500 1000 Set.empty Map.empty Map.empty hotLoopFn)
+    finally
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
-    [ "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
+    [ "gc-pushcatch-handler-phi", gcPushCatchHandlerPhiCase
+      "js-idb-proxy-rest-spread", idbProxyRestAndSpreadTier
+      "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
       "js-tier-enter-backedge",promoted true; "js-tier-eobject-operands",objectTierOperands
       "js-tier-multi-navigation",multiNavigation; "js-baseline-suspend-finally",suspended

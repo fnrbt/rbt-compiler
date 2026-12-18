@@ -921,6 +921,7 @@ let private compileIRToCode optimizationContract (backend: IBackend) jsCallConve
 
 let private configureJsLowering jit =
     configureIndirectCallSafety jit
+    Js.IR.LowCodeGen.setProxyShapeId (int64 Js.Object.Shape.registry.ProxyShape.Id)
     LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
     LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
     LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
@@ -931,6 +932,7 @@ let private configureJsLowering jit =
     Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
 
 let private configureJsLoweringForPageTier (heapBase: int64) =
+    Js.IR.LowCodeGen.setProxyShapeId (int64 Js.Object.Shape.registry.ProxyShape.Id)
     LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
     LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
     LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
@@ -3326,7 +3328,7 @@ let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
                 | true, n when n > 0 -> n
                 | true, _ -> 0
                 | false, _ -> defaultValue
-        let defaultCall, defaultBackedge = if pageTieringOptIn () then 500, 2000 else 0, 0
+        let defaultCall, defaultBackedge = if pageTieringOptIn () then 1000, 2000 else 0, 0
         let calls, backedges = threshold "JS_HOT_CALL" defaultCall, threshold "JS_HOT_BACKEDGE" defaultBackedge
         if calls = 0 && backedges = 0 then None
         else

@@ -1026,6 +1026,11 @@ let mutable private fnApplyAddr : int64 = 0L
 let setFnApply (addr: int64) = fnApplyAddr <- addr
 let getFnApply () = fnApplyAddr
 
+/// Shape ID of Proxy objects (0 when not configured / pure F# worlds)
+let mutable private proxyShapeId : int64 = 0L
+let setProxyShapeId (shapeId: int64) = proxyShapeId <- shapeId
+let getProxyShapeId () = proxyShapeId
+
 /// to_primitive_string builtin address (for toString lookup in JsAdd slow path)
 let mutable private toPrimStrAddr : int64 = 0L
 let setToPrimStr (addr: int64) = toPrimStrAddr <- addr
@@ -1049,6 +1054,9 @@ module private IcLayout =
     let objShape = 4           // the object's shape id (after the header)
     let objSlots = 8           // the object's slots-block reference
     let slotFromEnd = -4       // the slot sits 4 bytes below slots + slotOffset
+    let nameStrOffset = 72     // Context.ICDataNameStrOffset
+    let nameMagicOffset = 76   // Context.ICDataNameMagicOffset
+    let nameMagicValue = 0x344E4943
 
 /// Load 32-bit shape ID from [rax+4]: mov ecx, [rax+4] (after uniform header)
 let icLoadShapeRax () = Mc.ld32 Reg.R1 Reg.R0 IcLayout.objShape
@@ -2012,6 +2020,7 @@ let resetProcessLocalJitStateForTesting () =
     icSlowPathAddr <- 0L
     typeErrorThrowAddr <- 0L
     fnApplyAddr <- 0L
+    proxyShapeId <- 0L
     toPrimStrAddr <- 0L
     toPrimNumAddr <- 0L
     runtimeContextAddress <- 0L
@@ -7747,54 +7756,40 @@ let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRoo
     let regsToSave = allocatableRegs
     let saveInstrs = [ Instr(Mc.push regsToSave) ]
     let restoreInstrs = [ Instr(Mc.pop regsToSave) ]
-    // ic_slow_get(obj, propHash, icData): stack words from [SP] up.
+    let baselineNamedGetAddr =
+        if BuiltinRegistry.isRegistered builtins "baseline_named_get" then BuiltinRegistry.getAddress builtins "baseline_named_get" else 0L
+    let useProxyFastBypass = proxyShapeId <> 0L && baselineNamedGetAddr <> 0L
+    // ic_slow_get(obj, propHash, icData) / baseline_named_get(obj, nameStr): stack words from [SP] up.
     let reserve = outgoingWordsBytes (Js.Asm.Abi.pushSize regsToSave.Length) 3
-    let safeICGet =
-        seqList (
-            saveInstrs @
-            [ loadContextField Reg.R1 Context.AllocPtr
-              raiseAllocPtrToR1 ()
-              (Context.syncAllocPtr ())
-              reserveOutgoing reserve
-              loadAtom ctx obj
-              storeOutgoingWord 0 Reg.R0
-              Instr(Mc.movImmFixed Reg.R0 (uint64 propHash))
-              storeOutgoingWord 1 Reg.R0
-              Instr(Mc.movImmFixed Reg.R0 (uint64 icDataAddr))
-              storeOutgoingWord 2 Reg.R0
-              if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
-              else Instr(Mc.movImmFixed Reg.R0 3UL)
-              releaseOutgoing reserve
-              (Context.reloadAllocPtr ()) ])
     LabelBlock [
-        (lbl "fast", seqList [
+        yield (lbl "fast", seqList [
             loadAtom ctx obj
             Br(Cond.CZero Reg.R0, lbl "slow", lbl "f_tag")
         ])
-        (lbl "f_tag", seqList [
+        yield (lbl "f_tag", seqList [
             Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
             Br(Cond.CNotZero Reg.R2, lbl "slow", lbl "f_htag")
         ])
-        (lbl "f_htag", seqList [
+        yield (lbl "f_htag", seqList [
             Instr(Mc.add Reg.R0 heapBaseReg)
             Instr(Mc.ld8 Reg.R2 Reg.R0 0)
             Br(Cond.CNotEqualImm32(Reg.R2, 2), lbl "slow", lbl "f_ic")
         ])
-        (lbl "f_ic", seqList [
+        yield (lbl "f_ic", seqList [
             Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
             Instr(Mc.ld32 Reg.R2 Reg.R1 IcLayout.state)
             Br(Cond.CZero Reg.R2, lbl "slow", lbl "f_proto")
         ])
-        (lbl "f_proto", seqList [
+        yield (lbl "f_proto", seqList [
             Instr(Mc.ld32 Reg.R2 Reg.R1 IcLayout.protoValidity)
             Br(Cond.CNotZero Reg.R2, lbl "slow", lbl "f_shape")
         ])
-        (lbl "f_shape", seqList [
+        yield (lbl "f_shape", seqList [
             Instr(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
             Instr(Mc.ld64 Reg.R1 Reg.R1 IcLayout.shape)
             Br(Cond.CNotEqual(Reg.R2, Reg.R1), lbl "slow", lbl "f_read")
         ])
-        (lbl "f_read", seqList [
+        yield (lbl "f_read", seqList [
             Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
             Instr(Mc.ld32 Reg.R1 Reg.R1 IcLayout.slotOffset)
             Instr(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objSlots)
@@ -7803,34 +7798,87 @@ let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRoo
             Instr(Mc.ld32 Reg.R0 Reg.R0 IcLayout.slotFromEnd)
             Br(Cond.CEqualImm32(Reg.R0, 7), lbl "slow", lbl "f_hit")
         ])
-        (lbl "f_hit", seqList [
+        yield (lbl "f_hit", seqList [
             storeTo ctx loc
             Goto (lbl "done")
         ])
-        (lbl "slow", seqList [
-            enterICGetRootFrame icRootFrame
-            safeICGet
+        yield (lbl "slow", seqList (
+            [ enterICGetRootFrame icRootFrame ] @
+            saveInstrs @
+            [ loadContextField Reg.R1 Context.AllocPtr
+              raiseAllocPtrToR1 ()
+              (Context.syncAllocPtr ())
+              reserveOutgoing reserve
+              loadAtom ctx obj
+              storeOutgoingWord 0 Reg.R0
+              Goto (if useProxyFastBypass then lbl "slow_proxy_chk" else lbl "slow_ic") ]))
+        if useProxyFastBypass then
+            yield (lbl "slow_proxy_chk", seqList [
+                Br(Cond.CZero Reg.R0, lbl "slow_ic", lbl "slow_proxy_tag")
+            ])
+            yield (lbl "slow_proxy_tag", seqList [
+                Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
+                Br(Cond.CNotZero Reg.R2, lbl "slow_ic", lbl "slow_proxy_loop")
+            ])
+            yield (lbl "slow_proxy_loop", seqList [
+                Instr(Mc.add Reg.R0 heapBaseReg)
+                Instr(Mc.ld8 Reg.R2 Reg.R0 0)
+                Br(Cond.CEqualImm32(Reg.R2, 7), lbl "slow_proxy_fwd", lbl "slow_proxy_htag")
+            ])
+            yield (lbl "slow_proxy_fwd", seqList [
+                Instr(Mc.ld32 Reg.R0 Reg.R0 4)
+                Br(Cond.CZero Reg.R0, lbl "slow_ic", lbl "slow_proxy_loop")
+            ])
+            yield (lbl "slow_proxy_htag", seqList [
+                Br(Cond.CNotEqualImm32(Reg.R2, 2), lbl "slow_ic", lbl "slow_proxy_shape")
+            ])
+            yield (lbl "slow_proxy_shape", seqList [
+                Instr(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                Br(Cond.CNotEqualImm32(Reg.R2, int proxyShapeId), lbl "slow_ic", lbl "slow_proxy_magic")
+            ])
+            yield (lbl "slow_proxy_magic", seqList [
+                Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
+                Instr(Mc.ld32 Reg.R2 Reg.R1 IcLayout.nameMagicOffset)
+                Br(Cond.CNotEqualImm32(Reg.R2, IcLayout.nameMagicValue), lbl "slow_ic", lbl "slow_proxy_call")
+            ])
+            yield (lbl "slow_proxy_call", seqList [
+                Instr(Mc.ld32 Reg.R2 Reg.R1 IcLayout.nameStrOffset)
+                storeOutgoingWord 1 Reg.R2
+                CallAddr baselineNamedGetAddr
+                releaseOutgoing reserve
+                (Context.reloadAllocPtr ())
+                Goto (lbl "plain")
+            ])
+        yield (lbl "slow_ic", seqList [
+            Instr(Mc.movImmFixed Reg.R0 (uint64 propHash))
+            storeOutgoingWord 1 Reg.R0
+            Instr(Mc.movImmFixed Reg.R0 (uint64 icDataAddr))
+            storeOutgoingWord 2 Reg.R0
+            if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
+            else Instr(Mc.movImmFixed Reg.R0 3UL)
+            releaseOutgoing reserve
+            (Context.reloadAllocPtr ())
             Goto (lbl "chk")
         ])
-        (lbl "chk", seqList [
+        yield (lbl "chk", seqList [
             Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
             Instr(Mc.subImm Reg.R2 (int 7))
             Br(Cond.CZero Reg.R2, lbl "accessor", lbl "plain")
         ])
-        (lbl "accessor", seqList [
+        yield (lbl "accessor", seqList [
             loadContextField Reg.R2 Context.ProxyTarget
             Br(Cond.CNotZero(Reg.R2), lbl "proxy", lbl "getter")
         ])
-        (lbl "proxy", seqList [ icAccessorCall builtins (Js.Asm.Abi.pushSize allocatableRegs.Length) true; Goto (lbl "tail") ])
-        (lbl "getter", seqList [ icAccessorCall builtins (Js.Asm.Abi.pushSize allocatableRegs.Length) false; Goto (lbl "tail") ])
-        (lbl "plain", seqList [ Instr(Mc.mov Reg.R1 Reg.R0); Goto (lbl "tail") ])
-        (lbl "tail", seqList (
+        yield (lbl "proxy", seqList [ icAccessorCall builtins (Js.Asm.Abi.pushSize allocatableRegs.Length) true; Goto (lbl "tail") ])
+        yield (lbl "getter", seqList [ icAccessorCall builtins (Js.Asm.Abi.pushSize allocatableRegs.Length) false; Goto (lbl "tail") ])
+        yield (lbl "plain", seqList [ Instr(Mc.mov Reg.R1 Reg.R0); Goto (lbl "tail") ])
+        yield (lbl "tail", seqList (
             restoreInstrs @
             [ Instr(Mc.mov Reg.R0 Reg.R1)
               storeTo ctx loc
               leaveICGetRootFrame icRootFrame loc
               Goto (lbl "done") ]))
-        (lbl "done", doneS)
+        yield (lbl "done", doneS)
     ]
 
 let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)

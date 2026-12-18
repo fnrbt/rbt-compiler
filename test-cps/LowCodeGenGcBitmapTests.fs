@@ -1039,6 +1039,104 @@ let private testUnescapedEnvParamDirectRegCallAbi () =
     printfn "  [gc-bitmap] %-34s ok on=%d off=%d saved=%d gc=%d"
         name bytesOn.Length bytesOff.Length (bytesOff.Length - bytesOn.Length) runDirect.GcDelta
 
+// Batch 70 Track 2: PushCatch exception handler with SSA Phi (from lexical Throw inside try)
+// must receive its entry SSA values via a parameterless trampoline and must never publish an
+// uninitialized stack slot in the PushCatch GC stack-map bitmap or read garbage on unwind.
+module HL = Js.IR.HighLang
+
+let private buildPushCatchHandlerPhiLowProgram (modeValue: int64) : Program =
+    let genVal name = Js.IR.Ident.genStated name ValueKind.Value
+    let genInt name = Js.IR.Ident.genStated name ValueKind.Int
+    let throwFn = genVal "throwHelper"
+    let mode = genInt "mode"
+    let disp = genVal "disp"
+    let deadVars = Array.init 14 (fun i -> genInt (sprintf "dead_%d" i))
+    let xorSum =
+        deadVars
+        |> Array.skip 1
+        |> Array.fold (fun acc v -> HL.Op(IXor W64, [acc; HL.Var v])) (HL.Var deadVars.[0])
+    let deadSum = genInt "deadSum"
+    // Keep 8 registers live across the Try so disp_phi must allocate from FreeStackSlots
+    // (reusing one of dead_0..dead_13's stale tag-0 slots under GcPolicy.generational).
+    let liveVars = Array.init 8 (fun i -> genInt (sprintf "live_%d" i))
+    let liveSum =
+        liveVars
+        |> Array.skip 1
+        |> Array.fold (fun acc v -> HL.Op(IAdd W64, [acc; HL.Var v])) (HL.Var liveVars.[0])
+    let tryRes = genVal "tryRes"
+    let tryExpr =
+        HL.Let(
+            [disp],
+            HL.Const 0L,
+            HL.Let(
+                [tryRes],
+                HL.Try(
+                    HL.IfRawBool(
+                        HL.Op(ICmp(W64, Eq), [HL.Var mode; HL.Const 1L]),
+                        HL.Seq(
+                            HL.Set(disp, HL.JsNewArray [HL.Const (smi 7L)]),
+                            HL.Throw(0, [HL.Const (smi 1L)])),
+                        HL.IfRawBool(
+                            HL.Op(ICmp(W64, Eq), [HL.Var mode; HL.Const 2L]),
+                            HL.Seq(HL.PlainClosureCall(HL.Var throwFn, []), HL.Const (smi 11L)),
+                            HL.Let(
+                                [genVal "tmpArr"],
+                                HL.JsNewArray [HL.Const (smi 9L)],
+                                HL.Const (smi 100L)))),
+                    [],
+                    Some(
+                        HL.IfRawBool(
+                            HL.Op(ICmp(W64, Eq), [HL.Var disp; HL.Const 0L]),
+                            HL.Const (smi 42L),
+                            HL.Const (smi 99L)))),
+                HL.Op(IAdd W64, [HL.Var tryRes; HL.Op(IAnd W64, [liveSum; HL.Const 0L])])))
+    let withLiveAcrossTry body =
+        List.foldBack
+            (fun i rest -> HL.Let([liveVars.[i]], HL.Const (int64 (i + 1)), rest))
+            [ 0 .. liveVars.Length - 1 ]
+            body
+    let withDeadPrefix body =
+        let guarded =
+            HL.Let(
+                [deadSum],
+                xorSum,
+                HL.IfRawBool(
+                    HL.Op(ICmp(W64, Eq), [HL.Var deadSum; HL.Const -1L]),
+                    HL.Const (smi -1L),
+                    withLiveAcrossTry body))
+        List.foldBack
+            (fun i rest -> HL.Let([deadVars.[i]], HL.Const (0x11ED0L + int64 (i * 8)), rest))
+            [ 0 .. deadVars.Length - 1 ]
+            guarded
+    let allocPtrExpr = HL.SemanticBuiltin(HL.semanticBuiltinRef Js.IR.SemanticDomains.RuntimeSemantics "AllocPtr", [])
+    let mainExpr =
+        HL.LetRec(
+            [throwFn, HL.Params.plain [], None, HL.Throw(0, [HL.Const (smi 2L)])],
+            HL.Let(
+                [mode],
+                HL.Op(IAdd W64, [HL.Const modeValue; HL.Op(IAnd W64, [allocPtrExpr; HL.Const 1L])]),
+                withDeadPrefix tryExpr))
+    let linear = { HL.Module.Main = mainExpr } |> Js.IR.Pipeline.compile |> Js.IR.Linearity.linearizeProgram
+    let low = Js.IR.LowerToLowIR.lowerProgram linear true false
+    if modeValue = 0L then
+        { low with Main = setAllocEndToCurrent low.Main }
+    else
+        low
+
+let runPushCatchHandlerPhiCase (_: int) =
+    let name = "pushcatch-handler-phi-stackmap-and-unwind"
+    Js.IR.CompileTarget.GcPolicy.withPolicy Js.IR.CompileTarget.GcPolicy.generational (fun () ->
+        withEnv "JS_GC_LOCAL_RA" "1" (fun () ->
+            let runGcMode = runLowProgram (name + "-gc") (buildPushCatchHandlerPhiLowProgram 0L)
+            requireEq (name + "-gc") (smi 100L) runGcMode.Result
+            requireGc (name + "-gc") runGcMode
+            let runUnwindMode = runLowProgram (name + "-unwind") (buildPushCatchHandlerPhiLowProgram 2L)
+            requireEq (name + "-unwind") (smi 42L) runUnwindMode.Result
+            printfn "  [gc-bitmap] %-34s ok gc=%d maps=%d" name runGcMode.GcDelta runGcMode.Diag.MapsBuilt))
+
+let private testPushCatchHandlerPhiStackMapAndUnwind () =
+    runPushCatchHandlerPhiCase 1
+
 let runAll () =
     printfn ""
     printfn "=============================================="
@@ -1083,6 +1181,7 @@ let runAll () =
         testLegacyCopiedRootFrame ()
         testCoalescedHeapAllocations ()
         testUnescapedEnvParamDirectRegCallAbi ()
+        testPushCatchHandlerPhiStackMapAndUnwind ()
         printfn "  LOWIR GC BITMAP: ALL TESTS PASSED!"
         0
     with ex ->
