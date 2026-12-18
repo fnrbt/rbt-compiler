@@ -362,6 +362,692 @@ let private testFreshFSharpAggregateRepeatedVarSlotIsNotForwarded () =
         "linear CPS leaves a fresh F# aggregate alone when one variable slot is read twice"
         (countPrim ctorPrim optimized.Main = 1)
 
+let private runtimeCpsBuiltin name =
+    cpsBuiltin RuntimeSemantics name
+
+let private smiLit (n: int64) = (n <<< 3) ||| 1L
+
+let private runCpsJitWithGc label (program: CPS.CpsProgram) =
+    let optimized =
+        withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram program)
+    let low = Js.IR.LowerToLowIR.lowerProgram optimized true false
+    let jit = Js.Program.ensureJitInitialized ()
+    let func, _codeBytes = Js.Compile.Compile.compileLowProgramForTesting jit low
+    let beforeGc = Js.Runtime.Builtins.gcMinorCount ()
+    let result = Js.Compile.Compile.runWithHeapNamed ("cps-sroa-" + label) func
+    let afterGc = Js.Runtime.Builtins.gcMinorCount ()
+    optimized, low, result, afterGc - beforeGc
+
+let private forceNextGcCps (body: CPS.CpsExpr) : CPS.CpsExpr =
+    let ap = Js.IR.Ident.genStated "sroa_ap" ValueKind.RawAddr
+    let ctx = Js.IR.Ident.genStated "sroa_ctx" ValueKind.RawAddr
+    let endAddr = Js.IR.Ident.genStated "sroa_end" ValueKind.RawAddr
+    CPS.CpsLetPrim(
+        ap,
+        runtimeCpsBuiltin "AllocPtr",
+        [],
+        CPS.CpsLetPrim(
+            ctx,
+            runtimeCpsBuiltin "CtxPtr",
+            [],
+            CPS.CpsLetPrim(
+                endAddr,
+                CPS.CpsOp(IAdd W64),
+                [CPS.CpsVar ctx; CPS.CpsConst Js.Runtime.Context.ContextOffsets.AllocEnd],
+                CPS.CpsStore(W64, CPS.CpsVar endAddr, CPS.CpsVar ap, body))))
+
+let private testCrossBranchOptionSomeEliminated () =
+    let buildProg condVal =
+        let opt = Js.IR.Ident.genStated "opt" ValueKind.Ref
+        let tag = Js.IR.Ident.genStated "tag" ValueKind.Int
+        let isSome = Js.IR.Ident.genStated "isSome" ValueKind.Int
+        let isNone = Js.IR.Ident.genStated "isNone" ValueKind.Int
+        let payload = Js.IR.Ident.genStated "payload" ValueKind.Int
+        let x = Js.IR.Ident.genStated "x" ValueKind.Int
+        let res = Js.IR.Ident.genStated "res" ValueKind.Int
+        { CPS.Functions = []
+          CPS.Main =
+            CPS.CpsLetVal(
+                x,
+                CPS.CpsConst (smiLit 35L),
+                CPS.CpsLetPrim(
+                    opt,
+                    fsharpCpsBuiltin "fsharp_union_new:__FSharpOption:Some:gc=0",
+                    [CPS.CpsConst (smiLit 1L); CPS.CpsVar x],
+                    CPS.CpsLetPrim(
+                        tag,
+                        fsharpCpsBuiltin "fsharp_private_union_tag",
+                        [CPS.CpsVar opt],
+                        CPS.CpsLetPrim(
+                            isSome,
+                            CPS.CpsOp(ICmp(W64, Eq)),
+                            [CPS.CpsVar tag; CPS.CpsConst (smiLit 1L)],
+                            CPS.CpsIfRawBool(
+                                CPS.CpsVar isSome,
+                                CPS.CpsIfTaggedBool(
+                                    CPS.CpsConst condVal,
+                                    CPS.CpsLetPrim(
+                                        payload,
+                                        fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                                        [CPS.CpsVar opt; CPS.CpsConst 1L],
+                                        CPS.CpsLetPrim(
+                                            res,
+                                            CPS.CpsOp(IAdd W64),
+                                            [CPS.CpsVar payload; CPS.CpsConst (7L <<< 3)],
+                                            CPS.CpsHalt(CPS.CpsVar res))),
+                                    CPS.CpsLetPrim(
+                                        isNone,
+                                        CPS.CpsOp(ICmp(W64, Eq)),
+                                        [CPS.CpsVar opt; CPS.CpsConst (smiLit 0L)],
+                                        CPS.CpsIfRawBool(
+                                            CPS.CpsVar isNone,
+                                            CPS.CpsHalt(CPS.CpsConst (smiLit 999L)),
+                                            CPS.CpsHalt(CPS.CpsConst (smiLit 12L))))),
+                                CPS.CpsHalt(CPS.CpsConst (smiLit -1L))))))) }
+    let opt1, _, r1, _ = runCpsJitWithGc "cross-branch-opt-true" (buildProg Tag.True)
+    let _, _, r2, _ = runCpsJitWithGc "cross-branch-opt-false" (buildProg Tag.False)
+    expect
+        "cross-branch SROA eliminates __FSharpOption across LIfRawBool/LIfTaggedBool branches"
+        (countPrim (LBuiltin "fsharp_union_new:__FSharpOption:Some:gc=0") opt1.Main = 0
+         && countPrim (LBuiltin "fsharp_private_union_tag") opt1.Main = 0
+         && countPrim (LBuiltin "fsharp_private_immutable_field_get_smi") opt1.Main = 0
+         && r1 = smiLit 42L
+         && r2 = smiLit 12L)
+
+let private testCrossBranchRecordAcrossBranchesAndLocalLetCont () =
+    let buildProg condVal =
+        let pt = Js.IR.Ident.genStated "pt" ValueKind.Ref
+        let x = Js.IR.Ident.genStated "x" ValueKind.Int
+        let y = Js.IR.Ident.genStated "y" ValueKind.Int
+        let k = Js.IR.Ident.gen "join_pt"
+        let p = Js.IR.Ident.genStated "p" ValueKind.Int
+        let fx = Js.IR.Ident.genStated "fx" ValueKind.Int
+        let fx2 = Js.IR.Ident.genStated "fx2" ValueKind.Int
+        let fy = Js.IR.Ident.genStated "fy" ValueKind.Int
+        let sum = Js.IR.Ident.genStated "sum" ValueKind.Int
+        { CPS.Functions = []
+          CPS.Main =
+            CPS.CpsLetVal(
+                x,
+                CPS.CpsConst 10L,
+                CPS.CpsLetVal(
+                    y,
+                    CPS.CpsConst 20L,
+                    CPS.CpsLetPrim(
+                        pt,
+                        fsharpCpsBuiltin "fsharp_record_new:Point:gc=0",
+                        [CPS.CpsVar x; CPS.CpsVar y],
+                        CPS.CpsLetCont(
+                            k,
+                            [p],
+                            CPS.OneShot,
+                            CPS.CpsLetPrim(
+                                fy,
+                                fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                                [CPS.CpsVar pt; CPS.CpsConst 1L],
+                                CPS.CpsLetPrim(
+                                    sum,
+                                    CPS.CpsOp(IAdd W64),
+                                    [CPS.CpsVar p; CPS.CpsVar fy],
+                                    CPS.CpsHalt(CPS.CpsVar sum))),
+                            CPS.CpsIfRawBool(
+                                CPS.CpsConst condVal,
+                                CPS.CpsLetPrim(
+                                    fx,
+                                    fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                                    [CPS.CpsVar pt; CPS.CpsConst 0L],
+                                    CPS.CpsAppCont(k, [CPS.CpsVar fx])),
+                                CPS.CpsLetPrim(
+                                    fx2,
+                                    fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                                    [CPS.CpsVar pt; CPS.CpsConst 0L],
+                                    CPS.CpsAppCont(k, [CPS.CpsVar fx2]))))))) }
+    let opt1, _, r1, _ = runCpsJitWithGc "cross-branch-rec-1" (buildProg 1L)
+    let _, _, r0, _ = runCpsJitWithGc "cross-branch-rec-0" (buildProg 0L)
+    expect
+        "cross-branch SROA eliminates record across LIfRawBool and local OneShot LLetCont"
+        (countPrim (LBuiltin "fsharp_record_new:Point:gc=0") opt1.Main = 0
+         && countPrim (LBuiltin "fsharp_private_immutable_field_get_smi") opt1.Main = 0
+         && r1 = 30L
+         && r0 = 30L)
+
+let private testCrossBranchShadowedSourceElemSnapshots () =
+    let x = Js.IR.Ident.make "x" 15
+    let y = Js.IR.Ident.make "y" 15
+    let tup = Js.IR.Ident.genStated "tup" ValueKind.Ref
+    let f0 = Js.IR.Ident.genStated "f0" ValueKind.Int
+    let f1 = Js.IR.Ident.genStated "f1" ValueKind.Int
+    let prog: CPS.CpsProgram =
+        { Functions = []
+          Main =
+            CPS.CpsLetVal(
+                x,
+                CPS.CpsConst 11L,
+                CPS.CpsLetVal(
+                    y,
+                    CPS.CpsConst 22L,
+                    CPS.CpsLetPrim(
+                        tup,
+                        fsharpCpsBuiltin "fsharp_tuple_new:gc=0",
+                        [CPS.CpsVar x; CPS.CpsVar y],
+                        CPS.CpsLetVal(
+                            x,
+                            CPS.CpsConst 999L,
+                            CPS.CpsIfRawBool(
+                                CPS.CpsConst 1L,
+                                CPS.CpsLetPrim(
+                                    f0,
+                                    fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                                    [CPS.CpsVar tup; CPS.CpsConst 0L],
+                                    CPS.CpsHalt(CPS.CpsVar f0)),
+                                CPS.CpsLetPrim(
+                                    f1,
+                                    fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                                    [CPS.CpsVar tup; CPS.CpsConst 1L],
+                                    CPS.CpsHalt(CPS.CpsVar f1))))))) }
+    let opt, _, res, _ = runCpsJitWithGc "cross-branch-snapshot" prog
+    expect
+        "cross-branch SROA snapshots shadowed source atoms before dropping constructor"
+        (countPrim (LBuiltin "fsharp_tuple_new:gc=0") opt.Main = 0
+         && res = 11L)
+
+let private testJoinContOptionSomeNoneScalarizedWithRawPayload () =
+    let buildProg condVal =
+        let k = Js.IR.Ident.gen "join_opt"
+        let opt = Js.IR.Ident.genStated "opt" ValueKind.Value
+        let isNone = Js.IR.Ident.genStated "isNone" ValueKind.Int
+        let payload = Js.IR.Ident.genStated "payload" ValueKind.Int
+        let res = Js.IR.Ident.genStated "res" ValueKind.Int
+        let x = Js.IR.Ident.genStated "x" ValueKind.Int
+        let someVar = Js.IR.Ident.genStated "someVar" ValueKind.Ref
+        { CPS.Functions = []
+          CPS.Main =
+            CPS.CpsLetCont(
+                k,
+                [opt],
+                CPS.OneShot,
+                CPS.CpsLetPrim(
+                    isNone,
+                    CPS.CpsOp(ICmp(W64, Eq)),
+                    [CPS.CpsVar opt; CPS.CpsConst (smiLit 0L)],
+                    CPS.CpsIfRawBool(
+                        CPS.CpsVar isNone,
+                        CPS.CpsHalt(CPS.CpsConst 0L),
+                        CPS.CpsLetPrim(
+                            payload,
+                            fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                            [CPS.CpsVar opt; CPS.CpsConst 1L],
+                            CPS.CpsLetPrim(
+                                res,
+                                CPS.CpsOp(IAdd W64),
+                                [CPS.CpsVar payload; CPS.CpsConst 10L],
+                                CPS.CpsHalt(CPS.CpsVar res))))),
+                CPS.CpsIfRawBool(
+                    CPS.CpsConst condVal,
+                    CPS.CpsLetVal(
+                        x,
+                        CPS.CpsConst 32L,
+                        CPS.CpsLetPrim(
+                            someVar,
+                            fsharpCpsBuiltin "fsharp_union_new:__FSharpOption:Some:gc=0",
+                            [CPS.CpsConst (smiLit 1L); CPS.CpsVar x],
+                            CPS.CpsAppCont(k, [CPS.CpsVar someVar]))),
+                    CPS.CpsAppCont(k, [CPS.CpsConst (smiLit 0L)]))) }
+    let opt1, _, r1, _ = runCpsJitWithGc "join-opt-some" (buildProg 1L)
+    let opt0, _, r0, _ = runCpsJitWithGc "join-opt-none" (buildProg 0L)
+    expect
+        "join-continuation scalarizes __FSharpOption Some/None across branches"
+        (countPrim (LBuiltin "fsharp_union_new:__FSharpOption:Some:gc=0") opt1.Main = 0
+         && countPrim (LBuiltin "fsharp_private_immutable_field_get_smi") opt1.Main = 0
+         && countPrim (LBuiltin "fsharp_union_new:__FSharpOption:Some:gc=0") opt0.Main = 0
+         && r1 = 42L
+         && r0 = 0L)
+
+let private testJoinContOptionSomeNoneScalarizedWithGcRootPayloadAcrossGc () =
+    let buildProg (condArg: int64) =
+        let helperFn = Js.IR.Ident.withKind ValueKind.Value (Js.IR.Ident.src "opt_join_gc_helper")
+        let condParam = Js.IR.Ident.genStated "condParam" ValueKind.Int
+        let k = Js.IR.Ident.gen "join_root_opt"
+        let opt = Js.IR.Ident.genStated "opt" ValueKind.Value
+        let tag = Js.IR.Ident.genStated "tag" ValueKind.Int
+        let isSome = Js.IR.Ident.genStated "isSome" ValueKind.Int
+        let boxRec = Js.IR.Ident.genStated "boxRec" ValueKind.Ref
+        let someVar = Js.IR.Ident.genStated "someVar" ValueKind.Ref
+        let gcBox = Js.IR.Ident.genStated "gcBox" ValueKind.Ref
+        let gcBoxVal = Js.IR.Ident.genStated "gcBoxVal" ValueKind.Value
+        let gcZero = Js.IR.Ident.genStated "gcZero" ValueKind.Int
+        let payload = Js.IR.Ident.genStated "payload" ValueKind.Value
+        let fieldVal = Js.IR.Ident.genStated "fieldVal" ValueKind.Int
+        let outSome = Js.IR.Ident.genStated "outSome" ValueKind.Int
+        let outNone = Js.IR.Ident.genStated "outNone" ValueKind.Int
+        let mainRet = Js.IR.Ident.genStated "mainRet" ValueKind.Value
+        let kCall = Js.IR.Ident.gen "k_main"
+        { CPS.Functions =
+            [ { Name = helperFn
+                Params = [condParam]
+                Conv = FunConv.plain
+                Body =
+                    CPS.CpsLetCont(
+                        k,
+                        [opt],
+                        CPS.OneShot,
+                        forceNextGcCps (
+                            CPS.CpsLetAllocBox(
+                                gcBox,
+                                CPS.CpsConst (smiLit 0L),
+                                CPS.CpsLetLoadBox(
+                                    gcBoxVal,
+                                    CPS.CpsVar gcBox,
+                                    CPS.CpsLetPrim(
+                                        gcZero,
+                                        CPS.CpsOp(ISub W64),
+                                        [CPS.CpsVar gcBoxVal; CPS.CpsConst (smiLit 0L)],
+                                        CPS.CpsLetPrim(
+                                            tag,
+                                            fsharpCpsBuiltin "fsharp_private_union_tag",
+                                            [CPS.CpsVar opt],
+                                            CPS.CpsLetPrim(
+                                                isSome,
+                                                CPS.CpsOp(ICmp(W64, Eq)),
+                                                [CPS.CpsVar tag; CPS.CpsConst (smiLit 1L)],
+                                                CPS.CpsIfRawBool(
+                                                    CPS.CpsVar isSome,
+                                                    CPS.CpsLetPrim(
+                                                        payload,
+                                                        fsharpCpsBuiltin "fsharp_private_immutable_field_get",
+                                                        [CPS.CpsVar opt; CPS.CpsConst 1L],
+                                                        CPS.CpsLetPrim(
+                                                            fieldVal,
+                                                            fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                                                            [CPS.CpsVar payload; CPS.CpsConst 0L],
+                                                            CPS.CpsLetPrim(
+                                                                outSome,
+                                                                CPS.CpsOp(IAdd W64),
+                                                                [CPS.CpsVar fieldVal; CPS.CpsVar gcZero],
+                                                                CPS.CpsHalt(CPS.CpsVar outSome)))),
+                                                    CPS.CpsLetPrim(
+                                                        outNone,
+                                                        CPS.CpsOp(IAdd W64),
+                                                        [CPS.CpsConst (smiLit 55L); CPS.CpsVar gcZero],
+                                                        CPS.CpsHalt(CPS.CpsVar outNone))))))))),
+                        CPS.CpsIfRawBool(
+                            CPS.CpsVar condParam,
+                            CPS.CpsLetPrim(
+                                boxRec,
+                                fsharpCpsBuiltin "fsharp_record_new:Box:gc=0",
+                                [CPS.CpsConst (smiLit 88L)],
+                                CPS.CpsLetPrim(
+                                    someVar,
+                                    fsharpCpsBuiltin "fsharp_union_new:__FSharpOption:Some:gc=2",
+                                    [CPS.CpsConst (smiLit 1L); CPS.CpsVar boxRec],
+                                    CPS.CpsAppCont(k, [CPS.CpsVar someVar]))),
+                            CPS.CpsAppCont(k, [CPS.CpsConst (smiLit 0L)]))) } ]
+          CPS.Main =
+            CPS.CpsLetCont(
+                kCall,
+                [mainRet],
+                CPS.OneShot,
+                CPS.CpsHalt(CPS.CpsVar mainRet),
+                CPS.CpsAppFun(helperFn, [CPS.CpsConst condArg], kCall)) }
+    let optSome, _, rSome, gcSome = runCpsJitWithGc "join-root-opt-some-gc" (buildProg 1L)
+    let optNone, _, rNone, gcNone = runCpsJitWithGc "join-root-opt-none-gc" (buildProg 0L)
+    let fnBodySome = optSome.Functions.Head.Body
+    let fnBodyNone = optNone.Functions.Head.Body
+    let ok =
+        countPrim (LBuiltin "fsharp_union_new:__FSharpOption:Some:gc=2") fnBodySome = 0
+        && countPrim (LBuiltin "fsharp_private_union_tag") fnBodySome = 0
+        && countPrim (LBuiltin "fsharp_private_immutable_field_get") fnBodySome = 0
+        && countPrim (LBuiltin "fsharp_union_new:__FSharpOption:Some:gc=2") fnBodyNone = 0
+        && gcSome > 0L
+        && gcNone > 0L
+        && rSome = smiLit 88L
+        && rNone = smiLit 55L
+    if not ok then
+        eprintfn
+            "  [diag-gc-root-opt] ctorsSome=%d tagSome=%d getSome=%d ctorsNone=%d gcSome=%d gcNone=%d rSome=0x%X rNone=0x%X"
+            (countPrim (LBuiltin "fsharp_union_new:__FSharpOption:Some:gc=2") fnBodySome)
+            (countPrim (LBuiltin "fsharp_private_union_tag") fnBodySome)
+            (countPrim (LBuiltin "fsharp_private_immutable_field_get") fnBodySome)
+            (countPrim (LBuiltin "fsharp_union_new:__FSharpOption:Some:gc=2") fnBodyNone)
+            gcSome
+            gcNone
+            rSome
+            rNone
+    expect
+        "join-continuation scalarizes GC-root __FSharpOption payload and survives GC safely"
+        ok
+
+let private testJoinContUnionTagAndPayloadScalarized () =
+    let buildProg condVal =
+        let k = Js.IR.Ident.gen "join_du"
+        let u = Js.IR.Ident.genStated "u" ValueKind.Ref
+        let tag = Js.IR.Ident.genStated "tag" ValueKind.Int
+        let isA = Js.IR.Ident.genStated "isA" ValueKind.Int
+        let f1 = Js.IR.Ident.genStated "f1" ValueKind.Int
+        let f1b = Js.IR.Ident.genStated "f1b" ValueKind.Int
+        let f2 = Js.IR.Ident.genStated "f2" ValueKind.Int
+        let sum = Js.IR.Ident.genStated "sum" ValueKind.Int
+        let uA = Js.IR.Ident.genStated "uA" ValueKind.Ref
+        let uB = Js.IR.Ident.genStated "uB" ValueKind.Ref
+        { CPS.Functions = []
+          CPS.Main =
+            CPS.CpsLetCont(
+                k,
+                [u],
+                CPS.OneShot,
+                CPS.CpsLetPrim(
+                    tag,
+                    fsharpCpsBuiltin "fsharp_private_union_tag",
+                    [CPS.CpsVar u],
+                    CPS.CpsLetPrim(
+                        isA,
+                        CPS.CpsOp(ICmp(W64, Eq)),
+                        [CPS.CpsVar tag; CPS.CpsConst (smiLit 0L)],
+                        CPS.CpsIfRawBool(
+                            CPS.CpsVar isA,
+                            CPS.CpsLetPrim(
+                                f1,
+                                fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                                [CPS.CpsVar u; CPS.CpsConst 1L],
+                                CPS.CpsHalt(CPS.CpsVar f1)),
+                            CPS.CpsLetPrim(
+                                f1b,
+                                fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                                [CPS.CpsVar u; CPS.CpsConst 1L],
+                                CPS.CpsLetPrim(
+                                    f2,
+                                    fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                                    [CPS.CpsVar u; CPS.CpsConst 2L],
+                                    CPS.CpsLetPrim(
+                                        sum,
+                                        CPS.CpsOp(IAdd W64),
+                                        [CPS.CpsVar f1b; CPS.CpsVar f2],
+                                        CPS.CpsHalt(CPS.CpsVar sum))))))),
+                CPS.CpsIfRawBool(
+                    CPS.CpsConst condVal,
+                    CPS.CpsLetPrim(
+                        uA,
+                        fsharpCpsBuiltin "fsharp_union_new:Test.DU:A:gc=0",
+                        [CPS.CpsConst (smiLit 0L); CPS.CpsConst 77L],
+                        CPS.CpsAppCont(k, [CPS.CpsVar uA])),
+                    CPS.CpsLetPrim(
+                        uB,
+                        fsharpCpsBuiltin "fsharp_union_new:Test.DU:B:gc=0",
+                        [CPS.CpsConst (smiLit 1L); CPS.CpsConst 15L; CPS.CpsConst 25L],
+                        CPS.CpsAppCont(k, [CPS.CpsVar uB])))) }
+    let optA, _, rA, _ = runCpsJitWithGc "join-du-a" (buildProg 1L)
+    let _, _, rB, _ = runCpsJitWithGc "join-du-b" (buildProg 0L)
+    expect
+        "join-continuation scalarizes multi-case DU (tag, payload...) with dummy for missing slot"
+        (countPrim (LBuiltin "fsharp_union_new:Test.DU:A:gc=0") optA.Main = 0
+         && countPrim (LBuiltin "fsharp_union_new:Test.DU:B:gc=0") optA.Main = 0
+         && countPrim (LBuiltin "fsharp_private_union_tag") optA.Main = 0
+         && countPrim (LBuiltin "fsharp_private_immutable_field_get_smi") optA.Main = 0
+         && rA = 77L
+         && rB = 40L)
+
+let private testJoinContRecordCopyUpdateScalarized () =
+    let buildProg condVal =
+        let k = Js.IR.Ident.gen "join_rec"
+        let b = Js.IR.Ident.genStated "b" ValueKind.Ref
+        let y = Js.IR.Ident.genStated "y" ValueKind.Int
+        let a = Js.IR.Ident.genStated "a" ValueKind.Ref
+        let ax = Js.IR.Ident.genStated "ax" ValueKind.Int
+        let ay = Js.IR.Ident.genStated "ay" ValueKind.Int
+        let sum = Js.IR.Ident.genStated "sum" ValueKind.Int
+        let b1 = Js.IR.Ident.genStated "b1" ValueKind.Ref
+        let b2 = Js.IR.Ident.genStated "b2" ValueKind.Ref
+        { CPS.Functions = []
+          CPS.Main =
+            CPS.CpsLetCont(
+                k,
+                [b],
+                CPS.OneShot,
+                CPS.CpsLetPrim(
+                    y,
+                    fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                    [CPS.CpsVar b; CPS.CpsConst 1L],
+                    CPS.CpsLetPrim(
+                        a,
+                        fsharpCpsBuiltin "fsharp_record_new:Pair:gc=0",
+                        [CPS.CpsConst 100L; CPS.CpsVar y],
+                        CPS.CpsLetPrim(
+                            ax,
+                            fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                            [CPS.CpsVar a; CPS.CpsConst 0L],
+                            CPS.CpsLetPrim(
+                                ay,
+                                fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                                [CPS.CpsVar a; CPS.CpsConst 1L],
+                                CPS.CpsLetPrim(
+                                    sum,
+                                    CPS.CpsOp(IAdd W64),
+                                    [CPS.CpsVar ax; CPS.CpsVar ay],
+                                    CPS.CpsHalt(CPS.CpsVar sum)))))),
+                CPS.CpsIfRawBool(
+                    CPS.CpsConst condVal,
+                    CPS.CpsLetPrim(
+                        b1,
+                        fsharpCpsBuiltin "fsharp_record_new:Pair:gc=0",
+                        [CPS.CpsConst 1L; CPS.CpsConst 23L],
+                        CPS.CpsAppCont(k, [CPS.CpsVar b1])),
+                    CPS.CpsLetPrim(
+                        b2,
+                        fsharpCpsBuiltin "fsharp_record_new:Pair:gc=0",
+                        [CPS.CpsConst 2L; CPS.CpsConst 41L],
+                        CPS.CpsAppCont(k, [CPS.CpsVar b2])))) }
+    let opt1, _, r1, _ = runCpsJitWithGc "join-rec-copy-1" (buildProg 1L)
+    let _, _, r2, _ = runCpsJitWithGc "join-rec-copy-2" (buildProg 0L)
+    expect
+        "join-continuation + SROA eliminates { a with ... } = b record copy allocations"
+        (countPrim (LBuiltin "fsharp_record_new:Pair:gc=0") opt1.Main = 0
+         && countPrim (LBuiltin "fsharp_private_immutable_field_get_smi") opt1.Main = 0
+         && r1 = 123L
+         && r2 = 141L)
+
+let private testNegativeSafetyEscapingAggregatesNotEliminated () =
+    let ctorName = "fsharp_record_new:Pair:gc=0"
+    let ctorPrim = LBuiltin ctorName
+
+    // 1. Returned aggregate
+    let retAgg = Js.IR.Ident.genStated "retAgg" ValueKind.Ref
+    let retProg: CPS.CpsProgram =
+        { Functions = []
+          Main =
+            CPS.CpsLetPrim(
+                retAgg,
+                fsharpCpsBuiltin ctorName,
+                [CPS.CpsConst 1L; CPS.CpsConst 2L],
+                CPS.CpsHalt(CPS.CpsVar retAgg)) }
+    let optRet = withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram retProg)
+
+    // 2. Stored into escaping heap aggregate / box
+    let innerAgg = Js.IR.Ident.genStated "innerAgg" ValueKind.Ref
+    let boxVar = Js.IR.Ident.genStated "boxVar" ValueKind.Ref
+    let storeProg: CPS.CpsProgram =
+        { Functions = []
+          Main =
+            CPS.CpsLetPrim(
+                innerAgg,
+                fsharpCpsBuiltin ctorName,
+                [CPS.CpsConst 1L; CPS.CpsConst 2L],
+                CPS.CpsLetAllocBox(
+                    boxVar,
+                    CPS.CpsVar innerAgg,
+                    CPS.CpsHalt(CPS.CpsVar boxVar))) }
+    let optStore = withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram storeProg)
+
+    // 3. Passed to call
+    let calleeFn = Js.IR.Ident.withKind ValueKind.Int (Js.IR.Ident.src "take_pair")
+    let calleeArg = Js.IR.Ident.genStated "arg" ValueKind.Ref
+    let callAgg = Js.IR.Ident.genStated "callAgg" ValueKind.Ref
+    let callRes = Js.IR.Ident.genStated "callRes" ValueKind.Int
+    let kCall = Js.IR.Ident.gen "k_call"
+    let callProg: CPS.CpsProgram =
+        { Functions =
+            [ { Name = calleeFn
+                Params = [calleeArg]
+                Conv = FunConv.plain
+                Body = CPS.CpsHalt(CPS.CpsConst 7L) } ]
+          Main =
+            CPS.CpsLetCont(
+                kCall,
+                [callRes],
+                CPS.OneShot,
+                CPS.CpsHalt(CPS.CpsVar callRes),
+                CPS.CpsLetPrim(
+                    callAgg,
+                    fsharpCpsBuiltin ctorName,
+                    [CPS.CpsConst 1L; CPS.CpsConst 2L],
+                    CPS.CpsAppFun(calleeFn, [CPS.CpsVar callAgg], kCall))) }
+    let optCall = withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram callProg)
+
+    // 4. Mutated before projection (both straight-line and before LAppCont)
+    let mutAgg = Js.IR.Ident.genStated "mutAgg" ValueKind.Ref
+    let mutDummy = Js.IR.Ident.genStated "mutDummy" ValueKind.Int
+    let mutRead = Js.IR.Ident.genStated "mutRead" ValueKind.Int
+    let mutProg: CPS.CpsProgram =
+        { Functions = []
+          Main =
+            CPS.CpsLetPrim(
+                mutAgg,
+                fsharpCpsBuiltin ctorName,
+                [CPS.CpsConst 10L; CPS.CpsConst 20L],
+                CPS.CpsLetPrim(
+                    mutDummy,
+                    fsharpCpsBuiltin "fsharp_private_field_set_smi_unchecked",
+                    [CPS.CpsVar mutAgg; CPS.CpsConst 0L; CPS.CpsConst 99L],
+                    CPS.CpsLetPrim(
+                        mutRead,
+                        fsharpCpsBuiltin "fsharp_private_field_get_smi_unchecked",
+                        [CPS.CpsVar mutAgg; CPS.CpsConst 0L],
+                        CPS.CpsHalt(CPS.CpsVar mutRead)))) }
+    let optMut, _, mutResult, _ = runCpsJitWithGc "neg-mutated" mutProg
+
+    // 5. Captured by an escaping continuation
+    let escAgg = Js.IR.Ident.genStated "escAgg" ValueKind.Ref
+    let escCont = Js.IR.Ident.gen "esc_k"
+    let escDummy = Js.IR.Ident.genStated "escP" ValueKind.Int
+    let escRead = Js.IR.Ident.genStated "escRead" ValueKind.Int
+    let escProg: CPS.CpsProgram =
+        { Functions = []
+          Main =
+            CPS.CpsLetPrim(
+                escAgg,
+                fsharpCpsBuiltin ctorName,
+                [CPS.CpsConst 1L; CPS.CpsConst 2L],
+                CPS.CpsLetCont(
+                    escCont,
+                    [escDummy],
+                    CPS.Escaping,
+                    CPS.CpsLetPrim(
+                        escRead,
+                        fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                        [CPS.CpsVar escAgg; CPS.CpsConst 0L],
+                        CPS.CpsHalt(CPS.CpsVar escRead)),
+                    CPS.CpsHalt(CPS.CpsVar escCont))) }
+    let optEsc = withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram escProg)
+
+    // 6. Partial unknown LAppCont (Some x in one branch, unknown param in the other)
+    let unkOpt = Js.IR.Ident.genStated "unkOpt" ValueKind.Value
+    let kPart = Js.IR.Ident.gen "k_part"
+    let pPart = Js.IR.Ident.genStated "pPart" ValueKind.Value
+    let partTag = Js.IR.Ident.genStated "partTag" ValueKind.Int
+    let partSome = Js.IR.Ident.genStated "partSome" ValueKind.Ref
+    let partialProg: CPS.CpsProgram =
+        { Functions =
+            [ { Name = Js.IR.Ident.withKind ValueKind.Int (Js.IR.Ident.src "partial_join")
+                Params = [unkOpt]
+                Conv = FunConv.plain
+                Body =
+                    CPS.CpsLetCont(
+                        kPart,
+                        [pPart],
+                        CPS.OneShot,
+                        CPS.CpsLetPrim(
+                            partTag,
+                            fsharpCpsBuiltin "fsharp_private_union_tag",
+                            [CPS.CpsVar pPart],
+                            CPS.CpsHalt(CPS.CpsVar partTag)),
+                        CPS.CpsIfRawBool(
+                            CPS.CpsConst 1L,
+                            CPS.CpsLetPrim(
+                                partSome,
+                                fsharpCpsBuiltin "fsharp_union_new:__FSharpOption:Some:gc=0",
+                                [CPS.CpsConst (smiLit 1L); CPS.CpsConst 5L],
+                                CPS.CpsAppCont(kPart, [CPS.CpsVar partSome])),
+                            CPS.CpsAppCont(kPart, [CPS.CpsVar unkOpt]))) } ]
+          Main = CPS.CpsHalt(CPS.CpsConst 0L) }
+    let optPartial = withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram partialProg)
+
+    // 7. Conflicting GC root masks on join continuation slot (Int vs Ref)
+    let kMix = Js.IR.Ident.gen "k_mix"
+    let pMix = Js.IR.Ident.genStated "pMix" ValueKind.Value
+    let mixTag = Js.IR.Ident.genStated "mixTag" ValueKind.Int
+    let mixIsA = Js.IR.Ident.genStated "mixIsA" ValueKind.Int
+    let mixInt = Js.IR.Ident.genStated "mixInt" ValueKind.Int
+    let mixRef = Js.IR.Ident.genStated "mixRef" ValueKind.Value
+    let mixCaseA = Js.IR.Ident.genStated "mixCaseA" ValueKind.Ref
+    let mixCaseB = Js.IR.Ident.genStated "mixCaseB" ValueKind.Ref
+    let mixStr = Js.IR.Ident.genStated "mixStr" ValueKind.Ref
+    let mixedProg: CPS.CpsProgram =
+        { Functions = []
+          Main =
+            CPS.CpsLetCont(
+                kMix,
+                [pMix],
+                CPS.OneShot,
+                CPS.CpsLetPrim(
+                    mixTag,
+                    fsharpCpsBuiltin "fsharp_private_union_tag",
+                    [CPS.CpsVar pMix],
+                    CPS.CpsLetPrim(
+                        mixIsA,
+                        CPS.CpsOp(ICmp(W64, Eq)),
+                        [CPS.CpsVar mixTag; CPS.CpsConst (smiLit 0L)],
+                        CPS.CpsIfRawBool(
+                            CPS.CpsVar mixIsA,
+                            CPS.CpsLetPrim(
+                                mixInt,
+                                fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                                [CPS.CpsVar pMix; CPS.CpsConst 1L],
+                                CPS.CpsHalt(CPS.CpsVar mixInt)),
+                            CPS.CpsLetPrim(
+                                mixRef,
+                                fsharpCpsBuiltin "fsharp_private_immutable_field_get",
+                                [CPS.CpsVar pMix; CPS.CpsConst 1L],
+                                CPS.CpsHalt(CPS.CpsConst (smiLit 2L)))))),
+                CPS.CpsIfRawBool(
+                    CPS.CpsConst 1L,
+                    CPS.CpsLetPrim(
+                        mixCaseA,
+                        fsharpCpsBuiltin "fsharp_union_new:Mixed:A:gc=0",
+                        [CPS.CpsConst (smiLit 0L); CPS.CpsConst 8L],
+                        CPS.CpsAppCont(kMix, [CPS.CpsVar mixCaseA])),
+                    CPS.CpsLetPrim(
+                        mixStr,
+                        fsharpCpsBuiltin "fsharp_tuple_new:gc=0",
+                        [CPS.CpsConst (smiLit 3L)],
+                        CPS.CpsLetPrim(
+                            mixCaseB,
+                            fsharpCpsBuiltin "fsharp_union_new:Mixed:B:gc=2",
+                            [CPS.CpsConst (smiLit 1L); CPS.CpsVar mixStr],
+                            CPS.CpsAppCont(kMix, [CPS.CpsVar mixCaseB]))))) }
+    let optMixed, _, mixResult, _ = runCpsJitWithGc "neg-mixed-rootness" mixedProg
+
+    expect
+        "negative safety tests never eliminate escaping, mutated, partial-unknown, or mixed-rootness aggregates"
+        (countPrim ctorPrim optRet.Main = 1
+         && countPrim ctorPrim optStore.Main = 1
+         && countPrim ctorPrim optCall.Main = 1
+         && countPrim ctorPrim optMut.Main = 1
+         && mutResult = 99L
+         && countPrim ctorPrim optEsc.Main = 1
+         && countPrim (LBuiltin "fsharp_union_new:__FSharpOption:Some:gc=0") optPartial.Functions.Head.Body = 1
+         && countPrim (LBuiltin "fsharp_union_new:Mixed:A:gc=0") optMixed.Main = 1
+         && countPrim (LBuiltin "fsharp_union_new:Mixed:B:gc=2") optMixed.Main = 1
+         && mixResult = 8L)
+
 let runAll () =
     printfn "  Linear CPS Optimize Tests"
     [ testCpsBuiltinRejectedBeforeLinearization
@@ -373,5 +1059,13 @@ let runAll () =
       testFreshFSharpPrivateUnionTagForwards
       testFreshFSharpAggregateReadTwiceForwardsBothSlots
       testFreshFSharpAggregateReadThroughAliasAndOriginal
-      testFreshFSharpAggregateRepeatedVarSlotIsNotForwarded ]
+      testFreshFSharpAggregateRepeatedVarSlotIsNotForwarded
+      testCrossBranchOptionSomeEliminated
+      testCrossBranchRecordAcrossBranchesAndLocalLetCont
+      testCrossBranchShadowedSourceElemSnapshots
+      testJoinContOptionSomeNoneScalarizedWithRawPayload
+      testJoinContOptionSomeNoneScalarizedWithGcRootPayloadAcrossGc
+      testJoinContUnionTagAndPayloadScalarized
+      testJoinContRecordCopyUpdateScalarized
+      testNegativeSafetyEscapingAggregatesNotEliminated ]
     |> List.sumBy (fun test -> test())
