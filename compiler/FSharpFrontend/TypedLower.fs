@@ -411,6 +411,7 @@ type private Env =
       /// applied arguments of a partial application. See `closureCaptures`.
       CaptureShapes: Dictionary<Ident.Ident, ValueShape>
       Cells: HashSet<FSharpMemberOrFunctionOrValue>
+      PipelineDefs: Dictionary<FSharpMemberOrFunctionOrValue, FSharpExpr>
       /// Mutable locals the current lowering pass found captured by a closure VALUE, and which
       /// are not cells yet: the body is lowered again with them added to `Cells`.
       CellRequests: HashSet<FSharpMemberOrFunctionOrValue>
@@ -3856,6 +3857,181 @@ let private intBinaryForShape (shape: ValueShape) (op: Ops.FSharpIntBinaryOp) (l
 // note at the bottom of this file.
 // ---------------------------------------------------------------------------
 
+type private PipelineKind =
+    | PipelineOption
+    | PipelineList
+
+type private MatchedIntrinsic =
+    { MatchedLambdas: (FSharpMemberOrFunctionOrValue * FSharpExpr) list
+      Op: SymbolKeys.Intrinsic
+      ObjOpt: FSharpExpr option
+      Args: FSharpExpr list }
+
+type private OptionPipelineStage =
+    | OptionMapStage of fnExpr: FSharpExpr * stageLambdas: (FSharpMemberOrFunctionOrValue * FSharpExpr) list
+    | OptionBindStage of fnExpr: FSharpExpr * stageLambdas: (FSharpMemberOrFunctionOrValue * FSharpExpr) list
+
+type private OptionPipelineConsumer =
+    | OptionDefaultValueConsumer of fallback: FSharpExpr
+    | OptionDefaultWithConsumer of thunk: FSharpExpr
+    | OptionIsSomeConsumer of wantSome: bool
+    | OptionBindConsumer of fnExpr: FSharpExpr
+    | OptionMapConsumer of fnExpr: FSharpExpr
+
+type private ListPipelineStageKind =
+    | ListMapStage of fnExpr: FSharpExpr * expectedElemShape: ValueShape
+    | ListMapiStage of fnExpr: FSharpExpr * expectedElemShape: ValueShape
+    | ListFilterStage of fnExpr: FSharpExpr
+    | ListChooseStage of fnExpr: FSharpExpr
+
+type private ListPipelineStage =
+    { Kind: ListPipelineStageKind
+      StageLambdas: (FSharpMemberOrFunctionOrValue * FSharpExpr) list }
+
+type private ListPipelineConsumer =
+    | ListTailConsConsumer
+    | ListFoldConsumer of fnExpr: FSharpExpr * stateExpr: FSharpExpr
+    | ListSumConsumer
+    | ListSumByConsumer of fnExpr: FSharpExpr
+    | ListExistsConsumer of fnExpr: FSharpExpr * wantExists: bool
+    | ListIterConsumer of fnExpr: FSharpExpr
+    | ListTryPickConsumer of fnExpr: FSharpExpr
+    | ListTryFindConsumer of fnExpr: FSharpExpr
+    | ListToArrayConsumer of resultShape: ValueShape
+
+let private symbolOfMfv (mfv: FSharpMemberOrFunctionOrValue) =
+    let entity =
+        try match mfv.DeclaringEntity with Some ent -> ent.FullName | None -> ""
+        with _ -> ""
+    SymbolKeys.tryFind entity mfv.CompiledName
+
+let rec private resolveIntrinsicHead lambdas (headExpr: FSharpExpr) (gathered: FSharpExpr list) (remainingPiped: FSharpExpr list) : MatchedIntrinsic option =
+    match stripWrappers headExpr with
+    | Application(h, _, appArgs) -> resolveIntrinsicHead lambdas h (appArgs @ gathered) remainingPiped
+    | Call(objOpt, mfv, _, _, callArgs) ->
+        match symbolOfMfv mfv with
+        | Some op -> Some { MatchedLambdas = List.rev lambdas; Op = op; ObjOpt = objOpt; Args = callArgs @ gathered @ remainingPiped }
+        | None -> None
+    | Value mfv ->
+        match symbolOfMfv mfv with
+        | Some op -> Some { MatchedLambdas = List.rev lambdas; Op = op; ObjOpt = None; Args = gathered @ remainingPiped }
+        | None -> None
+    | _ -> None
+
+let rec private resolveIntrinsicPipe lambdas (g: FSharpExpr) (remainingPiped: FSharpExpr list) : MatchedIntrinsic option =
+    match stripWrappers g with
+    | Let((v, bind, _), body) when (match stripWrappers bind with Lambda _ -> true | _ -> false) ->
+        resolveIntrinsicPipe ((v, stripWrappers bind) :: lambdas) body remainingPiped
+    | Lambda(p, lambdaBody) when remainingPiped.Length = 1 ->
+        match resolveIntrinsicPipe lambdas lambdaBody [] with
+        | Some m when not m.Args.IsEmpty ->
+            let lastIdx = m.Args.Length - 1
+            let prefixArgs = m.Args |> List.take lastIdx
+            let lastArg = m.Args[lastIdx]
+            let objUsesP = match m.ObjOpt with Some o -> usesValue p o | None -> false
+            let prefixUsesP = prefixArgs |> List.exists (usesValue p)
+            let lambdasUseP = m.MatchedLambdas |> List.exists (fun (_, b) -> usesValue p b)
+            match stripWrappers lastArg with
+            | Value v when v = p && not objUsesP && not prefixUsesP && not lambdasUseP ->
+                Some { m with Args = prefixArgs @ [ remainingPiped.Head ] }
+            | _ -> None
+        | _ -> None
+    | other -> resolveIntrinsicHead lambdas other [] remainingPiped
+
+/// Recognize a direct or piped FSharp.Core intrinsic call without mutating lowering state.
+let private tryMatchIntrinsicExpr (e: FSharpExpr) : MatchedIntrinsic option =
+    match stripWrappers e with
+    | Call(_, mfv, _, _, [ x; f ]) when symbolOfMfv mfv = Some SymbolKeys.OpPipeRight ->
+        resolveIntrinsicPipe [] f [ x ]
+    | Call(_, mfv, _, _, [ f; x ]) when symbolOfMfv mfv = Some SymbolKeys.OpPipeLeft ->
+        resolveIntrinsicPipe [] f [ x ]
+    | other -> resolveIntrinsicHead [] other [] []
+
+let rec private peelOptionProducers (env: Env) (e: FSharpExpr) : OptionPipelineStage list * (FSharpMemberOrFunctionOrValue * FSharpExpr) list * FSharpExpr =
+    match stripWrappers e with
+    | Value v when env.PipelineDefs.ContainsKey v ->
+        peelOptionProducers env env.PipelineDefs[v]
+    | Let((v, bind, _), body) when not v.IsMutable && not (env.Cells.Contains v) ->
+        match stripWrappers bind with
+        | Lambda _ as lam ->
+            let stages, lets, baseSrc = peelOptionProducers env body
+            match stages with
+            | OptionMapStage(f, ls) :: rest -> OptionMapStage(f, (v, lam) :: ls) :: rest, lets, baseSrc
+            | OptionBindStage(f, ls) :: rest -> OptionBindStage(f, (v, lam) :: ls) :: rest, lets, baseSrc
+            | [] -> [], (v, bind) :: lets, baseSrc
+        | _ ->
+            let stages, lets, baseSrc = peelOptionProducers env body
+            if stages.IsEmpty then [], [], e
+            else stages, (v, bind) :: lets, baseSrc
+    | _ ->
+        match tryMatchIntrinsicExpr e with
+        | Some { MatchedLambdas = lambdas; Op = SymbolKeys.OptionOp FSharpOptionMap; ObjOpt = None; Args = [ f; src ] } ->
+            let earlier, lets, baseSrc = peelOptionProducers env src
+            earlier @ [ OptionMapStage(f, lambdas) ], lets, baseSrc
+        | Some { MatchedLambdas = lambdas; Op = SymbolKeys.OptionOp FSharpOptionBind; ObjOpt = None; Args = [ f; src ] } ->
+            let earlier, lets, baseSrc = peelOptionProducers env src
+            earlier @ [ OptionBindStage(f, lambdas) ], lets, baseSrc
+        | _ -> [], [], e
+
+let rec private producerKindOf (e: FSharpExpr) : PipelineKind option =
+    match stripWrappers e with
+    | Let((v, _, _), body) when not v.IsMutable -> producerKindOf body
+    | _ ->
+        match tryMatchIntrinsicExpr e with
+        | Some { Op = SymbolKeys.OptionOp(FSharpOptionMap | FSharpOptionBind); ObjOpt = None; Args = [ _; _ ] } ->
+            Some PipelineOption
+        | Some { Op = SymbolKeys.CollectionOp(SymbolKeys.ListModule, (FSharpCollectionMap | FSharpCollectionMapi | FSharpCollectionFilter | FSharpCollectionChoose)); ObjOpt = None; Args = [ _; _ ] } ->
+            Some PipelineList
+        | _ -> None
+
+let rec private isPureForPipelineReordering (e: FSharpExpr) : bool =
+    match stripWrappers e with
+    | Const _ | Value _ | Lambda _ | DefaultValue _ -> true
+    | NewTuple(_, args)
+    | NewUnionCase(_, _, args)
+    | NewRecord(_, args) -> args |> List.forall isPureForPipelineReordering
+    | _ -> false
+
+let private isDirectSourceValue (v: FSharpMemberOrFunctionOrValue) (src: FSharpExpr) : bool =
+    match stripWrappers src with
+    | Value s -> s = v
+    | _ -> false
+
+let rec private usesPipelineSourceOnly (kind: PipelineKind) (v: FSharpMemberOrFunctionOrValue) (expr: FSharpExpr) : bool =
+    match stripWrappers expr with
+    | Let((w, wBind, _), body) ->
+        if w = v then false
+        elif usesValue v wBind then
+            not (usesValue v body)
+            && producerKindOf wBind = Some kind
+            && usesPipelineSourceOnly kind v wBind
+        elif isPureForPipelineReordering wBind then
+            usesPipelineSourceOnly kind v body
+        else false
+    | other ->
+        match tryMatchIntrinsicExpr other with
+        | Some m ->
+            let objFree = match m.ObjOpt with Some o -> not (usesValue v o) | None -> true
+            if not objFree then false
+            else
+                match kind, m.Op, m.Args with
+                | PipelineOption, SymbolKeys.OptionOp(FSharpOptionMap | FSharpOptionBind | FSharpOptionDefaultWith), [ f; src ] ->
+                    isDirectSourceValue v src && not (usesValue v f)
+                | PipelineOption, SymbolKeys.OptionDefaultValue, [ d; src ] ->
+                    isDirectSourceValue v src && not (usesValue v d)
+                | PipelineOption, SymbolKeys.OptionOp(FSharpOptionIsSome | FSharpOptionIsNone), [ src ] ->
+                    isDirectSourceValue v src
+                | PipelineList, SymbolKeys.CollectionOp(SymbolKeys.ListModule, (FSharpCollectionMap | FSharpCollectionMapi | FSharpCollectionFilter | FSharpCollectionChoose | FSharpCollectionSumBy | FSharpCollectionExists | FSharpCollectionForall | FSharpCollectionIter | FSharpCollectionTryPick | FSharpCollectionTryFind)), [ f; src ] ->
+                    isDirectSourceValue v src && not (usesValue v f)
+                | PipelineList, SymbolKeys.CollectionOp(SymbolKeys.ListModule, FSharpCollectionFold), [ f; state; src ] ->
+                    isDirectSourceValue v src && not (usesValue v f) && not (usesValue v state)
+                | PipelineList, SymbolKeys.CollectionOp(SymbolKeys.ListModule, FSharpCollectionSum), [ src ]
+                | PipelineList, SymbolKeys.CollectionToArray _, [ src ]
+                | PipelineList, SymbolKeys.CollectionOfList SymbolKeys.ArrayModule, [ src ] ->
+                    isDirectSourceValue v src
+                | _ -> false
+        | None -> false
+
 /// Run a source composition in application order. Only the final component
 /// receives the surrounding result shape. Requesting a typed leaf is staged, so
 /// a higher-order intrinsic inside that leaf shares the same lowering driver.
@@ -3957,6 +4133,17 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
             [ initId ],
             bound,
             HL.Let([ cellId ], cell, loweredBody))
+
+    | Let((v, bind, _), body)
+        when not v.IsMutable
+             && not (env.Cells.Contains v)
+             && (match producerKindOf bind with
+                 | Some kind -> usesPipelineSourceOnly kind v body
+                 | None -> false) ->
+        env.PipelineDefs[v] <- bind
+        let! loweredBody = lower env body
+        env.PipelineDefs.Remove v |> ignore
+        return loweredBody
 
     | Let((v, bind, _), body) ->
         let! bound = lower env bind
@@ -6759,15 +6946,31 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
 
     // --- option -------------------------------------------------------------------------------
     | SymbolKeys.OptionOp FSharpOptionIsSome, [ x ] ->
-        one x (fun v -> { Expr = privateOptionSomeTest v.Expr; Shape = int32Shape })
+        lowering {
+            match! tryFuseOptionPipeline env resultShape x (OptionIsSomeConsumer true) with
+            | Some lowered -> return lowered
+            | None ->
+                let! v = valueOf env x
+                return { Expr = privateOptionSomeTest v.Expr; Shape = int32Shape }
+        }
     | SymbolKeys.OptionOp FSharpOptionIsNone, [ x ] ->
-        one x (fun v -> { Expr = HL.Op(ICmp(W64, Eq), [ privateOptionSomeTest v.Expr; intLit 0L ]); Shape = int32Shape })
+        lowering {
+            match! tryFuseOptionPipeline env resultShape x (OptionIsSomeConsumer false) with
+            | Some lowered -> return lowered
+            | None ->
+                let! v = valueOf env x
+                return { Expr = HL.Op(ICmp(W64, Eq), [ privateOptionSomeTest v.Expr; intLit 0L ]); Shape = int32Shape }
+        }
     | SymbolKeys.OptionOp FSharpOptionGet, [ x ] ->
         one x (fun v ->
             let elem = optionElementShape v.Shape
             { Expr = aggregateSlotLoadExprForShape elem (lowerOptionGetValue v.Expr); Shape = elem })
     | SymbolKeys.OptionDefaultValue, [ fallback; x ] ->
-        pair fallback x lowerOptionDefaultValue
+        lowering {
+            match! tryFuseOptionPipeline env resultShape x (OptionDefaultValueConsumer fallback) with
+            | Some lowered -> return lowered
+            | None -> return! pair fallback x lowerOptionDefaultValue
+        }
     | (SymbolKeys.OptionForAll | SymbolKeys.OptionExists | SymbolKeys.OptionIter | SymbolKeys.OptionFilter | SymbolKeys.OptionCount), _ ->
         lowering {
             let f, x =
@@ -6824,20 +7027,23 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.HashIdentityReference, _ -> pure { Expr = intLit 0L; Shape = UnknownValue }
     | SymbolKeys.OptionOp FSharpOptionDefaultWith, [ f; x ] ->
         lowering {
-            let! v = valueOf env x
-            let elem = optionElementShape v.Shape
-            let! fallback = applierOf env f elem [ unit_ ]
-            let optionId = freshIdent "option_default_with"
-            return
-                { Expr =
-                    HL.Let(
-                        [ optionId ],
-                        v.Expr,
-                        HL.IfRawBool(
-                            privateOptionSomeTest (HL.Var optionId),
-                            aggregateSlotLoadExprForShape elem (lowerOptionGetValue (HL.Var optionId)),
-                            fallback.Expr))
-                  Shape = elem }
+            match! tryFuseOptionPipeline env resultShape x (OptionDefaultWithConsumer f) with
+            | Some lowered -> return lowered
+            | None ->
+                let! v = valueOf env x
+                let elem = optionElementShape v.Shape
+                let! fallback = applierOf env f elem [ unit_ ]
+                let optionId = freshIdent "option_default_with"
+                return
+                    { Expr =
+                        HL.Let(
+                            [ optionId ],
+                            v.Expr,
+                            HL.IfRawBool(
+                                privateOptionSomeTest (HL.Var optionId),
+                                aggregateSlotLoadExprForShape elem (lowerOptionGetValue (HL.Var optionId)),
+                                fallback.Expr))
+                      Shape = elem }
         }
     | SymbolKeys.OptionOp FSharpOptionOrElse, [ fallback; x ] ->
         pair fallback x lowerOptionOrElseValue
@@ -6860,9 +7066,17 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.OptionOp FSharpOptionFlatten, [ x ] -> one x lowerOptionFlattenValue
     | SymbolKeys.OptionOp FSharpOptionToList, [ x ] -> one x lowerOptionToListValue
     | SymbolKeys.OptionOp FSharpOptionMap, [ f; x ] ->
-        Lowering.bind (lowerOptionMapValue (applierOf env f)) (valueOf env x)
+        lowering {
+            match! tryFuseOptionPipeline env resultShape x (OptionMapConsumer f) with
+            | Some lowered -> return lowered
+            | None -> return! Lowering.bind (lowerOptionMapValue (applierOf env f)) (valueOf env x)
+        }
     | SymbolKeys.OptionOp FSharpOptionBind, [ f; x ] ->
-        Lowering.bind (lowerOptionBindValue (applierOf env f)) (valueOf env x)
+        lowering {
+            match! tryFuseOptionPipeline env resultShape x (OptionBindConsumer f) with
+            | Some lowered -> return lowered
+            | None -> return! Lowering.bind (lowerOptionBindValue (applierOf env f)) (valueOf env x)
+        }
 
     // --- map ----------------------------------------------------------------------------------
     | SymbolKeys.MapOp FSharpMapTryFind, [ key; source ] -> pair key source mapTryFindValue
@@ -6998,10 +7212,16 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.CollectionToArray _, [ source ]
     | SymbolKeys.CollectionOfSeq SymbolKeys.ArrayModule, [ source ]
     | SymbolKeys.CollectionOfList SymbolKeys.ArrayModule, [ source ] ->
-        Lowering.map (fun src ->
-            match tryLowerSeqToArrayConversionValue src with
-            | Some expr -> { Expr = expr; Shape = resultShape }
-            | None -> bad "toArray") (immediateSequenceValue env source)
+        lowering {
+            match! tryFuseListPipeline env [] source (ListToArrayConsumer resultShape) with
+            | Some lowered -> return lowered
+            | None ->
+                let! src = immediateSequenceValue env source
+                return
+                    match tryLowerSeqToArrayConversionValue src with
+                    | Some expr -> { Expr = expr; Shape = resultShape }
+                    | None -> bad "toArray"
+        }
     | SymbolKeys.CollectionOfList SymbolKeys.ListModule, [ source ]
     | SymbolKeys.CollectionOfArray SymbolKeys.ArrayModule, [ source ] -> valueOf env source
     | SymbolKeys.ListItem, [ index; source ] ->
@@ -7155,7 +7375,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
                             HL.Seq(store, HL.Set(curId, listTailUnchecked cur))))
                 { Expr = HL.Let([ dictId ], hashTableNew (), HL.Let([ curId ], entries.Expr, HL.Seq(loop, HL.Var dictId))); Shape = resultShape }
             | _ -> bad "dict") (immediateSequenceValue env pairs)
-    | SymbolKeys.CollectionOp(_, collOp), _ -> lowerCollectionOp env e collOp resultShape args
+    | SymbolKeys.CollectionOp(colMod, collOp), _ -> lowerCollectionOp env e colMod collOp resultShape args
     | _ -> pure (bad "no lowering")
 /// Force a `lazy` cell (see LazyCreate): run the thunk on the first force, read the slot after.
 and private lowerLazyForce (cell: LoweredExpr) : LoweredExpr =
@@ -7192,7 +7412,7 @@ and private rethrowCurrent env (e: FSharpExpr) : HL.Expr =
 /// The List/Array/Seq module operations. The SOURCE module is not consulted: the checker gives
 /// the exact argument shape (cons list vs array vs seq) and the exact result type, and every
 /// emitter below dispatches on those - which is precisely what the legacy front-end had to guess.
-and private lowerCollectionOp env (e: FSharpExpr) (op: FSharpCollectionOperation) (resultShape: ValueShape) (args: FSharpExpr list) : Lowering<LoweredExpr> =
+and private lowerCollectionOp env (e: FSharpExpr) (colMod: SymbolKeys.CollectionModule) (op: FSharpCollectionOperation) (resultShape: ValueShape) (args: FSharpExpr list) : Lowering<LoweredExpr> =
     let bad what =
         failwithf
             "typed-lower: %s for %A with %d args at %s(%d,%d)"
@@ -7209,125 +7429,163 @@ and private lowerCollectionOp env (e: FSharpExpr) (op: FSharpCollectionOperation
         withSource (f (applierOf env fn)) source
 
     lowering {
-        match op, args with
-        | FSharpCollectionLength, [ source ] ->
-            return! immediate (fun src -> { Expr = lowerLengthValue src; Shape = int32Shape }) source
-        | FSharpCollectionIsEmpty, [ source ] ->
-            return! immediate (fun src -> { Expr = lowerIsEmptyValue src; Shape = int32Shape }) source
-        | FSharpCollectionHead, [ source ] ->
-            return! immediate (fun src -> expect (tryLowerCollectionHeadValue src) "head") source
-        | FSharpCollectionTryHead, [ source ] ->
-            return! immediate (fun src -> expect (tryLowerCollectionTryHeadValue src) "tryHead") source
-        | FSharpCollectionTryLast, [ source ] ->
-            return! immediate (fun src -> expect (tryLowerCollectionTryLastValue src) "tryLast") source
-        | FSharpCollectionRev, [ source ] ->
-            return! immediate (fun src -> expect (tryLowerCollectionRevValue src) "rev") source
-        | FSharpCollectionDistinct, [ source ] ->
-            return! immediate (fun src -> expect (tryLowerCollectionDistinctValue src) "distinct") source
-        | FSharpCollectionContains, [ item; source ] ->
-            let! itemValue = valueOf env item
-            let! src = immediateSequenceValue env source
-            return expect (tryLowerCollectionContainsValue false false itemValue src) "contains"
-        | FSharpCollectionAppend, [ left; right ] ->
-            let! l = immediateSequenceValue env left
-            let! r = immediateSequenceValue env right
-            return if wantsArray then expect (tryLowerArrayAppendValue l r) "Array.append" else lowerListAppendValues l r
-        | FSharpCollectionSum, [ source ] ->
-            return! immediate (fun src -> expect (tryLowerCollectionSumValue src) "sum") source
-        | FSharpCollectionMax, [ source ] ->
-            return! immediate (fun src -> expect (tryLowerCollectionMinMaxValue (ICmp(W64, Gt)) 2L src) "max") source
-        | FSharpCollectionMin, [ source ] ->
-            return! immediate (fun src -> expect (tryLowerCollectionMinMaxValue (ICmp(W64, Lt)) (floatCompareCodeForIntCmp (ICmp(W64, Lt))) src) "min") source
-        | FSharpCollectionTake, [ count; source ] ->
-            let! c = valueOf env count
-            let! src = immediateSequenceValue env source
-            return if wantsArray then expect (tryLowerArrayTruncateValue c src) "truncate" else expect (tryLowerListTakeValue c src) "take"
-        | FSharpCollectionSkip, [ count; source ] ->
-            let! c = valueOf env count
-            let! src = immediateSequenceValue env source
-            return expect (tryLowerListSkipValue c src) "skip"
-        | FSharpCollectionSort, [ source ] ->
-            let compare : Applier = fun _ pair -> Lowering.result (numericCompare3Way pair)
-            return! withSource (fun src -> lowerSortWith compare src wantsArray) source
-        | FSharpCollectionMap, [ f; source ] ->
-            return! withApplier (fun apply src ->
-                if wantsArray then lowerArrayMapValueWithResultShape apply resultElem src
-                else lowerListMapValueWithResultShape apply resultElem src) f source
-        | FSharpCollectionMapi, [ f; source ] ->
-            return! withApplier (fun apply src ->
-                if wantsArray then lowerArrayMapiValueWithResultShape apply resultElem src
-                else lowerListMapiValueWithResultShape apply resultElem src) f source
-        | FSharpCollectionMap2, [ f; left; right ] ->
-            let! l = immediateSequenceValue env left
-            let! r = immediateSequenceValue env right
-            return! lowerListMap2Value (applierOf env f) l r
-        | FSharpCollectionFilter, [ f; source ] ->
-            return! withApplier (fun apply src ->
-                if wantsArray then lowerArrayFilterValue apply src
-                else lowerListFilterValue apply src false) f source
-        | FSharpCollectionChoose, [ f; source ] ->
-            return! withApplier (fun apply src ->
-                if wantsArray then lowerArrayFilterToListValue apply src true
-                else lowerListFilterValue apply src true) f source
-        | FSharpCollectionFold, [ f; state; source ] ->
-            let! initial = valueOf env state
-            let! src = immediateSequenceValue env source
-            return! lowerCollectionFoldValue (applierOf env f) initial src
-        | FSharpCollectionIter, [ f; source ] ->
-            return! withApplier lowerCollectionIterValue f source
-        | FSharpCollectionIteri, [ f; source ] ->
-            return! withApplier lowerCollectionIteriValue f source
-        | FSharpCollectionExists, [ f; source ] ->
-            return! withApplier (fun apply src -> lowerListPredicateFoldValue apply src true) f source
-        | FSharpCollectionForall, [ f; source ] ->
-            return! withApplier (fun apply src -> lowerListPredicateFoldValue apply src false) f source
-        | FSharpCollectionCollect, [ f; source ] ->
-            return! withApplier lowerListCollectValue f source
-        | FSharpCollectionCountBy, [ f; source ] ->
-            return! withApplier lowerListCountByValue f source
-        | FSharpCollectionSortBy, [ f; source ] ->
-            let keyOf = applierOf env f
-            let compare : Applier =
-                fun _ pair ->
-                    lowering {
-                        match pair with
-                        | [ left; right ] ->
-                            let! l = keyOf UnknownValue [ left ]
-                            let! r = keyOf UnknownValue [ right ]
-                            return numericCompare3Way [ l; r ]
-                        | _ -> return bad "sortBy comparison"
-                    }
-            return! withSource (fun src -> lowerSortWith compare src wantsArray) source
-        | FSharpCollectionSortWith, [ f; source ] ->
-            return! withSource (fun src -> lowerCollectionSortWithApplier env f src wantsArray) source
-        | FSharpCollectionFind, [ f; source ] ->
-            return! withApplier (fun apply src -> lowerListFindValue apply src false) f source
-        | FSharpCollectionTryFind, [ f; source ] ->
-            return! withApplier (fun apply src -> lowerListFindValue apply src true) f source
-        | FSharpCollectionTryFindBack, [ f; source ] ->
-            return! withApplier lowerListTryFindBackValue f source
-        | FSharpCollectionTryFindIndex, [ f; source ] ->
-            return! withApplier lowerListTryFindIndexValue f source
-        | FSharpCollectionTryPick, [ f; source ] ->
-            return! withApplier lowerListTryPickValue f source
-        | FSharpCollectionSkipWhile, [ f; source ] ->
-            return! withApplier lowerListSkipWhileValue f source
-        | FSharpCollectionSumBy, [ f; source ] ->
-            return! withApplier (fun apply src ->
-                match src.Shape with
-                | ListValue _ -> lowerListSumByValue apply src
-                | _ -> lowerIndexedCollectionSumByValue apply src) f source
-        | FSharpCollectionMinBy, [ f; source ] ->
-            return! withApplier (fun apply src ->
-                match src.Shape with
-                | ListValue _ -> lowerListMinMaxByValue apply (ICmp(W64, Lt)) (floatCompareCodeForIntCmp (ICmp(W64, Lt))) src
-                | _ -> lowerIndexedCollectionMinMaxByValue apply (ICmp(W64, Lt)) (floatCompareCodeForIntCmp (ICmp(W64, Lt))) src) f source
-        | FSharpCollectionMaxBy, [ f; source ] ->
-            return! withApplier (fun apply src ->
-                match src.Shape with
-                | ListValue _ -> lowerListMinMaxByValue apply (ICmp(W64, Gt)) 2L src
-                | _ -> lowerIndexedCollectionMinMaxByValue apply (ICmp(W64, Gt)) 2L src) f source
-        | _ -> return bad "no lowering"
+        let fusedRequest =
+            if colMod = SymbolKeys.ListModule && not wantsArray then
+                match op, args with
+                | FSharpCollectionMap, [ f; source ] ->
+                    Some([ { Kind = ListMapStage(f, resultElem); StageLambdas = [] } ], source, ListTailConsConsumer)
+                | FSharpCollectionMapi, [ f; source ] ->
+                    Some([ { Kind = ListMapiStage(f, resultElem); StageLambdas = [] } ], source, ListTailConsConsumer)
+                | FSharpCollectionFilter, [ f; source ] ->
+                    Some([ { Kind = ListFilterStage f; StageLambdas = [] } ], source, ListTailConsConsumer)
+                | FSharpCollectionChoose, [ f; source ] ->
+                    Some([ { Kind = ListChooseStage f; StageLambdas = [] } ], source, ListTailConsConsumer)
+                | FSharpCollectionFold, [ f; state; source ] ->
+                    Some([], source, ListFoldConsumer(f, state))
+                | FSharpCollectionSum, [ source ] ->
+                    Some([], source, ListSumConsumer)
+                | FSharpCollectionSumBy, [ f; source ] ->
+                    Some([], source, ListSumByConsumer f)
+                | FSharpCollectionExists, [ f; source ] ->
+                    Some([], source, ListExistsConsumer(f, true))
+                | FSharpCollectionForall, [ f; source ] ->
+                    Some([], source, ListExistsConsumer(f, false))
+                | FSharpCollectionIter, [ f; source ] ->
+                    Some([], source, ListIterConsumer f)
+                | FSharpCollectionTryPick, [ f; source ] ->
+                    Some([], source, ListTryPickConsumer f)
+                | FSharpCollectionTryFind, [ f; source ] ->
+                    Some([], source, ListTryFindConsumer f)
+                | _ -> None
+            else
+                None
+        let runStandard () = lowering {
+            match op, args with
+            | FSharpCollectionLength, [ source ] ->
+                return! immediate (fun src -> { Expr = lowerLengthValue src; Shape = int32Shape }) source
+            | FSharpCollectionIsEmpty, [ source ] ->
+                return! immediate (fun src -> { Expr = lowerIsEmptyValue src; Shape = int32Shape }) source
+            | FSharpCollectionHead, [ source ] ->
+                return! immediate (fun src -> expect (tryLowerCollectionHeadValue src) "head") source
+            | FSharpCollectionTryHead, [ source ] ->
+                return! immediate (fun src -> expect (tryLowerCollectionTryHeadValue src) "tryHead") source
+            | FSharpCollectionTryLast, [ source ] ->
+                return! immediate (fun src -> expect (tryLowerCollectionTryLastValue src) "tryLast") source
+            | FSharpCollectionRev, [ source ] ->
+                return! immediate (fun src -> expect (tryLowerCollectionRevValue src) "rev") source
+            | FSharpCollectionDistinct, [ source ] ->
+                return! immediate (fun src -> expect (tryLowerCollectionDistinctValue src) "distinct") source
+            | FSharpCollectionContains, [ item; source ] ->
+                let! itemValue = valueOf env item
+                let! src = immediateSequenceValue env source
+                return expect (tryLowerCollectionContainsValue false false itemValue src) "contains"
+            | FSharpCollectionAppend, [ left; right ] ->
+                let! l = immediateSequenceValue env left
+                let! r = immediateSequenceValue env right
+                return if wantsArray then expect (tryLowerArrayAppendValue l r) "Array.append" else lowerListAppendValues l r
+            | FSharpCollectionSum, [ source ] ->
+                return! immediate (fun src -> expect (tryLowerCollectionSumValue src) "sum") source
+            | FSharpCollectionMax, [ source ] ->
+                return! immediate (fun src -> expect (tryLowerCollectionMinMaxValue (ICmp(W64, Gt)) 2L src) "max") source
+            | FSharpCollectionMin, [ source ] ->
+                return! immediate (fun src -> expect (tryLowerCollectionMinMaxValue (ICmp(W64, Lt)) (floatCompareCodeForIntCmp (ICmp(W64, Lt))) src) "min") source
+            | FSharpCollectionTake, [ count; source ] ->
+                let! c = valueOf env count
+                let! src = immediateSequenceValue env source
+                return if wantsArray then expect (tryLowerArrayTruncateValue c src) "truncate" else expect (tryLowerListTakeValue c src) "take"
+            | FSharpCollectionSkip, [ count; source ] ->
+                let! c = valueOf env count
+                let! src = immediateSequenceValue env source
+                return expect (tryLowerListSkipValue c src) "skip"
+            | FSharpCollectionSort, [ source ] ->
+                let compare : Applier = fun _ pair -> Lowering.result (numericCompare3Way pair)
+                return! withSource (fun src -> lowerSortWith compare src wantsArray) source
+            | FSharpCollectionMap, [ f; source ] ->
+                return! withApplier (fun apply src ->
+                    if wantsArray then lowerArrayMapValueWithResultShape apply resultElem src
+                    else lowerListMapValueWithResultShape apply resultElem src) f source
+            | FSharpCollectionMapi, [ f; source ] ->
+                return! withApplier (fun apply src ->
+                    if wantsArray then lowerArrayMapiValueWithResultShape apply resultElem src
+                    else lowerListMapiValueWithResultShape apply resultElem src) f source
+            | FSharpCollectionMap2, [ f; left; right ] ->
+                let! l = immediateSequenceValue env left
+                let! r = immediateSequenceValue env right
+                return! lowerListMap2Value (applierOf env f) l r
+            | FSharpCollectionFilter, [ f; source ] ->
+                return! withApplier (fun apply src ->
+                    if wantsArray then lowerArrayFilterValue apply src
+                    else lowerListFilterValue apply src false) f source
+            | FSharpCollectionChoose, [ f; source ] ->
+                return! withApplier (fun apply src ->
+                    if wantsArray then lowerArrayFilterToListValue apply src true
+                    else lowerListFilterValue apply src true) f source
+            | FSharpCollectionFold, [ f; state; source ] ->
+                let! initial = valueOf env state
+                let! src = immediateSequenceValue env source
+                return! lowerCollectionFoldValue (applierOf env f) initial src
+            | FSharpCollectionIter, [ f; source ] ->
+                return! withApplier lowerCollectionIterValue f source
+            | FSharpCollectionIteri, [ f; source ] ->
+                return! withApplier lowerCollectionIteriValue f source
+            | FSharpCollectionExists, [ f; source ] ->
+                return! withApplier (fun apply src -> lowerListPredicateFoldValue apply src true) f source
+            | FSharpCollectionForall, [ f; source ] ->
+                return! withApplier (fun apply src -> lowerListPredicateFoldValue apply src false) f source
+            | FSharpCollectionCollect, [ f; source ] ->
+                return! withApplier lowerListCollectValue f source
+            | FSharpCollectionCountBy, [ f; source ] ->
+                return! withApplier lowerListCountByValue f source
+            | FSharpCollectionSortBy, [ f; source ] ->
+                let keyOf = applierOf env f
+                let compare : Applier =
+                    fun _ pair ->
+                        lowering {
+                            match pair with
+                            | [ left; right ] ->
+                                let! l = keyOf UnknownValue [ left ]
+                                let! r = keyOf UnknownValue [ right ]
+                                return numericCompare3Way [ l; r ]
+                            | _ -> return bad "sortBy comparison"
+                        }
+                return! withSource (fun src -> lowerSortWith compare src wantsArray) source
+            | FSharpCollectionSortWith, [ f; source ] ->
+                return! withSource (fun src -> lowerCollectionSortWithApplier env f src wantsArray) source
+            | FSharpCollectionFind, [ f; source ] ->
+                return! withApplier (fun apply src -> lowerListFindValue apply src false) f source
+            | FSharpCollectionTryFind, [ f; source ] ->
+                return! withApplier (fun apply src -> lowerListFindValue apply src true) f source
+            | FSharpCollectionTryFindBack, [ f; source ] ->
+                return! withApplier lowerListTryFindBackValue f source
+            | FSharpCollectionTryFindIndex, [ f; source ] ->
+                return! withApplier lowerListTryFindIndexValue f source
+            | FSharpCollectionTryPick, [ f; source ] ->
+                return! withApplier lowerListTryPickValue f source
+            | FSharpCollectionSkipWhile, [ f; source ] ->
+                return! withApplier lowerListSkipWhileValue f source
+            | FSharpCollectionSumBy, [ f; source ] ->
+                return! withApplier (fun apply src ->
+                    match src.Shape with
+                    | ListValue _ -> lowerListSumByValue apply src
+                    | _ -> lowerIndexedCollectionSumByValue apply src) f source
+            | FSharpCollectionMinBy, [ f; source ] ->
+                return! withApplier (fun apply src ->
+                    match src.Shape with
+                    | ListValue _ -> lowerListMinMaxByValue apply (ICmp(W64, Lt)) (floatCompareCodeForIntCmp (ICmp(W64, Lt))) src
+                    | _ -> lowerIndexedCollectionMinMaxByValue apply (ICmp(W64, Lt)) (floatCompareCodeForIntCmp (ICmp(W64, Lt))) src) f source
+            | FSharpCollectionMaxBy, [ f; source ] ->
+                return! withApplier (fun apply src ->
+                    match src.Shape with
+                    | ListValue _ -> lowerListMinMaxByValue apply (ICmp(W64, Gt)) 2L src
+                    | _ -> lowerIndexedCollectionMinMaxByValue apply (ICmp(W64, Gt)) 2L src) f source
+            | _ -> return bad "no lowering"
+        }
+        match fusedRequest with
+        | Some(trailingStages, source, consumer) ->
+            match! tryFuseListPipeline env trailingStages source consumer with
+            | Some lowered -> return lowered
+            | None -> return! runStandard ()
+        | None -> return! runStandard ()
     }
 
 // ---------------------------------------------------------------------------
@@ -7479,25 +7737,537 @@ and private tryPipeIntoIntrinsic env (e: FSharpExpr) (f: FSharpExpr) (pipedArgs:
     // Peel lambda bindings and eta-expansions without entering a second lowering driver.
     let rec go (g: FSharpExpr) (remainingPiped: FSharpExpr list) : Lowering<LoweredExpr option> =
         lowering {
-            match stripWrappers g with
-            | Let((v, bind, _), body) when (match stripWrappers bind with Lambda _ -> true | _ -> false) ->
-                let id = freshIdent v.CompiledName
-                env.Lambdas[v] <- (stripWrappers bind, id)
-                env.LambdaUsedAsValue.Remove v |> ignore
-                return! go body remainingPiped
-            | Let((v, bind, _), body) ->
-                let! bound = lower env bind
-                let id = bindSourceValue env v
-                let! lowered = go body remainingPiped
-                return lowered |> Option.map (fun value -> { value with Expr = HL.Let([ id ], bound, value.Expr) })
-            | Lambda(p, lambdaBody) when not remainingPiped.IsEmpty ->
-                let! arg = valueOf env remainingPiped.Head
-                let id = bindSourceValue env p
-                let! lowered = go lambdaBody remainingPiped.Tail
-                return lowered |> Option.map (fun value -> { value with Expr = HL.Let([ id ], arg.Expr, value.Expr) })
-            | other -> return! resolveHead other [] remainingPiped
+            match resolveIntrinsicPipe [] g remainingPiped with
+            | Some m ->
+                registerMatchedLambdas env m.MatchedLambdas
+                return! Lowering.map Some (lowerIntrinsic env e m.Op m.ObjOpt m.Args)
+            | None ->
+                match stripWrappers g with
+                | Let((v, bind, _), body) when (match stripWrappers bind with Lambda _ -> true | _ -> false) ->
+                    let id = freshIdent v.CompiledName
+                    env.Lambdas[v] <- (stripWrappers bind, id)
+                    env.LambdaUsedAsValue.Remove v |> ignore
+                    return! go body remainingPiped
+                | Let((v, bind, _), body) ->
+                    let! bound = lower env bind
+                    let id = bindSourceValue env v
+                    let! lowered = go body remainingPiped
+                    return lowered |> Option.map (fun value -> { value with Expr = HL.Let([ id ], bound, value.Expr) })
+                | Lambda(p, lambdaBody) when not remainingPiped.IsEmpty ->
+                    let! arg = valueOf env remainingPiped.Head
+                    let id = bindSourceValue env p
+                    let! lowered = go lambdaBody remainingPiped.Tail
+                    return lowered |> Option.map (fun value -> { value with Expr = HL.Let([ id ], arg.Expr, value.Expr) })
+                | other -> return! resolveHead other [] remainingPiped
         }
     go f pipedArgs
+
+and private registerMatchedLambdas (env: Env) (lambdas: (FSharpMemberOrFunctionOrValue * FSharpExpr) list) =
+    for v, body in lambdas do
+        let id = freshIdent v.CompiledName
+        env.Lambdas[v] <- (body, id)
+        env.LambdaUsedAsValue.Remove v |> ignore
+
+/// Fuse Option.map / Option.bind producer chains into their consumer in a single branch with
+/// zero intermediate Some allocations, preserving evaluation order and lazy defaultWith thunks.
+and private tryFuseOptionPipeline env (resultShape: ValueShape) (sourceExpr: FSharpExpr) (consumer: OptionPipelineConsumer) : Lowering<LoweredExpr option> =
+    let stages, pendingLets, baseSrc = peelOptionProducers env sourceExpr
+    if stages.IsEmpty then
+        Lowering.result None
+    else
+        let hasBindStage = stages |> List.exists (function OptionBindStage _ -> true | _ -> false)
+        let canFuse =
+            match consumer with
+            | OptionDefaultValueConsumer _ -> true
+            | _ -> not hasBindStage
+        if not canFuse then
+            Lowering.result None
+        else
+            let unit_ = { Expr = unitLit; Shape = int32Shape }
+            let registerStageLambdas () =
+                for stage in stages do
+                    match stage with
+                    | OptionMapStage(_, ls)
+                    | OptionBindStage(_, ls) -> registerMatchedLambdas env ls
+            let lowerPendingLets () = lowering {
+                let acc = ResizeArray<Ident.Ident * HL.Expr>()
+                for v, b in pendingLets do
+                    let! bound = lower env b
+                    let id = bindSourceValue env v
+                    acc.Add(id, bound)
+                return List.ofSeq acc
+            }
+            let wrapPendingLets lets inner =
+                List.foldBack (fun (id, bound) acc -> HL.Let([ id ], bound, acc)) lets inner
+            lowering {
+                match consumer with
+                | OptionDefaultValueConsumer fallback when hasBindStage ->
+                    let! fallbackVal = valueOf env fallback
+                    let! loweredLets = lowerPendingLets ()
+                    let! baseVal = valueOf env baseSrc
+                    registerStageLambdas ()
+                    let baseId = freshOfShape "option_fused_src" baseVal.Shape
+                    let dId = freshIdent "option_fused_default"
+                    let dVar = HL.Var dId
+                    let baseElemShape = optionElementShape baseVal.Shape
+                    let baseItem =
+                        { Expr = aggregateSlotLoadExprForShape baseElemShape (lowerOptionGetValue (HL.Var baseId))
+                          Shape = baseElemShape }
+                    let rec buildBindOrMap (curItem: LoweredExpr) (remaining: OptionPipelineStage list) = lowering {
+                        match remaining with
+                        | [] ->
+                            let valueShape = mergeValueShape fallbackVal.Shape curItem.Shape
+                            return adaptCallArgumentForParamShape valueShape curItem, valueShape
+                        | OptionMapStage(f, _) :: rest ->
+                            let! mapped = (applierOf env f) UnknownValue [ curItem ]
+                            let mappedId = freshOfShape "option_fused_map" mapped.Shape
+                            let nextItem = { Expr = HL.Var mappedId; Shape = mapped.Shape }
+                            let! restExpr, outShape = buildBindOrMap nextItem rest
+                            return HL.Let([ mappedId ], mapped.Expr, restExpr), outShape
+                        | OptionBindStage(f, _) :: rest ->
+                            let! bound = (applierOf env f) UnknownValue [ curItem ]
+                            let boundId = freshOfShape "option_fused_bind" bound.Shape
+                            let boundElemShape = optionElementShape bound.Shape
+                            let nextItem =
+                                { Expr = aggregateSlotLoadExprForShape boundElemShape (lowerOptionGetValue (HL.Var boundId))
+                                  Shape = boundElemShape }
+                            let! restExpr, outShape = buildBindOrMap nextItem rest
+                            let expr =
+                                HL.Let(
+                                    [ boundId ],
+                                    bound.Expr,
+                                    HL.IfRawBool(privateOptionSomeTest (HL.Var boundId), restExpr, dVar))
+                            return expr, outShape
+                    }
+                    let! someBody, outShape = buildBindOrMap baseItem stages
+                    let defaultExpr = adaptCallArgumentForParamShape outShape fallbackVal
+                    return Some {
+                        Expr =
+                            HL.Let(
+                                [ dId ],
+                                defaultExpr,
+                                wrapPendingLets loweredLets (
+                                    HL.Let(
+                                        [ baseId ],
+                                        baseVal.Expr,
+                                        HL.IfRawBool(privateOptionSomeTest (HL.Var baseId), someBody, dVar))))
+                        Shape = outShape
+                    }
+                | _ ->
+                    let! fallbackValOpt =
+                        match consumer with
+                        | OptionDefaultValueConsumer fallback -> Lowering.map Some (valueOf env fallback)
+                        | _ -> Lowering.result None
+                    let! loweredLets = lowerPendingLets ()
+                    let! baseVal = valueOf env baseSrc
+                    registerStageLambdas ()
+                    let baseId = freshOfShape "option_fused_src" baseVal.Shape
+                    let baseElemShape = optionElementShape baseVal.Shape
+                    let baseItem =
+                        { Expr = aggregateSlotLoadExprForShape baseElemShape (lowerOptionGetValue (HL.Var baseId))
+                          Shape = baseElemShape }
+                    let rec applyMapStages (curItem: LoweredExpr) (remaining: OptionPipelineStage list) = lowering {
+                        match remaining with
+                        | [] ->
+                            match consumer with
+                            | OptionDefaultValueConsumer _ ->
+                                let fallbackVal = fallbackValOpt.Value
+                                let valueShape = mergeValueShape fallbackVal.Shape curItem.Shape
+                                return adaptCallArgumentForParamShape valueShape curItem, intLit 0L, valueShape
+                            | OptionDefaultWithConsumer thunk ->
+                                let! fallback = (applierOf env thunk) curItem.Shape [ unit_ ]
+                                let valueShape = mergeValueShape fallback.Shape curItem.Shape
+                                return
+                                    adaptCallArgumentForParamShape valueShape curItem,
+                                    adaptCallArgumentForParamShape valueShape fallback,
+                                    valueShape
+                            | OptionIsSomeConsumer wantSome ->
+                                return
+                                    intLit (if wantSome then 1L else 0L),
+                                    intLit (if wantSome then 0L else 1L),
+                                    int32Shape
+                            | OptionBindConsumer g ->
+                                let! bound = (applierOf env g) resultShape [ curItem ]
+                                let outShape =
+                                    match bound.Shape with
+                                    | OptionValue _ -> bound.Shape
+                                    | _ -> OptionValue UnknownValue
+                                return bound.Expr, lowerOptionNone (), outShape
+                            | OptionMapConsumer g ->
+                                let! mapped = (applierOf env g) UnknownValue [ curItem ]
+                                let mappedId = freshOfShape "option_fused_map" mapped.Shape
+                                let someExpr =
+                                    HL.Let(
+                                        [ mappedId ],
+                                        mapped.Expr,
+                                        lowerOptionSomeValue { Expr = HL.Var mappedId; Shape = mapped.Shape })
+                                return someExpr, lowerOptionNone (), OptionValue mapped.Shape
+                        | OptionMapStage(f, _) :: rest ->
+                            let! mapped = (applierOf env f) UnknownValue [ curItem ]
+                            let mappedId = freshOfShape "option_fused_map" mapped.Shape
+                            let nextItem = { Expr = HL.Var mappedId; Shape = mapped.Shape }
+                            let! someRest, noneExpr, outShape = applyMapStages nextItem rest
+                            return HL.Let([ mappedId ], mapped.Expr, someRest), noneExpr, outShape
+                        | OptionBindStage _ :: _ -> return failwith "unreachable"
+                    }
+                    let! someBody, noneBody, outShape = applyMapStages baseItem stages
+                    match fallbackValOpt with
+                    | Some fallbackVal ->
+                        let dId = freshIdent "option_fused_default"
+                        let defaultExpr = adaptCallArgumentForParamShape outShape fallbackVal
+                        return Some {
+                            Expr =
+                                HL.Let(
+                                    [ dId ],
+                                    defaultExpr,
+                                    wrapPendingLets loweredLets (
+                                        HL.Let(
+                                            [ baseId ],
+                                            baseVal.Expr,
+                                            HL.IfRawBool(privateOptionSomeTest (HL.Var baseId), someBody, HL.Var dId))))
+                            Shape = outShape
+                        }
+                    | None ->
+                        return Some {
+                            Expr =
+                                wrapPendingLets loweredLets (
+                                    HL.Let(
+                                        [ baseId ],
+                                        baseVal.Expr,
+                                        HL.IfRawBool(privateOptionSomeTest (HL.Var baseId), someBody, noneBody)))
+                            Shape = outShape
+                        }
+            }
+
+and private peelListProducers (env: Env) (e: FSharpExpr) : ListPipelineStage list * (FSharpMemberOrFunctionOrValue * FSharpExpr) list * FSharpExpr =
+    match stripWrappers e with
+    | Value v when env.PipelineDefs.ContainsKey v ->
+        peelListProducers env env.PipelineDefs[v]
+    | Let((v, bind, _), body) when not v.IsMutable && not (env.Cells.Contains v) ->
+        match stripWrappers bind with
+        | Lambda _ as lam ->
+            let stages, lets, baseSrc = peelListProducers env body
+            match stages with
+            | first :: rest -> { first with StageLambdas = (v, lam) :: first.StageLambdas } :: rest, lets, baseSrc
+            | [] -> [], (v, bind) :: lets, baseSrc
+        | _ ->
+            let stages, lets, baseSrc = peelListProducers env body
+            if stages.IsEmpty then [], [], e
+            else stages, (v, bind) :: lets, baseSrc
+    | _ ->
+        match tryMatchIntrinsicExpr e with
+        | Some { MatchedLambdas = lambdas; Op = SymbolKeys.CollectionOp(SymbolKeys.ListModule, FSharpCollectionMap); ObjOpt = None; Args = [ f; src ] } ->
+            let earlier, lets, baseSrc = peelListProducers env src
+            let expectedElem = shapeOfIn env e.Type |> arrayElementShape
+            earlier @ [ { Kind = ListMapStage(f, expectedElem); StageLambdas = lambdas } ], lets, baseSrc
+        | Some { MatchedLambdas = lambdas; Op = SymbolKeys.CollectionOp(SymbolKeys.ListModule, FSharpCollectionMapi); ObjOpt = None; Args = [ f; src ] } ->
+            let earlier, lets, baseSrc = peelListProducers env src
+            let expectedElem = shapeOfIn env e.Type |> arrayElementShape
+            earlier @ [ { Kind = ListMapiStage(f, expectedElem); StageLambdas = lambdas } ], lets, baseSrc
+        | Some { MatchedLambdas = lambdas; Op = SymbolKeys.CollectionOp(SymbolKeys.ListModule, FSharpCollectionFilter); ObjOpt = None; Args = [ f; src ] } ->
+            let earlier, lets, baseSrc = peelListProducers env src
+            earlier @ [ { Kind = ListFilterStage f; StageLambdas = lambdas } ], lets, baseSrc
+        | Some { MatchedLambdas = lambdas; Op = SymbolKeys.CollectionOp(SymbolKeys.ListModule, FSharpCollectionChoose); ObjOpt = None; Args = [ f; src ] } ->
+            let earlier, lets, baseSrc = peelListProducers env src
+            earlier @ [ { Kind = ListChooseStage f; StageLambdas = lambdas } ], lets, baseSrc
+        | _ -> [], [], e
+
+/// Fuse one or more List.{map,mapi,filter,choose} producers into their List consumer in a single
+/// loop with zero intermediate list allocations, preserving left-to-right order and early exit.
+and private tryFuseListPipeline env (trailingStages: ListPipelineStage list) (sourceExpr: FSharpExpr) (consumer: ListPipelineConsumer) : Lowering<LoweredExpr option> =
+    let leadingStages, pendingLets, baseSrc = peelListProducers env sourceExpr
+    if leadingStages.IsEmpty then
+        Lowering.result None
+    else
+        let stages = leadingStages @ trailingStages
+        lowering {
+            let! foldInitialOpt =
+                match consumer with
+                | ListFoldConsumer(_, stateExpr) -> Lowering.map Some (valueOf env stateExpr)
+                | _ -> Lowering.result None
+            let loweredLets = ResizeArray<Ident.Ident * HL.Expr>()
+            for v, b in pendingLets do
+                let! bound = lower env b
+                let id = bindSourceValue env v
+                loweredLets.Add(id, bound)
+            let! src = immediateSequenceValue env baseSrc
+            for stage in stages do
+                registerMatchedLambdas env stage.StageLambdas
+            let baseElemShape = arrayElementShape src.Shape
+            let sourceId = freshOfShape "list_fused_source" (ListValue baseElemShape)
+            let curId = freshOfShape "list_fused_cur" (ListValue baseElemShape)
+            let itemId = freshOfShape "list_fused_item" baseElemShape
+            let cur = HL.Var curId
+            let stageWithIdx =
+                stages |> List.map (fun s ->
+                    match s.Kind with
+                    | ListMapiStage _ -> s, Some(freshIdent "list_fused_mapi_idx")
+                    | _ -> s, None)
+            let mutable foldAccBind : (Ident.Ident * HL.Expr) option = None
+            let mutable extraCond : HL.Expr option = None
+            let mutable wrapLoop : (HL.Expr -> HL.Expr) = id
+            let mutable outShape : ValueShape = UnknownValue
+
+            let consume (finalItem: LoweredExpr) : Lowering<HL.Expr> = lowering {
+                match consumer with
+                | ListTailConsConsumer ->
+                    outShape <- ListValue finalItem.Shape
+                    let headId = freshOfShape "list_fused_head" (ListValue finalItem.Shape)
+                    let tailId = freshOfShape "list_fused_tail" (ListValue finalItem.Shape)
+                    let cellId = freshOfShape "list_fused_cell" (ListValue finalItem.Shape)
+                    let cell = listConsWithHeadShape finalItem.Expr listNilValue finalItem.Shape
+                    let sentinel = fsharpListConsWithMask (intLit 0L) listNilValue false
+                    wrapLoop <- (fun loopExpr ->
+                        HL.Let(
+                            [ headId ],
+                            sentinel,
+                            HL.Let(
+                                [ tailId ],
+                                HL.Var headId,
+                                HL.Seq(loopExpr, listTailUnchecked (HL.Var headId)))))
+                    return
+                        HL.Let(
+                            [ cellId ],
+                            cell,
+                            HL.Seq(
+                                fsharpPackedFieldSet (HL.Var tailId) 1L (HL.Var cellId),
+                                HL.Set(tailId, HL.Var cellId)))
+                | ListFoldConsumer(f, _) ->
+                    let initial = foldInitialOpt.Value
+                    let accId = freshOfShape "list_fused_fold_acc" initial.Shape
+                    let acc = { Expr = HL.Var accId; Shape = initial.Shape }
+                    let! applied = (applierOf env f) UnknownValue [ acc; finalItem ]
+                    outShape <- mergeValueShape initial.Shape applied.Shape
+                    foldAccBind <- Some(accId, initial.Expr)
+                    wrapLoop <- (fun loopExpr -> HL.Seq(loopExpr, HL.Var accId))
+                    return HL.Set(accId, applied.Expr)
+                | ListSumConsumer ->
+                    let accShape = numericAccumulatorShape finalItem.Shape
+                    let resultId = freshOfShape "list_fused_sum" accShape
+                    let valueId = freshOfShape "list_fused_sum_val" finalItem.Shape
+                    let current = { Expr = HL.Var resultId; Shape = accShape }
+                    let selected = { Expr = HL.Var valueId; Shape = finalItem.Shape }
+                    let sum = numericBinary (IAdd W64) 0L [ current; selected ]
+                    outShape <- sum.Shape
+                    wrapLoop <- (fun loopExpr ->
+                        HL.Let([ resultId ], numericZeroExprForShape accShape, HL.Seq(loopExpr, HL.Var resultId)))
+                    return HL.Let([ valueId ], finalItem.Expr, HL.Set(resultId, sum.Expr))
+                | ListSumByConsumer f ->
+                    let! selected = (applierOf env f) UnknownValue [ finalItem ]
+                    let accShape = numericAccumulatorShape selected.Shape
+                    let resultId = freshOfShape "list_fused_sumby" accShape
+                    let valueId = freshOfShape "list_fused_sumby_val" selected.Shape
+                    let current = { Expr = HL.Var resultId; Shape = accShape }
+                    let selectedVal = { Expr = HL.Var valueId; Shape = selected.Shape }
+                    let sum = numericBinary (IAdd W64) 0L [ current; selectedVal ]
+                    outShape <- sum.Shape
+                    wrapLoop <- (fun loopExpr ->
+                        HL.Let([ resultId ], numericZeroExprForShape accShape, HL.Seq(loopExpr, HL.Var resultId)))
+                    return HL.Let([ valueId ], selected.Expr, HL.Set(resultId, sum.Expr))
+                | ListExistsConsumer(f, wantExists) ->
+                    let resultId = freshIdent "list_fused_pred"
+                    let! pred = (applierOf env f) int32Shape [ finalItem ]
+                    outShape <- int32Shape
+                    extraCond <-
+                        if wantExists then Some(HL.Op(ICmp(W64, Eq), [ HL.Var resultId; intLit 0L ]))
+                        else Some(HL.Var resultId)
+                    wrapLoop <- (fun loopExpr ->
+                        HL.Let([ resultId ], intLit (if wantExists then 0L else 1L), HL.Seq(loopExpr, HL.Var resultId)))
+                    return
+                        if wantExists then
+                            HL.IfRawBool(pred.Expr, HL.Set(resultId, intLit 1L), intLit 0L)
+                        else
+                            HL.IfRawBool(pred.Expr, intLit 0L, HL.Set(resultId, intLit 0L))
+                | ListIterConsumer f ->
+                    let! applied = (applierOf env f) UnknownValue [ finalItem ]
+                    outShape <- int32Shape
+                    wrapLoop <- (fun loopExpr -> HL.Seq(loopExpr, intLit 0L))
+                    return HL.Seq(applied.Expr, intLit 0L)
+                | ListTryPickConsumer f ->
+                    let foundId = freshIdent "list_fused_trypick_found"
+                    let! picked = (applierOf env f) UnknownValue [ finalItem ]
+                    let resElemShape = optionElementShape picked.Shape
+                    let resOptShape =
+                        match picked.Shape with
+                        | OptionValue _ -> picked.Shape
+                        | _ -> OptionValue resElemShape
+                    let resultId = freshOfShape "list_fused_trypick_res" resOptShape
+                    let pickedId = freshOfShape "list_fused_trypick_picked" resOptShape
+                    outShape <- resOptShape
+                    extraCond <- Some(HL.Op(ICmp(W64, Eq), [ HL.Var foundId; intLit 0L ]))
+                    wrapLoop <- (fun loopExpr ->
+                        HL.Let(
+                            [ foundId ],
+                            intLit 0L,
+                            HL.Let(
+                                [ resultId ],
+                                statedAs ValueKind.Value (lowerOptionNone ()),
+                                HL.Seq(loopExpr, HL.Var resultId))))
+                    return
+                        HL.Let(
+                            [ pickedId ],
+                            picked.Expr,
+                            HL.IfRawBool(
+                                privateOptionSomeTest (HL.Var pickedId),
+                                HL.Seq(HL.Set(foundId, intLit 1L), HL.Set(resultId, HL.Var pickedId)),
+                                intLit 0L))
+                | ListTryFindConsumer f ->
+                    let foundId = freshIdent "list_fused_tryfind_found"
+                    let resOptShape = OptionValue finalItem.Shape
+                    let resultId = freshOfShape "list_fused_tryfind_res" resOptShape
+                    let copyId = freshOfShape "list_fused_tryfind_item" finalItem.Shape
+                    let! pred = (applierOf env f) int32Shape [ finalItem ]
+                    let itemCopy = { Expr = HL.Var copyId; Shape = finalItem.Shape }
+                    outShape <- resOptShape
+                    extraCond <- Some(HL.Op(ICmp(W64, Eq), [ HL.Var foundId; intLit 0L ]))
+                    wrapLoop <- (fun loopExpr ->
+                        HL.Let(
+                            [ foundId ],
+                            intLit 0L,
+                            HL.Let(
+                                [ resultId ],
+                                statedAs ValueKind.Value (lowerOptionNone ()),
+                                HL.Seq(loopExpr, HL.Var resultId))))
+                    return
+                        HL.Let(
+                            [ copyId ],
+                            finalItem.Expr,
+                            HL.IfRawBool(
+                                pred.Expr,
+                                HL.Seq(HL.Set(foundId, intLit 1L), HL.Set(resultId, lowerOptionSomeValue itemCopy)),
+                                intLit 0L))
+                | ListToArrayConsumer resultShape ->
+                    let targetElemShape =
+                        let expectedElem = arrayElementShape resultShape
+                        if expectedElem <> UnknownValue then expectedElem else finalItem.Shape
+                    let storedExpr = adaptCallArgumentForParamShape targetElemShape finalItem
+                    outShape <- ArrayValue targetElemShape
+                    let hasFilter =
+                        stages |> List.exists (fun s ->
+                            match s.Kind with ListFilterStage _ | ListChooseStage _ -> true | _ -> false)
+                    if hasFilter then
+                        let bufId = freshOfShape "list_fused_arr_buf" (ResizeArrayValue targetElemShape)
+                        wrapLoop <- (fun loopExpr ->
+                            HL.Let(
+                                [ bufId ],
+                                fsharpResizeArrayNew (),
+                                HL.Seq(
+                                    loopExpr,
+                                    lowerArrayCopyValue { Expr = HL.Var bufId; Shape = ResizeArrayValue targetElemShape })))
+                        return resizeArrayPushValue targetElemShape (HL.Var bufId) storedExpr
+                    else
+                        let lenId = freshIdent "list_fused_arr_len"
+                        let arrId = freshOfShape "list_fused_arr" (ArrayValue targetElemShape)
+                        let arrIdxId = freshIdent "list_fused_arr_i"
+                        wrapLoop <- (fun loopExpr ->
+                            HL.Let(
+                                [ lenId ],
+                                lowerListLengthValue (HL.Var sourceId),
+                                HL.Let(
+                                    [ arrId ],
+                                    fsharpFixedArrayAlloc targetElemShape (HL.Var lenId),
+                                    HL.Let(
+                                        [ arrIdxId ],
+                                        intLit 0L,
+                                        HL.Seq(loopExpr, HL.Var arrId)))))
+                        return
+                            HL.Seq(
+                                emitIgnored
+                                    (fsharpArraySetRawForShape targetElemShape (HL.Var arrId) (HL.Var arrIdxId) storedExpr)
+                                    (HL.Set(arrIdxId, HL.Op(IAdd W64, [ HL.Var arrIdxId; intLit 1L ]))),
+                                intLit 0L)
+            }
+
+            let rec buildStageChain (curItem: LoweredExpr) (remaining: (ListPipelineStage * Ident.Ident option) list) = lowering {
+                match remaining with
+                | [] -> return! consume curItem
+                | (stage, idxOpt) :: rest ->
+                    match stage.Kind with
+                    | ListMapStage(f, expectedElem) ->
+                        let! mapped = (applierOf env f) expectedElem [ curItem ]
+                        let mappedId = freshOfShape "list_fused_map" mapped.Shape
+                        let nextItem = { Expr = HL.Var mappedId; Shape = mapped.Shape }
+                        let! restExpr = buildStageChain nextItem rest
+                        return HL.Let([ mappedId ], mapped.Expr, restExpr)
+                    | ListMapiStage(f, expectedElem) ->
+                        let idxId = idxOpt.Value
+                        let idxItem = { Expr = HL.Var idxId; Shape = int32Shape }
+                        let! mapped = (applierOf env f) expectedElem [ idxItem; curItem ]
+                        let mappedId = freshOfShape "list_fused_mapi" mapped.Shape
+                        let nextItem = { Expr = HL.Var mappedId; Shape = mapped.Shape }
+                        let! restExpr = buildStageChain nextItem rest
+                        return
+                            HL.Let(
+                                [ mappedId ],
+                                mapped.Expr,
+                                HL.Seq(
+                                    HL.Set(idxId, HL.Op(IAdd W64, [ HL.Var idxId; intLit 1L ])),
+                                    restExpr))
+                    | ListFilterStage f ->
+                        let! pred = (applierOf env f) int32Shape [ curItem ]
+                        let! restExpr = buildStageChain curItem rest
+                        return HL.IfRawBool(pred.Expr, restExpr, intLit 0L)
+                    | ListChooseStage f ->
+                        let! applied = (applierOf env f) UnknownValue [ curItem ]
+                        let chosenId = freshOfShape "list_fused_choose" applied.Shape
+                        let elemShape = optionElementShape applied.Shape
+                        let nextItem =
+                            { Expr = aggregateSlotLoadExprForShape elemShape (lowerOptionGetValue (HL.Var chosenId))
+                              Shape = elemShape }
+                        let! restExpr = buildStageChain nextItem rest
+                        return
+                            HL.Let(
+                                [ chosenId ],
+                                applied.Expr,
+                                HL.IfRawBool(
+                                    privateOptionSomeTest (HL.Var chosenId),
+                                    restExpr,
+                                    intLit 0L))
+            }
+
+            let baseItem = { Expr = HL.Var itemId; Shape = baseElemShape }
+            let! stageBodyExpr = buildStageChain baseItem stageWithIdx
+            let loopCond =
+                match extraCond with
+                | Some cond -> HL.Op(IAnd W64, [ listIsConsRaw cur; cond ])
+                | None -> listIsConsRaw cur
+            let loopBody =
+                HL.Let(
+                    [ itemId ],
+                    listHeadValueForShape baseElemShape cur,
+                    HL.Seq(
+                        stageBodyExpr,
+                        HL.Set(curId, listTailUnchecked cur)))
+            let loopExpr = HL.rawBoolWhileLoop loopCond loopBody
+            let withMapiIndices =
+                List.foldBack
+                    (fun (_, idxOpt) acc ->
+                        match idxOpt with
+                        | Some idxId -> HL.Let([ idxId ], intLit 0L, acc)
+                        | None -> acc)
+                    stageWithIdx
+                    loopExpr
+            let wrappedLoop = wrapLoop withMapiIndices
+            let bodyWithSource =
+                List.foldBack
+                    (fun (id, bound) acc -> HL.Let([ id ], bound, acc))
+                    (List.ofSeq loweredLets)
+                    (HL.Let(
+                        [ sourceId ],
+                        lowerToListValue src,
+                        HL.Let(
+                            [ curId ],
+                            HL.Var sourceId,
+                            wrappedLoop)))
+            let finalExpr =
+                match foldAccBind with
+                | Some(accId, initExpr) -> HL.Let([ accId ], initExpr, bodyWithSource)
+                | None -> bodyWithSource
+            return Some {
+                Expr = finalExpr
+                Shape = outShape
+            }
+        }
 
 /// A call whose out-parameter has been desugared to `AddressOf`: `Int32.TryParse(s, &out)` and
 /// `dict.TryGetValue(k, &out)`. FCS lowers the tuple-pattern idiom to a mutable temp + this call,
@@ -8328,6 +9098,7 @@ let private newEntryEnv () : Env =
       SpecNames = HashSet<string>()
       CaptureShapes = Dictionary<_, _>()
       Cells = HashSet<_>(symbolIdentity)
+      PipelineDefs = Dictionary<_, _>(symbolIdentity)
       CellRequests = HashSet<_>(symbolIdentity)
       KnownTypes = Dictionary<_, _>(symbolIdentity) }
 
