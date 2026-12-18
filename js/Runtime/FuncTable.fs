@@ -47,6 +47,7 @@ let mutable private tablePtr: nativeint =
 // Capacity is effectively unlimited (limited by virtual address space)
 let mutable private capacity = int (reservationSize / 8L)
 let mutable private count = 0
+let private tableLock = obj()
 let private activationCountPtr = Js.Asm.Memory.StableAlloc.allocFixed Js.Asm.Memory.StableAlloc.FuncTableActivationCountAddress 8
 
 type Snapshot =
@@ -58,26 +59,35 @@ let baseAddress () : nativeint = tablePtr
 
 /// Allocate a slot (placeholder), return its index. Address set later via patch.
 let allocSlot () : int =
-    if count >= capacity then
-        failwithf "FuncTable exhausted: %d entries (4GB limit)" count
-    let idx = count
-    // Slot is already 0 (demand-zero from mmap)
-    count <- count + 1
-    idx
+    lock tableLock (fun () ->
+        if count >= capacity then
+            failwithf "FuncTable exhausted: %d entries (4GB limit)" count
+        let idx = count
+        // Slot is already 0 (demand-zero from mmap)
+        count <- count + 1
+        idx)
 
 /// Register a code address, return its index
 let register (codeAddr: int64) : int =
-    let idx = allocSlot ()
-    Marshal.WriteInt64(tablePtr + nativeint (idx * 8), codeAddr)
-    idx
+    lock tableLock (fun () ->
+        if count >= capacity then
+            failwithf "FuncTable exhausted: %d entries (4GB limit)" count
+        let idx = count
+        Marshal.WriteInt64(tablePtr + nativeint (idx * 8), codeAddr)
+        System.Threading.Thread.MemoryBarrier()
+        count <- count + 1
+        idx)
 
 /// Patch slot at index with a real address
 let patch (idx: int) (codeAddr: int64) =
+    System.Threading.Thread.MemoryBarrier()
     Marshal.WriteInt64(tablePtr + nativeint (idx * 8), codeAddr)
 
 /// Look up a code address by index
 let lookup (idx: int) : int64 =
-    Marshal.ReadInt64(tablePtr + nativeint (idx * 8))
+    let v = Marshal.ReadInt64(tablePtr + nativeint (idx * 8))
+    System.Threading.Thread.MemoryBarrier()
+    v
 
 // ---------------------------------------------------------------------------
 // Per-function metadata of page (baseline) functions, indexed by FuncIdx like the
@@ -412,24 +422,26 @@ let private releaseSources () =
     clearCodePositions ()
 
 let snapshot () =
-    let bytes = Array.zeroCreate<byte> (count * 8)
-    if bytes.Length > 0 then
-        Marshal.Copy(tablePtr, bytes, 0, bytes.Length)
-    { Count = count; Bytes = bytes }
+    lock tableLock (fun () ->
+        let bytes = Array.zeroCreate<byte> (count * 8)
+        if bytes.Length > 0 then
+            Marshal.Copy(tablePtr, bytes, 0, bytes.Length)
+        { Count = count; Bytes = bytes })
 
 let restore (image: Snapshot) =
-    let newCount = max 0 image.Count
-    let byteCount = newCount * 8
-    if newCount > capacity then
-        failwithf "FuncTable snapshot too large: %d entries (capacity %d)" newCount capacity
-    if byteCount > 0 then
-        Marshal.Copy(image.Bytes, 0, tablePtr, min image.Bytes.Length byteCount)
-    if count > newCount then
-        for idx = newCount to count - 1 do
-            Marshal.WriteInt64(tablePtr + nativeint (idx * 8), 0L)
-            clearMeta idx
-    count <- newCount
-    Marshal.WriteInt64(activationCountPtr, 0L)
+    lock tableLock (fun () ->
+        let newCount = max 0 image.Count
+        let byteCount = newCount * 8
+        if newCount > capacity then
+            failwithf "FuncTable snapshot too large: %d entries (capacity %d)" newCount capacity
+        if byteCount > 0 then
+            Marshal.Copy(image.Bytes, 0, tablePtr, min image.Bytes.Length byteCount)
+        if count > newCount then
+            for idx = newCount to count - 1 do
+                Marshal.WriteInt64(tablePtr + nativeint (idx * 8), 0L)
+                clearMeta idx
+        count <- newCount
+        Marshal.WriteInt64(activationCountPtr, 0L))
 
 /// Counter used by activation stubs that patch a function-table slot on first call.
 let activationCountAddress () : nativeint =
@@ -441,10 +453,11 @@ let reset () =
     // Generated code still embeds the FuncTable base in several paths; unmapping
     // and remapping here can make old in-process stubs or snapshot-restored code
     // observe a stale table base during repeated test resets.
-    if count > 0 then
-        for idx = 0 to count - 1 do
-            Marshal.WriteInt64(tablePtr + nativeint (idx * 8), 0L)
-            clearMeta idx
-    releaseSources ()
-    count <- 0
-    Marshal.WriteInt64(activationCountPtr, 0L)
+    lock tableLock (fun () ->
+        if count > 0 then
+            for idx = 0 to count - 1 do
+                Marshal.WriteInt64(tablePtr + nativeint (idx * 8), 0L)
+                clearMeta idx
+        releaseSources ()
+        count <- 0
+        Marshal.WriteInt64(activationCountPtr, 0L))

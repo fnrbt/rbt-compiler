@@ -3,6 +3,7 @@ module Js.Runtime.NameSymbols
 open System
 open System.Collections.Generic
 open System.Runtime.InteropServices
+open System.Threading
 
 [<Literal>]
 let EntrySize = 16
@@ -28,6 +29,16 @@ let MapHashOffset = 0
 [<Literal>]
 let MapSymbolOffset = 8
 
+[<Literal>]
+let private maxTableEntries = 4194304
+
+[<Literal>]
+let private maxMapEntries = 4194304
+
+[<Literal>]
+let private initialMapCapacity = 65536
+
+let private nameSymbolsLock = obj()
 let mutable private tableBase = 0n
 let mutable private capacity = 0
 let mutable private count = 1
@@ -35,6 +46,7 @@ let mutable private mapBase = 0n
 let mutable private mapCapacity = 0
 let mutable private mapUsed = 0
 let mutable private heapBaseForTable = 0n
+let private retiredMapBases = ResizeArray<nativeint>()
 let private internCache = Dictionary<string, struct(int32 * int32 * int64)>(StringComparer.Ordinal)
 
 type Snapshot = {
@@ -46,109 +58,100 @@ type Snapshot = {
     MapBytes: byte[]
 }
 
-let private writeContext () =
+let private mapReservationBytes = unativeint (int64 maxMapEntries * int64 MapEntrySize)
+let private tableReservationBytes = unativeint (int64 maxTableEntries * int64 EntrySize)
+
+let private allocMmapSlab (bytes: unativeint) =
+    let flags =
+        Js.Asm.Memory.Unix.MAP_PRIVATE
+        ||| Js.Asm.Memory.Unix.MAP_ANON_FLAG
+        ||| Js.Asm.Memory.Unix.MAP_NORESERVE_FLAG
+    let prot = Js.Asm.Memory.Unix.PROT_READ ||| Js.Asm.Memory.Unix.PROT_WRITE
+    let ptr = Js.Asm.Memory.Unix.mmap(0n, bytes, prot, flags, -1, 0L)
+    if ptr = nativeint -1 then
+        failwithf "NameSymbols mmap failed: %d" (Marshal.GetLastWin32Error())
+    ptr
+
+let private freeRetiredMapsUnsafe () =
+    for ptr in retiredMapBases do
+        if ptr <> 0n then
+            Js.Asm.Memory.Unix.munmap(ptr, mapReservationBytes) |> ignore
+    retiredMapBases.Clear()
+
+let private writeContextUnsafe () =
+    Thread.MemoryBarrier()
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NameTableBase) (int64 tableBase)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NameTableCount) (int64 count)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NameTableCapacity) (int64 capacity)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NameMapBase) (int64 mapBase)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NameMapCapacity) (int64 mapCapacity)
 
-let private clearTableMemory (basePtr: nativeint) (entryCapacity: int) =
-    for i = 0 to entryCapacity * EntrySize - 1 do
-        Marshal.WriteByte(basePtr + nativeint i, 0uy)
+let private ensureTableAllocatedUnsafe () =
+    if tableBase = 0n then
+        tableBase <- allocMmapSlab tableReservationBytes
 
-let private allocateTable entryCapacity =
-    let ptr = Marshal.AllocHGlobal(nativeint (entryCapacity * EntrySize))
-    clearTableMemory ptr entryCapacity
-    ptr
+let private zeroTablePrefixUnsafe (entriesToClear: int) =
+    if tableBase <> 0n && entriesToClear > 0 then
+        let byteCount = min maxTableEntries entriesToClear * EntrySize
+        System.Span<byte>(tableBase.ToPointer(), byteCount).Clear()
 
-let private clearMapMemory (basePtr: nativeint) (entryCapacity: int) =
-    for i = 0 to entryCapacity * MapEntrySize - 1 do
-        Marshal.WriteByte(basePtr + nativeint i, 0uy)
-
-let private allocateMap entryCapacity =
-    let ptr = Marshal.AllocHGlobal(nativeint (entryCapacity * MapEntrySize))
-    clearMapMemory ptr entryCapacity
-    ptr
-
-let private resetForHeap () =
+let private resetForHeapUnsafe () =
     internCache.Clear()
-    if tableBase <> 0n then
-        Marshal.FreeHGlobal(tableBase)
+    ensureTableAllocatedUnsafe ()
+    zeroTablePrefixUnsafe (max count capacity)
     if mapBase <> 0n then
-        Marshal.FreeHGlobal(mapBase)
+        Js.Asm.Memory.Unix.munmap(mapBase, mapReservationBytes) |> ignore
+        mapBase <- 0n
+    freeRetiredMapsUnsafe ()
     capacity <- 1024
-    tableBase <- allocateTable capacity
-    mapCapacity <- 2048
-    mapBase <- allocateMap mapCapacity
+    mapCapacity <- initialMapCapacity
+    mapBase <- allocMmapSlab mapReservationBytes
     mapUsed <- 0
     count <- 1
     heapBaseForTable <- Js.Runtime.Heap.get().HeapBase
-    writeContext()
+    writeContextUnsafe ()
+
+let private ensureInitializedUnsafe () =
+    let currentHeapBase = Js.Runtime.Heap.get().HeapBase
+    if tableBase = 0n || mapBase = 0n || heapBaseForTable <> currentHeapBase then
+        resetForHeapUnsafe ()
 
 let ensureInitialized () =
-    let currentHeapBase = Js.Runtime.Heap.get().HeapBase
-    if tableBase = 0n || heapBaseForTable <> currentHeapBase then
-        resetForHeap()
+    lock nameSymbolsLock (fun () -> ensureInitializedUnsafe ())
 
 let resetForCurrentWorld () =
-    resetForHeap()
+    lock nameSymbolsLock (fun () -> resetForHeapUnsafe ())
 
 let installInContext () =
-    ensureInitialized()
-    writeContext()
+    lock nameSymbolsLock (fun () ->
+        ensureInitializedUnsafe ()
+        writeContextUnsafe ())
 
 let snapshot () =
-    ensureInitialized()
-    let tableBytes = Array.zeroCreate<byte> (capacity * EntrySize)
-    let mapBytes = Array.zeroCreate<byte> (mapCapacity * MapEntrySize)
-    if tableBytes.Length > 0 then
-        Marshal.Copy(tableBase, tableBytes, 0, tableBytes.Length)
-    if mapBytes.Length > 0 then
-        Marshal.Copy(mapBase, mapBytes, 0, mapBytes.Length)
-    { Capacity = capacity
-      Count = count
-      MapCapacity = mapCapacity
-      MapUsed = mapUsed
-      TableBytes = tableBytes
-      MapBytes = mapBytes }
+    lock nameSymbolsLock (fun () ->
+        ensureInitializedUnsafe ()
+        let tableBytes = Array.zeroCreate<byte> (capacity * EntrySize)
+        let mapBytes = Array.zeroCreate<byte> (mapCapacity * MapEntrySize)
+        if tableBytes.Length > 0 then
+            Marshal.Copy(tableBase, tableBytes, 0, tableBytes.Length)
+        if mapBytes.Length > 0 then
+            Marshal.Copy(mapBase, mapBytes, 0, mapBytes.Length)
+        { Capacity = capacity
+          Count = count
+          MapCapacity = mapCapacity
+          MapUsed = mapUsed
+          TableBytes = tableBytes
+          MapBytes = mapBytes })
 
-let restore (image: Snapshot) =
-    internCache.Clear()
-    if tableBase <> 0n then
-        Marshal.FreeHGlobal(tableBase)
-    if mapBase <> 0n then
-        Marshal.FreeHGlobal(mapBase)
-    capacity <- max 1 image.Capacity
-    count <- max 1 image.Count
-    mapCapacity <- max 1 image.MapCapacity
-    mapUsed <- image.MapUsed
-    tableBase <- allocateTable capacity
-    mapBase <- allocateMap mapCapacity
-    let tableBytes = image.TableBytes
-    let mapBytes = image.MapBytes
-    if tableBytes.Length > 0 then
-        Marshal.Copy(tableBytes, 0, tableBase, min tableBytes.Length (capacity * EntrySize))
-    if mapBytes.Length > 0 then
-        Marshal.Copy(mapBytes, 0, mapBase, min mapBytes.Length (mapCapacity * MapEntrySize))
-    heapBaseForTable <- Js.Runtime.Heap.get().HeapBase
-    writeContext()
-
-let private ensureCapacity needed =
-    ensureInitialized()
+let private ensureCapacityUnsafe needed =
+    ensureInitializedUnsafe ()
     if needed > capacity then
-        let oldBase = tableBase
-        let oldCapacity = capacity
-        while needed > capacity do
-            capacity <- capacity * 2
-        tableBase <- allocateTable capacity
-        Buffer.MemoryCopy(
-            oldBase.ToPointer(),
-            tableBase.ToPointer(),
-            int64 (capacity * EntrySize),
-            int64 (oldCapacity * EntrySize))
-        Marshal.FreeHGlobal(oldBase)
-        writeContext()
+        if needed > maxTableEntries then
+            failwithf "NameSymbols capacity exceeded: %d > %d" needed maxTableEntries
+        let mutable nextCap = capacity
+        while needed > nextCap do
+            nextCap <- min maxTableEntries (nextCap * 2)
+        capacity <- nextCap
 
 let private entryPtr symbol =
     tableBase + nativeint (int symbol * EntrySize)
@@ -206,12 +209,12 @@ let private mapFindSlot (hash: int64) (text: string) =
             slot <- (slot + 1) &&& mask
     result
 
-let private mapInsertKnownSymbol (hash: int64) (symbol: int32) =
-    let mask = mapCapacity - 1
+let private mapInsertKnownSymbolInto (targetBase: nativeint) (targetCapacity: int) (hash: int64) (symbol: int32) =
+    let mask = targetCapacity - 1
     let mutable slot = int (positiveHashBits hash &&& uint64 mask)
     let mutable inserted = false
     while not inserted do
-        let entry = mapEntryPtr slot
+        let entry = targetBase + nativeint (slot * MapEntrySize)
         if Marshal.ReadInt32(entry + nativeint MapSymbolOffset) = Invalid then
             Marshal.WriteInt64(entry + nativeint MapHashOffset, hash)
             Marshal.WriteInt32(entry + nativeint MapSymbolOffset, symbol)
@@ -219,27 +222,62 @@ let private mapInsertKnownSymbol (hash: int64) (symbol: int32) =
         else
             slot <- (slot + 1) &&& mask
 
-let private rehashMap newCapacity =
+let private rehashMapUnsafe (newCapacity: int) (unmapOldImmediately: bool) =
+    if newCapacity > maxMapEntries then
+        failwithf "NameSymbols map capacity exceeded: %d > %d" newCapacity maxMapEntries
     let oldBase = mapBase
     let oldCapacity = mapCapacity
-    mapCapacity <- newCapacity
-    mapBase <- allocateMap mapCapacity
+    let newBase = allocMmapSlab mapReservationBytes
     for slot = 0 to oldCapacity - 1 do
         let oldEntry = oldBase + nativeint (slot * MapEntrySize)
         let symbol = Marshal.ReadInt32(oldEntry + nativeint MapSymbolOffset)
         if symbol <> Invalid then
             let hash = Marshal.ReadInt64(oldEntry + nativeint MapHashOffset)
-            mapInsertKnownSymbol hash symbol
-    Marshal.FreeHGlobal(oldBase)
-    writeContext()
+            mapInsertKnownSymbolInto newBase newCapacity hash symbol
+    Thread.MemoryBarrier()
+    mapBase <- newBase
+    mapCapacity <- newCapacity
+    writeContextUnsafe ()
+    if oldBase <> 0n then
+        if unmapOldImmediately then
+            Js.Asm.Memory.Unix.munmap(oldBase, mapReservationBytes) |> ignore
+        else
+            retiredMapBases.Add(oldBase)
 
-let private ensureMapCapacityForInsert () =
-    ensureInitialized()
+let private ensureMapCapacityForInsertUnsafe () =
+    ensureInitializedUnsafe ()
     if (mapUsed + 1) * 4 >= mapCapacity * 3 then
-        rehashMap (mapCapacity * 2)
+        rehashMapUnsafe (mapCapacity * 2) false
+
+let restore (image: Snapshot) =
+    lock nameSymbolsLock (fun () ->
+        internCache.Clear()
+        ensureTableAllocatedUnsafe ()
+        zeroTablePrefixUnsafe (max count capacity)
+        if mapBase <> 0n then
+            Js.Asm.Memory.Unix.munmap(mapBase, mapReservationBytes) |> ignore
+            mapBase <- 0n
+        freeRetiredMapsUnsafe ()
+        capacity <- max 1 image.Capacity
+        count <- max 1 image.Count
+        mapCapacity <- max 1 image.MapCapacity
+        mapUsed <- image.MapUsed
+        mapBase <- allocMmapSlab mapReservationBytes
+        let tableBytes = image.TableBytes
+        let mapBytes = image.MapBytes
+        if tableBytes.Length > 0 then
+            Marshal.Copy(tableBytes, 0, tableBase, min tableBytes.Length (capacity * EntrySize))
+        if mapBytes.Length > 0 then
+            Marshal.Copy(mapBytes, 0, mapBase, min mapBytes.Length (mapCapacity * MapEntrySize))
+        heapBaseForTable <- Js.Runtime.Heap.get().HeapBase
+        if mapCapacity < initialMapCapacity then
+            rehashMapUnsafe initialMapCapacity true
+        else
+            writeContextUnsafe ())
 
 let internNameInfo (text: string) : struct(int32 * int32 * int64) =
-    if tableBase <> 0n && heapBaseForTable = Js.Runtime.Heap.get().HeapBase then
+    lock nameSymbolsLock (fun () ->
+        ensureInitializedUnsafe ()
         match internCache.TryGetValue text with
         | true, info -> info
         | false, _ ->
@@ -251,70 +289,43 @@ let internNameInfo (text: string) : struct(int32 * int32 * int64) =
                     let entry = entryPtr existing
                     struct(existing, Marshal.ReadInt32(entry + nativeint StringBitsOffset), Marshal.ReadInt64(entry + nativeint HashOffset))
                 else
-                    ensureMapCapacityForInsert()
+                    ensureMapCapacityForInsertUnsafe ()
                     let slot = mapFindSlot hash text
                     let symbol = int32 count
-                    ensureCapacity (count + 1)
+                    ensureCapacityUnsafe (count + 1)
                     let stringBits = Js.Runtime.Heap.get().AllocPermanentStringValue(text).Bits
                     let entry = entryPtr symbol
                     Marshal.WriteInt32(entry + nativeint StringBitsOffset, stringBits)
                     Marshal.WriteInt32(entry + nativeint FlagsOffset, 0)
                     Marshal.WriteInt64(entry + nativeint HashOffset, hash)
+                    Thread.MemoryBarrier()
                     let mapEntry = mapEntryPtr slot
                     Marshal.WriteInt64(mapEntry + nativeint MapHashOffset, hash)
+                    Thread.MemoryBarrier()
                     Marshal.WriteInt32(mapEntry + nativeint MapSymbolOffset, symbol)
                     mapUsed <- mapUsed + 1
                     count <- count + 1
-                    writeContext()
+                    writeContextUnsafe ()
                     struct(symbol, stringBits, hash)
             internCache.[text] <- info
-            info
-    else
-        ensureInitialized()
-        match internCache.TryGetValue text with
-        | true, info -> info
-        | false, _ ->
-            let hash = hashText text
-            let slot = mapFindSlot hash text
-            let existing = Marshal.ReadInt32(mapEntryPtr slot + nativeint MapSymbolOffset)
-            let info =
-                if existing <> Invalid then
-                    let entry = entryPtr existing
-                    struct(existing, Marshal.ReadInt32(entry + nativeint StringBitsOffset), Marshal.ReadInt64(entry + nativeint HashOffset))
-                else
-                    ensureMapCapacityForInsert()
-                    let slot = mapFindSlot hash text
-                    let symbol = int32 count
-                    ensureCapacity (count + 1)
-                    let stringBits = Js.Runtime.Heap.get().AllocPermanentStringValue(text).Bits
-                    let entry = entryPtr symbol
-                    Marshal.WriteInt32(entry + nativeint StringBitsOffset, stringBits)
-                    Marshal.WriteInt32(entry + nativeint FlagsOffset, 0)
-                    Marshal.WriteInt64(entry + nativeint HashOffset, hash)
-                    let mapEntry = mapEntryPtr slot
-                    Marshal.WriteInt64(mapEntry + nativeint MapHashOffset, hash)
-                    Marshal.WriteInt32(mapEntry + nativeint MapSymbolOffset, symbol)
-                    mapUsed <- mapUsed + 1
-                    count <- count + 1
-                    writeContext()
-                    struct(symbol, stringBits, hash)
-            internCache.[text] <- info
-            info
+            info)
 
 let internName (text: string) : int32 =
     let struct(sym, _, _) = internNameInfo text
     sym
 
 let stringBits symbol =
-    ensureInitialized()
-    if symbol <= 0 || int symbol >= count then
-        int32 Js.Value.Tagged.jsUndefined
-    else
-        Marshal.ReadInt32(entryPtr symbol + nativeint StringBitsOffset)
+    lock nameSymbolsLock (fun () ->
+        ensureInitializedUnsafe ()
+        if symbol <= 0 || int symbol >= count then
+            int32 Js.Value.Tagged.jsUndefined
+        else
+            Marshal.ReadInt32(entryPtr symbol + nativeint StringBitsOffset))
 
 let hash symbol =
-    ensureInitialized()
-    if symbol <= 0 || int symbol >= count then
-        0L
-    else
-        Marshal.ReadInt64(entryPtr symbol + nativeint HashOffset)
+    lock nameSymbolsLock (fun () ->
+        ensureInitializedUnsafe ()
+        if symbol <= 0 || int symbol >= count then
+            0L
+        else
+            Marshal.ReadInt64(entryPtr symbol + nativeint HashOffset))

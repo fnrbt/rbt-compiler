@@ -576,10 +576,11 @@ type private BaselineV4GcTrampolineFunc = delegate of int64 * int64 -> int64
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type private TierCompileDelegate = delegate of int -> int64
 
-/// Shared compilation lock serializing managed compiler state across the JS main thread
-/// (BaselineV4, lazy body compilation, compileIRToMachineCode) and the background page-tier thread.
-/// Lock ordering rule: never acquire `compileLock` while holding `asyncQueueLock`.
+/// Shared compilation lock serializing BaselineV4, lazy body compilation, and machine-code emission.
+/// Background HL tier compilation uses `hlCompileLock` so it never blocks BaselineV4 on the main thread.
+/// Lock ordering rule: `compileLock` -> `hlCompileLock` -> `asyncQueueLock` (never invert).
 let compileLock = obj()
+let hlCompileLock = obj()
 
 [<Literal>]
 let private maxAsyncPendingJobs = 64
@@ -625,15 +626,33 @@ let mutable private completedTierCount = 0
 let mutable private compilerActive = false
 let mutable private compilerThreadStarted = false
 
-let private shouldTierSync (threshold: int) (trace: bool) =
+let private shouldTierSync (threshold: int) (_trace: bool) =
     match Environment.GetEnvironmentVariable "JS_HOT_TIER_SYNC" with
     | "1" | "true" | "True" | "TRUE" -> true
     | "0" | "false" | "False" | "FALSE" -> false
-    | _ -> trace || threshold <= 20
+    | _ -> threshold <= 20
+
+let private hotTierMaxNodes () =
+    match Environment.GetEnvironmentVariable "JS_HOT_MAX_NODES" with
+    | null | "" -> 2500
+    | raw ->
+        match Int32.TryParse raw with
+        | true, n when n >= 0 -> n
+        | _ -> 2500
+
+let private preInternLock = obj()
+let mutable private preInternedHeapBase = 0n
+let private preInternedGlobals = HashSet<string>(StringComparer.Ordinal)
 
 let private preInternAllowedGlobals (allowedGlobals: Set<string>) =
-    for name in allowedGlobals do
-        Js.Runtime.NameSymbols.internName (sprintf "%s is not defined" name) |> ignore
+    lock preInternLock (fun () ->
+        let heapBase = Js.Runtime.Heap.get().HeapBase
+        if preInternedHeapBase <> heapBase then
+            preInternedGlobals.Clear()
+            preInternedHeapBase <- heapBase
+        for name in allowedGlobals do
+            if preInternedGlobals.Add(name) then
+                Js.Runtime.NameSymbols.internName (sprintf "%s is not defined" name) |> ignore)
 
 let private commitPublishedTier (pending: PendingTierSite) (addr: int64) : int64 =
     if addr = 0L then
@@ -666,7 +685,7 @@ let private asyncCompilerLoop () =
                 if Volatile.Read(&tierGeneration) <> job.Generation then
                     None
                 else
-                    lock compileLock (fun () ->
+                    lock hlCompileLock (fun () ->
                         if Volatile.Read(&tierGeneration) <> job.Generation then
                             None
                         else
@@ -782,24 +801,28 @@ let private registerTierSite threshold funcId ftIdx loopSite (baselineAddrOpt: i
 /// The old B4 body may still be reachable from another document checkpoint.
 let invalidatePageTiers () =
     Interlocked.Increment(&tierGeneration) |> ignore
+    lock preInternLock (fun () ->
+        preInternedGlobals.Clear()
+        preInternedHeapBase <- 0n)
     lock compileLock (fun () ->
-        lock asyncQueueLock (fun () ->
-            for KeyValue(site, _) in pendingTierSites do
-                Marshal.WriteInt64(nativeint (tierCellAddress site), 0L)
-            pendingTierSites.Clear()
-            for site in inFlightTierSites do
-                Marshal.WriteInt64(nativeint (tierCellAddress site), 0L)
-                Marshal.WriteInt64(nativeint (tierCellAddress site) + 8n, 0L)
-            inFlightTierSites.Clear()
-            asyncPendingQueue.Clear()
-            completedTierQueue.Clear()
-            Volatile.Write(&completedTierCount, 0)
-            for struct (site, ftIdx, oldEntry) in committedTierSites do
-                Marshal.WriteInt64(nativeint (tierCellAddress site), 0L)
-                Marshal.WriteInt64(nativeint (tierCellAddress site) + 8n, 0L)
-                if oldEntry <> 0L then Js.Runtime.FuncTable.patch ftIdx oldEntry
-            committedTierSites.Clear()
-            tierWitnesses.Clear()))
+        lock hlCompileLock (fun () ->
+            lock asyncQueueLock (fun () ->
+                for KeyValue(site, _) in pendingTierSites do
+                    Marshal.WriteInt64(nativeint (tierCellAddress site), 0L)
+                pendingTierSites.Clear()
+                for site in inFlightTierSites do
+                    Marshal.WriteInt64(nativeint (tierCellAddress site), 0L)
+                    Marshal.WriteInt64(nativeint (tierCellAddress site) + 8n, 0L)
+                inFlightTierSites.Clear()
+                asyncPendingQueue.Clear()
+                completedTierQueue.Clear()
+                Volatile.Write(&completedTierCount, 0)
+                for struct (site, ftIdx, oldEntry) in committedTierSites do
+                    Marshal.WriteInt64(nativeint (tierCellAddress site), 0L)
+                    Marshal.WriteInt64(nativeint (tierCellAddress site) + 8n, 0L)
+                    if oldEntry <> 0L then Js.Runtime.FuncTable.patch ftIdx oldEntry
+                committedTierSites.Clear()
+                tierWitnesses.Clear())))
 
 let private tierCompileDelegate = TierCompileDelegate(fun site ->
     drainCompletedPageTiers ()
@@ -9275,12 +9298,13 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
                     else
                         emitter.SnapshotLocals
                 let allowedGlobals = allowedGlobalsForLayout emitter.Layout
+                let maxNodes = hotTierMaxNodes ()
                 let eligible =
-                    if Js.Compile.JsIRToHL.isTierLoopEligibleWithEnvs allowedGlobals localEnvs parentEnvs fn loop names then
+                    if Js.Compile.JsIRToHL.isTierLoopPreEligibleWithEnvs maxNodes allowedGlobals localEnvs parentEnvs fn loop names then
                         true
                     else
                         if options.Trace then
-                            match Js.Compile.JsIRToHL.checkTierLoopEligibilityWithEnvs allowedGlobals localEnvs parentEnvs fn loop names with
+                            match Js.Compile.JsIRToHL.checkTierLoopPreEligibilityWithEnvs maxNodes allowedGlobals localEnvs parentEnvs fn loop names with
                             | Error why -> eprintfn "[tier-skip] backedge FuncId=%d siteId=%d: %s" fn.FuncId siteId why
                             | Ok () -> ()
                         false
@@ -9324,6 +9348,7 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
                     let area = buf.CallPadFor pushed + Abi.pushSize pushed
                     buf.AdjustSp(-area)
                     buf.Load32(Reg.R1, Reg.FP, thisFrameDisp)
+                    buf.Sext32(Reg.R1, Reg.R1)
                     buf.Store(Reg.SP, 0, Reg.R1)
                     buf.MovImm(Reg.R1, int64 ((uint64 (argCount + 1))))
                     buf.Store(Reg.SP, 8, Reg.R1)
@@ -10192,8 +10217,9 @@ and private compileFunctionBodyIntoSlot
         match layout.Tiering with
         | Some tier when tier.CallThreshold > 0 && suspend.IsNone ->
             let allowedGlobals = allowedGlobalsForLayout layout
+            let maxNodes = hotTierMaxNodes ()
             match envsForLayout layout with
-            | Ok (localEnvs, parentEnvs) when Js.Compile.JsIRToHL.isTierFunctionEligibleWithEnvs allowedGlobals localEnvs parentEnvs fn ->
+            | Ok (localEnvs, parentEnvs) when Js.Compile.JsIRToHL.isTierFunctionPreEligibleWithEnvs maxNodes allowedGlobals localEnvs parentEnvs fn ->
                 let site =
                     registerTierSite tier.CallThreshold fn.FuncId funcIdx None (Some addr) tier.Trace allowedGlobals
                         (fun heapBase witness checkGen -> tier.PrepareFunction heapBase fn allowedGlobals localEnvs parentEnvs witness checkGen)
@@ -10201,7 +10227,7 @@ and private compileFunctionBodyIntoSlot
                 compileTierEntryStub jit site addr
             | Ok (localEnvs, parentEnvs) ->
                 if tier.Trace then
-                    match Js.Compile.JsIRToHL.checkTierFunctionEligibilityWithEnvs allowedGlobals localEnvs parentEnvs fn with
+                    match Js.Compile.JsIRToHL.checkTierFunctionPreEligibilityWithEnvs maxNodes allowedGlobals localEnvs parentEnvs fn with
                     | Error why -> eprintfn "[tier-skip] call FuncId=%d ftIdx=%d: %s" fn.FuncId funcIdx why
                     | Ok () -> ()
                 addr

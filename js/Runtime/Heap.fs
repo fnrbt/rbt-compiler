@@ -104,6 +104,7 @@ type Heap(size: int) =
     let oldGenSize = ((size - (youngSpaceSize * 2)) / 2 &&& ~~~4095) * 2
 
     // Permanent space starts after both semispaces
+    let permLock = obj()
     let permBase = memory + nativeint size
     let mutable permFree = 0
     let permNumberCache = System.Collections.Generic.Dictionary<int64, JsValue>()
@@ -288,12 +289,13 @@ type Heap(size: int) =
     /// Allocate raw bytes in permanent space (never collected by GC)
     /// Returns absolute pointer. Compressed pointer = ptr - memory (heapBase).
     member _.AllocPermanent(bytes: int) : nativeint =
-        let aligned = (bytes + 7) &&& ~~~7
-        if permFree + aligned > permSize then
-            failwith "Permanent space overflow"
-        let ptr = permBase + nativeint permFree
-        permFree <- permFree + aligned
-        ptr
+        lock permLock (fun () ->
+            let aligned = (bytes + 7) &&& ~~~7
+            if permFree + aligned > permSize then
+                failwith "Permanent space overflow"
+            let ptr = permBase + nativeint permFree
+            permFree <- permFree + aligned
+            ptr)
 
     /// Allocate a string in permanent space (never collected by GC)
     member this.AllocPermanentString(s: string) : nativeint =
@@ -321,12 +323,13 @@ type Heap(size: int) =
 
     /// Allocate or reuse a permanent heap number and return it as JsValue.
     member this.AllocPermanentNumberValueBits(bits: int64) : JsValue =
-        match permNumberCache.TryGetValue(bits) with
-        | true, value -> value
-        | false, _ ->
-            let value = ofPointer (this.AllocPermanentNumberBits(bits))
-            permNumberCache.[bits] <- value
-            value
+        lock permLock (fun () ->
+            match permNumberCache.TryGetValue(bits) with
+            | true, value -> value
+            | false, _ ->
+                let value = ofPointer (this.AllocPermanentNumberBits(bits))
+                permNumberCache.[bits] <- value
+                value)
 
     /// Allocate or reuse a permanent heap number and return it as JsValue.
     member this.AllocPermanentNumberValue(d: float) : JsValue =
@@ -356,8 +359,9 @@ type Heap(size: int) =
         currentSpace <- 0
         // Keep offset 0 reserved so compressed heap pointers never alias null.
         nextFree <- 8
-        permFree <- 0
-        permNumberCache.Clear()
+        lock permLock (fun () ->
+            permFree <- 0
+            permNumberCache.Clear())
 
     interface IDisposable with
         member _.Dispose() =

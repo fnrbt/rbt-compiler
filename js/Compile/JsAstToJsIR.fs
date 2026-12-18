@@ -75,7 +75,7 @@ type private LowerScope = {
     /// use from another function or another case of its switch compares with the hole
     /// first (tdzRead / tdzWrite). Renamed binding -> (FunctionId, CaseKey) of its
     /// declaration. Shared by the whole program.
-    Dynamic: System.Collections.Generic.Dictionary<string, struct(obj * obj)>
+    Dynamic: System.Collections.Concurrent.ConcurrentDictionary<string, struct(obj * obj)>
     /// The function being lowered: a fresh object per function body.
     FunctionId: obj
     /// The `switch` case being lowered (null outside one).
@@ -652,32 +652,35 @@ let private collectFunctionScopedNamesInBody (isStrict: bool) (stmts: AST.Stmt l
         | _ -> ()
     Set.ofSeq names
 
+let private realizeBoundLock = obj()
+
 let private realizeBoundNames forEval source =
-    let pending = Stack<BoundSource>()
-    let mutable current = source
-    let mutable bound = Set.empty
-    let mutable searching = true
-    while searching do
-        match current with
-        | None -> searching <- false
-        | Some node ->
-            match (if forEval then node.EvalCached else node.Cached) with
-            | ValueSome names -> bound <- names; searching <- false
-            | ValueNone -> pending.Push node; current <- node.Parent
-    while pending.Count <> 0 do
-        let node = pending.Pop()
-        for parameter in node.Parameters do bound <- Set.add (stripRestPrefix parameter) bound
-        for name in node.Additional do bound <- Set.add name bound
-        match node.FunctionBody with
-        | Some body ->
-            let functionNames =
-                match node.KnownFunctionNames with
-                | ValueSome names -> names
-                | ValueNone -> collectFunctionScopedNamesInBody (hasUseStrict body) body
-            bound <- Set.union bound functionNames
-        | None -> ()
-        if forEval then node.EvalCached <- ValueSome bound else node.Cached <- ValueSome bound
-    bound
+    lock realizeBoundLock (fun () ->
+        let pending = Stack<BoundSource>()
+        let mutable current = source
+        let mutable bound = Set.empty
+        let mutable searching = true
+        while searching do
+            match current with
+            | None -> searching <- false
+            | Some node ->
+                match (if forEval then node.EvalCached else node.Cached) with
+                | ValueSome names -> bound <- names; searching <- false
+                | ValueNone -> pending.Push node; current <- node.Parent
+        while pending.Count <> 0 do
+            let node = pending.Pop()
+            for parameter in node.Parameters do bound <- Set.add (stripRestPrefix parameter) bound
+            for name in node.Additional do bound <- Set.add name bound
+            match node.FunctionBody with
+            | Some body ->
+                let functionNames =
+                    match node.KnownFunctionNames with
+                    | ValueSome names -> names
+                    | ValueNone -> collectFunctionScopedNamesInBody (hasUseStrict body) body
+                bound <- Set.union bound functionNames
+            | None -> ()
+            if forEval then node.EvalCached <- ValueSome bound else node.Cached <- ValueSome bound
+        bound)
 
 let private hasSpreadArgs (args: AST.Expr list) =
     args |> List.exists (function | AST.ESpread _ -> true | _ -> false)
@@ -2092,7 +2095,7 @@ let compileProgram (program: AST.Program) : JIR.Program =
             Ids = ids
             Synthetics = syntheticVars
             Pending = System.Collections.Generic.HashSet<string>()
-            Dynamic = System.Collections.Generic.Dictionary<string, struct(obj * obj)>()
+            Dynamic = System.Collections.Concurrent.ConcurrentDictionary<string, struct(obj * obj)>()
             FunctionId = obj()
             CaseKey = null
             Holes = ref []

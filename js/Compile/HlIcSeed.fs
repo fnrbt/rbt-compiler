@@ -7,17 +7,20 @@ module HL = Js.IR.HighLang
 
 let private icNameMagic = 0x344E4943
 
+let private cacheLock = obj()
+
 let private permanentStringOffsets =
     System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
 
 let private getPermanentStringOffset (name: string) =
-    match permanentStringOffsets.TryGetValue name with
-    | true, offset -> offset
-    | false, _ ->
-        let ptr = Js.Runtime.Heap.get().AllocPermanentString(name)
-        let offset = int64 ptr - int64 Js.Value.Tagged.heapBase
-        permanentStringOffsets.[name] <- offset
-        offset
+    lock cacheLock (fun () ->
+        match permanentStringOffsets.TryGetValue name with
+        | true, offset -> offset
+        | false, _ ->
+            let ptr = Js.Runtime.Heap.get().AllocPermanentString(name)
+            let offset = int64 ptr - int64 Js.Value.Tagged.heapBase
+            permanentStringOffsets.[name] <- offset
+            offset)
 
 let private writeICMetadata (name: string) (addr: int64) =
     let propHash = Js.Runtime.Builtins.hashPropertyName name
@@ -166,4 +169,5 @@ let seedHotModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Mo
     seedModuleCore true shapeRegistry module'
 
 let clearPerWorldCaches () =
-    permanentStringOffsets.Clear()
+    lock cacheLock (fun () ->
+        permanentStringOffsets.Clear())

@@ -12,20 +12,24 @@ open System.Collections.Generic
 // This remains only for TypeError/debug diagnostics that report a property hash.
 // ============================================================================
 
+let private lockObj = obj()
 let private hashToName = Dictionary<int64, string>()
 
 /// Register a property name with its FNV-1a hash if not already present.
 let registerPropertyNameWithHash (hash: int64) (name: string) =
-    if not (hashToName.ContainsKey hash) then
-        hashToName.[hash] <- name
+    lock lockObj (fun () ->
+        if not (hashToName.ContainsKey hash) then
+            hashToName.[hash] <- name)
 
 /// Register a property name so diagnostics can resolve generated property hashes.
 let registerPropertyName (name: string) =
     let hash = Builtins.hashPropertyName name
-    hashToName.[hash] <- name
+    lock lockObj (fun () ->
+        hashToName.[hash] <- name)
 
 /// Look up a property name by its FNV-1a hash.
 let tryGetPropertyName (hash: int64) : string option =
-    match hashToName.TryGetValue(hash) with
-    | true, name -> Some name
-    | _ -> None
+    lock lockObj (fun () ->
+        match hashToName.TryGetValue(hash) with
+        | true, name -> Some name
+        | _ -> None)

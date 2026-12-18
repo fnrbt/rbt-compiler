@@ -1997,6 +1997,171 @@ let private icArrayCompanionAccessorTier depth =
         if not hadPoison then Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
         Js.Program.resetForNavigation()
 
+let private asyncConcurrentNamesAndGcTier depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let spine = String.replicate depth "-1"
+    let hadPoison = not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("JS_GC_POISON")))
+    let oldPoison = if hadPoison then false else Js.Runtime.Builtins.setGcPoison true
+    let oldPasses = Js.IR.Linearity.packProgramPasses
+    let compilerEnteredGate = new System.Threading.ManualResetEventSlim(false)
+    let releaseCompilerGate = new System.Threading.ManualResetEventSlim(false)
+    let mutable pauseOnce = 1
+    let pausePass : Js.IR.Linearity.ProgramPass =
+        { Name = "js-async-nonblocking-lock-probe"
+          Run = fun p ->
+            if System.Threading.Thread.CurrentThread.Name = "js-page-tier-compiler"
+               && System.Threading.Interlocked.Exchange(&pauseOnce, 0) = 1 then
+                compilerEnteredGate.Set()
+                releaseCompilerGate.Wait(5000) |> ignore
+            p }
+    try
+        // 1. Verify JS_TIER_TRACE=1 does NOT force sync at threshold > 20, and verify
+        //    compilerThread (hlCompileLock) never blocks compileBaselineV4 (compileLock) on main thread.
+        Js.IR.Linearity.packProgramPasses <- oldPasses @ [pausePass]
+        let nonBlockingOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_CALL","25"; "JS_HOT_BACKEDGE","0"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+              "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+        environment nonBlockingOpts (fun () ->
+            let mutable callsSrc = "function hotLockProbe(o) { return o.p0 + o.p1" + spine + "; }\nvar objLock = { p0: 10, p1: 20 };\nvar acc = 0;\nfor (var i = 0; i < 27; i++) acc = hotLockProbe(objLock);\nacc"
+            let e1 = Engine.compilePageScript jit callsSrc
+            let r1 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-tier-async-nonblock-1" e1
+            expectNumber "asyncConcurrentNamesAndGcTier pre-drain result" (30 - depth) r1
+            expect "JS_TIER_TRACE=1 must not force threshold > 20 to sync" (captureTierTrace () = "")
+            expect "compilerThread did not enter hlCompileLock probe" (compilerEnteredGate.Wait(5000))
+            // While compilerThread is paused holding hlCompileLock, compileBaselineV4 (compileLock) must finish promptly.
+            let eMain = Engine.compilePageScript jit "function whileBgCompiles(x) { return x + 7; } whileBgCompiles(35)"
+            let rMain = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-tier-async-nonblock-main" eMain
+            expectNumber "main thread BaselineV4 blocked on background compilerThread" 42 rMain
+            releaseCompilerGate.Set()
+            expect "async compiler thread timed out (part 1)" (B4.waitForIdlePageTierCompilerForTesting 5000)
+            B4.drainCompletedPageTiers ()
+            let e2 = Engine.compilePageScript jit "hotLockProbe(objLock)"
+            let r2 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-tier-async-nonblock-2" e2
+            let trace2 = captureTierTrace ()
+            expect "asyncConcurrentNamesAndGcTier expected call tier entry" (trace2.Contains("[tier-enter] call FuncId=1 ",StringComparison.Ordinal))
+            expectNumber "asyncConcurrentNamesAndGcTier post-drain result" (30 - depth) r2)
+        Js.Program.resetForNavigation()
+
+        // 2. Stress concurrent NameSymbols / permanent space / HlIcSeed / IcSlots / GC
+        //    while 24 named-IC functions compile on compilerThread and JIT executes > 3000 property names.
+        Js.IR.Linearity.packProgramPasses <- oldPasses
+        let concurrentOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_TIER_SYNC","0"; "JS_HOT_CALL","10"; "JS_HOT_BACKEDGE","10"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","1"
+              "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+        environment concurrentOpts (fun () ->
+            let sb = System.Text.StringBuilder()
+            for f = 0 to 23 do
+                sb.Append(sprintf "function icFn%d(o, k) { return o.prop_%d_a + o.prop_%d_b + (o[k] | 0) + 1.5; }\n" f f f) |> ignore
+            sb.Append("function runConcurrentNames() {\n") |> ignore
+            sb.Append("  var bag = {};\n") |> ignore
+            sb.Append("  var o = {};\n") |> ignore
+            sb.Append("  for (var i = 0; i < 3200; i++) {\n") |> ignore
+            sb.Append("    bag['dyn_' + i] = i;\n") |> ignore
+            sb.Append("    if (i < 64) o['dyn_' + i] = i;\n") |> ignore
+            sb.Append("    if (i % 50 === 0) { var t = { x: i, arr: [i, 's_' + i] }; t.arr.push(1.25); }\n") |> ignore
+            sb.Append("  }\n") |> ignore
+            for f = 0 to 23 do
+                sb.Append(sprintf "  o.prop_%d_a = %d; o.prop_%d_b = %d;\n" f (f + 1) f (f + 2)) |> ignore
+            sb.Append("  var total = 0;\n") |> ignore
+            for f = 0 to 23 do
+                sb.Append(sprintf "  for (var j = 0; j < 15; j++) total += icFn%d(o, 'dyn_' + ((j + %d) %% 3200));\n" f f) |> ignore
+            sb.Append("  return Math.floor(total);\n}\nrunConcurrentNames()") |> ignore
+            let prog1 = Engine.compilePageScript jit (sb.ToString())
+            let rPre = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-tier-async-concurrent-1" prog1
+            // Force at least some queued compiles to overlap with a second batch of dynamic lookups
+            let progMid = Engine.compilePageScript jit "var chk = 0; for (var k = 0; k < 400; k++) { chk += icFn0( { prop_0_a: 1, prop_0_b: 2, dyn_0: 3 }, 'dyn_0'); } Math.floor(chk)"
+            let rMid = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-tier-async-concurrent-mid" progMid
+            expect "async compiler thread timed out (part 2)" (B4.waitForIdlePageTierCompilerForTesting 10000)
+            B4.drainCompletedPageTiers ()
+            let progPost = Engine.compilePageScript jit "Math.floor(icFn12({ prop_12_a: 13, prop_12_b: 14, dyn_9: 5 }, 'dyn_9') + icFn23({ prop_23_a: 24, prop_23_b: 25, dyn_1: 2 }, 'dyn_1'))"
+            let rPost = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-tier-async-concurrent-post" progPost
+            // Verify expected totals:
+            // For each f=0..23 and j=0..14: (f+1) + (f+2) + ((j+f)%3200) + 1.5 = 2*f + 4.5 + j + f = 3*f + j + 4.5
+            // Over f=0..23 (24 funcs) and j=0..14 (15 calls): 3*15*(24*23/2) + 24*(15*14/2) + 24*15*4.5 = 12420 + 2520 + 1620 = 16560.
+            expectNumber "asyncConcurrentNamesAndGcTier pre/during concurrent run" 16560 rPre
+            // chk = 400 * (1 + 2 + 3 + 1.5) = 3000
+            expectNumber "asyncConcurrentNamesAndGcTier mid concurrent run" 3000 rMid
+            // post = (13+14+5+1.5) + (24+25+2+1.5) = 33.5 + 52.5 = 86
+            expectNumber "asyncConcurrentNamesAndGcTier post-drain result" 86 rPost
+            let trace = captureTierTrace ()
+            expect "asyncConcurrentNamesAndGcTier expected at least one tiered entry" (trace.Contains("[tier-enter] ",StringComparison.Ordinal))
+            let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+            expect (sprintf "asyncConcurrentNamesAndGcTier expected verify-errors=0, got slot=%d val=%d" verifySlot verifyVal) (verifySlot = 0L && verifyVal = 0L))
+    finally
+        releaseCompilerGate.Set()
+        compilerEnteredGate.Dispose()
+        releaseCompilerGate.Dispose()
+        Js.IR.Linearity.packProgramPasses <- oldPasses
+        if not hadPoison then Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
+let private deferredBodiesAsyncTier depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let spine = String.replicate depth "-1"
+    // 1. Pre-filter MUST NOT force deferred child bodies during cold BaselineV4 compilation.
+    let deferredChildLazy = lazy [SReturn(Some(num 99))]
+    let deferredChildFn =
+        { fn 2 ["y"] [SDeferredBody(["y"], deferredChildLazy)] with
+            Body = [SDeferredBody([], deferredChildLazy)] }
+    let parentWithDeferredChild =
+        fn 1 ["x"] [ SFunctionDecl("child", deferredChildFn); SReturn(Some(EBinary(Js.Lang.Ast.Add, EVar "x", num 1))) ]
+    expect "pre-filter must accept parent with unforced deferred child"
+        (Tier.isTierFunctionPreEligibleWithEnvs 2500 Set.empty Map.empty Map.empty parentWithDeferredChild)
+    expect "pre-filter materialized deferred child body prematurely" (not deferredChildLazy.IsValueCreated)
+    expect "pre-filter must reject functions exceeding node budget"
+        (not (Tier.isTierFunctionPreEligibleWithEnvs 2 Set.empty Map.empty Map.empty parentWithDeferredChild))
+
+    // 2. End-to-end JS_BASELINE_V4_DEFER_BODIES=1 + JS_HOT_TIER_SYNC=0 with deferred child,
+    //    rest params, arguments.callee, LocalEnv, and strict negative-Smi `this` OSR.
+    let hadPoison = not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("JS_GC_POISON")))
+    let oldPoison = if hadPoison then false else Js.Runtime.Builtins.setGcPoison true
+    try
+        let opts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_TIER_SYNC","0"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","1"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","1"
+              "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+        environment opts (fun () ->
+            let source =
+                "function coldContainer(v) {\n" +
+                "  function neverCalled(z) { return z * 3; }\n" +
+                "  return v + 1;\n" +
+                "}\n" +
+                "function hotParent(base, ...rest) {\n" +
+                "  var scale = 2;\n" +
+                "  function deferredHelper(delta) { return base + scale + delta; }\n" +
+                "  var calleeOk = arguments.callee === hotParent ? 1 : 0;\n" +
+                "  return deferredHelper(rest[0]) + rest.length + calleeOk" + spine + ";\n" +
+                "}\n" +
+                "function strictNegThisOsr(n) {\n" +
+                "  'use strict';\n" +
+                "  var sum = 0;\n" +
+                "  for (var i = 0; i < n; i++) { sum += this + i; }\n" +
+                "  return sum;\n" +
+                "}\n" +
+                "hotParent(10, 4, 8) + hotParent(10, 4, 8) + strictNegThisOsr.call(-5, 6) + coldContainer(0)"
+            // hotParent(10, 4, 8): deferredHelper(4) = 10 + 2 + 4 = 16; + rest.length(2) + calleeOk(1) = 19; *2 = 38.
+            // strictNegThisOsr.call(-5, 6): sum_{i=0..5} (-5 + i) = (-5 -4 -3 -2 -1 + 0) = -15.
+            // coldContainer(0) = 1. Total = 38 - 15 + 1 = 24 - 2*depth.
+            let e1 = Engine.compilePageScript jit source
+            let r1 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-tier-defer-async-1" e1
+            expectNumber "deferredBodiesAsyncTier pre-drain result" (24 - 2 * depth) r1
+            expect "deferredBodiesAsyncTier async compiler timed out" (B4.waitForIdlePageTierCompilerForTesting 5000)
+            B4.drainCompletedPageTiers ()
+            let e2 = Engine.compilePageScript jit "hotParent(10, 4, 8) + strictNegThisOsr.call(-5, 6)"
+            let r2 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-tier-defer-async-2" e2
+            let trace2 = captureTierTrace ()
+            expect "deferredBodiesAsyncTier expected hotParent call tier entry" (trace2.Contains("[tier-enter] call FuncId=",StringComparison.Ordinal))
+            expect "deferredBodiesAsyncTier expected strictNegThisOsr backedge tier entry" (trace2.Contains("[tier-enter] backedge FuncId=",StringComparison.Ordinal))
+            // 19 + (-15) = 4 - depth
+            expectNumber "deferredBodiesAsyncTier post-drain result" (4 - depth) r2
+            let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+            expect (sprintf "deferredBodiesAsyncTier expected verify-errors=0, got slot=%d val=%d" verifySlot verifyVal) (verifySlot = 0L && verifyVal = 0L))
+    finally
+        if not hadPoison then Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
@@ -2018,6 +2183,8 @@ let cases : (string * (int -> unit)) list =
       "js-tier-intrinsics-builtins",intrinsicsAndBuiltinsTier
       "js-tier-arguments-intrinsics",argumentsAndIntrinsicsTier
       "js-tier-async-queue",asyncQueueTier
+      "js-tier-async-concurrent-names-gc",asyncConcurrentNamesAndGcTier
+      "js-tier-defer-bodies-async",deferredBodiesAsyncTier
       "js-b4-call-construct-polyic",callConstructPolyIc
       "js-b4-prop-polyic",propPolyIc
       "js-primitive-string-write-guard",primitiveStringWriteGuard

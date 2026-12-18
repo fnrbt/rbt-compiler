@@ -27,38 +27,42 @@ type ICDataAllocator() =
         writeCtx64 (int ContextOffsets.ICDataBase) (int64 p)
         writeCtx64 (int ContextOffsets.ICSlotCount) 0L
         p
+    let allocLock = obj()
     let mutable nextSlot = 0
 
     /// Allocate an IC data slot, pre-initialized as monomorphic.
     member _.Allocate() : nativeint =
-        if nextSlot >= arenaSlots then
-            failwithf "IC arena exhausted: %d slots (slot size %d)" arenaSlots slotSize
-        let addr = arenaBase + nativeint (nextSlot * slotSize)
-        nextSlot <- nextSlot + 1
-        // Pre-initialize: entryCount=1, state=1 (monomorphic), shapeId=sentinel, byteOffset=8
-        // ShapeId sentinel 0xDEADBEEF: lower byte 0xEF != 2 (object heap tag), so it
-        // can never match a real shape ID.  This prevents false IC hits on arrays/strings
-        // whose offset-4 bytes happen to be 0 (empty array padding, etc).
-        Marshal.WriteInt32(addr, 1)
-        Marshal.WriteInt32(addr + 4n, 1)
-        Marshal.WriteInt64(addr + 8n, 0xDEADBEEFL)
-        Marshal.WriteInt32(addr + 16n, 8)
-        writeCtx64 (int ContextOffsets.ICSlotCount) (int64 nextSlot)
-        addr
+        lock allocLock (fun () ->
+            if nextSlot >= arenaSlots then
+                failwithf "IC arena exhausted: %d slots (slot size %d)" arenaSlots slotSize
+            let addr = arenaBase + nativeint (nextSlot * slotSize)
+            nextSlot <- nextSlot + 1
+            // Pre-initialize: entryCount=1, state=1 (monomorphic), shapeId=sentinel, byteOffset=8
+            // ShapeId sentinel 0xDEADBEEF: lower byte 0xEF != 2 (object heap tag), so it
+            // can never match a real shape ID.  This prevents false IC hits on arrays/strings
+            // whose offset-4 bytes happen to be 0 (empty array padding, etc).
+            Marshal.WriteInt32(addr, 1)
+            Marshal.WriteInt32(addr + 4n, 1)
+            Marshal.WriteInt64(addr + 8n, 0xDEADBEEFL)
+            Marshal.WriteInt32(addr + 16n, 8)
+            System.Threading.Thread.MemoryBarrier()
+            writeCtx64 (int ContextOffsets.ICSlotCount) (int64 nextSlot)
+            addr)
 
     /// Clear every allocated IC slot's payload while preserving arena-tail metadata.
     member _.InvalidateAll() =
-        for i = 0 to nextSlot - 1 do
-            let addr = arenaBase + nativeint (i * slotSize)
-            Marshal.WriteInt32(addr + 0n, 0)
-            Marshal.WriteInt32(addr + 4n, 0)
-            for entryOffset in [ 8n; 24n; 40n; 56n ] do
-                Marshal.WriteInt64(addr + entryOffset, 0xDEADBEEFL)
-                Marshal.WriteInt32(addr + entryOffset + 8n, 0)
-                Marshal.WriteInt32(addr + entryOffset + 12n, 0)
+        lock allocLock (fun () ->
+            for i = 0 to nextSlot - 1 do
+                let addr = arenaBase + nativeint (i * slotSize)
+                Marshal.WriteInt32(addr + 0n, 0)
+                Marshal.WriteInt32(addr + 4n, 0)
+                for entryOffset in [ 8n; 24n; 40n; 56n ] do
+                    Marshal.WriteInt64(addr + entryOffset, 0xDEADBEEFL)
+                    Marshal.WriteInt32(addr + entryOffset + 8n, 0)
+                    Marshal.WriteInt32(addr + entryOffset + 12n, 0))
 
     member _.ArenaBase = int64 arenaBase
-    member _.SlotCount = int64 nextSlot
+    member _.SlotCount = lock allocLock (fun () -> int64 nextSlot)
 
     interface System.IDisposable with
         member _.Dispose() = ()

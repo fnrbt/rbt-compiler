@@ -946,7 +946,7 @@ let compileIRToMachineCodeWithOptimizationContractAndConvention
     (jsCallConvention: bool)
     (ir: HL.Expr)
     : nativeint =
-    lock Js.Compile.BaselineV4.compileLock (fun () ->
+    lock Js.Compile.BaselineV4.compileLock (fun () -> lock Js.Compile.BaselineV4.hlCompileLock (fun () ->
         configureJsLowering jit
         let sw = System.Diagnostics.Stopwatch.StartNew()
         let (code, sites, labelOffsets, t1, t2, t3) =
@@ -996,7 +996,7 @@ let compileIRToMachineCodeWithOptimizationContractAndConvention
                 Js.Runtime.FuncTable.patch ftIdx (int64 codeBase + int64 byteOffset)
             | None ->
                 eprintfn "WARNING: Linearity funcTable entry '%s' (idx=%d) not found in compileIRToMachineCode labels" funcName ftIdx
-        codeBase)
+        codeBase))
 
 let compileIRToMachineCodeWithOptimizationContract
     (optimizationContract: ProgramOptimizationContract)
@@ -3187,8 +3187,9 @@ let private wrapEscapingChildEntry (f: Low.FunDef) =
 /// Compile only the selected FuncDef/continuation, never its containing script.
 /// The isolated module returns its single entry as an escaping closure. Its
 /// main is not executed; publish the native JS entry, not the module trampoline.
-/// Runs off-thread-safe HL/IC/CPS/Linearity/Lower/codegen under `compileLock` and
-/// returns a main-thread publisher that writes executable code and registers blocks.
+/// Runs off-thread-safe HL/IC/CPS/Linearity/Lower/codegen under `hlCompileLock`
+/// (independent of BaselineV4's `compileLock`) and returns a main-thread publisher
+/// that writes executable code and registers blocks.
 let private preparePageTierCode
     (jit: JitCompiler)
     (heapBase: int64)
@@ -3197,7 +3198,7 @@ let private preparePageTierCode
     (checkGeneration: unit -> bool)
     (produce: unit -> Result<HL.Module * string, string>)
     : Result<Js.Compile.BaselineV4.PreparedTierPublish, string> =
-    lock Js.Compile.BaselineV4.compileLock (fun () ->
+    lock Js.Compile.BaselineV4.hlCompileLock (fun () ->
         if not (checkGeneration ()) then
             Error "stale tier generation"
         else
