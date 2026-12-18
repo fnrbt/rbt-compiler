@@ -197,6 +197,10 @@ type Expr =
     // propHash is needed for slow path lookup
     | LetICGet of VReg * obj:Atom * propHash:int64 * icDataAddr:int64 * body:Expr
 
+    // Inline cache property set
+    // Generates: 4-entry poly + WriteTransition + own-dynmap fast path, slow path calls baseline_named_set[_strict] + ic_populate_own_data
+    | LetICSet of VReg * obj:Atom * keyStr:Atom * value:Atom * propHash:int64 * icDataAddr:int64 * isStrict:bool * body:Expr
+
     // Get function address by name (for closures)
     // Uses LEA with RIP-relative addressing to get label address
     | LetFuncAddr of VReg * funcName:string * body:Expr
@@ -247,7 +251,7 @@ let exprBinder (e: Expr) : VReg voption =
     match e with
     | LetAtom(v, _, _) | LetPrim(v, _, _, _) | LetLoad(v, _, _, _) | LetHeapLoad(v, _, _, _, _)
     | LetPtrAdd(v, _, _, _) | LetAllocPtr(v, _) | LetFuncAddr(v, _, _) | LetArgsBase(v, _)
-    | LetArgCount(v, _) | LetICGet(v, _, _, _, _) | LetJsNewArray(v, _, _) | LetHeapRecord(v, _, _, _)
+    | LetArgCount(v, _) | LetICGet(v, _, _, _, _) | LetICSet(v, _, _, _, _, _, _, _) | LetJsNewArray(v, _, _) | LetHeapRecord(v, _, _, _)
     | Call(v, _, _, _) | CallIndirect(v, _, _, _) | CallDirect(v, _, _, _) | JsCall(v, _, _, _, _)
     | JsCallIndirect(v, _, _, _, _) -> ValueSome v
     | _ -> ValueNone
@@ -257,7 +261,7 @@ let inline iterExprSteps ([<InlineIfLambda>] f: Expr -> unit) (e: Expr) =
     match e with
     | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | LetHeapLoad(_, _, _, _, b)
     | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | LetFuncAddr(_, _, b) | LetArgsBase(_, b)
-    | LetArgCount(_, b) | LetICGet(_, _, _, _, b) | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
+    | LetArgCount(_, b) | LetICGet(_, _, _, _, b) | LetICSet(_, _, _, _, _, _, _, b) | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
     | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b) | JsCall(_, _, _, _, b)
     | JsCallIndirect(_, _, _, _, b)
     | Store(_, _, _, b) | HeapStore(_, _, _, _, b) | SetAllocPtr(_, b) | PushCatch(_, b) | PopCatch b
@@ -317,6 +321,7 @@ let inline private mapNodeWith reg regs atom atoms child (e: Expr) =
     | LetHeapLoad(v, w, ptr, off, b) -> LetHeapLoad(reg v, w, atom ptr, off, child b)
     | HeapStore(w, ptr, off, value, b) -> HeapStore(w, atom ptr, off, atom value, child b)
     | LetICGet(v, obj, hash, ic, b) -> LetICGet(reg v, atom obj, hash, ic, child b)
+    | LetICSet(v, obj, keyStr, value, hash, ic, isStrict, b) -> LetICSet(reg v, atom obj, atom keyStr, atom value, hash, ic, isStrict, child b)
     | LetFuncAddr(v, f, b) -> LetFuncAddr(reg v, f, child b)
     | LetArgCount(v, b) -> LetArgCount(reg v, child b)
     | LetArgsBase(v, b) -> LetArgsBase(reg v, child b)
@@ -355,6 +360,7 @@ let nodeRegisters (e: Expr) (visit: VReg -> unit) =
     | JsCallIndirect(v, addr, t, args, _) -> visit v; atom addr; atom t; atoms args
     | LetAllocPtr(v, _) | LetFuncAddr(v, _, _) | LetArgCount(v, _) | LetArgsBase(v, _) -> visit v
     | LetLoad(v, _, ptr, _) | LetHeapLoad(v, _, ptr, _, _) | LetICGet(v, ptr, _, _, _) -> visit v; atom ptr
+    | LetICSet(v, obj, keyStr, value, _, _, _, _) -> visit v; atom obj; atom keyStr; atom value
     | Store(_, ptr, value, _) | HeapStore(_, ptr, _, value, _) -> atom ptr; atom value
     | LetPtrAdd(v, ptr, off, _) -> visit v; atom ptr; atom off
     | PushCatchFrame(ctx, _, _, _) -> atom ctx
@@ -626,6 +632,7 @@ let validateSemanticBuiltinDomains (expr: Expr) : string list =
         | LetArgCount(_, body)
         | LetArgsBase(_, body)
         | LetICGet(_, _, _, _, body)
+        | LetICSet(_, _, _, _, _, _, _, body)
         | Call(_, _, _, body)
         | CallIndirect(_, _, _, body)
         | CallDirect(_, _, _, body)
@@ -708,7 +715,7 @@ let rewriteBottomUp rewrite expr =
             match e with
             | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | LetHeapLoad(_, _, _, _, b)
             | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | LetFuncAddr(_, _, b) | LetArgsBase(_, b)
-            | LetArgCount(_, b) | LetICGet(_, _, _, _, b) | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
+            | LetArgCount(_, b) | LetICGet(_, _, _, _, b) | LetICSet(_, _, _, _, _, _, _, b) | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
             | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b) | JsCall(_, _, _, _, b)
             | JsCallIndirect(_, _, _, _, b) | Store(_, _, _, b) | HeapStore(_, _, _, _, b)
             | SetAllocPtr(_, b) | PushCatch(_, b) | PopCatch b | Label(_, b) ->

@@ -183,7 +183,7 @@ let private writeICMetadata (name: string) (addr: int64) =
     Marshal.WriteInt64(nativeint addr + nativeint Js.Runtime.Context.ICDataPropHashOffset, propHash)
     propHash
 
-let private allocNamedICSlot (name: string) =
+let allocNamedICSlot (name: string) =
     let addr = int64 (Js.Compile.IcSlots.allocICSlot())
     let propHash = writeICMetadata name addr
     propHash, addr

@@ -85,6 +85,10 @@ let mutable heapBaseAddr: int64 = 0L
 let mutable typeErrorNullValueOffset: int64 = 0L
 let mutable typeErrorUndefinedValueOffset: int64 = 0L
 
+/// Optional named-write IC slot allocators (set by js/Compile for JS tiers).
+let mutable allocNamedWriteICSlot: (string -> int64 * int64) option = None
+let mutable allocNamedWriteICSlotByOffset: (int64 -> (int64 * int64) option) option = None
+
 /// Track funcTable indices for Linearity continuation functions: those of the last lowering
 /// in the process (the caller reads them with getLinearityFuncTableIndices), or, inside
 /// `isolatedProgramTables`, of the last lowering on this thread.
@@ -766,6 +770,23 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let elemAtoms = lowerValues ctx args
                     frames.Add(fun b -> Low.LetHeapRecord(vreg, Low.heapRecord name, elemAtoms, b))
                     cur <- body
+                | LLetPrim(var, LinearBuiltinName "baseline_named_set_strict", [obj; LConst keyOff; value], body)
+                    when (match allocNamedWriteICSlotByOffset with Some tryAlloc -> (tryAlloc keyOff).IsSome | None -> false) ->
+                    clearLinearPrimCse cse
+                    let propHash, icDataAddr = (allocNamedWriteICSlotByOffset.Value keyOff).Value
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Value)
+                    let objAtom = lowerValue ctx obj
+                    let valAtom = lowerValue ctx value
+                    frames.Add(fun b -> Low.LetICSet(vreg, objAtom, Low.Lit keyOff, valAtom, propHash, icDataAddr, true, b)); cur <- body
+                | LLetPrim(var, LinearBuiltinName "obj_set_by_val_strict", [obj; key; value], body) ->
+                    clearLinearPrimCse cse
+                    let setPrim = Low.javaScriptLowBuiltin "obj_set_by_val_strict"
+                    let vreg = bindVar ctx var (fun id -> Low.primResult id setPrim)
+                    let objAtom = lowerValue ctx obj
+                    let keyAtom = lowerValue ctx key
+                    let valAtom = lowerValue ctx value
+                    let coercible = coercibleReadWrapper ctx objAtom
+                    frames.Add(fun b -> coercible (Low.LetPrim(vreg, setPrim, [objAtom; keyAtom; valAtom], b))); cur <- body
                 | LLetPrim(var, prim, args, body) ->
                     let prim' = lowerPrim prim
                     let largs = lowerValues ctx args
@@ -900,12 +921,18 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let objAtom = lowerValue ctx obj
                     let keyAtom = Low.Lit(allocPermanentString prop)
                     let valAtom = lowerValue ctx value
-                    // The runtime's Set: a nullish receiver throws, a proxy trap is dispatched
-                    // and a setter is invoked (obj_set_by_val answers an accessor with the
-                    // accessor sentinel and leaves the call to its caller).
-                    let setPrim = Low.javaScriptLowBuiltin "baseline_named_set"
-                    // The set returns the value written (a JS value), which nothing reads.
-                    frames.Add(fun b -> Low.LetPrim(fresh ctx (fun id -> Low.VReg.stated id ValueKind.Value), setPrim, [objAtom; keyAtom; valAtom], b)); cur <- body
+                    let resReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Value)
+                    match allocNamedWriteICSlot with
+                    | Some allocSlot ->
+                        let propHash, icDataAddr = allocSlot prop
+                        frames.Add(fun b -> Low.LetICSet(resReg, objAtom, keyAtom, valAtom, propHash, icDataAddr, false, b)); cur <- body
+                    | None ->
+                        // The runtime's Set: a nullish receiver throws, a proxy trap is dispatched
+                        // and a setter is invoked (obj_set_by_val answers an accessor with the
+                        // accessor sentinel and leaves the call to its caller).
+                        let setPrim = Low.javaScriptLowBuiltin "baseline_named_set"
+                        // The set returns the value written (a JS value), which nothing reads.
+                        frames.Add(fun b -> Low.LetPrim(resReg, setPrim, [objAtom; keyAtom; valAtom], b)); cur <- body
                 | LLetJsPropGetDyn(var, obj, key, body) ->
                     clearLinearPrimCse cse
                     let getPrim = Low.javaScriptLowBuiltin "js_get_by_val"
