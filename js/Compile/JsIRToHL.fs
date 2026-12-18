@@ -163,6 +163,10 @@ let private tierEnvBuiltinFacts =
       "fn_is_page_function",
       { Js.IR.BuiltinMetadata.packBuiltinFactsOf Js.IR.SemanticDomains.JavaScriptSemantics with
           RootArgs = Js.IR.BuiltinMetadata.RootArgsAt [ 0 ]
+          Result = Js.IR.BuiltinMetadata.ResultIsRoot }
+      "objGetFunctionByName",
+      { Js.IR.BuiltinMetadata.packBuiltinFactsOf Js.IR.SemanticDomains.JavaScriptSemantics with
+          RootArgs = Js.IR.BuiltinMetadata.RootArgsAt [ 0; 1 ]
           Result = Js.IR.BuiltinMetadata.ResultIsRoot } ]
 
 let private needsTierBuiltinFacts () =
@@ -173,6 +177,7 @@ let private needsTierBuiltinFacts () =
     || Js.IR.BuiltinMetadata.resultRootKind "js_object_get_prototype_static" = Js.IR.BuiltinMetadata.ResultRootUnknown
     || Js.IR.BuiltinMetadata.resultRootKind "js_object_set_prototype_static" = Js.IR.BuiltinMetadata.ResultRootUnknown
     || Js.IR.BuiltinMetadata.resultRootKind "fn_is_page_function" = Js.IR.BuiltinMetadata.ResultRootUnknown
+    || Js.IR.BuiltinMetadata.resultRootKind "objGetFunctionByName" = Js.IR.BuiltinMetadata.ResultRootUnknown
 
 /// Ensure BuiltinMetadata classifies baseline_env_slot_get/set, baseline_closure_env,
 /// and tiered JS builtins (including when standalone tests invoke JsIRToHL without Js.Program.ensureJitInitialized).
@@ -1845,6 +1850,127 @@ let private safeRealmIntrinsicIndices =
         float Js.QuoteLang.JsHeap.IteratorIntrinsic.makeArguments
     ]
 
+let private assignedNames stmts =
+    let mutable names = Set.empty
+    let add n = names <- Set.add n names
+    Walk.run (Walk.body stmts) (fun push node ->
+        match node with
+        | Walk.Expression(EAssign(EVar name, _)) -> add name
+        | Walk.Expression(EUnary((Js.Lang.Ast.UnaryOp.PreInc | Js.Lang.Ast.UnaryOp.PreDec | Js.Lang.Ast.UnaryOp.PostInc | Js.Lang.Ast.UnaryOp.PostDec), EVar name)) -> add name
+        | Walk.Statement(SLoop(_, (ForOf | ForIn), init, _, _, _)) ->
+            match init with
+            | Some(SExpr(EVar name)) -> add name
+            | Some(SVarDecl [{ Name = name }]) -> add name
+            | _ -> ()
+        | _ -> ()
+        Walk.children push node
+        true) |> ignore
+    names
+
+let rec private containsLoopSite (site: int) (stmts: Stmt list) : bool =
+    let mutable found = false
+    Walk.run (Walk.body stmts) (fun push node ->
+        if found then false
+        else
+        match node with
+        | Walk.Function _ -> false
+        | Walk.Statement(SLoop(s, _, _, _, _, _)) when s = site ->
+            found <- true
+            false
+        | _ ->
+            Walk.children push node
+            true) |> ignore
+    found
+
+let private hasUnmatchedLabelledJump (stmts: Stmt list) : bool =
+    let rec walk (defined: Set<string>) (xs: Stmt list) : bool =
+        xs |> List.exists (function
+            | SBreak(Some lbl) | SContinue(Some lbl) -> not (Set.contains lbl defined)
+            | SLabel(lbl, body) -> walk (Set.add lbl defined) body
+            | SBlock body -> walk defined body
+            | SIf(_, t, f) -> walk defined t || (match f with Some e -> walk defined e | None -> false)
+            | SLoop(_, _, _, _, _, body) -> walk defined body
+            | STry(body, catchOpt, finallyOpt) ->
+                walk defined body
+                || (match catchOpt with Some c -> walk defined c.Body | None -> false)
+                || (match finallyOpt with Some f -> walk defined f | None -> false)
+            | SSwitch(_, cases) -> cases |> List.exists (fun c -> walk defined c.Body)
+            | SWith(_, body) -> walk defined body
+            | _ -> false)
+    walk Set.empty stmts
+
+let private topLevelHasUnlabelledJump (stmts: Stmt list) : bool =
+    let rec walk (xs: Stmt list) : bool =
+        xs |> List.exists (function
+            | SBreak None | SContinue None -> true
+            | SBlock body | SLabel(_, body) | SWith(_, body) -> walk body
+            | SIf(_, t, f) -> walk t || (match f with Some e -> walk e | None -> false)
+            | STry(body, catchOpt, finallyOpt) ->
+                walk body
+                || (match catchOpt with Some c -> walk c.Body | None -> false)
+                || (match finallyOpt with Some f -> walk f | None -> false)
+            | SLoop _ | SSwitch _ -> false
+            | _ -> false)
+    walk stmts
+
+let private loopInitCapturesLexical (localEnvs: Map<string, int * bool>) (capturedLexicals: Set<string>) (init: Stmt option) =
+    match init with
+    | None -> false
+    | Some initStmt ->
+        not (Walk.run (Walk.single (Walk.Statement initStmt)) (fun push node ->
+            match node with
+            | Walk.Statement(SBlock body) -> Walk.body body push; true
+            | Walk.Statement(SVarDecl decls) ->
+                decls |> List.forall (fun decl ->
+                    match decl.Kind with
+                    | Let | Const -> not (Map.containsKey decl.Name localEnvs || Set.contains decl.Name capturedLexicals)
+                    | Var -> true)
+            | _ -> true))
+
+let rec private tryBuildLoopTailBody (funcId: int) (localEnvs: Map<string, int * bool>) (site: int) (stmts: Stmt list) : Result<Stmt list, string> =
+    match stmts with
+    | [] -> Error (sprintf "site %d is not a direct loop in function %d" site funcId)
+    | SLoop(s, ((While | For | DoWhile) as kind), _, cond, step, body) :: rest when s = site ->
+        Ok (SLoop(s, kind, None, cond, step, body) :: rest)
+    | SLoop(s, _, _, _, _, _) :: _ when s = site ->
+        Error "iterator loop state"
+    | SBlock inner :: rest when containsLoopSite site inner ->
+        match tryBuildLoopTailBody funcId localEnvs site inner with
+        | Ok innerTail when not (hasUnmatchedLabelledJump innerTail) ->
+            Ok (innerTail @ rest)
+        | Ok _ -> Error (sprintf "site %d is not a direct loop in function %d" site funcId)
+        | Error err -> Error err
+    | SIf(_, thn, elsOpt) :: rest when containsLoopSite site thn ->
+        match tryBuildLoopTailBody funcId localEnvs site thn with
+        | Ok thnTail when not (hasUnmatchedLabelledJump thnTail) ->
+            Ok (thnTail @ rest)
+        | Ok _ -> Error (sprintf "site %d is not a direct loop in function %d" site funcId)
+        | Error err -> Error err
+    | SIf(_, _, Some els) :: rest when containsLoopSite site els ->
+        match tryBuildLoopTailBody funcId localEnvs site els with
+        | Ok elsTail when not (hasUnmatchedLabelledJump elsTail) ->
+            Ok (elsTail @ rest)
+        | Ok _ -> Error (sprintf "site %d is not a direct loop in function %d" site funcId)
+        | Error err -> Error err
+    | SLoop(outerSite, ((While | For | DoWhile) as outerKind), outerInit, outerCond, outerStep, outerBody) :: rest
+        when containsLoopSite site outerBody && not (loopInitCapturesLexical localEnvs Set.empty outerInit) ->
+        match tryBuildLoopTailBody funcId localEnvs site outerBody with
+        | Ok innerTail
+            when not (hasUnmatchedLabelledJump innerTail)
+                 && not (topLevelHasUnlabelledJump innerTail.Tail) ->
+            let nextOuterKind = if outerKind = DoWhile then While else outerKind
+            let stepStmts = match outerStep with Some s -> [SExpr s] | None -> []
+            Ok (innerTail @ stepStmts @ [SLoop(outerSite, nextOuterKind, None, outerCond, outerStep, outerBody)] @ rest)
+        | Ok _ -> Error (sprintf "site %d is not a direct loop in function %d" site funcId)
+        | Error err -> Error err
+    | _ :: rest ->
+        tryBuildLoopTailBody funcId localEnvs site rest
+
+let canExtractTierLoopTail (site: int) (body: Stmt list) : bool =
+    match tryBuildLoopTailBody 0 Map.empty site body with
+    | Ok _ -> true
+    | Error _ -> false
+
 /// Only represent states for which the two tiers agree on all binding locations.
 /// In particular a free name is not necessarily a global object property: it
 /// might be a parent environment cell or a script lexical from an earlier script.
@@ -1860,7 +1986,7 @@ let rec private validateChildFunction (materializeChildren: bool) (allowedGlobal
             if paramSet.Count <> List.length paramList then Error "duplicate child parameter"
             else
                 match fn.SelfBinding with
-                | Some name when List.contains name refs -> Error "child callee self binding"
+                | Some name when List.contains name refs && fn.Name <> Some name -> Error "child callee self binding"
                 | _ -> Ok ()
     | _ ->
     let fn = materializeFunction fn
@@ -1871,7 +1997,9 @@ let rec private validateChildFunction (materializeChildren: bool) (allowedGlobal
         if paramSet.Count <> List.length paramList then Error "duplicate child parameter"
         else
             match fn.SelfBinding with
-            | Some name when Set.contains name (mentionedNames fn.Body) -> Error "child callee self binding"
+            | Some name when Set.contains name (mentionedNames fn.Body)
+                             && (fn.Name <> Some name || Set.contains name (assignedNames fn.Body)) ->
+                Error "child callee self binding"
             | _ ->
                 let declared = Set.union paramSet (collectDeclaredNames fn.Body)
                 let childScope =
@@ -1922,19 +2050,7 @@ and private checkTierBody
             ||> Map.fold (fun acc name (slot, isConst) -> Map.add name (0, slot, isConst) acc)
         else
             Map.empty
-    let loopInitCapturesLexical init =
-        match init with
-        | None -> false
-        | Some initStmt ->
-            not (Walk.run (Walk.single (Walk.Statement initStmt)) (fun push node ->
-                match node with
-                | Walk.Statement(SBlock body) -> Walk.body body push; true
-                | Walk.Statement(SVarDecl decls) ->
-                    decls |> List.forall (fun decl ->
-                        match decl.Kind with
-                        | Let | Const -> not (Map.containsKey decl.Name localEnvs || Set.contains decl.Name capturedLexicals)
-                        | Var -> true)
-                | _ -> true))
+    let loopInitCapturesLexicalFn init = loopInitCapturesLexical localEnvs capturedLexicals init
     Walk.run (Walk.body body) (fun push node ->
         visitedNodes <- visitedNodes + 1
         if maxNodes > 0 && visitedNodes > maxNodes then
@@ -2006,12 +2122,12 @@ and private checkTierBody
                 | _ -> None
             match constEnvTarget with
             | Some err -> fail err
-            | None when loopInitCapturesLexical init -> fail "captured loop lexical binding"
+            | None when loopInitCapturesLexicalFn init -> fail "captured loop lexical binding"
             | None when cond.IsNone || not validTarget -> fail "unsupported iterator loop form"
             | None ->
                 Walk.children push node
                 true
-        | Walk.Statement(SLoop(_, _, init, _, _, _)) when loopInitCapturesLexical init ->
+        | Walk.Statement(SLoop(_, _, init, _, _, _)) when loopInitCapturesLexicalFn init ->
             fail "captured loop lexical binding"
         | Walk.Statement(SWith _) -> fail "dynamic scope"
         | Walk.Statement(SExportNamed _ | SExportDefault _) -> fail "module exports"
@@ -2031,9 +2147,14 @@ let private validateTierFunctionCore (materializeChildren: bool) (maxNodes: int)
         if paramSet.Count <> List.length paramList then Error "duplicate entry parameter"
         else
             match fn.SelfBinding with
-            | Some name when Set.contains name (mentionedNames fn.Body) -> Error "callee self binding"
+            | Some name when Set.contains name (mentionedNames fn.Body) && Set.contains name (assignedNames fn.Body) ->
+                Error "callee self binding"
             | _ ->
                 let declared = Set.union paramSet (collectDeclaredNames fn.Body)
+                match fn.SelfBinding with
+                | Some selfName when Set.contains selfName declared || Map.containsKey selfName parentEnvs || fn.CalleeBinding = Some selfName ->
+                    Error "callee self binding"
+                | _ ->
                 match fn.CalleeBinding with
                 | Some callee when Set.contains callee declared || Map.containsKey callee localEnvs || Map.containsKey callee parentEnvs ->
                     Error "callee binding overlaps local binding"
@@ -2042,10 +2163,10 @@ let private validateTierFunctionCore (materializeChildren: bool) (maxNodes: int)
                 | Some overlap -> Error (sprintf "parent env overlaps local binding: %s" overlap)
                 | None ->
                     let scope =
-                        match fn.CalleeBinding with
-                        | Some callee -> Set.add callee declared
-                        | None -> declared
-                    let allowEnvCapture = not (Map.isEmpty localEnvs)
+                        declared
+                        |> fun s -> match fn.CalleeBinding with Some callee -> Set.add callee s | None -> s
+                        |> fun s -> match fn.SelfBinding with Some selfName -> Set.add selfName s | None -> s
+                    let allowEnvCapture = not (Map.isEmpty localEnvs) || not (Map.isEmpty parentEnvs)
                     let initialized = Set.difference declared paramSet
                     match checkTierBody materializeChildren maxNodes scope allowedGlobals allowEnvCapture Set.empty localEnvs parentEnvs Set.empty fn.Body with
                     | Error reason -> Error reason
@@ -2063,7 +2184,7 @@ let private validateTierLoopCore (materializeChildren: bool) (maxNodes: int) (al
         let paramSet = Set.ofList paramList
         if paramSet.Count <> List.length paramList then Error "duplicate entry parameter"
         else
-        let allowEnvCapture = not (Map.isEmpty localEnvs)
+        let allowEnvCapture = not (Map.isEmpty localEnvs) || not (Map.isEmpty parentEnvs)
         let childEnvBindings =
             if allowEnvCapture then
                 (parentEnvs, localEnvs)
@@ -2086,13 +2207,7 @@ let private validateTierLoopCore (materializeChildren: bool) (maxNodes: int) (al
         match siteOpt with
         | None -> Error "not a loop entry"
         | Some site ->
-            let rec suffix = function
-                | SLoop(s, ((While | For | DoWhile) as kind), _, cond, step, body) :: rest when s = site ->
-                    Ok (SLoop(s, kind, None, cond, step, body) :: rest)
-                | SLoop(s, _, _, _, _, _) :: _ when s = site -> Error "iterator loop state"
-                | _ :: rest -> suffix rest
-                | [] -> Error (sprintf "site %d is not a direct loop in function %d" site fn.FuncId)
-            match suffix fn.Body with
+            match tryBuildLoopTailBody fn.FuncId localEnvs site fn.Body with
             | Error reason -> Error reason
             | Ok tailBody ->
                 match fn.CalleeBinding with
@@ -2189,14 +2304,24 @@ let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initializ
     try
         let envSlotCount = Map.count localEnvs
         let needsEnv = envSlotCount > 0
+        let needsParentEnvVar = not needsEnv && not (Map.isEmpty parentEnvs)
         ensureTierEnvBuiltinFacts ()
-        let b4EnvIdentOpt = if needsEnv then Some (fresh "$b4$env") else None
+        let b4EnvIdentOpt =
+            if needsEnv then Some (fresh "$b4$env")
+            elif needsParentEnvVar then Some (fresh "$b4$parentEnv")
+            else None
         let stackInitialized = initialized |> Set.filter (fun name -> not (Map.containsKey name localEnvs))
         let stackParams = parameters |> List.filter (fun name -> not (Map.containsKey name localEnvs))
         let restInLocalEnv =
             if isOsr then None
             else
                 fn.RestParameter
+                |> Option.bind (fun name ->
+                    Map.tryFind name localEnvs |> Option.map (fun (slot, _) -> slot))
+        let selfInLocalEnv =
+            if isOsr then None
+            else
+                fn.SelfBinding
                 |> Option.bind (fun name ->
                     Map.tryFind name localEnvs |> Option.map (fun (slot, _) -> slot))
         let stackRest =
@@ -2206,9 +2331,16 @@ let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initializ
                 | Some name when not (Map.containsKey name localEnvs) -> Set.singleton name
                 | _ -> Set.empty
         let stackCallee = if isOsr then None else fn.CalleeBinding
+        let stackSelf =
+            if isOsr then None
+            else
+                match fn.SelfBinding with
+                | Some name when not (Map.containsKey name localEnvs) -> Some name
+                | _ -> None
         let scope =
             Set.union (Set.union (Set.ofList stackParams) stackInitialized) stackRest
             |> fun names -> match stackCallee with Some callee -> Set.add callee names | None -> names
+            |> fun names -> match stackSelf with Some selfName -> Set.add selfName names | None -> names
         let ctx = {
             emptyCtx () with
                 ScopeNames = scope
@@ -2229,15 +2361,31 @@ let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initializ
                 | Some name when not (Map.containsKey name localEnvs) ->
                     HL.Let([id name], restParameterArray fn.Parameters.Length, withLocals)
                 | _ -> withLocals
+        let withSelf =
+            match stackSelf with
+            | Some selfName ->
+                HL.Let([id selfName], builtin "baseline_closure_env" [HL.Lit(HL.LInt 0L)], withRestAndLocals)
+            | None -> withRestAndLocals
         let withCallee =
             match stackCallee with
             | Some callee ->
-                HL.Let([id callee], builtin "baseline_closure_env" [HL.Lit(HL.LInt 0L)], withRestAndLocals)
-            | None -> withRestAndLocals
+                HL.Let([id callee], builtin "baseline_closure_env" [HL.Lit(HL.LInt 0L)], withSelf)
+            | None -> withSelf
+        let bindParentEnvFromCallee (b4EnvId: Ident) (inner: HL.Expr) =
+            let calleeId = fresh "parentCalleeFn"
+            let calleeAbs = HL.runtimeBuiltin "heap_abs_from_ref" [HL.Var calleeId]
+            let parentLoad =
+                HL.Load(
+                    Js.IR.Types.W32,
+                    Js.IR.Types.LoadKind Js.IR.Types.ValueKind.Value,
+                    HL.Op(Js.IR.Types.IAdd Js.IR.Types.W64, [calleeAbs; HL.Lit(HL.LInt 16L)]))
+            HL.Let([calleeId], builtin "baseline_closure_env" [HL.Lit(HL.LInt 0L)], HL.Let([b4EnvId], parentLoad, inner))
         let paramIdents, withEnvSetup =
             match b4EnvIdentOpt with
             | None ->
                 List.map id parameters, withCallee
+            | Some b4EnvId when needsParentEnvVar ->
+                List.map id parameters, bindParentEnvFromCallee b4EnvId withCallee
             | Some b4EnvId when isOsr ->
                 (List.map id parameters) @ [b4EnvId], withCallee
             | Some b4EnvId ->
@@ -2250,11 +2398,16 @@ let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initializ
                             incomingParam, Some (slot, incomingParam)
                         | None ->
                             id name, None)
+                let withSelfEnvStores =
+                    match selfInLocalEnv with
+                    | Some slot ->
+                        HL.Seq(writeB4EnvSlot b4EnvId 0 slot (builtin "baseline_closure_env" [HL.Lit(HL.LInt 0L)]), withCallee)
+                    | None -> withCallee
                 let withRestStores =
                     match restInLocalEnv with
                     | Some slot ->
-                        HL.Seq(writeB4EnvSlot b4EnvId 0 slot (restParameterArray fn.Parameters.Length), withCallee)
-                    | None -> withCallee
+                        HL.Seq(writeB4EnvSlot b4EnvId 0 slot (restParameterArray fn.Parameters.Length), withSelfEnvStores)
+                    | None -> withSelfEnvStores
                 let withParamStores =
                     (paramPairs, withRestStores)
                     ||> List.foldBack (fun (_, storeOpt) rest ->

@@ -114,6 +114,7 @@ type JsTabContext(heapSize: int) =
             heapObj.SyncWithJitAllocPtr(Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr))
             checkpointAllocPtr <- Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr)
             checkpointShapeCount <- Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.ShapeCount)
+            Js.Runtime.Builtins.setShapeShareFloor checkpointShapeCount
             checkpointValidityCell <- Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.NextValidityCell)
             checkpointSaved <- true
             initialized <- true)

@@ -2846,23 +2846,34 @@ let private compileHeapIsFalsyWord (jit: JitCompiler) =
     buf.Return()
     writePerfMappedBuffer jit "b4_compileHeapIsFalsyWord" buf
 
+let private emitSentinelProtoICLookup (buf: B4Asm) (sentinel: int32) (missPatches: ResizeArray<Site>) (emitHit: unit -> unit) =
+    buf.Load32(Reg.R1, Reg.R9, (int32 icSlotEntryCountOffset))
+    missPatches.Add(buf.Branch(C.cmpI Le Reg.R1 0))
+    missPatches.Add(buf.Branch(C.cmpI Gt Reg.R1 4))
+    buf.Lea(Reg.R10, Reg.R9, (int32 icSlotShapeIdOffset))
+    let scanLoopPos = buf.Position
+    buf.Load32(Reg.R11, Reg.R10, 0)
+    let jeMatchPatch = buf.Branch(C.cmpI Eq Reg.R11 sentinel)
+    buf.Add(Reg.R10, icSlotEntrySize)
+    buf.Sub(Reg.R1, 1)
+    let jContinuePatch = buf.Branch(C.notZero Reg.R1)
+    buf.PatchTo(jContinuePatch, scanLoopPos)
+    missPatches.Add(buf.Jump())
+    buf.PatchHere(jeMatchPatch)
+    buf.Load32(Reg.R2, Reg.R10, 12)
+    missPatches.Add(buf.Branch(C.isZero Reg.R2))
+    buf.Load(Reg.R11, heapBase, validityCellBaseDisp)
+    buf.LoadX(W32, false, Reg.R11, Reg.R11, Reg.R2, 1, 0)
+    missPatches.Add(buf.Branch(C.isZero Reg.R11))
+    buf.Load32(Reg.R0, Reg.R10, 8)
+    emitHit()
+
 let private emitStringPrimitiveProtoICFastPath (buf: B4Asm) (emitHit: unit -> unit) =
     let missPatches = ResizeArray<Site>()
 
     let jneNotStringPatch = buf.Branch(C.cmpI Ne Reg.R2 1)
 
-    buf.Load32(Reg.R1, Reg.R9, (int32 icSlotShapeIdOffset))
-    missPatches.Add(buf.Branch(C.cmpI Ne Reg.R1 (int32 stringPrimitiveProtoICGuardId)))
-
-    buf.Load32(Reg.R2, Reg.R9, (int32 icSlotProtoValidityOffset))
-    missPatches.Add(buf.Branch(C.isZero Reg.R2))
-
-    buf.Load(Reg.R11, heapBase, validityCellBaseDisp)
-    buf.LoadX(W32, false, Reg.R11, Reg.R11, Reg.R2, 1, 0)
-    missPatches.Add(buf.Branch(C.isZero Reg.R11))
-
-    buf.Load32(Reg.R0, Reg.R9, (int32 icSlotByteOffsetOffset))
-    emitHit()
+    emitSentinelProtoICLookup buf (int32 stringPrimitiveProtoICGuardId) missPatches emitHit
 
     let notStringPos = buf.Position
     buf.PatchTo(jneNotStringPatch, notStringPos)
@@ -2894,18 +2905,7 @@ let private emitArrayPrototypeICFastPath (buf: B4Asm) (emitHit: unit -> unit) =
     buf.PatchTo(jeSmallPlainPatch, checkIcPos)
     buf.PatchTo(jmpCheckIcPatch, checkIcPos)
 
-    buf.Load32(Reg.R1, Reg.R9, (int32 icSlotShapeIdOffset))
-    missPatches.Add(buf.Branch(C.cmpI Ne Reg.R1 arrayPrototypeICGuardId))
-
-    buf.Load32(Reg.R2, Reg.R9, (int32 icSlotProtoValidityOffset))
-    missPatches.Add(buf.Branch(C.isZero Reg.R2))
-
-    buf.Load(Reg.R11, heapBase, validityCellBaseDisp)
-    buf.LoadX(W32, false, Reg.R11, Reg.R11, Reg.R2, 1, 0)
-    missPatches.Add(buf.Branch(C.isZero Reg.R11))
-
-    buf.Load32(Reg.R0, Reg.R9, (int32 icSlotByteOffsetOffset))
-    emitHit()
+    emitSentinelProtoICLookup buf arrayPrototypeICGuardId missPatches emitHit
 
     let notArrayPos = buf.Position
     for patch in notPlainPatches do
@@ -2914,17 +2914,15 @@ let private emitArrayPrototypeICFastPath (buf: B4Asm) (emitHit: unit -> unit) =
 
 let private emitFunctionCompanionOwnICFastPath (buf: B4Asm) (emitHit: unit -> unit) =
     let missPatches = ResizeArray<Site>()
+    let tryProtoPatches = ResizeArray<Site>()
 
     let jneNotFunctionPatch = buf.Branch(C.cmpI Ne Reg.R2 3)
 
-    buf.Load32(Reg.R10, Reg.R9, (int32 icSlotShapeIdOffset))
-    let jeFunctionPrototypeEntryPatch = buf.Branch(C.cmpI Eq Reg.R10 functionPrototypeICGuardId)
-
     buf.Load32(Reg.R11, Reg.R8, 8)          // function companion
+    tryProtoPatches.Add(buf.Branch(C.isZero Reg.R11))
     buf.Mov(Reg.R1, Reg.R11)
     buf.And(Reg.R1, 7)
-    missPatches.Add(buf.Branch(C.notZero Reg.R1))
-    missPatches.Add(buf.Branch(C.cmpI Eq Reg.R11 0))
+    tryProtoPatches.Add(buf.Branch(C.notZero Reg.R1))
 
     buf.AddR(Reg.R11, heapBase)               // R11 = companion abs
     buf.Load32(Reg.R1, Reg.R11, 0)
@@ -2933,22 +2931,38 @@ let private emitFunctionCompanionOwnICFastPath (buf: B4Asm) (emitHit: unit -> un
     missPatches.Add(buf.Branch(C.cmpI Ne Reg.R10 2))
 
     buf.Load32(Reg.R1, Reg.R11, 4)         // companion shape ID
-    buf.Load32(Reg.R10, Reg.R9, 8)          // cached shape ID
-    missPatches.Add(buf.Branch(C.cmpR32 Ne Reg.R1 Reg.R10))
+    buf.Load32(Reg.R2, Reg.R9, (int32 icSlotEntryCountOffset))
+    tryProtoPatches.Add(buf.Branch(C.cmpI Le Reg.R2 0))
+    tryProtoPatches.Add(buf.Branch(C.cmpI Gt Reg.R2 4))
 
-    buf.Load32(Reg.R10, Reg.R9, 20)
-    missPatches.Add(buf.Branch(C.notZero Reg.R10))
+    buf.Lea(Reg.R10, Reg.R9, (int32 icSlotShapeIdOffset))
+    let compLoopPos = buf.Position
+    buf.Load32(Reg.R0, Reg.R10, 0)
+    let jneShapeMismatchPatch = buf.Branch(C.cmpR32 Ne Reg.R1 Reg.R0)
+    buf.Load32(Reg.R0, Reg.R10, 12)
+    let jeFoundCompPatch = buf.Branch(C.isZero Reg.R0)
+    buf.PatchHere(jneShapeMismatchPatch)
+    buf.Add(Reg.R10, icSlotEntrySize)
+    buf.Sub(Reg.R2, 1)
+    let jCompNextPatch = buf.Branch(C.notZero Reg.R2)
+    buf.PatchTo(jCompNextPatch, compLoopPos)
+    tryProtoPatches.Add(buf.Jump())
 
-    buf.Load32(Reg.R10, Reg.R9, 16)         // old object byteOffset = 8 + slot*4
+    buf.PatchHere(jeFoundCompPatch)
+    buf.Load32(Reg.R10, Reg.R10, 8)         // old object byteOffset = 8 + slot*4
     buf.Load32(Reg.R0, Reg.R11, 8)         // companion Props ref
     buf.AddR(Reg.R0, heapBase)               // RAX = props abs
     buf.Sub(Reg.R10, 4)                      // props slot offset = 4 + slot*4
     buf.LoadX(W32, false, Reg.R0, Reg.R0, Reg.R10, 1, 0)
+    missPatches.Add(buf.Branch(C.cmpI Eq Reg.R0 7))
     emitHit()
 
+    let tryProtoPos = buf.Position
+    for patch in tryProtoPatches do
+        buf.PatchTo(patch, tryProtoPos)
+    buf.MovImm32(Reg.R2, 3u)
     let notFunctionPos = buf.Position
     buf.PatchTo(jneNotFunctionPatch, notFunctionPos)
-    buf.PatchTo(jeFunctionPrototypeEntryPatch, notFunctionPos)
     missPatches |> Seq.toList
 
 let private emitFunctionPrototypeICFastPath (buf: B4Asm) (emitHit: unit -> unit) =
@@ -2956,28 +2970,26 @@ let private emitFunctionPrototypeICFastPath (buf: B4Asm) (emitHit: unit -> unit)
 
     let jneNotFunctionPatch = buf.Branch(C.cmpI Ne Reg.R2 3)
 
-    buf.Load32(Reg.R10, Reg.R9, (int32 icSlotShapeIdOffset))
-    missPatches.Add(buf.Branch(C.cmpI Ne Reg.R10 functionPrototypeICGuardId))
-
-    // This cache is only valid while the function has no heap companion object.
-    // Own statics and Object.setPrototypeOf install one and force a slow lookup.
+    // Valid when the function has no heap companion, or only a plain FuncProtoCompanionShape
+    // without a dynamic map (which only defines `prototype`).
     buf.Load32(Reg.R11, Reg.R8, 8)
     let jeNoCompanionPatch = buf.Branch(C.isZero Reg.R11)
     buf.Mov(Reg.R1, Reg.R11)
     buf.And(Reg.R1, 7)
-    missPatches.Add(buf.Branch(C.isZero Reg.R1))
+    let jneNonHeapCompanionPatch = buf.Branch(C.notZero Reg.R1)
+    buf.AddR(Reg.R11, heapBase)
+    buf.Load32(Reg.R1, Reg.R11, 0)
+    buf.And(Reg.R1, 0xFF)
+    missPatches.Add(buf.Branch(C.cmpI Ne Reg.R1 2))
+    buf.Load32(Reg.R1, Reg.R11, 4)
+    missPatches.Add(buf.Branch(C.cmpI Ne Reg.R1 (int Js.Object.Shape.registry.FuncProtoCompanionShape.Id)))
+    buf.Load32(Reg.R1, Reg.R11, int32 Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef)
+    missPatches.Add(buf.Branch(C.notZero Reg.R1))
     let noHeapCompanionPos = buf.Position
     buf.PatchTo(jeNoCompanionPatch, noHeapCompanionPos)
+    buf.PatchTo(jneNonHeapCompanionPatch, noHeapCompanionPos)
 
-    buf.Load32(Reg.R2, Reg.R9, (int32 icSlotProtoValidityOffset))
-    missPatches.Add(buf.Branch(C.isZero Reg.R2))
-
-    buf.Load(Reg.R11, heapBase, validityCellBaseDisp)
-    buf.LoadX(W32, false, Reg.R11, Reg.R11, Reg.R2, 1, 0)
-    missPatches.Add(buf.Branch(C.isZero Reg.R11))
-
-    buf.Load32(Reg.R0, Reg.R9, (int32 icSlotByteOffsetOffset))
-    emitHit()
+    emitSentinelProtoICLookup buf functionPrototypeICGuardId missPatches emitHit
 
     let notFunctionPos = buf.Position
     buf.PatchTo(jneNotFunctionPatch, notFunctionPos)
@@ -9277,7 +9289,7 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
             if fn.Kind <> Ordinary then Some "suspendable function"
             elif not (Set.isEmpty emitter.RestFrameReadNames) then Some "rest-frame-read frame"
             elif emitter.ActiveExceptionHandlers <> 0 || not emitter.FinallyStack.IsEmpty then Some "live handler"
-            elif not (fn.Body |> List.exists (function SLoop(id, _, _, _, _, _) -> id = siteId | _ -> false)) then
+            elif not (Js.Compile.JsIRToHL.canExtractTierLoopTail siteId fn.Body) then
                 Some "not a direct function-body loop"
             else None
         match reason with

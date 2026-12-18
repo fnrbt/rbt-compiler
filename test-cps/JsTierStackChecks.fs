@@ -2162,6 +2162,300 @@ let private deferredBodiesAsyncTier depth =
         if not hadPoison then Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
         Js.Program.resetForNavigation()
 
+let private shapeTailShareAndGlobalThisGcPoison depth =
+    let spine = String.replicate depth "-1"
+    let hadPoison = not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("JS_GC_POISON")))
+    let oldPoison = if hadPoison then false else Js.Runtime.Builtins.setGcPoison true
+    let oldStress = Js.Runtime.Builtins.gcStressInterval ()
+    let oldPerf = Js.Runtime.Builtins.builtinPerfCountersEnabled ()
+    try
+        let opts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","1"
+              "JS_BASELINE_V4_DEFER_BODIES","0"
+              "JS_GC_VERIFY","1" ]
+        Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
+        environment opts (fun () ->
+            // Warm runtime first, then enable GC stress + measure ShapeAllocNamedOverflow across 60-prop growth + branching + globalThis > 64 props.
+            let warmSource = "var _w = { a: 1 }; _w.a"
+            let _ = runTieredPageScript "stack-js-shape-warm" opts warmSource
+            if oldStress = 0L || oldStress > 8192L then
+                Js.Runtime.Builtins.setGcStressInterval 8192L |> ignore
+            Js.Runtime.Builtins.resetBuiltinPerfCounters()
+            let gcBefore = Js.Runtime.Builtins.gcMinorCount()
+
+            let sb = System.Text.StringBuilder()
+            sb.AppendLine("function makeWideNoGc(seed) {") |> ignore
+            sb.AppendLine("  var o = {};") |> ignore
+            for i = 0 to 59 do
+                sb.AppendLine(sprintf "  o.w_%d = seed + %d;" i i) |> ignore
+            sb.AppendLine("  return o.w_0 + o.w_40 + o.w_41 + o.w_59;") |> ignore
+            sb.AppendLine("}") |> ignore
+            // Branch two objects from the same >41 shape (prop 42) so tailSharedClaimedFlag isolates siblings.
+            sb.AppendLine("function testBranchTail(seed) {") |> ignore
+            sb.AppendLine("  var base = {};") |> ignore
+            for i = 0 to 41 do
+                sb.AppendLine(sprintf "  base.b_%d = seed + %d;" i i) |> ignore
+            sb.AppendLine("  var left = {};") |> ignore
+            sb.AppendLine("  var right = {};") |> ignore
+            for i = 0 to 41 do
+                sb.AppendLine(sprintf "  left.b_%d = seed + %d; right.b_%d = seed + %d;" i i i (i * 2)) |> ignore
+            sb.AppendLine("  left.branchL = 111; right.branchR = 222;") |> ignore
+            sb.AppendLine("  if (left.branchR !== undefined || right.branchL !== undefined) throw new Error('tail alias corruption');") |> ignore
+            // Also trigger minor GCs via allocations between dynamic property additions across 41..75 props.
+            sb.AppendLine("  var across = {};") |> ignore
+            sb.AppendLine("  var junk = [];") |> ignore
+            sb.AppendLine("  for (var k = 0; k < 65; k++) {") |> ignore
+            sb.AppendLine("    across['dyn_' + k] = k + 1;") |> ignore
+            sb.AppendLine("    if ((k & 7) === 0) { var tmp = new Array(64); tmp[0] = k; junk.push(tmp); }") |> ignore
+            sb.AppendLine("  }") |> ignore
+            sb.AppendLine("  return left.b_41 + left.branchL + right.b_41 + right.branchR + across.dyn_0 + across.dyn_64 + junk.length;") |> ignore
+            sb.AppendLine("}") |> ignore
+            // Push globalThis past 64 properties (well below globalNamedShapeMapThreshold = 256) and read repeatedly via Tier-2 globals.
+            sb.AppendLine("for (var g = 0; g < 130; g++) { globalThis['perf_glob_' + g] = g + 1000; }") |> ignore
+            sb.AppendLine("function readHighGlobals(iter) {") |> ignore
+            sb.AppendLine("  var acc = 0;") |> ignore
+            sb.AppendLine("  for (var t = 0; t < iter; t++) { acc += perf_glob_0 + perf_glob_80 + perf_glob_129; }") |> ignore
+            sb.AppendLine("  return acc;") |> ignore
+            sb.AppendLine("}") |> ignore
+            sb.AppendLine("var w1 = makeWideNoGc(10);") |> ignore
+            sb.AppendLine("var w2 = makeWideNoGc(20);") |> ignore
+            sb.AppendLine("var br = testBranchTail(5);") |> ignore
+            sb.AppendLine("var gl = readHighGlobals(10) + readHighGlobals(10);") |> ignore
+            sb.AppendLine("var pOk = typeof Promise === 'function' ? 1 : 0;") |> ignore
+            // Expected:
+            // w1 = 10 + 50 + 51 + 69 = 180
+            // w2 = 20 + 60 + 61 + 79 = 220
+            // br = (5+41) + 111 + (5+82) + 222 + 1 + 65 + 9 = 46 + 111 + 87 + 222 + 75 = 541
+            // gl = 2 * 10 * (1000 + 1080 + 1129) = 20 * 3209 = 64180
+            // pOk = 1
+            // Total = 180 + 220 + 541 + 64180 + 1 = 65122
+            sb.AppendLine("w1 + w2 + br + gl + pOk" + spine) |> ignore
+
+            let actual, _ = runTieredPageScript "stack-js-shape-tail-share" opts (sb.ToString())
+            let c = Js.Runtime.Builtins.readBuiltinPerfCounters()
+            let gcAfter = Js.Runtime.Builtins.gcMinorCount()
+            expect "shapeTailShareAndGlobalThisGcPoison expected minor GCs to run" (gcAfter > gcBefore)
+            // Previously, adding props 42..60 alone allocated 19 overflow blocks per chain (~250+ total here).
+            // With safe tail-sharing, ShapeAllocNamedOverflow stays strictly bounded well below raw transitions.
+            expect (sprintf "ShapeAllocNamedOverflow unexpectedly high: %d" c.ShapeAllocNamedOverflow) (c.ShapeAllocNamedOverflow <= 80L)
+            let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+            expect (sprintf "shapeTailShare expected verify-errors=0, got slot=%d val=%d" verifySlot verifyVal) (verifySlot = 0L && verifyVal = 0L)
+            expectNumber "shapeTailShareAndGlobalThisGcPoison result" (65122 - depth) actual)
+
+        Js.Program.resetForNavigation()
+        // Run post-navigation object growth to ensure shapeShareFloor preserves checkpoint/nav boundary.
+        let navResult, _ =
+            runTieredPageScript "stack-js-shape-tail-postnav" opts
+                ("var o = {}; for (var i = 0; i < 55; i++) o['p_' + i] = i + 2; o.p_0 + o.p_54" + spine)
+        expectNumber "shapeTailShare post-nav result" (58 - depth) navResult
+        let verifySlot2, verifyVal2 = Js.Runtime.Builtins.gcVerifyFailure ()
+        expect (sprintf "shapeTailShare post-nav expected verify-errors=0, got slot=%d val=%d" verifySlot2 verifyVal2) (verifySlot2 = 0L && verifyVal2 = 0L)
+    finally
+        Js.Runtime.Builtins.setGcStressInterval oldStress |> ignore
+        Js.Runtime.Builtins.setBuiltinPerfCountersEnabled oldPerf
+        if not hadPoison then Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
+let private icSlowGetCutsAndPolyGcPoison depth =
+    let spine = String.replicate depth "-1"
+    let hadPoison = not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("JS_GC_POISON")))
+    let oldPoison = if hadPoison then false else Js.Runtime.Builtins.setGcPoison true
+    let oldStress = Js.Runtime.Builtins.gcStressInterval ()
+    let oldPerf = Js.Runtime.Builtins.builtinPerfCountersEnabled ()
+    try
+        let opts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","1"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+              "JS_GC_VERIFY","1" ]
+        Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
+        environment opts (fun () ->
+            if oldStress = 0L || oldStress > 8192L then
+                Js.Runtime.Builtins.setGcStressInterval 8192L |> ignore
+            let cleanJs = String.concat "\n" [
+                "function NamedCtor(a, b) { this.a = a; this.b = b; }"
+                "NamedCtor.prototype.scale = 3;"
+                "function addTwo(x, y) { return x + y; }"
+                "var arr = [10, 20, 30, 40];"
+                "var str = 'abcdef';"
+                "function hotNonOrdinary(a, s, fn, ctor) {"
+                "  var t = 0;"
+                "  for (var i = 0; i < 60; i++) {"
+                "    t += a.length + s.length + s.charCodeAt(0) + fn.length + fn.name.length;"
+                "    t += ctor.prototype.scale;"
+                "    t += addTwo.call(null, 1, 2);"
+                "  }"
+                "  return t;"
+                "}"
+                "function readLengthPoly(xs) {"
+                "  var s = 0;"
+                "  for (var i = 0; i < xs.length; i++) { s += xs[i].length; }"
+                "  return s;"
+                "}"
+                "var dynObj = {};"
+                "for (var d = 0; d < 70; d++) { dynObj['k_' + d] = d + 1; }"
+                "var protoRoot = { pVal: 100 };"
+                "var protoMid = Object.create(protoRoot);"
+                "var leaf1 = Object.create(protoMid); leaf1.tag = 1;"
+                "var leaf2 = Object.create(protoMid); leaf2.tag = 2; leaf2.extra = 0;"
+                "function hotDynAndProto(oDyn, oLeaf) {"
+                "  return oDyn.k_69 + oLeaf.pVal + oLeaf.tag;"
+                "}"
+                "var polyItems = [arr, str, addTwo, { length: 9 }];"
+                "var r1 = hotNonOrdinary(arr, str, addTwo, NamedCtor) + hotNonOrdinary(arr, str, addTwo, NamedCtor);"
+                "var r2 = 0;"
+                "for (var p = 0; p < 10; p++) { r2 += readLengthPoly(polyItems); }"
+                "var r3 = 0;"
+                "for (var q = 0; q < 10; q++) { r3 += hotDynAndProto(dynObj, (q & 1) === 0 ? leaf1 : leaf2); }"
+                // Mutate dynObj + prototype and verify live update (no stale IC cache!)
+                "dynObj.k_69 = 10;"
+                "protoRoot.pVal = 200;"
+                "var r4 = hotDynAndProto(dynObj, leaf1);"
+                "delete dynObj.k_69;"
+                "var r5 = dynObj.k_69 === undefined ? 1 : 0;"
+                // Calculations:
+                // hotNonOrdinary per call = 60 * (4 + 6 + 97 + 2 + 6 + 3 + 3) = 60 * 121 = 7260; r1 = 14520
+                // readLengthPoly(polyItems) = 4 + 6 + 2 + 9 = 21; r2 = 210
+                // hotDynAndProto baseline: leaf1 => 70+100+1 = 171 (5 times = 855); leaf2 => 70+100+2 = 172 (5 times = 860); r3 = 1715
+                // r4 = 10 + 200 + 1 = 211; r5 = 1
+                // Total = 14520 + 210 + 1715 + 211 + 1 = 16657
+                "r1 + r2 + r3 + r4 + r5" + spine
+            ]
+            Js.Runtime.Builtins.resetBuiltinPerfCounters()
+            let actual, trace = runTieredPageScript "stack-js-ic-slow-get-cuts" opts cleanJs
+            let c = Js.Runtime.Builtins.readBuiltinPerfCounters()
+            expect "icSlowGetCutsAndPolyGcPoison expected hotNonOrdinary tier entry" (trace.Contains("[tier-enter] call FuncId=3 ", StringComparison.Ordinal) || trace.Contains("[tier-enter] backedge FuncId=3 ", StringComparison.Ordinal))
+            expect "icSlowGetCutsAndPolyGcPoison expected hotDynAndProto tier entry" (trace.Contains("[tier-enter] call FuncId=5 ", StringComparison.Ordinal))
+            // After tier-up, Tier-2 inline fast paths keep IcSlowNonOrdinary bounded to only un-inlined method reads (.charCodeAt/.call ~240).
+            expect (sprintf "IcSlowNonOrdinary remained too high across 2x60 non-ordinary loops: %d" c.IcSlowNonOrdinary) (c.IcSlowNonOrdinary < 320L)
+            let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+            expect (sprintf "icSlowGetCuts expected verify-errors=0, got slot=%d val=%d" verifySlot verifyVal) (verifySlot = 0L && verifyVal = 0L)
+            expectNumber "icSlowGetCutsAndPolyGcPoison result" (16657 - depth) actual)
+    finally
+        Js.Runtime.Builtins.setGcStressInterval oldStress |> ignore
+        Js.Runtime.Builtins.setBuiltinPerfCountersEnabled oldPerf
+        if not hadPoison then Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
+let private unblockedTierEntriesGcPoison depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let spine = String.replicate depth "-1"
+    let hadPoison = not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("JS_GC_POISON")))
+    let oldPoison = if hadPoison then false else Js.Runtime.Builtins.setGcPoison true
+    let oldStress = Js.Runtime.Builtins.gcStressInterval ()
+    try
+        let _ = Js.Program.ensureJitInitialized()
+        if oldStress = 0L || oldStress > 8192L then
+            Js.Runtime.Builtins.setGcStressInterval 8192L |> ignore
+        let source = String.concat "\n" [
+            // 1. Named function expression self-binding (recursive) + child self-binding
+            "var fibSelf = function selfFib(n) { return n <= 1 ? n : selfFib(n - 1) + selfFib(n - 2); };"
+            "function outerWithChildSelf(k) {"
+            "  var g = function innerSelf(n) { return n <= 0 ? k : innerSelf(n - 1) + 1; };"
+            "  return g(3);"
+            "}"
+            // Assigned self-binding must remain safely skipped (returns expected JS semantics without tiering)
+            "var mutSelf = function sMut(x) { if (false) sMut = 99; return typeof sMut === 'function' ? x + 1 : 0; };"
+            // 2. Non-local binding with localEnvs = Map.empty and child closure capturing parent variable
+            "function outerParentOnly(p) {"
+            "  function middleNoLocalEnv(z) {"
+            "    function innerReader(y) { return p + y; }"
+            "    var sum = 0;"
+            "    for (var i = 0; i < z; i++) { sum += innerReader(i); }"
+            "    return sum + p;"
+            "  }"
+            "  return middleNoLocalEnv(4) + middleNoLocalEnv(4);"
+            "}"
+            // 3. Nested / SBlock / SIf loops for OSR backedge
+            "function osrNonDirectLoops(flag, n) {"
+            "  var acc = 0;"
+            "  { for (var a = 0; a < n; a++) { acc += a; } }"
+            "  if (flag) { for (var b = 0; b < n; b++) { acc += b * 2; } }"
+            "  for (var i = 0; i < 3; i++) {"
+            "    for (var j = 0; j < n; j++) { acc += i + j; }"
+            "  }"
+            "  return acc;"
+            "}"
+            // Outer-targeted unlabelled break inside nested loop must stay safely skipped (not miscompiled)
+            "function nestedOuterBreak(limit) {"
+            "  var s = 0;"
+            "  for (var i = 0; i < 5; i++) {"
+            "    for (var j = 0; j < 10; j++) { s += j; if (j === 2) break; }"
+            "    if (i === limit) break;"
+            "  }"
+            "  return s;"
+            "}"
+            "function runAll() {"
+            "  var rFib = fibSelf(6) + fibSelf(6);" // 8 + 8 = 16
+            "  var rChild = outerWithChildSelf(10) + outerWithChildSelf(10);" // 13 + 13 = 26
+            "  var rMut = mutSelf(5) + mutSelf(5);" // 6 + 6 = 12 (sloppy/strict: sMut in NFE is immutable so sMut remains function!)
+            "  var rParent = outerParentOnly(5);" // 2 * ( (5+0)+(5+1)+(5+2)+(5+3) + 5 ) = 2 * (26 + 5) = 62
+            "  var rLoops = osrNonDirectLoops(true, 6);" // 15 + 30 + (15 + 21 + 27 = 63) = 108
+            "  var rBrk = nestedOuterBreak(2);" // i=0,1,2 each j=0,1,2 -> 3*(0+1+2)=9
+            "  return rFib + rChild + rMut + rParent + rLoops + rBrk" + spine + ";"
+            "}"
+            "runAll()"
+        ]
+        // Expected = 16 + 26 + 12 + 62 + 108 + 9 = 233
+
+        // Verify sync mode tier-entry and absence of skipped reasons for unblocked categories.
+        let syncOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","1"
+              "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","1"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"
+              "JS_GC_STRESS","8192"; "JS_GC_VERIFY","1" ]
+        let oldErr = Console.Error
+        use capturedErr = new StringWriter()
+        let syncActual, syncTrace =
+            try
+                Console.SetError capturedErr
+                runTieredPageScript "stack-js-unblocked-sync" syncOpts source
+            finally Console.SetError oldErr
+        let skipLog = capturedErr.ToString()
+        expect (sprintf "unexpected callee self binding skip on FuncId=1/2/3 in log:\n%s" skipLog)
+            (not (skipLog.Contains("[tier-skip] call FuncId=1 ", StringComparison.Ordinal))
+             && not (skipLog.Contains("[tier-skip] call FuncId=2 ", StringComparison.Ordinal))
+             && not (skipLog.Contains("[tier-skip] call FuncId=3 ", StringComparison.Ordinal)))
+        expect (sprintf "expected negative test mutSelf (FuncId=4) to still skip in log:\n%s" skipLog)
+            (skipLog.Contains("[tier-skip] call FuncId=4 ", StringComparison.Ordinal))
+        expect (sprintf "unexpected non-local binding skip in log:\n%s" skipLog) (not (skipLog.Contains("non-local binding", StringComparison.Ordinal)))
+        expect (sprintf "unexpected non-direct loop skip in osrNonDirectLoops (FuncId=8) in log:\n%s" skipLog)
+            (not (skipLog.Contains("[tier-skip] backedge FuncId=8 ", StringComparison.Ordinal)))
+        expect (sprintf "expected nestedOuterBreak inner loop (FuncId=9) to still skip in log:\n%s" skipLog)
+            (skipLog.Contains("[tier-skip] backedge FuncId=9 ", StringComparison.Ordinal))
+        expect (sprintf "unblockedTierEntries expected call tier entry for selfFib in:\n%s" syncTrace) (syncTrace.Contains("[tier-enter] call FuncId=1 ", StringComparison.Ordinal))
+        expect (sprintf "unblockedTierEntries expected tier entry for middleNoLocalEnv (FuncId=6) in:\n%s" syncTrace)
+            (syncTrace.Contains("[tier-enter] call FuncId=6 ", StringComparison.Ordinal) || syncTrace.Contains("[tier-enter] backedge FuncId=6 ", StringComparison.Ordinal))
+        expect (sprintf "unblockedTierEntries expected backedge tier entry for osrNonDirectLoops (FuncId=8) in:\n%s" syncTrace)
+            (syncTrace.Contains("[tier-enter] backedge FuncId=8 ", StringComparison.Ordinal))
+        expectNumber "unblockedTierEntries sync result" (233 - depth) syncActual
+        let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+        expect (sprintf "unblockedTierEntries sync expected verify-errors=0, got slot=%d val=%d" verifySlot verifyVal) (verifySlot = 0L && verifyVal = 0L)
+        Js.Program.resetForNavigation()
+
+        // Also exercise async compilation queue (JS_HOT_TIER_SYNC=0) + drain + GC poison.
+        let asyncOpts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"
+              "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","1"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","1"
+              "JS_GC_STRESS","8192"; "JS_GC_VERIFY","1" ]
+        environment asyncOpts (fun () ->
+            let e1 = Engine.compilePageScript jit source
+            let r1 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-unblocked-async-1" e1
+            expectNumber "unblockedTierEntries async pre-drain result" (233 - depth) r1
+            expect "unblockedTierEntries async compiler timed out" (B4.waitForIdlePageTierCompilerForTesting 5000)
+            B4.drainCompletedPageTiers ()
+            let e2 = Engine.compilePageScript jit "runAll()"
+            let r2 = Engine.runWithHeapNamedWithoutCheckpoint "stack-js-unblocked-async-2" e2
+            let trace2 = captureTierTrace ()
+            expect "unblockedTierEntries async expected tier entry" (trace2.Contains("[tier-enter]", StringComparison.Ordinal))
+            expectNumber "unblockedTierEntries async post-drain result" (233 - depth) r2
+            let verifySlot2, verifyVal2 = Js.Runtime.Builtins.gcVerifyFailure ()
+            expect (sprintf "unblockedTierEntries async expected verify-errors=0, got slot=%d val=%d" verifySlot2 verifyVal2) (verifySlot2 = 0L && verifyVal2 = 0L))
+    finally
+        Js.Runtime.Builtins.setGcStressInterval oldStress |> ignore
+        if not hadPoison then Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
@@ -2185,6 +2479,9 @@ let cases : (string * (int -> unit)) list =
       "js-tier-async-queue",asyncQueueTier
       "js-tier-async-concurrent-names-gc",asyncConcurrentNamesAndGcTier
       "js-tier-defer-bodies-async",deferredBodiesAsyncTier
+      "js-shape-tail-share-gc-poison",shapeTailShareAndGlobalThisGcPoison
+      "js-ic-slow-get-cuts-gc-poison",icSlowGetCutsAndPolyGcPoison
+      "js-unblocked-tier-entries-gc-poison",unblockedTierEntriesGcPoison
       "js-b4-call-construct-polyic",callConstructPolyIc
       "js-b4-prop-polyic",propPolyIc
       "js-primitive-string-write-guard",primitiveStringWriteGuard

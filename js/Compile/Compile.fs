@@ -203,6 +203,7 @@ let clearPropNameStringCache () =
 /// This prevents runtime-created shapes from reusing stale descriptor blocks.
 let clearShapeTableRange (startIndex: int64) (endIndexExclusive: int64) =
     Js.Runtime.Builtins.shapeTableRewound ()
+    Js.Runtime.Builtins.setShapeShareFloor startIndex
     Js.Runtime.Context.clearShapePropHashRange startIndex endIndexExclusive
     if endIndexExclusive > startIndex then
         let blockBytes = int64 ShapeDescriptorSize
@@ -7298,6 +7299,7 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     writeCtx64 (int ContextOffsets.ShapeTableBase) stBase
     writeCtx64 (int ContextOffsets.ShapeCount) 0L
     Js.Runtime.Builtins.shapeTableRewound ()
+    Js.Runtime.Builtins.setShapeShareFloor 0L
     clearHeapWorldContextSlots()
     Js.Runtime.NameSymbols.installInContext()
     Js.Runtime.Context.initNativeSideTables()

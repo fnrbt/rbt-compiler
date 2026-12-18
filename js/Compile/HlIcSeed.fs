@@ -7,6 +7,159 @@ module HL = Js.IR.HighLang
 
 let private icNameMagic = 0x344E4943
 
+let private lengthHash = Js.Runtime.Builtins.hashPropertyName "length"
+let private prototypeHash = Js.Runtime.Builtins.hashPropertyName "prototype"
+let private nameHash = Js.Runtime.Builtins.hashPropertyName "name"
+let private funcProtoCompanionShapeId = int64 (Js.Object.Shape.registry.FuncProtoCompanionShape.Id)
+
+type private SeedTmpCounter =
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private counter : int
+    static member Next () =
+        SeedTmpCounter.counter <- SeedTmpCounter.counter + 1
+        SeedTmpCounter.counter
+
+let private freshSeed (prefix: string) (kind: Js.IR.Types.ValueKind) =
+    genStated (sprintf "icseed_%s_%d" prefix (SeedTmpCounter.Next ())) kind
+
+let private wrapHotNonOrdinaryICGet (objExpr: HL.Expr) (propHash: int64) (icSlotAddr: int64) : HL.Expr =
+    if propHash <> lengthHash && propHash <> prototypeHash && propHash <> nameHash then
+        HL.ICGet(objExpr, propHash, icSlotAddr)
+    else
+        let w64 = Js.IR.Types.W64
+        let w32 = Js.IR.Types.W32
+        let intLoad = Js.IR.Types.LoadKind Js.IR.Types.ValueKind.Int
+        let valLoad = Js.IR.Types.LoadKind Js.IR.Types.ValueKind.Value
+        let recvId = freshSeed "recv" Js.IR.Types.ValueKind.Value
+        let absId = freshSeed "abs" Js.IR.Types.ValueKind.RawAddr
+        let hdrId = freshSeed "hdr" Js.IR.Types.ValueKind.Int
+        let tagId = freshSeed "tag" Js.IR.Types.ValueKind.Int
+        let fallback () = HL.ICGet(HL.Var recvId, propHash, icSlotAddr)
+        let isHeapRef (v: Ident) =
+            HL.Op(
+                Js.IR.Types.IAnd w64,
+                [ HL.Op(Js.IR.Types.ICmp(w64, Js.IR.Types.Eq),
+                      [ HL.Op(Js.IR.Types.IAnd w64, [HL.Var v; HL.Lit(HL.LInt 7L)]); HL.Lit(HL.LInt 0L) ])
+                  HL.Op(Js.IR.Types.ICmp(w64, Js.IR.Types.Ne),
+                      [ HL.Op(Js.IR.Types.IAnd w64, [HL.Var v; HL.Lit(HL.LInt 0xFFFFFFFFL)]); HL.Lit(HL.LInt 0L) ]) ])
+        let smiOf (raw: HL.Expr) =
+            let res = freshSeed "smi" Js.IR.Types.ValueKind.Value
+            HL.Let([res], HL.Op(Js.IR.Types.IOr w64, [HL.Op(Js.IR.Types.IShl w64, [raw; HL.Lit(HL.LInt 3L)]); HL.Lit(HL.LInt 1L)]), HL.Var res)
+        let fnFast (propName: string) =
+            let fnRes = freshSeed "fnProp" Js.IR.Types.ValueKind.Value
+            HL.Let(
+                [fnRes],
+                HL.javaScriptBuiltin "objGetFunctionByName" [HL.Var recvId; HL.Lit(HL.LString propName)],
+                HL.IfRawBool(
+                    HL.Op(Js.IR.Types.ICmp(w64, Js.IR.Types.Ne),
+                        [ HL.Op(Js.IR.Types.IAnd w64, [HL.Var fnRes; HL.Lit(HL.LInt 0xFFFFFFFFL)]); HL.Lit(HL.LInt 7L) ]),
+                    HL.Var fnRes,
+                    fallback ()))
+        let innerDispatch =
+            if propHash = lengthHash then
+                let lenFieldId = freshSeed "lenField" Js.IR.Types.ValueKind.Int
+                let len32Id = freshSeed "len32" Js.IR.Types.ValueKind.Int
+                let arrayLenExpr =
+                    HL.Let(
+                        [lenFieldId],
+                        HL.Op(Js.IR.Types.IAnd w64,
+                            [ HL.Op(Js.IR.Types.IShrU w64, [HL.Var hdrId; HL.Lit(HL.LInt 16L)])
+                              HL.Lit(HL.LInt 0xFFFFL) ]),
+                        HL.IfRawBool(
+                            HL.Op(Js.IR.Types.ICmp(w64, Js.IR.Types.Ne), [HL.Var lenFieldId; HL.Lit(HL.LInt 0xFFFFL)]),
+                            smiOf (HL.Var lenFieldId),
+                            HL.Let(
+                                [len32Id],
+                                HL.Load(w32, intLoad, HL.Op(Js.IR.Types.IAdd w64, [HL.Var absId; HL.Lit(HL.LInt 4L)])),
+                                HL.IfRawBool(
+                                    HL.Op(Js.IR.Types.ICmpU(w64, Js.IR.Types.Le), [HL.Var len32Id; HL.Lit(HL.LInt 0x0FFFFFFFL)]),
+                                    smiOf (HL.Var len32Id),
+                                    fallback ()))))
+                let stringLenExpr =
+                    smiOf (
+                        HL.Op(Js.IR.Types.IAnd w64,
+                            [ HL.Op(Js.IR.Types.IShrU w64, [HL.Var hdrId; HL.Lit(HL.LInt 8L)])
+                              HL.Lit(HL.LInt 0xFFFFFFL) ]))
+                HL.IfRawBool(
+                    HL.Op(Js.IR.Types.ICmp(w64, Js.IR.Types.Eq), [HL.Var tagId; HL.Lit(HL.LInt 4L)]),
+                    arrayLenExpr,
+                    HL.IfRawBool(
+                        HL.Op(Js.IR.Types.ICmp(w64, Js.IR.Types.Eq), [HL.Var tagId; HL.Lit(HL.LInt 1L)]),
+                        stringLenExpr,
+                        HL.IfRawBool(
+                            HL.Op(Js.IR.Types.ICmp(w64, Js.IR.Types.Eq), [HL.Var tagId; HL.Lit(HL.LInt 3L)]),
+                            fnFast "length",
+                            fallback ())))
+            elif propHash = prototypeHash then
+                let compId = freshSeed "comp" Js.IR.Types.ValueKind.Value
+                let compAbsId = freshSeed "compAbs" Js.IR.Types.ValueKind.RawAddr
+                let compHdrId = freshSeed "compHdr" Js.IR.Types.ValueKind.Int
+                let compShapeId = freshSeed "compShape" Js.IR.Types.ValueKind.Int
+                let propsId = freshSeed "props" Js.IR.Types.ValueKind.Value
+                let protoValId = freshSeed "protoVal" Js.IR.Types.ValueKind.Value
+                let readCompProto =
+                    HL.Let(
+                        [compId],
+                        HL.Load(w32, valLoad, HL.Op(Js.IR.Types.IAdd w64, [HL.Var absId; HL.Lit(HL.LInt 8L)])),
+                        HL.IfRawBool(
+                            isHeapRef compId,
+                            HL.Let(
+                                [compAbsId],
+                                HL.runtimeBuiltin "heap_abs_from_ref" [HL.Var compId],
+                                HL.Let(
+                                    [compHdrId],
+                                    HL.Load(w32, intLoad, HL.Var compAbsId),
+                                    HL.IfRawBool(
+                                        HL.Op(Js.IR.Types.ICmp(w64, Js.IR.Types.Eq),
+                                            [ HL.Op(Js.IR.Types.IAnd w64, [HL.Var compHdrId; HL.Lit(HL.LInt 0xFFL)]); HL.Lit(HL.LInt 2L) ]),
+                                        HL.Let(
+                                            [compShapeId],
+                                            HL.Load(w32, intLoad, HL.Op(Js.IR.Types.IAdd w64, [HL.Var compAbsId; HL.Lit(HL.LInt 4L)])),
+                                            HL.IfRawBool(
+                                                HL.Op(Js.IR.Types.ICmp(w64, Js.IR.Types.Eq), [HL.Var compShapeId; HL.Lit(HL.LInt funcProtoCompanionShapeId)]),
+                                                HL.Let(
+                                                    [propsId],
+                                                    HL.Load(w32, valLoad, HL.Op(Js.IR.Types.IAdd w64, [HL.Var compAbsId; HL.Lit(HL.LInt 8L)])),
+                                                    HL.IfRawBool(
+                                                        isHeapRef propsId,
+                                                        HL.Let(
+                                                            [protoValId],
+                                                            HL.Load(w32, valLoad, HL.Op(Js.IR.Types.IAdd w64, [HL.runtimeBuiltin "heap_abs_from_ref" [HL.Var propsId]; HL.Lit(HL.LInt 4L)])),
+                                                            HL.IfRawBool(
+                                                                HL.Op(Js.IR.Types.ICmp(w64, Js.IR.Types.Ne),
+                                                                    [ HL.Op(Js.IR.Types.IAnd w64, [HL.Var protoValId; HL.Lit(HL.LInt 0xFFFFFFFFL)]); HL.Lit(HL.LInt 7L) ]),
+                                                                HL.Var protoValId,
+                                                                fallback ())),
+                                                        fallback ())),
+                                                fallback ())),
+                                        fallback ()))),
+                            fallback ()))
+                HL.IfRawBool(
+                    HL.Op(Js.IR.Types.ICmp(w64, Js.IR.Types.Eq), [HL.Var tagId; HL.Lit(HL.LInt 3L)]),
+                    readCompProto,
+                    fallback ())
+            else
+                HL.IfRawBool(
+                    HL.Op(Js.IR.Types.ICmp(w64, Js.IR.Types.Eq), [HL.Var tagId; HL.Lit(HL.LInt 3L)]),
+                    fnFast "name",
+                    fallback ())
+        HL.Let(
+            [recvId],
+            objExpr,
+            HL.IfRawBool(
+                isHeapRef recvId,
+                HL.Let(
+                    [absId],
+                    HL.runtimeBuiltin "heap_abs_from_ref" [HL.Var recvId],
+                    HL.Let(
+                        [hdrId],
+                        HL.Load(w32, intLoad, HL.Var absId),
+                        HL.Let(
+                            [tagId],
+                            HL.Op(Js.IR.Types.IAnd w64, [HL.Var hdrId; HL.Lit(HL.LInt 0xFFL)]),
+                            innerDispatch))),
+                fallback ()))
+
 let private cacheLock = obj()
 
 let private permanentStringOffsets =
@@ -122,8 +275,13 @@ let private seedModuleCore (seedAll: bool) (shapeRegistry: Js.Object.Shape.Shape
                 let struct (_, changed) = results.[j]
                 changedChild <- changedChild || changed
             cursor <- start
+            let needsHotWrap =
+                seedAll
+                && match original with
+                   | HL.ICGet _ -> true
+                   | _ -> false
             let e =
-                if not changedChild then original else
+                if not changedChild && not needsHotWrap then original else
                 match original with
                 | HL.Lit _ | HL.Var _ | HL.Continue _ -> original
                 | HL.Let(ns,a,b) -> HL.Let(ns,take a,take b)
@@ -156,7 +314,9 @@ let private seedModuleCore (seedAll: bool) (shapeRegistry: Js.Object.Shape.Shape
                 | HL.Try(b,cs,all) ->
                     let cs = cs |> List.map (fun (tag,ns,h) -> tag,ns,take h)
                     HL.Try(take b,cs,Option.map take all)
-                | HL.ICGet(v,h,a) -> HL.ICGet(take v,h,a)
+                | HL.ICGet(v,h,a) ->
+                    let recv = take v
+                    if seedAll then wrapHotNonOrdinaryICGet recv h a else HL.ICGet(recv,h,a)
             results.RemoveRange(start, results.Count - start)
             results.Add(struct (e, allow || changedChild))
     let struct (main, _) = results.[0]
