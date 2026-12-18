@@ -651,44 +651,79 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                 else
                     1L
             JsHeap.set target (JsHeap.nameLiteral "__minimumIntegerDigits") (JsHeap.int minDigits) |> ignore
-            let fractionOption (name: JsHeap.Name) (fallback: int64) =
+            let hasOption (name: JsHeap.Name) =
+                usable options && usable (JsHeap.get options name)
+            let clampedIntOption (name: JsHeap.Name) (minBound: int64) (maxBound: int64) (fallback: int64) =
                 if usable options then
                     let value = JsHeap.get options name
                     if usable value then
                         let raw = Float.toInt (JsHeap.float64Bits value)
-                        if raw < 0L then 0L elif raw > 20L then 20L else raw
+                        if raw < minBound then minBound elif raw > maxBound then maxBound else raw
                     else fallback
                 else fallback
-            let hasMinFraction =
-                usable options && usable (JsHeap.get options (JsHeap.nameLiteral "minimumFractionDigits"))
-            let hasMaxFraction =
-                usable options && usable (JsHeap.get options (JsHeap.nameLiteral "maximumFractionDigits"))
+            let hasMinFraction = hasOption (JsHeap.nameLiteral "minimumFractionDigits")
+            let hasMaxFraction = hasOption (JsHeap.nameLiteral "maximumFractionDigits")
+            let hasMinSig = hasOption (JsHeap.nameLiteral "minimumSignificantDigits")
+            let hasMaxSig = hasOption (JsHeap.nameLiteral "maximumSignificantDigits")
+            let hasFd = hasMinFraction || hasMaxFraction
+            let hasSd = hasMinSig || hasMaxSig
+            let notation = optionString options (JsHeap.nameLiteral "notation") (JsHeap.stringLiteral "standard")
+            let isCompact = sameString notation (JsHeap.stringLiteral "compact")
+            let compactDisplay = optionString options (JsHeap.nameLiteral "compactDisplay") (JsHeap.stringLiteral "short")
+            let rawRoundingPriority = optionString options (JsHeap.nameLiteral "roundingPriority") (JsHeap.stringLiteral "auto")
             let minorDigits = if isCurrency then currencyMinorDigits currencyCode else 0L
             let defaultMinFraction = if isCurrency then minorDigits else 0L
             let defaultMaxFraction =
                 if isCurrency then minorDigits
                 elif isPercent then 0L
                 else 3L
-            let rawMin = fractionOption (JsHeap.nameLiteral "minimumFractionDigits") defaultMinFraction
-            let rawMax = fractionOption (JsHeap.nameLiteral "maximumFractionDigits") defaultMaxFraction
-            let minFraction =
-                if not hasMinFraction && hasMaxFraction && rawMin > rawMax then rawMax
-                else rawMin
-            let maxFraction =
-                if rawMax < minFraction then minFraction else rawMax
+            let minFraction, maxFraction, minSig, maxSig, roundingPriority, roundingType =
+                if not hasFd && not hasSd then
+                    if isCompact then
+                        0L, 0L, 1L, 2L, JsHeap.stringLiteral "morePrecision", JsHeap.stringLiteral "morePrecision"
+                    else
+                        defaultMinFraction, defaultMaxFraction, 1L, 2L, JsHeap.stringLiteral "auto", JsHeap.stringLiteral "fractionDigits"
+                else
+                    let rawMinF = clampedIntOption (JsHeap.nameLiteral "minimumFractionDigits") 0L 20L defaultMinFraction
+                    let rawMaxF = clampedIntOption (JsHeap.nameLiteral "maximumFractionDigits") 0L 20L defaultMaxFraction
+                    let minF =
+                        if not hasMinFraction && hasMaxFraction && rawMinF > rawMaxF then rawMaxF
+                        else rawMinF
+                    let maxF = if rawMaxF < minF then minF else rawMaxF
+                    let rawMinS = clampedIntOption (JsHeap.nameLiteral "minimumSignificantDigits") 1L 21L 1L
+                    let rawMaxS = clampedIntOption (JsHeap.nameLiteral "maximumSignificantDigits") 1L 21L 21L
+                    let minS = rawMinS
+                    let maxS = if rawMaxS < minS then minS else rawMaxS
+                    let rType =
+                        if sameString rawRoundingPriority (JsHeap.stringLiteral "morePrecision") then
+                            JsHeap.stringLiteral "morePrecision"
+                        elif sameString rawRoundingPriority (JsHeap.stringLiteral "lessPrecision") then
+                            JsHeap.stringLiteral "lessPrecision"
+                        elif hasSd then
+                            JsHeap.stringLiteral "significantDigits"
+                        else
+                            JsHeap.stringLiteral "fractionDigits"
+                    let rPrio =
+                        if sameString rType (JsHeap.stringLiteral "morePrecision")
+                           || sameString rType (JsHeap.stringLiteral "lessPrecision") then
+                            rType
+                        else
+                            JsHeap.stringLiteral "auto"
+                    minF, maxF, minS, maxS, rPrio, rType
             JsHeap.set target (JsHeap.nameLiteral "__minimumFractionDigits") (JsHeap.int minFraction) |> ignore
             JsHeap.set target (JsHeap.nameLiteral "__maximumFractionDigits") (JsHeap.int maxFraction) |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__minimumSignificantDigits") (JsHeap.int minSig) |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__maximumSignificantDigits") (JsHeap.int maxSig) |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__roundingPriority") roundingPriority |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__roundingType") roundingType |> ignore
             let grouping =
                 if usable options then
                     let value = JsHeap.get options (JsHeap.nameLiteral "useGrouping")
                     not (JsHeap.kind value = JsHeap.ValueKind.false_)
                 else true
             JsHeap.set target (JsHeap.nameLiteral "__useGrouping") (JsHeap.bool grouping) |> ignore
-            let notation = optionString options (JsHeap.nameLiteral "notation") (JsHeap.stringLiteral "standard")
             JsHeap.set target (JsHeap.nameLiteral "__notation") notation |> ignore
-            let compactDisplay = optionString options (JsHeap.nameLiteral "compactDisplay") (JsHeap.stringLiteral "short")
             JsHeap.set target (JsHeap.nameLiteral "__compactDisplay") compactDisplay |> ignore
-            JsHeap.set target (JsHeap.nameLiteral "__hasMaxFraction") (JsHeap.bool hasMaxFraction) |> ignore
             target
 
         and storedInt (thisArg: JsHeap.Value) (name: JsHeap.Name) (fallback: int64) =
@@ -868,9 +903,21 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 let storedMaxFraction = storedInt thisArg (JsHeap.nameLiteral "__maximumFractionDigits") 3L
                 let minFraction = storedInt thisArg (JsHeap.nameLiteral "__minimumFractionDigits") 0L
+                let minSig = storedInt thisArg (JsHeap.nameLiteral "__minimumSignificantDigits") 1L
+                let maxSig = storedInt thisArg (JsHeap.nameLiteral "__maximumSignificantDigits") 21L
+                let roundingType =
+                    let rt = JsHeap.get thisArg (JsHeap.nameLiteral "__roundingType")
+                    if usable rt then rt else JsHeap.stringLiteral "fractionDigits"
                 let workAbsBits = if isPercent then Float.mul absBits (Float.fromInt 100L) else absBits
                 let notation = JsHeap.get thisArg (JsHeap.nameLiteral "__notation")
                 let isCompact = sameString notation (JsHeap.stringLiteral "compact")
+                let repeatZeros (count: int64) =
+                    let mutable out = JsHeap.stringLiteral ""
+                    let mutable zi = 0L
+                    while zi < count do
+                        out <- JsHeap.concat out (JsHeap.stringLiteral "0")
+                        zi <- zi + 1L
+                    out
                 let fixedDotIndex (text: JsHeap.Value) =
                     let fixedLen = JsHeap.stringLength text
                     let mutable dotPos = -1L
@@ -883,21 +930,148 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                 let fixedIntPart (text: JsHeap.Value) (dotPos: int64) =
                     if dotPos >= 0L then JsHeap.stringSlice text 0L dotPos
                     else text
-                let fixedFracPart (text: JsHeap.Value) (dotPos: int64) =
+                let fixedFracPartMin (text: JsHeap.Value) (dotPos: int64) (minFracArg: int64) =
                     let fixedLen = JsHeap.stringLength text
                     let mutable fracDigits =
                         if dotPos >= 0L && dotPos + 1L < fixedLen then
                             JsHeap.stringSlice text (dotPos + 1L) (fixedLen - dotPos - 1L)
                         else JsHeap.stringLiteral ""
-                    while JsHeap.stringLength fracDigits < minFraction do
+                    while JsHeap.stringLength fracDigits < minFracArg do
                         fracDigits <- JsHeap.concat fracDigits (JsHeap.stringLiteral "0")
                     let mutable keep = JsHeap.stringLength fracDigits
-                    while keep > minFraction && JsHeap.stringCharCodeAt fracDigits (keep - 1L) = 48L do
+                    while keep > minFracArg && JsHeap.stringCharCodeAt fracDigits (keep - 1L) = 48L do
                         keep <- keep - 1L
                     JsHeap.stringSlice fracDigits 0L keep
-                let formatFixedText (valBits: int64) (effMaxFraction: int64) =
-                    let cappedFrac = if effMaxFraction < 0L then 0L elif effMaxFraction > 20L then 20L else effMaxFraction
-                    JsHeap.numberFormat (JsHeap.numberFromFloat64Bits valBits) JsHeap.NumFormatMode.fixed_ cappedFrac
+                let parsePrecision (valBits: int64) (pArg: int64) (outPair: JsHeap.Value) =
+                    let precText = JsHeap.numberFormat (JsHeap.numberFromFloat64Bits valBits) JsHeap.NumFormatMode.precision pArg
+                    let precLen = JsHeap.stringLength precText
+                    let mutable dotPos = -1L
+                    let mutable ePos = -1L
+                    let mutable pi = 0L
+                    while pi < precLen do
+                        let ch = JsHeap.stringCharCodeAt precText pi
+                        if ch = 46L && dotPos < 0L then dotPos <- pi
+                        elif ch = 101L && ePos < 0L then ePos <- pi
+                        pi <- pi + 1L
+                    let mutable sigDigits = JsHeap.stringLiteral ""
+                    let mutable expVal = 0L
+                    if ePos >= 0L then
+                        if dotPos >= 0L && dotPos < ePos then
+                            sigDigits <- JsHeap.concat (JsHeap.stringSlice precText 0L dotPos) (JsHeap.stringSlice precText (dotPos + 1L) (ePos - dotPos - 1L))
+                        else
+                            sigDigits <- JsHeap.stringSlice precText 0L ePos
+                        let mutable expSign = 1L
+                        let mutable ei = ePos + 1L
+                        if ei < precLen then
+                            let sCh = JsHeap.stringCharCodeAt precText ei
+                            if sCh = 45L then
+                                expSign <- -1L
+                                ei <- ei + 1L
+                            elif sCh = 43L then
+                                ei <- ei + 1L
+                        let mutable expAbs = 0L
+                        while ei < precLen do
+                            expAbs <- expAbs * 10L + (JsHeap.stringCharCodeAt precText ei - 48L)
+                            ei <- ei + 1L
+                        expVal <- expSign * expAbs
+                    elif dotPos < 0L then
+                        sigDigits <- precText
+                        expVal <- pArg - 1L
+                    elif dotPos = 1L && JsHeap.stringCharCodeAt precText 0L = 48L then
+                        let mutable zeroCount = 0L
+                        let mutable zi = dotPos + 1L
+                        while zi < precLen && JsHeap.stringCharCodeAt precText zi = 48L do
+                            zeroCount <- zeroCount + 1L
+                            zi <- zi + 1L
+                        expVal <- -(zeroCount + 1L)
+                        sigDigits <- JsHeap.stringSlice precText (dotPos + 1L + zeroCount) (precLen - (dotPos + 1L + zeroCount))
+                    else
+                        expVal <- dotPos - 1L
+                        sigDigits <- JsHeap.concat (JsHeap.stringSlice precText 0L dotPos) (JsHeap.stringSlice precText (dotPos + 1L) (precLen - dotPos - 1L))
+                    JsHeap.arraySet outPair 0L sigDigits |> ignore
+                    expVal
+                let buildScaledDecimalParts (sigDigits: JsHeap.Value) (scaledExp: int64) (minFracReq: int64) (outPair: JsHeap.Value) =
+                    let sigLen = JsHeap.stringLength sigDigits
+                    let mutable rawInt = JsHeap.stringLiteral "0"
+                    let mutable rawFrac = JsHeap.stringLiteral ""
+                    if scaledExp >= 0L then
+                        let intKeep = scaledExp + 1L
+                        if intKeep <= sigLen then
+                            rawInt <- JsHeap.stringSlice sigDigits 0L intKeep
+                            rawFrac <- JsHeap.stringSlice sigDigits intKeep (sigLen - intKeep)
+                        else
+                            rawInt <- JsHeap.concat sigDigits (repeatZeros (intKeep - sigLen))
+                            rawFrac <- JsHeap.stringLiteral ""
+                    else
+                        let leadZeros = -(scaledExp + 1L)
+                        rawInt <- JsHeap.stringLiteral "0"
+                        rawFrac <- JsHeap.concat (repeatZeros leadZeros) sigDigits
+                    while JsHeap.stringLength rawFrac < minFracReq do
+                        rawFrac <- JsHeap.concat rawFrac (JsHeap.stringLiteral "0")
+                    let mutable keep = JsHeap.stringLength rawFrac
+                    while keep > minFracReq && JsHeap.stringCharCodeAt rawFrac (keep - 1L) = 48L do
+                        keep <- keep - 1L
+                    JsHeap.arraySet outPair 0L rawInt |> ignore
+                    JsHeap.arraySet outPair 1L (JsHeap.stringSlice rawFrac 0L keep) |> ignore
+                let formatFixedToPair (valBits: int64) (shift: int64) (minFracArg: int64) (maxFracArg: int64) (outPair: JsHeap.Value) =
+                    let effMax = if maxFracArg < 0L then 0L elif maxFracArg > 20L then 20L else maxFracArg
+                    let effMin = if minFracArg < 0L then 0L elif minFracArg > effMax then effMax else minFracArg
+                    if shift = 0L then
+                        let fixedText = JsHeap.numberFormat (JsHeap.numberFromFloat64Bits valBits) JsHeap.NumFormatMode.fixed_ effMax
+                        let dotPos = fixedDotIndex fixedText
+                        JsHeap.arraySet outPair 0L (fixedIntPart fixedText dotPos) |> ignore
+                        JsHeap.arraySet outPair 1L (fixedFracPartMin fixedText dotPos effMin) |> ignore
+                    else
+                        let mutable e0 = 0L
+                        let mutable pow10Val = Float.fromInt 10L
+                        while Float.cmp valBits pow10Val >= 0L && e0 < 20L do
+                            e0 <- e0 + 1L
+                            pow10Val <- Float.mul pow10Val (Float.fromInt 10L)
+                        let pNeeded = e0 + effMax - shift + 1L
+                        let pClamped = if pNeeded < 1L then 1L elif pNeeded > 100L then 100L else pNeeded
+                        let sigPair = JsHeap.newArray 2L
+                        let expVal = parsePrecision valBits pClamped sigPair
+                        let sigDigits = JsHeap.arrayGetIndex sigPair 0L
+                        let scaledExp = expVal - shift
+                        buildScaledDecimalParts sigDigits scaledExp effMin outPair
+                    -effMax
+                let formatPrecisionToPair (valBits: int64) (shift: int64) (minSigArg: int64) (maxSigArg: int64) (outPair: JsHeap.Value) =
+                    let effMaxSig = if maxSigArg < 1L then 1L elif maxSigArg > 21L then 21L else maxSigArg
+                    let effMinSig = if minSigArg < 1L then 1L elif minSigArg > effMaxSig then effMaxSig else minSigArg
+                    if Float.cmp valBits (Float.fromInt 0L) = 0L then
+                        JsHeap.arraySet outPair 0L (JsHeap.stringLiteral "0") |> ignore
+                        JsHeap.arraySet outPair 1L (repeatZeros (effMinSig - 1L)) |> ignore
+                        1L - effMaxSig
+                    else
+                        let sigPair = JsHeap.newArray 2L
+                        let expVal = parsePrecision valBits effMaxSig sigPair
+                        let sigDigits = JsHeap.arrayGetIndex sigPair 0L
+                        let scaledExp = expVal - shift
+                        let minFracReq =
+                            if scaledExp >= 0L then
+                                let intKeep = scaledExp + 1L
+                                if effMinSig > intKeep then effMinSig - intKeep else 0L
+                            else
+                                (-(scaledExp + 1L)) + effMinSig
+                        buildScaledDecimalParts sigDigits scaledExp minFracReq outPair
+                        scaledExp - effMaxSig + 1L
+                let formatNumberToPair (valBits: int64) (shift: int64) (outPair: JsHeap.Value) =
+                    if sameString roundingType (JsHeap.stringLiteral "significantDigits") then
+                        formatPrecisionToPair valBits shift minSig maxSig outPair |> ignore
+                    elif sameString roundingType (JsHeap.stringLiteral "morePrecision")
+                         || sameString roundingType (JsHeap.stringLiteral "lessPrecision") then
+                        let fdPair = JsHeap.newArray 2L
+                        let sdPair = JsHeap.newArray 2L
+                        let rFd = formatFixedToPair valBits shift minFraction storedMaxFraction fdPair
+                        let rSd = formatPrecisionToPair valBits shift minSig maxSig sdPair
+                        let pickFd =
+                            if sameString roundingType (JsHeap.stringLiteral "morePrecision") then rFd < rSd
+                            else rFd >= rSd
+                        let chosen = if pickFd then fdPair else sdPair
+                        JsHeap.arraySet outPair 0L (JsHeap.arrayGetIndex chosen 0L) |> ignore
+                        JsHeap.arraySet outPair 1L (JsHeap.arrayGetIndex chosen 1L) |> ignore
+                    else
+                        formatFixedToPair valBits shift minFraction storedMaxFraction outPair |> ignore
                 if isCompact then
                     let t12 = Float.mul million million
                     let t9 = Float.mul (Float.fromInt 1000L) million
@@ -909,29 +1083,16 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                         elif Float.cmp workAbsBits t6 >= 0L then 2L
                         elif Float.cmp workAbsBits t3 >= 0L then 1L
                         else 0L
-                    let scaledVal =
-                        if tier = 4L then Float.div workAbsBits t12
-                        elif tier = 3L then Float.div workAbsBits t9
-                        elif tier = 2L then Float.div workAbsBits t6
-                        elif tier = 1L then Float.div workAbsBits t3
-                        else workAbsBits
-                    let hasMaxFraction = isTrue (JsHeap.get thisArg (JsHeap.nameLiteral "__hasMaxFraction"))
-                    let effMaxFraction0 =
-                        if hasMaxFraction then storedMaxFraction
-                        elif tier = 0L then 3L
-                        elif Float.cmp scaledVal (Float.fromInt 10L) >= 0L then 0L
-                        else 1L
-                    let effMaxFraction = if effMaxFraction0 < minFraction then minFraction else effMaxFraction0
-                    let effFrac = if effMaxFraction > 20L then 20L else effMaxFraction
-                    let fixedText0 = formatFixedText scaledVal effFrac
-                    let dotPos0 = fixedDotIndex fixedText0
-                    let mutable rawIntDigits = fixedIntPart fixedText0 dotPos0
-                    let mutable fracDigits = fixedFracPart fixedText0 dotPos0
+                    let shift = tier * 3L
+                    let outPair = JsHeap.newArray 2L
+                    formatNumberToPair workAbsBits shift outPair
+                    let mutable rawIntDigits = JsHeap.arrayGetIndex outPair 0L
+                    let mutable fracDigits = JsHeap.arrayGetIndex outPair 1L
                     if JsHeap.stringLength rawIntDigits >= 4L && tier < 4L then
                         tier <- tier + 1L
-                        rawIntDigits <- JsHeap.stringLiteral "1"
-                        let fixedZero = formatFixedText (Float.fromInt 1L) effFrac
-                        fracDigits <- fixedFracPart fixedZero (fixedDotIndex fixedZero)
+                        formatNumberToPair (Float.fromInt 1L) 0L outPair
+                        rawIntDigits <- JsHeap.arrayGetIndex outPair 0L
+                        fracDigits <- JsHeap.arrayGetIndex outPair 1L
                     let digits = padInteger rawIntDigits (minimumIntegerDigits thisArg)
                     let useGrouping = tier = 0L && isTrue (JsHeap.get thisArg (JsHeap.nameLiteral "__useGrouping"))
                     let grouped = if useGrouping then groupDigits digits else digits
@@ -967,12 +1128,10 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                     let body0 = JsHeap.concat (JsHeap.concat grouped fracPart) suffix
                     formatNumberWithAffixes body0 negative isPercent isCurrency curText curSpaced curSuffix isAccounting
                 else
-                    let maxFraction = if storedMaxFraction < minFraction then minFraction else storedMaxFraction
-                    let effFrac = if maxFraction > 20L then 20L else maxFraction
-                    let fixedText = formatFixedText workAbsBits effFrac
-                    let dotPos = fixedDotIndex fixedText
-                    let rawIntDigits = fixedIntPart fixedText dotPos
-                    let fracDigits = fixedFracPart fixedText dotPos
+                    let outPair = JsHeap.newArray 2L
+                    formatNumberToPair workAbsBits 0L outPair
+                    let rawIntDigits = JsHeap.arrayGetIndex outPair 0L
+                    let fracDigits = JsHeap.arrayGetIndex outPair 1L
                     let digits = padInteger rawIntDigits (minimumIntegerDigits thisArg)
                     let useGrouping = isTrue (JsHeap.get thisArg (JsHeap.nameLiteral "__useGrouping"))
                     let grouped = if useGrouping then groupDigits digits else digits
@@ -1307,6 +1466,12 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
             let style =
                 let s = JsHeap.get thisArg (JsHeap.nameLiteral "__style")
                 if usable s then s else JsHeap.stringLiteral "decimal"
+            let roundingPriority =
+                let rp = JsHeap.get thisArg (JsHeap.nameLiteral "__roundingPriority")
+                if usable rp then rp else JsHeap.stringLiteral "auto"
+            let roundingType =
+                let rt = JsHeap.get thisArg (JsHeap.nameLiteral "__roundingType")
+                if usable rt then rt else JsHeap.stringLiteral "fractionDigits"
             let resolved =
                 JsObjectDef.defineDefault<NumberFormatOptionsBrand> [
                     JsObjectDef.data (JsHeap.nameLiteral "locale") (storedLocale thisArg)
@@ -1314,10 +1479,27 @@ let intlGlobalsQuotation : Expr<JsHeap.Value> =
                     JsObjectDef.data (JsHeap.nameLiteral "style") style
                     JsObjectDef.data (JsHeap.nameLiteral "notation") notation
                     JsObjectDef.data (JsHeap.nameLiteral "minimumIntegerDigits") (JsHeap.int (minimumIntegerDigits thisArg))
-                    JsObjectDef.data (JsHeap.nameLiteral "minimumFractionDigits") (JsHeap.int (storedInt thisArg (JsHeap.nameLiteral "__minimumFractionDigits") 0L))
-                    JsObjectDef.data (JsHeap.nameLiteral "maximumFractionDigits") (JsHeap.int (storedInt thisArg (JsHeap.nameLiteral "__maximumFractionDigits") 3L))
+                    JsObjectDef.data (JsHeap.nameLiteral "roundingPriority") roundingPriority
                 ]
                 |> JsObjectDef.value
+            if sameString notation (JsHeap.stringLiteral "compact") then
+                let cd = JsHeap.get thisArg (JsHeap.nameLiteral "__compactDisplay")
+                JsHeap.defineOwnData resolved (JsHeap.nameLiteral "compactDisplay")
+                    (if usable cd then cd else JsHeap.stringLiteral "short") |> ignore
+            if sameString roundingType (JsHeap.stringLiteral "fractionDigits")
+               || sameString roundingType (JsHeap.stringLiteral "morePrecision")
+               || sameString roundingType (JsHeap.stringLiteral "lessPrecision") then
+                JsHeap.defineOwnData resolved (JsHeap.nameLiteral "minimumFractionDigits")
+                    (JsHeap.int (storedInt thisArg (JsHeap.nameLiteral "__minimumFractionDigits") 0L)) |> ignore
+                JsHeap.defineOwnData resolved (JsHeap.nameLiteral "maximumFractionDigits")
+                    (JsHeap.int (storedInt thisArg (JsHeap.nameLiteral "__maximumFractionDigits") 3L)) |> ignore
+            if sameString roundingType (JsHeap.stringLiteral "significantDigits")
+               || sameString roundingType (JsHeap.stringLiteral "morePrecision")
+               || sameString roundingType (JsHeap.stringLiteral "lessPrecision") then
+                JsHeap.defineOwnData resolved (JsHeap.nameLiteral "minimumSignificantDigits")
+                    (JsHeap.int (storedInt thisArg (JsHeap.nameLiteral "__minimumSignificantDigits") 1L)) |> ignore
+                JsHeap.defineOwnData resolved (JsHeap.nameLiteral "maximumSignificantDigits")
+                    (JsHeap.int (storedInt thisArg (JsHeap.nameLiteral "__maximumSignificantDigits") 21L)) |> ignore
             if sameString style (JsHeap.stringLiteral "currency") then
                 let cur = JsHeap.get thisArg (JsHeap.nameLiteral "__currency")
                 let curDisplay = JsHeap.get thisArg (JsHeap.nameLiteral "__currencyDisplay")

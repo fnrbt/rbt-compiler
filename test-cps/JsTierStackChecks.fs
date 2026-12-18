@@ -2456,6 +2456,168 @@ let private unblockedTierEntriesGcPoison depth =
         if not hadPoison then Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
         Js.Program.resetForNavigation()
 
+// Batch 70 Track 1
+let private symbolDescriptionAndMethodNameGcPoison depth =
+    let spine = String.replicate depth "-1"
+    let oldPoison = Js.Runtime.Builtins.setGcPoison true
+    try
+        let opts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+              "JS_BASELINE_V4_DEFER_BODIES","0"
+              "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+        let source =
+            "function testSymbols() {" +
+            "  var sa = Symbol('a');" +
+            "  var su = Symbol(undefined);" +
+            "  var se = Symbol();" +
+            "  var sn = Symbol(null);" +
+            "  var snum = Symbol(123);" +
+            "  var sempty = Symbol('');" +
+            "  if (sa.description !== 'a') throw new Error('sa.description=' + String(sa.description));" +
+            "  if (su.description !== undefined) throw new Error('su.description=' + String(su.description));" +
+            "  if (se.description !== undefined) throw new Error('se.description=' + String(se.description));" +
+            "  if (sn.description !== 'null') throw new Error('sn.description=' + String(sn.description));" +
+            "  if (snum.description !== '123') throw new Error('snum.description=' + String(snum.description));" +
+            "  if (sempty.description !== '') throw new Error('sempty.description=' + String(sempty.description));" +
+            "  if (sa.toString() !== 'Symbol(a)') throw new Error('sa.toString=' + sa.toString());" +
+            "  if (su.toString() !== 'Symbol()') throw new Error('su.toString=' + su.toString());" +
+            "  if (se.toString() !== 'Symbol()') throw new Error('se.toString=' + se.toString());" +
+            "  if (sn.toString() !== 'Symbol(null)') throw new Error('sn.toString=' + sn.toString());" +
+            "  if (String(sa) !== 'Symbol(a)') throw new Error('String(sa)=' + String(sa));" +
+            "  var sg = Symbol('g');" +
+            "  var genObj = { *[sg]() { yield 1; } };" +
+            "  if (genObj[sg].name !== '[g]') throw new Error('genObj[sg].name=' + JSON.stringify(genObj[sg].name));" +
+            "  var genMulti = { *[sempty]() {}, *[se]() {} };" +
+            "  if (genMulti[sempty].name !== '[]') throw new Error('genMulti[sempty].name=' + JSON.stringify(genMulti[sempty].name));" +
+            "  if (genMulti[se].name !== '') throw new Error('genMulti[se].name=' + JSON.stringify(genMulti[se].name));" +
+            "  var scg = Symbol('cg');" +
+            "  class GenCls { *[scg]() { yield 2; } }" +
+            "  if (GenCls.prototype[scg].name !== '[cg]') throw new Error('GenCls.prototype[scg].name=' + JSON.stringify(GenCls.prototype[scg].name));" +
+            "  var sf = Symbol.for('fk');" +
+            "  if (sf.description !== 'fk' || Symbol.keyFor(sf) !== 'fk') throw new Error('Symbol.for failed');" +
+            "  if (Object.prototype.hasOwnProperty.call(sa, 'description') !== false) throw new Error('hasOwnProperty on Symbol should be false');" +
+            "  if (Object.hasOwn(sa, 'description') !== false) throw new Error('Object.hasOwn on Symbol should be false');" +
+            "  sa.x = 1; sa['y'] = 2; sa.description = 'mutated';" +
+            "  if (sa.x !== undefined || sa.y !== undefined || sa.description !== 'a') throw new Error('Symbol write guard failed');" +
+            "  var threwDef = false;" +
+            "  try { Object.defineProperty(sa, 'x', { value: 1 }); } catch (e) { threwDef = e instanceof TypeError; }" +
+            "  if (!threwDef) throw new Error('Object.defineProperty(Symbol) should throw TypeError');" +
+            "  var ps = 'ab' + 'c';" +
+            "  ps.x = 1; ps[0] = 'Z';" +
+            "  if (ps !== 'abc' || ps.x !== undefined) throw new Error('primitive string write guard failed');" +
+            "  return 300" + spine + ";" +
+            "}" +
+            "testSymbols()"
+        let actual, _ = runTieredPageScript "stack-js-symbol-description-gc-poison" opts source
+        expectNumber "symbolDescriptionAndMethodNameGcPoison result" (300 - depth) actual
+        let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+        expect (sprintf "symbolDescriptionAndMethodNameGcPoison expected verify-errors=0, got slot=%d val=%d" verifySlot verifyVal) (verifySlot = 0L && verifyVal = 0L)
+    finally
+        Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
+let private intlNumberFormatCompactGcPoison depth =
+    let spine = String.replicate depth "-1"
+    let oldPoison = Js.Runtime.Builtins.setGcPoison true
+    try
+        let opts =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"
+              "JS_BASELINE_V4_DEFER_BODIES","0"
+              "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ]
+        let source =
+            "function assertEq(label, got, want) {" +
+            "  if (got !== want) throw new Error(label + ': got ' + JSON.stringify(got) + ', want ' + JSON.stringify(want));" +
+            "}" +
+            "function testCompact() {" +
+            "  var def = new Intl.NumberFormat('en-US', { notation: 'compact' });" +
+            "  assertEq('def 0', def.format(0), '0');" +
+            "  assertEq('def 0.001234', def.format(0.001234), '0.0012');" +
+            "  assertEq('def 0.1234', def.format(0.1234), '0.12');" +
+            "  assertEq('def 1.234', def.format(1.234), '1.2');" +
+            "  assertEq('def 12.34', def.format(12.34), '12');" +
+            "  assertEq('def 123.4', def.format(123.4), '123');" +
+            "  assertEq('def 999', def.format(999), '999');" +
+            "  assertEq('def 999.4', def.format(999.4), '999');" +
+            "  assertEq('def 999.5', def.format(999.5), '1K');" +
+            "  assertEq('def 999.9', def.format(999.9), '1K');" +
+            "  assertEq('def 1000', def.format(1000), '1K');" +
+            "  assertEq('def 1049', def.format(1049), '1K');" +
+            "  assertEq('def 1050', def.format(1050), '1.1K');" +
+            "  assertEq('def 1800', def.format(1800), '1.8K');" +
+            "  assertEq('def 1840', def.format(1840), '1.8K');" +
+            "  assertEq('def 1850', def.format(1850), '1.9K');" +
+            "  assertEq('def 1949', def.format(1949), '1.9K');" +
+            "  assertEq('def 1950', def.format(1950), '2K');" +
+            "  assertEq('def 1999', def.format(1999), '2K');" +
+            "  assertEq('def 9950', def.format(9950), '10K');" +
+            "  assertEq('def 150000', def.format(150000), '150K');" +
+            "  assertEq('def 152000', def.format(152000), '152K');" +
+            "  assertEq('def 999499', def.format(999499), '999K');" +
+            "  assertEq('def 999500', def.format(999500), '1M');" +
+            "  assertEq('def 999999', def.format(999999), '1M');" +
+            "  assertEq('def -1840', def.format(-1840), '-1.8K');" +
+            "  assertEq('def -1850', def.format(-1850), '-1.9K');" +
+            "  var ro = def.resolvedOptions();" +
+            "  assertEq('ro maxSig', ro.maximumSignificantDigits, 2);" +
+            "  assertEq('ro prio', ro.roundingPriority, 'morePrecision');" +
+            "  assertEq('ro cd', ro.compactDisplay, 'short');" +
+            "  var parts = def.formatToParts(1800);" +
+            "  assertEq('parts len', parts.length, 4);" +
+            "  assertEq('parts joined', parts[0].value + parts[1].value + parts[2].value + parts[3].value, '1.8K');" +
+            "  assertEq('parts types', parts[0].type + ',' + parts[1].type + ',' + parts[2].type + ',' + parts[3].type, 'integer,decimal,fraction,compact');" +
+            "  var stripeFmt = new Intl.NumberFormat('en-US', { notation: 'compact', minimumFractionDigits: 0, maximumFractionDigits: 0, minimumSignificantDigits: 1, maximumSignificantDigits: 3, roundingPriority: 'morePrecision' });" +
+            "  assertEq('stripe 1800', stripeFmt.format(1800), '1.8K');" +
+            "  assertEq('stripe 1842', stripeFmt.format(1842), '1.84K');" +
+            "  assertEq('stripe 1845', stripeFmt.format(1845), '1.85K');" +
+            "  assertEq('stripe 12.345', stripeFmt.format(12.345), '12.3');" +
+            "  assertEq('stripe 150000', stripeFmt.format(150000), '150K');" +
+            "  assertEq('stripe 999.5', stripeFmt.format(999.5), '1K');" +
+            "  var maxFrac0 = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 0 });" +
+            "  assertEq('maxFrac0 1800', maxFrac0.format(1800), '2K');" +
+            "  assertEq('maxFrac0 1842', maxFrac0.format(1842), '2K');" +
+            "  assertEq('maxFrac0 999.4', maxFrac0.format(999.4), '999');" +
+            "  assertEq('maxFrac0 999.9', maxFrac0.format(999.9), '1K');" +
+            "  var maxFrac1 = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 });" +
+            "  assertEq('maxFrac1 1842', maxFrac1.format(1842), '1.8K');" +
+            "  var minFrac2 = new Intl.NumberFormat('en-US', { notation: 'compact', minimumFractionDigits: 2 });" +
+            "  assertEq('minFrac2 1800', minFrac2.format(1800), '1.80K');" +
+            "  assertEq('minFrac2 999.5', minFrac2.format(999.5), '999.50');" +
+            "  var maxSig2 = new Intl.NumberFormat('en-US', { notation: 'compact', maximumSignificantDigits: 2 });" +
+            "  assertEq('maxSig2 1842', maxSig2.format(1842), '1.8K');" +
+            "  var maxSig3 = new Intl.NumberFormat('en-US', { notation: 'compact', maximumSignificantDigits: 3 });" +
+            "  assertEq('maxSig3 1842', maxSig3.format(1842), '1.84K');" +
+            "  assertEq('maxSig3 999500', maxSig3.format(999500), '1M');" +
+            "  var minSig3 = new Intl.NumberFormat('en-US', { notation: 'compact', minimumSignificantDigits: 3 });" +
+            "  assertEq('minSig3 1000', minSig3.format(1000), '1.00K');" +
+            "  var lessPrio = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 0, maximumSignificantDigits: 3, roundingPriority: 'lessPrecision' });" +
+            "  assertEq('lessPrio 1842', lessPrio.format(1842), '2K');" +
+            "  var autoBoth = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 0, maximumSignificantDigits: 3 });" +
+            "  assertEq('autoBoth 1842', autoBoth.format(1842), '1.84K');" +
+            "  var longFmt = new Intl.NumberFormat('en-US', { notation: 'compact', compactDisplay: 'long' });" +
+            "  assertEq('long 1800', longFmt.format(1800), '1.8 thousand');" +
+            "  assertEq('long 1842', longFmt.format(1842), '1.8 thousand');" +
+            "  assertEq('long 2000000', longFmt.format(2000000), '2 million');" +
+            "  var shortFmt = new Intl.NumberFormat('en-US', { notation: 'compact', compactDisplay: 'short' });" +
+            "  assertEq('short 1800', shortFmt.format(1800), '1.8K');" +
+            "  var curFmt = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', notation: 'compact' });" +
+            "  assertEq('cur 1800', curFmt.format(1800), '$1.8K');" +
+            "  assertEq('cur 1850', curFmt.format(1850), '$1.9K');" +
+            "  assertEq('cur 999.5', curFmt.format(999.5), '$1K');" +
+            "  assertEq('cur 4e12', curFmt.format(4e12), '$4T');" +
+            "  assertEq('cur 19e11', curFmt.format(19e11), '$1.9T');" +
+            "  var pctFmt = new Intl.NumberFormat('en-US', { style: 'percent', notation: 'compact' });" +
+            "  assertEq('pct 18.4', pctFmt.format(18.4), '1.8K%');" +
+            "  return 400" + spine + ";" +
+            "}" +
+            "testCompact()"
+        let actual, _ = runTieredPageScript "stack-js-intl-compact-gc-poison" opts source
+        expectNumber "intlNumberFormatCompactGcPoison result" (400 - depth) actual
+        let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+        expect (sprintf "intlNumberFormatCompactGcPoison expected verify-errors=0, got slot=%d val=%d" verifySlot verifyVal) (verifySlot = 0L && verifyVal = 0L)
+    finally
+        Js.Runtime.Builtins.setGcPoison oldPoison |> ignore
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
@@ -2488,4 +2650,6 @@ let cases : (string * (int -> unit)) list =
       "js-proxy-gopd-gc-poison",proxyGetOwnPropertyDescriptorGcPoison
       "js-tier-rest-params",restParametersTier
       "js-tier-ic-array-companion-accessor",icArrayCompanionAccessorTier
+      "js-symbol-description-method-name-gc-poison",symbolDescriptionAndMethodNameGcPoison
+      "js-intl-compact-gc-poison",intlNumberFormatCompactGcPoison
       "js-hl-receiver-dags",receiverDags; "js-ir-dump",shapeDump; "js-hl-with",withChain; "js-hl-ic-seed",icSeed; "js-compiler-thread",compilerThread ]

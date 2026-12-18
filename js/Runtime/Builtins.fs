@@ -8084,7 +8084,7 @@ let createObjSetNamedObjectPropFrontBuiltin (ctxAddr: int64) : Builtin =
                 let fwd = int64 (load32i(rawAbsPtr + 4L))
                 rawAbsPtr <- fwd + QMarkers.heapBase()
                 headerTag <- int64 (load32int rawAbsPtr) &&& 0xFFL
-            if headerTag <> 2L then
+            if headerTag <> 2L && (headerTag <> 5L || ((int64 (load32int rawAbsPtr) >>> 16) &&& 0xFFFFL) < 4L) then
                 ((int64 value) &&& 0xFFFFFFFFL)
             else
             let liveObjOff = toOffset rawAbsPtr
@@ -8164,7 +8164,7 @@ let createObjSetNamedObjectPropAfterOwnMissBuiltin (ctxAddr: int64) : Builtin =
                 let fwd = int64 (load32i(rawAbsPtr + 4L))
                 rawAbsPtr <- fwd + QMarkers.heapBase()
                 headerTag <- int64 (load32int rawAbsPtr) &&& 0xFFL
-            if headerTag <> 2L then
+            if headerTag <> 2L && (headerTag <> 5L || ((int64 (load32int rawAbsPtr) >>> 16) &&& 0xFFFFL) < 4L) then
                 int64 value
             else
             let liveObjOff = toOffset rawAbsPtr
@@ -8243,7 +8243,8 @@ let createObjSetNamedObjectPropCachedChildBuiltin (ctxAddr: int64) : Builtin =
     let quot = <@
         fun (obj: Val) (nameStr: Val) (value: Val) ->
             let hasLiveDynMapEntriesAt (objAbs: int64) =
-                if objAbs = 0L || (int64 (load32int objAbs) &&& 0xFFL) <> 2L then
+                let objTag = if objAbs = 0L then 0L else int64 (load32int objAbs) &&& 0xFFL
+                if objAbs = 0L || (objTag <> 2L && (objTag <> 5L || ((int64 (load32int objAbs) >>> 16) &&& 0xFFFFL) < 4L)) then
                     false
                 else
                     let objHdr = JsObject.header objAbs
@@ -8267,7 +8268,7 @@ let createObjSetNamedObjectPropCachedChildBuiltin (ctxAddr: int64) : Builtin =
                 let fwd = int64 (load32i(rawAbsPtr + 4L))
                 rawAbsPtr <- fwd + QMarkers.heapBase()
                 headerTag <- int64 (load32int rawAbsPtr) &&& 0xFFL
-            if headerTag <> 2L then
+            if headerTag <> 2L && (headerTag <> 5L || ((int64 (load32int rawAbsPtr) >>> 16) &&& 0xFFFFL) < 4L) then
                 ((int64 value) &&& 0xFFFFFFFFL)
             else
             let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
@@ -8510,7 +8511,8 @@ let createObjSetNamedObjectPropNewShapeBuiltin (ctxAddr: int64) : Builtin =
             if obj_integrity_level obj >= 1L then value
             else
                 let hasLiveDynMapEntriesAt (objAbs: int64) =
-                    if objAbs = 0L || (int64 (load32int objAbs) &&& 0xFFL) <> 2L then
+                    let objTag = if objAbs = 0L then 0L else int64 (load32int objAbs) &&& 0xFFL
+                    if objAbs = 0L || (objTag <> 2L && (objTag <> 5L || ((int64 (load32int objAbs) >>> 16) &&& 0xFFFFL) < 4L)) then
                         false
                     else
                         let objHdr = JsObject.header objAbs
@@ -8575,7 +8577,7 @@ let createObjSetNamedObjectPropNewShapeBuiltin (ctxAddr: int64) : Builtin =
                     let fwd = int64 (load32i(rawAbsPtr + 4L))
                     rawAbsPtr <- fwd + QMarkers.heapBase()
                     headerTag <- int64 (load32int rawAbsPtr) &&& 0xFFL
-                if headerTag <> 2L then
+                if headerTag <> 2L && (headerTag <> 5L || ((int64 (load32int rawAbsPtr) >>> 16) &&& 0xFFFFL) < 4L) then
                     value
                 else
                 let mutable liveObjOff = toOffset rawAbsPtr
@@ -8674,7 +8676,7 @@ let createObjSetNamedObjectPropStructNewShapeBuiltin (ctxAddr: int64) : Builtin 
                     let fwd = int64 (load32i(rawAbsPtr + 4L))
                     rawAbsPtr <- fwd + QMarkers.heapBase()
                     headerTag <- int64 (load32int rawAbsPtr) &&& 0xFFL
-                if headerTag <> 2L then
+                if headerTag <> 2L && (headerTag <> 5L || ((int64 (load32int rawAbsPtr) >>> 16) &&& 0xFFFFL) < 4L) then
                     liveValue
                 else
                     let mutable liveObjOff = toOffset rawAbsPtr
@@ -10605,7 +10607,7 @@ let createObjSetNamedObjectPropBuiltin (ctxAddr: int64) : Builtin =
                             objSetNamedObjectPropNewShape companionOff nameStr value
                 else
                     value
-            elif headerTag = 2L then
+            elif headerTag = 2L || (headerTag = 5L && ((int64 (load32int absPtr) >>> 16) &&& 0xFFFFL) >= 4L) then
                 let frontResult = objSetNamedObjectPropFront liveObjOff nameStr value
                 let written =
                     if frontResult <> -1L then
@@ -17465,7 +17467,8 @@ let createObjDefineOwnPropertyByNameFlagsBuiltin (ctxAddr: int64) : Builtin =
     let quot = <@
         fun (obj: Val) (nameStr: Val) (value: Val) (setter: Val) (flags: int64) ->
             let hasLiveDynMapEntriesAt (objAbs: int64) =
-                if objAbs = 0L || (int64 (load32int objAbs) &&& 0xFFL) <> 2L then
+                let objTag = if objAbs = 0L then 0L else int64 (load32int objAbs) &&& 0xFFL
+                if objAbs = 0L || (objTag <> 2L && (objTag <> 5L || ((int64 (load32int objAbs) >>> 16) &&& 0xFFFFL) < 4L)) then
                     false
                 else
                     let objHdr = JsObject.header objAbs
@@ -17559,7 +17562,7 @@ let createObjDefineOwnPropertyByNameFlagsBuiltin (ctxAddr: int64) : Builtin =
                             if companionTag = 2L then
                                 rawAbsPtr <- companionAbs
                                 headerTag <- 2L
-                    if headerTag <> 2L then
+                    if headerTag <> 2L && (headerTag <> 5L || ((int64 (load32int rawAbsPtr) >>> 16) &&& 0xFFFFL) < 4L) then
                         int64 jsFalse
                     else
                         let liveObjOff = Val (int32 (heapRef rawAbsPtr))
@@ -23860,7 +23863,7 @@ let createObjDefineOwnDataByNameBuiltin (ctxAddr: int64) : Builtin =
                         // name, and by-name vs by-value reads would then disagree on
                         // which one they see. Update the dynamic-map entry instead.
                         let hasDynMap =
-                            if headerTag = 2L then
+                            if headerTag = 2L || (headerTag = 5L && ((int64 (load32int rawAbsPtr) >>> 16) &&& 0xFFFFL) >= 4L) then
                                 let liveObjHdr = ptr<JsObjectHeader> rawAbsPtr
                                 let dynSlot = JsObject.dynMapSlot liveObjHdr
                                 let dynRef = int64 ((dynSlot .*-> fun s -> s.Value) |> deref)
