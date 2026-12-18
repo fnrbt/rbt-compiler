@@ -3649,6 +3649,37 @@ let private tryBranchFromExpr ctx expr =
     | _ ->
         None
 
+let private packDirectBranchLiteralWord (chs: int list) : int64 * int64 =
+    let mutable expected = 0UL
+    let mutable foldMask = 0UL
+    chs
+    |> List.iteri (fun k ch ->
+        let shift = k * 16
+        expected <- expected ||| (uint64 (uint16 ch) <<< shift)
+        if asciiLowerLiteralCharNeedsFoldInt ch then
+            foldMask <- foldMask ||| (0x0020UL <<< shift))
+    int64 expected, int64 foldMask
+
+let private directBranchLiteralCompareOps (asciiLower: bool) (chars: int list) =
+    let emitChunk width index chunk =
+        let expected, foldMask = packDirectBranchLiteralWord chunk
+        let disp = Str.dataOffset + index * 2
+        [ yield Masm.load width false Reg.R2 (Mem.at Reg.R0 disp)
+          if asciiLower && foldMask <> 0L then yield Masm.alu Or Machine.W64 Reg.R2 Reg.R2 (Imm foldMask)
+          if expected <> 0L then yield Masm.alu Xor Machine.W64 Reg.R2 Reg.R2 (Imm expected)
+          yield Masm.alu Or Machine.W64 Reg.R1 Reg.R1 (Rg Reg.R2) ]
+    let rec loop index remaining acc =
+        match remaining with
+        | c0 :: c1 :: c2 :: c3 :: rest ->
+            loop (index + 4) rest (emitChunk Machine.W64 index [c0; c1; c2; c3] :: acc)
+        | c0 :: c1 :: rest ->
+            loop (index + 2) rest (emitChunk Machine.W32 index [c0; c1] :: acc)
+        | [c0] ->
+            List.rev (emitChunk Machine.W16 index [c0] :: acc) |> List.concat
+        | [] ->
+            List.rev acc |> List.concat
+    loop 0 chars []
+
 let private genBranchTest ctx test thenLabel elseLabel =
     match test with
     | BranchTaggedBool cond ->
@@ -3708,27 +3739,7 @@ let private genBranchTest ctx test thenLabel elseLabel =
             let lengthCheck = p + "_length"
             let compare = p + "_compare"
             let fail = p + "_false"
-            let charBlocks =
-                chars
-                |> List.mapi (fun i ch ->
-                    if flavor.IsEndsWith then
-                        let suffixDistance = int (length - int64 i)
-                        seqList [
-                            Instr(Mc.ld32 Reg.R2 Reg.R0 0)
-                            Instr(Mc.shrImm Reg.R2 8)
-                            Instr(Mc.subImm Reg.R2 (int suffixDistance))
-                            Instr(Mc.ld16x Reg.R2 Reg.R0 Reg.R2 2 Str.dataOffset)
-                            if flavor.AsciiLower && asciiLowerLiteralCharNeedsFoldInt ch then Instr(Mc.orImm Reg.R2 (int 32)) else Nil
-                            Instr(Mc.subImm Reg.R2 (int ch))
-                            Instr(Mc.orR Reg.R1 Reg.R2)
-                        ]
-                    else
-                        seqList [
-                            Instr(Mc.ld16 Reg.R2 Reg.R0 (Str.dataOffset + 2 * i))
-                            if flavor.AsciiLower && asciiLowerLiteralCharNeedsFoldInt ch then Instr(Mc.orImm Reg.R2 (int 32)) else Nil
-                            Instr(Mc.subImm Reg.R2 (int ch))
-                            Instr(Mc.orR Reg.R1 Reg.R2)
-                        ])
+            let compareOps = directBranchLiteralCompareOps flavor.AsciiLower chars
             LabelBlock [
                 entry, seqList [
                     loadAtomTo ctx value Reg.R0
@@ -3747,11 +3758,15 @@ let private genBranchTest ctx test thenLabel elseLabel =
                     Instr(Mc.shrImm Reg.R2 8)
                     Br(CCmp(LtU, Machine.W64, Reg.R2, Imm length), fail, compare)
                 ]
-                compare, seqList ([
+                compare, seqList [
+                    if flavor.IsEndsWith && not (List.isEmpty chars) then
+                        Instr(Masm.alu Sub Machine.W64 Reg.R2 Reg.R2 (Imm length))
+                        Instr(Masm.lea Reg.R0 (Mem.idx Reg.R0 Reg.R2 2 0))
                     Instr(Mc.xorR Reg.R1 Reg.R1)
-                ] @ charBlocks @ [
+                    for op in compareOps do
+                        Instr op
                     Br(Cond.CZero Reg.R1, thenLabel, elseLabel)
-                ])
+                ]
                 fail, Goto elseLabel
             ]
 
@@ -9359,20 +9374,12 @@ let private jitEmitBranchTest (ctx: AllocCtx) (cfg: JitCfg) (block: int) test th
             jitEmit cfg lengthCheck (CRaw (Mc.shrImm Reg.R2 8))
             jitTerm cfg lengthCheck (CJcc(CCmp(LtU, Machine.W64, Reg.R2, Imm length), fail, compare))
 
+            if flavor.IsEndsWith && not (List.isEmpty chars) then
+                jitEmit cfg compare (CRaw (Masm.alu Sub Machine.W64 Reg.R2 Reg.R2 (Imm length)))
+                jitEmit cfg compare (CRaw (Masm.lea Reg.R0 (Mem.idx Reg.R0 Reg.R2 2 0)))
             jitEmit cfg compare (CRaw (Mc.xorR Reg.R1 Reg.R1))
-            for i, ch in chars |> List.indexed do
-                if flavor.IsEndsWith then
-                    let suffixDistance = int (length - int64 i)
-                    jitEmit cfg compare (CRaw (Mc.ld32 Reg.R2 Reg.R0 0))
-                    jitEmit cfg compare (CRaw (Mc.shrImm Reg.R2 8))
-                    jitEmit cfg compare (CRaw (Mc.subImm Reg.R2 (int suffixDistance)))
-                    jitEmit cfg compare (CRaw (Mc.ld16x Reg.R2 Reg.R0 Reg.R2 2 Str.dataOffset))
-                else
-                    jitEmit cfg compare (CRaw (Mc.ld16 Reg.R2 Reg.R0 (Str.dataOffset + 2 * i)))
-                if flavor.AsciiLower && asciiLowerLiteralCharNeedsFoldInt ch then
-                    jitEmit cfg compare (CRaw (Mc.orImm Reg.R2 (int 32)))
-                jitEmit cfg compare (CRaw (Mc.subImm Reg.R2 (int ch)))
-                jitEmit cfg compare (CRaw (Mc.orR Reg.R1 Reg.R2))
+            for op in directBranchLiteralCompareOps flavor.AsciiLower chars do
+                jitEmit cfg compare (CRaw op)
             jitTerm cfg compare (CJcc(Cond.CZero Reg.R1, thenBlock, elseBlock))
 
             jitTerm cfg fail (CJmp elseBlock)

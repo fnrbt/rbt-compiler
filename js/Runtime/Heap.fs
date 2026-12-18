@@ -351,7 +351,8 @@ type Heap(size: int) =
     member _.Size = size
 
     /// Reset heap allocator state for a fresh test world.
-    member _.Reset() =
+    member this.Reset() =
+        this.MakeAccessibleForTrapMode()
         currentSpace <- 0
         // Keep offset 0 reserved so compressed heap pointers never alias null.
         nextFree <- 8
