@@ -521,6 +521,7 @@ type private AppSite = {
     ResolvedArgs: CtorArg option[]
 }
 
+[<NoEquality; NoComparison>]
 type private ContInfo = {
     ContNode: LExpr
     Name: Ident
@@ -528,6 +529,8 @@ type private ContInfo = {
     Kind: LambdaKind
     ContBody: LExpr
     Body: LExpr
+    Sites: ResizeArray<AppSite>
+    mutable HasEscapingSite: bool
 }
 
 type private JoinSlotKind =
@@ -551,6 +554,10 @@ type private JoinScalarPlan = {
     DropCtorNodes: System.Collections.Generic.HashSet<LExpr>
     SnapshotCtors: Map<LExpr, (Ident * Ident) list>
 }
+
+type private JoinRebuildFrame =
+    | JoinRebuild of node: LExpr * first: int
+    | JoinVisit of expr: LExpr * activeRewrites: Map<Ident, JoinScalarPlan>
 
 let private optimizeLinearFSharpAggregates (prog: LProgram) =
     if not (linearFSharpAggregateOptimizeEnabled()) then
@@ -1008,17 +1015,68 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
             if failed || projCount = 0 || Map.isEmpty slotReqs then None
             else Some(slotReqs, projCount)
 
+        let verifyJoinContArities (root: LExpr) : unit =
+            let work = System.Collections.Generic.Stack<LExpr * Map<Ident, int>>()
+            work.Push(root, Map.empty)
+            while work.Count > 0 do
+                let cur, contArities = work.Pop()
+                match cur with
+                | LLetCont(name, pars, _, contBody, body) ->
+                    let bodyArities = Map.add name pars.Length contArities
+                    let contArities' = pars |> List.fold (fun acc p -> Map.remove p acc) bodyArities
+                    work.Push(body, bodyArities)
+                    work.Push(contBody, contArities')
+                | LAppCont(c, args) ->
+                    match Map.tryFind c contArities with
+                    | Some expected when args.Length <> expected ->
+                        failwithf
+                            "FSharpLinearPasses: LAppCont %s arity mismatch after join scalarization: expected %d, got %d"
+                            (Ident.toLabel c)
+                            expected
+                            args.Length
+                    | _ -> ()
+                | LIfTaggedBool(_, thn, els)
+                | LIfRawBool(_, thn, els) ->
+                    work.Push(els, contArities)
+                    work.Push(thn, contArities)
+                | LTry(tBody, catches, catchAll) ->
+                    Option.iter (fun h -> work.Push(h, contArities)) catchAll
+                    for (_, pars, h) in catches do
+                        let hArities = pars |> List.fold (fun acc p -> Map.remove p acc) contArities
+                        work.Push(h, hArities)
+                    work.Push(tBody, contArities)
+                | LThrow _ | LHalt _ -> ()
+                | n ->
+                    match tryChainInspect n with
+                    | Some(boundOpt, _, body) ->
+                        let bodyArities =
+                            match boundOpt with
+                            | Some v -> Map.remove v contArities
+                            | None -> contArities
+                        work.Push(body, bodyArities)
+                    | None -> ()
+
         // Single pass per function to scalarize eligible OneShot LLetCont join continuations.
         let scalarizeJoinContinuations (idGen: IdentGen) (expr: LExpr) : LExpr * int64 * int64 =
             let ctorsByNode = System.Collections.Generic.Dictionary<LExpr, CtorRecord>(refEqComparer ())
             let contInfos = ResizeArray<ContInfo>()
-            let appSitesByCont = System.Collections.Generic.Dictionary<Ident, ResizeArray<AppSite>>()
+            let contInfoByNode = System.Collections.Generic.Dictionary<LExpr, ContInfo>(refEqComparer ())
+            let contNameDefCounts = System.Collections.Generic.Dictionary<Ident, int>()
+            let unresolvedConts = System.Collections.Generic.HashSet<Ident>()
+            let allSites = ResizeArray<AppSite>()
             let nonAppContMentions = System.Collections.Generic.HashSet<Ident>()
             let mutable nextCtorId = 0
 
-            // Top-down scan tracking in-scope ctors, constants, and element shadowing.
-            let scanWork = System.Collections.Generic.Stack<LExpr * Map<Ident, CtorRecord> * Map<Ident, int64> * Map<Ident, CtorRecord list>>()
-            scanWork.Push(expr, Map.empty, Map.empty, Map.empty)
+            // Top-down scan tracking in-scope ctors, constants, element shadowing, and lexical contScope.
+            let scanWork =
+                System.Collections.Generic.Stack<
+                    LExpr
+                    * Map<Ident, CtorRecord>
+                    * Map<Ident, int64>
+                    * Map<Ident, CtorRecord list>
+                    * Map<Ident, ContInfo * int>
+                    * int>()
+            scanWork.Push(expr, Map.empty, Map.empty, Map.empty, Map.empty, 0)
 
             let markNonSafeIfUsed (ctors: Map<Ident, CtorRecord>) (usedId: Ident) =
                 match Map.tryFind usedId ctors with
@@ -1037,7 +1095,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                 Map.remove v ctors, Map.remove v consts
 
             while scanWork.Count > 0 do
-                let mutable node, ctors, consts, elemToCtors = scanWork.Pop()
+                let mutable node, ctors, consts, elemToCtors, contScope, currentEscapingDepth = scanWork.Pop()
                 let mutable walking = true
                 while walking do
                     match node with
@@ -1056,11 +1114,13 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                             nonAppContMentions.Add source |> ignore
                         ctors <- ctors''
                         consts <- consts''
+                        contScope <- Map.remove alias contScope
                         node <- body
                     | LLetVal(v, LConst c, body) ->
                         let ctors', consts' = bindShadow v ctors consts elemToCtors
                         ctors <- ctors'
                         consts <- if isSmiImmediateTag c then Map.add v c consts' else consts'
+                        contScope <- Map.remove v contScope
                         node <- body
                     | LLetPrim(var, prim, args, body) ->
                         let ctors', consts' = bindShadow var ctors consts elemToCtors
@@ -1090,6 +1150,8 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                         | Some name when isJoinScalarizableConstructorName name ->
                             nextCtorId <- nextCtorId + 1
                             let c = CtorRecord(nextCtorId, node, var, name, args)
+                            if args |> List.exists (function LVar ev -> ev = var | LConst _ -> false) then
+                                c.ShadowedElems <- Set.add var c.ShadowedElems
                             ctorsByNode.[node] <- c
                             let elemToCtors' =
                                 (elemToCtors, args)
@@ -1105,6 +1167,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                         | _ ->
                             ctors <- ctors'
                             consts <- consts'
+                        contScope <- Map.remove var contScope
                         node <- body
                     | LAppCont(cont, args) ->
                         let resolved = Array.zeroCreate<CtorArg option> args.Length
@@ -1124,15 +1187,32 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                 resolved.[i] <- Some(ArgImmediateTag k)
                             | LConst _ -> ())
                         let site = { AppNode = node; Cont = cont; Args = args; ResolvedArgs = resolved }
-                        match appSitesByCont.TryGetValue cont with
-                        | true, list -> list.Add site
-                        | false, _ ->
-                            let list = ResizeArray<AppSite>()
-                            list.Add site
-                            appSitesByCont.[cont] <- list
+                        allSites.Add site
+                        match Map.tryFind cont contScope with
+                        | Some(targetInfo, defEscDepth) ->
+                            targetInfo.Sites.Add site
+                            if defEscDepth <> currentEscapingDepth then
+                                targetInfo.HasEscapingSite <- true
+                        | None ->
+                            unresolvedConts.Add cont |> ignore
                         walking <- false
                     | LLetCont(name, pars, kind, contBody, body) ->
-                        contInfos.Add { ContNode = node; Name = name; Pars = pars; Kind = kind; ContBody = contBody; Body = body }
+                        let prevDefCount =
+                            match contNameDefCounts.TryGetValue name with
+                            | true, n -> n
+                            | false, _ -> 0
+                        contNameDefCounts.[name] <- prevDefCount + 1
+                        let info =
+                            { ContNode = node
+                              Name = name
+                              Pars = pars
+                              Kind = kind
+                              ContBody = contBody
+                              Body = body
+                              Sites = ResizeArray()
+                              HasEscapingSite = false }
+                        contInfos.Add info
+                        contInfoByNode.[node] <- info
                         let ctorsB, constsB = bindShadow name ctors consts elemToCtors
                         let ctorsC, constsC =
                             match kind with
@@ -1145,23 +1225,31 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                             | OneShot ->
                                 ( (ctorsB, constsB), pars )
                                 ||> List.fold (fun (cs, ks) p -> bindShadow p cs ks elemToCtors)
-                        scanWork.Push(body, ctorsB, constsB, elemToCtors)
-                        scanWork.Push(contBody, ctorsC, constsC, elemToCtors)
+                        let bodyContScope = Map.add name (info, currentEscapingDepth) contScope
+                        let nextEscDepth =
+                            match kind with
+                            | Escaping _ -> currentEscapingDepth + 1
+                            | OneShot -> currentEscapingDepth
+                        let contBodyContScope =
+                            pars |> List.fold (fun acc p -> Map.remove p acc) bodyContScope
+                        scanWork.Push(body, ctorsB, constsB, elemToCtors, bodyContScope, currentEscapingDepth)
+                        scanWork.Push(contBody, ctorsC, constsC, elemToCtors, contBodyContScope, nextEscDepth)
                         walking <- false
                     | LIfTaggedBool(cond, thn, els)
                     | LIfRawBool(cond, thn, els) ->
                         markNonSafeVal ctors cond
                         match cond with LVar id -> nonAppContMentions.Add id |> ignore | LConst _ -> ()
-                        scanWork.Push(els, ctors, consts, elemToCtors)
-                        scanWork.Push(thn, ctors, consts, elemToCtors)
+                        scanWork.Push(els, ctors, consts, elemToCtors, contScope, currentEscapingDepth)
+                        scanWork.Push(thn, ctors, consts, elemToCtors, contScope, currentEscapingDepth)
                         walking <- false
                     | LTry(tBody, catches, catchAll) ->
-                        Option.iter (fun h -> scanWork.Push(h, ctors, consts, elemToCtors)) catchAll
+                        Option.iter (fun h -> scanWork.Push(h, ctors, consts, elemToCtors, contScope, currentEscapingDepth)) catchAll
                         for (_, pars, h) in List.rev catches do
                             let ctorsH, constsH =
                                 ((ctors, consts), pars) ||> List.fold (fun (cs, ks) p -> bindShadow p cs ks elemToCtors)
-                            scanWork.Push(h, ctorsH, constsH, elemToCtors)
-                        scanWork.Push(tBody, ctors, consts, elemToCtors)
+                            let hContScope = pars |> List.fold (fun acc p -> Map.remove p acc) contScope
+                            scanWork.Push(h, ctorsH, constsH, elemToCtors, hContScope, currentEscapingDepth)
+                        scanWork.Push(tBody, ctors, consts, elemToCtors, contScope, currentEscapingDepth)
                         walking <- false
                     | LThrow(_, payload) ->
                         for v in payload do
@@ -1221,6 +1309,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                 let ctors', consts' = bindShadow v ctors consts elemToCtors
                                 ctors <- ctors'
                                 consts <- consts'
+                                contScope <- Map.remove v contScope
                             | None -> ()
                             node <- body
                         | None ->
@@ -1257,262 +1346,175 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
             for info in contInfos do
                 let isInClaimedContBody =
                     claimedContBodyRoots |> Seq.exists (fun root -> contContainsNode root info.ContNode)
-                if info.Kind = OneShot && not isInClaimedContBody && not (nonAppContMentions.Contains info.Name) then
-                    match appSitesByCont.TryGetValue info.Name with
-                    | true, sites when sites.Count > 0 ->
-                        // Ensure non-recursive join (no LAppCont(info.Name, _) inside info.ContBody)
-                        // and every site matches arity
-                        let arityOk = sites |> Seq.forall (fun s -> s.Args.Length = info.Pars.Length)
-                        let notRecursive = not (existsLAppContFor info.Name info.ContBody)
-                        if arityOk && notRecursive then
-                            let mutable picked : JoinScalarPlan option = None
-                            let mutable idx = 0
-                            while picked.IsNone && idx < info.Pars.Length do
-                                let p = info.Pars.[idx]
-                                let incoming = sites |> Seq.map (fun s -> s.ResolvedArgs.[idx]) |> List.ofSeq
-                                let hasAtLeastOneSafeCtor =
-                                    incoming
-                                    |> List.exists (function
-                                        | Some(ArgCtor c) -> not c.HasNonSafeUse && not (claimedCtors.Contains c.Id)
-                                        | _ -> false)
-                                let allKnownAndSafe =
-                                    incoming
-                                    |> List.forall (function
-                                        | Some(ArgCtor c) -> not c.HasNonSafeUse && not (claimedCtors.Contains c.Id)
-                                        | Some(ArgImmediateTag _) -> true
-                                        | None -> false)
-                                if hasAtLeastOneSafeCtor && allKnownAndSafe then
-                                    match analyzeJoinContBody p incoming info.ContBody with
-                                    | Some(slotReqs, _) ->
-                                        let sortedSlots = slotReqs |> Map.toList |> List.sortBy fst
-                                        let mutable consistent = true
-                                        let slotPlans = ResizeArray<JoinParamPlan>()
-                                        for (slot, reqOpt) in sortedSlots do
-                                            if consistent then
-                                                let mutable seenRoot : bool option = None
-                                                for item in incoming do
-                                                    if consistent then
-                                                        match item with
-                                                        | Some(ArgCtor c) when int slot < c.Elems.Length ->
-                                                            let ctorRoot = slotIsGcRootFromCtor c.PrimName c.Elems.Length slot
-                                                            let elemKindOk =
-                                                                match c.Elems.[int slot] with
-                                                                | LVar v ->
-                                                                    match Ident.kind v with
-                                                                    | ValueSome(ValueKind.Value | ValueKind.Ref) -> ctorRoot
-                                                                    | ValueSome(ValueKind.Int | ValueKind.RawAddr | ValueKind.Float) -> not ctorRoot
-                                                                    | ValueNone -> true
-                                                                | LConst _ -> true
-                                                            if not elemKindOk then
-                                                                consistent <- false
-                                                            else
-                                                                match seenRoot with
-                                                                | None -> seenRoot <- Some ctorRoot
-                                                                | Some prev when prev <> ctorRoot -> consistent <- false
-                                                                | _ -> ()
-                                                        | Some(ArgImmediateTag _) when slot = 0L ->
-                                                            match seenRoot with
-                                                            | None -> seenRoot <- Some false
-                                                            | Some true -> consistent <- false
-                                                            | _ -> ()
-                                                        | _ -> ()
-                                                match seenRoot, reqOpt with
-                                                | Some isRoot, Some req when isRoot <> req ->
-                                                    consistent <- false
-                                                | Some isRoot, _ ->
-                                                    let kind, paramId, dummy =
-                                                        if isRoot then
-                                                            JoinRootSlot,
-                                                            idGen.FreshStated("sroa_" + Ident.name p + "_" + string slot, ValueKind.Value),
-                                                            LConst Tag.Undefined
+                let singleDef =
+                    match contNameDefCounts.TryGetValue info.Name with
+                    | true, n -> n = 1
+                    | false, _ -> false
+                if info.Kind = OneShot
+                   && singleDef
+                   && not isInClaimedContBody
+                   && not (nonAppContMentions.Contains info.Name)
+                   && not info.HasEscapingSite
+                   && not (unresolvedConts.Contains info.Name)
+                   && info.Sites.Count > 0 then
+                    let sites = info.Sites
+                    // Ensure non-recursive join (no LAppCont(info.Name, _) inside info.ContBody)
+                    // and every site matches arity
+                    let arityOk = sites |> Seq.forall (fun s -> s.Args.Length = info.Pars.Length)
+                    let notRecursive = not (existsLAppContFor info.Name info.ContBody)
+                    if arityOk && notRecursive then
+                        let mutable picked : JoinScalarPlan option = None
+                        let mutable idx = 0
+                        while picked.IsNone && idx < info.Pars.Length do
+                            let p = info.Pars.[idx]
+                            let incoming = sites |> Seq.map (fun s -> s.ResolvedArgs.[idx]) |> List.ofSeq
+                            let hasAtLeastOneSafeCtor =
+                                incoming
+                                |> List.exists (function
+                                    | Some(ArgCtor c) -> not c.HasNonSafeUse && not (claimedCtors.Contains c.Id)
+                                    | _ -> false)
+                            let allKnownAndSafe =
+                                incoming
+                                |> List.forall (function
+                                    | Some(ArgCtor c) -> not c.HasNonSafeUse && not (claimedCtors.Contains c.Id)
+                                    | Some(ArgImmediateTag _) -> true
+                                    | None -> false)
+                            if hasAtLeastOneSafeCtor && allKnownAndSafe then
+                                match analyzeJoinContBody p incoming info.ContBody with
+                                | Some(slotReqs, _) ->
+                                    let sortedSlots = slotReqs |> Map.toList |> List.sortBy fst
+                                    let mutable consistent = true
+                                    let slotPlans = ResizeArray<JoinParamPlan>()
+                                    for (slot, reqOpt) in sortedSlots do
+                                        if consistent then
+                                            let mutable seenRoot : bool option = None
+                                            for item in incoming do
+                                                if consistent then
+                                                    match item with
+                                                    | Some(ArgCtor c) when int slot < c.Elems.Length ->
+                                                        let ctorRoot = slotIsGcRootFromCtor c.PrimName c.Elems.Length slot
+                                                        let elemKindOk =
+                                                            match c.Elems.[int slot] with
+                                                            | LVar v ->
+                                                                match Ident.kind v with
+                                                                | ValueSome(ValueKind.Value | ValueKind.Ref) -> ctorRoot
+                                                                | ValueSome(ValueKind.Int | ValueKind.RawAddr | ValueKind.Float) -> not ctorRoot
+                                                                | ValueNone -> true
+                                                            | LConst _ -> true
+                                                        if not elemKindOk then
+                                                            consistent <- false
                                                         else
-                                                            JoinRawSlot,
-                                                            idGen.Fresh("sroa_" + Ident.name p + "_" + string slot),
-                                                            LConst 0L
-                                                    slotPlans.Add { Slot = slot; Kind = kind; ParamIdent = paramId; DummyAtom = dummy }
-                                                | None, _ ->
-                                                    consistent <- false
-                                        if consistent && slotPlans.Count > 0 then
-                                            let slotPlanList = List.ofSeq slotPlans
-                                            let newParamIdents = slotPlanList |> List.map (fun sp -> sp.ParamIdent)
-                                            let newPars =
-                                                (info.Pars |> List.take idx)
-                                                @ newParamIdents
-                                                @ (info.Pars |> List.skip (idx + 1))
-                                            let slotMap =
-                                                slotPlanList |> List.map (fun sp -> sp.Slot, sp.ParamIdent) |> Map.ofList
-                                            // Determine which constructors can be dropped immediately in this pass:
-                                            // all AppContTargets are info.Name, SafeProjectionCount = 0, and every
-                                            // LAppCont arg use of that ctor is at this param index (i.e. count matches).
-                                            let ctorUseCountsHere = System.Collections.Generic.Dictionary<int, int>()
-                                            let distinctCtors = System.Collections.Generic.Dictionary<int, CtorRecord>()
-                                            for site in sites do
-                                                match site.ResolvedArgs.[idx] with
-                                                | Some(ArgCtor c) ->
-                                                    distinctCtors.[c.Id] <- c
-                                                    let cur = match ctorUseCountsHere.TryGetValue c.Id with true, n -> n | false, _ -> 0
-                                                    ctorUseCountsHere.[c.Id] <- cur + 1
-                                                | _ -> ()
-                                            let dropCtorNodes = System.Collections.Generic.HashSet<LExpr>(refEqComparer ())
-                                            let mutable snapshotCtors = Map.empty<LExpr, (Ident * Ident) list>
-                                            for KeyValue(cid, c) in distinctCtors do
-                                                claimedCtors.Add cid |> ignore
-                                                // Count total LAppCont arg uses of c across all sites
-                                                let totalArgUsesOfC =
-                                                    appSitesByCont.Values
-                                                    |> Seq.collect id
-                                                    |> Seq.sumBy (fun s ->
-                                                        s.ResolvedArgs
-                                                        |> Array.sumBy (function Some(ArgCtor c2) when c2.Id = cid -> 1 | _ -> 0))
-                                                if c.SafeProjectionCount = 0
-                                                   && not c.HasNonSafeUse
-                                                   && ctorUseCountsHere.[cid] = totalArgUsesOfC then
-                                                    dropCtorNodes.Add c.CtorNode |> ignore
-                                                    for aliasNode in c.AliasNodes do
-                                                        dropCtorNodes.Add aliasNode |> ignore
-                                                if not (Set.isEmpty c.ShadowedElems) then
-                                                    let snaps =
-                                                        c.ShadowedElems
-                                                        |> Set.toList
-                                                        |> List.map (fun ev -> ev, idGen.FreshLike(ev, "sroa_snap"))
-                                                    snapshotCtors <- Map.add c.CtorNode snaps snapshotCtors
-                                            claimedContBodyRoots.Add info.ContBody
-                                            picked <-
-                                                Some
-                                                    { ContNode = info.ContNode
-                                                      ContName = info.Name
-                                                      ParamIndex = idx
-                                                      NewPars = newPars
-                                                      SlotPlans = slotPlanList
-                                                      SlotMap = slotMap
-                                                      DropCtorNodes = dropCtorNodes
-                                                      SnapshotCtors = snapshotCtors }
-                                    | None -> ()
-                                idx <- idx + 1
-                            match picked with
-                            | Some plan -> selectedPlans.Add plan
-                            | None -> ()
-                    | _ -> ()
+                                                            match seenRoot with
+                                                            | None -> seenRoot <- Some ctorRoot
+                                                            | Some prev when prev <> ctorRoot -> consistent <- false
+                                                            | _ -> ()
+                                                    | Some(ArgImmediateTag _) when slot = 0L ->
+                                                        match seenRoot with
+                                                        | None -> seenRoot <- Some false
+                                                        | Some true -> consistent <- false
+                                                        | _ -> ()
+                                                    | _ -> ()
+                                            match seenRoot, reqOpt with
+                                            | Some isRoot, Some req when isRoot <> req ->
+                                                consistent <- false
+                                            | Some isRoot, _ ->
+                                                let kind, paramId, dummy =
+                                                    if isRoot then
+                                                        JoinRootSlot,
+                                                        idGen.FreshStated("sroa_" + Ident.name p + "_" + string slot, ValueKind.Value),
+                                                        LConst Tag.Undefined
+                                                    else
+                                                        JoinRawSlot,
+                                                        idGen.Fresh("sroa_" + Ident.name p + "_" + string slot),
+                                                        LConst 0L
+                                                slotPlans.Add { Slot = slot; Kind = kind; ParamIdent = paramId; DummyAtom = dummy }
+                                            | None, _ ->
+                                                consistent <- false
+                                    if consistent && slotPlans.Count > 0 then
+                                        let slotPlanList = List.ofSeq slotPlans
+                                        let newParamIdents = slotPlanList |> List.map (fun sp -> sp.ParamIdent)
+                                        let newPars =
+                                            (info.Pars |> List.take idx)
+                                            @ newParamIdents
+                                            @ (info.Pars |> List.skip (idx + 1))
+                                        let slotMap =
+                                            slotPlanList |> List.map (fun sp -> sp.Slot, sp.ParamIdent) |> Map.ofList
+                                        // Determine which constructors can be dropped immediately in this pass:
+                                        // all AppContTargets are info.Name, SafeProjectionCount = 0, and every
+                                        // LAppCont arg use of that ctor is at this param index (i.e. count matches).
+                                        let ctorUseCountsHere = System.Collections.Generic.Dictionary<int, int>()
+                                        let distinctCtors = System.Collections.Generic.Dictionary<int, CtorRecord>()
+                                        for site in sites do
+                                            match site.ResolvedArgs.[idx] with
+                                            | Some(ArgCtor c) ->
+                                                distinctCtors.[c.Id] <- c
+                                                let cur = match ctorUseCountsHere.TryGetValue c.Id with true, n -> n | false, _ -> 0
+                                                ctorUseCountsHere.[c.Id] <- cur + 1
+                                            | _ -> ()
+                                        let dropCtorNodes = System.Collections.Generic.HashSet<LExpr>(refEqComparer ())
+                                        let mutable snapshotCtors = Map.empty<LExpr, (Ident * Ident) list>
+                                        for KeyValue(cid, c) in distinctCtors do
+                                            claimedCtors.Add cid |> ignore
+                                            // Count total LAppCont arg uses of c across all sites
+                                            let totalArgUsesOfC =
+                                                allSites
+                                                |> Seq.sumBy (fun s ->
+                                                    s.ResolvedArgs
+                                                    |> Array.sumBy (function Some(ArgCtor c2) when c2.Id = cid -> 1 | _ -> 0))
+                                            if c.SafeProjectionCount = 0
+                                               && not c.HasNonSafeUse
+                                               && ctorUseCountsHere.[cid] = totalArgUsesOfC then
+                                                dropCtorNodes.Add c.CtorNode |> ignore
+                                                for aliasNode in c.AliasNodes do
+                                                    dropCtorNodes.Add aliasNode |> ignore
+                                            if not (Set.isEmpty c.ShadowedElems) then
+                                                let snaps =
+                                                    c.ShadowedElems
+                                                    |> Set.toList
+                                                    |> List.map (fun ev -> ev, idGen.FreshLike(ev, "sroa_snap"))
+                                                snapshotCtors <- Map.add c.CtorNode snaps snapshotCtors
+                                        claimedContBodyRoots.Add info.ContBody
+                                        picked <-
+                                            Some
+                                                { ContNode = info.ContNode
+                                                  ContName = info.Name
+                                                  ParamIndex = idx
+                                                  NewPars = newPars
+                                                  SlotPlans = slotPlanList
+                                                  SlotMap = slotMap
+                                                  DropCtorNodes = dropCtorNodes
+                                                  SnapshotCtors = snapshotCtors }
+                                | None -> ()
+                            idx <- idx + 1
+                        match picked with
+                        | Some plan -> selectedPlans.Add plan
+                        | None -> ()
 
             if selectedPlans.Count = 0 then
                 expr, 0L, 0L
             else
                 let planByContNode = System.Collections.Generic.Dictionary<LExpr, JoinScalarPlan>(refEqComparer ())
-                let planByContName = System.Collections.Generic.Dictionary<Ident, JoinScalarPlan>()
                 let dropNodes = System.Collections.Generic.HashSet<LExpr>(refEqComparer ())
                 let snapByCtorNode = System.Collections.Generic.Dictionary<LExpr, Map<Ident, Ident>>(refEqComparer ())
-                let appSiteByNode = System.Collections.Generic.Dictionary<LExpr, AppSite>(refEqComparer ())
+                let appSiteByNode = System.Collections.Generic.Dictionary<LExpr, AppSite * JoinScalarPlan>(refEqComparer ())
                 for plan in selectedPlans do
                     planByContNode.[plan.ContNode] <- plan
-                    planByContName.[plan.ContName] <- plan
                     for dn in plan.DropCtorNodes do dropNodes.Add dn |> ignore
                     for KeyValue(cn, snaps) in plan.SnapshotCtors do
                         snapByCtorNode.[cn] <- Map.ofList snaps
-                for sites in appSitesByCont.Values do
-                    for site in sites do
-                        if planByContName.ContainsKey site.Cont then
-                            appSiteByNode.[site.AppNode] <- site
+                    for site in contInfoByNode.[plan.ContNode].Sites do
+                        appSiteByNode.[site.AppNode] <- (site, plan)
 
                 let mutable ctorsDropped = 0L
 
-                // Rewrite contBody for one plan (iterative, stack-safe).
-                let rewriteContBody (plan: JoinScalarPlan) (origParam: Ident) (contBody: LExpr) : LExpr =
-                    let rWork = System.Collections.Generic.Stack<struct (LExpr * int * Set<Ident>)>()
-                    let rRes = ResizeArray<LExpr>()
-                    rWork.Push(struct (contBody, -1, Set.singleton origParam))
-                    while rWork.Count > 0 do
-                        let struct (node, first, aliases) = rWork.Pop()
-                        if first >= 0 then
-                            let mutable i = first
-                            let next () = let child = rRes.[i] in i <- i + 1; child
-                            let rebuilt =
-                                match node with
-                                | LLetCont(n, ps, k, _, _) -> LLetCont(n, ps, k, next(), next())
-                                | LIfTaggedBool(c, _, _) -> LIfTaggedBool(c, next(), next())
-                                | LIfRawBool(c, _, _) -> LIfRawBool(c, next(), next())
-                                | LTry(_, cs, ca) ->
-                                    let b = next()
-                                    let hs = cs |> List.map (fun (t, ps, _) -> t, ps, next())
-                                    LTry(b, hs, Option.map (fun _ -> next()) ca)
-                                | _ ->
-                                    let child = next()
-                                    match tryChainBody node with
-                                    | Some old when obj.ReferenceEquals(child, old) -> node
-                                    | _ -> withChainBody node child
-                            rRes.RemoveRange(first, rRes.Count - first)
-                            rRes.Add rebuilt
-                        else
-                            let mutable cur = node
-                            let mutable curAliases = aliases
-                            let mutable walking = true
-                            let keep p b =
-                                rWork.Push(struct (p, rRes.Count, curAliases))
-                                cur <- b
-                            while walking do
-                                match cur with
-                                | LLetVal(alias, LVar source, body) when Set.contains source curAliases ->
-                                    curAliases <- Set.add alias curAliases
-                                    cur <- body
-                                | LLetPrim(var, prim, args, body) when not (Set.isEmpty curAliases) ->
-                                    match tryFreshAggregateProjectionShapeAndSlot curAliases prim args with
-                                    | Some(_, _, slot, None) ->
-                                        let slotParam = Map.find slot plan.SlotMap
-                                        curAliases <- Set.remove var curAliases
-                                        keep (LLetVal(var, LVar slotParam, body)) body
-                                    | _ ->
-                                        match tryConstTagCompare curAliases prim args with
-                                        | Some(_, cmp, c) ->
-                                            let tagParam = Map.find 0L plan.SlotMap
-                                            curAliases <- Set.remove var curAliases
-                                            let newPrim = LLetPrim(var, LOp(ICmp(W64, cmp)), [LVar tagParam; LConst c], body)
-                                            keep newPrim body
-                                        | None ->
-                                            curAliases <- Set.remove var curAliases
-                                            keep cur body
-                                | LLetCont(n, ps, k, cBody, body) ->
-                                    let bodyA = Set.remove n curAliases
-                                    let cBodyA =
-                                        match k with
-                                        | Escaping _ -> Set.empty
-                                        | OneShot -> ps |> List.fold (fun acc x -> Set.remove x acc) bodyA
-                                    rWork.Push(struct (cur, rRes.Count, curAliases))
-                                    rWork.Push(struct (body, -1, bodyA))
-                                    rWork.Push(struct (cBody, -1, cBodyA))
-                                    walking <- false
-                                | LIfTaggedBool(_, thn, els)
-                                | LIfRawBool(_, thn, els) ->
-                                    rWork.Push(struct (cur, rRes.Count, curAliases))
-                                    rWork.Push(struct (els, -1, curAliases))
-                                    rWork.Push(struct (thn, -1, curAliases))
-                                    walking <- false
-                                | LTry(tBody, catches, catchAll) ->
-                                    rWork.Push(struct (cur, rRes.Count, curAliases))
-                                    Option.iter (fun h -> rWork.Push(struct (h, -1, curAliases))) catchAll
-                                    for (_, ps, h) in List.rev catches do
-                                        let hA = ps |> List.fold (fun acc x -> Set.remove x acc) curAliases
-                                        rWork.Push(struct (h, -1, hA))
-                                    rWork.Push(struct (tBody, -1, curAliases))
-                                    walking <- false
-                                | LAppCont _ | LThrow _ | LHalt _ ->
-                                    rRes.Add cur
-                                    walking <- false
-                                | n ->
-                                    match tryChainInspect n with
-                                    | Some(boundOpt, _, body) ->
-                                        match boundOpt with
-                                        | Some v -> curAliases <- Set.remove v curAliases
-                                        | None -> ()
-                                        keep n body
-                                    | None -> failwith "join continuation rewrite: unexpected node"
-                    rRes.[0]
-
-                // Rebuild the function body applying all selected join plans (iterative, stack-safe).
-                let fWork = System.Collections.Generic.Stack<struct (LExpr * int)>()
+                // Rebuild the function body applying all selected join plans in a single pass
+                // so both contBody projections and nested/outer LAppCont rewrites apply together.
+                let fWork = System.Collections.Generic.Stack<JoinRebuildFrame>()
                 let fRes = ResizeArray<LExpr>()
-                fWork.Push(struct (expr, -1))
+                fWork.Push(JoinVisit(expr, Map.empty))
                 while fWork.Count > 0 do
-                    let struct (node, first) = fWork.Pop()
-                    if first >= 0 then
+                    match fWork.Pop() with
+                    | JoinRebuild(node, first) ->
                         let mutable i = first
                         let next () = let child = fRes.[i] in i <- i + 1; child
                         let rebuilt =
@@ -1531,50 +1533,84 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                 | _ -> withChainBody node child
                         fRes.RemoveRange(first, fRes.Count - first)
                         fRes.Add rebuilt
-                    else
+                    | JoinVisit(node, startRewrites) ->
                         let mutable cur = node
+                        let mutable activeRewrites = startRewrites
                         let mutable walking = true
                         let keep p b =
-                            fWork.Push(struct (p, fRes.Count))
+                            fWork.Push(JoinRebuild(p, fRes.Count))
                             cur <- b
                         while walking do
                             match cur with
-                            | LLetPrim(_, _, _, body) when dropNodes.Contains cur ->
+                            | LLetPrim(v, _, _, body) when dropNodes.Contains cur ->
                                 ctorsDropped <- ctorsDropped + 1L
                                 match snapByCtorNode.TryGetValue cur with
                                 | true, snapMap ->
                                     for KeyValue(orig, snap) in snapMap do
-                                        fWork.Push(struct (LLetVal(snap, LVar orig, body), fRes.Count))
+                                        fWork.Push(JoinRebuild(LLetVal(snap, LVar orig, body), fRes.Count))
                                 | false, _ -> ()
+                                activeRewrites <- Map.remove v activeRewrites
                                 cur <- body
-                            | LLetVal(_, _, body) when dropNodes.Contains cur ->
+                            | LLetVal(alias, _, body) when dropNodes.Contains cur ->
+                                activeRewrites <- Map.remove alias activeRewrites
                                 cur <- body
-                            | LLetPrim(v, prim, args, body) ->
-                                let ctorNode = cur
-                                keep (LLetPrim(v, prim, args, body)) body
-                                match snapByCtorNode.TryGetValue ctorNode with
-                                | true, snapMap ->
-                                    for KeyValue(orig, snap) in snapMap do
-                                        fWork.Push(struct (LLetVal(snap, LVar orig, body), fRes.Count))
-                                | false, _ -> ()
+                            | LLetVal(alias, LVar source, body) when Map.containsKey source activeRewrites ->
+                                let plan = Map.find source activeRewrites
+                                activeRewrites <- Map.add alias plan activeRewrites
+                                cur <- body
+                            | LLetPrim(var, prim, args, body) ->
+                                let rewrittenProj =
+                                    if Map.isEmpty activeRewrites then None
+                                    else
+                                        let activeKeys = activeRewrites |> Map.toSeq |> Seq.map fst |> Set.ofSeq
+                                        match tryFreshAggregateProjectionShapeAndSlot activeKeys prim args with
+                                        | Some(_, agg, slot, None) ->
+                                            let plan = Map.find agg activeRewrites
+                                            let slotParam = Map.find slot plan.SlotMap
+                                            Some(LLetVal(var, LVar slotParam, body))
+                                        | _ ->
+                                            match tryConstTagCompare activeKeys prim args with
+                                            | Some(agg, cmp, c) ->
+                                                let plan = Map.find agg activeRewrites
+                                                let tagParam = Map.find 0L plan.SlotMap
+                                                Some(LLetPrim(var, LOp(ICmp(W64, cmp)), [LVar tagParam; LConst c], body))
+                                            | None -> None
+                                match rewrittenProj with
+                                | Some rebuiltNode ->
+                                    activeRewrites <- Map.remove var activeRewrites
+                                    keep rebuiltNode body
+                                | None ->
+                                    match snapByCtorNode.TryGetValue cur with
+                                    | true, snapMap ->
+                                        for KeyValue(orig, snap) in snapMap do
+                                            fWork.Push(JoinRebuild(LLetVal(snap, LVar orig, body), fRes.Count))
+                                    | false, _ -> ()
+                                    activeRewrites <- Map.remove var activeRewrites
+                                    keep cur body
                             | LLetCont(name, pars, kind, contBody, body) ->
+                                let bodyRewrites = Map.remove name activeRewrites
                                 match planByContNode.TryGetValue cur with
                                 | true, plan ->
                                     let origParam = pars.[plan.ParamIndex]
-                                    let newContBody = rewriteContBody plan origParam contBody
-                                    fWork.Push(struct (LLetCont(name, plan.NewPars, kind, newContBody, body), fRes.Count))
-                                    fRes.Add newContBody
-                                    fWork.Push(struct (body, -1))
+                                    let contRewrites =
+                                        (pars |> List.fold (fun acc x -> Map.remove x acc) bodyRewrites)
+                                        |> Map.add origParam plan
+                                    fWork.Push(JoinRebuild(LLetCont(name, plan.NewPars, kind, contBody, body), fRes.Count))
+                                    fWork.Push(JoinVisit(body, bodyRewrites))
+                                    fWork.Push(JoinVisit(contBody, contRewrites))
                                     walking <- false
                                 | false, _ ->
-                                    fWork.Push(struct (cur, fRes.Count))
-                                    fWork.Push(struct (body, -1))
-                                    fWork.Push(struct (contBody, -1))
+                                    let contRewrites =
+                                        match kind with
+                                        | Escaping _ -> Map.empty
+                                        | OneShot -> pars |> List.fold (fun acc x -> Map.remove x acc) bodyRewrites
+                                    fWork.Push(JoinRebuild(cur, fRes.Count))
+                                    fWork.Push(JoinVisit(body, bodyRewrites))
+                                    fWork.Push(JoinVisit(contBody, contRewrites))
                                     walking <- false
                             | LAppCont(cont, args) ->
                                 match appSiteByNode.TryGetValue cur with
-                                | true, site ->
-                                    let plan = planByContName.[cont]
+                                | true, (site, plan) ->
                                     let snapMap =
                                         match site.ResolvedArgs.[plan.ParamIndex] with
                                         | Some(ArgCtor c) ->
@@ -1604,24 +1640,30 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                     walking <- false
                             | LIfTaggedBool(_, thn, els)
                             | LIfRawBool(_, thn, els) ->
-                                fWork.Push(struct (cur, fRes.Count))
-                                fWork.Push(struct (els, -1))
-                                fWork.Push(struct (thn, -1))
+                                fWork.Push(JoinRebuild(cur, fRes.Count))
+                                fWork.Push(JoinVisit(els, activeRewrites))
+                                fWork.Push(JoinVisit(thn, activeRewrites))
                                 walking <- false
                             | LTry(tBody, catches, catchAll) ->
-                                fWork.Push(struct (cur, fRes.Count))
-                                Option.iter (fun h -> fWork.Push(struct (h, -1))) catchAll
-                                for (_, _, h) in List.rev catches do
-                                    fWork.Push(struct (h, -1))
-                                fWork.Push(struct (tBody, -1))
+                                fWork.Push(JoinRebuild(cur, fRes.Count))
+                                Option.iter (fun h -> fWork.Push(JoinVisit(h, activeRewrites))) catchAll
+                                for (_, ps, h) in List.rev catches do
+                                    let hRewrites = ps |> List.fold (fun acc x -> Map.remove x acc) activeRewrites
+                                    fWork.Push(JoinVisit(h, hRewrites))
+                                fWork.Push(JoinVisit(tBody, activeRewrites))
                                 walking <- false
                             | LThrow _ | LHalt _ ->
                                 fRes.Add cur
                                 walking <- false
                             | n ->
-                                match tryChainBody n with
-                                | Some body -> keep n body
+                                match tryChainInspect n with
+                                | Some(boundOpt, _, body) ->
+                                    match boundOpt with
+                                    | Some v -> activeRewrites <- Map.remove v activeRewrites
+                                    | None -> ()
+                                    keep n body
                                 | None -> failwith "join continuation rebuild: unexpected node"
+                verifyJoinContArities fRes.[0]
                 fRes.[0], int64 selectedPlans.Count, ctorsDropped
 
         let optExpr (expr: LExpr) =

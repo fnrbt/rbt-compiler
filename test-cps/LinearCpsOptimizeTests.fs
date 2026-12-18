@@ -1048,6 +1048,185 @@ let private testNegativeSafetyEscapingAggregatesNotEliminated () =
          && countPrim (LBuiltin "fsharp_union_new:Mixed:B:gc=2") optMixed.Main = 1
          && mixResult = 8L)
 
+let private testJoinContNestedOuterAndInnerScalarized () =
+    let buildProg (condVal: int64) =
+        let kOuter = Js.IR.Ident.gen "join_outer"
+        let kInner = Js.IR.Ident.gen "join_inner"
+        let outerOpt = Js.IR.Ident.genStated "outerOpt" ValueKind.Value
+        let innerTup = Js.IR.Ident.genStated "innerTup" ValueKind.Ref
+        let innerA = Js.IR.Ident.genStated "innerA" ValueKind.Int
+        let innerB = Js.IR.Ident.genStated "innerB" ValueKind.Int
+        let innerSum = Js.IR.Ident.genStated "innerSum" ValueKind.Int
+        let outerSome = Js.IR.Ident.genStated "outerSome" ValueKind.Ref
+        let tup1 = Js.IR.Ident.genStated "tup1" ValueKind.Ref
+        let tup2 = Js.IR.Ident.genStated "tup2" ValueKind.Ref
+        let outerTag = Js.IR.Ident.genStated "outerTag" ValueKind.Int
+        let isOuterSome = Js.IR.Ident.genStated "isOuterSome" ValueKind.Int
+        let outerVal = Js.IR.Ident.genStated "outerVal" ValueKind.Int
+        { CPS.Functions = []
+          CPS.Main =
+            CPS.CpsLetCont(
+                kOuter,
+                [outerOpt],
+                CPS.OneShot,
+                CPS.CpsLetPrim(
+                    outerTag,
+                    fsharpCpsBuiltin "fsharp_private_union_tag",
+                    [CPS.CpsVar outerOpt],
+                    CPS.CpsLetPrim(
+                        isOuterSome,
+                        CPS.CpsOp(ICmp(W64, Eq)),
+                        [CPS.CpsVar outerTag; CPS.CpsConst (smiLit 1L)],
+                        CPS.CpsIfRawBool(
+                            CPS.CpsVar isOuterSome,
+                            CPS.CpsLetPrim(
+                                outerVal,
+                                fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                                [CPS.CpsVar outerOpt; CPS.CpsConst 1L],
+                                CPS.CpsHalt(CPS.CpsVar outerVal)),
+                            CPS.CpsHalt(CPS.CpsConst 9L)))),
+                CPS.CpsLetCont(
+                    kInner,
+                    [innerTup],
+                    CPS.OneShot,
+                    CPS.CpsLetPrim(
+                        innerA,
+                        fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                        [CPS.CpsVar innerTup; CPS.CpsConst 0L],
+                        CPS.CpsLetPrim(
+                            innerB,
+                            fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                            [CPS.CpsVar innerTup; CPS.CpsConst 1L],
+                            CPS.CpsLetPrim(
+                                innerSum,
+                                CPS.CpsOp(IAdd W64),
+                                [CPS.CpsVar innerA; CPS.CpsVar innerB],
+                                CPS.CpsIfRawBool(
+                                    CPS.CpsConst condVal,
+                                    CPS.CpsLetPrim(
+                                        outerSome,
+                                        fsharpCpsBuiltin "fsharp_union_new:__FSharpOption:Some:gc=0",
+                                        [CPS.CpsConst (smiLit 1L); CPS.CpsVar innerSum],
+                                        CPS.CpsAppCont(kOuter, [CPS.CpsVar outerSome])),
+                                    CPS.CpsAppCont(kOuter, [CPS.CpsConst (smiLit 0L)]))))),
+                    CPS.CpsIfRawBool(
+                        CPS.CpsConst condVal,
+                        CPS.CpsLetPrim(
+                            tup1,
+                            fsharpCpsBuiltin "fsharp_tuple_new:gc=0",
+                            [CPS.CpsConst 30L; CPS.CpsConst 12L],
+                            CPS.CpsAppCont(kInner, [CPS.CpsVar tup1])),
+                        CPS.CpsLetPrim(
+                            tup2,
+                            fsharpCpsBuiltin "fsharp_tuple_new:gc=0",
+                            [CPS.CpsConst 10L; CPS.CpsConst 5L],
+                            CPS.CpsAppCont(kInner, [CPS.CpsVar tup2]))))) }
+    let opt1, _, r1, _ = runCpsJitWithGc "join-nested-1" (buildProg 1L)
+    let opt0, _, r0, _ = runCpsJitWithGc "join-nested-0" (buildProg 0L)
+    expect
+        "nested outer + inner OneShot join continuations scalarize both without LAppCont arity mismatch"
+        (countPrim (LBuiltin "fsharp_tuple_new:gc=0") opt1.Main = 0
+         && countPrim (LBuiltin "fsharp_union_new:__FSharpOption:Some:gc=0") opt1.Main = 0
+         && countPrim (LBuiltin "fsharp_tuple_new:gc=0") opt0.Main = 0
+         && countPrim (LBuiltin "fsharp_union_new:__FSharpOption:Some:gc=0") opt0.Main = 0
+         && r1 = 42L
+         && r0 = 9L)
+
+let private testJoinContDuplicateNameDoesNotMismatchArity () =
+    let buildProg (branchCond: int64) (innerCond: int64) =
+        let unknownParam = Js.IR.Ident.genStated "unknownParam" ValueKind.Value
+        let kDup = Js.IR.Ident.gen "join_dup"
+        let p1 = Js.IR.Ident.genStated "p1" ValueKind.Value
+        let t1 = Js.IR.Ident.genStated "t1" ValueKind.Int
+        let c1 = Js.IR.Ident.genStated "c1" ValueKind.Int
+        let v1 = Js.IR.Ident.genStated "v1" ValueKind.Int
+        let s1 = Js.IR.Ident.genStated "s1" ValueKind.Ref
+        let p2 = Js.IR.Ident.genStated "p2" ValueKind.Value
+        let t2 = Js.IR.Ident.genStated "t2" ValueKind.Int
+        let c2 = Js.IR.Ident.genStated "c2" ValueKind.Int
+        let v2 = Js.IR.Ident.genStated "v2" ValueKind.Int
+        let s2 = Js.IR.Ident.genStated "s2" ValueKind.Ref
+        let helperFn = Js.IR.Ident.withKind ValueKind.Value (Js.IR.Ident.src "join_dup_helper")
+        let bCondParam = Js.IR.Ident.genStated "bCondParam" ValueKind.Int
+        let iCondParam = Js.IR.Ident.genStated "iCondParam" ValueKind.Int
+        let kMain = Js.IR.Ident.gen "k_main_dup"
+        let mainRet = Js.IR.Ident.genStated "mainRet" ValueKind.Value
+        { CPS.Functions =
+            [ { Name = helperFn
+                Params = [bCondParam; iCondParam; unknownParam]
+                Conv = FunConv.plain
+                Body =
+                    CPS.CpsIfRawBool(
+                        CPS.CpsVar bCondParam,
+                        CPS.CpsLetCont(
+                            kDup,
+                            [p1],
+                            CPS.OneShot,
+                            CPS.CpsLetPrim(
+                                t1,
+                                fsharpCpsBuiltin "fsharp_private_union_tag",
+                                [CPS.CpsVar p1],
+                                CPS.CpsLetPrim(
+                                    c1,
+                                    CPS.CpsOp(ICmp(W64, Eq)),
+                                    [CPS.CpsVar t1; CPS.CpsConst (smiLit 1L)],
+                                    CPS.CpsIfRawBool(
+                                        CPS.CpsVar c1,
+                                        CPS.CpsLetPrim(
+                                            v1,
+                                            fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                                            [CPS.CpsVar p1; CPS.CpsConst 1L],
+                                            CPS.CpsHalt(CPS.CpsVar v1)),
+                                        CPS.CpsHalt(CPS.CpsConst 10L)))),
+                            CPS.CpsIfRawBool(
+                                CPS.CpsVar iCondParam,
+                                CPS.CpsLetPrim(
+                                    s1,
+                                    fsharpCpsBuiltin "fsharp_union_new:__FSharpOption:Some:gc=0",
+                                    [CPS.CpsConst (smiLit 1L); CPS.CpsConst 71L],
+                                    CPS.CpsAppCont(kDup, [CPS.CpsVar s1])),
+                                CPS.CpsAppCont(kDup, [CPS.CpsConst (smiLit 0L)]))),
+                        CPS.CpsLetCont(
+                            kDup,
+                            [p2],
+                            CPS.OneShot,
+                            CPS.CpsLetPrim(
+                                t2,
+                                fsharpCpsBuiltin "fsharp_private_union_tag",
+                                [CPS.CpsVar p2],
+                                CPS.CpsLetPrim(
+                                    c2,
+                                    CPS.CpsOp(ICmp(W64, Eq)),
+                                    [CPS.CpsVar t2; CPS.CpsConst (smiLit 1L)],
+                                    CPS.CpsIfRawBool(
+                                        CPS.CpsVar c2,
+                                        CPS.CpsLetPrim(
+                                            v2,
+                                            fsharpCpsBuiltin "fsharp_private_immutable_field_get_smi",
+                                            [CPS.CpsVar p2; CPS.CpsConst 1L],
+                                            CPS.CpsHalt(CPS.CpsVar v2)),
+                                        CPS.CpsHalt(CPS.CpsConst 20L)))),
+                            CPS.CpsIfRawBool(
+                                CPS.CpsVar iCondParam,
+                                CPS.CpsLetPrim(
+                                    s2,
+                                    fsharpCpsBuiltin "fsharp_union_new:__FSharpOption:Some:gc=0",
+                                    [CPS.CpsConst (smiLit 1L); CPS.CpsConst 82L],
+                                    CPS.CpsAppCont(kDup, [CPS.CpsVar s2])),
+                                CPS.CpsAppCont(kDup, [CPS.CpsVar unknownParam])))) } ]
+          CPS.Main =
+            CPS.CpsLetCont(
+                kMain,
+                [mainRet],
+                CPS.OneShot,
+                CPS.CpsHalt(CPS.CpsVar mainRet),
+                CPS.CpsAppFun(helperFn, [CPS.CpsConst branchCond; CPS.CpsConst innerCond; CPS.CpsConst (smiLit 0L)], kMain)) }
+    let optimized =
+        withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram (buildProg 1L 1L))
+    expect
+        "duplicate LLetCont continuation names across disjoint branches do not mix plans or arities"
+        (countPrim (LBuiltin "fsharp_union_new:__FSharpOption:Some:gc=0") optimized.Functions.Head.Body = 2)
+
 let runAll () =
     printfn "  Linear CPS Optimize Tests"
     [ testCpsBuiltinRejectedBeforeLinearization
@@ -1067,5 +1246,7 @@ let runAll () =
       testJoinContOptionSomeNoneScalarizedWithGcRootPayloadAcrossGc
       testJoinContUnionTagAndPayloadScalarized
       testJoinContRecordCopyUpdateScalarized
+      testJoinContNestedOuterAndInnerScalarized
+      testJoinContDuplicateNameDoesNotMismatchArity
       testNegativeSafetyEscapingAggregatesNotEliminated ]
     |> List.sumBy (fun test -> test())
