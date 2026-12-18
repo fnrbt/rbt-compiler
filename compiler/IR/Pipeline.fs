@@ -52,19 +52,125 @@ let private addCatchExnEdges (cfg: CFG.FunCFG) : CFG.FunCFG =
         let blocks' =
             cfg.Blocks |> Map.map (fun _ block ->
                 let handlers =
-                    block.Stmts |> List.choose (fun s ->
+                    [ for s in block.Stmts do
                         match s with
-                        | SPushCatch(handlerBlock) -> Some handlerBlock
-                        | _ -> None)
-                match handlers with
-                | [] -> block
-                | _ ->
+                        | SPushCatch handlerBlock -> yield handlerBlock
+                        | _ -> () ]
+                if List.isEmpty handlers then block
+                else
+                    // Avoid building Set of all successors when none repeat; preserve unique add order.
                     let seen = System.Collections.Generic.HashSet<BlockId>(block.Succs)
                     let mutable succs = block.Succs
                     for h in handlers do
                         if seen.Add(h) then succs <- h :: succs
-                    { block with CFG.Block.ExnSucc = Some (List.last handlers); Succs = succs })
+                    { block with
+                        Succs = succs
+                        ExnSucc = Some (List.last handlers) })
         { cfg with CFG.FunCFG.Blocks = blocks' }
+
+/// Give shared or explicitly-jumped catch handlers an empty parameterless exception trampoline
+/// split right after `SPushCatch` so SSA phi parameters on `handlerBlock` get initialized along
+/// explicit edges and never leak uninitialized slots into PushCatch stack-map bitmaps.
+let private splitSharedCatchHandlerEdges (cfg: CFG.FunCFG) : CFG.FunCFG =
+    let hasCatch =
+        cfg.Blocks |> Map.exists (fun _ block ->
+            block.Stmts |> List.exists (function SPushCatch _ -> true | _ -> false))
+    if not hasCatch then cfg
+    else
+        let explicitTargets = System.Collections.Generic.HashSet<BlockId>()
+        let catchCounts = System.Collections.Generic.Dictionary<BlockId, int>()
+        let mutable maxId = -1
+        for KeyValue(bid, block) in cfg.Blocks do
+            if bid > maxId then maxId <- bid
+            match block.Term with
+            | TGoto target -> explicitTargets.Add target |> ignore
+            | TIfTaggedBool(_, t, e)
+            | TIfRawBool(_, t, e) ->
+                explicitTargets.Add t |> ignore
+                explicitTargets.Add e |> ignore
+            | TReturn _ | THalt _ | TThrow _ -> ()
+            for s in block.Stmts do
+                match s with
+                | SPushCatch handlerBlock ->
+                    let prev =
+                        match catchCounts.TryGetValue handlerBlock with
+                        | true, c -> c
+                        | _ -> 0
+                    catchCounts.[handlerBlock] <- prev + 1
+                | _ -> ()
+        let needsTrampoline handlerBlock =
+            explicitTargets.Contains handlerBlock
+            || (match catchCounts.TryGetValue handlerBlock with true, c -> c > 1 | _ -> false)
+        let mutable anyNeedsTrampoline = false
+        for KeyValue(h, _) in catchCounts do
+            if needsTrampoline h then anyNeedsTrampoline <- true
+        if not anyNeedsTrampoline then cfg
+        else
+            let mutable nextId = maxId + 1
+            let freshBlockId () =
+                let id = nextId
+                nextId <- nextId + 1
+                id
+            let appendUniqueSuccs (baseSuccs: BlockId list) (handlers: BlockId seq) =
+                let seen = System.Collections.Generic.HashSet<BlockId>(baseSuccs)
+                let mutable succs = baseSuccs
+                for h in handlers do
+                    if seen.Add(h) then succs <- h :: succs
+                succs
+            let mutable blocks' = cfg.Blocks
+            for KeyValue(bid, block) in cfg.Blocks do
+                let hasTargetCatch =
+                    block.Stmts |> List.exists (function SPushCatch h -> needsTrampoline h | _ -> false)
+                if hasTargetCatch then
+                    let stmts = List.toArray block.Stmts
+                    let mutable curId = bid
+                    let segStmts = ResizeArray<Stmt>()
+                    let segHandlers = ResizeArray<BlockId>()
+                    for i = 0 to stmts.Length - 1 do
+                        match stmts.[i] with
+                        | SPushCatch handlerBlock when needsTrampoline handlerBlock ->
+                            let trampId = freshBlockId ()
+                            let trampBlock : CFG.Block =
+                                { Id = trampId
+                                  Stmts = []
+                                  Term = TGoto handlerBlock
+                                  Succs = [handlerBlock]
+                                  ExnSucc = None
+                                  Preds = [] }
+                            blocks' <- Map.add trampId trampBlock blocks'
+                            segStmts.Add(SPushCatch trampId)
+                            segHandlers.Add trampId
+                            if i + 1 < stmts.Length then
+                                let contId = freshBlockId ()
+                                let handlersList = Seq.toList segHandlers
+                                let splitBlock : CFG.Block =
+                                    { Id = curId
+                                      Stmts = Seq.toList segStmts
+                                      Term = TGoto contId
+                                      Succs = appendUniqueSuccs [contId] handlersList
+                                      ExnSucc = Some trampId
+                                      Preds = [] }
+                                blocks' <- Map.add curId splitBlock blocks'
+                                curId <- contId
+                                segStmts.Clear()
+                                segHandlers.Clear()
+                        | SPushCatch handlerBlock as s ->
+                            segStmts.Add s
+                            segHandlers.Add handlerBlock
+                        | s ->
+                            segStmts.Add s
+                    let handlersList = Seq.toList segHandlers
+                    let lastBlock : CFG.Block =
+                        { Id = curId
+                          Stmts = Seq.toList segStmts
+                          Term = block.Term
+                          Succs = appendUniqueSuccs block.Succs handlersList
+                          ExnSucc =
+                            if List.isEmpty handlersList then None
+                            else Some (List.last handlersList)
+                          Preds = [] }
+                    blocks' <- Map.add curId lastBlock blocks'
+            { cfg with CFG.FunCFG.Blocks = blocks' } |> CFG.computePreds
 
 /// Prepare a CFG for dominance and SSA, including catch edges and reachability.
 let prepareCFG name parameters conv entry blocks =
@@ -84,7 +190,7 @@ let private compileFunctionBlocks (name: Ident) (params: Var list) (conv: FunCon
     let mark () = sw.ElapsedMilliseconds
 
     // Build CFG
-    let cfg = prepareCFG name params conv entry blocks
+    let cfg = prepareCFG name params conv entry blocks |> splitSharedCatchHandlerEdges
     let tCfg = mark ()
 
     let tBox = mark ()
@@ -121,7 +227,7 @@ let private compileFunctionBlocks (name: Ident) (params: Var list) (conv: FunCon
 let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExpr =
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let mark () = sw.ElapsedMilliseconds
-    let cfg = prepareCFG (Ident.gen "main") [] FunConv.plain entry blocks
+    let cfg = prepareCFG (Ident.gen "main") [] FunConv.plain entry blocks |> splitSharedCatchHandlerEdges
     let tCfg = mark ()
     let tBox = mark ()
     let dom = Dominators.computeDominators cfg

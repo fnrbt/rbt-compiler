@@ -2021,7 +2021,7 @@ let rec private validateChildFunction (materializeChildren: bool) (allowedGlobal
                     else
                         Set.empty
                 let nextInheritedCells = Set.union (Set.difference inheritedCells childScope) ownCaptured
-                match checkTierBody materializeChildren 0 effectiveScope allowedGlobals allowEnvCapture nextInheritedCells Map.empty effectiveEnvs ownCaptured fn.Body with
+                match checkTierBody materializeChildren 0 false effectiveScope allowedGlobals allowEnvCapture nextInheritedCells Map.empty effectiveEnvs ownCaptured fn.Body with
                 | Error reason -> Error reason
                 | Ok readsReceiver ->
                     if fn.IsArrow && readsReceiver then Error "arrow child function captures this"
@@ -2030,6 +2030,7 @@ let rec private validateChildFunction (materializeChildren: bool) (allowedGlobal
 and private checkTierBody
     (materializeChildren: bool)
     (maxNodes: int)
+    (requireProfitable: bool)
     (scope: Set<string>)
     (allowedGlobals: Set<string>)
     (allowEnvCapture: bool)
@@ -2041,6 +2042,8 @@ and private checkTierBody
     let mutable readsReceiver = false
     let mutable errorReason : string option = None
     let mutable visitedNodes = 0
+    let mutable hasLoop = false
+    let mutable callCount = 0
     let fail reason =
         errorReason <- Some reason
         false
@@ -2056,6 +2059,11 @@ and private checkTierBody
         if maxNodes > 0 && visitedNodes > maxNodes then
             fail "tier function exceeds node budget"
         else
+        if requireProfitable then
+            match node with
+            | Walk.Statement(SLoop _) -> hasLoop <- true
+            | Walk.Expression(ECall _) -> callCount <- callCount + 1
+            | _ -> ()
         match node with
         | Walk.Key(Private _) -> fail "private property"
         | Walk.Expression EThis ->
@@ -2136,9 +2144,11 @@ and private checkTierBody
             true) |> ignore
     match errorReason with
     | Some reason -> Error reason
+    | None when requireProfitable && not hasLoop && (visitedNodes < 24 || (callCount > 0 && callCount * 16 >= visitedNodes)) ->
+        Error (if visitedNodes < 24 then "trivial loop-free function" else "call-dominated loop-free function")
     | None -> Ok readsReceiver
 
-let private validateTierFunctionCore (materializeChildren: bool) (maxNodes: int) (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) =
+let private validateTierFunctionCore (materializeChildren: bool) (maxNodes: int) (requireProfitable: bool) (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) =
     let fn = materializeFunction fn
     if fn.Kind <> Ordinary then Error "suspendable function"
     else
@@ -2168,13 +2178,13 @@ let private validateTierFunctionCore (materializeChildren: bool) (maxNodes: int)
                         |> fun s -> match fn.SelfBinding with Some selfName -> Set.add selfName s | None -> s
                     let allowEnvCapture = not (Map.isEmpty localEnvs) || not (Map.isEmpty parentEnvs)
                     let initialized = Set.difference declared paramSet
-                    match checkTierBody materializeChildren maxNodes scope allowedGlobals allowEnvCapture Set.empty localEnvs parentEnvs Set.empty fn.Body with
+                    match checkTierBody materializeChildren maxNodes requireProfitable scope allowedGlobals allowEnvCapture Set.empty localEnvs parentEnvs Set.empty fn.Body with
                     | Error reason -> Error reason
                     | Ok readsReceiver ->
                         Ok (fn, sprintf "tier_call_%d" fn.FuncId, fn.Parameters, initialized, hoistFunctionDeclarations fn.Body, true, readsReceiver, localEnvs, parentEnvs, false)
 
 let private validateTierFunction (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) =
-    validateTierFunctionCore true 0 allowedGlobals localEnvs parentEnvs fn
+    validateTierFunctionCore true 0 false allowedGlobals localEnvs parentEnvs fn
 
 let private validateTierLoopCore (materializeChildren: bool) (maxNodes: int) (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
     let fn = materializeFunction fn
@@ -2228,7 +2238,7 @@ let private validateTierLoopCore (materializeChildren: bool) (maxNodes: int) (al
                     match localSet |> Set.toSeq |> Seq.tryFind (fun name -> Map.containsKey name parentEnvs) with
                     | Some overlap -> Error (sprintf "parent env overlaps local binding: %s" overlap)
                     | None ->
-                        match checkTierBody materializeChildren maxNodes localSet allowedGlobals allowEnvCapture Set.empty localEnvs parentEnvs Set.empty tailBody with
+                        match checkTierBody materializeChildren maxNodes false localSet allowedGlobals allowEnvCapture Set.empty localEnvs parentEnvs Set.empty tailBody with
                         | Error reason -> Error reason
                         | Ok readsReceiver ->
                             Ok (fn, sprintf "tier_backedge_%d_%d" fn.FuncId site, locals, Set.empty, tailBody, false, readsReceiver, localEnvs, parentEnvs, true)
@@ -2236,15 +2246,21 @@ let private validateTierLoopCore (materializeChildren: bool) (maxNodes: int) (al
 let private validateTierLoop (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
     validateTierLoopCore true 0 allowedGlobals localEnvs parentEnvs fn loop locals
 
-let checkTierFunctionPreEligibilityWithEnvs (maxNodes: int) (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : Result<unit, string> =
-    match validateTierFunctionCore false maxNodes allowedGlobals localEnvs parentEnvs fn with
+let checkTierFunctionPreEligibilityForThresholdWithEnvs (maxNodes: int) (callThreshold: int) (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : Result<unit, string> =
+    match validateTierFunctionCore false maxNodes (callThreshold >= 100) allowedGlobals localEnvs parentEnvs fn with
     | Ok _ -> Ok ()
     | Error reason -> Error reason
 
-let isTierFunctionPreEligibleWithEnvs (maxNodes: int) (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : bool =
-    match validateTierFunctionCore false maxNodes allowedGlobals localEnvs parentEnvs fn with
+let isTierFunctionPreEligibleForThresholdWithEnvs (maxNodes: int) (callThreshold: int) (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : bool =
+    match validateTierFunctionCore false maxNodes (callThreshold >= 100) allowedGlobals localEnvs parentEnvs fn with
     | Ok _ -> true
     | Error _ -> false
+
+let checkTierFunctionPreEligibilityWithEnvs (maxNodes: int) (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : Result<unit, string> =
+    checkTierFunctionPreEligibilityForThresholdWithEnvs maxNodes 0 allowedGlobals localEnvs parentEnvs fn
+
+let isTierFunctionPreEligibleWithEnvs (maxNodes: int) (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : bool =
+    isTierFunctionPreEligibleForThresholdWithEnvs maxNodes 0 allowedGlobals localEnvs parentEnvs fn
 
 let checkTierLoopPreEligibilityWithEnvs (maxNodes: int) (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) : Result<unit, string> =
     match validateTierLoopCore false maxNodes allowedGlobals localEnvs parentEnvs fn loop locals with

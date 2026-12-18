@@ -643,16 +643,20 @@ let private hotTierMaxNodes () =
 let private preInternLock = obj()
 let mutable private preInternedHeapBase = 0n
 let private preInternedGlobals = HashSet<string>(StringComparer.Ordinal)
+let private preInternedSets = HashSet<Set<string>>(HashIdentity.Reference)
 
 let private preInternAllowedGlobals (allowedGlobals: Set<string>) =
-    lock preInternLock (fun () ->
-        let heapBase = Js.Runtime.Heap.get().HeapBase
-        if preInternedHeapBase <> heapBase then
-            preInternedGlobals.Clear()
-            preInternedHeapBase <- heapBase
-        for name in allowedGlobals do
-            if preInternedGlobals.Add(name) then
-                Js.Runtime.NameSymbols.internName (sprintf "%s is not defined" name) |> ignore)
+    if not (Set.isEmpty allowedGlobals) then
+        lock preInternLock (fun () ->
+            let heapBase = Js.Runtime.Heap.get().HeapBase
+            if preInternedHeapBase <> heapBase then
+                preInternedGlobals.Clear()
+                preInternedSets.Clear()
+                preInternedHeapBase <- heapBase
+            if preInternedSets.Add(allowedGlobals) then
+                for name in allowedGlobals do
+                    if preInternedGlobals.Add(name) then
+                        Js.Runtime.NameSymbols.internName (sprintf "%s is not defined" name) |> ignore)
 
 let private commitPublishedTier (pending: PendingTierSite) (addr: int64) : int64 =
     if addr = 0L then
@@ -803,6 +807,7 @@ let invalidatePageTiers () =
     Interlocked.Increment(&tierGeneration) |> ignore
     lock preInternLock (fun () ->
         preInternedGlobals.Clear()
+        preInternedSets.Clear()
         preInternedHeapBase <- 0n)
     lock compileLock (fun () ->
         lock hlCompileLock (fun () ->
@@ -837,16 +842,16 @@ let private tierCompileDelegate = TierCompileDelegate(fun site ->
     match pendingOpt with
     | None -> 0L
     | Some pending ->
-        let allocSlot = int Js.Runtime.Context.ContextOffsets.AllocPtr
         try
-            let heap = Js.Runtime.Heap.get()
-            heap.SyncWithNativeYoungState(
-                Js.Runtime.Context.readCtx (int Js.Runtime.Context.ContextOffsets.YoungFromBase),
-                Js.Runtime.Context.readCtx allocSlot)
-            try
-                let heapBase = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.HeapBase)
-                let witness = if pending.Trace then Some (tierCellAddress site) else None
-                if shouldTierSync pending.Threshold pending.Trace then
+            let heapBase = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.HeapBase)
+            let witness = if pending.Trace then Some (tierCellAddress site) else None
+            if shouldTierSync pending.Threshold pending.Trace then
+                let allocSlot = int Js.Runtime.Context.ContextOffsets.AllocPtr
+                let heap = Js.Runtime.Heap.get()
+                heap.SyncWithNativeYoungState(
+                    Js.Runtime.Context.readCtx (int Js.Runtime.Context.ContextOffsets.YoungFromBase),
+                    Js.Runtime.Context.readCtx allocSlot)
+                try
                     let kind = if Option.isSome pending.LoopSite then "backedge" else "call"
                     match pending.Prepare heapBase witness (fun () -> Volatile.Read(&tierGeneration) = gen) with
                     | Error reason ->
@@ -859,27 +864,27 @@ let private tierCompileDelegate = TierCompileDelegate(fun site ->
                             else
                                 let addr = publishCode ()
                                 commitPublishedTier pending addr)
-                else
-                    preInternAllowedGlobals pending.AllowedGlobals
-                    let enqueued =
-                        lock asyncQueueLock (fun () ->
-                            if Volatile.Read(&tierGeneration) <> gen || asyncPendingQueue.Count >= maxAsyncPendingJobs then
-                                false
-                            else
-                                // -2L marks an in-flight async compile; both call and backedge probes branch past <= 0.
-                                Marshal.WriteInt64(nativeint (tierCellAddress site), -2L)
-                                inFlightTierSites.Add(site) |> ignore
-                                asyncPendingQueue.Enqueue({ Pending = pending; Generation = gen; HeapBase = heapBase; Witness = witness })
-                                ensureCompilerThreadStarted ()
-                                Monitor.PulseAll(asyncQueueLock)
-                                true)
-                    if not enqueued then
-                        if pending.Trace then
-                            let kind = if Option.isSome pending.LoopSite then "backedge" else "call"
-                            eprintfn "[tier-skip] %s FuncId=%d ftIdx=%d: async queue full" kind pending.FuncId pending.FtIdx
-                        pending.RejectSite ()
-                    0L
-            finally Js.Runtime.Context.writeCtx allocSlot (heap.FreePtr())
+                finally Js.Runtime.Context.writeCtx allocSlot (heap.FreePtr())
+            else
+                preInternAllowedGlobals pending.AllowedGlobals
+                let enqueued =
+                    lock asyncQueueLock (fun () ->
+                        if Volatile.Read(&tierGeneration) <> gen || asyncPendingQueue.Count >= maxAsyncPendingJobs then
+                            false
+                        else
+                            // -2L marks an in-flight async compile; both call and backedge probes branch past <= 0.
+                            Marshal.WriteInt64(nativeint (tierCellAddress site), -2L)
+                            inFlightTierSites.Add(site) |> ignore
+                            asyncPendingQueue.Enqueue({ Pending = pending; Generation = gen; HeapBase = heapBase; Witness = witness })
+                            ensureCompilerThreadStarted ()
+                            Monitor.PulseAll(asyncQueueLock)
+                            true)
+                if not enqueued then
+                    if pending.Trace then
+                        let kind = if Option.isSome pending.LoopSite then "backedge" else "call"
+                        eprintfn "[tier-skip] %s FuncId=%d ftIdx=%d: async queue full" kind pending.FuncId pending.FtIdx
+                    pending.RejectSite ()
+                0L
         with ex ->
             eprintfn "[tier-error] site=%d: %s" site (ex.ToString())
             pending.RejectSite ()
@@ -10231,7 +10236,7 @@ and private compileFunctionBodyIntoSlot
             let allowedGlobals = allowedGlobalsForLayout layout
             let maxNodes = hotTierMaxNodes ()
             match envsForLayout layout with
-            | Ok (localEnvs, parentEnvs) when Js.Compile.JsIRToHL.isTierFunctionPreEligibleWithEnvs maxNodes allowedGlobals localEnvs parentEnvs fn ->
+            | Ok (localEnvs, parentEnvs) when Js.Compile.JsIRToHL.isTierFunctionPreEligibleForThresholdWithEnvs maxNodes tier.CallThreshold allowedGlobals localEnvs parentEnvs fn ->
                 let site =
                     registerTierSite tier.CallThreshold fn.FuncId funcIdx None (Some addr) tier.Trace allowedGlobals
                         (fun heapBase witness checkGen -> tier.PrepareFunction heapBase fn allowedGlobals localEnvs parentEnvs witness checkGen)
@@ -10239,7 +10244,7 @@ and private compileFunctionBodyIntoSlot
                 compileTierEntryStub jit site addr
             | Ok (localEnvs, parentEnvs) ->
                 if tier.Trace then
-                    match Js.Compile.JsIRToHL.checkTierFunctionPreEligibilityWithEnvs maxNodes allowedGlobals localEnvs parentEnvs fn with
+                    match Js.Compile.JsIRToHL.checkTierFunctionPreEligibilityForThresholdWithEnvs maxNodes tier.CallThreshold allowedGlobals localEnvs parentEnvs fn with
                     | Error why -> eprintfn "[tier-skip] call FuncId=%d ftIdx=%d: %s" fn.FuncId funcIdx why
                     | Ok () -> ()
                 addr
