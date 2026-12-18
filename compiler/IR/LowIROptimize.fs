@@ -376,6 +376,24 @@ let private exprPreservesLocalFacts (groups: System.Collections.Generic.Dictiona
             | _ -> ()
     preserves
 
+[<Literal>]
+let private closureFuncIdxOffset = 4L
+
+[<Literal>]
+let private closureCapturesOffset = 20L
+
+type private ClosureRecordInfo = {
+    Func: string
+    Slots: Atom array
+}
+
+[<Struct>]
+type private ClosureDispatchStage =
+    | DispatchFuncIdx of funcIdxInfo: ClosureRecordInfo
+    | DispatchMaskedIdx of maskedInfo: ClosureRecordInfo
+    | DispatchTableEntry of entryInfo: ClosureRecordInfo
+    | DispatchFuncPtr of ptrInfo: ClosureRecordInfo
+
 type private PrimitiveCseKey = {
     Prim: Primop
     Args: Atom list
@@ -395,6 +413,14 @@ let private newAggregateFacts () =
     ScopedDictionary<VReg, Atom array>(fun _ fields visit ->
         for atom in fields do
             match atom with Vreg v -> visit v | Lit _ -> ())
+
+let private newClosureFacts () =
+    ScopedDictionary<VReg, ClosureRecordInfo>(fun _ info visit ->
+        for atom in info.Slots do
+            match atom with Vreg v -> visit v | Lit _ -> ())
+
+let private newClosureDispatchFacts () =
+    ScopedDictionary<VReg, ClosureDispatchStage>(fun _ _ _ -> ())
 
 let private newRangeFacts () =
     ScopedDictionary<VReg, IntRange>(fun _ _ _ -> ())
@@ -898,14 +924,28 @@ let private invalidateVReg
     (aliasState: ScopedDictionary<VReg, Atom>)
     (cseState: ScopedDictionary<PrimitiveCseKey, VReg>)
     (aggregateState: ScopedDictionary<VReg, Atom array>)
+    (closureState: ScopedDictionary<VReg, ClosureRecordInfo>)
+    (closureDispatchState: ScopedDictionary<VReg, ClosureDispatchStage>)
     =
     aliasState.Remove target
     aliasState.Invalidate target
     cseState.Invalidate target
     aggregateState.Remove target
     aggregateState.Invalidate target
+    closureState.Remove target
+    closureState.Invalidate target
+    closureDispatchState.Remove target
+    closureDispatchState.Invalidate target
 
-let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean expr =
+let private canForwardClosureCapture (dst: VReg) (slotAtom: Atom) =
+    match slotAtom with
+    | Lit _ ->
+        dst.Kind = ValueKind.Int || dst.Kind = ValueKind.Value
+    | Vreg src ->
+        src.Kind = dst.Kind
+        || (dst.Kind = ValueKind.Value && src.Kind = ValueKind.Ref)
+
+let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirtClosureTargets: Map<string, FunDef>) expr =
     let mutable stats = emptyStats
     let activeCseRules = not (List.isEmpty cseBuiltinRules)
     let mutable uncountedRewrite = false
@@ -925,6 +965,8 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean expr =
         (aliasState: ScopedDictionary<VReg, Atom>)
         (cseState: ScopedDictionary<PrimitiveCseKey, VReg>)
         (aggregateState: ScopedDictionary<VReg, Atom array>)
+        (closureState: ScopedDictionary<VReg, ClosureRecordInfo>)
+        (closureDispatchState: ScopedDictionary<VReg, ClosureDispatchStage>)
         (rangeState: ScopedDictionary<VReg, IntRange>)
         expr
         =
@@ -936,13 +978,14 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean expr =
             result
         let substList atoms = List.map subst atoms
         let bind v =
-            invalidateVReg v aliasState cseState aggregateState
+            invalidateVReg v aliasState cseState aggregateState closureState closureDispatchState
             rangeState.Remove v
         let bindInferredRange v prim args =
             bindRange rangeState v (tryInferRange ranges prim args)
         let clearEffectFacts () =
             cseState.Clear()
             aggregateState.Clear()
+            closureDispatchState.Clear()
         let addAlias v atom = aliasState.Set(v, atom)
         let addCse key v = cseState.Set(key, v)
         let addAggregate v fields = aggregateState.Set(v, fields)
@@ -957,6 +1000,15 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean expr =
                 let atom' = subst atom
                 bind v
                 bindRange rangeState v (atomRange ranges atom')
+                match atom' with
+                | Vreg src ->
+                    match closureState.Data.TryGetValue src with
+                    | true, info -> closureState.Set(v, info)
+                    | false, _ -> ()
+                    match closureDispatchState.Data.TryGetValue src with
+                    | true, stage -> closureDispatchState.Set(v, stage)
+                    | false, _ -> ()
+                | Lit _ -> ()
                 frames.Add(fun b -> LetAtom(v, atom', b))
                 current <- body
 
@@ -988,6 +1040,17 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean expr =
                         | None -> prim, args'
                     | _ ->
                         prim, args'
+                let recordDispatchPrim v prim' args'' =
+                    match prim', args'' with
+                    | LowOp(IAnd W64), ([Vreg fIdx; Lit -8L] | [Lit -8L; Vreg fIdx]) ->
+                        match closureDispatchState.Data.TryGetValue fIdx with
+                        | true, DispatchFuncIdx info -> closureDispatchState.Set(v, DispatchMaskedIdx info)
+                        | _ -> ()
+                    | LowOp(IAdd W64), ([Lit _; Vreg idx] | [Vreg idx; Lit _]) ->
+                        match closureDispatchState.Data.TryGetValue idx with
+                        | true, DispatchMaskedIdx info -> closureDispatchState.Set(v, DispatchTableEntry info)
+                        | _ -> ()
+                    | _ -> ()
                 let continueWithLetPrim prim' args'' =
                     bindInferredRange v prim' args''
                     if purePrimitiveCanCse prim' then
@@ -996,13 +1059,19 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean expr =
                         | true, existing ->
                             stats <- { stats with PrimitiveCseReuses = stats.PrimitiveCseReuses + 1L }
                             bindRange rangeState v (atomRange ranges (Vreg existing))
+                            match closureDispatchState.Data.TryGetValue existing with
+                            | true, stage -> closureDispatchState.Set(v, stage)
+                            | false, _ -> ()
                             frames.Add(fun b -> LetAtom(v, Vreg existing, b))
                         | false, _ ->
                             addCse key v
+                            recordDispatchPrim v prim' args''
                             frames.Add(fun b -> LetPrim(v, prim', args'', b))
                     else
                         if not (primitivePreservesLocalFacts prim') then
                             clearEffectFacts()
+                        else
+                            recordDispatchPrim v prim' args''
                         frames.Add(fun b -> LetPrim(v, prim', args'', b))
                     current <- body
                 let forwardAtom replacement fieldStat =
@@ -1057,14 +1126,97 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean expr =
             | LetLoad(v, width, ptr, body) ->
                 let ptr' = subst ptr
                 bind v
+                if width = W64 then
+                    match ptr' with
+                    | Vreg entryAddr ->
+                        match closureDispatchState.Data.TryGetValue entryAddr with
+                        | true, DispatchTableEntry info -> closureDispatchState.Set(v, DispatchFuncPtr info)
+                        | _ -> ()
+                    | Lit _ -> ()
                 frames.Add(fun b -> LetLoad(v, width, ptr', b))
+                current <- body
+
+            | LetHeapLoad(fIdx, W32, closAtom, closureFuncIdxOffset,
+                LetPrim(idx, LowOp(IAnd W64), ([Vreg fIdx1; Lit -8L] | [Lit -8L; Vreg fIdx1]),
+                    LetPrim(entryAddr, LowOp(IAdd W64), ([Lit _; Vreg idx1] | [Vreg idx1; Lit _]),
+                        LetLoad(ptr, W64, Vreg entryAddr1,
+                            CallIndirect(v, Vreg ptr1, callClosAtom :: args, body)))))
+                when not devirtClosureTargets.IsEmpty
+                     && fIdx1 = fIdx && idx1 = idx && entryAddr1 = entryAddr && ptr1 = ptr
+                     && fIdx <> idx && fIdx <> entryAddr && fIdx <> ptr
+                     && idx <> entryAddr && idx <> ptr && entryAddr <> ptr
+                     && (match subst closAtom, subst callClosAtom with
+                         | Vreg clos, Vreg clos' when clos = clos' && clos <> fIdx && clos <> idx && clos <> entryAddr && clos <> ptr ->
+                             match closureState.Data.TryGetValue clos with
+                             | true, info ->
+                                 match devirtClosureTargets.TryFind info.Func with
+                                 | Some targetFun ->
+                                     targetFun.DirectCallAbi
+                                     && not targetFun.ThisParam
+                                     && targetFun.EnvParam
+                                     && targetFun.Params.Length = 1 + args.Length
+                                     && not (args |> List.exists (fun a ->
+                                         match subst a with
+                                         | Vreg r -> r = fIdx || r = idx || r = entryAddr || r = ptr
+                                         | Lit _ -> false))
+                                     && not (exprUsesVReg fIdx body || exprUsesVReg idx body || exprUsesVReg entryAddr body || exprUsesVReg ptr body)
+                                 | None -> false
+                             | false, _ -> false
+                         | _ -> false) ->
+                let clos = match subst closAtom with Vreg c -> c | Lit _ -> failwith "unreachable"
+                let info = closureState.Data.[clos]
+                let args' = substList args
+                bind fIdx
+                bind idx
+                bind entryAddr
+                bind ptr
+                bind v
+                clearEffectFacts()
+                uncountedRewrite <- true
+                frames.Add(fun b -> Call(v, info.Func, Vreg clos :: args', b))
                 current <- body
 
             | LetHeapLoad(v, width, ptr, offset, body) ->
                 let ptr' = subst ptr
                 bind v
-                frames.Add(fun b -> LetHeapLoad(v, width, ptr', offset, b))
-                current <- body
+                let forwardedCapture =
+                    if width = W32 && offset >= closureCapturesOffset && (offset - closureCapturesOffset) % 4L = 0L then
+                        match ptr' with
+                        | Vreg clos ->
+                            match closureState.Data.TryGetValue clos with
+                            | true, info ->
+                                let slotIdx = 3 + int ((offset - closureCapturesOffset) / 4L)
+                                if slotIdx >= 3 && slotIdx < info.Slots.Length then
+                                    let slotAtom = info.Slots.[slotIdx]
+                                    if canForwardClosureCapture v slotAtom then ValueSome slotAtom
+                                    else ValueNone
+                                else ValueNone
+                            | false, _ -> ValueNone
+                        | Lit _ -> ValueNone
+                    else ValueNone
+                match forwardedCapture with
+                | ValueSome slotAtom ->
+                    addAlias v slotAtom
+                    bindRange rangeState v (atomRange ranges slotAtom)
+                    match slotAtom with
+                    | Vreg src ->
+                        match closureState.Data.TryGetValue src with
+                        | true, info -> closureState.Set(v, info)
+                        | false, _ -> ()
+                    | Lit _ -> ()
+                    uncountedRewrite <- true
+                    frames.Add(fun b -> LetAtom(v, slotAtom, b))
+                    current <- body
+                | ValueNone ->
+                    if width = W32 && offset = closureFuncIdxOffset then
+                        match ptr' with
+                        | Vreg clos ->
+                            match closureState.Data.TryGetValue clos with
+                            | true, info -> closureDispatchState.Set(v, DispatchFuncIdx info)
+                            | false, _ -> ()
+                        | Lit _ -> ()
+                    frames.Add(fun b -> LetHeapLoad(v, width, ptr', offset, b))
+                    current <- body
 
             | LetFuncAddr(v, funcName, body) ->
                 bind v
@@ -1106,6 +1258,11 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean expr =
                 let ptr' = subst ptr
                 let value' = subst value
                 clearEffectFacts()
+                match ptr' with
+                | Vreg p ->
+                    closureState.Remove p
+                    closureState.Invalidate p
+                | Lit _ -> ()
                 frames.Add(fun b -> HeapStore(width, ptr', offset, value', b))
                 current <- body
 
@@ -1119,9 +1276,31 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean expr =
             | CallIndirect(v, addr, args, body) ->
                 let addr' = subst addr
                 let args' = substList args
+                let devirtTarget =
+                    if devirtClosureTargets.IsEmpty then ValueNone
+                    else
+                        match addr', args' with
+                        | Vreg ptr, Vreg clos :: userArgs ->
+                            match closureDispatchState.Data.TryGetValue ptr, closureState.Data.TryGetValue clos with
+                            | (true, DispatchFuncPtr info), (true, closInfo) when info.Func = closInfo.Func ->
+                                match devirtClosureTargets.TryFind info.Func with
+                                | Some targetFun
+                                    when targetFun.DirectCallAbi
+                                         && not targetFun.ThisParam
+                                         && targetFun.EnvParam
+                                         && targetFun.Params.Length = 1 + userArgs.Length ->
+                                    ValueSome(info.Func, Vreg clos :: userArgs)
+                                | _ -> ValueNone
+                            | _ -> ValueNone
+                        | _ -> ValueNone
                 bind v
                 clearEffectFacts()
-                frames.Add(fun b -> CallIndirect(v, addr', args', b))
+                match devirtTarget with
+                | ValueSome(func, directArgs) ->
+                    uncountedRewrite <- true
+                    frames.Add(fun b -> Call(v, func, directArgs, b))
+                | ValueNone ->
+                    frames.Add(fun b -> CallIndirect(v, addr', args', b))
                 current <- body
 
             | CallDirect(v, addr, args, body) ->
@@ -1172,8 +1351,12 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean expr =
                 let elems' = substList elems
                 clearEffectFacts()
                 bind v
-                if activeCseRules && (match record.Kind with BuiltinMetadata.ClosureSlots _ -> false | _ -> true) then
-                    addAggregate v (elems' |> List.toArray)
+                match record.Kind with
+                | BuiltinMetadata.ClosureSlots _ ->
+                    closureState.Set(v, { Func = record.Ctor; Slots = elems' |> List.toArray })
+                | _ ->
+                    if activeCseRules then
+                        addAggregate v (elems' |> List.toArray)
                 frames.Add(fun b -> LetHeapRecord(v, record, elems', b))
                 current <- body
 
@@ -1199,17 +1382,21 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean expr =
             work.Push second
             work.Push first
         let fresh body =
-            go (newAliasFacts()) (newCseFacts()) (newAggregateFacts()) (newRangeFacts()) body
+            go (newAliasFacts()) (newCseFacts()) (newAggregateFacts()) (newClosureFacts()) (newClosureDispatchFacts()) (newRangeFacts()) body
         let withRollback visit =
             fun () ->
                 let aliasMark = aliasState.Checkpoint()
                 let cseMark = cseState.Checkpoint()
                 let aggregateMark = aggregateState.Checkpoint()
+                let closureMark = closureState.Checkpoint()
+                let dispatchMark = closureDispatchState.Checkpoint()
                 let rangeMark = rangeState.Checkpoint()
                 work.Push(fun () ->
                     aliasState.Rollback aliasMark
                     cseState.Rollback cseMark
                     aggregateState.Rollback aggregateMark
+                    closureState.Rollback closureMark
+                    closureDispatchState.Rollback dispatchMark
                     rangeState.Rollback rangeMark)
                 visit()
         match current with
@@ -1218,8 +1405,8 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean expr =
                 let raw = match current with CaseRawBool _ -> true | _ -> false
                 let cond' = subst cond
                 pair (rebuildCase raw cond')
-                    (withRollback (fun () -> go aliasState cseState aggregateState rangeState thn))
-                    (fun () -> go aliasState cseState aggregateState rangeState els)
+                    (withRollback (fun () -> go aliasState cseState aggregateState closureState closureDispatchState rangeState thn))
+                    (fun () -> go aliasState cseState aggregateState closureState closureDispatchState rangeState els)
 
             | Label(name, body) ->
                 work.Push(fun () -> finish (Label(name, results.Pop())))
@@ -1243,10 +1430,15 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean expr =
                         let aliases' = newAliasFacts()
                         let cse' = newCseFacts()
                         let ranges' = newRangeFacts()
+                        let dispatch' = newClosureDispatchFacts()
                         let aggregateFields' =
                             if carryAggregateFields then aggregateState else newAggregateFacts()
+                        let closures' = closureState
                         let aggregateMark = aggregateFields'.Checkpoint()
-                        work.Push(fun () -> aggregateFields'.Rollback aggregateMark)
+                        let closureMark = closures'.Checkpoint()
+                        work.Push(fun () ->
+                            aggregateFields'.Rollback aggregateMark
+                            closures'.Rollback closureMark)
                         match Map.tryFind name labelParamRanges with
                         | Some paramRanges ->
                             paramRanges
@@ -1254,8 +1446,8 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean expr =
                                 if List.contains p pars then ranges'.Set(p, range))
                         | None -> ()
                         for p in pars do
-                            invalidateVReg p aliases' cse' aggregateFields'
-                        go aliases' cse' aggregateFields' ranges' body)
+                            invalidateVReg p aliases' cse' aggregateFields' closures' dispatch'
+                        go aliases' cse' aggregateFields' closures' dispatch' ranges' body)
 
             | Loop(loopVars, initValues, condition, body, after) ->
                 let initValues' = substList initValues
@@ -1285,7 +1477,7 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean expr =
             | _ ->
                 finish current
 
-    go (newAliasFacts()) (newCseFacts()) (newAggregateFacts()) (newRangeFacts()) expr
+    go (newAliasFacts()) (newCseFacts()) (newAggregateFacts()) (newClosureFacts()) (newClosureDispatchFacts()) (newRangeFacts()) expr
     while work.Count > 0 do (work.Pop())()
     let result = results.Pop()
     (if not uncountedRewrite && stats = emptyStats then expr else result), stats
@@ -1998,6 +2190,7 @@ let private smallDirectInlineShape maxNodes expr =
         | LetAtom(_, _, body) -> work.Push body
         | LetPrim(_, prim, _, body) when simpleDirectInlinePrim prim -> work.Push body
         | LetHeapRecord(_, _, _, body) -> work.Push body
+        | LetHeapLoad(_, W32, _, _, body) -> work.Push body
         | CaseTaggedBool(_, thn, els) | CaseRawBool(_, thn, els) ->
             branching <- true
             work.Push els
@@ -2044,7 +2237,6 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
         |> List.choose (fun f ->
             if f.DirectCallAbi
                && not f.ThisParam
-               && not f.EnvParam
                && f.Params.Length <= 6
                && not (contract.IsPinnedFunction f.Name)
                && not (contract.IsPinnedRuntimeContract f.Name)
@@ -2107,6 +2299,9 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
                 | LetHeapRecord(v, record, elems, body) ->
                     let v' = VReg.like (next()) v
                     LetHeapRecord(v', record, List.map (substAtom env) elems, clone (Map.add v (Vreg v') env) body)
+                | LetHeapLoad(v, width, ptr, offset, body) ->
+                    let v' = VReg.like (next()) v
+                    LetHeapLoad(v', width, substAtom env ptr, offset, clone (Map.add v (Vreg v') env) body)
                 | CaseTaggedBool(cond, thn, els) ->
                     CaseTaggedBool(substAtom env cond, clone env thn, clone env els)
                 | CaseRawBool(cond, thn, els) ->
@@ -2619,6 +2814,7 @@ type private BodyPassSwitches =
       PurePrimDce: bool
       PrimitiveCse: bool
       CseBuiltinRules: CseBuiltinRule list
+      DevirtClosureTargets: Map<string, FunDef>
       FoldSignClean: bool
       BoolLabelParams: bool
       LiteralAtoms: bool
@@ -2630,6 +2826,7 @@ let private readBodyPassSwitches () =
       PurePrimDce = System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_PRIM_DCE") <> "0"
       PrimitiveCse = primitiveCseEnabled()
       CseBuiltinRules = packRules.CseBuiltinRules
+      DevirtClosureTargets = Map.empty
       FoldSignClean = signCleanFoldEnabled()
       BoolLabelParams = labelBoolParamSpecializationEnabled()
       LiteralAtoms = literalAtomForwardingEnabled()
@@ -2640,7 +2837,7 @@ let private optimizeBodyOnce (switches: BodyPassSwitches) body =
     let preCseBody, preCseStats = runPackPasses packPassesBeforeCse body
     let cseBody, cseStats =
         if switches.PrimitiveCse then
-            cseExpr switches.CseBuiltinRules switches.FoldSignClean preCseBody
+            cseExpr switches.CseBuiltinRules switches.FoldSignClean switches.DevirtClosureTargets preCseBody
         else
             preCseBody, emptyStats
     let postCseBody, postCseStats = runPackPasses packPassesAfterCse cseBody
@@ -2705,19 +2902,40 @@ let private optimizeProgramOnce (switches: BodyPassSwitches) (previous: Program 
     addStats funStats mainStats
 
 let optimizeProgramWithContractAndStats (contract: ProgramOptimizationContract) (program: Program) : Program * OptimizeStats =
-    let switches = readBodyPassSwitches ()
-    let inlined, inlineStats =
-        if System.Environment.GetEnvironmentVariable("JS_LOWIR_INLINE_DIRECT") = "0"
-           || (not contract.WholeProgram && not (simpleDirectInliningEnabled())) then
-            program, emptyStats
+    let switches0 = readBodyPassSwitches ()
+    let canInline =
+        System.Environment.GetEnvironmentVariable("JS_LOWIR_INLINE_DIRECT") <> "0"
+        && (contract.WholeProgram || simpleDirectInliningEnabled())
+    let devirtTargets (prog: Program) =
+        if contract.WholeProgram then
+            prog.Functions
+            |> List.choose (fun f ->
+                if f.DirectCallAbi && not f.ThisParam && f.EnvParam then Some(f.Name, f)
+                else None)
+            |> Map.ofList
         else
-            inlineSmallDirectCalls contract program
-    let pass1, stats1 = optimizeProgramOnce switches None inlined
-    if obj.ReferenceEquals(pass1, inlined) then
-        pass1, addStats inlineStats stats1
+            Map.empty
+    let inlined0, inlineStats0 =
+        if canInline then inlineSmallDirectCalls contract program
+        else program, emptyStats
+    let switches1 = { switches0 with DevirtClosureTargets = devirtTargets inlined0 }
+    let pass1, stats1 = optimizeProgramOnce switches1 None inlined0
+    let inlined1, inlineStats1 =
+        if canInline && not (obj.ReferenceEquals(pass1, inlined0)) then
+            inlineSmallDirectCalls contract pass1
+        else
+            pass1, emptyStats
+    let totalStats = addStats inlineStats0 (addStats stats1 inlineStats1)
+    if obj.ReferenceEquals(inlined1, inlined0) then
+        inlined1, totalStats
     else
-        let pass2, stats2 = optimizeProgramOnce switches (Some inlined) pass1
-        pass2, addStats inlineStats (addStats stats1 stats2)
+        let prevForPass2 =
+            if obj.ReferenceEquals(inlined1, pass1) then Some inlined0
+            elif inlined1.Functions.Length = pass1.Functions.Length then Some pass1
+            else None
+        let switches2 = { switches0 with DevirtClosureTargets = devirtTargets inlined1 }
+        let pass2, stats2 = optimizeProgramOnce switches2 prevForPass2 inlined1
+        pass2, addStats totalStats stats2
 
 let optimizeProgramWithStats (program: Program) : Program * OptimizeStats =
     optimizeProgramWithContractAndStats ProgramOptimizationContract.openWorld program

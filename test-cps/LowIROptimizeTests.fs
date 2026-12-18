@@ -126,6 +126,96 @@ let private countCall func expr =
             0
     go expr
 
+let private countCallIndirect expr =
+    let rec go e =
+        match e with
+        | CallIndirect(_, _, _, body) ->
+            1 + go body
+        | LetAtom(_, _, body)
+        | LetPrim(_, _, _, body)
+        | LetLoad(_, _, _, body)
+        | Store(_, _, _, body)
+        | LetPtrAdd(_, _, _, body)
+        | LetHeapLoad(_, _, _, _, body)
+        | HeapStore(_, _, _, _, body)
+        | LetAllocPtr(_, body)
+        | SetAllocPtr(_, body)
+        | LetFuncAddr(_, _, body)
+        | LetArgCount(_, body)
+        | LetArgsBase(_, body)
+        | LetICGet(_, _, _, _, body)
+        | Call(_, _, _, body)
+        | CallDirect(_, _, _, body)
+        | JsCall(_, _, _, _, body)
+        | JsCallIndirect(_, _, _, _, body)
+        | Label(_, body)
+        | PushCatch(_, body)
+        | PopCatch body
+        | LetJsNewArray(_, _, body)
+        | LetHeapRecord(_, _, _, body) ->
+            go body
+        | CaseTaggedBool(_, thn, els)
+        | CaseRawBool(_, thn, els) ->
+            go thn + go els
+        | MultiLabel blocks ->
+            blocks |> List.sumBy (fun (_, _, body) -> go body)
+        | Loop(_, _, _, body, after) ->
+            go body + go after
+        | PushCatchFrame(_, _, body, afterBody) ->
+            go body + go afterBody
+        | Return _
+        | Goto _
+        | GotoArgs _
+        | Throw _
+        | ThrowWithUnwind _ ->
+            0
+    go expr
+
+let private countHeapLoad expr =
+    let rec go e =
+        match e with
+        | LetHeapLoad(_, _, _, _, body) ->
+            1 + go body
+        | LetAtom(_, _, body)
+        | LetPrim(_, _, _, body)
+        | LetLoad(_, _, _, body)
+        | Store(_, _, _, body)
+        | LetPtrAdd(_, _, _, body)
+        | HeapStore(_, _, _, _, body)
+        | LetAllocPtr(_, body)
+        | SetAllocPtr(_, body)
+        | LetFuncAddr(_, _, body)
+        | LetArgCount(_, body)
+        | LetArgsBase(_, body)
+        | LetICGet(_, _, _, _, body)
+        | Call(_, _, _, body)
+        | CallIndirect(_, _, _, body)
+        | CallDirect(_, _, _, body)
+        | JsCall(_, _, _, _, body)
+        | JsCallIndirect(_, _, _, _, body)
+        | Label(_, body)
+        | PushCatch(_, body)
+        | PopCatch body
+        | LetJsNewArray(_, _, body)
+        | LetHeapRecord(_, _, _, body) ->
+            go body
+        | CaseTaggedBool(_, thn, els)
+        | CaseRawBool(_, thn, els) ->
+            go thn + go els
+        | MultiLabel blocks ->
+            blocks |> List.sumBy (fun (_, _, body) -> go body)
+        | Loop(_, _, _, body, after) ->
+            go body + go after
+        | PushCatchFrame(_, _, body, afterBody) ->
+            go body + go afterBody
+        | Return _
+        | Goto _
+        | GotoArgs _
+        | Throw _
+        | ThrowWithUnwind _ ->
+            0
+    go expr
+
 let private countGoto target expr =
     let rec go e =
         match e with
@@ -2248,6 +2338,207 @@ let private testDirectCallInlinesLetHeapRecordAndPreservesPinnedAndAddressTakenU
         "LowIR inlines LetHeapRecord direct calls (including branching) and preserves pinned/ClosureSlot/address-taken targets under GC"
         (shapeOk && result = 125L && afterGc > beforeGc)
 
+let private testInternalClosureCallDevirtualizesToDirectCallUnderGcVerify () =
+    let jit = Js.Program.ensureJitInitialized()
+    Js.Compile.Compile.compileLowProgramForTesting jit { Functions = []; Main = Return(Lit 0L) } |> ignore
+    let contract = wholeProgramContract Set.empty Set.empty
+    let addTarget = Js.IR.Ident.make "closureAddTarget" 1 |> Js.IR.Ident.withKind ValueKind.Int
+    let altTarget = Js.IR.Ident.make "closureAltTarget" 1 |> Js.IR.Ident.withKind ValueKind.Int
+    let env1 = Js.IR.Ident.make "env1" 1 |> Js.IR.Ident.withKind ValueKind.Ref
+    let arg1 = Js.IR.Ident.make "arg1" 1 |> Js.IR.Ident.withKind ValueKind.Int
+    let capRead1 = Js.IR.Ident.make "capTuple1" 1 |> Js.IR.Ident.withKind ValueKind.Ref
+    let field1 = Js.IR.Ident.make "field1" 1 |> Js.IR.Ident.withKind ValueKind.Int
+    let sum1 = Js.IR.Ident.make "sum1" 1 |> Js.IR.Ident.withKind ValueKind.Int
+
+    let env2 = Js.IR.Ident.make "env2" 1 |> Js.IR.Ident.withKind ValueKind.Ref
+    let arg2 = Js.IR.Ident.make "arg2" 1 |> Js.IR.Ident.withKind ValueKind.Int
+    let capRead2 = Js.IR.Ident.make "capTuple2" 1 |> Js.IR.Ident.withKind ValueKind.Ref
+    let field2 = Js.IR.Ident.make "field2" 1 |> Js.IR.Ident.withKind ValueKind.Int
+    let sum2 = Js.IR.Ident.make "sum2" 1 |> Js.IR.Ident.withKind ValueKind.Int
+
+    let tuple = Js.IR.Ident.make "tupleObj" 1 |> Js.IR.Ident.withKind ValueKind.Ref
+    let clos = Js.IR.Ident.make "closVar" 1 |> Js.IR.Ident.withKind ValueKind.Ref
+    let closAlias = Js.IR.Ident.make "closAlias" 1 |> Js.IR.Ident.withKind ValueKind.Ref
+    let cond = Js.IR.Ident.make "branchCond" 1 |> Js.IR.Ident.withKind ValueKind.Int
+    let res = Js.IR.Ident.make "callRes" 1
+    let allocReg = Js.IR.Ident.make "allocPtr" 1 |> Js.IR.Ident.withKind ValueKind.RawAddr
+    let ctxReg = Js.IR.Ident.make "ctxPtr" 1 |> Js.IR.Ident.withKind ValueKind.RawAddr
+    let endReg = Js.IR.Ident.make "allocEndPtr" 1 |> Js.IR.Ident.withKind ValueKind.RawAddr
+    let dummyArr = Js.IR.Ident.make "gcArr" 1 |> Js.IR.Ident.withKind ValueKind.Ref
+
+    let forceGcExpr tail =
+        L.LLetPrim(allocReg, L.LSemanticBuiltin(HL.semanticBuiltinRef RuntimeSemantics "AllocPtr"), [],
+            L.LLetPrim(ctxReg, L.LSemanticBuiltin(HL.semanticBuiltinRef RuntimeSemantics "CtxPtr"), [],
+                L.LLetPrim(endReg, L.LOp(IAdd W64), [L.LVar ctxReg; L.LConst Js.Runtime.Context.ContextOffsets.AllocEnd],
+                    L.LStore(W64, L.LVar endReg, L.LVar allocReg,
+                        L.LLetJsNewArray(dummyArr, [L.LConst 9L], tail)))))
+
+    let branchFn = Js.IR.Ident.make "closureBranchDispatch" 1 |> Js.IR.Ident.withKind ValueKind.Int
+    let branchCond = Js.IR.Ident.make "branchCond" 1 |> Js.IR.Ident.withKind ValueKind.Int
+    let branchArg = Js.IR.Ident.make "branchArg" 1 |> Js.IR.Ident.withKind ValueKind.Int
+    let branchTuple = Js.IR.Ident.make "branchTuple" 1 |> Js.IR.Ident.withKind ValueKind.Ref
+    let branchClos = Js.IR.Ident.make "branchClos" 1 |> Js.IR.Ident.withKind ValueKind.Ref
+    let branchClosAlias = Js.IR.Ident.make "branchClosAlias" 1 |> Js.IR.Ident.withKind ValueKind.Ref
+    let thnClos = Js.IR.Ident.make "thnClos" 1 |> Js.IR.Ident.withKind ValueKind.Ref
+    let thnClosAlias = Js.IR.Ident.make "thnClosAlias" 1 |> Js.IR.Ident.withKind ValueKind.Ref
+    let branchRes = Js.IR.Ident.make "branchRes" 1
+    let mainRes = Js.IR.Ident.make "mainRes" 1 |> Js.IR.Ident.withKind ValueKind.Int
+
+    let linear : L.LProgram =
+        { Functions =
+            [ { Name = addTarget
+                Params = [env1; arg1]
+                Conv = { HasThis = false; HasEnv = true }
+                Body =
+                    L.LLetEnvGet(capRead1, env1, 0,
+                        L.LLetPrim(field1, lFSharpBuiltin "fsharp_private_immutable_field_get_raw", [L.LVar capRead1; L.LConst 0L],
+                            L.LLetPrim(sum1, L.LOp(IAdd W64), [L.LVar field1; L.LVar arg1],
+                                L.LHalt(L.LVar sum1)))) }
+              { Name = altTarget
+                Params = [env2; arg2]
+                Conv = { HasThis = false; HasEnv = true }
+                Body =
+                    L.LLetEnvGet(capRead2, env2, 0,
+                        L.LLetPrim(field2, lFSharpBuiltin "fsharp_private_immutable_field_get_raw", [L.LVar capRead2; L.LConst 1L],
+                            L.LLetPrim(sum2, L.LOp(IAdd W64), [L.LVar field2; L.LVar arg2],
+                                L.LHalt(L.LVar sum2)))) }
+              { Name = branchFn
+                Params = [branchCond; branchTuple; branchArg]
+                Conv = { HasThis = false; HasEnv = false }
+                Body =
+                    L.LLetMakeClosure(branchClos, addTarget, [L.LVar branchTuple],
+                        L.LLetVal(branchClosAlias, L.LVar branchClos,
+                            L.LIfRawBool(
+                                L.LVar branchCond,
+                                L.LLetMakeClosure(thnClos, altTarget, [L.LVar branchTuple],
+                                    L.LLetVal(thnClosAlias, L.LVar thnClos,
+                                        L.LInternalClosureCall(branchRes, L.LVar thnClosAlias, [L.LVar branchArg], L.LHalt(L.LVar branchRes)))),
+                                L.LInternalClosureCall(branchRes, L.LVar branchClosAlias, [L.LVar branchArg], L.LHalt(L.LVar branchRes))))) } ]
+          Main =
+            L.LLetPrim(tuple, lFSharpBuiltin "fsharp_tuple_new:gc=0", [L.LConst 35L; L.LConst 100L],
+                L.LLetMakeClosure(clos, addTarget, [L.LVar tuple],
+                    L.LLetVal(closAlias, L.LVar clos,
+                        forceGcExpr(
+                            L.LInternalClosureCall(res, L.LVar closAlias, [L.LConst 7L],
+                                L.LCall(mainRes, branchFn, [L.LConst 0L; L.LVar tuple; L.LVar res],
+                                    L.LHalt(L.LVar mainRes))))))) }
+
+    let lowNoInline =
+        withEnv "JS_LOWIR_OPT_CSE" "1" (fun () ->
+            withEnv "JS_LOWIR_INLINE_DIRECT" "0" (fun () ->
+                Lower.lowerProgramWithOptimizationContract contract linear true false))
+    let branchLowFn = lowNoInline.Functions |> List.tryFind (fun f -> f.Name = Js.IR.Ident.toLabel branchFn)
+    let loweredShapeOk =
+        countCall (Js.IR.Ident.toLabel addTarget) lowNoInline.Main = 1
+        && countCallIndirect lowNoInline.Main = 0
+        && (match branchLowFn with
+            | Some bf ->
+                countCall (Js.IR.Ident.toLabel addTarget) bf.Body = 1
+                && countCall (Js.IR.Ident.toLabel altTarget) bf.Body = 1
+                && countCallIndirect bf.Body = 0
+            | None -> false)
+
+    let lowOptimized =
+        withEnv "JS_LOWIR_OPT_CSE" "1" (fun () ->
+            withEnv "JS_LOWIR_INLINE_DIRECT" "1" (fun () ->
+                Lower.lowerProgramWithOptimizationContract contract linear true false))
+    let code, _ = Js.Compile.Compile.compileLowProgramForTesting jit lowOptimized
+    let beforeGc = Js.Runtime.Builtins.gcMinorCount()
+    let result = Js.Compile.Compile.runWithHeapNamed "linear-closure-devirt-gc" code
+    let afterGc = Js.Runtime.Builtins.gcMinorCount()
+    expect
+        "LInternalClosureCall with known LLetMakeClosure lowers directly to Low.Call without branch leaks and survives GC"
+        (loweredShapeOk && result = 77L && afterGc > beforeGc)
+
+let private testLowIRClosureCallIndirectDevirtualizesInlinesAndForwardsCapturesUnderGcVerify () =
+    let tupleRec = heapRecord "fsharp_tuple_new:gc=0"
+    let inlinedClosure : FunDef =
+        { Name = "inlinedClosure"
+          Params = [r 0; ri 1]
+          ThisParam = false
+          EnvParam = true
+          DirectCallAbi = true
+          Body =
+            LetHeapLoad(r 2, W32, Vreg (r 0), Lower.ClosureLayout.captureOffset 0,
+                LetPrim(ri 3, LowBuiltin "fsharp_private_immutable_field_get_raw", [Vreg (r 2); Lit 0L],
+                    LetPrim(ri 4, LowOp(IAdd W64), [Vreg (ri 3); Vreg (ri 1)],
+                        Return(Vreg (ri 4))))) }
+    let nonInlinedTarget : FunDef =
+        { Name = "nonInlinedClosureTarget"
+          Params = [r 0; ri 1]
+          ThisParam = false
+          EnvParam = true
+          DirectCallAbi = true
+          Body = Return(Vreg (ri 1)) }
+    let inlinedClosureRec : HeapRecord =
+        { Ctor = "inlinedClosure"
+          Kind = Js.IR.BuiltinMetadata.ClosureSlots 3L
+          RootMask = None }
+    let nonInlinedClosureRec : HeapRecord =
+        { Ctor = "nonInlinedClosureTarget"
+          Kind = Js.IR.BuiltinMetadata.ClosureSlots 5L
+          RootMask = None }
+    let forceGc tail =
+        LetAllocPtr(ra 90,
+            LetPrim(ra 91, LowBuiltin "CtxPtr", [],
+                LetPtrAdd(ra 92, Vreg (ra 91), Lit Js.Runtime.Context.ContextOffsets.AllocEnd,
+                    Store(W64, Vreg (ra 92), Vreg (ra 90),
+                        LetJsNewArray(r 93, [Lit 9L], tail)))))
+    let mainExpr =
+        LetHeapRecord(r 10, tupleRec, [Lit 30L; Lit 40L],
+            forceGc (
+                LetHeapRecord(r 11, inlinedClosureRec, [Lit 3L; Lit 3L; Lit 3L; Vreg (r 10)],
+                    LetHeapRecord(r 14, nonInlinedClosureRec, [Lit 3L; Lit 3L; Lit 3L],
+                        LetAtom(r 12, Vreg (r 11),
+                            forceGc (
+                                LetHeapLoad(ri 20, W32, Vreg (r 12), Lower.ClosureLayout.FuncIdxOffset,
+                                    LetPrim(ri 21, LowOp(IAnd W64), [Vreg (ri 20); Lit ~~~7L],
+                                        LetPrim(ra 22, LowOp(IAdd W64), [Lit 0L; Vreg (ri 21)],
+                                            LetLoad(ra 23, W64, Vreg (ra 22),
+                                                CallIndirect(ri 24, Vreg (ra 23), [Vreg (r 12); Lit 12L],
+                                                    Return(Vreg (ri 24)))))))))))))
+    let program : Program =
+        { Functions = [inlinedClosure; nonInlinedTarget]
+          Main = mainExpr }
+    let contract = wholeProgramContract Set.empty Set.empty
+    let optimized, _ =
+        withEnv "JS_LOWIR_OPT_CSE" "1" (fun () ->
+            withEnv "JS_CPS_WHOLE_PROGRAM" "1" (fun () ->
+                withEnv "JS_LOWIR_INLINE_DIRECT" "1" (fun () ->
+                    optimizeProgramWithContractAndStats contract program)))
+    let keptNames = optimized.Functions |> List.map (fun f -> f.Name) |> Set.ofList
+    let kindErrors =
+        verifyKinds "main" [] optimized.Main
+        @ (optimized.Functions |> List.collect (fun f -> verifyKinds f.Name f.Params f.Body))
+    let shapeOk =
+        countCallIndirect optimized.Main = 0
+        && countHeapLoad optimized.Main = 0
+        && countCall "inlinedClosure" optimized.Main = 0
+        && keptNames = Set.ofList ["inlinedClosure"; "nonInlinedClosureTarget"]
+        && List.isEmpty kindErrors
+
+    // Verify incompatible-kind capture loads are NOT forwarded (must preserve zero verifyKinds errors).
+    let mismatchProg : Program =
+        { Functions = []
+          Main =
+            LetHeapRecord(r 1, inlinedClosureRec, [Lit 3L; Lit 3L; Lit 3L; Vreg (ri 0)],
+                LetHeapLoad(r 2, W32, Vreg (r 1), Lower.ClosureLayout.captureOffset 0,
+                    Return(Vreg (r 2)))) }
+    let mismatchOpt, _ =
+        withEnv "JS_LOWIR_OPT_CSE" "1" (fun () ->
+            optimizeProgramWithContractAndStats contract mismatchProg)
+    let mismatchSafe =
+        countHeapLoad mismatchOpt.Main = 1
+        && List.isEmpty (verifyKinds "mismatch" [ri 0] mismatchOpt.Main)
+
+    let code, _ = Js.Compile.Compile.compileLowProgramForTesting (Js.Program.ensureJitInitialized()) optimized
+    let beforeGc = Js.Runtime.Builtins.gcMinorCount()
+    let result = Js.Compile.Compile.runWithHeapNamed "lowir-closure-devirt-gc" code
+    let afterGc = Js.Runtime.Builtins.gcMinorCount()
+    expect
+        "LowIR devirtualizes ClosureSlots CallIndirect, inlines EnvParam callee, forwards captures, and preserves non-inlined targets under GC"
+        (shapeOk && mismatchSafe && result = 42L && afterGc > beforeGc)
+
 let runAll () =
     printfn ""
     printfn "=========================================="
@@ -2335,5 +2626,7 @@ let runAll () =
       testPinnedFunctionIsNotInlinedOrRemoved
       testPinnedRuntimeNameIsNotInlinedOrRemoved
       testDirectCallInlinesSixParamsAndWidenedNodeBudget
-      testDirectCallInlinesLetHeapRecordAndPreservesPinnedAndAddressTakenUnderGcVerify ]
+      testDirectCallInlinesLetHeapRecordAndPreservesPinnedAndAddressTakenUnderGcVerify
+      testInternalClosureCallDevirtualizesToDirectCallUnderGcVerify
+      testLowIRClosureCallIndirectDevirtualizesInlinesAndForwardsCapturesUnderGcVerify ]
     |> List.sumBy (fun test -> test ())
