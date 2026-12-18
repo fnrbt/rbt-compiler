@@ -1992,7 +1992,7 @@ and private finishPostfix state expr =
     // No line terminator between the operand and a postfix `++` / `--` (a restricted
     // production): `x <newline> ++y` is `x; ++y`.
     match peek state with
-    | TPlusPlus | TMinusMinus when (currentTokenInfo state).Line > state.Tokens.[state.Pos - 1].Line -> expr
+    | TPlusPlus | TMinusMinus when lineBreakAfterKeyword state -> expr
     | TPlusPlus -> update PostInc
     | TMinusMinus -> update PostDec
     | _ -> expr
@@ -2895,12 +2895,12 @@ and private parseStmtInner state : Parse<Stmt option> =
     | TClass -> parseClassDecl state
     | TBreak ->
         advance state |> ignore
-        let label = match peek state with TIdent n -> advance state |> ignore; Some n | _ -> None
+        let label = tryLabelAfterKeyword state
         matchTok state TSemi |> ignore
         Completed(emitStmt state (fun () -> SBreak label))
     | TContinue ->
         advance state |> ignore
-        let label = match peek state with TIdent n -> advance state |> ignore; Some n | _ -> None
+        let label = tryLabelAfterKeyword state
         matchTok state TSemi |> ignore
         Completed(emitStmt state (fun () -> SContinue label))
     | TSemi -> advance state |> ignore; Completed(emitStmt state (fun () -> SEmpty))
@@ -3656,6 +3656,13 @@ and private lineBreakAfterKeyword state =
     prev.Line <> next.Line ||
         (state.OriginalInput.Length > 0 && next.Offset > prev.EndOffset &&
          state.OriginalInput.AsSpan(prev.EndOffset,next.Offset-prev.EndOffset).IndexOfAny('\r','\u2028','\u2029') >= 0)
+
+and private tryLabelAfterKeyword state =
+    if not (lineBreakAfterKeyword state) then
+        match peek state with
+        | TIdent n when not (n.Length > 0 && n.[0] = '\\') -> advance state |> ignore; Some n
+        | _ -> None
+    else None
 
 and private parseReturn state = parseTask {
     expect state TReturn

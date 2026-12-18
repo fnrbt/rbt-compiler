@@ -85,14 +85,37 @@ let symbolGlobalsQuotation : Expr<JsHeap.Value> =
                         JsHeap.toString rawDescription
                 createSymbolWithDescription description
 
+        and isSymbolValue (value: JsHeap.Value) =
+            JsHeap.kind value = JsHeap.ValueKind.other && JsHeap.isRegex value <> JsHeap.bool true
+
+        and thisSymbolValue (thisArg: JsHeap.Value) =
+            if isSymbolValue thisArg then
+                thisArg
+            else
+                let stored =
+                    if JsHeap.kind thisArg = JsHeap.ValueKind.object then
+                        JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.primitiveValue
+                    else
+                        JsHeap.undefined()
+                if isSymbolValue stored then
+                    stored
+                else
+                    let error =
+                        JsHeap.newObjectWithPrototype
+                            (JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype)
+                    JsHeap.defineOwnData error (JsHeap.nameLiteral "message")
+                        (JsHeap.stringLiteral "Symbol.prototype method requires that 'this' be a Symbol") |> ignore
+                    JsHeap.throwValue error
+
         and symbolToString (thisArg: JsHeap.Value) =
+            let sym = thisSymbolValue thisArg
             // The description is an own data property of the symbol; a symbol without one
             // must not read the `description` accessor of Symbol.prototype here.
-            let wellKnown = wellKnownDescription thisArg
+            let wellKnown = wellKnownDescription sym
             let description =
                 if not (isUndefined wellKnown) then wellKnown
                 else
-                    let descriptor = JsHeap.getOwnPropertyDescriptor thisArg (JsHeap.stringLiteral "description")
+                    let descriptor = JsHeap.getOwnPropertyDescriptor sym (JsHeap.stringLiteral "description")
                     if usable descriptor then JsHeap.get descriptor (JsHeap.nameLiteral "value") else JsHeap.undefined()
             if isUndefined description then
                 JsHeap.stringLiteral "Symbol()"
@@ -102,7 +125,7 @@ let symbolGlobalsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.stringLiteral ")")
 
         and symbolValueOf (thisArg: JsHeap.Value) =
-            thisArg
+            thisSymbolValue thisArg
 
         /// The TypeError thrower hand-written builtins call (through its context slot):
         /// ToString / ToNumber of a symbol, and - by the reason passed as `this` - 1: a

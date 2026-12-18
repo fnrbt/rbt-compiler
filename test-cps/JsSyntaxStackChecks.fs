@@ -270,6 +270,155 @@ let private preludeMemberOrder depth =
         | _ -> failwith "rewrote a non-builtin call"
     | _ -> failwith "wrong computed member or spread shape"
 
+// Batch 71 Track 2
+let private asiRestrictedProductions (_depth: int) =
+    let parse stmts = Js.Lang.Parser.parse stmts
+    let assertThrows label source =
+        let threw =
+            try
+                parse source |> ignore
+                false
+            with _ -> true
+        if not threw then failwithf "%s: expected parse error for %s" label source
+
+    // continue / break ASI across newlines, line comments, block comments with newlines, and '}'
+    match parse "outer: for (;;) { continue\ninner; }" with
+    | [A.SLabel("outer", A.SFor(_, _, _, A.SBlock [A.SContinue None; A.SExpr(A.EVar "inner")]))] -> ()
+    | ast -> failwithf "continue + newline parsed label: %A" ast
+
+    match parse "outer: for (;;) { continue // comment\ninner; }" with
+    | [A.SLabel("outer", A.SFor(_, _, _, A.SBlock [A.SContinue None; A.SExpr(A.EVar "inner")]))] -> ()
+    | ast -> failwithf "continue + line comment parsed label: %A" ast
+
+    match parse "outer: for (;;) { continue /* line1\nline2 */ inner; }" with
+    | [A.SLabel("outer", A.SFor(_, _, _, A.SBlock [A.SContinue None; A.SExpr(A.EVar "inner")]))] -> ()
+    | ast -> failwithf "continue + multiline block comment parsed label: %A" ast
+
+    match parse "outer: for (;;) { continue /*\r*/ inner; continue /*\u2028*/ inner; continue /*\u2029*/ inner; }" with
+    | [A.SLabel("outer", A.SFor(_, _, _, A.SBlock [A.SContinue None; A.SExpr(A.EVar "inner"); A.SContinue None; A.SExpr(A.EVar "inner"); A.SContinue None; A.SExpr(A.EVar "inner")]))] -> ()
+    | ast -> failwithf "continue + CR/LS/PS comment parsed label: %A" ast
+
+    match parse "outer: for (;;) { continue /* same line */ outer; }" with
+    | [A.SLabel("outer", A.SFor(_, _, _, A.SBlock [A.SContinue(Some "outer")]))] -> ()
+    | ast -> failwithf "continue + same-line comment lost label: %A" ast
+
+    match parse "for (;;) { continue }" with
+    | [A.SFor(_, _, _, A.SBlock [A.SContinue None])] -> ()
+    | ast -> failwithf "continue before } failed: %A" ast
+
+    // break ASI including lunr.js pattern (`break\n commonPrefix++`)
+    match parse "for (var i = 0; i < 3; i++) { if (a[i] !== b[i]) break\n    commonPrefix++ }" with
+    | [A.SFor(_, _, _, A.SBlock [A.SIf(_, A.SBreak None, None); A.SExpr(A.EUnary(A.PostInc, A.EVar "commonPrefix"))])] -> ()
+    | ast -> failwithf "break + newline + post-inc failed: %A" ast
+
+    match parse "outer: while (1) { break // c\nouter; break /*\n*/ outer; break /* ok */ outer; break }" with
+    | [A.SLabel("outer", A.SWhile(_, A.SBlock [A.SBreak None; A.SExpr(A.EVar "outer"); A.SBreak None; A.SExpr(A.EVar "outer"); A.SBreak(Some "outer"); A.SBreak None]))] -> ()
+    | ast -> failwithf "break ASI variants failed: %A" ast
+
+    // return & throw ASI
+    match parse "function f() { return\n1; return // c\n2; return /*\n*/ 3; return /* ok */ 4; return }" with
+    | [A.SFunction("f", [], _ :: _ :: [A.SReturn None; A.SExpr(A.ENumber 1.); A.SReturn None; A.SExpr(A.ENumber 2.); A.SReturn None; A.SExpr(A.ENumber 3.); A.SReturn(Some(A.ENumber 4.)); A.SReturn None])] -> ()
+    | ast -> failwithf "return ASI variants failed: %A" ast
+
+    match parse "function g() { throw /* same line */ 9; }" with
+    | [A.SFunction("g", [], _ :: _ :: [A.SThrow(A.ENumber 9.)])] -> ()
+    | ast -> failwithf "throw same-line comment failed: %A" ast
+
+    assertThrows "throw newline" "throw\n1;"
+    assertThrows "throw line comment" "throw // c\n1;"
+    assertThrows "throw multiline block comment" "throw /*\n*/ 1;"
+    assertThrows "throw CR comment" "throw /*\r*/ 1;"
+    assertThrows "throw closing brace" "function h() { throw }"
+
+let private regexClassOctalAndSymbolWrapper (_depth: int) =
+    let jit = Js.Program.ensureJitInitialized()
+    let source = String.concat "\n" [
+        "(function () {"
+        "try {"
+        "function assertEq(label, got, want) {"
+        "  if (got !== want) throw new Error(label + ': got ' + String(got) + ', want ' + String(want));"
+        "}"
+        "function assertThrowsTypeError(label, fn) {"
+        "  var ok = false;"
+        "  try { fn(); } catch (e) { ok = e instanceof TypeError; }"
+        "  if (!ok) throw new Error(label + ': expected TypeError');"
+        "}"
+        "// 1. ASI runtime behavior for continue/break/return"
+        "var hits = 0, outer = 0;"
+        "outer: for (var i = 0; i < 3; i++) {"
+        "  for (var j = 0; j < 2; j++) {"
+        "    if (j === 0) continue"
+        "      outer = 99;"
+        "    hits++;"
+        "  }"
+        "}"
+        "assertEq('continue ASI hits', hits, 3);"
+        "assertEq('continue ASI outer', outer, 99);"
+        "var commonPrefix = 0;"
+        "for (var k = 0; k < 5; k++) {"
+        "  if (k === 2) break"
+        "    commonPrefix++"
+        "}"
+        "assertEq('break ASI commonPrefix', commonPrefix, 2);"
+        "function retAsi() {"
+        "  return"
+        "    42;"
+        "}"
+        "assertEq('return ASI', retAsi(), undefined);"
+        "// 2. RegExp character-class octal escapes (Annex B)"
+        "var wsRe = /[\\11\\12\\14\\15\\40]+/;"
+        "assertEq('noaa once id', wsRe.test('drupal-once-12450'), false);"
+        "assertEq('noaa tab', wsRe.test('\\t'), true);"
+        "assertEq('noaa nl', wsRe.test('\\n'), true);"
+        "assertEq('noaa ff', wsRe.test('\\f'), true);"
+        "assertEq('noaa cr', wsRe.test('\\r'), true);"
+        "assertEq('noaa sp', wsRe.test(' '), true);"
+        "assertEq('noaa digit 1', wsRe.test('1'), false);"
+        "assertEq('noaa digit 4', wsRe.test('4'), false);"
+        "assertEq('octal 0 matches nul', /[\\0]/.test('\\u0000'), true);"
+        "assertEq('octal 0 not 0', /[\\0]/.test('0'), false);"
+        "assertEq('octal 377 matches 255', /[\\377]/.test('\\u00ff'), true);"
+        "assertEq('octal 377 not 3', /[\\377]/.test('3'), false);"
+        "assertEq('octal 400 -> space or 0 (space)', /[\\400]/.test(' '), true);"
+        "assertEq('octal 400 -> space or 0 (0)', /[\\400]/.test('0'), true);"
+        "assertEq('octal 400 not U+0100', /[\\400]/.test('\\u0100'), false);"
+        "assertEq('octal 18 -> U+0001 or 8 (U+0001)', /[\\18]/.test('\\u0001'), true);"
+        "assertEq('octal 18 -> U+0001 or 8 (8)', /[\\18]/.test('8'), true);"
+        "assertEq('octal 18 not 1', /[\\18]/.test('1'), false);"
+        "assertEq('octal range 0-377', /[\\0-\\377]/.test('\\u00ff') && /[\\0-\\377]/.test('\\u0000') && !/[\\0-\\377]/.test('\\u0100'), true);"
+        "assertEq('unicode /u \\0', /[\\0]/u.test('\\u0000'), true);"
+        "assertEq('ctrl \\cA in class', /[\\cA]/.test('\\u0001') && !/[\\cA]/.test('A'), true);"
+        "// 3. Symbol toString / description / valueOf on wrappers and receivers"
+        "assertEq('Object(Symbol(w)).toString()', Object(Symbol('w')).toString(), 'Symbol(w)');"
+        "assertEq('Object(Symbol(w)).description', Object(Symbol('w')).description, 'w');"
+        "var symW = Symbol('w');"
+        "assertEq('Object(symW).valueOf() === symW', Object(symW).valueOf() === symW, true);"
+        "assertEq('Object(Symbol()).toString()', Object(Symbol()).toString(), 'Symbol()');"
+        "assertEq('Object(Symbol()).description', Object(Symbol()).description, undefined);"
+        "assertEq('Object(Symbol.iterator).toString()', Object(Symbol.iterator).toString(), 'Symbol(Symbol.iterator)');"
+        "assertEq('Object(Symbol.iterator).description', Object(Symbol.iterator).description, 'Symbol.iterator');"
+        "assertEq('Symbol.species.toString()', Symbol.species.toString(), 'Symbol(Symbol.species)');"
+        "assertEq('Object.prototype.toString.call(Symbol())', Object.prototype.toString.call(Symbol()), '[object Symbol]');"
+        "assertThrowsTypeError('Symbol.prototype.toString on {}', function () { Symbol.prototype.toString.call({}); });"
+        "assertThrowsTypeError('Symbol.prototype.valueOf on {}', function () { Symbol.prototype.valueOf.call({}); });"
+        "var descGet = Object.getOwnPropertyDescriptor(Symbol.prototype, 'description').get;"
+        "assertThrowsTypeError('Symbol.prototype.description on {}', function () { descGet.call({}); });"
+        "return 777;"
+        "} catch (e) { console.log('JS ERR:', e && e.message ? e.message : String(e)); return -1; }"
+        "})()"
+    ]
+    try
+        let entry = Js.Compile.Compile.compilePageScript jit source
+        let actual = Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint "stack-js-b71-t2" entry
+        let expected = uint32 (Js.Value.Tagged.mkSmi 777)
+        if uint32 actual <> expected then
+            failwithf "regexClassOctalAndSymbolWrapper: expected 777 (0x%08X), got 0x%016X" expected actual
+        let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+        if verifySlot <> 0L || verifyVal <> 0L then
+            failwithf "regexClassOctalAndSymbolWrapper: gc verify failed slot=%d val=%d" verifySlot verifyVal
+    finally
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-ast-arithmetic", arithmetic
       "js-ast-sequence", sequences
@@ -278,4 +427,6 @@ let cases : (string * (int -> unit)) list =
       "js-ast-generator-handlers", generatorHandlers
       "js-ast-prelude-member-order", preludeMemberOrder
       "js-modules-file", fileModules
-      "js-modules-url", urlModules ]
+      "js-modules-url", urlModules
+      "js-asi-restricted-productions", asiRestrictedProductions
+      "js-regex-class-octal-and-symbol-wrapper", regexClassOctalAndSymbolWrapper ]
