@@ -198,6 +198,14 @@ let private hlInlineMaxNodes () =
     | true, n when n > 0 -> n
     | _ -> 32
 
+let private hlInlineSingleUseMaxNodes multiMaxNodes =
+    match Int32.TryParse(Environment.GetEnvironmentVariable("JS_HL_INLINE_SINGLE_USE_MAX_NODES")) with
+    | true, n when n > 0 -> n
+    | _ ->
+        match Int32.TryParse(Environment.GetEnvironmentVariable("JS_HL_INLINE_MAX_NODES")) with
+        | true, n when n > 0 -> n
+        | _ -> max multiMaxNodes 128
+
 let private removeMany (names: Ident.Ident list) (subst: Map<Ident.Ident, 'T>) =
     names |> List.fold (fun acc name -> Map.remove name acc) subst
 
@@ -401,6 +409,15 @@ let private substitute (subst: Map<Ident.Ident, HL.Expr>) expr =
         | _ -> node
     rewrite false Map.isEmpty children finish subst expr
 
+let mutable private inlineArgCounter = 0
+
+let private inlineArgTemp (param: Ident.Ident) =
+    let n = Threading.Interlocked.Increment(&inlineArgCounter)
+    let id = Ident.src (sprintf "__inline_arg_%s_%d" (Ident.name param) n)
+    match Ident.kind param with
+    | ValueSome k -> Ident.withKind k id
+    | ValueNone -> id
+
 let private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.Expr>) expr =
     let finish original node =
         match original, node with
@@ -408,16 +425,143 @@ let private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.Expr
         | HL.PlainClosureCall(HL.Var name, _), HL.PlainClosureCall(_, args)
         | HL.WasmCall(HL.Var name, _), HL.WasmCall(_, args) ->
             match Map.tryFind name candidates with
-            | Some(ps, body) when ps.Length = args.Length && List.forall isSimpleInlineArg args ->
-                let argFree = List.fold (fun acc arg -> Set.union acc (freeVars arg)) Set.empty args
-                if Set.isEmpty (Set.intersect argFree (boundVars body)) then
-                    substitute (List.zip ps args |> Map.ofList) body
-                else node
+            | Some(ps, body) when ps.Length = args.Length ->
+                let mutable lastNonSimple = -1
+                let mutable idx = 0
+                for arg in args do
+                    if not (isSimpleInlineArg arg) then lastNonSimple <- idx
+                    idx <- idx + 1
+                let bodyBound = boundVars body
+                let bodyWrites = modifiedVars body
+                if lastNonSimple < 0 then
+                    let argFree = List.fold (fun acc arg -> Set.union acc (freeVars arg)) Set.empty args
+                    if Set.isEmpty (Set.intersect argFree bodyBound) then
+                        let bindings = ResizeArray<Ident.Ident * HL.Expr>()
+                        let subst =
+                            List.map2 (fun p arg ->
+                                match arg with
+                                | HL.Var v when Set.contains v bodyWrites ->
+                                    let tmp = inlineArgTemp p
+                                    bindings.Add(tmp, arg)
+                                    p, HL.Var tmp
+                                | _ -> p, arg) ps args
+                            |> Map.ofList
+                        let inlined = substitute subst body
+                        Seq.foldBack (fun (tmp, value) acc -> HL.Let([tmp], value, acc)) bindings inlined
+                    else node
+                else
+                    // Bind non-trivial arguments (and any variable evaluated before one,
+                    // or colliding with body binders/writes) in exact left-to-right order.
+                    let bindings = ResizeArray<Ident.Ident * HL.Expr>()
+                    let subst =
+                        List.mapi2 (fun i p arg ->
+                            match arg with
+                            | HL.Lit _ -> p, arg
+                            | HL.Var v when i > lastNonSimple && not (Set.contains v bodyBound) && not (Set.contains v bodyWrites) ->
+                                p, arg
+                            | _ ->
+                                let tmp = inlineArgTemp p
+                                bindings.Add(tmp, arg)
+                                p, HL.Var tmp) ps args
+                        |> Map.ofList
+                    let inlined = substitute subst body
+                    Seq.foldBack (fun (tmp, value) acc -> HL.Let([tmp], value, acc)) bindings inlined
             | _ -> node
         | _, HL.Loop b ->
             match compactShortCircuitAndLoopBody b with Some body -> HL.Loop body | None -> node
         | _ -> node
     postorder false finish expr
+
+type private UseScanFrame =
+    | ScanExpr of HL.Expr
+    | PushShadow of Ident.Ident list
+    | PopShadow of Ident.Ident list
+
+let private countLetRecDirectUses (bindings: (Ident.Ident * HL.Params * Ident.Ident option * HL.Expr) list) (body: HL.Expr) =
+    let arityMap = Collections.Generic.Dictionary<Ident.Ident, int>()
+    for name, ps, rest, _ in bindings do
+        arityMap.[name] <- if rest.IsNone then (HL.Params.all ps).Length else -1
+    let callCounts = Collections.Generic.Dictionary<Ident.Ident, int>()
+    let escaped = Collections.Generic.HashSet<Ident.Ident>()
+    let shadows = Collections.Generic.Dictionary<Ident.Ident, int>()
+    let isShadowed v =
+        match shadows.TryGetValue v with
+        | true, count -> count > 0
+        | false, _ -> false
+    let pushShadow names =
+        for v in names do
+            if arityMap.ContainsKey v then
+                let prev = match shadows.TryGetValue v with true, c -> c | false, _ -> 0
+                shadows.[v] <- prev + 1
+    let popShadow names =
+        for v in names do
+            if arityMap.ContainsKey v then
+                let prev = shadows.[v]
+                if prev <= 1 then shadows.Remove v |> ignore else shadows.[v] <- prev - 1
+    let paramList (ps: HL.Params) (rest: Ident.Ident option) =
+        match rest with
+        | Some r -> r :: HL.Params.all ps
+        | None -> HL.Params.all ps
+    let work = Collections.Generic.Stack<UseScanFrame>()
+    let scanRoot root =
+        work.Push(ScanExpr root)
+        while work.Count <> 0 do
+            match work.Pop() with
+            | PushShadow names -> pushShadow names
+            | PopShadow names -> popShadow names
+            | ScanExpr expr ->
+                match expr with
+                | HL.RuntimeCall(HL.Var name, args)
+                | HL.PlainClosureCall(HL.Var name, args)
+                | HL.WasmCall(HL.Var name, args) when arityMap.ContainsKey name && not (isShadowed name) ->
+                    let expected = arityMap.[name]
+                    if expected >= 0 && args.Length = expected then
+                        let prev = match callCounts.TryGetValue name with true, c -> c | false, _ -> 0
+                        callCounts.[name] <- prev + 1
+                    else
+                        escaped.Add name |> ignore
+                    for arg in List.rev args do work.Push(ScanExpr arg)
+                | HL.Var v when arityMap.ContainsKey v && not (isShadowed v) ->
+                    escaped.Add v |> ignore
+                | HL.Set(v, value) ->
+                    if arityMap.ContainsKey v && not (isShadowed v) then escaped.Add v |> ignore
+                    work.Push(ScanExpr value)
+                | HL.Let(ns, value, letBody) ->
+                    work.Push(PopShadow ns)
+                    work.Push(ScanExpr letBody)
+                    work.Push(PushShadow ns)
+                    work.Push(ScanExpr value)
+                | HL.Lambda(ps, rest, lambdaBody) ->
+                    let bound = paramList ps rest
+                    work.Push(PopShadow bound)
+                    work.Push(ScanExpr lambdaBody)
+                    work.Push(PushShadow bound)
+                | HL.LetRec(defs, recBody) ->
+                    let recNames = defs |> List.map (fun (n, _, _, _) -> n)
+                    work.Push(PopShadow recNames)
+                    work.Push(ScanExpr recBody)
+                    for _, ps, rest, defBody in List.rev defs do
+                        let pbound = paramList ps rest
+                        work.Push(PopShadow pbound)
+                        work.Push(ScanExpr defBody)
+                        work.Push(PushShadow pbound)
+                    work.Push(PushShadow recNames)
+                | HL.Try(tryBody, catches, catchAll) ->
+                    Option.iter (fun h -> work.Push(ScanExpr h)) catchAll
+                    for _, ns, handler in List.rev catches do
+                        work.Push(PopShadow ns)
+                        work.Push(ScanExpr handler)
+                        work.Push(PushShadow ns)
+                    work.Push(ScanExpr tryBody)
+                | e ->
+                    HL.pushChildrenReverse (fun c -> work.Push(ScanExpr c)) e
+    scanRoot body
+    for _, ps, rest, fnBody in bindings do
+        let pbound = paramList ps rest
+        pushShadow pbound
+        scanRoot fnBody
+        popShadow pbound
+    callCounts, escaped
 
 let private pruneUnreferencedLetRec bindings body =
     let names = bindings |> List.map (fun (name, _, _, _) -> name) |> Set.ofList
@@ -537,23 +681,33 @@ let private simplify _ expr =
                 result
             else
                 f()
+        let liveBindings =
+            timed "prune-before" (fun () -> pruneUnreferencedLetRec bindings body)
         let maxNodes = hlInlineMaxNodes()
+        let singleUseMaxNodes = hlInlineSingleUseMaxNodes maxNodes
         let candidates =
             timed "inline-candidates" (fun () ->
-                bindings
-                |> List.choose (fun (name, ps, rest, body) ->
+                let callCounts, escaped = countLetRecDirectUses liveBindings body
+                liveBindings
+                |> List.choose (fun (name, ps, rest, fnBody) ->
                     // Inlining binds parameters positionally (receiver first), which is
                     // how every HighLang call supplies its arguments.
                     let positional = HL.Params.all ps
-                    if inlineCandidate maxNodes name positional rest body then Some(name, (positional, body))
+                    let isSingleUse =
+                        not (escaped.Contains name)
+                        && (match callCounts.TryGetValue name with true, c -> c <= 1 | false, _ -> true)
+                    let budget = if isSingleUse then singleUseMaxNodes else maxNodes
+                    if inlineCandidate budget name positional rest fnBody then Some(name, (positional, fnBody))
                     else None)
                 |> Map.ofList)
         let bindings'' =
             timed "inline-bindings" (fun () ->
-                bindings
-                |> List.map (fun (name, ps, rest, body) -> name, ps, rest, inlineCalls candidates body))
+                if candidates.IsEmpty then liveBindings
+                else liveBindings |> List.map (fun (name, ps, rest, fnBody) -> name, ps, rest, inlineCalls candidates fnBody))
         let body'' =
-            timed "inline-body" (fun () -> inlineCalls candidates body)
+            timed "inline-body" (fun () ->
+                if candidates.IsEmpty then body
+                else inlineCalls candidates body)
         let pruned =
             timed "prune" (fun () -> pruneUnreferencedLetRec bindings'' body'')
         HL.LetRec(pruned, body'')

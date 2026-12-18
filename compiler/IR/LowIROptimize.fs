@@ -1985,10 +1985,10 @@ let private simpleDirectInlinePrim = function
 
 // All pure-inlineable primitives are LowOps accepted by simpleDirectInlinePrim.
 // Check the one resulting body predicate and its size budget in the same walk.
-// At node 25 do not inspect that node or enqueue its children.
-let private smallDirectInlineShape expr =
+// At node (maxNodes + 1) do not inspect that node or enqueue its children.
+let private smallDirectInlineShape maxNodes expr =
     let work = System.Collections.Generic.Stack<Expr>()
-    let mutable remaining = 24
+    let mutable remaining = maxNodes
     let mutable allowed = true
     let mutable branching = false
     work.Push expr
@@ -1997,6 +1997,7 @@ let private smallDirectInlineShape expr =
         match work.Pop() with
         | LetAtom(_, _, body) -> work.Push body
         | LetPrim(_, prim, _, body) when simpleDirectInlinePrim prim -> work.Push body
+        | LetHeapRecord(_, _, _, body) -> work.Push body
         | CaseTaggedBool(_, thn, els) | CaseRawBool(_, thn, els) ->
             branching <- true
             work.Push els
@@ -2018,15 +2019,42 @@ let private simpleDirectInliningEnabled () =
 
 let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (program: Program) : Program * OptimizeStats =
     let allowSimpleOpenWorld = simpleDirectInliningEnabled()
+    let walkProgram visit program =
+        let work = System.Collections.Generic.Stack<Expr>()
+        work.Push program.Main
+        for f in program.Functions do work.Push f.Body
+        while work.Count <> 0 do
+            let node = work.Pop()
+            visit node
+            iterExprSteps work.Push node
+    let directCallCounts = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
+    let escapedOrIndirectRefs = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+    if contract.WholeProgram then
+        walkProgram (function
+            | Call(_, func, _, _) ->
+                let prev = match directCallCounts.TryGetValue func with true, n -> n | false, _ -> 0
+                directCallCounts.[func] <- prev + 1
+            | JsCall(_, func, _, _, _)
+            | LetFuncAddr(_, func, _)
+            | LetHeapRecord(_, { Kind = BuiltinMetadata.ClosureSlots _; Ctor = func }, _, _) ->
+                escapedOrIndirectRefs.Add func |> ignore
+            | _ -> ()) program
     let inlineables =
         program.Functions
         |> List.choose (fun f ->
             if f.DirectCallAbi
-               && f.Params.Length <= 4
+               && not f.ThisParam
+               && not f.EnvParam
+               && f.Params.Length <= 6
                && not (contract.IsPinnedFunction f.Name)
                && not (contract.IsPinnedRuntimeContract f.Name)
                && (contract.WholeProgram || allowSimpleOpenWorld) then
-                match smallDirectInlineShape f.Body with
+                let singleUseDirect =
+                    contract.WholeProgram
+                    && not (escapedOrIndirectRefs.Contains f.Name)
+                    && (match directCallCounts.TryGetValue f.Name with true, n -> n <= 1 | false, _ -> true)
+                let maxNodes = if singleUseDirect then 128 else 48
+                match smallDirectInlineShape maxNodes f.Body with
                 | ValueSome branching -> Some(f.Name, (f, branching))
                 | ValueNone -> None
             else
@@ -2036,14 +2064,6 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
         program, emptyStats
     else
         let mutable inlined = 0L
-        let walkProgram visit program =
-            let work = System.Collections.Generic.Stack<Expr>()
-            work.Push program.Main
-            for f in program.Functions do work.Push f.Body
-            while work.Count <> 0 do
-                let node = work.Pop()
-                visit node
-                iterExprSteps work.Push node
         // Assembly label lookup includes function symbols and catch targets. Reserve
         // their names too, but only scan for names if a call actually needs a join.
         let reservedLabels = lazy (
@@ -2084,6 +2104,9 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
                 | LetPrim(v, prim, args, body) ->
                     let v' = VReg.like (next()) v
                     LetPrim(v', prim, List.map (substAtom env) args, clone (Map.add v (Vreg v') env) body)
+                | LetHeapRecord(v, record, elems, body) ->
+                    let v' = VReg.like (next()) v
+                    LetHeapRecord(v', record, List.map (substAtom env) elems, clone (Map.add v (Vreg v') env) body)
                 | CaseTaggedBool(cond, thn, els) ->
                     CaseTaggedBool(substAtom env cond, clone env thn, clone env els)
                 | CaseRawBool(cond, thn, els) ->
@@ -2166,14 +2189,23 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
             { Functions = program.Functions |> List.map rewriteFunction
               Main = rewriteExpr mainFresh program.Main }
 
-        let refs = System.Collections.Generic.HashSet<string>()
+        let refs = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
         walkProgram (function
-            | Call(_, func, _, _) | JsCall(_, func, _, _, _) | LetFuncAddr(_, func, _) ->
+            | Call(_, func, _, _)
+            | JsCall(_, func, _, _, _)
+            | LetFuncAddr(_, func, _)
+            | LetHeapRecord(_, { Kind = BuiltinMetadata.ClosureSlots _; Ctor = func }, _, _) ->
                 refs.Add func |> ignore
             | _ -> ()) rewritten
         let functions' =
             rewritten.Functions
-            |> List.filter (fun f -> refs.Contains f.Name || not f.DirectCallAbi || contract.IsPinnedFunction f.Name || contract.IsPinnedRuntimeContract f.Name)
+            |> List.filter (fun f ->
+                refs.Contains f.Name
+                || not f.DirectCallAbi
+                || f.ThisParam
+                || f.EnvParam
+                || contract.IsPinnedFunction f.Name
+                || contract.IsPinnedRuntimeContract f.Name)
         let removed = int64 (rewritten.Functions.Length - functions'.Length)
         { rewritten with Functions = functions' },
         { emptyStats with DirectCallsInlined = inlined; DirectFunctionsRemoved = removed }

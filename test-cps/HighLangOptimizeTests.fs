@@ -3085,6 +3085,131 @@ let private testSemanticDomainClassifierCarriesThroughLowerPrimops () =
          && LowIR.primopSemanticDomain (LowIR.LowBuiltin "hidden_slot_get") = UnknownSemantics
          && LowIR.primopSemanticDomain (LowIR.LowJsOp JsStrictEq) = JavaScriptSemantics)
 
+let private countExprMatches predicate root =
+    let mutable count = 0
+    let work = System.Collections.Generic.Stack<HL.Expr>()
+    work.Push root
+    while work.Count <> 0 do
+        let n = work.Pop()
+        if predicate n then count <- count + 1
+        HL.pushChildrenReverse work.Push n
+    count
+
+let private runHlExpr name expr =
+    let jit = Js.Program.ensureJitInitialized()
+    let backend = Js.Asm.Backend.current ()
+    let addr = Js.Compile.Compile.compileIRToMachineCode backend jit expr
+    let fn = System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(addr)
+    Js.Compile.Compile.runWithHeapNamed name fn
+
+let private testInlineNonTrivialArgsPreservesLeftToRightOrderAndSingleEval () =
+    let f = src "addTwice"
+    let a = src "a"
+    let b = src "b"
+    let x = src "x"
+    let y = src "y"
+    let p = src "p"
+    let q = src "q"
+    let helperBody = HL.Op(IAdd W64, [HL.Op(IAdd W64, [HL.Var a; HL.Var b]); HL.Var b])
+    let arg1 = HL.Seq(HL.Set(x, HL.Op(IAdd W64, [HL.Var x; intLit 1L])), HL.Var x)
+    let arg2 = HL.Seq(HL.Set(x, HL.Op(IMul W64, [HL.Var x; intLit 10L])), HL.Var x)
+    let prog =
+        HL.Let(
+            [x],
+            intLit 2L,
+            HL.LetRec(
+                [f, HL.Params.plain [a; b], None, helperBody],
+                HL.PlainClosureCall(HL.Var f, [arg1; arg2])))
+    let optimized = (HighLangOptimize.optimizeModule { HL.Main = prog }).Main
+    let prunedAndInlined =
+        match optimized with
+        | HL.Let([x'], HL.Lit(HL.LInt 2L), HL.LetRec([], _)) when x' = x -> true
+        | _ -> false
+    let setAddCount =
+        countExprMatches (function HL.Set(v, HL.Op(IAdd W64, _)) when v = x -> true | _ -> false) optimized
+    let setMulCount =
+        countExprMatches (function HL.Set(v, HL.Op(IMul W64, _)) when v = x -> true | _ -> false) optimized
+    let callCount =
+        countExprMatches (function HL.PlainClosureCall _ -> true | _ -> false) optimized
+    let execResult = runHlExpr "hl-inline-nontrivial-order" optimized
+
+    // Read Var y before mutating y in the second arg, while also testing binder capture avoidance.
+    let g = src "captureSafe"
+    let gBody = HL.Let([y], intLit 100L, HL.Op(IAdd W64, [HL.Var p; HL.Op(IAdd W64, [HL.Var q; HL.Var y])]))
+    let captureProg =
+        HL.Let(
+            [y],
+            intLit 5L,
+            HL.LetRec(
+                [g, HL.Params.plain [p; q], None, gBody],
+                HL.PlainClosureCall(HL.Var g, [HL.Var y; HL.Seq(HL.Set(y, intLit 99L), HL.Op(IAdd W64, [HL.Var y; intLit 1L]))])))
+    let captureOptimized = (HighLangOptimize.optimizeModule { HL.Main = captureProg }).Main
+    let captureResult = runHlExpr "hl-inline-capture-safe" captureOptimized
+
+    expect
+        "HighLang inlines non-trivial call arguments left-to-right once without capture"
+        (prunedAndInlined
+         && setAddCount = 1
+         && setMulCount = 1
+         && callCount = 0
+         && execResult = 63L
+         && captureResult = 205L)
+
+let private testInlineSingleUseHelperAboveMultiCallBudget () =
+    let helper = src "bigHelper"
+    let p = src "p"
+    let x = src "x"
+    // Build a 45-node pure body (> 32 default multi-call budget, <= 128 single-use budget).
+    let mutable body = HL.Var p
+    for i = 1 to 22 do
+        body <- HL.Op(IAdd W64, [body; intLit (int64 i)])
+    let singleCallProg =
+        HL.Let(
+            [x],
+            intLit 10L,
+            HL.LetRec(
+                [helper, HL.Params.plain [p], None, body],
+                HL.PlainClosureCall(HL.Var helper, [HL.Op(IAdd W64, [HL.Var x; intLit 5L])])))
+    let singleOptimized = (HighLangOptimize.optimizeModule { HL.Main = singleCallProg }).Main
+    let singleInlined =
+        match singleOptimized with
+        | HL.Let([x'], HL.Lit(HL.LInt 10L), HL.LetRec([], _)) when x' = x ->
+            countExprMatches (function HL.PlainClosureCall _ -> true | _ -> false) singleOptimized = 0
+        | _ -> false
+    let singleResult = runHlExpr "hl-inline-single-use-large" singleOptimized
+
+    let twoCallProg =
+        HL.Let(
+            [x],
+            intLit 10L,
+            HL.LetRec(
+                [helper, HL.Params.plain [p], None, body],
+                HL.Op(
+                    IAdd W64,
+                    [ HL.PlainClosureCall(HL.Var helper, [HL.Var x])
+                      HL.PlainClosureCall(HL.Var helper, [HL.Var x]) ])))
+    let twoOptimized = (HighLangOptimize.optimizeModule { HL.Main = twoCallProg }).Main
+    let twoKept =
+        countExprMatches (function HL.PlainClosureCall(HL.Var h, _) when h = helper -> true | _ -> false) twoOptimized = 2
+
+    let escapedProg =
+        HL.Let(
+            [x],
+            intLit 10L,
+            HL.LetRec(
+                [helper, HL.Params.plain [p], None, body],
+                HL.Seq(HL.PlainClosureCall(HL.Var helper, [HL.Var x]), HL.Var helper)))
+    let escapedOptimized = (HighLangOptimize.optimizeModule { HL.Main = escapedProg }).Main
+    let escapedKept =
+        countExprMatches (function HL.PlainClosureCall(HL.Var h, _) when h = helper -> true | _ -> false) escapedOptimized = 1
+
+    expect
+        "HighLang inlines single-use non-escaping >32-node LetRec helpers while gating multi-call and escaping uses"
+        (singleInlined
+         && singleResult = 268L
+         && twoKept
+         && escapedKept)
+
 let runAll () =
     printfn ""
     printfn "=========================================="
@@ -3144,5 +3269,7 @@ let runAll () =
       testFSharpFloatMathSemanticsLowerAtCoreBoundary
       testJavaScriptSemanticValidationFlagsFSharpNodes
       testJavaScriptSemanticValidationFlagsRuntimeCall
-      testSemanticDomainClassifierCarriesThroughLowerPrimops ]
+      testSemanticDomainClassifierCarriesThroughLowerPrimops
+      testInlineNonTrivialArgsPreservesLeftToRightOrderAndSingleEval
+      testInlineSingleUseHelperAboveMultiCallBudget ]
     |> List.sumBy (fun test -> test ())

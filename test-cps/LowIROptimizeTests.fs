@@ -2115,6 +2115,139 @@ let private testKindVerifierReportsTwoKindsForOneRegister () =
     + expect "the kind verifier reports a pending register"
         (verifyKinds "pending" [] (LetAtom(VReg.pending 1, Lit 0L, Return(Lit 0L))) |> List.isEmpty |> not)
 
+let private testDirectCallInlinesSixParamsAndWidenedNodeBudget () =
+    let contract = wholeProgramContract Set.empty Set.empty
+    // Build a clean 30-node 6-param chain (>24, <=48)
+    let makeChain nodes name paramCount =
+        let pars = ps paramCount
+        let mutable tail = Return(Vreg (ri (paramCount + nodes - 2)))
+        for idx = nodes - 2 downto 1 do
+            let prev = if idx = 1 then ri 0 else ri (paramCount + idx - 1)
+            let nextArg = if idx < paramCount then Vreg (ri idx) else Lit (int64 idx)
+            tail <- LetPrim(ri (paramCount + idx), LowOp(IAdd W64), [Vreg prev; nextArg], tail)
+        { Name = name; Params = pars; ThisParam = false; EnvParam = false; DirectCallAbi = true; Body = tail }
+
+    let sixFn = makeChain 30 "addSix30" 6
+    let twoCallSixProg =
+        { Functions = [sixFn]
+          Main =
+            Call(ri 10, "addSix30", [Lit 1L; Lit 2L; Lit 3L; Lit 4L; Lit 5L; Lit 6L],
+                Call(ri 11, "addSix30", [Vreg (ri 10); Lit 1L; Lit 1L; Lit 1L; Lit 1L; Lit 1L],
+                    Return(Vreg (ri 11)))) }
+    let optSix, statsSix = optimizeDirectWithEnv contract twoCallSixProg
+
+    let largeSingle = makeChain 64 "singleLarge64" 2
+    let singleProg =
+        { Functions = [largeSingle]
+          Main = Call(ri 10, "singleLarge64", [Vreg (ri 0); Vreg (ri 1)], Return(Vreg (ri 10))) }
+    let optSingle, statsSingle = optimizeDirectWithEnv contract singleProg
+
+    let largeMulti = makeChain 64 "multiLarge64" 2
+    let multiProg =
+        { Functions = [largeMulti]
+          Main =
+            Call(ri 10, "multiLarge64", [Vreg (ri 0); Vreg (ri 1)],
+                Call(ri 11, "multiLarge64", [Vreg (ri 10); Vreg (ri 1)], Return(Vreg (ri 11)))) }
+    let optMulti, statsMulti = optimizeDirectWithEnv contract multiProg
+
+    expect
+        "LowIR direct-call inlining widens parameter cap to 6, multi-call cap to 48, and single-call cap above 48"
+        (statsSix.DirectCallsInlined = 2L
+         && statsSix.DirectFunctionsRemoved = 1L
+         && optSix.Functions.IsEmpty
+         && statsSingle.DirectCallsInlined = 1L
+         && statsSingle.DirectFunctionsRemoved = 1L
+         && optSingle.Functions.IsEmpty
+         && statsMulti.DirectCallsInlined = 0L
+         && optMulti.Functions.Length = 1)
+
+let private testDirectCallInlinesLetHeapRecordAndPreservesPinnedAndAddressTakenUnderGcVerify () =
+    let tupleRec = heapRecord "fsharp_tuple_new:gc=0"
+    let makePair : FunDef =
+        { Name = "makePair"
+          Params = [ri 0; ri 1]
+          ThisParam = false
+          EnvParam = false
+          DirectCallAbi = true
+          Body = LetHeapRecord(r 2, tupleRec, [Vreg (ri 0); Vreg (ri 1)], Return(Vreg (r 2))) }
+    let makeBranchPair : FunDef =
+        { Name = "makeBranchPair"
+          Params = [ri 0; ri 1; ri 2]
+          ThisParam = false
+          EnvParam = false
+          DirectCallAbi = true
+          Body =
+            CaseRawBool(
+                Vreg (ri 0),
+                LetHeapRecord(r 3, tupleRec, [Vreg (ri 1); Vreg (ri 2)], Return(Vreg (r 3))),
+                LetHeapRecord(r 4, tupleRec, [Vreg (ri 2); Vreg (ri 1)], Return(Vreg (r 4)))) }
+    let pinnedEntry : FunDef =
+        { Name = "documentMain"
+          Params = [ri 0]
+          ThisParam = false
+          EnvParam = false
+          DirectCallAbi = true
+          Body = LetPrim(ri 1, LowOp(IAdd W64), [Vreg (ri 0); Lit 10L], Return(Vreg (ri 1))) }
+    let closureTarget : FunDef =
+        { Name = "closureSlotTarget"
+          Params = [r 0; ri 1]
+          ThisParam = false
+          EnvParam = true
+          DirectCallAbi = true
+          Body = Return(Vreg (ri 1)) }
+    let addrTarget : FunDef =
+        { Name = "addrTakenTarget"
+          Params = [ri 0]
+          ThisParam = false
+          EnvParam = false
+          DirectCallAbi = false
+          Body = Return(Vreg (ri 0)) }
+    let closureRecord : HeapRecord =
+        { Ctor = "closureSlotTarget"
+          Kind = Js.IR.BuiltinMetadata.ClosureSlots 3L
+          RootMask = None }
+    let forceGc tail =
+        LetAllocPtr(ra 90,
+            LetPrim(ra 91, LowBuiltin "CtxPtr", [],
+                LetPtrAdd(ra 92, Vreg (ra 91), Lit Js.Runtime.Context.ContextOffsets.AllocEnd,
+                    Store(W64, Vreg (ra 92), Vreg (ra 90),
+                        LetJsNewArray(r 93, [Lit 9L], tail)))))
+    let mainTail =
+        Return(Vreg (ri 21))
+        |> fun k -> LetPrim(ri 21, LowOp(IAdd W64), [Vreg (ri 19); Vreg (ri 20)], k)
+        |> fun k -> LetPrim(ri 20, LowOp(IAdd W64), [Vreg (ri 17); Vreg (ri 18)], k)
+        |> fun k -> LetPrim(ri 19, LowOp(IAdd W64), [Vreg (ri 15); Vreg (ri 16)], k)
+        |> fun k -> LetPrim(ri 18, LowBuiltin "fsharp_private_immutable_field_get_raw", [Vreg (r 12); Lit 0L], k)
+        |> fun k -> LetPrim(ri 17, LowBuiltin "fsharp_private_immutable_field_get_raw", [Vreg (r 11); Lit 1L], k)
+        |> fun k -> LetPrim(ri 16, LowBuiltin "fsharp_private_immutable_field_get_raw", [Vreg (r 10); Lit 0L], k)
+        |> fun k -> Call(ri 15, "documentMain", [Lit 5L], k)
+        |> fun k -> LetFuncAddr(ra 14, "addrTakenTarget", k)
+        |> fun k -> LetHeapRecord(r 13, closureRecord, [Lit 3L; Lit 3L; Lit 3L], k)
+        |> forceGc
+        |> fun k -> Call(r 12, "makeBranchPair", [Lit 0L; Lit 50L; Lit 60L], k)
+        |> fun k -> Call(r 11, "makeBranchPair", [Lit 1L; Lit 30L; Lit 40L], k)
+        |> fun k -> Call(r 10, "makePair", [Lit 10L; Lit 20L], k)
+    let program : Program =
+        { Functions = [makePair; makeBranchPair; pinnedEntry; closureTarget; addrTarget]
+          Main = mainTail }
+    let contract = wholeProgramContract (Set.singleton "documentMain") Set.empty
+    let optimized, stats = optimizeDirectWithEnv contract program
+    let keptNames = optimized.Functions |> List.map (fun f -> f.Name) |> Set.ofList
+    let shapeOk =
+        stats.DirectCallsInlined = 3L
+        && stats.DirectFunctionsRemoved = 2L
+        && countCall "makePair" optimized.Main = 0
+        && countCall "makeBranchPair" optimized.Main = 0
+        && keptNames = Set.ofList ["documentMain"; "closureSlotTarget"; "addrTakenTarget"]
+    let code, _ = Js.Compile.Compile.compileLowProgramForTesting (Js.Program.ensureJitInitialized()) optimized
+    let beforeGc = Js.Runtime.Builtins.gcMinorCount()
+    let result = Js.Compile.Compile.runWithHeapNamed "inline-heaprecord-gc" code
+    let afterGc = Js.Runtime.Builtins.gcMinorCount()
+    // 15 + 10 + 40 + 60 = 125
+    expect
+        "LowIR inlines LetHeapRecord direct calls (including branching) and preserves pinned/ClosureSlot/address-taken targets under GC"
+        (shapeOk && result = 125L && afterGc > beforeGc)
+
 let runAll () =
     printfn ""
     printfn "=========================================="
@@ -2200,5 +2333,7 @@ let runAll () =
       testSimpleDirectCallDoesNotInlineAllocation
       testExplicitWholeProgramContractInlinesPrivateDirectCall
       testPinnedFunctionIsNotInlinedOrRemoved
-      testPinnedRuntimeNameIsNotInlinedOrRemoved ]
+      testPinnedRuntimeNameIsNotInlinedOrRemoved
+      testDirectCallInlinesSixParamsAndWidenedNodeBudget
+      testDirectCallInlinesLetHeapRecordAndPreservesPinnedAndAddressTakenUnderGcVerify ]
     |> List.sumBy (fun test -> test ())

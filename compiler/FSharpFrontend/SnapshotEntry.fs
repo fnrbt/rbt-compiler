@@ -98,15 +98,24 @@ let buildHighLangEntryWith persistentModule entryName args =
 
 let buildHighLangEntry entryName args = buildHighLangEntryWith false entryName args
 
+let private isPinnedFSharpEntry (name: string) =
+    name = "documentMain"
+    || name = "renderStaticOracle"
+    || name.StartsWith("fsharp_js_export", StringComparison.Ordinal)
+
 let fsharpOptimizationContract wholeProgram =
     { Js.IR.Types.ProgramOptimizationContract.openWorld with
         WholeProgram = wholeProgram
-        IsPinnedRuntimeContract = Js.Runtime.BuiltinRegistry.isPinnedRuntimeContract }
+        IsPinnedRuntimeContract = Js.Runtime.BuiltinRegistry.isPinnedRuntimeContract
+        IsPinnedFunction = isPinnedFSharpEntry }
 
 let withFSharpWholeProgramGate f =
     let name = "JS_CPS_WHOLE_PROGRAM"
     let oldValue = Environment.GetEnvironmentVariable name
-    let enabled = envFlagEnabled name
+    let enabled =
+        match oldValue with
+        | "0" | "false" | "FALSE" -> false
+        | _ -> true
     try
         Environment.SetEnvironmentVariable(name, if enabled then "1" else "0")
         f enabled
