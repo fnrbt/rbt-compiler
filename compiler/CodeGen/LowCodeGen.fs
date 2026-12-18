@@ -4211,6 +4211,8 @@ type private CoalescedAllocGroup = {
 }
 
 let private isPureCoalesceIntrinsic = function
+    // AOT emits a relocation, JIT resolves the address at compile time.
+    | SymbolAddress _
     | FloatSqrt | FloatFromInt | FloatAdd | FloatSub | FloatMul | FloatDiv
     | FloatToInt | FloatCmp | FloatCeil | FloatFloor | FloatTrunc | FloatNearest
     | FloatMin | FloatMax
