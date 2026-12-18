@@ -936,6 +936,82 @@ let private emit_fsharp_float_unbox_raw (a: InlineEmitArgs) : S option =
         ])
     | _ -> None
 
+[<AbstractClass; Sealed>]
+type private FloatBoxSlowPathThread =
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private active: bool
+    static member Active
+        with get () = FloatBoxSlowPathThread.active
+        and set v = FloatBoxSlowPathThread.active <- v
+
+/// Uniform HeapNumber header word: HeapTag.Number (0) | magic (0x42 << 8) | gcSlotCount (0 << 16).
+let private heapNumberHeader = 0x4200L
+
+/// Box raw IEEE-754 float64 bits into a tagged JS number (Smi when an exact integer in
+/// [-2^28, 2^28 - 1] excluding -0.0, else a 16-byte HeapNumber). Falls back to `num_from_f64_bits`
+/// only when the nursery has no room (or under StressCollect) so GC and root frames run safely.
+let private emit_fsharp_float_box_raw (a: InlineEmitArgs) : S option =
+    if FloatBoxSlowPathThread.Active || not (BuiltinRegistry.isRegistered a.Builtins "num_from_f64_bits") then
+        None
+    else
+        match a.Args with
+        | [bits] ->
+            let gcPolicy = Js.IR.CompileTarget.GcPolicy.current ()
+            let checkExact = fresh "fsharp_float_box_raw_check_exact"
+            let makeSmi = fresh "fsharp_float_box_raw_make_smi"
+            let heapAlloc = fresh "fsharp_float_box_raw_heap_alloc"
+            let bumpAlloc = fresh "fsharp_float_box_raw_bump_alloc"
+            let slowPath = fresh "fsharp_float_box_raw_slow"
+            let doneLabel = fresh "fsharp_float_box_raw_done"
+            let callSlowPath () =
+                FloatBoxSlowPathThread.Active <- true
+                try a.EmitPrimop (LowBuiltin "num_from_f64_bits") [bits]
+                finally FloatBoxSlowPathThread.Active <- false
+            Some(LabelBlock [
+                (fresh "fsharp_float_box_raw_entry", seqList [
+                    loadAtomTo a.Ctx bits t1
+                    Instr(Masm.regToFBits Double ft t1)
+                    Instr(Masm.floatToInt MinOnInvalid true W64 Double res ft)
+                    Instr(Masm.alu Add W64 t2 res (Imm 0x10000000L))
+                    Br(CCmp(LtU, W64, t2, Imm 0x20000000L), checkExact, heapAlloc)
+                ])
+                // Round-trip back to IEEE-754 bits and compare with the original word:
+                // rejects fractional values, NaN, and -0.0 (whose conversion yields +0.0 bits).
+                (checkExact, seqList [
+                    Instr(Masm.intToFloat true W64 Double ft res)
+                    Instr(Masm.fBitsToReg Double t2 ft)
+                    Br(CCmp(Eq, W64, t1, Rg t2), makeSmi, heapAlloc)
+                ])
+                (makeSmi, seqList [
+                    smiEncode res
+                    Goto doneLabel
+                ])
+                (heapAlloc,
+                 if gcPolicy.StressCollect then
+                     Goto slowPath
+                 else
+                     seqList [
+                         Instr(Masm.alu Add W64 t2 allocPtr (Imm(int64 HeapNumber.size)))
+                         loadContextField res Context.AllocEnd
+                         Br(CCmp(LeU, W64, t2, Rg res), bumpAlloc, slowPath)
+                     ])
+                (bumpAlloc, seqList [
+                    movImm t2 heapNumberHeader
+                    Alloc.storeHeaderWord32 0 t2
+                    Instr(Masm.store W64 (Mem.at allocPtr HeapNumber.bitsSlot) t1)
+                    Instr(Alloc.takeRefBytes res)
+                    Instr(Alloc.bumpBytes HeapNumber.size)
+                    Context.syncAllocPtr ()
+                    Goto doneLabel
+                ])
+                (slowPath, seqList [
+                    callSlowPath ()
+                    Goto doneLabel
+                ])
+                (doneLabel, Nil)
+            ])
+        | _ -> None
+
 /// The raw private union tag: one compact sequence with no structured labels. It trusts that a
 /// private union value is never forwarded when read.
 let private genPrivateUnionTagRaw (ctx: AllocCtx) value =
@@ -1265,6 +1341,16 @@ let inlineBuiltins : InlineBuiltin list =
       { inlineBuiltin "fsharp_float_unbox_raw" with
           Emit = emit_fsharp_float_unbox_raw
           IsInlineOnly = (function [_] -> true | _ -> false)
+      }
+      { inlineBuiltin "fsharp_float_box_raw" with
+          Emit = emit_fsharp_float_box_raw
+          Allocates = true
+          CallSafepoint = (fun registeredMaySafepoint args -> match args with [_] -> Some(registeredMaySafepoint "num_from_f64_bits") | _ -> None)
+      }
+      { inlineBuiltin "num_from_f64_bits" with
+          Emit = emit_fsharp_float_box_raw
+          Allocates = true
+          CallSafepoint = (fun registeredMaySafepoint args -> match args with [_] -> Some(registeredMaySafepoint "num_from_f64_bits") | _ -> None)
       }
       { inlineBuiltin "fsharp_private_union_tag" with
           Emit = emit_fsharp_private_union_tag

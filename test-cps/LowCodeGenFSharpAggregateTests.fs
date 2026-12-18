@@ -602,6 +602,198 @@ let private testStorageBlocksSurviveWorldCheckpoint () =
     finally
         Js.Program.newWorldFromRuntimeImage()
 
+let private testFloatBoxRawValuesAndTags () =
+    let f64Bits (d: float) = System.BitConverter.DoubleToInt64Bits d
+    let cases =
+        [ ("0.0", f64Bits 0.0, true, Some (smi 0L))
+          ("-0.0", System.BitConverter.DoubleToInt64Bits -0.0, false, None)
+          ("42.0", f64Bits 42.0, true, Some (smi 42L))
+          ("-1.0", f64Bits -1.0, true, Some (smi -1L))
+          ("268435455.0", f64Bits 268435455.0, true, Some (smi 268435455L))
+          ("-268435456.0", f64Bits -268435456.0, true, Some (smi -268435456L))
+          ("268435456.0", f64Bits 268435456.0, false, None)
+          ("-268435457.0", f64Bits -268435457.0, false, None)
+          ("268435455.5", f64Bits 268435455.5, false, None)
+          ("-268435456.5", f64Bits -268435456.5, false, None)
+          ("0.5", f64Bits 0.5, false, None)
+          ("-0.5", f64Bits -0.5, false, None)
+          ("3.14159", f64Bits 3.14159, false, None)
+          ("NaN", 0x7FF8000000000000L, false, None)
+          ("NaN-payload", 0x7FF8000000000001L, false, None)
+          ("+Infinity", 0x7FF0000000000000L, false, None)
+          ("-Infinity", 0xFFF0000000000000L, false, None) ]
+    for builtinName in [ "fsharp_float_box_raw"; "num_from_f64_bits" ] do
+        for (label, bits, expectSmi, expectedValOpt) in cases do
+            let name = sprintf "float-box-%s-%s" builtinName label
+            // 1) Check exact tagged result (Smi vs HeapNumber tag) and no unexpected GC.
+            let progTag =
+                LetPrim(r 0, LowBuiltin builtinName, [Lit bits],
+                    Return(Vreg (r 0)))
+            let runTag = runLow name progTag
+            if runTag.GcDelta <> 0L then
+                failwithf "%s: fast path unexpectedly triggered GC (delta=%d)" name runTag.GcDelta
+            match expectedValOpt with
+            | Some expectedSmi ->
+                requireEq (name + "-smi") expectedSmi runTag.Result
+            | None ->
+                if (runTag.Result &&& 7L) <> 0L || runTag.Result = 0L then
+                    failwithf "%s: expected HeapNumber ref (tag=0, nonzero), got 0x%X" name runTag.Result
+
+            // 2) Check heap_tag on HeapNumber (and exact allocPtr delta: 0 for Smi, 16 for HeapNumber).
+            let progBump =
+                LetAllocPtr(ra 10,
+                    LetPrim(r 0, LowBuiltin builtinName, [Lit bits],
+                        LetAllocPtr(ra 11,
+                            LetPrim(ri 12, LowOp (ISub W64), [Vreg (ra 11); Vreg (ra 10)],
+                                Return(Vreg (ri 12))))))
+            let runBump = runLow (name + "-bump") progBump
+            let expectedBump = if expectSmi then 0L else 16L
+            requireEq (name + "-bump") expectedBump runBump.Result
+
+            if not expectSmi then
+                let progHeapTag =
+                    LetPrim(r 0, LowBuiltin builtinName, [Lit bits],
+                        LetPrim(r 1, LowBuiltin "heap_tag", [Vreg (r 0)],
+                            Return(Vreg (r 1))))
+                let runHeapTag = runLow (name + "-heap-tag") progHeapTag
+                requireEq (name + "-heap-tag") (smi Js.IR.Types.HeapTag.Number) runHeapTag.Result
+
+            // 3) Check round-trip via fsharp_float_unbox_raw (both literal and VReg-loaded input).
+            //    Note: non-canonical NaN bits still unbox to NaN; for all other values bits match identically.
+            let progUnbox =
+                LetAtom(ri 2, Lit bits,
+                    LetPrim(r 0, LowBuiltin builtinName, [Vreg (ri 2)],
+                        LetPrim(ri 1, LowBuiltin "fsharp_float_unbox_raw", [Vreg (r 0)],
+                            Return(Vreg (ri 1)))))
+            let runUnbox = runLow (name + "-unbox") progUnbox
+            if label = "NaN-payload" then
+                // Verify raw HeapNumber payload at +4 preserves the exact non-canonical NaN payload too.
+                let progRawPayload =
+                    LetAtom(ri 2, Lit bits,
+                        LetPrim(r 0, LowBuiltin builtinName, [Vreg (ri 2)],
+                            LetPrim(ra 3, LowBuiltin "heap_abs_from_ref", [Vreg (r 0)],
+                                LetPtrAdd(ra 4, Vreg (ra 3), Lit 4L,
+                                    LetLoad(ri 5, W64, Vreg (ra 4),
+                                        Return(Vreg (ri 5)))))))
+                let runPayload = runLow (name + "-payload") progRawPayload
+                requireEq (name + "-payload") bits runPayload.Result
+            else
+                requireEq (name + "-unbox") bits runUnbox.Result
+    printfn "  [fsharp-agg] %-34s ok (%d cases x 2 builtins)" "float-box-values-and-tags" cases.Length
+
+let private testFloatBoxRawCodeShapeAndCrossTarget () =
+    let name = "float-box-cross-target"
+    Js.Program.ensureJitInitialized() |> ignore
+    let builtins = Js.Compile.Compile.getBuiltinRegistry()
+    for builtinName in [ "fsharp_float_box_raw"; "num_from_f64_bits" ] do
+        let main =
+            LetAtom(ri 1, Lit (System.BitConverter.DoubleToInt64Bits 3.14159),
+                LetPrim(r 0, LowBuiltin builtinName, [Vreg (ri 1)],
+                    Return(Vreg (r 0))))
+        let prog = program main
+        for arch in [ Js.Asm.Target.X64; Js.Asm.Target.Arm64 ] do
+            Js.IR.CompileTarget.CompileTarget.withTarget
+                { Arch = arch
+                  Gc = Js.IR.CompileTarget.GcPolicy.generational
+                  Link = Js.IR.CompileTarget.JitAbsolute }
+                (fun () ->
+                    let code, _, labels =
+                        Js.IR.LowCodeGen.compileProgramToBytesWithSites
+                            (Js.Asm.Backend.current ())
+                            builtins
+                            prog
+                            true
+                    if code.Length = 0 then
+                        failwithf "%s (%s/%A): empty code" name builtinName arch
+                    let hasInlineLabel =
+                        labels |> Map.exists (fun k _ -> k.Contains("fsharp_float_box_raw_bump_alloc", System.StringComparison.Ordinal))
+                    if not hasInlineLabel then
+                        failwithf "%s (%s/%A): expected inline float box labels, got %A" name builtinName arch labels)
+    printfn "  [fsharp-agg] %-34s ok" name
+
+let private testFloatBoxRawSlowPathAndGcPreservation () =
+    let negZeroBits = System.BitConverter.DoubleToInt64Bits -0.0
+    let piBits = System.BitConverter.DoubleToInt64Bits 3.14159
+    let bigBits = System.BitConverter.DoubleToInt64Bits 268435456.0
+    for builtinName in [ "fsharp_float_box_raw"; "num_from_f64_bits" ] do
+        let name = sprintf "float-box-slowpath-%s" builtinName
+        let prims body =
+            List.foldBack
+                (fun (v, prim, args) rest -> LetPrim(v, prim, args, rest))
+                [ r 3, LowBuiltin builtinName, [Lit bigBits]
+                  r 4, LowBuiltin "fsharp_private_immutable_field_get", [Vreg (r 2); Lit 0L]
+                  r 5, LowBuiltin "fsharp_private_immutable_field_get", [Vreg (r 2); Lit 1L]
+                  ri 6, LowBuiltin "fsharp_float_unbox_raw", [Vreg (r 0)]
+                  ri 7, LowBuiltin "fsharp_float_unbox_raw", [Vreg (r 3)]
+                  ri 8, LowBuiltin "fsharp_float_unbox_raw", [Vreg (r 4)]
+                  ri 9, LowBuiltin "fsharp_float_unbox_raw", [Vreg (r 5)]
+                  ri 10, LowOp (ICmp(W64, Eq)), [Vreg (ri 6); Lit negZeroBits]
+                  ri 11, LowOp (ICmp(W64, Eq)), [Vreg (ri 7); Lit bigBits]
+                  ri 12, LowOp (ICmp(W64, Eq)), [Vreg (ri 8); Lit negZeroBits]
+                  ri 13, LowOp (ICmp(W64, Eq)), [Vreg (ri 9); Lit piBits]
+                  ri 14, LowOp (IAdd W64), [Vreg (ri 10); Vreg (ri 11)]
+                  ri 15, LowOp (IAdd W64), [Vreg (ri 12); Vreg (ri 13)]
+                  ri 16, LowOp (IAdd W64), [Vreg (ri 14); Vreg (ri 15)] ]
+                body
+        let main =
+            LetPrim(r 0, LowBuiltin builtinName, [Lit negZeroBits],
+                LetPrim(r 1, LowBuiltin builtinName, [Lit piBits],
+                    fsharpAgg(r 2, [Vreg (r 0); Vreg (r 1)],
+                        setAllocEndToCurrent (prims (Return(Vreg (ri 16)))))))
+        let run = runLow name main
+        requireEq name 4L run.Result
+        requireGc name run
+        printOk name run
+
+let private testFloatBoxRawNurseryOverflowLoopGc () =
+    Js.Program.ensureJitInitialized() |> ignore
+    let youngBytes = Js.Runtime.Heap.get().SpaceSize
+    // Allocate > 1.5x nursery size of 16-byte HeapNumbers in a tight loop to force real nursery-overflow GCs.
+    let iterations = int64 (youngBytes / 16) + 2048L
+    let negZeroBits = System.BitConverter.DoubleToInt64Bits -0.0
+    let piBits = System.BitConverter.DoubleToInt64Bits 3.14159
+    let posInfBits = 0x7FF0000000000000L
+    let negBigBits = System.BitConverter.DoubleToInt64Bits -268435457.0
+    for builtinName in [ "fsharp_float_box_raw"; "num_from_f64_bits" ] do
+        let name = sprintf "float-box-loop-gc-%s" builtinName
+        let afterLoop =
+            List.foldBack
+                (fun (v, prim, args) rest -> LetPrim(v, prim, args, rest))
+                [ ri 10, LowBuiltin "fsharp_float_unbox_raw", [Vreg (r 0)]
+                  ri 11, LowBuiltin "fsharp_float_unbox_raw", [Vreg (r 1)]
+                  ri 12, LowBuiltin "fsharp_float_unbox_raw", [Vreg (r 2)]
+                  r 13, LowBuiltin "fsharp_private_immutable_field_get", [Vreg (r 3); Lit 0L]
+                  ri 14, LowBuiltin "fsharp_float_unbox_raw", [Vreg (r 13)]
+                  ri 15, LowOp (ICmp(W64, Eq)), [Vreg (ri 10); Lit negZeroBits]
+                  ri 16, LowOp (ICmp(W64, Eq)), [Vreg (ri 11); Lit piBits]
+                  ri 17, LowOp (ICmp(W64, Eq)), [Vreg (ri 12); Lit posInfBits]
+                  ri 18, LowOp (ICmp(W64, Eq)), [Vreg (ri 14); Lit negBigBits]
+                  ri 19, LowOp (IAdd W64), [Vreg (ri 15); Vreg (ri 16)]
+                  ri 20, LowOp (IAdd W64), [Vreg (ri 17); Vreg (ri 18)]
+                  ri 21, LowOp (IAdd W64), [Vreg (ri 19); Vreg (ri 20)] ]
+                (Return(Vreg (ri 21)))
+        let main =
+            LetPrim(r 0, LowBuiltin builtinName, [Lit negZeroBits],
+                LetPrim(r 1, LowBuiltin builtinName, [Lit piBits],
+                    LetPrim(r 2, LowBuiltin builtinName, [Lit posInfBits],
+                        LetPrim(r 4, LowBuiltin builtinName, [Lit negBigBits],
+                            fsharpAgg(r 3, [Vreg (r 4); Vreg (r 0)],
+                                MultiLabel [
+                                    "entry", [], GotoArgs("loop_hdr", [Lit 0L])
+                                    "loop_hdr", [ri 5],
+                                        LetPrim(ri 6, LowOp (ICmp(W64, Ge)), [Vreg (ri 5); Lit iterations],
+                                            CaseRawBool(Vreg (ri 6),
+                                                afterLoop,
+                                                LetPrim(r 7, LowBuiltin builtinName, [Lit piBits],
+                                                    LetPrim(ri 8, LowBuiltin "fsharp_float_unbox_raw", [Vreg (r 7)],
+                                                        LetPrim(ri 9, LowOp (IAdd W64), [Vreg (ri 5); Lit 1L],
+                                                            GotoArgs("loop_hdr", [Vreg (ri 9)]))))))
+                                ])))))
+        let run = runLow name main
+        requireEq name 4L run.Result
+        requireGc name run
+        printOk name run
+
 let runAll () =
     printfn ""
     printfn "=============================================="
@@ -635,6 +827,10 @@ let runAll () =
         testScalarFieldBitmapNotForwardedAfterGc ()
         testFSharpArrayScalarElementNotForwardedAfterGc ()
         testReturnedRecordSurvivesSecondCall ()
+        testFloatBoxRawValuesAndTags ()
+        testFloatBoxRawCodeShapeAndCrossTarget ()
+        testFloatBoxRawSlowPathAndGcPreservation ()
+        testFloatBoxRawNurseryOverflowLoopGc ()
         printfn "  F# AGGREGATE FAST PATHS: ALL TESTS PASSED!"
         0
     with ex ->
