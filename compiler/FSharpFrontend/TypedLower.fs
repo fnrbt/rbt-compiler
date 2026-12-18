@@ -521,11 +521,7 @@ let private lowerOptionNone () =
     intLit (smi 0L)
 
 let private lowerOptionSome (valueShape: ValueShape) (valueExpr: HL.Expr) =
-    fsharpBuiltin
-        (fsharpAggregateCtorWithMask
-            (sprintf "fsharp_union_new:%s:Some" fsharpOptionUnionName)
-            [ false; aggregateSlotIsGcRoot valueShape ])
-        [ intLit (smi 1L); aggregateSlotExprForShape valueShape valueExpr ]
+    slottedOptionSome valueShape valueExpr
 
 let private lowerResultCase (caseName: string) (tag: int64) (valueShape: ValueShape) (valueExpr: HL.Expr) =
     fsharpBuiltin
@@ -1119,11 +1115,11 @@ let private tupleElementShapes (shape: ValueShape) =
     | AnonRecordValue fields -> fields |> List.map snd
     | other -> failwithf "typed-lower: %A is not a tuple shape" other
 
-let private tupleSlotValue (elemShape: ValueShape) (tuple: HL.Expr) (index: int) =
-    aggregateSlotLoadExprForShape elemShape (fsharpPackedFieldGetUnchecked tuple (int64 index))
+let private tupleSlotValue (elemShapes: ValueShape list) (tuple: HL.Expr) (index: int) =
+    slottedTupleGet elemShapes tuple index
 
 let private optionPayload (elemShape: ValueShape) (option: HL.Expr) =
-    aggregateSlotLoadExprForShape elemShape (lowerOptionGetValue option)
+    slottedOptionGet elemShape option
 
 let private rawAnd (left: HL.Expr) (right: HL.Expr) = HL.Op(IAnd W64, [ left; right ])
 let private rawIsZero (value: HL.Expr) = HL.Op(ICmp(W64, Eq), [ value; intLit 0L ])
@@ -1152,8 +1148,10 @@ let private intCompareFor (shape: ValueShape) (cmp: CmpOp) (a: HL.Expr) (b: HL.E
 // --- equality -----------------------------------------------------------------------------
 
 let private treeNodeShape = UnknownValue
-let private treeLeft (node: HL.Expr) = compactRecordFieldGet treeNodeShape false node 2L
-let private treeRight (node: HL.Expr) = compactRecordFieldGet treeNodeShape false node 3L
+let private treeLeft (keyShape: ValueShape) (valueShape: ValueShape) (node: HL.Expr) =
+    compactRecordFieldGet treeNodeShape false node (avlNodeLeftSlot keyShape valueShape)
+let private treeRight (keyShape: ValueShape) (valueShape: ValueShape) (node: HL.Expr) =
+    compactRecordFieldGet treeNodeShape false node (avlNodeRightSlot keyShape valueShape)
 
 // A shared subtree can be skipped only if comparing an entry to itself is a no-op.
 // In particular, floats can be NaN and a custom Equals must still be called.
@@ -1241,11 +1239,12 @@ and private eqBodyLowering (shape: ValueShape) (a: HL.Expr) (b: HL.Expr) : Lower
         match shape with
         | TupleValue _
         | AnonRecordValue _ ->
+            let elemShapes = tupleElementShapes shape
             let! tests =
-                tupleElementShapes shape
+                elemShapes
                 |> List.mapi (fun i elemShape -> elemShape, i)
                 |> Lowering.mapList (fun (elemShape, i) ->
-                    structuralEqLowering elemShape (tupleSlotValue elemShape a i) (tupleSlotValue elemShape b i))
+                    structuralEqLowering elemShape (tupleSlotValue elemShapes a i) (tupleSlotValue elemShapes b i))
             return allOf tests
         | OptionValue elemShape
         | ValueOptionValue elemShape ->
@@ -1277,16 +1276,24 @@ and private eqBodyLowering (shape: ValueShape) (a: HL.Expr) (b: HL.Expr) : Lower
                 // Equal sizes and equal left sizes put the two roots at the same
                 // in-order rank. Recurse without allocating lists, stopping at
                 // shared paths. A rotation can change ranks, not key order.
+                let keyShape, valShape =
+                    match shape with
+                    | TypedMapValue(k, v) -> k, v
+                    | TypedSetValue k -> k, EnumValue "__FSharpSetNoValue"
+                    | _ -> failwith "not a tree"
                 let node t =
                     match shape with
                     | TypedMapValue _ -> t
-                    | _ -> tupleSlotValue entry t 0
+                    | _ -> tupleSlotValue [ entry ] t 0
                 let! sameRoot = structuralEqLowering entry (node a) (node b)
-                let! sameLeft = structuralEqLowering shape (treeLeft a) (treeLeft b)
-                let! sameRight = structuralEqLowering shape (treeRight a) (treeRight b)
-                let aligned = rawSame (treeCount (treeLeft a)) (treeCount (treeLeft b))
+                let! sameLeft = structuralEqLowering shape (treeLeft keyShape valShape a) (treeLeft keyShape valShape b)
+                let! sameRight = structuralEqLowering shape (treeRight keyShape valShape a) (treeRight keyShape valShape b)
+                let aligned =
+                    rawSame
+                        (treeCountForShapes keyShape valShape (treeLeft keyShape valShape a))
+                        (treeCountForShapes keyShape valShape (treeLeft keyShape valShape b))
                 return unlessSame (
-                    HL.IfRawBool(rawSame (treeCount a) (treeCount b),
+                    HL.IfRawBool(rawSame (treeCountForShapes keyShape valShape a) (treeCountForShapes keyShape valShape b),
                         HL.IfRawBool(aligned, allOf [ sameLeft; sameRoot; sameRight ], ordered),
                         intLit 0L))
         | ArrayValue elemShape ->
@@ -1560,10 +1567,11 @@ and private cmpBodyLowering (shape: ValueShape) (a: HL.Expr) (b: HL.Expr) : Lowe
         match shape with
         | TupleValue _
         | AnonRecordValue _ ->
+            let elemShapes = tupleElementShapes shape
             let steps =
-                tupleElementShapes shape
+                elemShapes
                 |> List.mapi (fun i elemShape ->
-                    fun () -> structuralCompareLowering elemShape (tupleSlotValue elemShape a i) (tupleSlotValue elemShape b i))
+                    fun () -> structuralCompareLowering elemShape (tupleSlotValue elemShapes a i) (tupleSlotValue elemShapes b i))
             return! lexicographicLowering steps
         | OptionValue elemShape
         | ValueOptionValue elemShape ->
@@ -1699,9 +1707,11 @@ let private slotBitsOf (shape: ValueShape) (record: HL.Expr) (slot: int64) =
 /// The value "shape" of a Set's tree: a raw 0, and not any type a Map could have, so a Set and a
 /// Map<_, int> over one key type do not share functions (they enumerate differently).
 let private TreeSetValueShape = EnumValue "__FSharpSetNoValue"
-let private treeHeightOfNode (node: HL.Expr) = compactRecordFieldGet hashTableCountShape false node 4L
+let private treeHeightOfNode keyShape valueShape (node: HL.Expr) =
+    compactRecordFieldGet hashTableCountShape false node (avlNodeHeightSlot keyShape valueShape)
 /// The height of a tree, 0 for the empty one. `tree` is read several times: a variable.
-let private treeHeight (tree: HL.Expr) = HL.IfRawBool(rawNonZero tree, treeHeightOfNode tree, intLit 0L)
+let private treeHeight keyShape valueShape (tree: HL.Expr) =
+    HL.IfRawBool(rawNonZero tree, treeHeightOfNode keyShape valueShape tree, intLit 0L)
 
 let private avlFnsLowering (keyShape: ValueShape) (valueShape: ValueShape) : Lowering<AvlFns> =
     let instance = keyShape, valueShape
@@ -1709,9 +1719,16 @@ let private avlFnsLowering (keyShape: ValueShape) (valueShape: ValueShape) : Low
     | true, fns -> Lowering.result fns
     | _ ->
         // A tree is a node or 0, a node a heap record: every tree function returns a tagged value,
-        // as its tree parameters are. The key and value slots of a node travel as slot bits.
+        // as its tree parameters are. The key and value slots of a node travel as slot bits (or
+        // raw 64-bit values for 2-slot shapes).
         let tree prefix = Ident.withKind ValueKind.Value (freshIdent prefix)
-        let slotBits prefix shape = Ident.withKind (aggregateSlotBitsKind shape) (freshIdent prefix)
+        let keyIsTwoSlot = compactRecordFieldIsTwoSlot keyShape
+        let valueIsTwoSlot = compactRecordFieldIsTwoSlot valueShape
+        let valSlot = int64 (compactRecordFieldSlotCount keyShape)
+        let slotParamKind shape =
+            if compactRecordFieldIsTwoSlot shape then shapeValueKind shape
+            else aggregateSlotBitsKind shape
+        let slotBits prefix shape = Ident.withKind (slotParamKind shape) (freshIdent prefix)
         let fns =
             { Find = tree "tree_find"
               Add = tree "tree_add"
@@ -1721,9 +1738,19 @@ let private avlFnsLowering (keyShape: ValueShape) (valueShape: ValueShape) : Low
         let mkId, balId, removeMinId = tree "tree_mk", tree "tree_bal", tree "tree_remove_min"
         let mk k v l r = HL.PlainClosureCall(HL.Var mkId, [ k; v; l; r ])
         let bal k v l r = HL.PlainClosureCall(HL.Var balId, [ k; v; l; r ])
-        let treeKeySlot (node: HL.Expr) = slotBitsOf keyShape node 0L
-        let treeValueSlot (node: HL.Expr) = slotBitsOf valueShape node 1L
-        let keyValue (slot: HL.Expr) = aggregateSlotLoadExprForShape keyShape slot
+        let treeKeySlot (node: HL.Expr) =
+            if keyIsTwoSlot then compactRecordTwoSlotGet keyShape false node 0L
+            else slotBitsOf keyShape node 0L
+        let treeValueSlot (node: HL.Expr) =
+            if valueIsTwoSlot then compactRecordTwoSlotGet valueShape false node valSlot
+            else slotBitsOf valueShape node valSlot
+        let keyValue (slot: HL.Expr) =
+            if keyIsTwoSlot then slot
+            else aggregateSlotLoadExprForShape keyShape slot
+        let leftOf node = treeLeft keyShape valueShape node
+        let rightOf node = treeRight keyShape valueShape node
+        let heightOf tree = treeHeight keyShape valueShape tree
+        let countOf tree = treeCountForShapes keyShape valueShape tree
         let rawGt (a: HL.Expr) (b: HL.Expr) = HL.Op(ICmp(W64, Gt), [ a; b ])
         let let1 (id: Ident.Ident) value body = HL.Let([ id ], value, body)
 
@@ -1732,17 +1759,27 @@ let private avlFnsLowering (keyShape: ValueShape) (valueShape: ValueShape) : Low
             let kId, vId, lId, rId = slotBits "mk_k" keyShape, slotBits "mk_v" valueShape, tree "mk_l", tree "mk_r"
             let hlId, hrId = freshIdent "mk_hl", freshIdent "mk_hr"
             let l, r, hl, hr = HL.Var lId, HL.Var rId, HL.Var hlId, HL.Var hrId
+            let keyElems =
+                if keyIsTwoSlot then inlineFloat64StoreSlots (twoSlotFieldBits keyShape keyShape (HL.Var kId))
+                else [ HL.Var kId ]
+            let valElems =
+                if valueIsTwoSlot then inlineFloat64StoreSlots (twoSlotFieldBits valueShape valueShape (HL.Var vId))
+                else [ HL.Var vId ]
+            let roots =
+                compactRecordFieldSlotRoots keyShape
+                @ compactRecordFieldSlotRoots valueShape
+                @ [ true; true; false; false ]
             let body =
-                let1 hlId (treeHeight l) (
-                    let1 hrId (treeHeight r) (
+                let1 hlId (heightOf l) (
+                    let1 hrId (heightOf r) (
                         fsharpTupleNewWithMask
-                            [ HL.Var kId
-                              HL.Var vId
-                              l
-                              r
-                              rawAdd (HL.IfRawBool(rawGt hl hr, hl, hr)) (intLit 1L)
-                              rawAdd (rawAdd (treeCount l) (treeCount r)) (intLit 1L) ]
-                            [ aggregateSlotIsGcRoot keyShape; aggregateSlotIsGcRoot valueShape; true; true; false; false ]))
+                            (keyElems
+                             @ valElems
+                             @ [ l
+                                 r
+                                 rawAdd (HL.IfRawBool(rawGt hl hr, hl, hr)) (intLit 1L)
+                                 rawAdd (rawAdd (countOf l) (countOf r)) (intLit 1L) ])
+                            roots))
             structural.Defs.Add(mkId, HL.Params.plain [ kId; vId; lId; rId ], None, body)
 
         // bal: mk, rotating when the two sides differ by more than one.
@@ -1753,26 +1790,26 @@ let private avlFnsLowering (keyShape: ValueShape) (valueShape: ValueShape) : Low
             let k, v, l, r, hl, hr = HL.Var kId, HL.Var vId, HL.Var lId, HL.Var rId, HL.Var hlId, HL.Var hrId
             let inner, a, b = HL.Var innerId, HL.Var aId, HL.Var bId
             let leftHeavy =
-                let1 innerId (treeRight l) (
+                let1 innerId (rightOf l) (
                     HL.IfRawBool(
-                        rawGe (treeHeight (treeLeft l)) (treeHeight inner),
+                        rawGe (heightOf (leftOf l)) (heightOf inner),
                         // single rotation
-                        let1 bId (mk k v inner r) (mk (treeKeySlot l) (treeValueSlot l) (treeLeft l) b),
+                        let1 bId (mk k v inner r) (mk (treeKeySlot l) (treeValueSlot l) (leftOf l) b),
                         // double rotation
-                        let1 bId (mk k v (treeRight inner) r) (
-                            let1 aId (mk (treeKeySlot l) (treeValueSlot l) (treeLeft l) (treeLeft inner)) (
+                        let1 bId (mk k v (rightOf inner) r) (
+                            let1 aId (mk (treeKeySlot l) (treeValueSlot l) (leftOf l) (leftOf inner)) (
                                 mk (treeKeySlot inner) (treeValueSlot inner) a b))))
             let rightHeavy =
-                let1 innerId (treeLeft r) (
+                let1 innerId (leftOf r) (
                     HL.IfRawBool(
-                        rawGe (treeHeight (treeRight r)) (treeHeight inner),
-                        let1 aId (mk k v l inner) (mk (treeKeySlot r) (treeValueSlot r) a (treeRight r)),
-                        let1 aId (mk k v l (treeLeft inner)) (
-                            let1 bId (mk (treeKeySlot r) (treeValueSlot r) (treeRight inner) (treeRight r)) (
+                        rawGe (heightOf (rightOf r)) (heightOf inner),
+                        let1 aId (mk k v l inner) (mk (treeKeySlot r) (treeValueSlot r) a (rightOf r)),
+                        let1 aId (mk k v l (leftOf inner)) (
+                            let1 bId (mk (treeKeySlot r) (treeValueSlot r) (rightOf inner) (rightOf r)) (
                                 mk (treeKeySlot inner) (treeValueSlot inner) a b))))
             let body =
-                let1 hlId (treeHeight l) (
-                    let1 hrId (treeHeight r) (
+                let1 hlId (heightOf l) (
+                    let1 hrId (heightOf r) (
                         HL.IfRawBool(
                             rawGt hl (rawAdd hr (intLit 1L)),
                             leftHeavy,
@@ -1795,7 +1832,7 @@ let private avlFnsLowering (keyShape: ValueShape) (valueShape: ValueShape) : Low
                                             HL.IfRawBool(rawIsZero c,
                                                 HL.Seq(HL.Set(resultId, cur), HL.Set(curId, intLit 0L)),
                                                 HL.IfRawBool(rawLt c (intLit 0L),
-                                                    HL.Set(curId, treeLeft cur), HL.Set(curId, treeRight cur))))),
+                                                    HL.Set(curId, leftOf cur), HL.Set(curId, rightOf cur))))),
                                     result)))
                     structural.Defs.Add(fns.Find, HL.Params.plain [ keyId; treeId ], None, body))
                 (structuralCompareLowering keyShape (HL.Var keyId) (keyValue (treeKeySlot cur)))
@@ -1815,11 +1852,11 @@ let private avlFnsLowering (keyShape: ValueShape) (valueShape: ValueShape) : Low
                             let1 cmpId comparison (
                                 HL.IfRawBool(
                                     rawLt c (intLit 0L),
-                                    let1 subId (recur (treeLeft t)) (bal (treeKeySlot t) (treeValueSlot t) sub (treeRight t)),
+                                    let1 subId (recur (leftOf t)) (bal (treeKeySlot t) (treeValueSlot t) sub (rightOf t)),
                                     HL.IfRawBool(
                                         rawIsZero c,
-                                        mk k v (treeLeft t) (treeRight t),
-                                        let1 subId (recur (treeRight t)) (bal (treeKeySlot t) (treeValueSlot t) (treeLeft t) sub)))))
+                                        mk k v (leftOf t) (rightOf t),
+                                        let1 subId (recur (rightOf t)) (bal (treeKeySlot t) (treeValueSlot t) (leftOf t) sub)))))
                     structural.Defs.Add(fns.Add, HL.Params.plain [ kId; vId; treeId ], None, body))
                 (structuralCompareLowering keyShape (keyValue k) (keyValue (treeKeySlot t)))
 
@@ -1829,10 +1866,10 @@ let private avlFnsLowering (keyShape: ValueShape) (valueShape: ValueShape) : Low
             let t, sub = HL.Var treeId, HL.Var subId
             let body =
                 HL.IfRawBool(
-                    rawIsZero (treeLeft t),
-                    treeRight t,
-                    let1 subId (HL.PlainClosureCall(HL.Var removeMinId, [ treeLeft t ])) (
-                        bal (treeKeySlot t) (treeValueSlot t) sub (treeRight t)))
+                    rawIsZero (leftOf t),
+                    rightOf t,
+                    let1 subId (HL.PlainClosureCall(HL.Var removeMinId, [ leftOf t ])) (
+                        bal (treeKeySlot t) (treeValueSlot t) sub (rightOf t)))
             structural.Defs.Add(removeMinId, HL.Params.plain [ treeId ], None, body)
 
         // Remove (key, tree)
@@ -1841,7 +1878,7 @@ let private avlFnsLowering (keyShape: ValueShape) (valueShape: ValueShape) : Low
                 freshOfShape "rem_key" keyShape, tree "rem_tree", freshIdent "rem_cmp", freshIdent "rem_sub", freshIdent "rem_min"
             let key, t, c, sub, m = HL.Var keyId, HL.Var treeId, HL.Var cmpId, HL.Var subId, HL.Var minId
             let recur child = HL.PlainClosureCall(HL.Var fns.Remove, [ key; child ])
-            let minLoop = HL.rawBoolWhileLoop (rawNonZero (treeLeft m)) (HL.Set(minId, treeLeft m))
+            let minLoop = HL.rawBoolWhileLoop (rawNonZero (leftOf m)) (HL.Set(minId, leftOf m))
             Lowering.map
                 (fun comparison ->
                     let body =
@@ -1851,21 +1888,21 @@ let private avlFnsLowering (keyShape: ValueShape) (valueShape: ValueShape) : Low
                             let1 cmpId comparison (
                                 HL.IfRawBool(
                                     rawLt c (intLit 0L),
-                                    let1 subId (recur (treeLeft t)) (bal (treeKeySlot t) (treeValueSlot t) sub (treeRight t)),
+                                    let1 subId (recur (leftOf t)) (bal (treeKeySlot t) (treeValueSlot t) sub (rightOf t)),
                                     HL.IfRawBool(
                                         HL.Op(ICmp(W64, Gt), [ c; intLit 0L ]),
-                                        let1 subId (recur (treeRight t)) (bal (treeKeySlot t) (treeValueSlot t) (treeLeft t) sub),
+                                        let1 subId (recur (rightOf t)) (bal (treeKeySlot t) (treeValueSlot t) (leftOf t) sub),
                                         HL.IfRawBool(
-                                            rawIsZero (treeLeft t),
-                                            treeRight t,
+                                            rawIsZero (leftOf t),
+                                            rightOf t,
                                             HL.IfRawBool(
-                                                rawIsZero (treeRight t),
-                                                treeLeft t,
-                                                let1 minId (treeRight t) (
+                                                rawIsZero (rightOf t),
+                                                leftOf t,
+                                                let1 minId (rightOf t) (
                                                     HL.Seq(
                                                         minLoop,
-                                                        let1 subId (HL.PlainClosureCall(HL.Var removeMinId, [ treeRight t ])) (
-                                                            bal (treeKeySlot m) (treeValueSlot m) (treeLeft t) sub)))))))))
+                                                        let1 subId (HL.PlainClosureCall(HL.Var removeMinId, [ rightOf t ])) (
+                                                            bal (treeKeySlot m) (treeValueSlot m) (leftOf t) sub)))))))))
                     structural.Defs.Add(fns.Remove, HL.Params.plain [ keyId; treeId ], None, body))
                 (structuralCompareLowering keyShape key (keyValue (treeKeySlot t)))
 
@@ -1878,12 +1915,13 @@ let private avlFnsLowering (keyShape: ValueShape) (valueShape: ValueShape) : Low
                     HL.rawBoolWhileLoop
                         (rawNonZero t)
                         (HL.Seq(
-                            HL.Set(tailId, HL.PlainClosureCall(HL.Var fns.ToList, [ treeRight t; tail ])),
-                            HL.Seq(HL.Set(tailId, element), HL.Set(treeId, treeLeft t)))),
+                            HL.Set(tailId, HL.PlainClosureCall(HL.Var fns.ToList, [ rightOf t; tail ])),
+                            HL.Seq(HL.Set(tailId, element), HL.Set(treeId, leftOf t)))),
                     tail)
             let element =
                 if valueShape = TreeSetValueShape then
-                    listConsSlotBitsWithHeadShape (treeKeySlot t) tail keyShape
+                    if keyIsTwoSlot then listConsWithHeadShape (treeKeySlot t) tail keyShape
+                    else listConsSlotBitsWithHeadShape (treeKeySlot t) tail keyShape
                 else
                     listConsWithHeadShape t tail (TupleValue [ keyShape; valueShape ])
             structural.Defs.Add(fns.ToList, HL.Params.plain [ treeId; tailId ], None, body element)
@@ -1932,7 +1970,10 @@ let private setElementShapeOf (shape: ValueShape) =
 let private setAddValue (item: LoweredExpr) (set: LoweredExpr) : LoweredExpr =
     let elemShape = setElementShapeOf set.Shape
     let fns = avlFnsOf elemShape TreeSetValueShape
-    { Expr = HL.PlainClosureCall(HL.Var fns.Add, [ aggregateSlotExprForShape elemShape item.Expr; intLit 0L; set.Expr ]); Shape = set.Shape }
+    let itemSlot =
+        if compactRecordFieldIsTwoSlot elemShape then item.Expr
+        else aggregateSlotExprForShape elemShape item.Expr
+    { Expr = HL.PlainClosureCall(HL.Var fns.Add, [ itemSlot; intLit 0L; set.Expr ]); Shape = set.Shape }
 
 let private setRemoveValue (item: LoweredExpr) (set: LoweredExpr) : LoweredExpr =
     let elemShape = setElementShapeOf set.Shape
@@ -1952,10 +1993,16 @@ let private mapShapesOf (shape: ValueShape) =
 let private mapAddValue (key: LoweredExpr) (value: LoweredExpr) (map: LoweredExpr) : LoweredExpr =
     let keyShape, valueShape = mapShapesOf map.Shape
     let fns = avlFnsOf keyShape valueShape
+    let keySlot =
+        if compactRecordFieldIsTwoSlot keyShape then key.Expr
+        else aggregateSlotExprForShape keyShape key.Expr
+    let valSlot =
+        if compactRecordFieldIsTwoSlot valueShape then value.Expr
+        else aggregateSlotExprForShape valueShape value.Expr
     { Expr =
         HL.PlainClosureCall(
             HL.Var fns.Add,
-            [ aggregateSlotExprForShape keyShape key.Expr; aggregateSlotExprForShape valueShape value.Expr; map.Expr ])
+            [ keySlot; valSlot; map.Expr ])
       Shape = TypedMapValue(keyShape, valueShape) }
 
 let private mapRemoveValue (key: LoweredExpr) (map: LoweredExpr) : LoweredExpr =
@@ -1970,7 +2017,7 @@ let private mapFindNode (key: LoweredExpr) (map: LoweredExpr) =
 
 /// `Map.tryFind`: an option.
 let private mapTryFindValue (key: LoweredExpr) (map: LoweredExpr) : LoweredExpr =
-    let _, valueShape = mapShapesOf map.Shape
+    let keyShape, valueShape = mapShapesOf map.Shape
     let nodeId = freshIdent "map_found"
     { Expr =
         HL.Let(
@@ -1978,13 +2025,13 @@ let private mapTryFindValue (key: LoweredExpr) (map: LoweredExpr) : LoweredExpr 
             mapFindNode key map,
             HL.IfRawBool(
                 rawNonZero (HL.Var nodeId),
-                lowerOptionSome valueShape (aggregateSlotLoadExprForShape valueShape (slotBitsOf valueShape (HL.Var nodeId) 1L)),
+                lowerOptionSome valueShape (tupleSlotValue [ keyShape; valueShape ] (HL.Var nodeId) 1),
                 lowerOptionNone ()))
       Shape = OptionValue valueShape }
 
 /// `Map.find` / `m.[key]`: a missing key throws, as in .NET.
 let private mapFindValue (key: LoweredExpr) (map: LoweredExpr) : LoweredExpr =
-    let _, valueShape = mapShapesOf map.Shape
+    let keyShape, valueShape = mapShapesOf map.Shape
     let nodeId = freshIdent "map_found"
     { Expr =
         HL.Let(
@@ -1992,7 +2039,7 @@ let private mapFindValue (key: LoweredExpr) (map: LoweredExpr) : LoweredExpr =
             mapFindNode key map,
             HL.IfRawBool(
                 rawNonZero (HL.Var nodeId),
-                aggregateSlotLoadExprForShape valueShape (slotBitsOf valueShape (HL.Var nodeId) 1L),
+                tupleSlotValue [ keyShape; valueShape ] (HL.Var nodeId) 1,
                 throwExn KeyNotFoundChain (stringLit "The given key was not present in the dictionary.")))
       Shape = valueShape }
 
@@ -2013,8 +2060,9 @@ let private mapAsEntryList (map: LoweredExpr) : LoweredExpr =
 let private mapEntryParts (entry: LoweredExpr) : LoweredExpr * LoweredExpr =
     match entry.Shape with
     | TupleValue [ keyShape; valueShape ] ->
-        { Expr = tupleSlotValue keyShape entry.Expr 0; Shape = keyShape },
-        { Expr = tupleSlotValue valueShape entry.Expr 1; Shape = valueShape }
+        let entryShapes = [ keyShape; valueShape ]
+        { Expr = tupleSlotValue entryShapes entry.Expr 0; Shape = keyShape },
+        { Expr = tupleSlotValue entryShapes entry.Expr 1; Shape = valueShape }
     | other -> failwithf "typed-lower: a map entry is a (key, value) tuple, not a value of shape %A" other
 
 /// `Set.ofList` / `Set.ofSeq` / `set`: every element of `source` added in turn (so the result is
@@ -2218,11 +2266,12 @@ and private hashBodyLowering (shape: ValueShape) (v: HL.Expr) : Lowering<HL.Expr
                                 acc)))))
         | TupleValue _
         | AnonRecordValue _ ->
+            let elemShapes = tupleElementShapes shape
             let! parts =
-                tupleElementShapes shape
+                elemShapes
                 |> List.mapi (fun i elemShape -> elemShape, i)
                 |> Lowering.mapList (fun (elemShape, i) ->
-                    structuralHashLowering elemShape (tupleSlotValue elemShape v i))
+                    structuralHashLowering elemShape (tupleSlotValue elemShapes v i))
             return combineAll 23L parts
         | OptionValue elemShape
         | ValueOptionValue elemShape ->
@@ -2417,9 +2466,9 @@ let [<Literal>] private InitialBuckets = 8L
 let [<Literal>] private InitialShift = 29L
 let [<Literal>] private MaxBuckets = 32768L
 
-let private hashEntryNext (entry: HL.Expr) = compactRecordFieldGet hashEntrySlotShape true entry 3L
-let private hashEntrySetNext (entry: HL.Expr) (next: HL.Expr) = compactRecordFieldSet hashEntrySlotShape entry 3L next
-let private hashEntryIndex (entry: HL.Expr) = compactRecordFieldGet hashTableCountShape true entry 4L
+let private hashEntryNextAt (nextSlot: int64) (entry: HL.Expr) = compactRecordFieldGet hashEntrySlotShape true entry nextSlot
+let private hashEntrySetNextAt (nextSlot: int64) (entry: HL.Expr) (next: HL.Expr) = compactRecordFieldSet hashEntrySlotShape entry nextSlot next
+let private hashEntryIndexAt (indexSlot: int64) (entry: HL.Expr) = compactRecordFieldGet hashTableCountShape true entry indexSlot
 let private hashEntrySetInt (entry: HL.Expr) (slot: int64) (value: HL.Expr) =
     compactRecordFieldSet hashTableCountShape entry slot (compactRecordFieldStoredValue hashTableCountShape hashTableCountShape value)
 
@@ -2463,12 +2512,15 @@ let private tableKeyEq (keyShape: ValueShape) (a: HL.Expr) (b: HL.Expr) =
 
 /// Rebuild the buckets from the entries, at `shift` (a table of 2^(32 - shift) buckets). The new
 /// array is allocated first: a collection moves the table, not its meaning.
-let private hashTableRehashFn () : Ident.Ident =
-    match structural.TextFns.TryGetValue "hash_table_rehash" with
+let private hashTableRehashFn (payloadSlots: int) : Ident.Ident =
+    let fnKey = sprintf "hash_table_rehash_%d" payloadSlots
+    match structural.TextFns.TryGetValue fnKey with
     | true, id -> id
     | _ ->
-        let id = freshOfShape "hash_table_rehash" int32Shape
-        structural.TextFns["hash_table_rehash"] <- id
+        let hashSlot = int64 payloadSlots
+        let nextSlot = hashSlot + 1L
+        let id = freshOfShape fnKey int32Shape
+        structural.TextFns[fnKey] <- id
         let tableId, shiftId, bucketsId =
             Ident.withKind ValueKind.Value (freshIdent "rehash_table"), freshOfShape "rehash_shift" int64Shape, freshIdent "rehash_buckets"
         let entriesId, lenId, iId = freshIdent "rehash_entries", freshIdent "rehash_len", freshIdent "rehash_i"
@@ -2480,12 +2532,12 @@ let private hashTableRehashFn () : Ident.Ident =
                 [ entryId ],
                 fsharpResizeArrayGetRaw entries i,
                 HL.IfRawBool(
-                    rawGe (hashEntryHash entry) (intLit 0L),
+                    rawGe (hashEntryHashAt hashSlot entry) (intLit 0L),
                     HL.Let(
                         [ bucketId ],
-                        hashBucketOf (hashEntryHash entry) shift,
+                        hashBucketOf (hashEntryHashAt hashSlot entry) shift,
                         HL.Seq(
-                            hashEntrySetNext entry (arrayGetForShape hashBucketsShape buckets bucket),
+                            hashEntrySetNextAt nextSlot entry (arrayGetForShape hashBucketsShape buckets bucket),
                             emitIgnored (fsharpArraySetRawForShape UnknownValue buckets bucket entry) (intLit 0L))),
                     intLit 0L))
         let body =
@@ -2542,7 +2594,16 @@ and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape:
               AddNew = hash "hash_add_new"
               Set = hash "hash_set"
               Remove = hash "hash_remove" }
-        let entryKey (entry: HL.Expr) = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGetUnchecked entry 0L)
+        let valSlot = int64 (compactRecordFieldSlotCount keyShape)
+        let payloadSlots = hashEntryPayloadSlots keyShape valueShape
+        let hashSlot = hashEntryHashSlot keyShape valueShape
+        let nextSlot = hashEntryNextSlot keyShape valueShape
+        let indexSlot = hashEntryIndexSlot keyShape valueShape
+        let entryKey (entry: HL.Expr) = slottedTupleGet [ keyShape; valueShape ] entry 0
+        let entryHash (entry: HL.Expr) = hashEntryHashAt hashSlot entry
+        let entryNext (entry: HL.Expr) = hashEntryNextAt nextSlot entry
+        let entrySetNext (entry: HL.Expr) (next: HL.Expr) = hashEntrySetNextAt nextSlot entry next
+        let entryIndex (entry: HL.Expr) = hashEntryIndexAt indexSlot entry
         let bucketHead (table: HL.Expr) (hash: HL.Expr) =
             arrayGetForShape hashBucketsShape (cellGet hashTableShapes 1 table) (hashBucketOf hash (cellGet hashTableShapes 4 table))
 
@@ -2563,11 +2624,11 @@ and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape:
                                 (rawNonZero cur)
                                 (HL.IfRawBool(
                                     HL.IfRawBool(
-                                        rawSame (hashEntryHash cur) (HL.Var hashId),
+                                        rawSame (entryHash cur) (HL.Var hashId),
                                         tableKeyEq keyShape (entryKey cur) (HL.Var keyId),
                                         intLit 0L),
                                     HL.Seq(HL.Set(resultId, cur), HL.Set(curId, intLit 0L)),
-                                    HL.Set(curId, hashEntryNext cur))),
+                                    HL.Set(curId, entryNext cur))),
                             result)))
             structural.Defs.Add(fns.FindHashed, HL.Params.plain [ tableId; keyId; hashId ], None, body)
 
@@ -2596,16 +2657,24 @@ and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape:
                         rawAnd
                             (HL.Op(ICmp(W64, Gt), [ HL.Var shiftId; intLit 17L ]))
                             (HL.Op(ICmp(W64, Gt), [ hashTableCount table; HL.Op(IShl W64, [ intLit 1L; rawSub (intLit 32L) (HL.Var shiftId) ]) ])),
-                        emitIgnored (HL.PlainClosureCall(HL.Var(hashTableRehashFn ()), [ table; rawSub (HL.Var shiftId) (intLit 1L) ])) (intLit 0L),
+                        emitIgnored (HL.PlainClosureCall(HL.Var(hashTableRehashFn payloadSlots), [ table; rawSub (HL.Var shiftId) (intLit 1L) ])) (intLit 0L),
                         intLit 0L))
             let newEntry =
-                let fields =
-                    [ aggregateSlotExprForShape keyShape (HL.Var keyId)
-                      aggregateSlotExprForShape valueShape (HL.Var valueId)
-                      HL.Var hashId
-                      intLit 0L
-                      intLit 0L ]
-                let roots = [ aggregateSlotIsGcRoot keyShape; aggregateSlotIsGcRoot valueShape; false; true; false ]
+                let keySlots =
+                    if compactRecordFieldIsTwoSlot keyShape then
+                        inlineFloat64StoreSlots (twoSlotFieldBits keyShape keyShape (HL.Var keyId))
+                    else
+                        [ aggregateSlotExprForShape keyShape (HL.Var keyId) ]
+                let valSlots =
+                    if compactRecordFieldIsTwoSlot valueShape then
+                        inlineFloat64StoreSlots (twoSlotFieldBits valueShape valueShape (HL.Var valueId))
+                    else
+                        [ aggregateSlotExprForShape valueShape (HL.Var valueId) ]
+                let fields = keySlots @ valSlots @ [ HL.Var hashId; intLit 0L; intLit 0L ]
+                let roots =
+                    compactRecordFieldSlotRoots keyShape
+                    @ compactRecordFieldSlotRoots valueShape
+                    @ [ false; true; false ]
                 if weakKeys then fsharpWeakRecordNewNamed "__FSharpIdentityEntry" (fields @ [ intLit 0L ]) (roots @ [ false ])
                 else fsharpTupleNewWithMask fields roots
             // GC: no raw integer is carried across an allocation in a variable. The entry is
@@ -2627,12 +2696,12 @@ and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape:
                                 free,
                                 fsharpResizeArrayLengthRaw (hashTableEntries table)),
                             HL.Seq(
-                                hashEntrySetInt entry 4L slot,
+                                hashEntrySetInt entry indexSlot slot,
                                 HL.Let(
                                     [ bucketId ],
-                                    hashBucketOf (hashEntryHash entry) (cellGet hashTableShapes 4 table),
+                                    hashBucketOf (entryHash entry) (cellGet hashTableShapes 4 table),
                                     HL.Seq(
-                                        hashEntrySetNext entry (arrayGetForShape hashBucketsShape (cellGet hashTableShapes 1 table) bucket),
+                                        entrySetNext entry (arrayGetForShape hashBucketsShape (cellGet hashTableShapes 1 table) bucket),
                                         HL.Seq(
                                             emitIgnored (fsharpArraySetRawForShape UnknownValue (cellGet hashTableShapes 1 table) bucket entry) (intLit 0L),
                                             HL.Seq(
@@ -2644,7 +2713,7 @@ and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape:
                                                             [ deadId ],
                                                             fsharpResizeArrayGetRaw (hashTableEntries table) slot,
                                                             HL.Seq(
-                                                                cellSet hashTableShapes 3 table (hashEntryIndex dead),
+                                                                cellSet hashTableShapes 3 table (entryIndex dead),
                                                                 emitIgnored (fsharpResizeArraySetRaw (hashTableEntries table) slot entry) (intLit 0L))),
                                                         emitIgnored (fsharpResizeArrayPush (hashTableEntries table) entry) (intLit 0L)),
                                                     grow)))))))))
@@ -2655,6 +2724,11 @@ and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape:
             let tableId, keyId, valueId, hashId, foundId =
                 table "set_table", key "set_key", freshOfShape "set_value" valueShape, freshIdent "set_hash", freshIdent "set_found"
             let args = [ HL.Var tableId; HL.Var keyId; HL.Var valueId; HL.Var hashId ]
+            let updateValue =
+                if compactRecordFieldIsTwoSlot valueShape then
+                    compactRecordTwoSlotSet (HL.Var foundId) valSlot (twoSlotFieldBits valueShape valueShape (HL.Var valueId))
+                else
+                    slotSetOf valueShape (HL.Var foundId) valSlot (aggregateSlotExprForShape valueShape (HL.Var valueId))
             let body =
                 HL.Let(
                     [ hashId ],
@@ -2664,9 +2738,7 @@ and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape:
                         HL.PlainClosureCall(HL.Var fns.FindHashed, [ HL.Var tableId; HL.Var keyId; HL.Var hashId ]),
                         HL.IfRawBool(
                             rawNonZero (HL.Var foundId),
-                            HL.Seq(
-                                slotSetOf valueShape (HL.Var foundId) 1L (aggregateSlotExprForShape valueShape (HL.Var valueId)),
-                                intLit 0L),
+                            HL.Seq(updateValue, intLit 0L),
                             emitIgnored (HL.PlainClosureCall(HL.Var fns.AddNew, args)) (intLit 0L))))
             structural.Defs.Add(fns.Set, HL.Params.plain [ tableId; keyId; valueId ], None, body)
 
@@ -2679,31 +2751,37 @@ and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape:
                 HL.Var tableId, HL.Var prevId, HL.Var curId, HL.Var foundId, HL.Var nextId, HL.Var bucketId
             let hash = HL.Var hashId
             let matches =
-                HL.IfRawBool(rawSame (hashEntryHash cur) hash, tableKeyEq keyShape (entryKey cur) (HL.Var keyId), intLit 0L)
+                HL.IfRawBool(rawSame (entryHash cur) hash, tableKeyEq keyShape (entryKey cur) (HL.Var keyId), intLit 0L)
+            let clearKey =
+                if aggregateSlotIsGcRoot keyShape then fsharpPackedFieldSet cur 0L (intLit 0L)
+                else intLit 0L
+            let clearVal =
+                if aggregateSlotIsGcRoot valueShape then fsharpPackedFieldSet cur valSlot (intLit 0L)
+                else intLit 0L
             let unlink =
                 HL.Let(
                     [ nextId ],
-                    hashEntryNext cur,
+                    entryNext cur,
                     HL.Seq(
                         HL.IfRawBool(
                             rawNonZero prev,
-                            hashEntrySetNext prev next,
+                            entrySetNext prev next,
                             emitIgnored (fsharpArraySetRawForShape UnknownValue (cellGet hashTableShapes 1 table) bucket next) (intLit 0L)),
                         HL.Seq(
                             // The dead entry stays in its slot and chains the free slots; it holds
                             // no reference to the key or value any more.
-                            hashEntrySetInt cur 2L (intLit -1L),
+                            hashEntrySetInt cur hashSlot (intLit -1L),
                             HL.Seq(
-                                fsharpPackedFieldSet cur 0L (intLit 0L),
+                                clearKey,
                                 HL.Seq(
-                                    fsharpPackedFieldSet cur 1L (intLit 0L),
+                                    clearVal,
                                     HL.Seq(
-                                        hashEntrySetNext cur (intLit 0L),
+                                        entrySetNext cur (intLit 0L),
                                         HL.Let(
                                             [ indexId ],
-                                            hashEntryIndex cur,
+                                            entryIndex cur,
                                             HL.Seq(
-                                                hashEntrySetInt cur 4L (cellGet hashTableShapes 3 table),
+                                                hashEntrySetInt cur indexSlot (cellGet hashTableShapes 3 table),
                                                 HL.Seq(
                                                     cellSet hashTableShapes 3 table (HL.Var indexId),
                                                     HL.Seq(
@@ -2731,13 +2809,13 @@ and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape:
                                             (HL.IfRawBool(
                                                 matches,
                                                 HL.Seq(unlink, HL.Set(curId, intLit 0L)),
-                                                HL.Seq(HL.Set(prevId, cur), HL.Set(curId, hashEntryNext cur)))),
+                                                HL.Seq(HL.Set(prevId, cur), HL.Set(curId, entryNext cur)))),
                                         found))))))
             structural.Defs.Add(fns.Remove, HL.Params.plain [ tableId; keyId ], None, body)
         fns
 
-let private hashValueOfEntry (valueShape: ValueShape) (entry: HL.Expr) =
-    aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGetUnchecked entry 1L)
+let private hashValueOfEntry (keyShape: ValueShape) (valueShape: ValueShape) (entry: HL.Expr) =
+    slottedTupleGet [ keyShape; valueShape ] entry 1
 
 /// `t.[key]`, `d.TryGetValue` & co: the entry of `key`, or 0.
 let private hashFind (keyShape: ValueShape) (valueShape: ValueShape) (table: HL.Expr) (key: HL.Expr) =
@@ -2802,7 +2880,7 @@ let private dictionaryGet (keyShape: ValueShape) (valueShape: ValueShape) (table
             hashFind keyShape valueShape table keyVar,
             HL.IfRawBool(
                 rawNonZero (HL.Var entryId),
-                hashValueOfEntry valueShape (HL.Var entryId),
+                hashValueOfEntry keyShape valueShape (HL.Var entryId),
                 throwExn
                     KeyNotFoundChain
                     (concat (concat (stringLit "The given key '") (keyText { key with Expr = keyVar })) (stringLit "' was not present in the dictionary.")))))
@@ -2816,12 +2894,8 @@ let private dictionaryTryGetTuple (keyShape: ValueShape) (valueShape: ValueShape
         hashFind keyShape valueShape table key,
         HL.IfRawBool(
             rawNonZero entry,
-            fsharpTupleNewWithMask
-                [ intLit 1L; slotBitsOf valueShape entry 1L ]
-                [ false; aggregateSlotIsGcRoot valueShape ],
-            fsharpTupleNewWithMask
-                [ intLit 0L; aggregateSlotExprForShape valueShape (zeroValueForShape valueShape) ]
-                [ false; aggregateSlotIsGcRoot valueShape ]))
+            slottedTupleNew [ int32Shape; valueShape ] [ intLit 1L; hashValueOfEntry keyShape valueShape entry ],
+            slottedTupleNew [ int32Shape; valueShape ] [ intLit 0L; zeroValueForShape valueShape ]))
 
 // The identity table behind `PhysicalHash`: a hash table keyed on the reference, in a cell
 // [table; collection count at the last refresh; next id]. A collection moves the keys, and the
@@ -2855,7 +2929,7 @@ let private physicalHashBody (cell: HL.Expr) (objId: Ident.Ident) =
     // list (as `Remove` leaves one: hash -1, no value, its index slot chaining the free slots).
     let refreshEntry =
         HL.IfRawBool(
-            rawGe (hashEntryHash entry) (intLit 0L),
+            rawGe (hashEntryHashAt 2L entry) (intLit 0L),
             HL.IfRawBool(
                 rawEq (slotBitsOf UnknownValue entry 0L) (intLit 0L),
                 HL.Seq(
@@ -2863,7 +2937,7 @@ let private physicalHashBody (cell: HL.Expr) (objId: Ident.Ident) =
                     HL.Seq(
                         fsharpPackedFieldSet entry 1L (intLit 0L),
                         HL.Seq(
-                            hashEntrySetNext entry (intLit 0L),
+                            hashEntrySetNextAt 3L entry (intLit 0L),
                             HL.Seq(
                                 hashEntrySetInt entry 4L (cellGet hashTableShapes 3 table),
                                 HL.Seq(
@@ -2891,7 +2965,7 @@ let private physicalHashBody (cell: HL.Expr) (objId: Ident.Ident) =
                                 fsharpResizeArrayGetRaw entries i,
                                 HL.Seq(refreshEntry, HL.Set(iId, rawAdd i (intLit 1L))))),
                         emitIgnored
-                            (HL.PlainClosureCall(HL.Var(hashTableRehashFn ()), [ table; cellGet hashTableShapes 4 table ]))
+                            (HL.PlainClosureCall(HL.Var(hashTableRehashFn (hashEntryPayloadSlots UnknownValue int32Shape)), [ table; cellGet hashTableShapes 4 table ]))
                             (intLit 0L)))))
     // The rehash allocates, so it can itself be overtaken by a collection: the stamp is the count
     // from BEFORE the pass, and the pass repeats until no collection has happened since.
@@ -4316,18 +4390,17 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
         if elemShapes.Length <> args.Length then
             return unsupported (sprintf "tuple arity %d vs %d element types" args.Length elemShapes.Length) e
         else
-        let! elems =
-            Lowering.map2List (fun shape arg -> lower env arg |> Lowering.map (aggregateSlotExprForShape shape)) elemShapes args
-        return fsharpTupleNewWithMask elems (elemShapes |> List.map aggregateSlotIsGcRoot)
+        let! elems = Lowering.mapList (lower env) args
+        return slottedTupleNew elemShapes elems
 
     | TupleGet(ty, index, target) ->
         let target = peelAddress target
         let elemShapes = (instantiate env ty).GenericArguments |> Seq.map shapeOfFSharpType |> List.ofSeq
         match List.tryItem index elemShapes with
         | None -> return unsupported (sprintf "tuple element %d out of range" index) e
-        | Some elemShape ->
+        | Some _ ->
             let! value = lower env target
-            return aggregateSlotLoadExprForShape elemShape (fsharpPackedFieldGetUnchecked value (int64 index))
+            return slottedTupleGet elemShapes value index
 
     // An anonymous record `{| A = ..; B = .. |}` is a tuple of its fields in SORTED-name order,
     // which is the order FCS reports both the field types and the arguments in.
@@ -4336,17 +4409,16 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
         if elemShapes.Length <> args.Length then
             return unsupported (sprintf "anonymous record with %d fields but %d values" elemShapes.Length args.Length) e
         else
-        let! elems =
-            Lowering.map2List (fun shape arg -> lower env arg |> Lowering.map (aggregateSlotExprForShape shape)) elemShapes args
-        return fsharpTupleNewWithMask elems (elemShapes |> List.map aggregateSlotIsGcRoot)
+        let! elems = Lowering.mapList (lower env) args
+        return slottedTupleNew elemShapes elems
 
     | AnonRecordGet(target, ty, index) ->
         let elemShapes = (instantiate env ty).GenericArguments |> Seq.map shapeOfFSharpType |> List.ofSeq
         match List.tryItem index elemShapes with
         | None -> return unsupported (sprintf "anonymous record field %d out of range" index) e
-        | Some elemShape ->
+        | Some _ ->
             let! value = lower env target
-            return aggregateSlotLoadExprForShape elemShape (fsharpPackedFieldGetUnchecked value (int64 index))
+            return slottedTupleGet elemShapes value index
 
     | NewArray(elemTy, args) ->
         let elemShape = shapeOfIn env elemTy
@@ -5598,7 +5670,7 @@ and private lowerUnionCaseGet env (e: FSharpExpr) (target: FSharpExpr) (ty: FSha
     | ListEntity, "Tail" -> return listTailUnchecked value
     | ListEntity, name -> return unsupported (sprintf "F# list field '%s'" name) e
     | (OptionEntity | ValueOptionEntity), _ ->
-        return aggregateSlotLoadExprForShape (elemTyOf 0) (compactUnionField value 0)
+        return slottedOptionGet (elemTyOf 0) value
     | ResultEntity, _ ->
         let payload = if case.Name = "Error" then elemTyOf 1 else elemTyOf 0
         return aggregateSlotLoadExprForShape payload (compactUnionField value 0)
@@ -6493,10 +6565,18 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
         one x (fun v -> { Expr = Ops.op(Ops.FSharpBoolUnary Ops.BoolNot, [ v.Expr ]); Shape = int32Shape })
     | SymbolKeys.OpFst, [ x ] ->
         one x (fun v ->
-            { Expr = aggregateSlotLoadExprForShape resultShape (fsharpPackedFieldGetUnchecked v.Expr 0L); Shape = resultShape })
+            let elemShapes =
+                match v.Shape with
+                | TupleValue elems -> elems
+                | _ -> [ resultShape; UnknownValue ]
+            { Expr = slottedTupleGet elemShapes v.Expr 0; Shape = resultShape })
     | SymbolKeys.OpSnd, [ x ] ->
         one x (fun v ->
-            { Expr = aggregateSlotLoadExprForShape resultShape (fsharpPackedFieldGetUnchecked v.Expr 1L); Shape = resultShape })
+            let elemShapes =
+                match v.Shape with
+                | TupleValue elems -> elems
+                | _ -> [ UnknownValue; resultShape ]
+            { Expr = slottedTupleGet elemShapes v.Expr 1; Shape = resultShape })
     | SymbolKeys.OpAppend, [ left; right ] ->
         pair left right (fun l r ->
             match tryLowerListAppendValues l r with
@@ -6881,7 +6961,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.SetMaxElement, [ source ] ->
         one source (fun v ->
             match tryLowerCollectionTryLastValue (treeToList v) with
-            | Some last -> { Expr = aggregateSlotLoadExprForShape resultShape (lowerOptionGetValue last.Expr); Shape = resultShape }
+            | Some last -> { Expr = slottedOptionGet resultShape last.Expr; Shape = resultShape }
             | None -> bad "Set.maxElement")
     | SymbolKeys.SetRemove, [ item; source ] ->
         pair item source (fun x src -> { setRemoveValue x src with Shape = resultShape })
@@ -6964,7 +7044,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.OptionOp FSharpOptionGet, [ x ] ->
         one x (fun v ->
             let elem = optionElementShape v.Shape
-            { Expr = aggregateSlotLoadExprForShape elem (lowerOptionGetValue v.Expr); Shape = elem })
+            { Expr = slottedOptionGet elem v.Expr; Shape = elem })
     | SymbolKeys.OptionDefaultValue, [ fallback; x ] ->
         lowering {
             match! tryFuseOptionPipeline env resultShape x (OptionDefaultValueConsumer fallback) with
@@ -6981,7 +7061,8 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
             let! opt = valueOf env x
             let elemShape =
                 match opt.Shape with
-                | OptionValue elemShape -> elemShape
+                | OptionValue elemShape
+                | ValueOptionValue elemShape -> elemShape
                 | other -> bad (sprintf "Option operation over a value of shape %A" other)
             let optId = freshIdent "option_op"
             let o = HL.Var optId
@@ -7041,7 +7122,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
                             v.Expr,
                             HL.IfRawBool(
                                 privateOptionSomeTest (HL.Var optionId),
-                                aggregateSlotLoadExprForShape elem (lowerOptionGetValue (HL.Var optionId)),
+                                slottedOptionGet elem (HL.Var optionId),
                                 fallback.Expr))
                       Shape = elem }
         }
@@ -7364,8 +7445,9 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
                 let pairId = freshIdent "dict_pair"
                 let cur = HL.Var curId
                 let pair = HL.Var pairId
+                let elemShapes = [ keyShape; valueShape ]
                 let store =
-                    hashSet keyShape valueShape (HL.Var dictId) (tupleSlotValue keyShape pair 0) (tupleSlotValue valueShape pair 1)
+                    hashSet keyShape valueShape (HL.Var dictId) (tupleSlotValue elemShapes pair 0) (tupleSlotValue elemShapes pair 1)
                 let loop =
                     HL.rawBoolWhileLoop
                         (listIsConsRaw cur)
@@ -7694,7 +7776,7 @@ and private lowerMapChangeApplier env (key: LoweredExpr) (fnExpr: FSharpExpr) (s
         let! changed = apply (OptionValue valueShape) [ { Expr = HL.Var currentId; Shape = OptionValue valueShape } ]
         let withoutKey = mapRemoveValue keyValue sourceValue
         let newValue =
-            { Expr = aggregateSlotLoadExprForShape valueShape (lowerOptionGetValue (HL.Var changedId)); Shape = valueShape }
+            { Expr = slottedOptionGet valueShape (HL.Var changedId); Shape = valueShape }
         let baseMap = { Expr = HL.Var baseId; Shape = TypedMapValue(keyShape, valueShape) }
         let added = mapAddValue keyValue newValue baseMap
         let body = HL.IfRawBool(privateOptionSomeTest (HL.Var changedId), added.Expr, HL.Var baseId)
@@ -7811,7 +7893,7 @@ and private tryFuseOptionPipeline env (resultShape: ValueShape) (sourceExpr: FSh
                     let dVar = HL.Var dId
                     let baseElemShape = optionElementShape baseVal.Shape
                     let baseItem =
-                        { Expr = aggregateSlotLoadExprForShape baseElemShape (lowerOptionGetValue (HL.Var baseId))
+                        { Expr = slottedOptionGet baseElemShape (HL.Var baseId)
                           Shape = baseElemShape }
                     let rec buildBindOrMap (curItem: LoweredExpr) (remaining: OptionPipelineStage list) = lowering {
                         match remaining with
@@ -7829,7 +7911,7 @@ and private tryFuseOptionPipeline env (resultShape: ValueShape) (sourceExpr: FSh
                             let boundId = freshOfShape "option_fused_bind" bound.Shape
                             let boundElemShape = optionElementShape bound.Shape
                             let nextItem =
-                                { Expr = aggregateSlotLoadExprForShape boundElemShape (lowerOptionGetValue (HL.Var boundId))
+                                { Expr = slottedOptionGet boundElemShape (HL.Var boundId)
                                   Shape = boundElemShape }
                             let! restExpr, outShape = buildBindOrMap nextItem rest
                             let expr =
@@ -7864,7 +7946,7 @@ and private tryFuseOptionPipeline env (resultShape: ValueShape) (sourceExpr: FSh
                     let baseId = freshOfShape "option_fused_src" baseVal.Shape
                     let baseElemShape = optionElementShape baseVal.Shape
                     let baseItem =
-                        { Expr = aggregateSlotLoadExprForShape baseElemShape (lowerOptionGetValue (HL.Var baseId))
+                        { Expr = slottedOptionGet baseElemShape (HL.Var baseId)
                           Shape = baseElemShape }
                     let rec applyMapStages (curItem: LoweredExpr) (remaining: OptionPipelineStage list) = lowering {
                         match remaining with
@@ -8212,7 +8294,7 @@ and private tryFuseListPipeline env (trailingStages: ListPipelineStage list) (so
                         let chosenId = freshOfShape "list_fused_choose" applied.Shape
                         let elemShape = optionElementShape applied.Shape
                         let nextItem =
-                            { Expr = aggregateSlotLoadExprForShape elemShape (lowerOptionGetValue (HL.Var chosenId))
+                            { Expr = slottedOptionGet elemShape (HL.Var chosenId)
                               Shape = elemShape }
                         let! restExpr = buildStageChain nextItem rest
                         return
@@ -8310,7 +8392,7 @@ and private tryLowerByrefOutParamCall env (objOpt: FSharpExpr option) (name: str
                                 [ entryId ], hashFind keyShape valueShape dict.Expr key.Expr,
                                 HL.IfRawBool(
                                     rawNonZero entry,
-                                    HL.Seq(HL.Set(outId, hashValueOfEntry valueShape entry), intLit 1L),
+                                    HL.Seq(HL.Set(outId, hashValueOfEntry keyShape valueShape entry), intLit 1L),
                                     HL.Seq(HL.Set(outId, zeroValueForShape valueShape), intLit 0L)))
                           Shape = int32Shape }
                 | _ -> return None
@@ -8460,13 +8542,13 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args:
 /// overloads apart.
 and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: string) (parameterTypes: string list) (args: LoweredExpr list) (rawArgExprs: FSharpExpr list) : Lowering<LoweredExpr option> =
     match name, receiver.Shape, args with
-    | "get_Values", DictionaryValue(_, valueShape), [] ->
+    | "get_Values", DictionaryValue(keyShape, valueShape), [] ->
         // Mapping the entries invokes an Applier; keep it on the active lowering worklist.
         let entries = hashTableToListValue receiver
         let apply : Applier =
             fun _ args ->
                 match args with
-                | [ entry ] -> Lowering.result { Expr = tupleSlotValue valueShape entry.Expr 1; Shape = valueShape }
+                | [ entry ] -> Lowering.result { Expr = tupleSlotValue [ keyShape; valueShape ] entry.Expr 1; Shape = valueShape }
                 | _ -> failwith "typed-lower: Dictionary.Values step expects one entry"
         Lowering.map Some (lowerListMapValueWithResultShape apply valueShape entries)
     | _ ->
@@ -8609,10 +8691,10 @@ and private tryLowerTypedInstanceMethodDirect env (receiver: LoweredExpr) (name:
     | ("get_Count" | "Count"), (TypedMapValue _ | TypedSetValue _), [] -> Some { Expr = lowerLengthValue receiver; Shape = int32Shape }
     | "get_IsEmpty", (TypedMapValue _ | TypedSetValue _), [] -> Some { Expr = lowerIsEmptyValue receiver; Shape = int32Shape }
     // A map entry (`KeyValuePair`) is the (key, value) tuple.
-    | "get_Key", ClassValue("System.Collections.Generic.KeyValuePair`2", [ keyShape; _ ]), [] ->
-        Some { Expr = tupleSlotValue keyShape receiver.Expr 0; Shape = keyShape }
-    | "get_Value", ClassValue("System.Collections.Generic.KeyValuePair`2", [ _; valueShape ]), [] ->
-        Some { Expr = tupleSlotValue valueShape receiver.Expr 1; Shape = valueShape }
+    | "get_Key", ClassValue("System.Collections.Generic.KeyValuePair`2", [ keyShape; valueShape ]), [] ->
+        Some { Expr = tupleSlotValue [ keyShape; valueShape ] receiver.Expr 0; Shape = keyShape }
+    | "get_Value", ClassValue("System.Collections.Generic.KeyValuePair`2", [ keyShape; valueShape ]), [] ->
+        Some { Expr = tupleSlotValue [ keyShape; valueShape ] receiver.Expr 1; Shape = valueShape }
     | ("Push"), (ResizeArrayValue elemShape | StackValue elemShape), [ value ] ->
         Some { Expr = resizeArrayPushValue elemShape receiver.Expr value.Expr; Shape = int32Shape }
     | ("get_Item" | "Item"), (ResizeArrayValue elemShape), [ index ] ->
@@ -8946,9 +9028,7 @@ and private tryLowerTypedNumericTryParse env (e: FSharpExpr) (name: string) (arg
                     return Some
                         { Expr =
                             lowerFloatTryParseValue strArg.Expr styles valueShape (fun ok value ->
-                                fsharpTupleNewWithMask
-                                    [ ok; aggregateSlotExprForShape valueShape value ]
-                                    [ false; aggregateSlotIsGcRoot valueShape ])
+                                slottedTupleNew [ int32Shape; valueShape ] [ ok; value ])
                           Shape = TupleValue [ int32Shape; valueShape ] }
                 | (strExpr :: _) as realArgs ->
                     let! strArg = valueOf env strExpr
@@ -8975,9 +9055,9 @@ and private tryLowerTypedNumericTryParse env (e: FSharpExpr) (name: string) (arg
                                 [ parsedId ], parsedValue,
                                 HL.Let(
                                     [ okId ], okExpr,
-                                    fsharpTupleNewWithMask
-                                        [ ok; aggregateSlotExprForShape valueShape (HL.IfRawBool(ok, valueOnSuccess, valueOnFailure)) ]
-                                        [ false; aggregateSlotIsGcRoot valueShape ]))
+                                    slottedTupleNew
+                                        [ int32Shape; valueShape ]
+                                        [ ok; HL.IfRawBool(ok, valueOnSuccess, valueOnFailure) ]))
                           Shape = TupleValue [ int32Shape; valueShape ] }
                 | [] -> return None
             | _ -> return None

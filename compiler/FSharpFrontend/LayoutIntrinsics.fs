@@ -570,12 +570,15 @@ let mutable stringEqualHook : HL.Expr -> HL.Expr -> HL.Expr =
 /// A Set or Map as the sorted cons list of its elements (SETS AND MAPS in TypedLower).
 let mutable treeToListHook : LoweredExpr -> LoweredExpr = fun _ -> failwith "a Set or Map outside the typed lowering"
 
-/// The number of elements of a tree (0 is the empty tree). `size` is slot 5 of a node.
-let treeCount (tree: HL.Expr) =
+/// The number of elements of a tree (0 is the empty tree).
+let treeCountForShapes keyShape valueShape (tree: HL.Expr) =
     HL.IfRawBool(
         HL.Op(ICmp(W64, Ne), [tree; intLit 0L]),
-        compactRecordFieldGet (IntValue(W32, Signed)) false tree 5L,
+        compactRecordFieldGet (IntValue(W32, Signed)) false tree (avlNodeSizeSlot keyShape valueShape),
         intLit 0L)
+
+let treeCount (tree: HL.Expr) =
+    treeCountForShapes UnknownValue UnknownValue tree
 
 
 let mutable freshCounter = 0
@@ -967,7 +970,8 @@ let hashTableCountShape = IntValue(W32, Signed)
 let hashTableEntries (table: HL.Expr) = compactRecordFieldGet hashTableEntriesShape true table 0L
 let hashTableCount (table: HL.Expr) = compactRecordFieldGet hashTableCountShape true table 2L
 /// An entry's hash: negative once the entry has been removed.
-let hashEntryHash (entry: HL.Expr) = compactRecordFieldGet hashTableCountShape true entry 2L
+let hashEntryHashAt hashSlot (entry: HL.Expr) = compactRecordFieldGet hashTableCountShape true entry hashSlot
+let hashEntryHash (entry: HL.Expr) = hashEntryHashAt 2L entry
 
 /// Which of the two throwing forms of an operation on an empty list: `.Head` / `.Tail` throw
 /// InvalidOperationException, `List.head` / `List.tail` ArgumentException.
@@ -981,11 +985,7 @@ let lowerOptionNone () =
     intLit (smi 0L)
 
 let lowerOptionSomeValue (value: LoweredExpr) =
-    fsharpBuiltin
-        (fsharpAggregateCtorWithMask
-            (sprintf "fsharp_union_new:%s:Some" fsharpOptionUnionName)
-            [false; aggregateSlotIsGcRoot value.Shape])
-        [intLit (smi 1L); aggregateSlotExpr value]
+    slottedOptionSome value.Shape value.Expr
 
 type FSharpOptionOperation =
     | FSharpOptionBind
@@ -1067,7 +1067,8 @@ type FSharpCollectionOperation =
 
 let optionElementShape shape =
     match shape with
-    | OptionValue elemShape -> elemShape
+    | OptionValue elemShape
+    | ValueOptionValue elemShape -> elemShape
     | _ -> UnknownValue
 
 let mapKeyValueShapes shape =
@@ -1170,7 +1171,7 @@ and tryLowerTypedFSharpPropertyGet (receiver: LoweredExpr) prop =
             Some { Expr = lowerLazyForceValue valueShape receiver.Expr; Shape = valueShape }
         | OptionValue valueShape
         | ValueOptionValue valueShape ->
-            Some { Expr = aggregateSlotLoadExprForShape valueShape (lowerOptionGetValue receiver.Expr); Shape = valueShape }
+            Some { Expr = slottedOptionGet valueShape receiver.Expr; Shape = valueShape }
         | RegexMatchValue ->
             let matchId = freshIdent "regex_match_value"
             let matchValue = HL.Var matchId
@@ -1538,7 +1539,10 @@ and eqExpr (left: LoweredExpr) (right: LoweredExpr) =
 and eqExprShapeDriven (left: LoweredExpr) (right: LoweredExpr) =
     match left.Shape, right.Shape with
     | TupleValue xs, TupleValue ys when xs.Length = ys.Length -> emitShapeComparison false left right
-    | OptionValue _, OptionValue _ -> emitShapeComparison false left right
+    | AnonRecordValue xs, AnonRecordValue ys when xs.Length = ys.Length && List.forall2 (fun (n, _) (m, _) -> n = m) xs ys ->
+        emitShapeComparison false left right
+    | OptionValue _, OptionValue _
+    | ValueOptionValue _, ValueOptionValue _ -> emitShapeComparison false left right
     | _ -> eqLeaf left right
 
 /// Construct fallback tuple comparisons depth-first. Generate a field (including
@@ -1553,9 +1557,15 @@ and private emitShapeComparison threeWay (left: LoweredExpr) (right: LoweredExpr
                 // numericCompare3Way probes first and builds the expression on the second call.
                 if (structuralCompareHook a b).IsSome then Some((structuralCompareHook a b).Value) else None
             else structuralEqualityHook a b
-        match hooked, a.Shape, b.Shape with
-        | Some expr, _, _ -> result <- expr
-        | None, TupleValue xs, TupleValue ys when xs.Length = ys.Length ->
+        let tupleShapesOpt =
+            match hooked, a.Shape, b.Shape with
+            | None, TupleValue xs, TupleValue ys when xs.Length = ys.Length -> Some(xs, ys)
+            | None, AnonRecordValue xs, AnonRecordValue ys when xs.Length = ys.Length && List.forall2 (fun (n, _) (m, _) -> n = m) xs ys ->
+                Some(List.map snd xs, List.map snd ys)
+            | _ -> None
+        match hooked, tupleShapesOpt, a.Shape, b.Shape with
+        | Some expr, _, _, _ -> result <- expr
+        | None, Some(xs, ys), _, _ ->
             let mutable steps = []
             work.Push(fun () ->
                 result <- intLit (if threeWay then 0L else 1L)
@@ -1567,25 +1577,29 @@ and private emitShapeComparison threeWay (left: LoweredExpr) (right: LoweredExpr
             let mutable i = xs.Length
             List.iter2 (fun x y ->
                 i <- i - 1
-                let index = int64 i
+                let index = i
                 work.Push(fun () ->
-                    let field shape value =
-                        { Expr = aggregateSlotLoadExprForShape shape (fsharpPackedFieldGet value index); Shape = shape }
-                    let ax = field x a.Expr
-                    let by = field y b.Expr
+                    let ax = { Expr = slottedTupleGet xs a.Expr index; Shape = x }
+                    let by = { Expr = slottedTupleGet ys b.Expr index; Shape = y }
                     work.Push(fun () -> steps <- ((if threeWay then Some(freshIdent "tuple_cmp") else None), result) :: steps)
                     descend true ax by)) (List.rev xs) (List.rev ys)
-        | None, OptionValue x, OptionValue y when not threeWay ->
-            let field shape value =
-                { Expr = aggregateSlotLoadExprForShape shape (lowerOptionGetValue value); Shape = shape }
-            let ax = field x a.Expr
-            let by = field y b.Expr
+        | None, None, OptionValue x, OptionValue y when not threeWay ->
+            let ax = { Expr = slottedOptionGet x a.Expr; Shape = x }
+            let by = { Expr = slottedOptionGet y b.Expr; Shape = y }
             let testA, testB = privateOptionSomeTest a.Expr, privateOptionSomeTest b.Expr
             work.Push(fun () ->
                 result <- HL.IfRawBool(testA, HL.IfRawBool(testB, result, intLit 0L),
                                        HL.IfRawBool(privateOptionSomeTest b.Expr, intLit 0L, intLit 1L)))
             work.Push(fun () -> descend true ax by)
-        | None, _, _ when threeWay -> result <- (compareScalar3Way a b).Expr
+        | None, None, ValueOptionValue x, ValueOptionValue y when not threeWay ->
+            let ax = { Expr = slottedOptionGet x a.Expr; Shape = x }
+            let by = { Expr = slottedOptionGet y b.Expr; Shape = y }
+            let testA, testB = privateOptionSomeTest a.Expr, privateOptionSomeTest b.Expr
+            work.Push(fun () ->
+                result <- HL.IfRawBool(testA, HL.IfRawBool(testB, result, intLit 0L),
+                                       HL.IfRawBool(privateOptionSomeTest b.Expr, intLit 0L, intLit 1L)))
+            work.Push(fun () -> descend true ax by)
+        | None, None, _, _ when threeWay -> result <- (compareScalar3Way a b).Expr
         | _ -> result <- eqLeaf a b
     descend false left right
     while work.Count <> 0 do work.Pop()()
@@ -2536,8 +2550,8 @@ and tryLowerSeqToListConversionValue (value: LoweredExpr) =
 
 and lowerLengthValue (value: LoweredExpr) =
     match value.Shape with
-    | TypedMapValue _
-    | TypedSetValue _ -> treeCount value.Expr
+    | TypedMapValue(keyShape, valueShape) -> treeCountForShapes keyShape valueShape value.Expr
+    | TypedSetValue elemShape -> treeCountForShapes elemShape (EnumValue "__FSharpSetNoValue") value.Expr
     | ListValue _
     | MapValue
     | StaticStringMapValue _ -> lowerListLengthValue value.Expr
@@ -3009,16 +3023,18 @@ and lowerStringSplitCharsValue (receiver: LoweredExpr) (separatorCodes: int64 li
         Shape = ArrayValue StringValue
     }
 
-and lowerOptionGetValue optionValue =
-    compactUnionField optionValue 0
-
 and lowerLazyForceValue valueShape lazyValue =
     closureValueCall valueShape lazyValue []
 
 and lowerOptionDefaultValue (defaultValue: LoweredExpr) (optionValue: LoweredExpr) =
     let optionId = freshIdent "option_default"
-    let valueShape = mergeValueShape defaultValue.Shape (optionElementShape optionValue.Shape)
+    let storedShape = optionElementShape optionValue.Shape
+    let valueShape = mergeValueShape defaultValue.Shape storedShape
     let defaultExpr = adaptCallArgumentForParamShape valueShape defaultValue
+    let someExpr =
+        adaptCallArgumentForParamShape
+            valueShape
+            { Expr = slottedOptionGet storedShape (HL.Var optionId); Shape = storedShape }
     {
         Expr =
             HL.Let(
@@ -3026,7 +3042,7 @@ and lowerOptionDefaultValue (defaultValue: LoweredExpr) (optionValue: LoweredExp
                 optionValue.Expr,
                 HL.IfRawBool(
                     privateOptionSomeTest (HL.Var optionId),
-                    aggregateSlotLoadExprForShape valueShape (lowerOptionGetValue (HL.Var optionId)),
+                    someExpr,
                     defaultExpr))
         Shape = valueShape
     }
@@ -3045,7 +3061,7 @@ and lowerOptionFlattenValue (source: LoweredExpr) =
                 source.Expr,
                 HL.IfRawBool(
                     privateOptionSomeTest (HL.Var sourceId),
-                    aggregateSlotLoadExprForShape nestedShape (lowerOptionGetValue (HL.Var sourceId)),
+                    slottedOptionGet nestedShape (HL.Var sourceId),
                     lowerOptionNone ()))
         Shape = resultShape
     }
@@ -3075,7 +3091,7 @@ and lowerOptionToListValue (source: LoweredExpr) =
                 HL.IfRawBool(
                     privateOptionSomeTest (HL.Var sourceId),
                     listConsWithHeadShape
-                        (aggregateSlotLoadExprForShape elemShape (lowerOptionGetValue (HL.Var sourceId)))
+                        (slottedOptionGet elemShape (HL.Var sourceId))
                         listNilValue
                         elemShape,
                     listNilValue))
@@ -3113,12 +3129,9 @@ and lowerListIndexedValue (source: LoweredExpr) =
     let elemShape = arrayElementShape source.Shape
     let pairShape = TupleValue [int32Shape; elemShape]
     let pairExpr =
-        fsharpTupleNewWithMask
-            [
-                aggregateSlotExprForShape int32Shape (HL.Var indexId)
-                aggregateSlotExprForShape elemShape (HL.Var itemId)
-            ]
-            [aggregateSlotIsGcRoot int32Shape; aggregateSlotIsGcRoot elemShape]
+        slottedTupleNew
+            [int32Shape; elemShape]
+            [HL.Var indexId; HL.Var itemId]
     let loopBody =
         HL.Let(
             [itemId],
@@ -3299,10 +3312,16 @@ and hashTableToListValue (table: LoweredExpr) =
     let resultId = freshIdent "hash_table_list_result"
     let entries, i, entry, result = HL.Var entriesId, HL.Var indexId, HL.Var entryId, HL.Var resultId
     let elemShape = arrayElementShape table.Shape
+    let keyShape, valueShape =
+        match table.Shape with
+        | DictionaryValue(k, v) -> k, v
+        | HashSetValue elem -> elem, int32Shape
+        | _ -> UnknownValue, int32Shape
+    let hashSlot = hashEntryHashSlot keyShape valueShape
     let head =
         match table.Shape with
         | DictionaryValue _ -> entry
-        | _ -> aggregateSlotLoadExprForShape elemShape (fsharpPackedFieldGetUnchecked entry 0L)
+        | _ -> slottedTupleGet [elemShape] entry 0
     {
         Expr =
             HL.Let(
@@ -3325,7 +3344,7 @@ and hashTableToListValue (table: LoweredExpr) =
                                         fsharpResizeArrayGetRaw entries i,
                                         HL.Seq(
                                             HL.IfRawBool(
-                                                HL.Op(ICmp(W64, Ge), [hashEntryHash entry; intLit 0L]),
+                                                HL.Op(ICmp(W64, Ge), [hashEntryHashAt hashSlot entry; intLit 0L]),
                                                 HL.Set(resultId, listConsWithHeadShape head result elemShape),
                                                 intLit 0L),
                                             HL.Set(indexId, HL.Op(ISub W64, [i; intLit 1L]))))),
@@ -3392,9 +3411,9 @@ and lowerArray2DCreateValue elemShape (rows: LoweredExpr) (cols: LoweredExpr) (v
                         HL.Let(
                             [dataId],
                             data.Expr,
-                            fsharpTupleNewWithMask
-                                [aggregateSlotExpr colsField; aggregateSlotExpr { Expr = HL.Var dataId; Shape = data.Shape }]
-                                [aggregateSlotIsGcRoot colsField.Shape; aggregateSlotIsGcRoot data.Shape]))))
+                            slottedTupleNew
+                                [colsField.Shape; data.Shape]
+                                [colsField.Expr; HL.Var dataId]))))
         Shape = Array2DValue dataElemShape
     }
 
@@ -3752,6 +3771,9 @@ and compare3WayPredicate compareKind compareExpr =
 and tryTupleCompare3Way (left: LoweredExpr) (right: LoweredExpr) : LoweredExpr option =
     match left.Shape, right.Shape with
     | TupleValue leftElems, TupleValue rightElems when leftElems.Length = rightElems.Length ->
+        Some { Expr = emitShapeComparison true left right; Shape = int32Shape }
+    | AnonRecordValue leftFields, AnonRecordValue rightFields
+        when leftFields.Length = rightFields.Length && List.forall2 (fun (n, _) (m, _) -> n = m) leftFields rightFields ->
         Some { Expr = emitShapeComparison true left right; Shape = int32Shape }
     | _ ->
         None
@@ -4178,7 +4200,7 @@ and lowerOptionBindValue (apply: Applier) (source: LoweredExpr) =
     let elemShape = optionElementShape source.Shape
     let item =
         {
-            Expr = aggregateSlotLoadExprForShape elemShape (lowerOptionGetValue (HL.Var sourceId))
+            Expr = slottedOptionGet elemShape (HL.Var sourceId)
             Shape = elemShape
         }
     lowering {
@@ -4205,7 +4227,7 @@ and lowerOptionMapValue (apply: Applier) (source: LoweredExpr) =
     let elemShape = optionElementShape source.Shape
     let item =
         {
-            Expr = aggregateSlotLoadExprForShape elemShape (lowerOptionGetValue (HL.Var sourceId))
+            Expr = slottedOptionGet elemShape (HL.Var sourceId)
             Shape = elemShape
         }
     lowering {
@@ -4489,24 +4511,21 @@ and lowerListCountByValue (apply: Applier) (source: LoweredExpr) =
         let! key = apply UnknownValue [item]
         let keyShape = key.Shape
         let countShape = int32Shape
-        let entryShape = TupleValue [keyShape; countShape]
+        let entryShapes = [keyShape; countShape]
+        let entryShape = TupleValue entryShapes
         let keyValue = { Expr = HL.Var keyId; Shape = keyShape }
         let pair = HL.Var pairId
         let pairKey =
             {
-                Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet pair 0L)
+                Expr = slottedTupleGet entryShapes pair 0
                 Shape = keyShape
             }
         let pairCount =
-            aggregateSlotLoadExprForShape countShape (fsharpPackedFieldGet pair 1L)
+            slottedTupleGet entryShapes pair 1
         let updatedPair =
-            fsharpTupleNewWithMask
-                [aggregateSlotExpr keyValue; aggregateSlotExprForShape countShape (HL.Op(IAdd W64, [pairCount; intLit 1L]))]
-                [aggregateSlotIsGcRoot keyShape; false]
+            slottedTupleNew entryShapes [HL.Var keyId; HL.Op(IAdd W64, [pairCount; intLit 1L])]
         let newPair =
-            fsharpTupleNewWithMask
-                [aggregateSlotExpr keyValue; aggregateSlotExprForShape countShape (intLit 1L)]
-                [aggregateSlotIsGcRoot keyShape; false]
+            slottedTupleNew entryShapes [HL.Var keyId; intLit 1L]
         let rebuiltWithUpdated =
             let prefix = { Expr = lowerListRevValueWithShape entryShape (HL.Var prefixId); Shape = ListValue entryShape }
             let suffix =
@@ -4649,7 +4668,7 @@ and lowerArrayFilterToListValue (apply: Applier) (source: LoweredExpr) chooseMod
                         HL.Set(
                             resultId,
                             listConsWithHeadShape
-                                (aggregateSlotLoadExprForShape resultElemShape (lowerOptionGetValue (HL.Var chosenId)))
+                                (slottedOptionGet resultElemShape (HL.Var chosenId))
                                 (HL.Var resultId)
                                 resultElemShape),
                         intLit 0L))
@@ -4708,7 +4727,7 @@ and lowerListFilterValue (apply: Applier) (source: LoweredExpr) chooseMode =
                         privateOptionSomeTest (HL.Var chosenId),
                         appendCell
                             (listConsWithHeadShape
-                                (aggregateSlotLoadExprForShape resultElemShape (lowerOptionGetValue (HL.Var chosenId)))
+                                (slottedOptionGet resultElemShape (HL.Var chosenId))
                                 listNilValue
                                 resultElemShape),
                         intLit 0L))
@@ -4776,9 +4795,9 @@ and lowerListPartitionValue (apply: Applier) (source: LoweredExpr) =
                                                 HL.Seq(
                                                     HL.IfRawBool(applied.Expr, push trueId, push falseId),
                                                     HL.Set(curId, listTailUnchecked cur)))),
-                                        fsharpTupleNewWithMask
-                                            [lowerListRevValueWithShape itemShape (HL.Var trueId); lowerListRevValueWithShape itemShape (HL.Var falseId)]
-                                            [true; true]))))))
+                                        slottedTupleNew
+                                            [ListValue itemShape; ListValue itemShape]
+                                            [lowerListRevValueWithShape itemShape (HL.Var trueId); lowerListRevValueWithShape itemShape (HL.Var falseId)]))))))
             Shape = TupleValue [ListValue itemShape; ListValue itemShape]
         }
     }
@@ -4899,15 +4918,16 @@ and lowerMapFoldValue (apply: Applier) (state: LoweredExpr) (source: LoweredExpr
     let cur = HL.Var curId
     let item = HL.Var itemId
     let keyShape, valueShape = mapKeyValueShapes source.Shape
+    let entryShapes = [keyShape; valueShape]
     let acc = { Expr = HL.Var accId; Shape = state.Shape }
     let key =
         {
-            Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet item 0L)
+            Expr = slottedTupleGet entryShapes item 0
             Shape = keyShape
         }
     let value =
         {
-            Expr = aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGet item 1L)
+            Expr = slottedTupleGet entryShapes item 1
             Shape = valueShape
         }
     lowering {
@@ -5094,7 +5114,7 @@ and lowerListTryPickValue (apply: Applier) (source: LoweredExpr) =
         let pickedValue = HL.Var pickedId
         let pickedPayload =
             {
-                Expr = aggregateSlotLoadExprForShape resultElemShape (lowerOptionGetValue pickedValue)
+                Expr = slottedOptionGet resultElemShape pickedValue
                 Shape = resultElemShape
             }
         return {

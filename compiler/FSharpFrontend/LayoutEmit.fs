@@ -890,6 +890,121 @@ let scannedFieldSet (receiver: HL.Expr) (slot: int64) (storedValue: HL.Expr) =
     fsharpFieldSet FieldOps.FSharpPrivateFieldSetUnchecked receiver slot storedValue
 
 // ---------------------------------------------------------------------------
+// SLOTTED TUPLES, ANONYMOUS RECORDS, OPTIONS, AND COLLECTION NODES
+//
+// Tuples, anonymous records, options and value options inline 2-slot `RawFloat64Value` and
+// `IntValue(W64, _)` across two adjacent 32-bit raw slots (low half, then high half) using the
+// same `aggregateSlotOrder` and `compactRecordTwoSlotGet` primitives as records and unions.
+// ---------------------------------------------------------------------------
+
+let private isVarOrLit = function
+    | HL.Var _ | HL.Lit _ -> true
+    | _ -> false
+
+/// Construct a tuple / anonymous record from elements in declaration order, inlining 2-slot
+/// `RawFloat64Value` and `IntValue(W64, _)` across two raw slots unless the aggregate exceeds
+/// the 32-bit mask capacity and falls back to the every-slot-scanned layout.
+let slottedTupleNew (elemShapes: ValueShape list) (elems: HL.Expr list) : HL.Expr =
+    if elemShapes.Length <> elems.Length then
+        failwithf "typed-lower: tuple slot count mismatch (%d shapes vs %d elems)" elemShapes.Length elems.Length
+    let fields = elemShapes |> List.mapi (fun i shape -> i, shape)
+    let placed, slotRoots, scanned = aggregateSlotOrder 0 fields
+    let reordered =
+        placed
+        |> List.map (fun (slot, _, _) -> slot)
+        |> fun slots -> slots <> List.sort slots
+    if not scanned && not reordered && not (List.exists compactRecordFieldIsTwoSlot elemShapes) then
+        fsharpTupleNewWithMask (List.map2 aggregateSlotExprForShape elemShapes elems) slotRoots
+    else
+        let boundElems =
+            List.map2 (fun elemShape elem ->
+                let needsBind =
+                    if reordered then
+                        match elem with HL.Lit _ -> false | _ -> true
+                    elif not scanned && compactRecordFieldIsTwoSlot elemShape then
+                        not (isVarOrLit elem)
+                    else
+                        false
+                if needsBind then
+                    let id = inlineF64Ident "tup" |> Js.IR.Ident.withKind (shapeValueKind elemShape)
+                    Some id, HL.Var id, elem
+                else
+                    None, elem, elem) elemShapes elems
+            |> Array.ofList
+        let slotArgs =
+            placed
+            |> List.sortBy (fun (slot, _, _) -> slot)
+            |> List.collect (fun (_, i, elemShape) ->
+                let _, expr, _ = boundElems[i]
+                if scanned then
+                    [ scannedFieldStoredValue elemShape elemShape expr ]
+                elif compactRecordFieldIsTwoSlot elemShape then
+                    inlineFloat64StoreSlots (twoSlotFieldBits elemShape elemShape expr)
+                else
+                    [ aggregateSlotExprForShape elemShape expr ])
+        let ctor = fsharpTupleNewWithMask slotArgs slotRoots
+        Array.foldBack (fun (idOpt, _, rhs) acc ->
+            match idOpt with
+            | Some id -> HL.Let([ id ], rhs, acc)
+            | None -> acc) boundElems ctor
+
+/// Read element `index` of a tuple / anonymous record built by `slottedTupleNew`.
+let slottedTupleGet (elemShapes: ValueShape list) (receiver: HL.Expr) (index: int) : HL.Expr =
+    let fields = elemShapes |> List.mapi (fun i shape -> i, shape)
+    let placed, _, scanned = aggregateSlotOrder 0 fields
+    let slot, _, elemShape = placed[index]
+    if scanned then
+        scannedFieldGet elemShape receiver (int64 slot)
+    elif compactRecordFieldIsTwoSlot elemShape then
+        compactRecordTwoSlotGet elemShape false receiver (int64 slot)
+    else
+        aggregateSlotLoadExprForShape elemShape (fsharpPackedFieldGetUnchecked receiver (int64 slot))
+
+/// Construct `Some value` / `ValueSome value`, inlining 2-slot `RawFloat64Value` and
+/// `IntValue(W64, _)` across slots 1 and 2 with mask `gc=0`.
+let slottedOptionSome (elemShape: ValueShape) (value: HL.Expr) : HL.Expr =
+    if compactRecordFieldIsTwoSlot elemShape then
+        let build bitsExpr =
+            fsharpUnionNewNamed
+                "__FSharpOption"
+                "Some"
+                (intLit (smi 1L) :: inlineFloat64StoreSlots (twoSlotFieldBits elemShape elemShape bitsExpr))
+                [ false; false ]
+        if isVarOrLit value then
+            build value
+        else
+            let id = inlineF64Ident "opt" |> Js.IR.Ident.withKind (shapeValueKind elemShape)
+            HL.Let([ id ], value, build (HL.Var id))
+    else
+        fsharpUnionNewNamed
+            "__FSharpOption"
+            "Some"
+            [ intLit (smi 1L); aggregateSlotExprForShape elemShape value ]
+            [ aggregateSlotIsGcRoot elemShape ]
+
+/// Read the payload of a `Some` / `ValueSome` value built by `slottedOptionSome`.
+let slottedOptionGet (elemShape: ValueShape) (receiver: HL.Expr) : HL.Expr =
+    if compactRecordFieldIsTwoSlot elemShape then
+        compactRecordTwoSlotGet elemShape false receiver 1L
+    else
+        aggregateSlotLoadExprForShape elemShape (compactUnionField receiver 0)
+
+/// AVL node layout: [key (1-2); value (1-2); left; right; height; size], matching TupleValue [keyShape; valueShape].
+let avlNodePayloadSlots keyShape valueShape =
+    compactRecordFieldSlotCount keyShape + compactRecordFieldSlotCount valueShape
+let avlNodeLeftSlot keyShape valueShape = int64 (avlNodePayloadSlots keyShape valueShape)
+let avlNodeRightSlot keyShape valueShape = avlNodeLeftSlot keyShape valueShape + 1L
+let avlNodeHeightSlot keyShape valueShape = avlNodeLeftSlot keyShape valueShape + 2L
+let avlNodeSizeSlot keyShape valueShape = avlNodeLeftSlot keyShape valueShape + 3L
+
+/// Hash-table entry layout: [key (1-2); value (1-2); hash; next; index], matching TupleValue [keyShape; valueShape].
+let hashEntryPayloadSlots keyShape valueShape =
+    compactRecordFieldSlotCount keyShape + compactRecordFieldSlotCount valueShape
+let hashEntryHashSlot keyShape valueShape = int64 (hashEntryPayloadSlots keyShape valueShape)
+let hashEntryNextSlot keyShape valueShape = hashEntryHashSlot keyShape valueShape + 1L
+let hashEntryIndexSlot keyShape valueShape = hashEntryHashSlot keyShape valueShape + 2L
+
+// ---------------------------------------------------------------------------
 // Runtime errors as exception values (exact mode).
 // ---------------------------------------------------------------------------
 
