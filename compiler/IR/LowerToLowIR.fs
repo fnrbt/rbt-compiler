@@ -214,6 +214,12 @@ type LowerCtx = {
     /// Functions that can use the cheaper internal direct-call ABI even when the
     /// enclosing module uses JS-call convention at public/closure boundaries.
     DirectCallFuncs: System.Collections.Generic.HashSet<Ident>
+    /// True when whole-program closed-world assumptions apply (allows devirtualizing
+    /// known internal closure calls to direct `Low.Call`).
+    WholeProgram: bool
+    /// Linear-scope mapping of closure Ident -> target funcName Ident from
+    /// LLetMakeClosure / LLetVal aliases. Scoped across branches/continuations/handlers.
+    mutable KnownClosures: System.Collections.Generic.Dictionary<Ident, Ident>
     /// When true, current function has env param (closure-converted).
     /// js_arg_count/js_args_base must adjust to exclude the env slot.
     mutable HasEnvParam: bool
@@ -239,7 +245,7 @@ type private LinearPrimCseKey = {
 type private LinearPrimCse = System.Collections.Generic.Dictionary<LinearPrimCseKey, Low.VReg>
 
 type private LowerWorkItem =
-    | LowerExpr of LowerCtx * LinearPrimCse * LExpr * (Low.Expr -> unit)
+    | LowerExpr of LowerCtx * LinearPrimCse * System.Collections.Generic.Dictionary<Ident, Ident> * LExpr * (Low.Expr -> unit)
     | DeliverResult of (Low.Expr -> unit) * Low.Expr
 
 let private linearPrimCseEnabled () =
@@ -255,6 +261,9 @@ let private copyLinearPrimCse (cse: LinearPrimCse) : LinearPrimCse =
 
 let private clearLinearPrimCse (cse: LinearPrimCse) =
     if cse.Count <> 0 then cse.Clear()
+
+let private copyKnownClosures (known: System.Collections.Generic.Dictionary<Ident, Ident>) =
+    System.Collections.Generic.Dictionary<Ident, Ident>(known)
 
 let private pureLinearCseBuiltin (name: string) =
     BuiltinMetadata.isLinearCseBuiltinName name
@@ -409,6 +418,7 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
                         | ValueSome kind -> Low.VReg.stated id kind
                         | ValueNone -> Low.VReg.stated id ValueKind.Value
                     ctx.Vars.[p] <- v
+                    ctx.KnownClosures.Remove(p) |> ignore
                     v)
                 ctx.LoopConts.[name] <- (labelName, paramVregs)
                 ctx.LoopContsByLabel.[Ident.toLabel name] <- (labelName, paramVregs)
@@ -473,6 +483,7 @@ let bindVar (ctx: LowerCtx) (name: Ident) (make: int -> Low.VReg) : Low.VReg =
         | ValueSome kind -> Low.VReg.stated id kind
         | ValueNone -> make id
     ctx.Vars.[name] <- v
+    ctx.KnownClosures.Remove(name) |> ignore
     v
 
 // ============================================================================
@@ -643,8 +654,12 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 
     let work = System.Collections.Generic.Stack<LowerWorkItem>()
     let mutable result : Low.Expr option = None
-    let push ctx expr cont = work.Push(LowerExpr(ctx, newLinearPrimCse(), expr, cont))
-    let pushWithCse ctx cse expr cont = work.Push(LowerExpr(ctx, copyLinearPrimCse cse, expr, cont))
+    let pushWithClosures ctx knownClosures expr cont =
+        work.Push(LowerExpr(ctx, newLinearPrimCse(), knownClosures, expr, cont))
+    let push ctx expr cont =
+        pushWithClosures ctx (System.Collections.Generic.Dictionary<Ident, Ident>()) expr cont
+    let pushWithCse ctx cse knownClosures expr cont =
+        work.Push(LowerExpr(ctx, copyLinearPrimCse cse, knownClosures, expr, cont))
     let deliver cont expr = work.Push(DeliverResult(cont, expr))
 
     let bindParamsIter (ctx: LowerCtx) (pars: Ident list) (args: LValue list) (tail: Low.Expr) : Low.Expr =
@@ -666,13 +681,14 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
         else
             Low.GotoArgs(labelName, argAtoms)
 
-    push ctx e (fun low -> result <- Some low)
+    pushWithClosures ctx (copyKnownClosures ctx.KnownClosures) e (fun low -> result <- Some low)
 
     while work.Count > 0 do
         match work.Pop() with
         | DeliverResult(cont, expr) ->
             cont expr
-        | LowerExpr(ctx, cse, expr, itemCont) ->
+        | LowerExpr(ctx, cse, knownClosures, expr, itemCont) ->
+            ctx.KnownClosures <- knownClosures
             let frames = ResizeArray<Low.Expr -> Low.Expr>()
             let mutable cur = expr
             let mutable keepGoing = true
@@ -682,12 +698,19 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     // An alias shares its source's register - unless the front-end states the
                     // alias a kind the source's register does not have (a typed binding of an
                     // untyped temporary): then it is a register of its own, of the stated kind.
+                    let knownTarget =
+                        match ctx.KnownClosures.TryGetValue(source) with
+                        | true, target -> ValueSome target
+                        | false, _ -> ValueNone
                     let src = getVar ctx source
                     match Ident.kind var with
                     | ValueSome kind when kind <> src.Kind || src.Source <> KindSource.Stated ->
                         let vreg = bindVar ctx var (fun id -> Low.VReg.stated id kind)
                         frames.Add(fun b -> Low.LetAtom(vreg, Low.Vreg src, b))
                     | _ -> ctx.Vars.[var] <- src
+                    match knownTarget with
+                    | ValueSome target -> ctx.KnownClosures.[var] <- target
+                    | ValueNone -> ctx.KnownClosures.Remove(var) |> ignore
                     cur <- body
                 | LLetVal(var, value, body) ->
                     let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Int)
@@ -853,6 +876,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                     Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.FuncIdxOffset, Low.Lit smiIdx, init))
                             Low.LetPrim(addr, Low.runtimeLowBuiltin "AllocBytes", [Low.Lit closureSize],
                                 Low.LetPrim(vreg, Low.runtimeLowBuiltin "heap_ref_from_abs_ptr", [Low.Vreg addr], fields)))
+                    ctx.KnownClosures.[var] <- funcName
                     cur <- body
                 | LLetEnvGet(var, env, slot, body) ->
                     let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Value)
@@ -1019,27 +1043,64 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     cur <- body
                 | LInternalClosureCall(var, closure, args, body) ->
                     clearLinearPrimCse cse
-                    // The call result's binder states what the closure's function returns (closure
-                    // conversion carries the called function's kind onto the call).
-                    let vreg =
-                        bindVar ctx var (fun id ->
-                            let calleeName = match closure with LVar c -> Ident.toLabel c | LConst n -> string n
-                            unstated ctx (sprintf "the result of a call of closure %s bound to %s" calleeName (Ident.toLabel var)) id)
+                    let knownTarget =
+                        if ctx.WholeProgram then
+                            match closure with
+                            | LVar clos ->
+                                match ctx.KnownClosures.TryGetValue(clos) with
+                                | true, funcName ->
+                                    let funcLabel = Ident.toLabel funcName
+                                    let hasEnv =
+                                        match ctx.FuncEnvParams.TryGetValue(funcName) with
+                                        | true, value -> value
+                                        | false, _ -> false
+                                    let hasThis =
+                                        match ctx.FuncThisParams.TryGetValue(funcName) with
+                                        | true, value -> value
+                                        | false, _ -> false
+                                    let captureCount =
+                                        match CoreToCFG.CaptureParamCounts.Current.TryGetValue(funcLabel) with
+                                        | true, c -> c
+                                        | false, _ -> 0
+                                    match LoweringThread.FuncUserParamCounts.TryGetValue(funcName) with
+                                    | true, expectedParams when hasEnv && not hasThis && captureCount = 0 && args.Length = expectedParams ->
+                                        ValueSome funcName
+                                    | _ -> ValueNone
+                                | false, _ -> ValueNone
+                            | _ -> ValueNone
+                        else ValueNone
                     let closureAtom = lowerValue ctx closure
                     let argAtoms = lowerValues ctx args
-                    let fIdxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
-                    let idxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
-                    let entryAddrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
-                    let funcPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
-                    let funcTableBase = funcTableBaseAddr
-                    let callBody b =
-                        Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, b)
-                    frames.Add(fun b ->
-                        Low.LetHeapLoad(fIdxReg, W32, closureAtom, ClosureLayout.FuncIdxOffset,
-                            Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
-                                Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
-                                    Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
-                                        callBody b)))))
+                    match knownTarget with
+                    | ValueSome funcName ->
+                        let vreg =
+                            bindVar ctx var (fun id ->
+                                match ctx.FuncResultKinds.TryGetValue funcName, Ident.kind funcName with
+                                | (true, kind), _ | (false, _), ValueSome kind -> Low.VReg.stated id kind
+                                | (false, _), ValueNone ->
+                                    unstated ctx (sprintf "the result of the call of %s bound to %s" (Ident.toLabel funcName) (Ident.toLabel var)) id)
+                        let funcLabel = Ident.toLabel funcName
+                        frames.Add(fun b -> Low.Call(vreg, funcLabel, closureAtom :: argAtoms, b))
+                    | ValueNone ->
+                        // The call result's binder states what the closure's function returns (closure
+                        // conversion carries the called function's kind onto the call).
+                        let vreg =
+                            bindVar ctx var (fun id ->
+                                let calleeName = match closure with LVar c -> Ident.toLabel c | LConst n -> string n
+                                unstated ctx (sprintf "the result of a call of closure %s bound to %s" calleeName (Ident.toLabel var)) id)
+                        let fIdxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
+                        let idxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
+                        let entryAddrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+                        let funcPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+                        let funcTableBase = funcTableBaseAddr
+                        let callBody b =
+                            Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, b)
+                        frames.Add(fun b ->
+                            Low.LetHeapLoad(fIdxReg, W32, closureAtom, ClosureLayout.FuncIdxOffset,
+                                Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
+                                    Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
+                                        Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
+                                            callBody b)))))
                     clearLinearPrimCse cse
                     cur <- body
                 | LIfTaggedBool _ | LIfRawBool _ | LHalt _ ->
@@ -1062,7 +1123,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             | false, _ -> failwithf "Missing one-shot use index for %s" nameLabel)
                     if canInline then
                         ctx.PendingConts.[name] <- (pars, contBody)
-                        push ctx body (fun lowBody ->
+                        pushWithClosures ctx (copyKnownClosures ctx.KnownClosures) body (fun lowBody ->
                             ctx.PendingConts.Remove(name) |> ignore
                             deliver itemCont (applyFrames lowBody frames))
                     else
@@ -1092,8 +1153,11 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         let (labelName, paramVregs) = ensureLoopCont()
                         if not mayHavePending then
                             mayHavePending <- List.exists Low.VReg.isPending paramVregs
-                        push ctx contBody (fun lowContBody ->
-                            push ctx body (fun lowBody ->
+                        let savedClosures = copyKnownClosures ctx.KnownClosures
+                        let contClosures = copyKnownClosures savedClosures
+                        for p in pars do contClosures.Remove(p) |> ignore
+                        pushWithClosures ctx contClosures contBody (fun lowContBody ->
+                            pushWithClosures ctx (copyKnownClosures savedClosures) body (fun lowBody ->
                                 let join = Low.MultiLabel [("__body_" + nameLabel, [], lowBody); (labelName, paramVregs, lowContBody)]
                                 let resolved = if mayHavePending then Low.resolvePendingKinds join else join
                                 deliver itemCont (applyFrames resolved frames)))
@@ -1118,6 +1182,8 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         ResultKind = ctx.ResultKind
                         FuncEnvParams = ctx.FuncEnvParams
                         DirectCallFuncs = ctx.DirectCallFuncs
+                        WholeProgram = ctx.WholeProgram
+                        KnownClosures = System.Collections.Generic.Dictionary<Ident, Ident>()
                         HasEnvParam = contHasEnvParam
                         CaptureParamCount = 0
                         UninitVRegs = ResizeArray<Low.VReg>()
@@ -1144,6 +1210,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             v)
                     contCtx.NextVReg <- List.length pars
                     preRegisterHandlerConts contCtx contBody
+                    let savedClosures = copyKnownClosures ctx.KnownClosures
                     push contCtx contBody (fun lowContBody ->
                         let contFun: Low.FunDef = {
                             Name = nameLabel
@@ -1159,7 +1226,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         ctx.LiftedConts.Add(contFun)
                         ctx.ClosureConts.[name] <- max 0 contUserParamCount
                         ctx.PendingConts.[name] <- (pars, contBody)
-                        push ctx body (fun lowBody -> deliver itemCont (applyFrames lowBody frames)))
+                        pushWithClosures ctx savedClosures body (fun lowBody -> deliver itemCont (applyFrames lowBody frames)))
             | LAppCont(cont, args) ->
                 match ctx.LoopConts.TryGetValue(cont) with
                 | true, (labelName, paramVregs) ->
@@ -1194,42 +1261,47 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         match ctx.PendingConts.TryGetValue(cont) with
                         | true, (pars, contBody) ->
                             let inlineBody = bindContArgsAsLets pars args contBody
-                            push ctx inlineBody (fun lowBody ->
+                            pushWithClosures ctx (copyKnownClosures ctx.KnownClosures) inlineBody (fun lowBody ->
                                 deliver itemCont (applyFrames lowBody frames))
                         | false, _ ->
                             failwithf "Unknown continuation: %s" (Ident.toLabel cont)
             | LIfTaggedBool(cond, thn, els) ->
                 let condAtom = lowerValue ctx cond
-                pushWithCse ctx cse thn (fun lowThn ->
-                    pushWithCse ctx cse els (fun lowEls ->
+                let branchClosures = copyKnownClosures ctx.KnownClosures
+                pushWithCse ctx cse (copyKnownClosures branchClosures) thn (fun lowThn ->
+                    pushWithCse ctx cse (copyKnownClosures branchClosures) els (fun lowEls ->
                         deliver itemCont (
                             applyFrames
                                 (Low.CaseTaggedBool(condAtom, lowThn, lowEls))
                                 frames)))
             | LIfRawBool(cond, thn, els) ->
                 let condAtom = lowerValue ctx cond
-                pushWithCse ctx cse thn (fun lowThn ->
-                    pushWithCse ctx cse els (fun lowEls ->
+                let branchClosures = copyKnownClosures ctx.KnownClosures
+                pushWithCse ctx cse (copyKnownClosures branchClosures) thn (fun lowThn ->
+                    pushWithCse ctx cse (copyKnownClosures branchClosures) els (fun lowEls ->
                         deliver itemCont (
                             applyFrames
                                 (Low.CaseRawBool(condAtom, lowThn, lowEls))
                                 frames)))
             | LTry(body, catches, catchAll) ->
                 let handlerLabel = "catch_" + string (freshNumber ctx)
+                let tryClosures = copyKnownClosures ctx.KnownClosures
                 let scheduleHandler finish =
                     match catchAll with
-                    | Some h -> push ctx h finish
+                    | Some h -> pushWithClosures ctx (copyKnownClosures tryClosures) h finish
                     | None ->
                         match catches with
                         | (_, pars, h) :: _ ->
+                            let handlerClosures = copyKnownClosures tryClosures
                             if not (List.isEmpty pars) then
                                 let p = List.head pars
                                 let exnReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Value)
                                 ctx.Vars.[p] <- exnReg
-                            push ctx h finish
+                                handlerClosures.Remove(p) |> ignore
+                            pushWithClosures ctx handlerClosures h finish
                         | [] -> finish (Low.Return(Low.Lit 0L))
                 scheduleHandler (fun handlerBody ->
-                    push ctx body (fun lowBody ->
+                    pushWithClosures ctx (copyKnownClosures tryClosures) body (fun lowBody ->
                         deliver itemCont (applyFrames (Low.PushCatchFrame(Low.Lit 0L, handlerLabel, lowBody, handlerBody)) frames)))
             | LThrow(_, payload) ->
                 let payloadAtom =
@@ -1360,6 +1432,8 @@ let lowerProgramWithOptimizationContract
             ResultKind = Ident.kind f.Name
             FuncEnvParams = funcEnvParams
             DirectCallFuncs = directCallFuncs
+            WholeProgram = optimizationContract.WholeProgram
+            KnownClosures = System.Collections.Generic.Dictionary<Ident, Ident>()
             HasEnvParam = false
             CaptureParamCount = 0
             UninitVRegs = ResizeArray<Low.VReg>()
@@ -1422,6 +1496,8 @@ let lowerProgramWithOptimizationContract
         ResultKind = ValueNone
         FuncEnvParams = funcEnvParams
         DirectCallFuncs = directCallFuncs
+        WholeProgram = optimizationContract.WholeProgram
+        KnownClosures = System.Collections.Generic.Dictionary<Ident, Ident>()
         HasEnvParam = false
         CaptureParamCount = 0
         UninitVRegs = ResizeArray<Low.VReg>()

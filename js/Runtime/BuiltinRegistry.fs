@@ -3499,20 +3499,25 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Arr.finish (Arr.open_ newArrOff)
         @>
 
-        // String equality: compare byte-by-byte, return tagged bool
+        // String equality: O(1) pointer fast path, 64-bit word compare with early exit, 16-bit tail, return tagged bool
         define "str_eq" <@ fun (a: Val) (b: Val) ->
-            let sa = Str.open_ a
-            let sb = Str.open_ b
-            let lenA = Str.length sa
-            let lenB = Str.length sb
-            if lenA <> lenB then 4
+            if int32 a = int32 b then 5
             else
-                let mutable equal = 1L
-                let mutable i = 0L
-                while i < lenA do
-                    if Str.get sa i <> Str.get sb i then equal <- 0L
-                    i <- i + 1L
-                if equal = 1L then 5 else 4
+                let sa = Str.open_ a
+                let sb = Str.open_ b
+                let lenA = Str.length sa
+                let lenB = Str.length sb
+                if lenA <> lenB then 4
+                else
+                    let mutable equal = 1L
+                    let mutable i = 0L
+                    while i + 4L <= lenA && equal = 1L do
+                        if load64i (sa + 4L + i * 2L) <> load64i (sb + 4L + i * 2L) then equal <- 0L
+                        else i <- i + 4L
+                    while i < lenA && equal = 1L do
+                        if Str.get sa i <> Str.get sb i then equal <- 0L
+                        else i <- i + 1L
+                    if equal = 1L then 5 else 4
         @>
 
         // String concatenation

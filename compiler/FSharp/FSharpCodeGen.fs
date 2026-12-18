@@ -130,6 +130,11 @@ let private rawPrivateUnionTagEnabled () =
     | "0" | "false" | "FALSE" -> false
     | _ -> true
 
+let private rawPrivateFieldGetEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_RAW_PRIVATE_FIELD_GET") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+
 /// What a field read of a non-record, a hole, or an out-of-range index yields.
 let private undefinedValue = HC.Value.undefinedBits
 
@@ -262,7 +267,7 @@ let private genFSharpFieldGetUnchecked (ctx: AllocCtx) (signed: bool) arr index 
     let disp = compactArrayFieldDisp index
     seqList [
         loadAtomTo ctx arr res
-        derefLive res res t2
+        (if rawPrivateFieldGetEnabled () then absFromRef res res else derefLive res res t2)
         Instr(Masm.load W32 signed res (Mem.at res disp))
     ]
 
@@ -301,14 +306,40 @@ let private asciiLowerLiteralCharNeedsFold ch =
     let chInt = int ch
     chInt >= int 'a' && chInt <= int 'z'
 
-/// acc |= (code unit at `addr`, ASCII-lowered if asked) - ch. Clobbers tmp.
-let private accumulateCharDiff (acc: Reg) (tmp: Reg) (load: S) asciiLower (ch: int64) =
-    seqList [
-        load
-        if asciiLower && asciiLowerLiteralCharNeedsFold ch then Instr(Masm.alu Or W64 tmp tmp (Imm 32L)) else Nil
-        Instr(Masm.alu Sub W64 tmp tmp (Imm ch))
-        Instr(Masm.alu Or W64 acc acc (Rg tmp))
-    ]
+let private packLiteralWord (chs: int64 list) =
+    let mutable expected = 0UL
+    let mutable foldMask = 0UL
+    chs
+    |> List.iteri (fun k ch ->
+        let shift = k * 16
+        expected <- expected ||| (uint64 ch <<< shift)
+        if asciiLowerLiteralCharNeedsFold ch then
+            foldMask <- foldMask ||| (0x0020UL <<< shift))
+    int64 expected, int64 foldMask
+
+/// Accumulate differences between UTF-16 code units at `basePtr + dataOffset` and `chars`
+/// into `acc` using 64-bit (4-char), 32-bit (2-char), and 16-bit (1-char) loads. Clobbers `tmp`.
+let private accumulateLiteralChunks (acc: Reg) (tmp: Reg) (basePtr: Reg) (asciiLower: bool) (chars: int64 list) : S =
+    let emitChunk width index chunk =
+        let expected, foldMask = packLiteralWord chunk
+        let disp = HC.Str.dataOffset + index * 2
+        seqList [
+            Instr(Masm.load width false tmp (Mem.at basePtr disp))
+            if asciiLower && foldMask <> 0L then Instr(Masm.alu Or W64 tmp tmp (Imm foldMask)) else Nil
+            if expected <> 0L then Instr(Masm.alu Xor W64 tmp tmp (Imm expected)) else Nil
+            Instr(Masm.alu Or W64 acc acc (Rg tmp))
+        ]
+    let rec loop index remaining accStmts =
+        match remaining with
+        | c0 :: c1 :: c2 :: c3 :: rest ->
+            loop (index + 4) rest (emitChunk W64 index [c0; c1; c2; c3] :: accStmts)
+        | c0 :: c1 :: rest ->
+            loop (index + 2) rest (emitChunk W32 index [c0; c1] :: accStmts)
+        | [c0] ->
+            seqList (List.rev (emitChunk W16 index [c0] :: accStmts))
+        | [] ->
+            seqList (List.rev accStmts)
+    loop 0 chars []
 
 /// Prefix / suffix test against a literal: 0 for a non-string or a shorter string.
 let private genFSharpStringAffixLitCore labelPrefix ctx value (length: int64) chars isEndsWith asciiLower =
@@ -332,7 +363,7 @@ let private genFSharpStringAffixLitCore labelPrefix ctx value (length: int64) ch
                 Instr(Masm.alu Sub W64 t2 t2 (Imm length))
                 Instr(Masm.lea res (Mem.idx res t2 2 0))
             movImm t1 0L
-            yield! chars |> List.mapi (fun i ch -> accumulateCharDiff t1 t2 (stringCharAt t2 res i) asciiLower ch)
+            accumulateLiteralChunks t1 t2 res asciiLower chars
             Instr(Masm.setCond (CZero t1) res)
             Goto doneLabel
         ])
@@ -344,6 +375,7 @@ let private genFSharpStringAffixLitCore labelPrefix ctx value (length: int64) ch
 /// (or 0).
 let private genFSharpStringEqLit labelPrefix ctx value (length: int64) chars checkTag asciiLower =
     let deref = fresh (labelPrefix + "_deref")
+    let compare = fresh (labelPrefix + "_compare")
     let falseLabel = fresh (labelPrefix + "_false")
     let doneLabel = fresh (labelPrefix + "_done")
     LabelBlock [
@@ -355,11 +387,19 @@ let private genFSharpStringEqLit labelPrefix ctx value (length: int64) chars che
         (deref, seqList [
             absFromRef res res
             stringLength t1 res
-            Instr(Masm.alu Sub W64 t1 t1 (Imm length))
-            yield! chars |> List.mapi (fun i ch -> accumulateCharDiff t1 t2 (stringCharAt t2 res i) asciiLower ch)
-            Instr(Masm.setCond (CZero t1) res)
-            Goto doneLabel
+            if length = 0L then
+                Instr(Masm.setCond (CZero t1) res)
+                Goto doneLabel
+            else
+                Br(CCmp(Ne, W64, t1, Imm length), falseLabel, compare)
         ])
+        if length <> 0L then
+            (compare, seqList [
+                movImm t1 0L
+                accumulateLiteralChunks t1 t2 res asciiLower chars
+                Instr(Masm.setCond (CZero t1) res)
+                Goto doneLabel
+            ])
         (falseLabel, movImm res 0L)
         (doneLabel, Nil)
     ]
@@ -797,8 +837,10 @@ let private genFSharpStringAffix (a: InlineEmitArgs) labelPrefix isEndsWith valu
     let affixCheck = fresh (labelPrefix + "_affix_check")
     let lengths = fresh (labelPrefix + "_lengths")
     let setup = fresh (labelPrefix + "_setup")
-    let loopTest = fresh (labelPrefix + "_loop_test")
-    let loopBody = fresh (labelPrefix + "_loop_body")
+    let wordTest = fresh (labelPrefix + "_word_test")
+    let wordBody = fresh (labelPrefix + "_word_body")
+    let tailTest = fresh (labelPrefix + "_tail_test")
+    let tailBody = fresh (labelPrefix + "_tail_body")
     let yes = fresh (labelPrefix + "_yes")
     let no = fresh (labelPrefix + "_no")
     let doneLabel = fresh (labelPrefix + "_done")
@@ -825,12 +867,19 @@ let private genFSharpStringAffix (a: InlineEmitArgs) labelPrefix isEndsWith valu
             // t2 := byte offset past the last code unit to compare; compared downwards.
             Instr(Masm.alu Add W64 t2 e1 (Rg e1))
         ])
-        (loopTest, Br(CZero t2, yes, loopBody))
-        (loopBody, seqList [
+        (wordTest, Br(CCmp(LtU, W64, t2, Imm 8L), tailTest, wordBody))
+        (wordBody, seqList [
+            Instr(Masm.alu Sub W64 t2 t2 (Imm 8L))
+            Instr(Masm.load W64 false e1 (Mem.idx res t2 1 HC.Str.dataOffset))
+            Instr(Masm.load W64 false e2 (Mem.idx t1 t2 1 HC.Str.dataOffset))
+            Br(CCmp(Eq, W64, e1, Rg e2), wordTest, no)
+        ])
+        (tailTest, Br(CZero t2, yes, tailBody))
+        (tailBody, seqList [
             Instr(Masm.alu Sub W64 t2 t2 (Imm 2L))
             Instr(Masm.load W16 false e1 (Mem.idx res t2 1 HC.Str.dataOffset))
             Instr(Masm.load W16 false e2 (Mem.idx t1 t2 1 HC.Str.dataOffset))
-            Br(CCmp(Eq, W64, e1, Rg e2), loopTest, no)
+            Br(CCmp(Eq, W64, e1, Rg e2), tailTest, no)
         ])
         (yes, seqList [
             movImm res 1L

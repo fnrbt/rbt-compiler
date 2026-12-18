@@ -1004,6 +1004,16 @@ let private directCallRegisterArgsEnabled () =
     | "0" | "false" | "FALSE" -> false
     | _ -> true
 
+let private directCallRegisterEnvArgsEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_DIRECT_REG_ENV") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+
+let private coalesceAllocsEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_COALESCE_ALLOCS") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+
 let resetTypeErrorDiagnostics () =
     clearTypeErrorDiagRecord ()
     Marshal.WriteInt64(typeErrorDiagCountBuf, 0L)
@@ -1791,6 +1801,33 @@ let private heapRecordInitCode (ctx: AllocCtx) (record: HeapRecord) (elems: Atom
                         if offset <= 127 then Mc.st32 Reg.R2 (int (int8 offset)) Reg.R1
                         else Mc.st32 Reg.R2 offset Reg.R1
                     seqList [ loadAtomTo ctx elem Reg.R1; Instr store ]))
+
+/// The stores that fill a small JS array allocated at RDX (after the allocation check):
+/// header, capacity Smi at +4, then the elements.
+let private smallArrayInitCode (ctx: AllocCtx) (elems: Atom list) : S list =
+    let cap = smallArrayCapacity elems.Length
+    [ yield seqList [
+          Instr(Mc.mov Reg.R2 allocPtrReg)
+          Instr(Mc.movImmFixed Reg.R0 (uint64 (smallArrayHeader elems.Length)))
+          Instr(Mc.st32 Reg.R2 0 Reg.R0)
+          Instr(Mc.movImmFixed Reg.R0 (uint64 (smiBits cap)))
+          Instr(Mc.st32 Reg.R2 4 Reg.R0)
+      ]
+      for i = 0 to elems.Length - 1 do
+          yield seqList [
+              loadAtomTo ctx elems.[i] Reg.R1
+              Instr(Mc.st32 Reg.R2 (8 + i * 4) Reg.R1)
+          ] ]
+
+/// Advance the bump pointer, optionally sync it to Context.AllocPtr, convert RDX to a
+/// compressed heap reference, and store into `loc`.
+let private finishInlineHeapAllocCode (ctx: AllocCtx) (loc: Location) (allocationBytes: int) (syncAllocPtr: bool) : S =
+    seqList [
+        yield Instr(Mc.addImm allocPtrReg (int allocationBytes))
+        if syncAllocPtr then yield (Context.syncAllocPtr ())
+        yield Instr(Masm.alu Sub Machine.W64 Reg.R0 Reg.R2 (Rg heapBaseReg))
+        yield storeTo ctx loc
+    ]
 
 /// After the collection of an inline allocation of constant size: a block larger than
 /// nurseryPostCollectionFitBytes is checked against the real end of the nursery (the limit checked
@@ -3840,24 +3877,149 @@ let private functionFreeVRegs (labelLiveness: LabelLiveness) (body: Expr) =
 let private freeOfCache (labelLiveness: LabelLiveness) cache =
     fun expr -> freeVRegsWithLabelsCached labelLiveness.Registers cache labelLiveness.LiveIns expr
 
+type private CoalescedAllocStep =
+    | CoalescedSmallArray of vr: VReg * elems: Atom list * bytes: int * body: Expr
+    | CoalescedHeapRecord of vr: VReg * record: HeapRecord * elems: Atom list * bytes: int * body: Expr
+    | CoalescedPureStep of expr: Expr * bound: VReg voption * used: Atom list * body: Expr
+
+type private CoalescedAllocGroup = {
+    HeadBound: VReg
+    HeadElems: Atom list
+    HeadBody: Expr
+    Steps: CoalescedAllocStep list
+    TotalBytes: int
+    AllocCount: int
+    SkippedNodes: Expr list
+    Tail: Expr
+}
+
+let private isPureCoalesceIntrinsic = function
+    | FloatSqrt | FloatFromInt | FloatAdd | FloatSub | FloatMul | FloatDiv
+    | FloatToInt | FloatCmp | FloatCeil | FloatFloor | FloatTrunc | FloatNearest
+    | FloatMin | FloatMax
+    | Float32Add | Float32Sub | Float32Mul | Float32Div | Float32Sqrt
+    | Float32FromInt | Float32ToInt | Float32Cmp
+    | Float32Ceil | Float32Floor | Float32Trunc | Float32Nearest | Float32Min | Float32Max
+    | Float32ToFloat64 | Float64ToFloat32
+    | IClz _ | ICtz _ | IPopcnt _ | IRotl _ | IRotr _ -> true
+    | MemBarrier
+    | FloatSin | FloatCos | FloatTan | FloatLog | FloatLog2 | FloatLog10 | FloatExp
+    | FloatCbrt | FloatPow | FloatAtan2 | FloatHypot
+    | FloatAsin | FloatAcos | FloatAtan | FloatSinh | FloatCosh | FloatTanh
+    | FloatLog1p | FloatExpm1 | FloatAsinh | FloatAcosh | FloatAtanh -> false
+
+let private tryAsHeapAllocStep (node: Expr) =
+    match node with
+    | LetJsNewArray(vr, elems, body) when elems.Length < smallArrayLengthSentinel ->
+        let bytes = smallArrayAllocSize elems.Length
+        Some (vr, elems, body, CoalescedSmallArray(vr, elems, bytes, body), bytes)
+    | LetHeapRecord(vr, record, elems, body) ->
+        let bytes, _, _, _ = heapRecordLayout record elems.Length
+        Some (vr, elems, body, CoalescedHeapRecord(vr, record, elems, bytes, body), bytes)
+    | LetPrim(vr, LowBuiltin name, elems, body) when isHeapRecordConstructorName name ->
+        let record = heapRecord name
+        let bytes, _, _, _ = heapRecordLayout record elems.Length
+        Some (vr, elems, body, CoalescedHeapRecord(vr, record, elems, bytes, body), bytes)
+    | _ -> None
+
+let private tryPureNonSafepointStep (node: Expr) =
+    match node with
+    | LetAtom(vr, atom, body) ->
+        Some (CoalescedPureStep(node, ValueSome vr, [atom], body), body)
+    | LetPtrAdd(vr, ptr, offset, body) ->
+        Some (CoalescedPureStep(node, ValueSome vr, [ptr; offset], body), body)
+    | LetLoad(vr, _, ptr, body) ->
+        Some (CoalescedPureStep(node, ValueSome vr, [ptr], body), body)
+    | LetHeapLoad(vr, _, ptr, _, body) ->
+        Some (CoalescedPureStep(node, ValueSome vr, [ptr], body), body)
+    | LetPrim(vr, LowOp _, args, body) ->
+        Some (CoalescedPureStep(node, ValueSome vr, args, body), body)
+    | LetPrim(vr, LowIntrinsic intr, args, body) when isPureCoalesceIntrinsic intr ->
+        Some (CoalescedPureStep(node, ValueSome vr, args, body), body)
+    | _ -> None
+
+/// Collect a contiguous group of small heap allocations (`LetHeapRecord` / `LetJsNewArray` < sentinel)
+/// separated only by pure, non-safepointing steps, up to `nurseryPostCollectionFitBytes`.
+/// Shared by `computeAllocSafepointRootsWithLabelLiveIns`, `jitCompileLinear`, and `compileLinear`
+/// so safepoint root maps and emitted GC checks stay 1-to-1.
+let private collectCoalescedHeapAllocGroup (expr: Expr) : CoalescedAllocGroup option =
+    match tryAsHeapAllocStep expr with
+    | None -> None
+    | Some (headBound, headElems, headBody, headStep, headBytes) ->
+        if not (coalesceAllocsEnabled ()) then
+            Some {
+                HeadBound = headBound
+                HeadElems = headElems
+                HeadBody = headBody
+                Steps = [ headStep ]
+                TotalBytes = headBytes
+                AllocCount = 1
+                SkippedNodes = []
+                Tail = headBody
+            }
+        else
+            let committedRev = ResizeArray<CoalescedAllocStep>()
+            committedRev.Add(headStep)
+            let mutable totalBytes = headBytes
+            let mutable allocCount = 1
+            let mutable skippedNodes = []
+            let mutable tail = headBody
+            let mutable pendingPure = []
+            let mutable cur = headBody
+            let mutable running = true
+            while running do
+                match tryAsHeapAllocStep cur with
+                | Some (_, _, nextBody, nextStep, nextBytes) ->
+                    if totalBytes + nextBytes <= nurseryPostCollectionFitBytes then
+                        for p in List.rev pendingPure do
+                            committedRev.Add(p)
+                        pendingPure <- []
+                        committedRev.Add(nextStep)
+                        totalBytes <- totalBytes + nextBytes
+                        allocCount <- allocCount + 1
+                        skippedNodes <- cur :: skippedNodes
+                        tail <- nextBody
+                        cur <- nextBody
+                    else
+                        running <- false
+                | None ->
+                    match tryPureNonSafepointStep cur with
+                    | Some (pureStep, nextBody) ->
+                        pendingPure <- pureStep :: pendingPure
+                        cur <- nextBody
+                    | None ->
+                        running <- false
+            Some {
+                HeadBound = headBound
+                HeadElems = headElems
+                HeadBody = headBody
+                Steps = committedRev |> Seq.toList
+                TotalBytes = totalBytes
+                AllocCount = allocCount
+                SkippedNodes = skippedNodes
+                Tail = tail
+            }
+
 let private computeAllocSafepointRootsWithLabelLiveIns (labelLiveness: LabelLiveness) (freeOf: Expr -> LiveRegSet) (expr: Expr) : SafepointRootTable =
+    let skippedNodes = System.Collections.Generic.HashSet<Expr>(ExprReferenceComparer())
     computeSafepointRoots
         (fun node bodyFree ->
-            match node with
-            | LetPrim(v, LowBuiltin "AllocPtr", args, _) ->
-                Some (liveArrayWith labelLiveness.Registers bodyFree v args)
-            | LetPrim(v, LowBuiltin "AllocBytes", args, _) ->
-                Some (liveArrayWith labelLiveness.Registers bodyFree v args)
-            | LetAllocPtr(v, _) -> Some (liveArrayWithout labelLiveness.Registers bodyFree v)
-            | LetPrim(v, LowBuiltin name, args, _)
-                when isHeapRecordConstructorName name ->
-                Some (liveArrayWith labelLiveness.Registers bodyFree v args)
-            | LetJsNewArray(v, elems, _)
-                when elems.Length < smallArrayLengthSentinel ->
-                Some (liveArrayWith labelLiveness.Registers bodyFree v elems)
-            | LetHeapRecord(v, _, elems, _) ->
-                Some (liveArrayWith labelLiveness.Registers bodyFree v elems)
-            | _ -> None)
+            if skippedNodes.Contains node then
+                None
+            else
+                match collectCoalescedHeapAllocGroup node with
+                | Some group ->
+                    for skipped in group.SkippedNodes do
+                        skippedNodes.Add skipped |> ignore
+                    Some (liveArrayWith labelLiveness.Registers bodyFree group.HeadBound group.HeadElems)
+                | None ->
+                    match node with
+                    | LetPrim(v, LowBuiltin "AllocPtr", args, _) ->
+                        Some (liveArrayWith labelLiveness.Registers bodyFree v args)
+                    | LetPrim(v, LowBuiltin "AllocBytes", args, _) ->
+                        Some (liveArrayWith labelLiveness.Registers bodyFree v args)
+                    | LetAllocPtr(v, _) -> Some (liveArrayWithout labelLiveness.Registers bodyFree v)
+                    | _ -> None)
         freeOf
         expr
     |> SafepointRootTable.Build
@@ -6846,9 +7008,8 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
     let advance body used =
         releaseDeadAtomUses ctx body used
         current <- body
-    while running do
-        noteSafepointNode current
-        match current with
+    let emitPureStep stepExpr =
+        match stepExpr with
         | LetAtom(vr, Vreg src, body) when tryCoalesceCopy ctx vr src ->
             advance body [Vreg src]
         | LetAtom(vr, atom, body) ->
@@ -6857,54 +7018,6 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             acc.Add(loadAtom ctx atom)
             acc.Add(storeTo ctx loc)
             advance body [atom]
-        | LetPrim(vr, LowBuiltin("AllocPtr"), [], body) ->
-            current <- LetAllocPtr(vr, body)
-        | LetPrim(vr, LowBuiltin name, args, body) when isHeapRecordConstructorName name ->
-            current <- LetHeapRecord(vr, heapRecord name, args, body)
-        | LetPrim(vr, primop, args, CaseTaggedBool(Vreg condVr, thn, els))
-            when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
-            let body = CaseTaggedBool(Vreg condVr, thn, els)
-            match tryDirectBranchTest ctx primop args with
-            | Some test when not (primReturnsScalarBool primop) ->
-                terminal <- Some(TerminalBranch(test, thn, els))
-                running <- false
-            | _ when ctx.DirectPrimBranchEnabled && not (primReturnsScalarBool primop) ->
-                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
-                acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
-                releaseDeadAtomUses ctx body args
-                terminal <- Some(TerminalBranch(BranchRaxTaggedBool, thn, els))
-                running <- false
-            | _ ->
-                let loc = allocate ctx vr
-                setKnownFactsFromPrim ctx vr primop args
-                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
-                acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
-                acc.Add(storeTo ctx loc)
-                advance body args
-        | LetPrim(vr, primop, args, CaseRawBool(Vreg condVr, thn, els))
-            when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
-            let body = CaseRawBool(Vreg condVr, thn, els)
-            match tryDirectBranchTest ctx primop args with
-            | Some test ->
-                terminal <- Some(TerminalBranch(test, thn, els))
-                running <- false
-            | None when ctx.DirectPrimBranchEnabled ->
-                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
-                acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
-                releaseDeadAtomUses ctx body args
-                terminal <- Some(TerminalBranch(BranchRaxScalarBool, thn, els))
-                running <- false
-            | None ->
-                let loc = allocate ctx vr
-                setKnownFactsFromPrim ctx vr primop args
-                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
-                acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
-                acc.Add(storeTo ctx loc)
-                advance body args
-        | LetPrim(vr, primop, args, body) when canSkipDeadPrimResultStore ctx vr primop body ->
-            let callerSaved = callerSavedRegsForBody ctx body
-            acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopEffectOnlyWithCallerSaved ctx builtins (Some callerSaved) primop args))
-            advance body args
         | LetPrim(vr, primop, args, body) ->
             let forward =
                 match primop with
@@ -6935,16 +7048,6 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     | W64 -> Instr(Mc.ld64 Reg.R0 Reg.R0 0))
             if forward then bindForwardedRax ctx vr else acc.Add(storeTo ctx loc)
             advance body [ptr]
-        | Store(width, ptr, value, body) ->
-            acc.Add(loadAtomTo ctx ptr Reg.R0)
-            acc.Add(loadAtomTo ctx value Reg.R1)
-            acc.Add(match width with
-                    | W8 -> Instr(Mc.st8 Reg.R0 0 Reg.R1)
-                    | W16 -> Instr(Mc.st16 Reg.R0 0 Reg.R1)
-                    | W32 -> Instr(Mc.st32 Reg.R0 0 Reg.R1)
-                    | W64 -> Instr(Mc.st64 Reg.R0 0 Reg.R1))
-            acc.Add(storeBarrierAfter ctx width ptr value)
-            advance body [ptr; value]
         | LetPtrAdd(vr, ptr, offset, body) ->
             let forward = canForwardRaxResult ctx vr body
             let loc = if forward then InReg Reg.R0 else allocate ctx vr
@@ -7031,6 +7134,106 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     (lblDone, Nil)
                 ])
             advance body [ptr]
+        | other ->
+            failwithf "compileLinear emitPureStep unexpected node: %A" other
+    let emitCoalescedGroup (group: CoalescedAllocGroup) =
+        let callerSaved = callerSavedRegsForAllocation ctx group.HeadBound group.HeadElems group.HeadBody
+        acc.Add(structuredGcCheckForAllocation ctx callerSaved group.TotalBytes)
+        let mutable allocIndex = 0
+        for step in group.Steps do
+            match step with
+            | CoalescedSmallArray(vr, elems, allocationBytes, body) ->
+                allocIndex <- allocIndex + 1
+                let loc = allocate ctx vr
+                for code in smallArrayInitCode ctx elems do
+                    acc.Add code
+                acc.Add(finishInlineHeapAllocCode ctx loc allocationBytes (allocIndex = group.AllocCount))
+                setKnownAllocPtr ctx vr false
+                setKnownFreshHeapRef ctx vr true
+                releaseDeadAtomUses ctx body elems
+            | CoalescedHeapRecord(vr, record, elems, allocationBytes, body) ->
+                allocIndex <- allocIndex + 1
+                let loc = allocate ctx vr
+                for code in heapRecordInitCode ctx record elems do
+                    acc.Add code
+                acc.Add(finishInlineHeapAllocCode ctx loc allocationBytes (allocIndex = group.AllocCount))
+                setKnownAllocPtr ctx vr false
+                setKnownFreshHeapRef ctx vr true
+                releaseDeadAtomUses ctx body elems
+            | CoalescedPureStep(stepExpr, _, _, _) ->
+                emitPureStep stepExpr
+        current <- group.Tail
+    while running do
+        noteSafepointNode current
+        match current with
+        | LetAtom _ ->
+            emitPureStep current
+        | LetPrim(vr, LowBuiltin("AllocPtr"), [], body) ->
+            current <- LetAllocPtr(vr, body)
+        | LetPrim(vr, LowBuiltin name, args, body) when isHeapRecordConstructorName name ->
+            current <- LetHeapRecord(vr, heapRecord name, args, body)
+        | LetPrim(vr, primop, args, CaseTaggedBool(Vreg condVr, thn, els))
+            when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
+            let body = CaseTaggedBool(Vreg condVr, thn, els)
+            match tryDirectBranchTest ctx primop args with
+            | Some test when not (primReturnsScalarBool primop) ->
+                terminal <- Some(TerminalBranch(test, thn, els))
+                running <- false
+            | _ when ctx.DirectPrimBranchEnabled && not (primReturnsScalarBool primop) ->
+                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
+                acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
+                releaseDeadAtomUses ctx body args
+                terminal <- Some(TerminalBranch(BranchRaxTaggedBool, thn, els))
+                running <- false
+            | _ ->
+                let loc = allocate ctx vr
+                setKnownFactsFromPrim ctx vr primop args
+                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
+                acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
+                acc.Add(storeTo ctx loc)
+                advance body args
+        | LetPrim(vr, primop, args, CaseRawBool(Vreg condVr, thn, els))
+            when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
+            let body = CaseRawBool(Vreg condVr, thn, els)
+            match tryDirectBranchTest ctx primop args with
+            | Some test ->
+                terminal <- Some(TerminalBranch(test, thn, els))
+                running <- false
+            | None when ctx.DirectPrimBranchEnabled ->
+                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
+                acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
+                releaseDeadAtomUses ctx body args
+                terminal <- Some(TerminalBranch(BranchRaxScalarBool, thn, els))
+                running <- false
+            | None ->
+                let loc = allocate ctx vr
+                setKnownFactsFromPrim ctx vr primop args
+                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
+                acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
+                acc.Add(storeTo ctx loc)
+                advance body args
+        | LetPrim(vr, primop, args, body) when canSkipDeadPrimResultStore ctx vr primop body ->
+            let callerSaved = callerSavedRegsForBody ctx body
+            acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopEffectOnlyWithCallerSaved ctx builtins (Some callerSaved) primop args))
+            advance body args
+        | LetPrim _ ->
+            emitPureStep current
+        | LetLoad _ ->
+            emitPureStep current
+        | Store(width, ptr, value, body) ->
+            acc.Add(loadAtomTo ctx ptr Reg.R0)
+            acc.Add(loadAtomTo ctx value Reg.R1)
+            acc.Add(match width with
+                    | W8 -> Instr(Mc.st8 Reg.R0 0 Reg.R1)
+                    | W16 -> Instr(Mc.st16 Reg.R0 0 Reg.R1)
+                    | W32 -> Instr(Mc.st32 Reg.R0 0 Reg.R1)
+                    | W64 -> Instr(Mc.st64 Reg.R0 0 Reg.R1))
+            acc.Add(storeBarrierAfter ctx width ptr value)
+            advance body [ptr; value]
+        | LetPtrAdd _ ->
+            emitPureStep current
+        | LetHeapLoad _ ->
+            emitPureStep current
         | HeapStore(width, ptr, offset, value, body) ->
             let lblChk = freshGuardLabel "heap_st_chk"
             let lblOk = freshGuardLabel "heap_st_ok"
@@ -7174,33 +7377,12 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             acc.Add(storeTo ctx loc)
             current <- body
         | LetJsNewArray(vr, elems, body) ->
-            let loc = allocate ctx vr
             if elems.Length < smallArrayLengthSentinel then
-                let cap = smallArrayCapacity elems.Length
-                let allocationBytes = smallArrayAllocSize elems.Length
-                let callerSaved = callerSavedRegsForAllocation ctx vr elems body
-                acc.Add(structuredGcCheckForAllocation ctx callerSaved allocationBytes)
-                acc.Add(seqList [
-                    Instr(Mc.mov Reg.R2 allocPtrReg)
-                    Instr(Mc.movImmFixed Reg.R0 (uint64 (smallArrayHeader elems.Length)))
-                    Instr(Mc.st32 Reg.R2 0 Reg.R0)
-                    Instr(Mc.movImmFixed Reg.R0 (uint64 (smiBits cap)))
-                    Instr(Mc.st32 Reg.R2 4 Reg.R0)
-                ])
-                for i = 0 to elems.Length - 1 do
-                    acc.Add(seqList [
-                        loadAtomTo ctx elems.[i] Reg.R1
-                        Instr(Mc.st32 Reg.R2 (8 + i * 4) Reg.R1)
-                    ])
-                acc.Add(seqList [
-                    Instr(Mc.addImm allocPtrReg (int allocationBytes))
-                    (Context.syncAllocPtr ())
-                    Instr(Masm.alu Sub Machine.W64 Reg.R0 Reg.R2 (Rg heapBaseReg))
-                    storeTo ctx loc
-                ])
-                setKnownAllocPtr ctx vr false
-                setKnownFreshHeapRef ctx vr true
+                match collectCoalescedHeapAllocGroup current with
+                | Some group -> emitCoalescedGroup group
+                | None -> failwith "unreachable small-array group"
             else
+                let loc = allocate ctx vr
                 setKnownAllocPtr ctx vr false
                 setKnownFreshHeapRef ctx vr true
                 let elementBase =
@@ -7217,23 +7399,11 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                         loadAtomTo ctx elems.[i] Reg.R1
                         Instr(Mc.st32 Reg.R0 (elementBase + i * 4) Reg.R1)
                     ])
-            advance body elems
-        | LetHeapRecord(vr, record, elems, body) ->
-            let loc = allocate ctx vr
-            let allocationBytes, _, _, _ = heapRecordLayout record elems.Length
-            let callerSaved = callerSavedRegsForAllocation ctx vr elems body
-            acc.Add(structuredGcCheckForAllocation ctx callerSaved allocationBytes)
-            for code in heapRecordInitCode ctx record elems do
-                acc.Add code
-            acc.Add(seqList [
-                Instr(Mc.addImm allocPtrReg (int allocationBytes))
-                (Context.syncAllocPtr ())
-                Instr(Masm.alu Sub Machine.W64 Reg.R0 Reg.R2 (Rg heapBaseReg))
-                storeTo ctx loc
-            ])
-            setKnownAllocPtr ctx vr false
-            setKnownFreshHeapRef ctx vr true
-            advance body elems
+                advance body elems
+        | LetHeapRecord _ ->
+            match collectCoalescedHeapAllocGroup current with
+            | Some group -> emitCoalescedGroup group
+            | None -> failwith "unreachable heap-record group"
         | Call(vr, funcName, args, body) ->
             let loc = allocate ctx vr
             let maySafepoint = directCallMaySafepoint ctx funcName
@@ -8338,10 +8508,42 @@ let private usesDirectRegCallAbi (directRegCallAbiFunctions: Set<string>) (func:
 
 let private directRegCallAbiFunctionsForProgram (prog: Program) =
     if directCallRegisterArgsEnabled() then
+        let paramsByName = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
+        for f in prog.Functions do
+            paramsByName.[f.Name] <- f.Params.Length
+        let indirectlyCallable = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+        let scanExpr (expr: Expr) =
+            let work = System.Collections.Generic.Stack<Expr>()
+            work.Push expr
+            while work.Count > 0 do
+                let node = work.Pop()
+                match node with
+                | LetFuncAddr(_, fn, _)
+                | LetHeapRecord(_, { Kind = BuiltinMetadata.ClosureSlots _; Ctor = fn }, _, _)
+                | JsCall(_, fn, _, _, _) ->
+                    indirectlyCallable.Add fn |> ignore
+                | Call(_, fn, args, _) ->
+                    match paramsByName.TryGetValue fn with
+                    | true, paramCount when args.Length <> paramCount ->
+                        indirectlyCallable.Add fn |> ignore
+                    | _ -> ()
+                | _ -> ()
+                pushCodegenChildren work.Push node
+        scanExpr prog.Main
+        for f in prog.Functions do
+            scanExpr f.Body
+        let allowEnv = directCallRegisterEnvArgsEnabled()
         prog.Functions
         |> List.choose (fun f ->
-            if f.DirectCallAbi && not f.ThisParam && not f.EnvParam && f.Params.Length <= directCallArgRegs.Length then Some f.Name
-            else None)
+            if f.DirectCallAbi
+               && not f.ThisParam
+               && (not f.EnvParam || allowEnv)
+               && f.Params.Length <= directCallArgRegs.Length
+               && not (indirectlyCallable.Contains f.Name)
+               && not (exprReadsArgsArea f.Body) then
+                Some f.Name
+            else
+                None)
         |> Set.ofList
     else
         Set.empty
@@ -9185,9 +9387,8 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
     let advance body used =
         releaseDeadAtomUses ctx body used
         current <- body
-    while running do
-        noteSafepointNode current
-        match current with
+    let emitPureStep stepExpr =
+        match stepExpr with
         | LetAtom(vr, Vreg src, body) when tryCoalesceCopy ctx vr src ->
             advance body [Vreg src]
         | LetAtom(vr, atom, body) ->
@@ -9196,6 +9397,121 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             block <- jitFlattenS cfg block (loadAtom ctx atom)
             jitStoreResult cfg block loc
             advance body [atom]
+        | LetPrim(vr, primop, args, body) ->
+            let forward =
+                match primop with
+                | LowOp _ -> canForwardRaxResult ctx vr body
+                | _ -> false
+            let loc = if forward then InReg Reg.R0 else allocate ctx vr
+            setKnownFactsFromPrim ctx vr primop args
+            // A plain ALU result goes straight to its home register.
+            match (match loc with InReg home when not forward -> tryAluInto ctx home primop args | _ -> None) with
+            | Some code -> block <- jitFlattenS cfg block code
+            | None ->
+                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
+                block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
+                if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
+            advance body args
+        | LetLoad(vr, width, ptr, body) ->
+            let forward = canForwardRaxResult ctx vr body
+            let loc = if forward then InReg Reg.R0 else allocate ctx vr
+            // Only 32-bit loads can yield compressed heap refs; W8/W16 results
+            // (chars, flag bytes) are raw ints and must never be root-marked —
+            // a char code ≡ 0 mod 8 aliases a young-space offset and the GC
+            // would "evacuate" it (see classifyPrimResult comment).
+            jitLoadAtomTo ctx cfg block ptr Reg.R0
+            let widthInstr = match width with | W8 -> Mc.ld8 Reg.R0 Reg.R0 0 | W16 -> Mc.ld16 Reg.R0 Reg.R0 0 | W32 -> Mc.ld32 Reg.R0 Reg.R0 0 | W64 -> Mc.ld64 Reg.R0 Reg.R0 0
+            jitEmit cfg block (CRaw widthInstr)
+            if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
+            advance body [ptr]
+        | LetPtrAdd(vr, ptr, offset, body) ->
+            let forward = canForwardRaxResult ctx vr body
+            let loc = if forward then InReg Reg.R0 else allocate ctx vr
+            jitLoadAtomTo ctx cfg block ptr Reg.R0
+            match offset with
+            | Lit off when tryImm32 off |> Option.isSome ->
+                let imm = int32 off
+                if imm <> 0 then jitEmit cfg block (CRaw (Mc.addImm Reg.R0 (int imm)))
+            | _ ->
+                match tryAtomInOtherReg ctx offset with
+                | Some reg -> jitEmit cfg block (CRaw (Mc.add Reg.R0 reg))
+                | None ->
+                    jitLoadAtomTo ctx cfg block offset Reg.R1
+                    jitEmit cfg block (CRaw (Mc.add Reg.R0 Reg.R1))
+            if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
+            advance body [ptr; offset]
+        | LetHeapLoad(vr, width, ptr, offset, body) ->
+            CodegenThread.DiagLetHeapLoad <- CodegenThread.DiagLetHeapLoad + 1
+            let loc = allocate ctx vr
+            // W32 heap-field loads may be compressed refs; W8/W16 never are.
+            // Inline guard: emit tag check + heap load as single CRaw with forward jumps
+            jitLoadAtomTo ctx cfg block ptr Reg.R0
+            // Inline guard: a tagged (non-reference) pointer loads undefined.
+            let guardBytes =
+                asmBytes (fun a ->
+                    let bad = a.NewLabel()
+                    let fin = a.NewLabel()
+                    a.Branch(CTest(false, Machine.W64, Reg.R0, Imm Value.tagMask), bad)
+                    a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
+                    if isBoxValueAccess width offset then
+                        // A box aliasing another box: load through the target.
+                        let alias = a.NewLabel()
+                        a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
+                        a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm(int64 boxAliasHeader)), alias)
+                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 (int offset))
+                        a.Jump(fin)
+                        a.Bind alias
+                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 (int boxAliasTargetOffset))
+                        a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
+                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 0)
+                    else
+                        a.Emit(match width with
+                               | W8 -> Mc.ld8 Reg.R0 Reg.R0 (int offset)
+                               | W16 -> Mc.ld16 Reg.R0 Reg.R0 (int offset)
+                               | W32 -> Mc.ld32 Reg.R0 Reg.R0 (int offset)
+                               | W64 -> Mc.ld64 Reg.R0 Reg.R0 (int offset))
+                    a.Jump(fin)
+                    a.Bind bad
+                    a.Emit(loadUndefinedRax ())
+                    a.Bind fin)
+            jitEmit cfg block (CRaw guardBytes)
+            // RAX now has either heap-loaded value or undefined — storeTo in same block
+            jitStoreResult cfg block loc
+            advance body [ptr]
+        | other ->
+            failwithf "jitCompileLinear emitPureStep unexpected node: %A" other
+    let emitCoalescedGroup (group: CoalescedAllocGroup) =
+        let callerSaved = callerSavedRegsForAllocation ctx group.HeadBound group.HeadElems group.HeadBody
+        block <- jitGcCheckForAllocation ctx cfg block callerSaved group.TotalBytes
+        let mutable allocIndex = 0
+        for step in group.Steps do
+            match step with
+            | CoalescedSmallArray(vr, elems, allocationBytes, body) ->
+                allocIndex <- allocIndex + 1
+                let loc = allocate ctx vr
+                for code in smallArrayInitCode ctx elems do
+                    block <- jitFlattenS cfg block code
+                block <- jitFlattenS cfg block (finishInlineHeapAllocCode ctx loc allocationBytes (allocIndex = group.AllocCount))
+                setKnownAllocPtr ctx vr false
+                setKnownFreshHeapRef ctx vr true
+                releaseDeadAtomUses ctx body elems
+            | CoalescedHeapRecord(vr, record, elems, allocationBytes, body) ->
+                allocIndex <- allocIndex + 1
+                let loc = allocate ctx vr
+                for code in heapRecordInitCode ctx record elems do
+                    block <- jitFlattenS cfg block code
+                block <- jitFlattenS cfg block (finishInlineHeapAllocCode ctx loc allocationBytes (allocIndex = group.AllocCount))
+                setKnownAllocPtr ctx vr false
+                setKnownFreshHeapRef ctx vr true
+                releaseDeadAtomUses ctx body elems
+            | CoalescedPureStep(stepExpr, _, _, _) ->
+                emitPureStep stepExpr
+        current <- group.Tail
+    while running do
+        noteSafepointNode current
+        match current with
+        | LetAtom _ ->
+            emitPureStep current
         | LetPrim(vr, LowBuiltin("AllocPtr"), [], body) ->
             current <- LetAllocPtr(vr, body)
         | LetPrim(vr, LowBuiltin name, args, body) when isHeapRecordConstructorName name ->
@@ -9256,33 +9572,10 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitEmit cfg block (CRaw (Mc.sext32 Reg.R0 Reg.R0))
             if forward then bindForwardedRax ctx v2 else jitStoreResult cfg block loc
             advance body [src]
-        | LetPrim(vr, primop, args, body) ->
-            let forward =
-                match primop with
-                | LowOp _ -> canForwardRaxResult ctx vr body
-                | _ -> false
-            let loc = if forward then InReg Reg.R0 else allocate ctx vr
-            setKnownFactsFromPrim ctx vr primop args
-            // A plain ALU result goes straight to its home register.
-            match (match loc with InReg home when not forward -> tryAluInto ctx home primop args | _ -> None) with
-            | Some code -> block <- jitFlattenS cfg block code
-            | None ->
-                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
-                block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
-                if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
-            advance body args
-        | LetLoad(vr, width, ptr, body) ->
-            let forward = canForwardRaxResult ctx vr body
-            let loc = if forward then InReg Reg.R0 else allocate ctx vr
-            // Only 32-bit loads can yield compressed heap refs; W8/W16 results
-            // (chars, flag bytes) are raw ints and must never be root-marked —
-            // a char code ≡ 0 mod 8 aliases a young-space offset and the GC
-            // would "evacuate" it (see classifyPrimResult comment).
-            jitLoadAtomTo ctx cfg block ptr Reg.R0
-            let widthInstr = match width with | W8 -> Mc.ld8 Reg.R0 Reg.R0 0 | W16 -> Mc.ld16 Reg.R0 Reg.R0 0 | W32 -> Mc.ld32 Reg.R0 Reg.R0 0 | W64 -> Mc.ld64 Reg.R0 Reg.R0 0
-            jitEmit cfg block (CRaw widthInstr)
-            if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
-            advance body [ptr]
+        | LetPrim _ ->
+            emitPureStep current
+        | LetLoad _ ->
+            emitPureStep current
         | Store(width, ptr, value, body) ->
             jitLoadAtomTo ctx cfg block ptr Reg.R0
             jitLoadAtomTo ctx cfg block value Reg.R1
@@ -9290,60 +9583,10 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitEmit cfg block (CRaw widthInstr)
             jitFlattenLeaf cfg block (storeBarrierAfter ctx width ptr value) |> ignore
             advance body [ptr; value]
-        | LetPtrAdd(vr, ptr, offset, body) ->
-            let forward = canForwardRaxResult ctx vr body
-            let loc = if forward then InReg Reg.R0 else allocate ctx vr
-            jitLoadAtomTo ctx cfg block ptr Reg.R0
-            match offset with
-            | Lit off when tryImm32 off |> Option.isSome ->
-                let imm = int32 off
-                if imm <> 0 then jitEmit cfg block (CRaw (Mc.addImm Reg.R0 (int imm)))
-            | _ ->
-                match tryAtomInOtherReg ctx offset with
-                | Some reg -> jitEmit cfg block (CRaw (Mc.add Reg.R0 reg))
-                | None ->
-                    jitLoadAtomTo ctx cfg block offset Reg.R1
-                    jitEmit cfg block (CRaw (Mc.add Reg.R0 Reg.R1))
-            if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
-            advance body [ptr; offset]
-        | LetHeapLoad(vr, width, ptr, offset, body) ->
-            CodegenThread.DiagLetHeapLoad <- CodegenThread.DiagLetHeapLoad + 1
-            let loc = allocate ctx vr
-            // W32 heap-field loads may be compressed refs; W8/W16 never are.
-            // Inline guard: emit tag check + heap load as single CRaw with forward jumps
-            jitLoadAtomTo ctx cfg block ptr Reg.R0
-            // Inline guard: a tagged (non-reference) pointer loads undefined.
-            let guardBytes =
-                asmBytes (fun a ->
-                    let bad = a.NewLabel()
-                    let fin = a.NewLabel()
-                    a.Branch(CTest(false, Machine.W64, Reg.R0, Imm Value.tagMask), bad)
-                    a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
-                    if isBoxValueAccess width offset then
-                        // A box aliasing another box: load through the target.
-                        let alias = a.NewLabel()
-                        a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
-                        a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm(int64 boxAliasHeader)), alias)
-                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 (int offset))
-                        a.Jump(fin)
-                        a.Bind alias
-                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 (int boxAliasTargetOffset))
-                        a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
-                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 0)
-                    else
-                        a.Emit(match width with
-                               | W8 -> Mc.ld8 Reg.R0 Reg.R0 (int offset)
-                               | W16 -> Mc.ld16 Reg.R0 Reg.R0 (int offset)
-                               | W32 -> Mc.ld32 Reg.R0 Reg.R0 (int offset)
-                               | W64 -> Mc.ld64 Reg.R0 Reg.R0 (int offset))
-                    a.Jump(fin)
-                    a.Bind bad
-                    a.Emit(loadUndefinedRax ())
-                    a.Bind fin)
-            jitEmit cfg block (CRaw guardBytes)
-            // RAX now has either heap-loaded value or undefined — storeTo in same block
-            jitStoreResult cfg block loc
-            advance body [ptr]
+        | LetPtrAdd _ ->
+            emitPureStep current
+        | LetHeapLoad _ ->
+            emitPureStep current
         | HeapStore(width, ptr, offset, value, body) ->
             CodegenThread.DiagHeapStore <- CodegenThread.DiagHeapStore + 1
             jitLoadAtomTo ctx cfg block ptr Reg.R0
@@ -9456,33 +9699,12 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitStoreResult cfg block loc
             current <- body
         | LetJsNewArray(vr, elems, body) ->
-            let loc = allocate ctx vr
             if elems.Length < smallArrayLengthSentinel then
-                let cap = smallArrayCapacity elems.Length
-                let allocationBytes = smallArrayAllocSize elems.Length
-                let callerSaved = callerSavedRegsForAllocation ctx vr elems body
-                block <- jitGcCheckForAllocation ctx cfg block callerSaved allocationBytes
-                block <- jitFlattenS cfg block (seqList [
-                    Instr(Mc.mov Reg.R2 allocPtrReg)
-                    Instr(Mc.movImmFixed Reg.R0 (uint64 (smallArrayHeader elems.Length)))
-                    Instr(Mc.st32 Reg.R2 0 Reg.R0)
-                    Instr(Mc.movImmFixed Reg.R0 (uint64 (smiBits cap)))
-                    Instr(Mc.st32 Reg.R2 4 Reg.R0)
-                ])
-                for i = 0 to elems.Length - 1 do
-                    block <- jitFlattenS cfg block (seqList [
-                        loadAtomTo ctx elems.[i] Reg.R1
-                        Instr(Mc.st32 Reg.R2 (8 + i * 4) Reg.R1)
-                    ])
-                block <- jitFlattenS cfg block (seqList [
-                    Instr(Mc.addImm allocPtrReg (int allocationBytes))
-                    (Context.syncAllocPtr ())
-                    Instr(Masm.alu Sub Machine.W64 Reg.R0 Reg.R2 (Rg heapBaseReg))
-                    storeTo ctx loc
-                ])
-                setKnownAllocPtr ctx vr false
-                setKnownFreshHeapRef ctx vr true
+                match collectCoalescedHeapAllocGroup current with
+                | Some group -> emitCoalescedGroup group
+                | None -> failwith "unreachable small-array group"
             else
+                let loc = allocate ctx vr
                 setKnownAllocPtr ctx vr false
                 setKnownFreshHeapRef ctx vr true
                 let elementBase =
@@ -9499,23 +9721,11 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                         loadAtomTo ctx elems.[i] Reg.R1
                         Instr(Mc.st32 Reg.R0 (elementBase + i * 4) Reg.R1)
                     ])
-            advance body elems
-        | LetHeapRecord(vr, record, elems, body) ->
-            let loc = allocate ctx vr
-            let allocationBytes, _, _, _ = heapRecordLayout record elems.Length
-            let callerSaved = callerSavedRegsForAllocation ctx vr elems body
-            block <- jitGcCheckForAllocation ctx cfg block callerSaved allocationBytes
-            for code in heapRecordInitCode ctx record elems do
-                block <- jitFlattenS cfg block code
-            block <- jitFlattenS cfg block (seqList [
-                Instr(Mc.addImm allocPtrReg (int allocationBytes))
-                (Context.syncAllocPtr ())
-                Instr(Masm.alu Sub Machine.W64 Reg.R0 Reg.R2 (Rg heapBaseReg))
-                storeTo ctx loc
-            ])
-            setKnownAllocPtr ctx vr false
-            setKnownFreshHeapRef ctx vr true
-            advance body elems
+                advance body elems
+        | LetHeapRecord _ ->
+            match collectCoalescedHeapAllocGroup current with
+            | Some group -> emitCoalescedGroup group
+            | None -> failwith "unreachable heap-record group"
         | Call(vr, funcName, args, body) ->
             let loc = allocate ctx vr
             let maySafepoint = directCallMaySafepoint ctx funcName

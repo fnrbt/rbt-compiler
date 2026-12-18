@@ -474,7 +474,10 @@ let private testBranchSafepointRootAnalysisOrder () =
         LetJsNewArray(r 0, [Lit (smi 66L)],
             LetJsNewArray(r 10, [Lit (smi 77L)],
                 CaseTaggedBool(Lit Tag.True, thenBranch, elseBranch)))
-    requireAllocRootSets name [Set.empty; Set.singleton 0; Set.singleton 0; Set.singleton 10] main
+    withEnv "JS_CODEGEN_COALESCE_ALLOCS" "0" (fun () ->
+        requireAllocRootSets (name + "-uncoalesced") [Set.empty; Set.singleton 0; Set.singleton 0; Set.singleton 10] main)
+    withEnv "JS_CODEGEN_COALESCE_ALLOCS" "1" (fun () ->
+        requireAllocRootSets name [Set.empty; Set.singleton 0; Set.singleton 10] main)
 
 let private testMultiLabelSafepointRootAnalysisOrder () =
     let name = "multilabel-root-analysis-order"
@@ -491,7 +494,10 @@ let private testMultiLabelSafepointRootAnalysisOrder () =
                             LetHeapLoad(r 12, W32, Vreg (r 10), 8L,
                                 Return(Vreg (r 12)))))
                 ]))
-    requireAllocRootSets name [Set.empty; Set.singleton 0; Set.ofList [0; 10]; Set.singleton 10] main
+    withEnv "JS_CODEGEN_COALESCE_ALLOCS" "0" (fun () ->
+        requireAllocRootSets (name + "-uncoalesced") [Set.empty; Set.singleton 0; Set.ofList [0; 10]; Set.singleton 10] main)
+    withEnv "JS_CODEGEN_COALESCE_ALLOCS" "1" (fun () ->
+        requireAllocRootSets name [Set.empty; Set.ofList [0; 10]; Set.singleton 10] main)
 
 let private testAllocPtrPrimitiveSafepointRoots () =
     let name = "alloc-ptr-primitive-safepoint-roots"
@@ -508,7 +514,10 @@ let private testFSharpAggregatePayloadSafepointRoots () =
         LetJsNewArray(r 0, [Lit (smi 111L)],
             LetHeapRecord(r 1, heapRecord "fsharp_union_new:test:Case:gc=2", [Lit (smi 7L); Vreg (r 0)],
                 Return(Vreg (r 1))))
-    requireAllocRootSets name [Set.empty; Set.singleton 0] main
+    withEnv "JS_CODEGEN_COALESCE_ALLOCS" "0" (fun () ->
+        requireAllocRootSets (name + "-uncoalesced") [Set.empty; Set.singleton 0] main)
+    withEnv "JS_CODEGEN_COALESCE_ALLOCS" "1" (fun () ->
+        requireAllocRootSets name [Set.empty] main)
 
 let private testInlineBuiltinDoesNotShiftCallSafepointRoots () =
     let name = "inline-builtin-call-root-order"
@@ -903,6 +912,133 @@ let private testLegacyCopiedRootFrame () =
         Js.Runtime.Context.writeCtx64 (int ContextOffsets.GcRootSpillCount) 0L
         Marshal.FreeHGlobal(frame)
 
+let private testCoalescedHeapAllocations () =
+    let name = "coalesced-heap-allocations"
+    let buildGroup (postGroupCheck: Expr -> Expr) =
+        LetJsNewArray(r 99, [Lit (smi 100L)],
+            setAllocEndToCurrent
+                (fsharpAgg(r 0, [Lit (smi 10L); Lit (smi 20L)],
+                    LetAtom(ri 4, Lit (smi 30L),
+                        LetPrim(ri 5, LowOp(IAdd W64), [Vreg (ri 4); Lit 0L],
+                            LetJsNewArray(r 1, [Vreg (r 0); Vreg (ri 5)],
+                                fsharpAgg(r 2, [Vreg (r 1); Lit (smi 7L)],
+                                    postGroupCheck
+                                        (LetHeapLoad(r 10, W32, Vreg (r 2), 8L,
+                                            LetHeapLoad(r 11, W32, Vreg (r 10), 8L,
+                                                LetHeapLoad(r 12, W32, Vreg (r 11), 12L,
+                                                    LetHeapLoad(r 13, W32, Vreg (r 99), 8L,
+                                                        LetPrim(ri 14, LowOp(IAdd W64), [Vreg (r 12); Vreg (r 13)],
+                                                            Return(Vreg (ri 14)))))))))))))))
+    let mainForRoots =
+        fsharpAgg(r 0, [Lit (smi 10L); Lit (smi 20L)],
+            LetAtom(ri 4, Lit (smi 30L),
+                LetPrim(ri 5, LowOp(IAdd W64), [Vreg (ri 4); Lit 0L],
+                    LetJsNewArray(r 1, [Vreg (r 0); Vreg (ri 5)],
+                        fsharpAgg(r 2, [Vreg (r 1); Lit (smi 7L)],
+                            Return(Vreg (r 2)))))))
+    withEnv "JS_CODEGEN_COALESCE_ALLOCS" "1" (fun () ->
+        requireAllocRootSets (name + "-roots-on") [Set.empty] mainForRoots)
+    withEnv "JS_CODEGEN_COALESCE_ALLOCS" "0" (fun () ->
+        requireAllocRootSets (name + "-roots-off") [Set.empty; Set.ofList [0; 5]; Set.singleton 1] mainForRoots)
+
+    let codeOn, _, _ =
+        withEnv "JS_CODEGEN_COALESCE_ALLOCS" "1" (fun () ->
+            compileLowProgramWithLabels (program mainForRoots))
+    let codeOff, _, _ =
+        withEnv "JS_CODEGEN_COALESCE_ALLOCS" "0" (fun () ->
+            compileLowProgramWithLabels (program mainForRoots))
+    require
+        (codeOn.Length < codeOff.Length)
+        (sprintf "%s: expected coalescing to shrink code bytes, on=%d off=%d" name codeOn.Length codeOff.Length)
+
+    let mainWithPostGc =
+        buildGroup (fun rest ->
+            setAllocEndToCurrent
+                (LetJsNewArray(r 30, [Lit (smi 99L)], rest)))
+    let run =
+        withEnv "JS_CODEGEN_COALESCE_ALLOCS" "1" (fun () ->
+            runLow name mainWithPostGc)
+    requireEq name (smi 20L + smi 100L) run.Result
+    require (run.GcDelta >= 2L) (sprintf "%s: expected GCs at group entry and right after group, delta=%d" name run.GcDelta)
+    printfn "  [gc-bitmap] %-34s ok on=%d off=%d saved=%d gc=%d"
+        name codeOn.Length codeOff.Length (codeOff.Length - codeOn.Length) run.GcDelta
+
+let private testUnescapedEnvParamDirectRegCallAbi () =
+    let name = "unescaped-env-param-direct-reg-abi"
+    let unescapedCallee =
+        { Name = "unescaped_env_callee$1"
+          Params = [ r 0; ri 1 ]
+          ThisParam = false
+          EnvParam = true
+          DirectCallAbi = true
+          Body =
+            setAllocEndToCurrent
+                (LetJsNewArray(r 10, [Lit (smi 5L)],
+                    LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
+                        LetPrim(ri 3, LowOp(IAdd W64), [Vreg (r 2); Vreg (ri 1)],
+                            Return(Vreg (ri 3)))))) }
+    let escapedCallee =
+        { Name = "escaped_env_callee$1"
+          Params = [ r 0; ri 1 ]
+          ThisParam = false
+          EnvParam = true
+          DirectCallAbi = true
+          Body =
+            LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
+                LetPrim(ri 3, LowOp(IAdd W64), [Vreg (r 2); Vreg (ri 1)],
+                    Return(Vreg (ri 3)))) }
+    let unescapedOnlyMain =
+        LetJsNewArray(r 10, [Lit (smi 40L)],
+            Call(ri 11, "unescaped_env_callee$1", [Vreg (r 10); Lit 16L],
+                Return(Vreg (ri 11))))
+    let unescapedOnlyProg = programWithFunctions [unescapedCallee] unescapedOnlyMain
+    let bytesOn, _, _ =
+        withEnv "JS_CODEGEN_DIRECT_REG_ENV" "1" (fun () ->
+            compileLowProgramWithLabels unescapedOnlyProg)
+    let bytesOff, _, _ =
+        withEnv "JS_CODEGEN_DIRECT_REG_ENV" "0" (fun () ->
+            compileLowProgramWithLabels unescapedOnlyProg)
+    require
+        (bytesOn.Length < bytesOff.Length)
+        (sprintf "%s: expected register-args EnvParam ABI to shrink code bytes, on=%d off=%d" name bytesOn.Length bytesOff.Length)
+
+    let escapedOnlyMain =
+        LetJsNewArray(r 10, [Lit (smi 40L)],
+            LetHeapRecord(r 20, { Ctor = "escaped_env_callee$1"; Kind = Js.IR.BuiltinMetadata.ClosureSlots (smi 0L); RootMask = None }, [Vreg (r 10)],
+                Call(ri 12, "escaped_env_callee$1", [Vreg (r 10); Lit 8L],
+                    LetHeapLoad(r 21, W32, Vreg (r 20), 8L,
+                        LetHeapLoad(r 22, W32, Vreg (r 21), 8L,
+                            LetPrim(ri 13, LowOp(IAdd W64), [Vreg (ri 12); Vreg (r 22)],
+                                Return(Vreg (ri 13))))))))
+    let escapedOnlyProg = programWithFunctions [escapedCallee] escapedOnlyMain
+    let escapedBytesOn, _, _ =
+        withEnv "JS_CODEGEN_DIRECT_REG_ENV" "1" (fun () ->
+            compileLowProgramWithLabels escapedOnlyProg)
+    let escapedBytesOff, _, _ =
+        withEnv "JS_CODEGEN_DIRECT_REG_ENV" "0" (fun () ->
+            compileLowProgramWithLabels escapedOnlyProg)
+    require
+        (escapedBytesOn.Length = escapedBytesOff.Length)
+        (sprintf "%s: expected ClosureSlots-escaped EnvParam callee to stay on stack ABI, on=%d off=%d" name escapedBytesOn.Length escapedBytesOff.Length)
+
+    let mixedMain =
+        LetJsNewArray(r 10, [Lit (smi 40L)],
+            LetHeapRecord(r 20, { Ctor = "escaped_env_callee$1"; Kind = Js.IR.BuiltinMetadata.ClosureSlots (smi 0L); RootMask = None }, [Vreg (r 10)],
+                Call(ri 11, "unescaped_env_callee$1", [Vreg (r 10); Lit 16L],
+                    Call(ri 12, "escaped_env_callee$1", [Vreg (r 10); Lit 8L],
+                        LetHeapLoad(r 21, W32, Vreg (r 20), 8L,
+                            LetHeapLoad(r 22, W32, Vreg (r 21), 8L,
+                                LetPrim(ri 13, LowOp(IAdd W64), [Vreg (ri 11); Vreg (ri 12)],
+                                    LetPrim(ri 14, LowOp(IAdd W64), [Vreg (ri 13); Vreg (r 22)],
+                                        Return(Vreg (ri 14))))))))))
+    let runDirect =
+        withEnv "JS_CODEGEN_DIRECT_REG_ENV" "1" (fun () ->
+            runLowProgram name (programWithFunctions [unescapedCallee; escapedCallee] mixedMain))
+    requireEq name ((smi 40L + 16L) + (smi 40L + 8L) + smi 40L) runDirect.Result
+    requireGc name runDirect
+    printfn "  [gc-bitmap] %-34s ok on=%d off=%d saved=%d gc=%d"
+        name bytesOn.Length bytesOff.Length (bytesOff.Length - bytesOn.Length) runDirect.GcDelta
+
 let runAll () =
     printfn ""
     printfn "=============================================="
@@ -945,6 +1081,8 @@ let runAll () =
         testAllocationSlowPathLiveCallerSaves ()
         testAllocBytesOldSpaceKeepsRegisterRoots ()
         testLegacyCopiedRootFrame ()
+        testCoalescedHeapAllocations ()
+        testUnescapedEnvParamDirectRegCallAbi ()
         printfn "  LOWIR GC BITMAP: ALL TESTS PASSED!"
         0
     with ex ->
