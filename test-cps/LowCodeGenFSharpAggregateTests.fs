@@ -288,6 +288,53 @@ let private testPrivateUncheckedFieldAfterGc () =
     requireGc name run
     printOk name run
 
+let private testPrivateFieldGetUncheckedRawCodeShape () =
+    let name = "private-field-get-unchecked-raw-shape"
+    let main =
+        fsharpAgg(r 0, [Lit (smi -42L); Lit (smi 99L)],
+            LetPrim(r 1, LowBuiltin "fsharp_private_immutable_field_get_unchecked", [Vreg (r 0); Lit 1L],
+                LetPrim(r 2, LowBuiltin "fsharp_private_field_get_smi_unchecked", [Vreg (r 0); Lit 0L],
+                    LetPrim(ri 3, LowOp (IAdd W64), [Vreg (r 1); Vreg (r 2)],
+                        Return(Vreg (ri 3))))))
+    let defaultBytes, _ = compileCodeAndLabels main
+    let fallbackBytes, _ =
+        withEnv "JS_CODEGEN_RAW_PRIVATE_FIELD_GET" "0" (fun () ->
+            compileCodeAndLabels main)
+    if defaultBytes >= fallbackBytes then
+        failwithf "%s: expected raw unchecked field get bytes < fallback bytes, got %d >= %d" name defaultBytes fallbackBytes
+    printfn "  [fsharp-agg] %-34s ok raw=%d fallback=%d" name defaultBytes fallbackBytes
+
+let private testPrivateFieldGetUncheckedSurvivesGc () =
+    let name = "private-field-get-unchecked-multi-gc"
+    Js.Program.ensureJitInitialized() |> ignore
+    let left = Js.IR.LowerToLowIR.allocPermanentString "trap"
+    let right = Js.IR.LowerToLowIR.allocPermanentString "mode"
+    if left = 3L || right = 3L then
+        failwith "permanent string allocator was not initialized"
+    let main =
+        LetPrim(r 10, LowBuiltin "str_concat", [Lit left; Lit right],
+            fsharpAgg(r 0, [Vreg (r 10); Lit (smi -123L)],
+                setAllocEndToCurrent
+                    (fsharpAgg(r 1, [Lit (smi 1L)],
+                        setAllocEndToCurrent
+                            (fsharpAgg(r 2, [Lit (smi 2L)],
+                                LetPrim(r 3, LowBuiltin "fsharp_private_immutable_field_get_unchecked", [Vreg (r 0); Lit 0L],
+                                    LetPrim(ri 4, LowBuiltin "fsharp_string_length_value", [Vreg (r 3)],
+                                        LetPrim(r 5, LowBuiltin "fsharp_private_field_get_smi_unchecked", [Vreg (r 0); Lit 1L],
+                                            LetPrim(ri 6, LowOp (IShr W64), [Vreg (r 5); Lit 3L],
+                                                LetPrim(ri 7, LowOp (IAdd W64), [Vreg (ri 4); Vreg (ri 6)],
+                                                    Return(Vreg (ri 7)))))))))))))
+    let prevPoison = Js.Runtime.Builtins.setGcPoison true
+    try
+        for modeLabel, envVal in [ "raw", null; "fallback", "0" ] do
+            let run = withEnv "JS_CODEGEN_RAW_PRIVATE_FIELD_GET" envVal (fun () -> runLow (name + "-" + modeLabel) main)
+            requireEq (name + "-" + modeLabel) (8L - 123L) run.Result
+            if run.GcDelta < 2L then
+                failwithf "%s-%s: expected at least 2 minor GCs, delta=%d" name modeLabel run.GcDelta
+            printOk (name + "-" + modeLabel) run
+    finally
+        Js.Runtime.Builtins.setGcPoison prevPoison |> ignore
+
 let private testFSharpArrayLengthAndGetAfterGc () =
     let name = "array-length-get-gc"
     let main =
@@ -812,6 +859,8 @@ let runAll () =
         testPrivateSmiFieldGetSignExtends ()
         testPrivateImmutableStringFieldAfterGc ()
         testPrivateUncheckedFieldAfterGc ()
+        testPrivateFieldGetUncheckedRawCodeShape ()
+        testPrivateFieldGetUncheckedSurvivesGc ()
         testFSharpArrayLengthAndGetAfterGc ()
         testFSharpArrayKnownLengthRawGet ()
         testFSharpByteArrayLengthAndGetAfterGc ()

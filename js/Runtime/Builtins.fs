@@ -446,9 +446,9 @@ do
 // stale pointer faults or fails at once, in the code that holds it.
 // Use it together with JS_GC_STRESS; the standing gate (CLAUDE.md) does.
 let gcPoisonFlagSlot = 168
-do
+let private initialGcPoisonMode =
     match System.Environment.GetEnvironmentVariable("JS_GC_POISON") with
-    | "1" -> Marshal.WriteInt64(builtinPerfBuf + nativeint (gcPoisonFlagSlot * 8), 1L)
+    | "1" -> 1L
     // Trap mode: instead of overwriting the evacuated semispace the collector makes
     // it inaccessible (mprotect PROT_NONE) until it becomes to-space again, so the
     // first READ OR WRITE through a pointer the collector did not update faults at
@@ -457,13 +457,27 @@ do
     // `gc_protect_range`). With JS_GC_FAULT_LIB=<libgcfault.so> (tools/gcfault) the
     // fault is reported with its instruction pointer and frame chain; tools/gc-trap.sh
     // wraps both and maps the addresses to JIT symbols.
-    | "2" -> Marshal.WriteInt64(builtinPerfBuf + nativeint (gcPoisonFlagSlot * 8), 2L)
-    | _ -> ()
+    | "2" -> 2L
+    | _ -> 0L
+do
+    if initialGcPoisonMode <> 0L then
+        Marshal.WriteInt64(builtinPerfBuf + nativeint (gcPoisonFlagSlot * 8), initialGcPoisonMode)
+
+/// Current from-space poisoning mode (0 = off, 1 = poison words, 2 = PROT_NONE trap mode).
+let gcPoisonMode () : int64 =
+    Marshal.ReadInt64(builtinPerfBuf + nativeint (gcPoisonFlagSlot * 8))
 
 /// Turn from-space poisoning on or off at run time (tests). Returns the old setting.
 let setGcPoison (enabled: bool) : bool =
-    let previous = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcPoisonFlagSlot * 8)) <> 0L
-    Marshal.WriteInt64(builtinPerfBuf + nativeint (gcPoisonFlagSlot * 8), (if enabled then 1L else 0L))
+    let current = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcPoisonFlagSlot * 8))
+    let previous = current <> 0L
+    let next =
+        if enabled then
+            if current <> 0L then current
+            elif initialGcPoisonMode <> 0L then initialGcPoisonMode
+            else 1L
+        else 0L
+    Marshal.WriteInt64(builtinPerfBuf + nativeint (gcPoisonFlagSlot * 8), next)
     previous
 
 /// The object the collector could not copy when it reported the heap exhausted

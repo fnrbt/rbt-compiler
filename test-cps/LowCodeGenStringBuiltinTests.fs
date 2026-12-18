@@ -625,6 +625,187 @@ let private testFSharpStringBuilderToStringAfterGc () =
     requireGc name run
     printfn "  [string-builtin] %-24s ok result=%d gc=%d" name run.Result run.GcDelta
 
+let private makePatternString len =
+    System.String(Array.init len (fun i -> char (int 'a' + (i % 26))))
+
+let private flipOneChar (s: string) (idx: int) =
+    let chars = s.ToCharArray()
+    chars.[idx] <- if chars.[idx] = 'z' then 'a' else char (int chars.[idx] + 1)
+    System.String(chars)
+
+let private toMixedCase (s: string) =
+    System.String(s |> Seq.mapi (fun i ch -> if i % 2 = 0 then System.Char.ToUpperInvariant ch else ch) |> Array.ofSeq)
+
+let private dynamicStringExpr (s: string) =
+    if s.Length = 0 then
+        builtin("str_concat", [strLit ""; strLit ""])
+    else
+        let mid = s.Length / 2
+        builtin("str_concat", [strLit (s.Substring(0, mid)); strLit (s.Substring(mid))])
+
+let private sumExprs (exprs: HL.Expr list) =
+    exprs |> List.reduce (fun acc item -> HL.Op(IAdd W64, [acc; item]))
+
+let private testWordCompareBoundariesAndMismatches () =
+    // Test str_eq (pointer fast path + W64 word loop + W16 tail + early exit) and all inline
+    // literal/affix builtins across lengths 0..35 (covering all 0/2/4/8-byte word+tail boundaries).
+    let dynPtr = jsValueIdent "dyn_ptr"
+    let ptrExpr =
+        HL.Let([dynPtr], dynamicStringExpr "pointer-fastpath-0123456789abcdef",
+            stringValueEq (HL.Var dynPtr) (HL.Var dynPtr))
+    requireEq "str-eq-pointer-fastpath" 1L (runHighLang "str-eq-pointer-fastpath" ptrExpr)
+
+    for len in 0 .. 35 do
+        let pat = makePatternString len
+        let mixedPat = toMixedCase pat
+        let mismatches =
+            if len = 0 then []
+            else
+                [ 0; len / 2; len - 1 ]
+                |> List.distinct
+                |> List.map (fun idx -> flipOneChar pat idx)
+        let sVal = jsValueIdent "s_val"
+        let sOther = jsValueIdent "s_other"
+        let startsHay = jsValueIdent "starts_hay"
+        let endsHay = jsValueIdent "ends_hay"
+        let pVal = jsValueIdent "p_val"
+        let startsHayText = pat + "POST"
+        let endsHayText = "PRE" + pat
+        let startsHayMixed = mixedPat + "POST"
+        let endsHayMixed = "PRE" + mixedPat
+
+        let mutable checks =
+            [ stringValueEq (HL.Var sVal) (HL.Var sVal)
+              stringValueEq (HL.Var sVal) (HL.Var sOther)
+              HL.Op(ICmp(W64, Eq), [stringValueEq (HL.Var sVal) (strLit (pat + "x")); intLit 0L])
+              eqLitValueExpr (HL.Var sVal) pat
+              builtin("fsharp_string_eq_lit", HL.Var sVal :: intLit (int64 len) :: (pat |> Seq.map (fun ch -> intLit (int64 (int ch))) |> Seq.toList))
+              builtin("fsharp_string_eq_lower_lit", strLit mixedPat :: intLit (int64 len) :: (pat |> Seq.map (fun ch -> intLit (int64 (int ch))) |> Seq.toList))
+              HL.Op(ICmp(W64, Eq), [eqLitValue "" (pat + "x"); intLit 0L])
+              builtin("fsharp_string_starts_with", [HL.Var startsHay; HL.Var pVal])
+              builtin("fsharp_string_ends_with", [HL.Var endsHay; HL.Var pVal])
+              startsWithLit startsHayText pat
+              endsWithLit endsHayText pat
+              startsWithLowerLit startsHayMixed pat
+              endsWithLowerLit endsHayMixed pat ]
+
+        for mm in mismatches do
+            let mmMixed = toMixedCase mm
+            let mmChars = mm |> Seq.map (fun ch -> intLit (int64 (int ch))) |> Seq.toList
+            let mmChecks =
+                [ HL.Op(ICmp(W64, Eq), [stringValueEq (HL.Var sVal) (strLit mm); intLit 0L])
+                  HL.Op(ICmp(W64, Eq), [eqLitValueExpr (HL.Var sVal) mm; intLit 0L])
+                  HL.Op(ICmp(W64, Eq), [builtin("fsharp_string_eq_lit", HL.Var sVal :: intLit (int64 len) :: mmChars); intLit 0L])
+                  HL.Op(ICmp(W64, Eq), [builtin("fsharp_string_eq_lower_lit", strLit mixedPat :: intLit (int64 len) :: mmChars); intLit 0L])
+                  HL.Op(ICmp(W64, Eq), [builtin("fsharp_string_starts_with", [HL.Var startsHay; strLit mm]); intLit 0L])
+                  HL.Op(ICmp(W64, Eq), [builtin("fsharp_string_ends_with", [HL.Var endsHay; strLit mm]); intLit 0L])
+                  HL.Op(ICmp(W64, Eq), [startsWithLit (mm + "POST") pat; intLit 0L])
+                  HL.Op(ICmp(W64, Eq), [endsWithLit ("PRE" + mm) pat; intLit 0L])
+                  HL.Op(ICmp(W64, Eq), [startsWithLowerLit (mmMixed + "POST") pat; intLit 0L])
+                  HL.Op(ICmp(W64, Eq), [endsWithLowerLit ("PRE" + mmMixed) pat; intLit 0L]) ]
+            checks <- checks @ mmChecks
+
+        let expected = int64 checks.Length
+        let expr =
+            HL.Let([sVal], dynamicStringExpr pat,
+                HL.Let([sOther], dynamicStringExpr pat,
+                    HL.Let([startsHay], dynamicStringExpr startsHayText,
+                        HL.Let([endsHay], dynamicStringExpr endsHayText,
+                            HL.Let([pVal], dynamicStringExpr pat,
+                                sumExprs checks)))))
+        let label = sprintf "word-boundary-len-%d" len
+        requireEq label expected (runHighLang label expr)
+    printfn "  [string-builtin] %-24s ok (lengths 0..35, ptr-eq + word/tail + mismatches)" "word-compare-boundaries"
+
+let private testAsciiLowerNonAliasing () =
+    let cases =
+        [ "lower-space-nul-1", eqLowerLit "\u0000" " ", 0L
+          "lower-space-nul-w64", eqLowerLit "ab\u0000defgh" "ab defgh", 0L
+          "lower-digit-nul-w64", eqLowerLit "abcd\u0010fgh" "abcd0fgh", 0L
+          "lower-punct-nul-w64", eqLowerLit "ab\u000dfdef" "ab-fdef", 0L
+          "lower-nonascii-w64", eqLowerLit "abcd\u00c9fgh" "abcd\u00e9fgh", 0L
+          "lower-mixed-punct-ok", eqLowerLit "AB CD0EF-é" "ab cd0ef-é", 1L
+          "lower-upper-lit-rejects-lower", eqLowerLit "a" "A", 0L
+          "lower-upper-lit-matches-upper", eqLowerLit "A" "A", 1L
+          "starts-lower-space-nul", startsWithLowerLit "\u0000BCD1234xyz" " bcd1234", 0L
+          "starts-lower-digit-nul", startsWithLowerLit "ABCD\u0010234xyz" "abcd0234", 0L
+          "starts-lower-nonascii", startsWithLowerLit "ABCD\u00c9234xyz" "abcd\u00e9234", 0L
+          "ends-lower-space-nul", endsWithLowerLit "xyz\u0000BCD0234" " bcd0234", 0L
+          "ends-lower-digit-nul", endsWithLowerLit "xyzABCD\u0010234" "abcd0234", 0L
+          "ends-lower-mixed-ok", endsWithLowerLit "XYZAbCd 123-é" "abcd 123-é", 1L ]
+    for name, expr, expected in cases do
+        requireEq name expected (runHighLang name expr)
+    printfn "  [string-builtin] %-24s ok (%d cases)" "ascii-lower-non-aliasing" cases.Length
+
+let private testStringWordCompareCrossTarget () =
+    Js.Program.ensureJitInitialized() |> ignore
+    let builtins = Js.Compile.Compile.getBuiltinRegistry()
+    let str = Js.IR.LowerToLowIR.allocPermanentString "Hello-World-0123456789"
+    let pat = Js.IR.LowerToLowIR.allocPermanentString "Hello-World"
+    let litArgs (s: string) =
+        Js.IR.LowIR.Lit str
+        :: Js.IR.LowIR.Lit (int64 s.Length)
+        :: (s |> Seq.map (fun ch -> Js.IR.LowIR.Lit (int64 (int ch))) |> Seq.toList)
+    let ri = TestRegs.ri
+    let main =
+        Js.IR.LowIR.LetPrim(ri 0, Js.IR.LowIR.LowBuiltin "fsharp_string_eq_lit", litArgs "Hello-World-0123456789",
+            Js.IR.LowIR.LetPrim(ri 1, Js.IR.LowIR.LowBuiltin "fsharp_string_eq_lower_lit", litArgs "hello-world-0123456789",
+                Js.IR.LowIR.LetPrim(ri 2, Js.IR.LowIR.LowBuiltin "fsharp_string_starts_with_lit", litArgs "Hello-World",
+                    Js.IR.LowIR.LetPrim(ri 3, Js.IR.LowIR.LowBuiltin "fsharp_string_ends_with_lower_lit", litArgs "world-0123456789",
+                        Js.IR.LowIR.LetPrim(ri 4, Js.IR.LowIR.LowBuiltin "fsharp_string_starts_with", [Js.IR.LowIR.Lit str; Js.IR.LowIR.Lit pat],
+                            Js.IR.LowIR.LetPrim(ri 5, Js.IR.LowIR.LowBuiltin "fsharp_string_ends_with", [Js.IR.LowIR.Lit str; Js.IR.LowIR.Lit pat],
+                                Js.IR.LowIR.Return(Js.IR.LowIR.Vreg (ri 0))))))))
+    let low : Js.IR.LowIR.Program = { Functions = []; Main = main }
+    for arch in [ Js.Asm.Target.X64; Js.Asm.Target.Arm64 ] do
+        Js.IR.CompileTarget.CompileTarget.withTarget
+            { Arch = arch
+              Gc = Js.IR.CompileTarget.GcPolicy.generational
+              Link = Js.IR.CompileTarget.JitAbsolute }
+            (fun () ->
+                let code, _, _ =
+                    Js.IR.LowCodeGen.compileProgramToBytesWithSites
+                        (Js.Asm.Backend.current ())
+                        builtins
+                        low
+                        true
+                if code.Length = 0 then
+                    failwithf "string-word-compare (%A): empty code" arch)
+    printfn "  [string-builtin] %-24s ok (X64 + Arm64)" "word-compare-cross-target"
+
+let private testSetGcPoisonPreservesTrapModeAcrossGc () =
+    let modeBefore = Js.Runtime.Builtins.gcPoisonMode ()
+    let prev = Js.Runtime.Builtins.setGcPoison true
+    try
+        let modeDuring = Js.Runtime.Builtins.gcPoisonMode ()
+        if modeBefore = 2L && modeDuring <> 2L then
+            failwithf "setGcPoison(true) downgraded trap mode from 2L to %dL" modeDuring
+        elif modeBefore = 0L && modeDuring <> 1L then
+            failwithf "setGcPoison(true) expected 1L from 0L, got %dL" modeDuring
+
+        // Run two GCs in sequence so the nursery flips out and back in under trap mode.
+        for round in 1 .. 2 do
+            let s = jsValueIdent "s"
+            let extra = jsValueIdent "extra"
+            let expr =
+                HL.Let([s], dynamicStringExpr "trap-mode-survives-0123456789",
+                    forceNextGc
+                        (HL.Let([extra], dynamicStringExpr "alloc-triggers-gc",
+                            sumExprs
+                                [ stringValueEq (HL.Var s) (strLit "trap-mode-survives-0123456789")
+                                  eqLitValueExpr (HL.Var s) "trap-mode-survives-0123456789"
+                                  builtin("fsharp_string_starts_with", [HL.Var s; strLit "trap-mode-"])
+                                  builtin("fsharp_string_ends_with", [HL.Var extra; strLit "triggers-gc"]) ])))
+            let label = sprintf "set-gc-poison-round-%d" round
+            let run = runHighLangWithGc label expr
+            requireEq label 4L run.Result
+            requireGc label run
+    finally
+        Js.Runtime.Builtins.setGcPoison prev |> ignore
+    let modeAfter = Js.Runtime.Builtins.gcPoisonMode ()
+    if modeAfter <> modeBefore then
+        failwithf "setGcPoison restore expected %dL, got %dL" modeBefore modeAfter
+    printfn "  [string-builtin] %-24s ok modeBefore=%d modeAfter=%d" "set-gc-poison-trap-mode" modeBefore modeAfter
+
 let runAll () =
     printfn ""
     printfn "=========================================="
@@ -651,5 +832,9 @@ let runAll () =
     testFSharpScalarToStringAfterGc ()
     testFSharpStringBuilderToStringCases ()
     testFSharpStringBuilderToStringAfterGc ()
+    testWordCompareBoundariesAndMismatches ()
+    testAsciiLowerNonAliasing ()
+    testStringWordCompareCrossTarget ()
+    testSetGcPoisonPreservesTrapModeAcrossGc ()
     printfn "  STRING BUILTINS: ALL TESTS PASSED!"
     0
