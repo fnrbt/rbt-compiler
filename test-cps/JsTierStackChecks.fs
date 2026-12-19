@@ -3391,6 +3391,192 @@ benchAll(60000)"""
     let eT2Ms = measureExec "b72-exec-t2" [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"; "JS_HOT_CALL","100"; "JS_HOT_BACKEDGE","100"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
     printfn "[b72-bench] BaselineV4=%.2fms Tier2-Async=%.2fms (speedup=%.2fx)" eB4Ms eT2Ms (if eT2Ms > 0.0 then eB4Ms / eT2Ms else 1.0)
 
+// Batch 73 Track 2
+let private b73PrefilterWorthProbing _depth =
+    let trivialFn = fn 7301 ["x"] [SReturn(Some(EBinary(Js.Lang.Ast.Add, EVar "x", num 1)))]
+    expect "b73 trivial fn skipped at callThreshold=1000"
+        (not (Tier.isTierCallWorthProbing 2500 1000 trivialFn))
+    expect "b73 trivial fn allowed at callThreshold=1"
+        (Tier.isTierCallWorthProbing 2500 1 trivialFn)
+
+    let callDominatedBody =
+        [ for i in 0 .. 9 do yield SExpr(ECall(EVar (sprintf "g%d" i), None, [num i], Plain, false))
+          yield SReturn(Some(num 0)) ]
+    let callDomFn = fn 7302 [] callDominatedBody
+    expect "b73 call-dominated loop-free fn skipped at callThreshold=1000"
+        (not (Tier.isTierCallWorthProbing 2500 1000 callDomFn))
+
+    let loopFn =
+        fn 7303 ["n"]
+            [ SVarDecl [ { Name = "s"; Kind = Var; Value = Some(num 0) } ]
+              SLoop(1, For,
+                    Some(SVarDecl [ { Name = "i"; Kind = Var; Value = Some(num 0) } ]),
+                    Some(EBinary(Js.Lang.Ast.Lt, EVar "i", EVar "n")),
+                    Some(EAssign(EVar "i", EBinary(Js.Lang.Ast.Add, EVar "i", num 1))),
+                    [ SExpr(EAssign(EVar "s", EBinary(Js.Lang.Ast.Add, EVar "s", EVar "i"))) ])
+              SReturn(Some(EVar "s")) ]
+    expect "b73 loop fn kept at callThreshold=1000"
+        (Tier.isTierCallWorthProbing 2500 1000 loopFn)
+
+    let asyncFn = { fn 7304 ["x"] [SReturn(Some(EVar "x"))] with Kind = Async }
+    expect "b73 async fn skipped" (not (Tier.isTierCallWorthProbing 2500 1000 asyncFn))
+
+    let withFn = fn 7305 ["o"] [SWith(EVar "o", [SReturn(Some(num 1))])]
+    expect "b73 with fn skipped" (not (Tier.isTierCallWorthProbing 2500 1000 withFn))
+
+    let awaitFn = fn 7306 ["x"] [SReturn(Some(EAwait(0, EVar "x")))]
+    expect "b73 await fn skipped" (not (Tier.isTierCallWorthProbing 2500 1000 awaitFn))
+
+    expect "b73 maxNodes budget respected"
+        (not (Tier.isTierCallWorthProbing 5 1000 loopFn))
+
+    // Consistency: never reject any function that checkTierFunctionPreEligibilityForThresholdWithEnvs accepts.
+    let pureLongLoopFree =
+        fn 7307 ["a"; "b"]
+            [ yield SVarDecl [ { Name = "x"; Kind = Var; Value = Some(EBinary(Js.Lang.Ast.Add, EVar "a", EVar "b")) } ]
+              for i in 1 .. 15 do
+                  yield SVarDecl [ { Name = sprintf "v%d" i; Kind = Var; Value = Some(EBinary(Js.Lang.Ast.Add, EVar (if i = 1 then "x" else sprintf "v%d" (i - 1)), num i)) } ]
+              yield SReturn(Some(EVar "v15")) ]
+    for f in [ trivialFn; callDomFn; loopFn; asyncFn; withFn; awaitFn; pureLongLoopFree ] do
+        for th in [ 1; 100; 1000 ] do
+            match Tier.checkTierFunctionPreEligibilityForThresholdWithEnvs 2500 th Set.empty Map.empty Map.empty f with
+            | Ok () ->
+                expect (sprintf "b73 prefilter must not reject eligible fn %d at th=%d" f.FuncId th)
+                    (Tier.isTierCallWorthProbing 2500 th f)
+            | Error _ -> ()
+
+    // Runtime check with many trivial loop-free helpers + hot loop function.
+    let jit = Js.Program.ensureJitInitialized()
+    let helpers =
+        [| for i in 0 .. 49 -> sprintf "function h%d(x) { return x + %d; }" i i |]
+        |> String.concat "\n"
+    let js =
+        helpers + "\n" +
+        """function driver(n) {
+  var acc = 0;
+  for (var i = 0; i < n; i++) {
+    acc = (acc + h0(i) + h1(i) + h2(i)) | 0;
+  }
+  return acc;
+}
+driver(1200)"""
+    try
+        let res =
+            environment [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"; "JS_HOT_CALL","100"; "JS_HOT_BACKEDGE","100"; "JS_BASELINE_V4_DEFER_BODIES","0" ] (fun () ->
+                let entry = Engine.compilePageScript jit js
+                ignore (Engine.runWithHeapNamedWithoutCheckpoint "b73-prefilter-warm" entry)
+                expect "b73-prefilter compiler timed out" (B4.waitForIdlePageTierCompilerForTesting 5000)
+                B4.drainCompletedPageTiers ()
+                Engine.runWithHeapNamedWithoutCheckpoint "b73-prefilter-run" entry)
+        // sum_{i=0..1199} (3i + 3) = 3 * 1200 * 1201 / 2 = 2161800
+        expectNumber "b73 prefilter runtime result" 2161800 res
+    finally
+        Js.Program.resetForNavigation()
+
+let private b73TypeofFastPath _depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let js = """
+function classify(v) {
+  var t = typeof v;
+  if (t === "number") return 1;
+  if (t === "string") return 2;
+  if (t === "boolean") return 3;
+  if (t === "undefined") return 4;
+  if (t === "function") return 5;
+  if (t === "symbol") return 6;
+  if (t === "object") return 7;
+  return 99;
+}
+function runAll(iters) {
+  var pObj = new Proxy({ a: 1 }, {});
+  var pFn = new Proxy(function () { return 1; }, {});
+  var samples = [
+    0, -42, 12345,
+    3.14, -0.0, NaN,
+    null, undefined,
+    true, false,
+    "", "hello", "αβγ",
+    { x: 1 }, [1, 2], /abc/,
+    function () {}, () => 1,
+    Symbol("s"), Symbol.iterator,
+    pObj, pFn
+  ];
+  var acc = 0;
+  for (var k = 0; k < iters; k++) {
+    var row = 0;
+    for (var i = 0; i < samples.length; i++) {
+      row = (row * 3 + classify(samples[i])) | 0;
+    }
+    acc = (acc + (row & 65535)) | 0;
+  }
+  return acc;
+}
+runAll(2000)"""
+    // Expected per-sample codes:
+    // 1,1,1, 1,1,1, 7,4, 3,3, 2,2,2, 7,7,7, 5,5, 6,6, 7,5
+    let codes = [| 1;1;1; 1;1;1; 7;4; 3;3; 2;2;2; 7;7;7; 5;5; 6;6; 7;5 |]
+    let mutable row = 0
+    for c in codes do row <- (row * 3 + c)
+    let expected = 2000 * (row &&& 65535)
+    let measure label opts =
+        try
+            environment opts (fun () ->
+                let entry = Engine.compilePageScript jit js
+                if opts |> List.exists (fun (k, v) -> k = "JS_HOT_TIER" && v = "1") then
+                    ignore (Engine.runWithHeapNamedWithoutCheckpoint (label + "-warm") entry)
+                    expect (label + " compiler timed out") (B4.waitForIdlePageTierCompilerForTesting 5000)
+                    B4.drainCompletedPageTiers ()
+                else
+                    ignore (Engine.runWithHeapNamedWithoutCheckpoint (label + "-warm") entry)
+                let sw = System.Diagnostics.Stopwatch.StartNew()
+                let res = Engine.runWithHeapNamedWithoutCheckpoint label entry
+                sw.Stop()
+                expectNumber (label + " result") expected res
+                sw.Elapsed.TotalMilliseconds)
+        finally
+            Js.Program.resetForNavigation()
+    let b4Ms = measure "b73-typeof-b4" [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","0"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+    let t2Ms = measure "b73-typeof-t2" [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"; "JS_HOT_CALL","50"; "JS_HOT_BACKEDGE","50"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+    printfn "[b73-typeof-bench] BaselineV4=%.2fms Tier2-Async=%.2fms (speedup=%.2fx)" b4Ms t2Ms (if t2Ms > 0.0 then b4Ms / t2Ms else 1.0)
+
+let private b73ArrayCapacityHeader _depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let js = """
+function makeRest(a, ...rest) {
+  rest.push(a);
+  return rest;
+}
+function Ctor(x, y, z) {
+  this.sum = x + y + z;
+}
+function run(n) {
+  var total = 0;
+  for (var i = 0; i < n; i++) {
+    var empty = [];
+    empty.push(i);
+    var lit = [1, 2, 3];
+    lit.push(4);
+    var r = makeRest(10, i, i + 1);
+    var c = new Ctor(1, 2, 3);
+    total = (total + empty[0] + empty.length + lit[3] + lit.length + r[0] + r[2] + r.length + c.sum) | 0;
+  }
+  return total;
+}
+run(400)"""
+    try
+        let res =
+            environment [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"; "JS_HOT_CALL","50"; "JS_HOT_BACKEDGE","50"; "JS_BASELINE_V4_DEFER_BODIES","0" ] (fun () ->
+                let entry = Engine.compilePageScript jit js
+                ignore (Engine.runWithHeapNamedWithoutCheckpoint "b73-arrcap-warm" entry)
+                expect "b73-arrcap compiler timed out" (B4.waitForIdlePageTierCompilerForTesting 5000)
+                B4.drainCompletedPageTiers ()
+                Engine.runWithHeapNamedWithoutCheckpoint "b73-arrcap-run" entry)
+        // per i: empty[0]=i, empty.len=1, lit[3]=4, lit.len=4, r[0]=i, r[2]=10, r.len=3, c.sum=6 -> 2i + 28
+        // sum_{i=0..399} (2i + 28) = 400*399 + 400*28 = 159600 + 11200 = 170800
+        expectNumber "b73 array capacity header result" 170800 res
+    finally
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "gc-pushcatch-handler-phi", gcPushCatchHandlerPhiCase
       "js-idb-proxy-rest-spread", idbProxyRestAndSpreadTier
@@ -3402,6 +3588,9 @@ let cases : (string * (int -> unit)) list =
       "js-b72-tier2-write-ic", tier2WriteIcPolyTransitionAndSemantics
       "js-b72-tier2-array-string-idx", tier2ArrayStringIndexing
       "js-b72-tier2-compile-and-exec-bench", tier2CompileAndExecBench
+      "js-b73-tier2-prefilter-fast", b73PrefilterWorthProbing
+      "js-b73-tier2-typeof-fast", b73TypeofFastPath
+      "js-b73-array-capacity-header", b73ArrayCapacityHeader
       "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
       "js-tier-enter-backedge",promoted true; "js-tier-eobject-operands",objectTierOperands

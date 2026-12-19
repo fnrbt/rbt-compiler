@@ -2255,6 +2255,156 @@ let private validateTierLoopCore (materializeChildren: bool) (maxNodes: int) (al
 let private validateTierLoop (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
     validateTierLoopCore true 0 allowedGlobals localEnvs parentEnvs fn loop locals
 
+/// Zero-allocation bounded pre-filter used by BaselineV4 in production async mode
+/// before allocating a PendingTierSite, tier-site cell, or inline entry probe.
+/// Must be conservative (never return false for a function that
+/// `checkTierFunctionPreEligibilityForThresholdWithEnvs` would accept).
+let isTierCallWorthProbing (maxNodes: int) (callThreshold: int) (fn: FuncDef) : bool =
+    if fn.Kind <> Ordinary then false
+    else
+        let requireProfitable = callThreshold >= 100
+        let mutable visited = 0
+        let mutable hasLoop = false
+        let mutable callCount = 0
+        let mutable slowOpCount = 0
+        let mutable abort = false
+        let bump () =
+            visited <- visited + 1
+            if maxNodes > 0 && visited > maxNodes then abort <- true
+            not abort
+        let rec visitKey k =
+            if bump () then
+                match k with
+                | Private _ -> abort <- true
+                | Computed e -> visitExpr e
+                | Named _ -> ()
+        and visitExpr e =
+            if bump () then
+                match e with
+                | EVar _ | ELiteral _ | EThis | EGlobalThis -> ()
+                | EIntrinsic Js.Lang.Ast.DirectEval
+                | EIntrinsic Js.Lang.Ast.NamedEvaluation
+                | EIntrinsic Js.Lang.Ast.CallWithThis -> abort <- true
+                | EIntrinsic intrinsic ->
+                    match realmIntrinsicIndex intrinsic with
+                    | ValueSome _ -> abort <- true
+                    | ValueNone -> ()
+                | EFunction child ->
+                    if child.Kind <> Ordinary then abort <- true
+                | EObject props ->
+                    if requireProfitable then slowOpCount <- slowOpCount + 1
+                    for k, v in props do
+                        if not abort then
+                            visitKey k
+                            if not abort then visitExpr v
+                | EArray items | ESequence items ->
+                    for item in items do if not abort then visitExpr item
+                | EBuiltinCall(name, args) ->
+                    if not (Set.contains name safeTierBuiltinNames) then abort <- true
+                    else
+                        for arg in args do if not abort then visitExpr arg
+                | ERead(EIntrinsic Js.Lang.Ast.DirectEval, Computed(ELiteral(LNumber n)), false) ->
+                    if not (Set.contains n safeRealmIntrinsicIndices) then abort <- true
+                | ERead(_, _, true) -> abort <- true
+                | ERead(b, k, false) ->
+                    if requireProfitable then
+                        match k with
+                        | Computed _ -> slowOpCount <- slowOpCount + 1
+                        | _ -> ()
+                    visitExpr b
+                    if not abort then visitKey k
+                | EDelete(b, k) ->
+                    visitExpr b
+                    if not abort then visitKey k
+                | EWrite(b, k, v, _) ->
+                    if requireProfitable then slowOpCount <- slowOpCount + 1
+                    visitExpr b
+                    if not abort then visitKey k
+                    if not abort then visitExpr v
+                | RealmIntrinsicCall Js.Lang.Ast.TdzError args
+                | RealmIntrinsicCall Js.Lang.Ast.MakeArguments args ->
+                    for arg in args do if not abort then visitExpr arg
+                | ECall(_, _, _, _, true) -> abort <- true
+                | ECall(t, r, args, kind, false) ->
+                    if requireProfitable then
+                        callCount <- callCount + 1
+                        if kind = CallKind.Construct then slowOpCount <- slowOpCount + 1
+                    match t, r, kind with
+                    | ERead(b, _, _), Some recv, CallKind.Method when obj.ReferenceEquals(b, recv) ->
+                        visitExpr t
+                        if not abort then
+                            for arg in args do if not abort then visitExpr arg
+                    | _ ->
+                        visitExpr t
+                        if not abort then
+                            match r with Some recv -> visitExpr recv | None -> ()
+                        if not abort then
+                            for arg in args do if not abort then visitExpr arg
+                | EAwait _ | EYield _ | EYieldStar _ -> abort <- true
+                | EUnary(_, v) -> visitExpr v
+                | EAssign(EVar _, v) -> visitExpr v
+                | EAssign _ -> abort <- true
+                | EBinary(_, a, b) ->
+                    visitExpr a
+                    if not abort then visitExpr b
+                | EConditional(c, t, f) ->
+                    visitExpr c
+                    if not abort then visitExpr t
+                    if not abort then visitExpr f
+        and visitStmt s =
+            if bump () then
+                match s with
+                | SExpr e | SThrow e -> visitExpr e
+                | SReturn v -> match v with Some value -> visitExpr value | None -> ()
+                | SDeferredBody(refs, _) ->
+                    visited <- visited + refs.Length
+                    if maxNodes > 0 && visited > maxNodes then abort <- true
+                | SBlock ss | SLabel(_, ss) -> visitStmts ss
+                | SWith _ | SExportNamed _ | SExportDefault _ -> abort <- true
+                | SVarDecl ds ->
+                    for d in ds do
+                        if bump () then
+                            match d.Value with Some v -> visitExpr v | None -> ()
+                | SFunctionDecl(_, child) ->
+                    if child.Kind <> Ordinary then abort <- true
+                | SIf(c, t, f) ->
+                    visitExpr c
+                    if not abort then visitStmts t
+                    if not abort then
+                        match f with Some otherwise -> visitStmts otherwise | None -> ()
+                | STry(ss, c, f) ->
+                    visitStmts ss
+                    if not abort then
+                        match c with
+                        | Some clause ->
+                            if bump () then visitStmts clause.Body
+                        | None -> ()
+                    if not abort then
+                        match f with Some finallyBody -> visitStmts finallyBody | None -> ()
+                | SSwitch(e, cases) ->
+                    visitExpr e
+                    for c in cases do
+                        if not abort then
+                            match c.Test with Some test -> visitExpr test | None -> ()
+                        if not abort then visitStmts c.Body
+                | SLoop(_, _, i, c, step, ss) ->
+                    hasLoop <- true
+                    match i with Some initial -> visitStmt initial | None -> ()
+                    if not abort then
+                        match c with Some condition -> visitExpr condition | None -> ()
+                    if not abort then
+                        match step with Some increment -> visitExpr increment | None -> ()
+                    if not abort then visitStmts ss
+                | SBreak _ | SContinue _ -> ()
+        and visitStmts ss =
+            for s in ss do
+                if not abort then visitStmt s
+        visitStmts fn.Body
+        if abort then false
+        elif requireProfitable && not hasLoop && (visited < 48 || ((callCount + slowOpCount) > 0 && (callCount + slowOpCount) * 12 >= visited)) then
+            false
+        else true
+
 let checkTierFunctionPreEligibilityForThresholdWithEnvs (maxNodes: int) (callThreshold: int) (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : Result<unit, string> =
     match validateTierFunctionCore false maxNodes (callThreshold >= 100) allowedGlobals localEnvs parentEnvs fn with
     | Ok _ -> Ok ()

@@ -900,8 +900,21 @@ let private smallArrayCapacity (length: int) =
 let private smallArrayAllocSize (length: int) =
     align8 (8 + smallArrayCapacity length * 4)
 
+[<Literal>]
+let private heapMagicStandard = 0x42
+[<Literal>]
+let private heapMagicCallMeta = 0x43
+[<Literal>]
+let private jsArrayTag = 4
+[<Literal>]
+let private jsArrayHeaderOffset = 0
+[<Literal>]
+let private jsArrayCapacityOffset = 4
+[<Literal>]
+let private jsArrayElementsOffset = 8
+
 let private smallArrayHeader (length: int) =
-    int64 (0x4204L ||| (int64 length <<< 16))
+    int64 (jsArrayTag ||| (heapMagicStandard <<< 8) ||| (length <<< 16))
 
 let heapRecordTag = int Js.QuoteLang.TypedPtr.Offsets.HeapRecordTag
 let heapRecordDataOffset = int Js.QuoteLang.TypedPtr.Offsets.HeapRecordData
@@ -912,7 +925,7 @@ let private heapRecordHeaderWith (magic: int) (fieldCount: int) =
         failwithf "heap record has too many fields for compact header: %d" fieldCount
     int64 (heapRecordTag ||| (magic <<< 8) ||| (gcSlotCount <<< 16))
 
-let private heapRecordHeader (fieldCount: int) = heapRecordHeaderWith 0x42 fieldCount
+let private heapRecordHeader (fieldCount: int) = heapRecordHeaderWith heapMagicStandard fieldCount
 
 let private heapRecordAllRootMask = 0xFFFFFFFFL
 
@@ -1037,6 +1050,20 @@ let setFuncTableBase (addr: int64) = funcTableBaseAddr <- addr
 let mutable private proxyShapeId : int64 = 0L
 let setProxyShapeId (shapeId: int64) = proxyShapeId <- shapeId
 let getProxyShapeId () = proxyShapeId
+
+/// Permanent old-space string offsets for inline JsTypeOf fast path (None = always call js_typeof).
+type TypeofStrings = {
+    Undefined: int64
+    Object: int64
+    Boolean: int64
+    Number: int64
+    String: int64
+    Function: int64
+    Symbol: int64
+}
+let mutable private typeofStrings : TypeofStrings option = None
+let setTypeofStrings (s: TypeofStrings) = typeofStrings <- Some s
+let clearTypeofStrings () = typeofStrings <- None
 
 /// to_primitive_string builtin address (for toString lookup in JsAdd slow path)
 let mutable private toPrimStrAddr : int64 = 0L
@@ -1834,21 +1861,29 @@ let private heapRecordInitCode (ctx: AllocCtx) (record: HeapRecord) (elems: Atom
                         else Mc.st32 Reg.R2 offset Reg.R1
                     seqList [ loadAtomTo ctx elem Reg.R1; Instr store ]))
 
+/// Initialize a freshly bump-allocated small JS array's header word (+0) and
+/// explicit Smi-tagged capacity word (+4). Both `length` and `capacity` are
+/// required so +4 capacity can never be omitted or left zero.
+let private emitFreshJsArrayHeader (baseReg: Reg) (length: int) (capacity: int) : S =
+    seqList [
+        Instr(Mc.movImmFixed Reg.R0 (uint64 (smallArrayHeader length)))
+        Instr(Mc.st32 baseReg jsArrayHeaderOffset Reg.R0)
+        Instr(Mc.movImmFixed Reg.R0 (uint64 (smiBits capacity)))
+        Instr(Mc.st32 baseReg jsArrayCapacityOffset Reg.R0)
+    ]
+
 /// The stores that fill a small JS array allocated at RDX (after the allocation check):
 /// header, capacity Smi at +4, then the elements.
 let private smallArrayInitCode (ctx: AllocCtx) (elems: Atom list) : S list =
     let cap = smallArrayCapacity elems.Length
     [ yield seqList [
           Instr(Mc.mov Reg.R2 allocPtrReg)
-          Instr(Mc.movImmFixed Reg.R0 (uint64 (smallArrayHeader elems.Length)))
-          Instr(Mc.st32 Reg.R2 0 Reg.R0)
-          Instr(Mc.movImmFixed Reg.R0 (uint64 (smiBits cap)))
-          Instr(Mc.st32 Reg.R2 4 Reg.R0)
+          emitFreshJsArrayHeader Reg.R2 elems.Length cap
       ]
       for i = 0 to elems.Length - 1 do
           yield seqList [
               loadAtomTo ctx elems.[i] Reg.R1
-              Instr(Mc.st32 Reg.R2 (8 + i * 4) Reg.R1)
+              Instr(Mc.st32 Reg.R2 (jsArrayElementsOffset + i * 4) Reg.R1)
           ] ]
 
 /// Advance the bump pointer, optionally sync it to Context.AllocPtr, convert RDX to a
@@ -5302,7 +5337,7 @@ let private genJsCallIC (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSaved
             a.Emit(Mc.ld32 Reg.R0 Reg.R6 0)
             a.Emit(Masm.alu Shr Machine.W64 Reg.R11 Reg.R0 (Imm 8L))
             a.Emit(Mc.andImm Reg.R11 0xFF)
-            a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R11, Imm 0x43L), noCallMeta)
+            a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R11, Imm(int64 heapMagicCallMeta)), noCallMeta)
             a.Emit(Mc.shrImm Reg.R0 16)
             a.Branch(CCmp(LtU, Machine.W64, Reg.R0, Imm 4L), noCallMeta)
             decodeMeta 16
@@ -6895,7 +6930,98 @@ let rec private genPrimopWithCallerSaved
                 ("differ_smi", seqList [
                     Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
                     Instr(Mc.andImm Reg.R2 (int 1))
-                    Br(Cond.CNotZero(Reg.R2), "false", "slow")
+                    Br(Cond.CNotZero(Reg.R2), "false", "differ_heap_or_smi")
+                ])
+                ("differ_heap_or_smi", seqList [
+                    Instr(asmBytes (fun a ->
+                        let bothHeap = a.NewLabel()
+                        let smiCheck = a.NewLabel()
+                        let retFalse = a.NewLabel()
+                        let retTrue = a.NewLabel()
+                        let goSlow = a.NewLabel()
+                        let popSlow = a.NewLabel()
+                        let popFalse = a.NewLabel()
+                        let popTrue = a.NewLabel()
+                        let checkStr = a.NewLabel()
+                        let strLen = a.NewLabel()
+                        let strChars = a.NewLabel()
+                        // If either operand is 0 (impossible for valid JS heap refs), fall back.
+                        a.Branch(CZero Reg.R0, goSlow)
+                        a.Branch(CZero Reg.R1, goSlow)
+                        // Test if (R0 | R1) & 1 == 0 -> both heap pointers.
+                        a.Emit(Masm.alu Or Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
+                        a.Branch(CTest(true, Machine.W64, Reg.R2, Imm 1L), bothHeap)
+                        // Exactly one is Smi, the other is a heap pointer: load heap tag byte.
+                        a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 1L), smiCheck)
+                        a.Emit(Mc.ld8x Reg.R2 heapBaseReg Reg.R0 1 0)
+                        a.Branch(CZero Reg.R2, goSlow)
+                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 7L), goSlow)
+                        a.Jump(retFalse)
+                        a.Bind smiCheck
+                        a.Emit(Mc.ld8x Reg.R2 heapBaseReg Reg.R1 1 0)
+                        a.Branch(CZero Reg.R2, goSlow)
+                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 7L), goSlow)
+                        a.Jump(retFalse)
+                        // Both are non-zero heap pointers: compare header tags and string prefix.
+                        a.Bind bothHeap
+                        a.Emit(Mc.push [Reg.R0; Reg.R1])
+                        a.Emit(Mc.ld32x Reg.R0 heapBaseReg Reg.R0 1 0)
+                        a.Emit(Mc.ld32x Reg.R1 heapBaseReg Reg.R1 1 0)
+                        a.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 0xFFL))
+                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 7L), popSlow)
+                        a.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm 0xFFL))
+                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 7L), popSlow)
+                        // Different heap tag bytes cannot be ===.
+                        a.Emit(Masm.alu Xor Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
+                        a.Branch(CTest(false, Machine.W64, Reg.R2, Imm 0xFFL), popFalse)
+                        // Same tag byte: Object(2), Function(3), Array(4), Symbol(5), RegExp(6) are identity-compared.
+                        a.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 0xFFL))
+                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 1L), checkStr)
+                        a.Branch(CZero Reg.R2, popSlow)
+                        a.Branch(CCmp(LeU, Machine.W64, Reg.R2, Imm 6L), popFalse)
+                        a.Jump(popSlow)
+                        // Both are String (tag == 1): compare lengths, then first 1-2 UTF-16 code units.
+                        a.Bind checkStr
+                        a.Emit(Mc.shrImm Reg.R0 8)
+                        a.Emit(Mc.shrImm Reg.R1 8)
+                        a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R1), popFalse)
+                        a.Branch(CZero Reg.R0, popTrue)
+                        a.Bind strLen
+                        a.Emit(Mc.ld64 Reg.R1 Reg.SP 8) // orig R0 (push [R0; R1] leaves R1 at SP+0, R0 at SP+8)
+                        a.Emit(Mc.add Reg.R1 heapBaseReg)
+                        a.Emit(Mc.ld64 Reg.R2 Reg.SP 0) // orig R1
+                        a.Emit(Mc.add Reg.R2 heapBaseReg)
+                        a.Branch(CCmp(GeU, Machine.W64, Reg.R0, Imm 2L), strChars)
+                        a.Emit(Masm.load Machine.W16 false Reg.R0 (Mem.at Reg.R1 (int Js.QuoteLang.TypedPtr.Offsets.StringData)))
+                        a.Emit(Masm.load Machine.W16 false Reg.R1 (Mem.at Reg.R2 (int Js.QuoteLang.TypedPtr.Offsets.StringData)))
+                        a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R1), popFalse)
+                        a.Jump(popTrue)
+                        a.Bind strChars
+                        a.Emit(Mc.ld32 Reg.R0 Reg.R1 (int Js.QuoteLang.TypedPtr.Offsets.StringData))
+                        a.Emit(Mc.ld32 Reg.R1 Reg.R2 (int Js.QuoteLang.TypedPtr.Offsets.StringData))
+                        a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R1), popFalse)
+                        a.Jump(popSlow)
+                        a.Bind popSlow
+                        a.Emit(Mc.pop [Reg.R0; Reg.R1])
+                        a.Bind goSlow
+                        a.Emit(Mc.zero Reg.R2)
+                        let fin = a.NewLabel()
+                        a.Jump(fin)
+                        a.Bind popFalse
+                        a.Emit(Mc.pop [Reg.R0; Reg.R1])
+                        a.Bind retFalse
+                        a.Emit(movImmBest Reg.R2 1L)
+                        a.Jump(fin)
+                        a.Bind popTrue
+                        a.Emit(Mc.pop [Reg.R0; Reg.R1])
+                        a.Bind retTrue
+                        a.Emit(movImmBest Reg.R2 2L)
+                        a.Bind fin))
+                    Br(Cond.CZero Reg.R2, "slow", "differ_fast_res")
+                ])
+                ("differ_fast_res", seqList [
+                    Instr(Mc.subImm Reg.R2 1)
+                    Br(Cond.CZero Reg.R2, "false", "true")
                 ])
                 ("slow", seqList [
                     enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
@@ -7171,7 +7297,84 @@ let rec private genPrimopWithCallerSaved
         ]
 
     | LowJsOp(JsTypeOf), [a] ->
-        genPrimopWithCallerSaved ctx builtins callerSavedRegs (LowBuiltin "js_typeof") [a]
+        match typeofStrings with
+        | None ->
+            genPrimopWithCallerSaved ctx builtins callerSavedRegs (LowBuiltin "js_typeof") [a]
+        | Some strs ->
+            let p = freshGuardLabel "typeof"
+            let entry = p + "_entry"
+            let fallback = p + "_fallback"
+            let doneLabel = p + "_done"
+            let fastBytes =
+                asmBytes (fun asm ->
+                    let isHeap = asm.NewLabel()
+                    let slow = asm.NewLabel()
+                    let retUndef = asm.NewLabel()
+                    let retObj = asm.NewLabel()
+                    let retBool = asm.NewLabel()
+                    let retNum = asm.NewLabel()
+                    let retStr = asm.NewLabel()
+                    let retFn = asm.NewLabel()
+                    let retSym = asm.NewLabel()
+                    let fin = asm.NewLabel()
+                    asm.Emit(Mc.mov32 Reg.R0 Reg.R0)
+                    asm.Emit(Masm.alu And Machine.W64 Reg.R1 Reg.R0 (Imm Value.tagMask))
+                    asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R1, Imm Value.smiTag), retNum)
+                    asm.Branch(CZero Reg.R1, isHeap)
+                    asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R0, Imm 2L), retObj)
+                    asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R0, Imm 3L), retUndef)
+                    asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R0, Imm 4L), retBool)
+                    asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R0, Imm 5L), retBool)
+                    asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R1, Imm 6L), retSym)
+                    asm.Jump(slow)
+                    asm.Bind isHeap
+                    asm.Branch(CZero Reg.R0, slow)
+                    asm.Emit(Mc.mov Reg.R2 Reg.R0)
+                    asm.Emit(Mc.add Reg.R2 heapBaseReg)
+                    asm.Branch(CCmp(LtU, Machine.W64, Reg.R2, Rg heapBaseReg), slow)
+                    asm.Emit(Mc.lea Reg.R1 Reg.R2 8)
+                    asm.Branch(CCmpMem(GtU, Machine.W64, Reg.R1, Context.mem Context.OldGenEnd), slow)
+                    asm.Emit(Mc.ld8 Reg.R1 Reg.R2 0)
+                    asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R1, Imm 0L), retNum)
+                    asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R1, Imm 1L), retStr)
+                    asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R1, Imm 3L), retFn)
+                    asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R1, Imm 4L), retObj)
+                    asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R1, Imm 5L), retSym)
+                    asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R1, Imm 6L), retObj)
+                    if proxyShapeId = 0L then
+                        asm.Jump(slow)
+                    else
+                        asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R1, Imm 2L), slow)
+                        asm.Emit(Mc.ld32 Reg.R1 Reg.R2 4)
+                        asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R1, Imm proxyShapeId), slow)
+                        asm.Jump(retObj)
+                    let emitRet lbl (bits: int64) =
+                        asm.Bind lbl
+                        asm.Emit(movImmBest Reg.R0 bits)
+                        asm.Emit(movImmBest Reg.R2 1L)
+                        asm.Jump(fin)
+                    emitRet retUndef strs.Undefined
+                    emitRet retObj strs.Object
+                    emitRet retBool strs.Boolean
+                    emitRet retNum strs.Number
+                    emitRet retStr strs.String
+                    emitRet retFn strs.Function
+                    emitRet retSym strs.Symbol
+                    asm.Bind slow
+                    asm.Emit(Mc.zero Reg.R2)
+                    asm.Bind fin)
+            LabelBlock [
+                (entry, seqList [
+                    loadAtomTo ctx a Reg.R0
+                    Instr(fastBytes)
+                    Br(Cond.CZero Reg.R2, fallback, doneLabel)
+                ])
+                (fallback, seqList [
+                    genPrimopWithCallerSaved ctx builtins callerSavedRegs (LowBuiltin "js_typeof") [a]
+                    Goto doneLabel
+                ])
+                (doneLabel, Nil)
+            ]
 
     | LowJsOp(jsOp), _ ->
         failwithf "JsOp %A not yet implemented in LowCodeGen" jsOp

@@ -296,6 +296,57 @@ let private allocPtr = Js.IR.JitConvention.allocPtr
 let private heapBase = Js.IR.JitConvention.heapBase
 let private evalSp = Reg.R13
 
+[<Literal>]
+let private heapMagicStandard = 0x42
+[<Literal>]
+let private heapMagicCallMeta = 0x43
+[<Literal>]
+let private heapTagNumber = 0
+[<Literal>]
+let private heapTagObject = 2
+[<Literal>]
+let private heapTagFunction = 3
+[<Literal>]
+let private heapTagArray = 4
+[<Literal>]
+let private heapTagProps = 8
+[<Literal>]
+let private jsArrayHeaderOffset = 0
+[<Literal>]
+let private jsArrayCapacityOffset = 4
+[<Literal>]
+let private jsArrayElementsOffset = 8
+
+let private packedHeapHeader (tag: int) (magic: int) (slotCount: int) : int64 =
+    int64 tag ||| (int64 magic <<< 8) ||| (int64 slotCount <<< 16)
+
+let private packedHeapHeaderBase (tag: int) (magic: int) : int =
+    tag ||| (magic <<< 8)
+
+let private freshHeapNumberHeader : uint32 =
+    uint32 (packedHeapHeaderBase heapTagNumber heapMagicStandard)
+
+let private freshJsArrayHeaderBase : int =
+    packedHeapHeaderBase heapTagArray heapMagicStandard
+
+/// Initialize a freshly bump-allocated small JS array's header word (+0) and
+/// explicit Smi-tagged capacity word (+4). Both `lengthReg` and `capacityReg`
+/// are required so +4 capacity can never be omitted or left zero.
+let private emitFreshJsArrayHeader
+    (buf: B4Asm)
+    (dstPtr: Reg)
+    (lengthReg: Reg)
+    (capacityReg: Reg)
+    (scratch: Reg) =
+    buf.Mov(scratch, lengthReg)
+    buf.Shl(scratch, 16)
+    buf.Or(scratch, freshJsArrayHeaderBase)
+    buf.Store32(dstPtr, jsArrayHeaderOffset, scratch)  // gc-store: fresh
+    buf.Mov(scratch, capacityReg)
+    buf.Shl(scratch, 3)
+    buf.Or(scratch, 1)
+    buf.Store32(dstPtr, jsArrayCapacityOffset, scratch)  // gc-store: fresh
+
 module private C =
     let cmpI (c: Cmp) (r: Reg) (imm: int) = CCmp(c, W64, r, Imm(int64 imm))
     let cmpI64 (c: Cmp) (r: Reg) (imm: int64) = CCmp(c, W64, r, Imm imm)
@@ -2761,7 +2812,7 @@ let private compileFunctionObjectWord (jit: JitCompiler) =
     let buf = B4Asm.Word(true)
     let slotCount = 4
     let objectSize = 24
-    let headerBits = int64 Js.Value.Tagged.HeapTag.Function ||| (0x42L <<< 8) ||| (int64 slotCount <<< 16)
+    let headerBits = packedHeapHeader (int Js.Value.Tagged.HeapTag.Function) heapMagicStandard slotCount
     emitWordAllocationLimitCheck buf objectSize [Reg.R10; Reg.R9]
     buf.Mov(Reg.R15, Reg.R10)
     buf.Mov(Reg.R2, Reg.R9)
@@ -5967,8 +6018,8 @@ let private compileCreateObjectWord (jit: JitCompiler) =
     let cap = 4
     let propsBytes = align8 (4 + cap * 4)   // 24
     let totalSize = 24 + propsBytes          // 48
-    let objectHeader = 2L ||| (0x42L <<< 8) ||| (4L <<< 16)
-    let propsHeader = 8L ||| (0x42L <<< 8) ||| (int64 cap <<< 16)
+    let objectHeader = packedHeapHeader heapTagObject heapMagicStandard 4
+    let propsHeader = packedHeapHeader heapTagProps heapMagicStandard cap
     let protoBaseShapeId = int64 Js.Object.Shape.registry.ProtoBaseShape.Id
     emitWordAllocationLimitCheck buf totalSize []
     buf.Mov(Reg.R2, allocPtr)
@@ -6029,14 +6080,7 @@ let private compileArrayFromStackWord (jit: JitCompiler) =
 
     let inlinePos = buf.Position
     buf.PatchTo(inlinePatch, inlinePos)
-    buf.Mov(Reg.R1, Reg.R8)
-    buf.Shl(Reg.R1, 16)
-    buf.Or(Reg.R1, 0x4204)
-    buf.Store32(Reg.R2, 0, Reg.R1)  // gc-store: fresh
-    buf.Mov(Reg.R1, Reg.R9)
-    buf.Shl(Reg.R1, 3)
-    buf.Or(Reg.R1, 1)
-    buf.Store32(Reg.R2, 4, Reg.R1)  // gc-store: fresh
+    emitFreshJsArrayHeader buf Reg.R2 Reg.R8 Reg.R9 Reg.R1
 
     buf.Mov(Reg.R0, Reg.R8)
     buf.Shl(Reg.R0, 3)
@@ -6046,7 +6090,7 @@ let private compileArrayFromStackWord (jit: JitCompiler) =
     let loopPos = buf.Position
     let donePatch = buf.Branch(C.cmpR Le Reg.R8 Reg.R1)
     buf.LoadX(W32, false, Reg.R0, Reg.R11, Reg.R1, 8, 0)
-    buf.StoreX(W32, Reg.R2, Reg.R1, 4, 8, Reg.R0)  // gc-store: fresh
+    buf.StoreX(W32, Reg.R2, Reg.R1, 4, jsArrayElementsOffset, Reg.R0)  // gc-store: fresh
     buf.Add(Reg.R1, 1)
     buf.JumpTo(loopPos)
     buf.PatchHere(donePatch)
@@ -6200,7 +6244,7 @@ let private compileCallFromStackWord (jit: JitCompiler) hasReceiver =
     buf.Mov(Reg.R11, Reg.R0)
     buf.Shr(Reg.R11, 8)
     buf.And(Reg.R11, 0xFF)
-    let noCallMeta = buf.Branch(C.cmpI Ne Reg.R11 0x43)
+    let noCallMeta = buf.Branch(C.cmpI Ne Reg.R11 heapMagicCallMeta)
     buf.Shr(Reg.R0, 16)
     let tooSmall = buf.Branch(C.cmpI LtU Reg.R0 4)
     decodeMeta 16
@@ -6338,7 +6382,7 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     buf.Mov(Reg.R0, Reg.R1)
     buf.Shr(Reg.R0, 8)
     buf.And(Reg.R0, 0xFF)
-    slowPatches.Add(buf.Branch(C.cmpI Ne Reg.R0 0x42))
+    slowPatches.Add(buf.Branch(C.cmpI Ne Reg.R0 heapMagicStandard))
     buf.Shr(Reg.R1, 16)
     slowPatches.Add(buf.Branch(C.cmpI GeU Reg.R1 6))
 
@@ -6603,20 +6647,13 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
 
     let inlinePos = buf.Position
     buf.PatchTo(inlinePatch, inlinePos)
-    buf.Mov(Reg.R1, Reg.R8)
-    buf.Shl(Reg.R1, 16)
-    buf.Or(Reg.R1, 0x4204)
-    buf.Store32(Reg.R2, 0, Reg.R1)  // gc-store: fresh
-    buf.Mov(Reg.R1, Reg.R8)
-    buf.Shl(Reg.R1, 3)
-    buf.Or(Reg.R1, 1)
-    buf.Store32(Reg.R2, 4, Reg.R1)  // gc-store: fresh
+    emitFreshJsArrayHeader buf Reg.R2 Reg.R8 Reg.R8 Reg.R1
 
     buf.Zero(Reg.R1)
     let loopPos = buf.Position
     let donePatch = buf.Branch(C.cmpR Le Reg.R8 Reg.R1)
     buf.LoadX(W32, false, Reg.R0, Reg.R11, Reg.R1, 8, 0)
-    buf.StoreX(W32, Reg.R2, Reg.R1, 4, 8, Reg.R0)  // gc-store: fresh
+    buf.StoreX(W32, Reg.R2, Reg.R1, 4, jsArrayElementsOffset, Reg.R0)  // gc-store: fresh
     buf.Add(Reg.R1, 1)
     buf.JumpTo(loopPos)
     buf.PatchHere(donePatch)
@@ -6649,8 +6686,8 @@ let private compileObjectLiteralStaticWord (jit: JitCompiler) =
     // Input: R8 = descriptorAddr.
     let buf = B4Asm.Word(true)
     let minPropsCapacity = 4
-    let objectHeader = 2L ||| (0x42L <<< 8) ||| (4L <<< 16)
-    let propsHeaderBase = 8L ||| (0x42L <<< 8)
+    let objectHeader = packedHeapHeader heapTagObject heapMagicStandard 4
+    let propsHeaderBase = int64 (packedHeapHeaderBase heapTagProps heapMagicStandard)
 
     // cap = max(shape.SlotCount, 16); propsBytes = align8(4 + cap * 4)
     buf.Load32(Reg.R9, Reg.R8, 4)
@@ -7031,7 +7068,7 @@ let private compilePushNumberWord (jit: JitCompiler) =
     let jgSlow = buf.Branch(C.cmpR Gt Reg.R0 Reg.R1)
     buf.Mov(Reg.R0, allocPtr)
     buf.SubR(Reg.R0, heapBase)
-    buf.MovImm32(Reg.R1, 0x4200u)
+    buf.MovImm32(Reg.R1, freshHeapNumberHeader)
     buf.Store32(allocPtr, 0, Reg.R1)  // gc-store: fresh
     buf.Store(allocPtr, 4, Reg.R7)    // gc-store: fresh
     buf.Add(allocPtr, 16)
@@ -7134,7 +7171,7 @@ let private emitFloatBinaryFastPath (buf: B4Asm) (op: FBinOp) (recordSlowPatch: 
     recordSlowPatch (buf.Branch(C.cmpR Gt Reg.R0 Reg.R1))
     buf.Mov(Reg.R0, allocPtr)
     buf.SubR(Reg.R0, heapBase)
-    buf.MovImm32(Reg.R1, 0x4200u)
+    buf.MovImm32(Reg.R1, freshHeapNumberHeader)
     buf.Store32(allocPtr, 0, Reg.R1)  // gc-store: fresh
     buf.Emit(buf.Masm.FBitsToReg(Double, Reg.R1, FReg.F0))
     buf.Store(allocPtr, 4, Reg.R1)    // gc-store: fresh
@@ -8782,7 +8819,7 @@ let private emitArrayGetToStackInline emitter iterTemp idxTemp =
 /// was never traced or updated - it only kept resolving through from-space
 /// forwarding markers until that memory was reused.
 let private b4EnvHeaderBits (objectSlots: int) =
-    2L ||| (0x43L <<< 8) ||| (int64 objectSlots <<< 16)
+    packedHeapHeader heapTagObject heapMagicCallMeta objectSlots
 
 let private emitAllocateEnvInline emitter =
     let slotCount = emitter.Layout.EnvSlots.Count
@@ -8856,16 +8893,7 @@ let private emitInitializeRestParameterInline emitter fixedArgCount restName =
     emitter.Buffer.PatchHere(restRoomPatch)
 
     emitter.Buffer.Mov(Reg.R2, allocPtr)
-    emitter.Buffer.Mov(Reg.R0, Reg.R8)
-    emitter.Buffer.Shl(Reg.R0, 16)
-    emitter.Buffer.MovImm(Reg.R9, int64 (0x4204UL))
-    emitter.Buffer.OrR(Reg.R0, Reg.R9)
-    emitter.Buffer.Store32(Reg.R2, 0, Reg.R0)  // gc-store: fresh
-    emitter.Buffer.Mov(Reg.R0, Reg.R8)
-    emitter.Buffer.Shl(Reg.R0, 3)
-    emitter.Buffer.MovImm(Reg.R9, int64 (1UL))
-    emitter.Buffer.OrR(Reg.R0, Reg.R9)
-    emitter.Buffer.Store32(Reg.R2, 4, Reg.R0)  // gc-store: fresh
+    emitFreshJsArrayHeader emitter.Buffer Reg.R2 Reg.R8 Reg.R8 Reg.R0
 
     emitter.Buffer.Zero(Reg.R1)
     let loopPos = emitter.Buffer.Position
@@ -8876,7 +8904,7 @@ let private emitInitializeRestParameterInline emitter fixedArgCount restName =
     emitter.Buffer.AddR(Reg.R9, Reg.FP)
     emitter.Buffer.Add(Reg.R9, 40)
     emitter.Buffer.Load(Reg.R6, Reg.R9, 0)
-    emitter.Buffer.StoreX(W32, Reg.R2, Reg.R1, 4, 8, Reg.R6)  // gc-store: fresh
+    emitter.Buffer.StoreX(W32, Reg.R2, Reg.R1, 4, jsArrayElementsOffset, Reg.R6)  // gc-store: fresh
     emitter.Buffer.Add(Reg.R1, 1)
     emitter.Buffer.JumpTo(loopPos)
     emitter.Buffer.PatchHere(donePatch)
@@ -10134,36 +10162,41 @@ and private compileFunctionBodyIntoSlot
         | Some tier when tier.CallThreshold > 0 && suspend.IsNone && fn.Kind = Ordinary ->
             let maxNodes = hotTierMaxNodes ()
             if not tier.Trace && tier.CallThreshold > 20 then
-                let bindings = layout.Bindings
-                let globalLexicals = layout.GlobalLexicals
-                let needsEnv = layout.NeedsEnv
-                let envSlots = layout.EnvSlots
-                let constLocals = layout.ConstLocals
-                let parentEnvsList = layout.ParentEnvs
-                let mutable preparedOpt : (Set<string> * Map<string, int * bool> * Map<string, int * int * bool>) option = None
-                let preCheck () =
-                    match envsForParts needsEnv envSlots constLocals parentEnvsList bindings with
-                    | Error why -> Error why
-                    | Ok (localEnvs, parentEnvs) ->
-                        let allowedGlobals = allowedGlobalsForParts bindings globalLexicals
-                        match Js.Compile.JsIRToHL.checkTierFunctionPreEligibilityForThresholdWithEnvs maxNodes tier.CallThreshold allowedGlobals localEnvs parentEnvs fn with
+                // Zero-allocation bounded pre-filter: skips ~95% of real-site functions
+                // (trivial or call-dominated loop-free bodies) before allocating a
+                // PendingTierSite, tier-site cell, or inline entry probe.
+                if Js.Compile.JsIRToHL.isTierCallWorthProbing maxNodes tier.CallThreshold fn then
+                    let bindings = layout.Bindings
+                    let globalLexicals = layout.GlobalLexicals
+                    let needsEnv = layout.NeedsEnv
+                    let envSlots = layout.EnvSlots
+                    let constLocals = layout.ConstLocals
+                    let parentEnvsList = layout.ParentEnvs
+                    let mutable preparedOpt : (Set<string> * Map<string, int * bool> * Map<string, int * int * bool>) option = None
+                    let preCheck () =
+                        match envsForParts needsEnv envSlots constLocals parentEnvsList bindings with
                         | Error why -> Error why
-                        | Ok () ->
-                            preparedOpt <- Some (allowedGlobals, localEnvs, parentEnvs)
-                            Ok allowedGlobals
-                let prepare heapBase witness checkGen =
-                    let allowedGlobals, localEnvs, parentEnvs =
-                        match preparedOpt with
-                        | Some v -> v
-                        | None ->
-                            match envsForParts needsEnv envSlots constLocals parentEnvsList bindings with
-                            | Ok (le, pe) -> allowedGlobalsForParts bindings globalLexicals, le, pe
-                            | Error _ -> Set.empty, Map.empty, Map.empty
-                    tier.PrepareFunction heapBase fn allowedGlobals localEnvs parentEnvs witness checkGen
-                let site =
-                    registerTierSite tier.CallThreshold fn.FuncId funcIdx None (fun () -> if bodyStartAddr <> 0L then Js.Runtime.FuncTable.patch funcIdx bodyStartAddr) false preCheck prepare (Js.Runtime.FuncTable.patch funcIdx)
-                emitInlineTierEntryProbe emitter.Buffer site
-                emitter.Buffer.Position
+                        | Ok (localEnvs, parentEnvs) ->
+                            let allowedGlobals = allowedGlobalsForParts bindings globalLexicals
+                            match Js.Compile.JsIRToHL.checkTierFunctionPreEligibilityForThresholdWithEnvs maxNodes tier.CallThreshold allowedGlobals localEnvs parentEnvs fn with
+                            | Error why -> Error why
+                            | Ok () ->
+                                preparedOpt <- Some (allowedGlobals, localEnvs, parentEnvs)
+                                Ok allowedGlobals
+                    let prepare heapBase witness checkGen =
+                        let allowedGlobals, localEnvs, parentEnvs =
+                            match preparedOpt with
+                            | Some v -> v
+                            | None ->
+                                match envsForParts needsEnv envSlots constLocals parentEnvsList bindings with
+                                | Ok (le, pe) -> allowedGlobalsForParts bindings globalLexicals, le, pe
+                                | Error _ -> Set.empty, Map.empty, Map.empty
+                        tier.PrepareFunction heapBase fn allowedGlobals localEnvs parentEnvs witness checkGen
+                    let site =
+                        registerTierSite tier.CallThreshold fn.FuncId funcIdx None (fun () -> if bodyStartAddr <> 0L then Js.Runtime.FuncTable.patch funcIdx bodyStartAddr) false preCheck prepare (Js.Runtime.FuncTable.patch funcIdx)
+                    emitInlineTierEntryProbe emitter.Buffer site
+                    emitter.Buffer.Position
+                else 0
             else
                 let allowedGlobals = allowedGlobalsForLayout layout
                 match envsForLayout layout with

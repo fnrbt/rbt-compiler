@@ -32,6 +32,19 @@ module JitConvention = Js.IR.JitConvention
 
 let private internedStringNames = System.Collections.Concurrent.ConcurrentDictionary<int64, string>()
 
+[<Literal>]
+let private heapMagicStandard = 0x42
+[<Literal>]
+let private heapMagicCallMeta = 0x43
+[<Literal>]
+let private jsArrayTag = 4
+[<Literal>]
+let private jsArrayHeaderOffset = 0
+[<Literal>]
+let private jsArrayCapacityOffset = 4
+[<Literal>]
+let private jsArrayElementsOffset = 8
+
 let private allocInternedStringLiteral (value: string) =
     let symbol = Js.Runtime.NameSymbols.internName value
     let bits = int64 (Js.Runtime.NameSymbols.stringBits symbol)
@@ -944,6 +957,7 @@ let private configureJsLowering jit =
     // Snapshot/prelude code must remain process-relocatable; keep process-local IC/FuncTable fast paths off here.
     Js.IR.LowCodeGen.clearAllocCallICSlot ()
     Js.IR.LowCodeGen.setFuncTableBase 0L
+    Js.IR.LowCodeGen.clearTypeofStrings ()
     LowerToLowIR.allocNamedWriteICSlot <- None
     LowerToLowIR.allocNamedWriteICSlotByOffset <- None
     configureCommonJsLowering (readCtx64 (int ContextOffsets.HeapBase))
@@ -951,6 +965,15 @@ let private configureJsLowering jit =
 let private configureJsLoweringForPageTier (heapBase: int64) =
     Js.IR.LowCodeGen.setAllocCallICSlot (fun () -> int64 (Js.Compile.IcSlots.allocICSlot()))
     Js.IR.LowCodeGen.setFuncTableBase (int64 (Js.Runtime.FuncTable.baseAddress()))
+    Js.IR.LowCodeGen.setTypeofStrings {
+        Undefined = allocInternedStringLiteral "undefined"
+        Object = allocInternedStringLiteral "object"
+        Boolean = allocInternedStringLiteral "boolean"
+        Number = allocInternedStringLiteral "number"
+        String = allocInternedStringLiteral "string"
+        Function = allocInternedStringLiteral "function"
+        Symbol = allocInternedStringLiteral "symbol"
+    }
     LowerToLowIR.allocNamedWriteICSlot <- Some Js.Compile.HlIcSeed.allocNamedICSlot
     LowerToLowIR.allocNamedWriteICSlotByOffset <- Some tryAllocNamedWriteICSlotByOffset
     configureCommonJsLowering heapBase
@@ -5165,7 +5188,7 @@ let private emitDecodeClosureCall (a: Masm.Asm) (absReg: Reg) (codeReg: Reg) (en
     a.Mov(Reg.R10, Reg.R0)
     a.ShrI(Reg.R10, 8)
     a.AndI(Reg.R10, 0xFFL)
-    a.Branch(CCmp(Ne, W64, Reg.R10, Imm 0x43L), noCallMeta)   // modern call-metadata layout
+    a.Branch(CCmp(Ne, W64, Reg.R10, Imm(int64 heapMagicCallMeta)), noCallMeta)   // modern call-metadata layout
     a.ShrI(Reg.R0, 16)
     a.Branch(CCmp(LtU, W64, Reg.R0, Imm 4L), noCallMeta)
     decodeMeta 16
@@ -6341,20 +6364,26 @@ let private emitResolveTrapCode (a: Masm.Asm) (fnReg: Reg) (absReg: Reg) (codeRe
     a.Ld(codeReg, Mem.idx Reg.R0 codeReg 1 0)
     a.Branch(CZero codeReg, bad)
 
+/// Initialize a freshly bump-allocated small JS array's header word (+0) and
+/// explicit Smi-tagged capacity word (+4). Both `length` and `capacity` are
+/// required so +4 capacity can never be omitted or left zero.
+let private emitFreshJsArrayHeader (a: Masm.Asm) (dstPtr: Reg) (length: int) (capacity: int) =
+    let header = int64 (jsArrayTag ||| (heapMagicStandard <<< 8) ||| (length <<< 16))
+    a.MovI(Reg.R0, header)
+    a.St32(Mem.at dstPtr jsArrayHeaderOffset, Reg.R0)   // gc-store: fresh
+    a.MovI(Reg.R0, (int64 capacity <<< 3) ||| 1L)
+    a.St32(Mem.at dstPtr jsArrayCapacityOffset, Reg.R0) // gc-store: fresh
+
 /// Allocate a fresh JS array of the given 32-bit elements at the allocation pointer
 /// (no limit check: a few words, the caller's budget) and publish the new pointer.
 /// `dst` := its heap reference. Clobbers R0.
 let private emitBumpSmallArray (a: Masm.Asm) (dst: Reg) (elems: Reg list) =
     let n = elems.Length
-    let header = 4L ||| (0x42L <<< 8) ||| (int64 n <<< 16)
-    a.MovI(Reg.R0, header)
-    a.St32(Mem.at allocPtr 0, Reg.R0)                   // gc-store: fresh
-    a.MovI(Reg.R0, (int64 n <<< 3) ||| 1L)
-    a.St32(Mem.at allocPtr 4, Reg.R0)                   // gc-store: fresh
-    elems |> List.iteri (fun i r -> a.St32(Mem.at allocPtr (8 + 4 * i), r))  // gc-store: fresh
+    emitFreshJsArrayHeader a allocPtr n n
+    elems |> List.iteri (fun i r -> a.St32(Mem.at allocPtr (jsArrayElementsOffset + 4 * i), r))  // gc-store: fresh
     a.Mov(dst, allocPtr)
     a.SubR(dst, heapBase)
-    a.AddI(allocPtr, int64 ((8 + 4 * n + 7) / 8 * 8))
+    a.AddI(allocPtr, int64 ((jsArrayElementsOffset + 4 * n + 7) / 8 * 8))
     a.St(ctxMem ContextOffsets.AllocPtr, allocPtr)
 
 /// Accessor trampoline prologue: frame with R3 at [FP-8] and R15 at [FP-16]; the
