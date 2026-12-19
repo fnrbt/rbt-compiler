@@ -276,10 +276,10 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     JsHeap.arrayPush result first |> ignore
                     result
             else
-                let result = JsHeap.newArray 0L
+                let result = JsHeap.newArray argc
                 let mutable i = 0L
                 while i < argc do
-                    JsHeap.arrayPush result (JsArgs.at args i) |> ignore
+                    JsHeap.arraySet result i (JsArgs.at args i) |> ignore
                     i <- i + 1L
                 result
 
@@ -289,10 +289,10 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         and arrayOfStatic (_thisArg: JsHeap.Value) (_value: JsHeap.Value) =
             let args = JsArgs.current()
             let argc = JsArgs.count args
-            let result = JsHeap.newArray 0L
+            let result = JsHeap.newArray argc
             let mutable i = 0L
             while i < argc do
-                JsHeap.arrayPush result (JsArgs.at args i) |> ignore
+                JsHeap.arraySet result i (JsArgs.at args i) |> ignore
                 i <- i + 1L
             result
 
@@ -659,14 +659,14 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 if allPrimitive then
                     JsHeap.arrayJoinFast thisArg separator
                 else
-                    let strings = JsHeap.newArray 0L
+                    let strings = JsHeap.newArray len
                     let mutable i = 0L
                     while i < len do
                         let item = itemAt thisArg i
                         if isUndefinedOrNull item then
-                            JsHeap.arrayPush strings (JsHeap.stringLiteral "") |> ignore
+                            JsHeap.arraySet strings i (JsHeap.stringLiteral "") |> ignore
                         else
-                            JsHeap.arrayPush strings (JsHeap.toString item) |> ignore
+                            JsHeap.arraySet strings i (JsHeap.toString item) |> ignore
                         i <- i + 1L
                     JsHeap.arrayJoinFast strings separator
             else
@@ -676,14 +676,14 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     else
                         JsHeap.toString separator
                 let len = lengthOf thisArg
-                let strings = JsHeap.newArray 0L
+                let preSized = len >= 0L && len <= 65536L
+                let strings = if preSized then JsHeap.newArray len else JsHeap.newArray 0L
                 let mutable i = 0L
                 while i < len do
                     let item = itemAt thisArg i
-                    if isUndefinedOrNull item then
-                        JsHeap.arrayPush strings (JsHeap.stringLiteral "") |> ignore
-                    else
-                        JsHeap.arrayPush strings (JsHeap.toString item) |> ignore
+                    let s = if isUndefinedOrNull item then JsHeap.stringLiteral "" else JsHeap.toString item
+                    if preSized then JsHeap.arraySet strings i s |> ignore
+                    else JsHeap.arrayPush strings s |> ignore
                     i <- i + 1L
                 JsHeap.arrayJoinFast strings sep
 

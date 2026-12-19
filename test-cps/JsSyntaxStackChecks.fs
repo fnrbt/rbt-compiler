@@ -875,6 +875,119 @@ let private b74Track2ConformanceAndHotspotChecks (_depth: int) =
     finally
         Js.Program.resetForNavigation()
 
+let private b75Track2RuntimeSpeedChecks (_stack: int) =
+    let jit = Js.Program.ensureJitInitialized()
+    let source = String.concat "\n" [
+        "(function () {"
+        "try {"
+        "function assertEq(label, got, exp) {"
+        "  if (got !== exp) throw new Error(label + ': got ' + String(got) + ' expected ' + String(exp));"
+        "}"
+        "// 1. Function companion (>8 props) and Function.prototype fast IC lookup"
+        "function fc() { return 1; }"
+        "fc.p0 = 0; fc.p1 = 1; fc.p2 = 2; fc.p3 = 3; fc.p4 = 4;"
+        "fc.p5 = 5; fc.p6 = 6; fc.p7 = 7; fc.p8 = 8; fc.p9 = 9;"
+        "Object.defineProperty(fc, 'acc', { get: function () { return this.p9 + 1; } });"
+        "function readFn(f) { return f.p8 + f.p9 + f.acc; }"
+        "function readFnProto(f) { return f.call; }"
+        "function plainFn() { return 2; }"
+        "for (var i = 0; i < 40; i++) {"
+        "  assertEq('fn comp', readFn(fc), 27);"
+        "  assertEq('fn proto plain', readFnProto(plainFn), Function.prototype.call);"
+        "  assertEq('fn proto comp', readFnProto(fc), Function.prototype.call);"
+        "}"
+        "Function.prototype.__b75_proto = 'ok';"
+        "try {"
+        "  assertEq('fn proto mut', plainFn.__b75_proto, 'ok');"
+        "  assertEq('fn comp proto mut', fc.__b75_proto, 'ok');"
+        "} finally {"
+        "  delete Function.prototype.__b75_proto;"
+        "}"
+        "assertEq('fn proto del', plainFn.__b75_proto, undefined);"
+        "assertEq('Promise.resolve type', typeof Promise.resolve, 'function');"
+        "// 2. Array companion (>8 props), array/string computed numeric keys, and pre-sized Array/join"
+        "var ac = [10, 20, 30];"
+        "ac.e0 = 1; ac.e1 = 2; ac.e2 = 3; ac.e3 = 4; ac.e4 = 5;"
+        "ac.e5 = 6; ac.e6 = 7; ac.e7 = 8; ac.e8 = 9; ac.e9 = 10;"
+        "function readArrExp(a) { return a.e9; }"
+        "for (var j = 0; j < 40; j++) {"
+        "  assertEq('arr comp >8', readArrExp(ac), 10);"
+        "  assertEq('arr slice', typeof ac.slice, 'function');"
+        "}"
+        "var k0 = '0'; var k1 = '1'; var k2 = '2'; var k01 = '01';"
+        "ac[k01] = 'noncanon';"
+        "var s = 'abcdef';"
+        "var sparse = [1, , 3];"
+        "for (var k = 0; k < 30; k++) {"
+        "  assertEq('arr[k0]', ac[k0], 10);"
+        "  assertEq('arr[k1]', ac[k1], 20);"
+        "  assertEq('arr[k01]', ac[k01], 'noncanon');"
+        "  assertEq('sparse[k1]', sparse[k1], undefined);"
+        "  assertEq('str[k0]', s[k0], 'a');"
+        "  assertEq('str[k2]', s[k2], 'c');"
+        "  assertEq('str[k01]', s[k01], undefined);"
+        "}"
+        "assertEq('Array ctor args', new Array('a', 'b', 'c').join('-'), 'a-b-c');"
+        "assertEq('Array.of', Array.of(4, 5, 6).join(':'), '4:5:6');"
+        "assertEq('join objects', [{ toString: function () { return 'x'; } }, null, undefined, 7].join(','), 'x,,,7');"
+        "assertEq('join array-like', Array.prototype.join.call({ length: 3, 0: 'p', 2: 'q' }, '-'), 'p--q');"
+        "// 3. obj_set_inherited / obj_set_strict_reason / obj_get_prop_flags empty & dynmap paths"
+        "var base = { x: 1 };"
+        "var sub = Object.create(base);"
+        "sub.y = 2;"
+        "assertEq('empty flags', Object.prototype.hasOwnProperty.call({}, 'nope'), false);"
+        "assertEq('sub write new', (sub.z = 3), 3);"
+        "assertEq('sub z', sub.z, 3);"
+        "Object.defineProperty(base, 'ro', { value: 9, writable: false });"
+        "var strictThrew = false;"
+        "try { (function () { 'use strict'; sub.ro = 10; })(); } catch (e) { strictThrew = true; }"
+        "assertEq('strict ro threw', strictThrew, true);"
+        "assertEq('ro unchanged', sub.ro, 9);"
+        "// Empty dynmap on prototype must still allow fast writes"
+        "var dp = {};"
+        "for (var m = 0; m < 40; m++) { dp['k' + m] = m; }"
+        "for (var m2 = 0; m2 < 40; m2++) { delete dp['k' + m2]; }"
+        "var dc = Object.create(dp);"
+        "dc.val = 55;"
+        "assertEq('empty dynmap proto write', dc.val, 55);"
+        "// 4. GC Cheney fastWalk over strings, numbers, small/large arrays, dynMaps, typed arrays, closures"
+        "var keep = [];"
+        "var big = new Array(2000);"
+        "for (var bi = 0; bi < 2000; bi++) { big[bi] = { id: bi, txt: 'item_' + bi, num: bi + 0.5 }; }"
+        "var ta = new Uint8Array(128);"
+        "for (var ti = 0; ti < 128; ti++) { ta[ti] = ti; }"
+        "var dm = {};"
+        "for (var di = 0; di < 64; di++) { dm['dyn_' + di] = 'v' + di; }"
+        "var captured = 'alive';"
+        "var clo = function () { return captured; };"
+        "keep.push(big, ta, dm, clo);"
+        "// Force nursery churn"
+        "for (var gi = 0; gi < 400; gi++) {"
+        "  var tmp = { a: 's' + gi, b: [gi, gi + 1, gi + 2], c: gi + 0.25 };"
+        "  if (gi === 200) keep.push(tmp);"
+        "}"
+        "assertEq('gc big', big[1999].id, 1999);"
+        "assertEq('gc big txt', big[1234].txt, 'item_1234');"
+        "assertEq('gc big num', big[10].num, 10.5);"
+        "assertEq('gc ta', ta[127], 127);"
+        "assertEq('gc dm', dm['dyn_63'], 'v63');"
+        "assertEq('gc clo', clo(), 'alive');"
+        "return 888;"
+        "} catch (e) { console.log('JS ERR:', e && e.message ? e.message : String(e)); return -1; }"
+        "})()"
+    ]
+    try
+        let entry = Js.Compile.Compile.compilePageScript jit source
+        let actual = Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint "stack-js-b75-t2" entry
+        let expected = uint32 (Js.Value.Tagged.mkSmi 888)
+        if uint32 actual <> expected then
+            failwithf "b75Track2RuntimeSpeedChecks: expected 888 (0x%08X), got 0x%016X" expected actual
+        let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+        if verifySlot <> 0L || verifyVal <> 0L then
+            failwithf "b75Track2RuntimeSpeedChecks: gc verify failed slot=%d val=%d" verifySlot verifyVal
+    finally
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-ast-arithmetic", arithmetic
       "js-ast-sequence", sequences
@@ -889,4 +1002,5 @@ let cases : (string * (int -> unit)) list =
       "js-old-space-array-relocate-gc-verify", jsOldSpaceArrayAndDynMapGcVerify
       "fsharp-old-space-resize-hashtable-dynmap-gc-verify", fsharpOldSpaceResizeArrayAndHashTableGcVerify
       "vm-header-and-layout-invariants", vmHeaderAndLayoutInvariants
-      "b74-t2-conformance-and-hotspots", b74Track2ConformanceAndHotspotChecks ]
+      "b74-t2-conformance-and-hotspots", b74Track2ConformanceAndHotspotChecks
+      "b75-t2-runtime-speed", b75Track2RuntimeSpeedChecks ]
