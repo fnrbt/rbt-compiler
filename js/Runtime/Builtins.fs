@@ -1525,6 +1525,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let nameHash = hashPropertyName "name"
     let objectProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
     let allocPtrOffset1 = 0L  // ContextOffsets.AllocPtr
+    let emptyShapeId1 = int64 (Js.Object.Shape.registry.EmptyShape.Id)
     let protoBaseShapeId1 = int64 (Js.Object.Shape.registry.ProtoBaseShape.Id)
     let protoCtorShapeId1 = int64 (Js.Object.Shape.registry.ProtoCtorShape.Id)
     let funcProtoCompShapeId1 = int64 (Js.Object.Shape.registry.FuncProtoCompanionShape.Id)
@@ -1857,10 +1858,10 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         let desc = stBase + (curShapeId >>> 8) * shapeDescSize
                         let flags = int64 (load32int(desc + flagsOffset))
                         let idx = int64 (load32int(desc + validityCellIdxFieldOffset))
-                        // Do not stamp a prototype validity cell onto ProtoBaseShape (shared by
+                        // Do not stamp a prototype validity cell onto EmptyShape (shared by
                         // every `{}` literal): otherwise ordinary object transitions and dynmap
                         // writes would zero Object.prototype's validity cell across the whole app.
-                        if (flags &&& 0x802L) <> 0L || curShapeId = protoBaseShapeId1 then
+                        if (flags &&& 0x802L) <> 0L || curShapeId = emptyShapeId1 then
                             ok <- 0L
                             walking <- 0L
                         else
