@@ -585,33 +585,48 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let str = stringOf thisArg
             regexSearch str (regexFromPattern patternArg)
 
-        and splitLimit (args: JsArgs.Args) =
-            if JsArgs.count args > 1L then
-                let raw = toIntegerOr 0L (JsArgs.at args 1L)
-                clamp 0L 2147483647L raw
+        and toUint32 (value: JsHeap.Value) =
+            let bits = JsHeap.float64Bits value
+            let exp = (bits >>> 52) &&& 0x7FFL
+            if exp = 0x7FFL || exp < 1023L then
+                0L
             else
-                2147483647L
+                let m = (bits &&& 0x000FFFFFFFFFFFFFL) ||| (1L <<< 52)
+                let e = exp - 1075L
+                let mag =
+                    if e >= 0L then
+                        if e >= 64L then 0L else m <<< int e
+                    else
+                        m >>> int (0L - e)
+                let signed = if bits < 0L then 0L - mag else mag
+                signed &&& 0xFFFFFFFFL
 
         and pushSplit (result: JsHeap.Value) (limit: int64) (value: JsHeap.Value) =
             if JsHeap.arrayLength result < limit then
                 JsHeap.arrayPush result value |> ignore
 
         and stringSplit (thisArg: JsHeap.Value) =
+            // Capture arguments before any user-visible coercion (toString/valueOf):
+            // JsArgs.count/at read the current frame's JS argument buffer.
             let args = JsArgs.current()
             let argc = JsArgs.count args
+            let sepArg = if argc > 0L then JsArgs.at args 0L else JsHeap.undefined()
+            let limitArg = if argc > 1L then JsArgs.at args 1L else JsHeap.undefined()
             let str = stringOf thisArg
-            let limit = splitLimit args
-            if limit = 0L then
-                JsHeap.newArray 0L
-            elif argc = 0L || isUndefined (JsArgs.at args 0L) then
-                let single = JsHeap.newArray 1L
-                JsHeap.arraySet single 0L str |> ignore
-                single
-            else
-                let result = JsHeap.newArray 0L
-                let separator = JsArgs.at args 0L
-                let strLen = JsHeap.stringLength str
-                if isRegex separator then
+            // ECMA-262 §22.1.3.23: coerce limit via ToUint32 before ToString(separator)
+            // so valueOf / toString side-effect order is preserved.
+            let limit =
+                if argc > 1L && not (isUndefined limitArg) then
+                    toUint32 limitArg
+                else
+                    4294967295L
+            if argc > 0L && isRegex sepArg then
+                let separator = sepArg
+                if limit = 0L then
+                    JsHeap.newArray 0L
+                else
+                    let result = JsHeap.newArray 0L
+                    let strLen = JsHeap.stringLength str
                     // ECMA-262 RegExp.prototype[@@split]: `p` is where the last piece ended, `q`
                     // where the next match is looked for. An empty match at `p` only moves `q`
                     // on; a match at the end of the string does not split.
@@ -648,8 +663,20 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                         if JsHeap.arrayLength result < limit then
                             pushSplit result limit (sliceByLength str p (strLen - p))
                         result
+            elif argc = 0L || isUndefined sepArg then
+                if limit = 0L then
+                    JsHeap.newArray 0L
                 else
-                    let sep = stringOf separator
+                    let single = JsHeap.newArray 1L
+                    JsHeap.arraySet single 0L str |> ignore
+                    single
+            else
+                let sep = stringOf sepArg
+                if limit = 0L then
+                    JsHeap.newArray 0L
+                else
+                    let result = JsHeap.newArray 0L
+                    let strLen = JsHeap.stringLength str
                     let sepLen = JsHeap.stringLength sep
                     if sepLen = 0L then
                         let mutable i = 0L
@@ -660,10 +687,11 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     else
                         let mutable start = 0L
                         let mutable found = findFrom str sep start
-                        while found >= 0L && JsHeap.arrayLength result + 1L < limit do
+                        while found >= 0L && JsHeap.arrayLength result < limit do
                             pushSplit result limit (sliceByLength str start (found - start))
                             start <- found + sepLen
-                            found <- findFrom str sep start
+                            if JsHeap.arrayLength result < limit then
+                                found <- findFrom str sep start
                         if JsHeap.arrayLength result < limit then
                             pushSplit result limit (sliceByLength str start (strLen - start))
                         result

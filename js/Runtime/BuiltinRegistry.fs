@@ -4012,14 +4012,69 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             elif int32 b = 5 then fb <- FloatI.fromInt 1L
             elif int32 b = 4 || int32 b = 2 then fb <- FloatI.fromInt 0L
             else fb <- 0x7FF8000000000000L
-            // a % b = a - trunc(a/b) * b
-            let quotient = FloatI.div fa fb
-            let truncQ = FloatI.fromInt (FloatI.toInt quotient)
-            let rawBits = FloatI.sub fa (FloatI.mul truncQ fb)
-            // The result has the sign of the dividend: a zero remainder of a negative
-            // dividend (`-4 % 2`, `-0 % 5`) is -0, not the +0 the subtraction gives.
-            let resultBits =
-                if (rawBits &&& 0x7FFFFFFFFFFFFFFFL) = 0L && fa < 0L then 0x8000000000000000L else rawBits
+            // IEEE-754 Number::remainder (ECMA-262 §6.1.6.1.6) via exact bit-level fmod:
+            // avoids cvttsd2si overflow for x % 0, ±Infinity % y, huge quotients, and
+            // rounding error in a - trunc(a/b) * b while preserving the dividend's sign.
+            let signMask = -9223372036854775807L - 1L
+            let absMask = 0x7FFFFFFFFFFFFFFFL
+            let infBits = 0x7FF0000000000000L
+            let nanBits = 0x7FF8000000000000L
+            let implicitBit = 0x0010000000000000L
+            let mantMask = 0x000FFFFFFFFFFFFFL
+            let signA = fa &&& signMask
+            let absA = fa &&& absMask
+            let absB = fb &&& absMask
+            let mutable resultBits = 0L
+            if absA >= infBits || absB > infBits || absB = 0L then
+                resultBits <- nanBits
+            elif absB = infBits || absA = 0L || absA < absB then
+                resultBits <- fa
+            elif absA = absB then
+                resultBits <- signA
+            else
+                let mutable ex = (absA >>> 52) &&& 0x7FFL
+                let mutable ey = (absB >>> 52) &&& 0x7FFL
+                let mutable mx = absA &&& mantMask
+                let mutable my = absB &&& mantMask
+                if ex = 0L then
+                    ex <- 1L
+                    while (mx &&& implicitBit) = 0L do
+                        mx <- mx <<< 1
+                        ex <- ex - 1L
+                else
+                    mx <- mx ||| implicitBit
+                if ey = 0L then
+                    ey <- 1L
+                    while (my &&& implicitBit) = 0L do
+                        my <- my <<< 1
+                        ey <- ey - 1L
+                else
+                    my <- my ||| implicitBit
+                while ex > ey do
+                    let d = mx - my
+                    if d >= 0L then
+                        mx <- d
+                        if mx = 0L then
+                            ex <- ey - 1L
+                    if ex > ey then
+                        mx <- mx <<< 1
+                        ex <- ex - 1L
+                if mx >= my then
+                    mx <- mx - my
+                if mx = 0L then
+                    resultBits <- signA
+                else
+                    while (mx &&& implicitBit) = 0L do
+                        mx <- mx <<< 1
+                        ey <- ey - 1L
+                    if ey > 0L then
+                        resultBits <- signA ||| (ey <<< 52) ||| (mx &&& mantMask)
+                    else
+                        let shift = 1L - ey
+                        if shift >= 53L then
+                            resultBits <- signA
+                        else
+                            resultBits <- signA ||| (mx >>> int shift)
             let ri = FloatI.toInt resultBits
             if FloatI.fromInt ri = resultBits && ri >= -268435456L && ri <= 268435455L then
                 mkSmi (int32 ri)
