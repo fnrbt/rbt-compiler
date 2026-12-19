@@ -2312,6 +2312,9 @@ let isTierCallWorthProbing (maxNodes: int) (callThreshold: int) (fn: FuncDef) : 
                             visitKey k
                             if not abort then visitExpr v
                 | EArray items | ESequence items ->
+                    match e with
+                    | EArray (_ :: _) when requireProfitable -> allocCount <- allocCount + 1
+                    | _ -> ()
                     for item in items do if not abort then visitExpr item
                 | EBuiltinCall(name, args) ->
                     if not (Set.contains name safeTierBuiltinNames) then abort <- true
@@ -2328,6 +2331,7 @@ let isTierCallWorthProbing (maxNodes: int) (callThreshold: int) (fn: FuncDef) : 
                     visitExpr b
                     if not abort then visitKey k
                 | EDelete(b, k) ->
+                    if requireProfitable then slowOpCount <- slowOpCount + 1
                     visitExpr b
                     if not abort then visitKey k
                 | EWrite(b, k, v, _) ->
@@ -2432,15 +2436,23 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
     if fn.Kind <> Ordinary then false
     else
         let requireProfitable = backedgeThreshold >= 100
-        let effectiveMaxNodes = if requireProfitable && maxNodes > 900 then 900 else maxNodes
+        let effectiveMaxNodes = if requireProfitable && maxNodes > 600 then 600 else maxNodes
+        let maxScanSteps = if requireProfitable then max 1500 (effectiveMaxNodes * 3) else 0
         let mutable visited = 0
+        let mutable scanSteps = 0
         let mutable callCount = 0
         let mutable allocCount = 0
+        let mutable slowOpCount = 0
         let mutable abort = false
         let mutable foundLoop = false
         let bump () =
             visited <- visited + 1
             if effectiveMaxNodes > 0 && visited > effectiveMaxNodes then abort <- true
+            not abort
+        let bumpScan () =
+            if maxScanSteps > 0 then
+                scanSteps <- scanSteps + 1
+                if scanSteps > maxScanSteps then abort <- true
             not abort
         let rec visitKey k =
             if bump () then
@@ -2468,6 +2480,9 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                             visitKey k
                             if not abort then visitExpr v
                 | EArray items | ESequence items ->
+                    match e with
+                    | EArray (_ :: _) when requireProfitable -> allocCount <- allocCount + 1
+                    | _ -> ()
                     for item in items do if not abort then visitExpr item
                 | EBuiltinCall(name, args) ->
                     if not (Set.contains name safeTierBuiltinNames) then abort <- true
@@ -2480,6 +2495,7 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                     visitExpr b
                     if not abort then visitKey k
                 | EDelete(b, k) ->
+                    if requireProfitable then slowOpCount <- slowOpCount + 1
                     visitExpr b
                     if not abort then visitKey k
                 | EWrite(b, k, v, _) ->
@@ -2568,6 +2584,7 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
         let rec scanTail ss =
             match ss with
             | [] -> ()
+            | _ when not (bumpScan ()) -> ()
             | SLoop(s, (While | For | DoWhile), _, cond, step, body) :: rest when s = siteId ->
                 foundLoop <- true
                 if bump () then
@@ -2611,8 +2628,9 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                 scanTail rest
         scanTail fn.Body
         if not foundLoop || abort then false
-        elif requireProfitable && callCount >= 4 && callCount * 10 >= visited then false
-        elif requireProfitable && allocCount >= 4 && allocCount * 12 >= visited then false
+        elif requireProfitable && callCount >= 2 && callCount * 8 >= visited then false
+        elif requireProfitable && allocCount >= 2 && allocCount * 10 >= visited then false
+        elif requireProfitable && slowOpCount >= 2 && slowOpCount * 10 >= visited then false
         else true
 
 let checkTierFunctionPreEligibilityForThresholdWithEnvs (maxNodes: int) (callThreshold: int) (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : Result<unit, string> =

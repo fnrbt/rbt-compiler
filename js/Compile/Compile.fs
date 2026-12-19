@@ -3364,7 +3364,7 @@ let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
                 | true, n when n > 0 -> n
                 | true, _ -> 0
                 | false, _ -> defaultValue
-        let defaultCall, defaultBackedge = if pageTieringOptIn () then 1000, 2000 else 0, 0
+        let defaultCall, defaultBackedge = if pageTieringOptIn () then 0, 8000 else 0, 0
         let calls, backedges = threshold "JS_HOT_CALL" defaultCall, threshold "JS_HOT_BACKEDGE" defaultBackedge
         if calls = 0 && backedges = 0 then None
         else

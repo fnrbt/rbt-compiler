@@ -5344,26 +5344,27 @@ let private genJsCallIC (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSaved
             a.Bind noCallMeta
             decodeMeta 8
             a.Bind decoded
-            a.Emit(Masm.alu And Machine.W64 Reg.R11 Reg.R8 (Imm -8L))
-            a.Emit(Mc.movImmFixed Reg.R6 (uint64 funcTableBaseAddr))
-            a.Emit(Masm.load Machine.W64 false Reg.R6 (Mem.idx Reg.R6 Reg.R11 1 0))
-            a.Branch(CCmp(LeU, Machine.W64, Reg.R6, Imm 4096L), slow)
-            let popDone = a.NewLabel()
-            for entry = 0 to 3 do
-                let occupied = a.NewLabel()
-                a.Emit(Mc.ld64 Reg.R0 Reg.R2 (IcLayout.entryShapeOffset entry))
-                a.Emit(Mc.andImm Reg.R0 7)
-                a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R0, Imm 1L), occupied)
-                a.Emit(Mc.st64 Reg.R2 (IcLayout.entryShapeOffset entry) Reg.R8)
-                a.Emit(Mc.st32 Reg.R2 (IcLayout.entryByteOffset entry) Reg.R9)
-                a.Emit(Mc.zero Reg.R0)
-                a.Emit(Mc.st32 Reg.R2 (IcLayout.entryProtoOffset entry) Reg.R0)
-                if entry = 0 then
-                    a.Emit(Mc.st32 Reg.R2 IcLayout.state Reg.R0)
-                a.Emit(movImmBest Reg.R0 (int64 (entry + 1)))
-                a.Emit(Mc.st32 Reg.R2 IcLayout.entryCount Reg.R0)
-                a.Jump(popDone)
-                a.Bind occupied
+            let scanLoop = a.NewLabel()
+            let scanNext = a.NewLabel()
+            let noZeroState = a.NewLabel()
+            let writeEntry = a.NewLabel()
+            a.Emit(Mc.zero Reg.R11)
+            a.Bind scanLoop
+            a.Emit(Mc.mov Reg.R0 Reg.R11)
+            a.Emit(Mc.shlImm Reg.R0 4)
+            a.Emit(Mc.add Reg.R0 Reg.R2)
+            a.Emit(Mc.ld64 Reg.R6 Reg.R0 (IcLayout.entryShapeOffset 0))
+            a.Emit(Mc.andImm Reg.R6 7)
+            a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R6, Imm 1L), scanNext)
+            a.Branch(CNotZero Reg.R11, noZeroState)
+            a.Emit(Mc.st32 Reg.R2 IcLayout.state Reg.R11)
+            a.Bind noZeroState
+            a.Emit(Mc.addImm Reg.R11 1)
+            a.Emit(Mc.st32 Reg.R2 IcLayout.entryCount Reg.R11)
+            a.Jump(writeEntry)
+            a.Bind scanNext
+            a.Emit(Mc.addImm Reg.R11 1)
+            a.Branch(CCmp(LtU, Machine.W64, Reg.R11, Imm 4L), scanLoop)
             a.Emit(Mc.ld32 Reg.R0 Reg.R2 IcLayout.state)
             a.Emit(Mc.andImm Reg.R0 3)
             a.Emit(Mc.lea Reg.R11 Reg.R0 1)
@@ -5373,12 +5374,11 @@ let private genJsCallIC (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSaved
             a.Emit(Mc.st32 Reg.R2 IcLayout.entryCount Reg.R11)
             a.Emit(Mc.shlImm Reg.R0 4)
             a.Emit(Mc.add Reg.R0 Reg.R2)
+            a.Bind writeEntry
             a.Emit(Mc.st64 Reg.R0 (IcLayout.entryShapeOffset 0) Reg.R8)
             a.Emit(Mc.st32 Reg.R0 (IcLayout.entryByteOffset 0) Reg.R9)
             a.Emit(Mc.zero Reg.R11)
             a.Emit(Mc.st32 Reg.R0 (IcLayout.entryProtoOffset 0) Reg.R11)
-            a.Bind popDone
-            a.Jump(haveCode)
             a.Bind haveEnv
             a.Emit(Masm.alu And Machine.W64 Reg.R11 Reg.R8 (Imm -8L))
             a.Emit(Mc.movImmFixed Reg.R6 (uint64 funcTableBaseAddr))
@@ -6957,12 +6957,14 @@ let rec private genPrimopWithCallerSaved
                 a.Bind popFalse
                 a.Emit(Mc.pop [Reg.R0; Reg.R1])
                 a.Bind retFalse
+                a.Emit(movImmBest Reg.R0 (int64 no))
                 a.Emit(movImmBest Reg.R2 1L)
                 a.Jump(fin)
                 a.Bind popTrue
                 a.Emit(Mc.pop [Reg.R0; Reg.R1])
                 a.Bind retTrue
-                a.Emit(movImmBest Reg.R2 2L)
+                a.Emit(movImmBest Reg.R0 (int64 yes))
+                a.Emit(movImmBest Reg.R2 1L)
                 a.Bind fin)
         seqList [
             loadAtomTo ctx a Reg.R0
@@ -6974,11 +6976,7 @@ let rec private genPrimopWithCallerSaved
             LabelBlock [
                 ("entry", seqList [
                     Instr(fastBytes)
-                    Br(Cond.CZero Reg.R2, "slow", "fast_res")
-                ])
-                ("fast_res", seqList [
-                    Instr(Mc.subImm Reg.R2 1)
-                    Br(Cond.CZero Reg.R2, "false", "true")
+                    Br(Cond.CZero Reg.R2, "slow", "done")
                 ])
                 ("slow", seqList [
                     enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
@@ -6991,8 +6989,6 @@ let rec private genPrimopWithCallerSaved
                      | _ -> Nil)
                     Goto "done"
                 ])
-                ("true", seqList [ Instr(Mc.movImm Reg.R0 (int64 yes)); Goto "done" ])
-                ("false", seqList [ Instr(Mc.movImm Reg.R0 (int64 no)); Goto "done" ])
                 ("done", Nil)
             ]
         ]
@@ -7528,71 +7524,40 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             let loc = allocate ctx vr
             // W32 heap-field loads may be compressed refs; W8/W16 never are.
             // Guard invalid heap pointers to avoid hard crashes from unresolved boxed vars.
-            let lblChk = freshGuardLabel "heap_ld_chk"
-            let lblBad = freshGuardLabel "heap_ld_bad"
-            let lblOk = freshGuardLabel "heap_ld_ok"
-            let lblDone = freshGuardLabel "heap_ld_done"
-            if isBoxValueAccess width offset then
-                let lblAlias = freshGuardLabel "heap_ld_alias"
-                let lblNormal = freshGuardLabel "heap_ld_normal"
-                acc.Add(LabelBlock [
-                    (lblChk, seqList [
-                        loadAtomTo ctx ptr Reg.R0
-                        Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                        Br(Cond.CNotZero(Reg.R2), lblBad, lblOk)
-                    ])
-                    (lblBad, seqList [
-                        Instr (loadUndefinedRax ())
-                        storeTo ctx loc
-                        Goto lblDone
-                    ])
-                    (lblOk, seqList [
-                        Heap.absFromOffset Reg.R0 Reg.R0
-                        Instr(Mc.ld32 Reg.R2 Reg.R0 0)
-                        Instr(Mc.movImmFixed Reg.R1 (uint64 boxAliasHeader))
-                        Br(Cond.CEqual(Reg.R2, Reg.R1), lblAlias, lblNormal)
-                    ])
-                    (lblNormal, seqList [
-                        Instr(Mc.addImm Reg.R0 (int (int offset)))
-                        Instr(Mc.ld32 Reg.R0 Reg.R0 0)
-                        storeTo ctx loc
-                        Goto lblDone
-                    ])
-                    (lblAlias, seqList [
-                        Instr(Mc.addImm Reg.R0 (int boxAliasTargetOffset))
-                        Instr(Mc.ld32 Reg.R0 Reg.R0 0)
-                        Heap.absFromOffset Reg.R0 Reg.R0
-                        Instr(Mc.ld32 Reg.R0 Reg.R0 0)
-                        storeTo ctx loc
-                        Goto lblDone
-                    ])
-                    (lblDone, Nil)
-                ])
-            else
-                acc.Add(LabelBlock [
-                    (lblChk, seqList [
-                        loadAtomTo ctx ptr Reg.R0
-                        Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                        Br(Cond.CNotZero(Reg.R2), lblBad, lblOk)
-                    ])
-                    (lblBad, seqList [
-                        Instr (loadUndefinedRax ())
-                        storeTo ctx loc
-                        Goto lblDone
-                    ])
-                    (lblOk, seqList [
-                        Heap.absFromOffset Reg.R0 Reg.R0
-                        if offset <> 0L then Instr(Mc.addImm Reg.R0 (int (int offset))) else Nil
+            let loadBytes =
+                asmBytes (fun a ->
+                    let bad = a.NewLabel()
+                    let fin = a.NewLabel()
+                    a.Emit(loadAtomToBytes ctx ptr Reg.R0)
+                    a.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+                    a.Branch(CNotZero Reg.R2, bad)
+                    a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
+                    if isBoxValueAccess width offset then
+                        let alias = a.NewLabel()
+                        a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
+                        a.Emit(Mc.movImmFixed Reg.R1 (uint64 boxAliasHeader))
+                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Rg Reg.R1), alias)
+                        a.Emit(Mc.addImm Reg.R0 (int (int offset)))
+                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 0)
+                        a.Jump(fin)
+                        a.Bind alias
+                        a.Emit(Mc.addImm Reg.R0 (int boxAliasTargetOffset))
+                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 0)
+                        a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
+                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 0)
+                        a.Jump(fin)
+                    else
+                        if offset <> 0L then a.Emit(Mc.addImm Reg.R0 (int (int offset)))
                         match width with
-                        | W8 -> Instr(Mc.ld8 Reg.R0 Reg.R0 0)
-                        | W16 -> Instr(Mc.ld16 Reg.R0 Reg.R0 0)
-                        | W32 -> Instr(Mc.ld32 Reg.R0 Reg.R0 0)
-                        | W64 -> Instr(Mc.ld64 Reg.R0 Reg.R0 0)
-                        storeTo ctx loc
-                        Goto lblDone
-                    ])
-                    (lblDone, Nil)
-                ])
+                        | W8 -> a.Emit(Mc.ld8 Reg.R0 Reg.R0 0)
+                        | W16 -> a.Emit(Mc.ld16 Reg.R0 Reg.R0 0)
+                        | W32 -> a.Emit(Mc.ld32 Reg.R0 Reg.R0 0)
+                        | W64 -> a.Emit(Mc.ld64 Reg.R0 Reg.R0 0)
+                        a.Jump(fin)
+                    a.Bind bad
+                    a.Emit(loadUndefinedRax ())
+                    a.Bind fin)
+            acc.Add(seqList [ Instr(loadBytes); storeTo ctx loc ])
             advance body [ptr]
         | other ->
             failwithf "compileLinear emitPureStep unexpected node: %A" other
@@ -7695,9 +7660,6 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
         | LetHeapLoad _ ->
             emitPureStep current
         | HeapStore(width, ptr, offset, value, body) ->
-            let lblChk = freshGuardLabel "heap_st_chk"
-            let lblOk = freshGuardLabel "heap_st_ok"
-            let lblDone = freshGuardLabel "heap_st_done"
             if atomIsKnownFreshHeapRef ctx ptr then
                 acc.Add(seqList [
                     loadAtomTo ctx ptr Reg.R0
@@ -7711,56 +7673,46 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     | W64 -> Instr(Mc.st64 Reg.R0 0 Reg.R1)
                 ])
             elif isBoxValueAccess width offset then
-                let lblAlias = freshGuardLabel "heap_st_alias"
-                let lblNormal = freshGuardLabel "heap_st_normal"
-                acc.Add(LabelBlock [
-                    (lblChk, seqList [
-                        loadAtomTo ctx ptr Reg.R0
-                        Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                        Br(Cond.CNotZero(Reg.R2), lblDone, lblOk)
-                    ])
-                    (lblOk, seqList [
-                        Heap.absFromOffset Reg.R0 Reg.R0
-                        Instr(Mc.ld32 Reg.R2 Reg.R0 0)
-                        Instr(Mc.movImmFixed Reg.R1 (uint64 boxAliasHeader))
-                        Br(Cond.CEqual(Reg.R2, Reg.R1), lblAlias, lblNormal)
-                    ])
-                    (lblNormal, seqList [
-                        Instr(Mc.addImm Reg.R0 (int (int offset)))
-                        loadAtomTo ctx value Reg.R1
-                        Instr(Mc.st32 Reg.R0 0 Reg.R1)
-                        Goto lblDone
-                    ])
-                    (lblAlias, seqList [
-                        Instr(Mc.addImm Reg.R0 (int boxAliasTargetOffset))
-                        Instr(Mc.ld32 Reg.R0 Reg.R0 0)
-                        Heap.absFromOffset Reg.R0 Reg.R0
-                        loadAtomTo ctx value Reg.R1
-                        Instr(Mc.st32 Reg.R0 0 Reg.R1)
-                        Goto lblDone
-                    ])
-                    (lblDone, Nil)
-                ])
+                let storeBytes =
+                    asmBytes (fun a ->
+                        let fin = a.NewLabel()
+                        let alias = a.NewLabel()
+                        a.Emit(loadAtomToBytes ctx ptr Reg.R0)
+                        a.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+                        a.Branch(CNotZero Reg.R2, fin)
+                        a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
+                        a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
+                        a.Emit(Mc.movImmFixed Reg.R1 (uint64 boxAliasHeader))
+                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Rg Reg.R1), alias)
+                        a.Emit(Mc.addImm Reg.R0 (int (int offset)))
+                        a.Emit(loadAtomToBytes ctx value Reg.R1)
+                        a.Emit(Mc.st32 Reg.R0 0 Reg.R1)
+                        a.Jump(fin)
+                        a.Bind alias
+                        a.Emit(Mc.addImm Reg.R0 (int boxAliasTargetOffset))
+                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 0)
+                        a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
+                        a.Emit(loadAtomToBytes ctx value Reg.R1)
+                        a.Emit(Mc.st32 Reg.R0 0 Reg.R1)
+                        a.Bind fin)
+                acc.Add(Instr(storeBytes))
             else
-                acc.Add(LabelBlock [
-                    (lblChk, seqList [
-                        loadAtomTo ctx ptr Reg.R0
-                        Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                        Br(Cond.CNotZero(Reg.R2), lblDone, lblOk)
-                    ])
-                    (lblOk, seqList [
-                        Heap.absFromOffset Reg.R0 Reg.R0
-                        if offset <> 0L then Instr(Mc.addImm Reg.R0 (int (int offset))) else Nil
-                        loadAtomTo ctx value Reg.R1
+                let storeBytes =
+                    asmBytes (fun a ->
+                        let fin = a.NewLabel()
+                        a.Emit(loadAtomToBytes ctx ptr Reg.R0)
+                        a.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+                        a.Branch(CNotZero Reg.R2, fin)
+                        a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
+                        if offset <> 0L then a.Emit(Mc.addImm Reg.R0 (int (int offset)))
+                        a.Emit(loadAtomToBytes ctx value Reg.R1)
                         match width with
-                        | W8 -> Instr(Mc.st8 Reg.R0 0 Reg.R1)
-                        | W16 -> Instr(Mc.st16 Reg.R0 0 Reg.R1)
-                        | W32 -> Instr(Mc.st32 Reg.R0 0 Reg.R1)
-                        | W64 -> Instr(Mc.st64 Reg.R0 0 Reg.R1)
-                        Goto lblDone
-                    ])
-                    (lblDone, Nil)
-                ])
+                        | W8 -> a.Emit(Mc.st8 Reg.R0 0 Reg.R1)
+                        | W16 -> a.Emit(Mc.st16 Reg.R0 0 Reg.R1)
+                        | W32 -> a.Emit(Mc.st32 Reg.R0 0 Reg.R1)
+                        | W64 -> a.Emit(Mc.st64 Reg.R0 0 Reg.R1)
+                        a.Bind fin)
+                acc.Add(Instr(storeBytes))
             acc.Add(storeBarrierAfter ctx width ptr value)
             advance body [ptr; value]
         | LetAllocPtr(vr, body) ->

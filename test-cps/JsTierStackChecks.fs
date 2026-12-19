@@ -3749,6 +3749,80 @@ c + t + nl"""
     finally
         Js.Program.resetForNavigation()
 
+let private b77OsrPrefilterAndDefaultPolicy _depth =
+    // 1. Tightened loop OSR prefilter skips call-dominated (2+ calls), alloc-dominated (incl. non-empty arrays),
+    //    delete-heavy, and >600-node loops at production backedge thresholds (>= 100), while keeping tight compute loops.
+    let callDomLoop =
+        fn 7701 ["n"] [
+            SLoop(1, While, None, Some(EBinary(Js.Lang.Ast.Lt, EVar "i", EVar "n")), None, [
+                SExpr(ECall(EVar "f", None, [], Plain, false))
+                SExpr(ECall(EVar "g", None, [], Plain, false))
+            ])
+        ]
+    expect "b77 call-dominated 2-call loop skipped at b=8000"
+        (not (Tier.isTierLoopWorthProbing 2500 8000 1 callDomLoop))
+    expect "b77 call-dominated 2-call loop allowed at b=1"
+        (Tier.isTierLoopWorthProbing 2500 1 1 callDomLoop)
+
+    let arrAllocLoop =
+        fn 7702 ["n"] [
+            SLoop(2, While, None, Some(EBinary(Js.Lang.Ast.Lt, EVar "i", EVar "n")), None, [
+                SExpr(EArray [num 1; num 2])
+                SExpr(EArray [num 3; num 4])
+            ])
+        ]
+    expect "b77 array-alloc-dominated loop skipped at b=8000"
+        (not (Tier.isTierLoopWorthProbing 2500 8000 2 arrAllocLoop))
+
+    let deleteLoop =
+        fn 7703 ["o"] [
+            SLoop(3, While, None, Some(EVar "o"), None, [
+                SExpr(EDelete(EVar "o", Named "a"))
+                SExpr(EDelete(EVar "o", Named "b"))
+            ])
+        ]
+    expect "b77 delete-dominated loop skipped at b=8000"
+        (not (Tier.isTierLoopWorthProbing 2500 8000 3 deleteLoop))
+
+    let computeLoop =
+        fn 7704 ["n"] [
+            SLoop(4, For, None, Some(EBinary(Js.Lang.Ast.Lt, EVar "i", EVar "n")),
+                  Some(EAssign(EVar "i", EBinary(Js.Lang.Ast.Add, EVar "i", num 1))), [
+                SExpr(EAssign(EVar "s", EBinary(Js.Lang.Ast.Add, EVar "s", EVar "i")))
+            ])
+        ]
+    expect "b77 pure compute loop allowed at b=8000"
+        (Tier.isTierLoopWorthProbing 2500 8000 4 computeLoop)
+
+    let hugeLoop =
+        fn 7705 ["n"] [
+            SLoop(5, While, None, Some(EBinary(Js.Lang.Ast.Lt, EVar "i", EVar "n")), None,
+                  [ for _ in 0 .. 220 do yield SExpr(EAssign(EVar "s", EBinary(Js.Lang.Ast.Add, EVar "s", num 1))) ])
+        ]
+    expect "b77 >600-node loop skipped at b=8000"
+        (not (Tier.isTierLoopWorthProbing 2500 8000 5 hugeLoop))
+
+    // 2. Verify JS_HOT_TIER=1 with no JS_HOT_CALL/JS_HOT_BACKEDGE defaults to backedge-only (defaultCall = 0)
+    //    and does not emit call-site tier probes for loop-free functions.
+    let jit = Js.Program.ensureJitInitialized()
+    try
+        let js = """
+function addOne(x) { return x + 1; }
+var s = 0;
+for (var i = 0; i < 1200; i++) { s = addOne(s); }
+s"""
+        environment [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"; "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0" ] (fun () ->
+            let entry = Engine.compilePageScript jit js
+            let r = Engine.runWithHeapNamedWithoutCheckpoint "b77-default-osr-only" entry
+            expect "b77 async compiler timed out" (B4.waitForIdlePageTierCompilerForTesting 5000)
+            B4.drainCompletedPageTiers ()
+            let trace = captureTierTrace ()
+            expect (sprintf "b77 default JS_HOT_TIER=1 should not call-tier loop-free functions, got:\n%s" trace)
+                (not (trace.Contains("[tier-enter] call ", StringComparison.Ordinal)))
+            expectNumber "b77 default JS_HOT_TIER=1 result" 1200 r)
+    finally
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "gc-pushcatch-handler-phi", gcPushCatchHandlerPhiCase
       "js-idb-proxy-rest-spread", idbProxyRestAndSpreadTier
@@ -3765,6 +3839,7 @@ let cases : (string * (int -> unit)) list =
       "js-b73-array-capacity-header", b73ArrayCapacityHeader
       "js-b75-error-stack-frames", b75ErrorStackFrames
       "js-b76-collapsed-ops-and-backedge-disarm", b76CollapsedOpsAndBackedgeDisarm
+      "js-b77-osr-prefilter-and-default-policy", b77OsrPrefilterAndDefaultPolicy
       "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
       "js-tier-enter-backedge",promoted true; "js-tier-eobject-operands",objectTierOperands
