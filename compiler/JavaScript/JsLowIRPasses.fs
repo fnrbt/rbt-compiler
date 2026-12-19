@@ -1241,6 +1241,198 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
     results.[0], { emptyStats with PrimitiveCseReuses = cseReuses }
 
 // ============================================================================
+// Pass 3: unbox a counted Smi induction variable
+// ============================================================================
+
+/// Normalize the test to iv <op> limit. The frontend also branches on !!test.
+let private counterTest op args body =
+    let rel =
+        match op, args with
+        | JsLt, [Vreg i; Lit n] | JsGt, [Lit n; Vreg i] -> ValueSome(i, Lt, n)
+        | JsLe, [Vreg i; Lit n] | JsGe, [Lit n; Vreg i] -> ValueSome(i, Le, n)
+        | JsGt, [Vreg i; Lit n] | JsLt, [Lit n; Vreg i] -> ValueSome(i, Gt, n)
+        | JsGe, [Vreg i; Lit n] | JsLe, [Lit n; Vreg i] -> ValueSome(i, Ge, n)
+        | _ -> ValueNone
+    let isNot p = p = LowJsOp JsNot || primopBuiltinName p = Some "js_not"
+    match rel with
+    | ValueSome(i, cmp, lit) when i.Kind = ValueKind.Value ->
+        match tryDecodeSmi lit, body with
+        | ValueSome n, CaseTaggedBool(Vreg c, yes, no) ->
+            ValueSome(i, cmp, n, c, [], yes, no)
+        | ValueSome n, LetPrim(a, p, [Vreg c],
+                               LetPrim(b, q, [Vreg x], CaseTaggedBool(Vreg y, yes, no)))
+            when isNot p && isNot q && x = a && y = b ->
+            ValueSome(i, cmp, n, c, [a; b], yes, no)
+        | _ -> ValueNone
+    | _ -> ValueNone
+
+/// On the taken arm the guard bounds one end of the interval, and monotonicity
+/// preserves the other. Include the *last update*, not just the last body value.
+/// Smi addition/subtraction cannot produce -0; never infer this for multiplication.
+let private safeCounterStep cmp limit delta =
+    match cmp with
+    | Lt -> delta > 0L && limit - 1L + delta <= smiMax
+    | Le -> delta > 0L && limit + delta <= smiMax
+    | Gt -> delta < 0L && limit + 1L + delta >= smiMin
+    | Ge -> delta < 0L && limit + delta >= smiMin
+    | _ -> false
+
+/// Follow one straight-line iteration to its sole backedge. For ++/-- the
+/// frontend first tests the Smi tag, then merges fast/slow results at a join.
+/// Under the induction hypothesis only the fast arm can reach that join.
+let private counterLatch (iv: VReg) header slot arity singleUse body =
+    let prefix = ResizeArray<Expr>()
+    let copies = HashSet<VReg>()
+    copies.Add iv |> ignore
+    let mutable mask = ValueNone
+    let mutable guard = ValueNone
+    let mutable guarded = false
+    let mutable merge = ValueNone
+    let mutable removed = 0L
+    let rec walk e =
+        match e with
+        | MultiLabel [entry, [], first; join, [p], GotoArgs(dst, args)]
+            when merge.IsNone && entry <> join && join <> header && entry <> header
+                 && dst = header && args.Length = arity && args.[slot] = Vreg p && singleUse p ->
+            merge <- ValueSome(join, args)
+            walk first
+        | LetPrim(next, LowJsOp op, args, GotoArgs(dst, passed))
+            when mask.IsNone && guard.IsNone && singleUse next ->
+            let backedge =
+                match merge with
+                | ValueNone when dst = header && passed.Length = arity && passed.[slot] = Vreg next ->
+                    ValueSome passed
+                | ValueSome(join, outer) when dst = join && passed = [Vreg next] ->
+                    ValueSome outer
+                | _ -> ValueNone
+            match backedge, op, args with
+            | ValueSome edge, JsAdd, [Vreg src; Lit k]
+            | ValueSome edge, JsAdd, [Lit k; Vreg src]
+            | ValueSome edge, JsSub, [Vreg src; Lit k] when copies.Contains src ->
+                match tryDecodeSmi k with
+                | ValueSome n -> ValueSome(prefix, edge, (if op = JsAdd then n else -n), copies, removed, guarded)
+                | _ -> ValueNone
+            | _ -> ValueNone
+        | LetPrim(v, op, [Vreg src], rest)
+            when primopBuiltinName op = Some "to_numeric" && copies.Contains src && v.Kind = ValueKind.Value ->
+            copies.Add v |> ignore
+            removed <- removed + 1L
+            walk rest
+        | LetPrim(v, LowOp(IAnd W64), [Vreg src; Lit m], rest)
+            when mask.IsNone && guard.IsNone && not guarded && copies.Contains src && m = Tag.Mask && singleUse v ->
+            mask <- ValueSome v
+            removed <- removed + 1L
+            walk rest
+        | LetPrim(v, LowOp(ICmp(W64, Eq)), [Vreg src; Lit tag], rest)
+            when mask = ValueSome src && tag = Tag.Smi && singleUse v ->
+            mask <- ValueNone
+            guard <- ValueSome v
+            removed <- removed + 1L
+            walk rest
+        | CaseRawBool(Vreg c, fast, _) when guard = ValueSome c ->
+            guard <- ValueNone
+            guarded <- true
+            walk fast
+        | Label _ | MultiLabel _ | PushCatch _ | PopCatch _ -> ValueNone
+        | _ ->
+            match exprSingleStep e with
+            | ValueSome rest ->
+                prefix.Add e
+                walk rest
+            | ValueNone -> ValueNone
+    walk body
+
+let private unboxJsCounters expr =
+    let mutable nextId = -1
+    let freshInt () =
+        if nextId < 0 then nextId <- exprMaxVReg expr + 1
+        let v = VReg.stated nextId ValueKind.Int
+        nextId <- nextId + 1
+        v
+    let mutable removed = 0L
+    let mutable branches = 0L
+    let rec seed iv slot pars args =
+        match pars, args with
+        | p :: _, Lit n :: _ when p = iv ->
+            match tryDecodeSmi n with
+            | ValueSome start -> ValueSome(slot, start)
+            | _ -> ValueNone
+        | _ :: ps, _ :: rest -> seed iv (slot + 1) ps rest
+        | _ -> ValueNone
+    let rewrite e =
+        match e with
+        | MultiLabel ([entry, [], GotoArgs(dst, initial); header, pars, LetPrim(test, LowJsOp op, args, body)] as blocks)
+            when dst = header && entry <> header && initial.Length = pars.Length ->
+            let candidate =
+                match counterTest op args body with
+                | ValueSome(iv, cmp, bound, c, nots, yes, no) when c = test ->
+                    match seed iv 0 pars initial with
+                    | ValueSome(slot, start) -> ValueSome(iv, slot, start, cmp, bound, nots, yes, no)
+                    | _ -> ValueNone
+                | _ -> ValueNone
+            match candidate with
+            | ValueSome(iv, slot, start, cmp, bound, nots, yes, no) ->
+                // Do not change a live comparison result or reason through a
+                // reassignment. An exit that jumps back is another input.
+                let counts = Dictionary<int, int>()
+                iterRegisters (fun v ->
+                    match counts.TryGetValue v.Id with
+                    | true, n -> counts.[v.Id] <- n + 1
+                    | _ -> counts.[v.Id] <- 1) e
+                let singleUse (v: VReg) = counts.[v.Id] = 2
+                let mutable exits = true
+                let mutable cold = false
+                let noteExitUse v = if v = iv then cold <- true
+                let work = Stack<Expr>()
+                work.Push no
+                while exits && work.Count > 0 do
+                    let node = work.Pop()
+                    if not cold then nodeRegisters node noteExitUse
+                    match node with
+                    | Goto t | GotoArgs(t, _) | Throw(t, _) | PushCatch(t, _) | PushCatchFrame(_, t, _, _)
+                        when t = header || t = entry -> exits <- false
+                    | _ -> iterExprSteps work.Push node
+                if not exits || not (singleUse test && List.forall singleUse nots)
+                   || ((collectMultiLabelBinders blocks).Values |> Seq.exists ((<>) 1)) then e
+                else
+                    match counterLatch iv header slot pars.Length singleUse yes with
+                    | ValueSome(prefix, edge, delta, copies, dropped, guarded) when safeCounterStep cmp bound delta ->
+                        let raw, cond, step = freshInt(), freshInt(), freshInt()
+                        let jump = GotoArgs(header, List.updateAt slot (Vreg step) edge)
+                        let mutable latch = LetPrim(step, LowOp(IAdd W64), [Vreg raw; Lit delta], jump)
+                        for i = prefix.Count - 1 downto 0 do
+                            latch <- mapChildren (fun _ -> latch) prefix.[i]
+                        // A JS consumer still sees the original tagged Value.
+                        // Keep the conversion off the backedge for exit-only uses.
+                        let rebox tail =
+                            let shifted = freshInt()
+                            LetPrim(shifted, LowOp(IShl W32), [Vreg raw; Lit(int64 smiShift)],
+                                LetPrim(iv, LowOp(IOr W32), [Vreg shifted; Lit Tag.Smi], tail))
+                        let mutable hot = false
+                        // Restore only ToNumeric results still read after the
+                        // guard and step are gone, once per distinct copy.
+                        iterRegisters (fun v ->
+                            if copies.Remove v then
+                                hot <- true
+                                if v <> iv then latch <- LetAtom(v, Vreg iv, latch)) latch
+                        let exit = if cold && not hot then rebox no else no
+                        let branch =
+                            LetPrim(cond, LowOp(ICmp(W64, cmp)), [Vreg raw; Lit bound], CaseRawBool(Vreg cond, latch, exit))
+                        removed <- removed + dropped + int64 nots.Length
+                        if guarded then branches <- branches + 1L
+                        if traceEnabled() then eprintfn "[js-iv] unboxed %d %A %d step=%d" start cmp bound delta
+                        MultiLabel [
+                            entry, [], GotoArgs(header, List.updateAt slot (Lit start) initial)
+                            header, List.updateAt slot raw pars, (if hot then rebox branch else branch)
+                        ]
+                    | _ -> e
+            | _ -> e
+        | _ -> e
+    let result = rewriteBottomUp (fun changed child e ->
+        rewrite (if changed then mapChildren child e else e)) expr
+    result, { emptyStats with PrimitiveBindingsRemoved = removed; BranchesFolded = branches }
+
+// ============================================================================
 // Pack registration
 // ============================================================================
 
@@ -1252,4 +1444,8 @@ let beforeCse : FunctionPass list =
 /// Run right after the generic CSE.
 let afterCse : FunctionPass list =
     [ { Name = "js-licm"
-        Run = fun body -> if jsLicmEnabled() then licmJsExpr body else body, emptyStats } ]
+        Run = fun body -> if jsLicmEnabled() then licmJsExpr body else body, emptyStats }
+      { Name = "js-iv"
+        Run = fun body ->
+            if System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_JS_IV") <> "0" then unboxJsCounters body
+            else body, emptyStats } ]
