@@ -32,12 +32,20 @@ module private ReactionKind =
     let await = 1L
     let thenable = 2L
 
+module private Combinator =
+    let all = 0L
+    let race = 1L
+    let allSettled = 2L
+    let any = 3L
+
 module private ControllerSlot =
-    let result = 0L
-    let values = 1L
-    let remaining = 2L
-    let settled = 3L
-    let count = 4L
+    let resolve = 0L
+    let reject = 1L
+    let values = 2L
+    let remaining = 3L
+    let kind = 4L
+    let activeIterator = 5L
+    let count = 6L
 
 let promiseGlobalsQuotation : Expr<JsHeap.Value> =
     <@
@@ -516,46 +524,6 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.arraySet reaction ReactionSlot.value (JsHeap.undefined()) |> ignore
             reaction
 
-        and makeController (result: JsHeap.Value) (values: JsHeap.Value) (remaining: int64) =
-            let controller = JsHeap.newArray ControllerSlot.count
-            JsHeap.arraySet controller ControllerSlot.result result |> ignore
-            JsHeap.arraySet controller ControllerSlot.values values |> ignore
-            JsHeap.arraySet controller ControllerSlot.remaining (JsHeap.int remaining) |> ignore
-            JsHeap.arraySet controller ControllerSlot.settled (JsHeap.bool false) |> ignore
-            controller
-
-        and controllerDone (controller: JsHeap.Value) =
-            JsHeap.arrayGetIndex controller ControllerSlot.settled = JsHeap.bool true
-
-        and markControllerDone (controller: JsHeap.Value) =
-            JsHeap.arraySet controller ControllerSlot.settled (JsHeap.bool true) |> ignore
-
-        and controllerResult (controller: JsHeap.Value) =
-            JsHeap.arrayGetIndex controller ControllerSlot.result
-
-        and controllerValues (controller: JsHeap.Value) =
-            JsHeap.arrayGetIndex controller ControllerSlot.values
-
-        and controllerRemaining (controller: JsHeap.Value) =
-            JsHeap.intValue (JsHeap.arrayGetIndex controller ControllerSlot.remaining)
-
-        and decrementRemaining (controller: JsHeap.Value) =
-            let next = controllerRemaining controller - 1L
-            JsHeap.arraySet controller ControllerSlot.remaining (JsHeap.int next) |> ignore
-            next
-
-        and resolveControllerIfDone (controller: JsHeap.Value) =
-            if not (controllerDone controller) && controllerRemaining controller <= 0L then
-                markControllerDone controller
-                resolvePromise (controllerResult controller) (controllerValues controller) |> ignore
-            JsHeap.undefined()
-
-        and rejectController (controller: JsHeap.Value) (reason: JsHeap.Value) =
-            if not (controllerDone controller) then
-                markControllerDone controller
-                rejectPromise (controllerResult controller) reason |> ignore
-            JsHeap.undefined()
-
         and makeSettledResult (status: JsHeap.Value) (valueName: JsHeap.Name) (value: JsHeap.Value) =
             JsObjectDef.defineDefault<PromiseSettledResultBrand> [
                 JsObjectDef.data (JsHeap.nameLiteral "status") status
@@ -563,10 +531,11 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             ]
             |> JsObjectDef.value
 
-        and makeAnyError () =
+        and makeAnyError (errors: JsHeap.Value) =
             JsObjectDef.defineDefault<PromiseSettledResultBrand> [
                 JsObjectDef.data (JsHeap.nameLiteral "name") (JsHeap.stringLiteral "AggregateError")
                 JsObjectDef.data (JsHeap.nameLiteral "message") (JsHeap.stringLiteral "All promises were rejected")
+                JsObjectDef.data (JsHeap.nameLiteral "errors") errors
             ]
             |> JsObjectDef.value
 
@@ -614,6 +583,16 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.arraySet record 2L (JsHeap.bool sync) |> ignore
                 record
 
+        /// IteratorClose on a throw completion: the original reason wins even if
+        /// getting or calling return throws.
+        and closeAfterThrow (iterator: JsHeap.Value) =
+            let returnIterator (_this: JsHeap.Value) =
+                let fn = iteratorMethod (JsHeap.getInvokingAccessors iterator (JsHeap.nameLiteral "return"))
+                if not (isUndefinedOrNull fn) then JsHeap.call0 fn iterator |> ignore
+                JsHeap.undefined()
+            JsHeap.call0Protected (JsHeap.functionValue returnIterator (JsHeap.nameLiteral "iteratorClose")) (JsHeap.undefined()) |> ignore
+            if JsHeap.hasException() then JsHeap.takeException() |> ignore
+
         and asyncFromSyncResult (iterator: JsHeap.Value) (result: JsHeap.Value) (closing: bool) =
             let result = forAwaitResult (JsHeap.undefined()) result
             let doneValue = JsHeap.bool (iteratorDone result)
@@ -622,12 +601,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             let complete (_this: JsHeap.Value) (value: JsHeap.Value) =
                 iteratorResult value doneValue
             let close (_this: JsHeap.Value) (reason: JsHeap.Value) =
-                let returnIterator (_this: JsHeap.Value) =
-                    let fn = iteratorMethod (JsHeap.getInvokingAccessors iterator (JsHeap.nameLiteral "return"))
-                    if not (isUndefinedOrNull fn) then JsHeap.call0 fn iterator |> ignore
-                    JsHeap.undefined()
-                JsHeap.call0Protected (JsHeap.functionValue returnIterator (JsHeap.nameLiteral "asyncIteratorClose")) (JsHeap.undefined()) |> ignore
-                if JsHeap.hasException() then JsHeap.takeException() |> ignore
+                closeAfterThrow iterator
                 JsHeap.throwValue reason
             let onRejected =
                 if not closing && doneValue = JsHeap.bool false then
@@ -923,34 +897,39 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         and promiseCatch (thisArg: JsHeap.Value) (onRejected: JsHeap.Value) =
             promiseThen thisArg (JsHeap.undefined()) onRejected
 
-        and resolveFinallyResult (constructor: JsHeap.Value) (value: JsHeap.Value) =
+        and constructCapability (constructor: JsHeap.Value) (slots: JsHeap.Value) =
+            JsHeap.arraySet slots ControllerSlot.resolve (JsHeap.undefined()) |> ignore
+            JsHeap.arraySet slots ControllerSlot.reject (JsHeap.undefined()) |> ignore
+            let executor (_thisArg: JsHeap.Value) (resolve: JsHeap.Value) (reject: JsHeap.Value) =
+                if JsHeap.arrayGetIndex slots ControllerSlot.resolve <> JsHeap.undefined()
+                   || JsHeap.arrayGetIndex slots ControllerSlot.reject <> JsHeap.undefined() then
+                    typeError (JsHeap.stringLiteral "Promise executor was called more than once")
+                else
+                    JsHeap.arraySet slots ControllerSlot.resolve resolve |> ignore
+                    JsHeap.arraySet slots ControllerSlot.reject reject |> ignore
+                    JsHeap.undefined()
+            let args = JsHeap.newArray 0L
+            JsHeap.arrayPush args (JsHeap.functionValue executor (JsHeap.nameLiteral "Promise.capabilityExecutor")) |> ignore
+            let promise = JsHeap.call2 reflectConstruct (JsHeap.undefined()) constructor args
+            if isFunction (JsHeap.arrayGetIndex slots ControllerSlot.resolve)
+               && isFunction (JsHeap.arrayGetIndex slots ControllerSlot.reject) then promise
+            else typeError (JsHeap.stringLiteral "Promise constructor did not supply resolving functions")
+
+        and resolveWithConstructor (constructor: JsHeap.Value) (value: JsHeap.Value) =
             if constructor = JsHeap.runtimeContextGet Layout.ContextSlot.promiseConstructor then
                 promiseResolveIntrinsic value
             elif isPromise value && JsHeap.getInvokingAccessors value (JsHeap.nameLiteral "constructor") = constructor then
                 value
             else
-                let mutable resolve = JsHeap.undefined()
-                let mutable reject = JsHeap.undefined()
-                let executor (_thisArg: JsHeap.Value) (resolveArg: JsHeap.Value) (rejectArg: JsHeap.Value) =
-                    if resolve <> JsHeap.undefined() || reject <> JsHeap.undefined() then
-                        typeError (JsHeap.stringLiteral "Promise executor was called more than once")
-                    else
-                        resolve <- resolveArg
-                        reject <- rejectArg
-                        JsHeap.undefined()
-                let args = JsHeap.newArray 0L
-                JsHeap.arrayPush args (JsHeap.functionValue executor (JsHeap.nameLiteral "Promise.finallyExecutor")) |> ignore
-                let promise = JsHeap.call2 reflectConstruct (JsHeap.undefined()) constructor args
-                if isFunction resolve && isFunction reject then
-                    JsHeap.call1 resolve (JsHeap.undefined()) value |> ignore
-                    promise
-                else
-                    typeError (JsHeap.stringLiteral "Promise constructor did not supply resolving functions")
+                let slots = JsHeap.newArray 2L
+                let promise = constructCapability constructor slots
+                JsHeap.call1 (JsHeap.arrayGetIndex slots ControllerSlot.resolve) (JsHeap.undefined()) value |> ignore
+                promise
 
         and finallyContinuation (constructor: JsHeap.Value) (onFinally: JsHeap.Value) (value: JsHeap.Value) (rejected: JsHeap.Value) =
             // The cleanup can replace either outcome by throwing or rejecting.
             // A successful cleanup forwards the original value/rejection without any arguments to onFinally.
-            let cleanup = resolveFinallyResult constructor (JsHeap.call0 onFinally (JsHeap.undefined()))
+            let cleanup = resolveWithConstructor constructor (JsHeap.call0 onFinally (JsHeap.undefined()))
             let restore (_thisArg: JsHeap.Value) =
                 if rejected = JsHeap.bool true then JsHeap.throwValue value else value
             JsHeap.call1 (getThen cleanup) cleanup (JsHeap.functionValue restore (JsHeap.nameLiteral "Promise.finallyRestore"))
@@ -1012,16 +991,11 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             ]
             |> JsObjectDef.value
 
-        and promiseResolve (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            if isPromise value then
-                value
-            elif isObjectLike value then
-                // A thenable is adopted (its `then` is called from a job).
-                let promise = makePromise 0L (JsHeap.undefined())
-                resolvePromiseSpec promise value |> ignore
-                promise
-            else
+        and promiseResolve (constructor: JsHeap.Value) (value: JsHeap.Value) =
+            if not (isObjectLike constructor) then typeError (JsHeap.stringLiteral "Promise.resolve requires an object")
+            elif not (isObjectLike value) && constructor = JsHeap.runtimeContextGet Layout.ContextSlot.promiseConstructor then
                 makePromise 1L value
+            else resolveWithConstructor constructor value
 
         and promiseReject (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
             let promise = makePromise 0L (JsHeap.undefined())
@@ -1101,169 +1075,137 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             // the arguments shift left by one, so the member subscription never fires and
             // the combinator never settles. Going through `then` (the same path user
             // `p.then(f)` uses) avoids that and is what the spec prescribes for thenables.
-            let thenFn = JsHeap.get target (JsHeap.nameLiteral "then")
-            JsHeap.call2 thenFn target onFulfilled onRejected
+            JsHeap.call2 (getThen target) target onFulfilled onRejected
 
-        /// The combinators take any iterable (a Set, a generator, ...): Array.from lists it.
-        and iterableToList (iterable: JsHeap.Value) =
-            if JsHeap.kind iterable = JsHeap.ValueKind.array then
-                iterable
-            else
-                let arrayCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Array")
-                JsHeap.call1 (JsHeap.get arrayCtor (JsHeap.nameLiteral "from")) arrayCtor iterable
-
-        and promiseAll (_thisArg: JsHeap.Value) (iterable: JsHeap.Value) =
-            let values = iterableToList iterable
-            let len = JsHeap.arrayLength values
-            let result = makePromise 0L (JsHeap.undefined())
-            let out = JsHeap.newArray len
-            let controller = makeController result out len
-            if len <= 0L then
-                resolveControllerIfDone controller |> ignore
-            else
-                let mutable i = 0L
-                while i < len do
-                    // The closures below capture the element index. A captured variable
-                    // lives in a closure environment slot, which the collector traces, so
-                    // it must hold a JS value: a raw int64 such as 32 is indistinguishable
-                    // from a compressed heap reference and was rewritten to the address the
-                    // object at heap offset 32 moved to (the element then landed at index
-                    // 2320). Capture the tagged number; untag where it is used.
-                    let indexValue = JsHeap.int i
-                    let item = JsHeap.arrayGetIndex values i
-                    if isPromise item then
-                        let onFulfilled (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
-                            if not (controllerDone controller) then
-                                JsHeap.arraySet (controllerValues controller) (JsHeap.intValue indexValue) value |> ignore
-                                decrementRemaining controller |> ignore
-                                resolveControllerIfDone controller |> ignore
-                            JsHeap.undefined()
-                        let onRejected (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
-                            rejectController controller reason
-                        subscribeMemberThen
-                            item
-                            (JsHeap.functionValue onFulfilled (JsHeap.nameLiteral "Promise.all.fulfill"))
-                            (JsHeap.functionValue onRejected (JsHeap.nameLiteral "Promise.all.reject"))
-                        |> ignore
-                    else
-                        JsHeap.arraySet out i item |> ignore
-                        decrementRemaining controller |> ignore
-                    i <- i + 1L
-                resolveControllerIfDone controller |> ignore
-            result
-
-        and promiseRace (_thisArg: JsHeap.Value) (iterable: JsHeap.Value) =
-            let values = iterableToList iterable
-            let len = JsHeap.arrayLength values
-            let result = makePromise 0L (JsHeap.undefined())
-            let controller = makeController result (JsHeap.undefined()) 1L
-            let mutable i = 0L
-            while i < len do
-                let item = JsHeap.arrayGetIndex values i
-                if isPromise item then
-                    let onFulfilled (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
-                        if not (controllerDone controller) then
-                            markControllerDone controller
-                            resolvePromise (controllerResult controller) value |> ignore
-                        JsHeap.undefined()
-                    let onRejected (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
-                        rejectController controller reason
-                    subscribeMemberThen
-                        item
-                        (JsHeap.functionValue onFulfilled (JsHeap.nameLiteral "Promise.race.fulfill"))
-                        (JsHeap.functionValue onRejected (JsHeap.nameLiteral "Promise.race.reject"))
-                    |> ignore
+        /// The initial count includes the iterator itself: synchronous callbacks
+        /// from a custom resolve must not finish the list before iteration ends.
+        and completeMember (controller: JsHeap.Value) =
+            let remaining = JsHeap.intValue (JsHeap.arrayGetIndex controller ControllerSlot.remaining) - 1L
+            JsHeap.arraySet controller ControllerSlot.remaining (JsHeap.int remaining) |> ignore
+            if remaining = 0L then
+                let values = JsHeap.arrayGetIndex controller ControllerSlot.values
+                if JsHeap.arrayGetIndex controller ControllerSlot.kind = JsHeap.int Combinator.any then
+                    JsHeap.call1 (JsHeap.arrayGetIndex controller ControllerSlot.reject) (JsHeap.undefined()) (makeAnyError values) |> ignore
                 else
-                    if not (controllerDone controller) then
-                        markControllerDone controller
-                        resolvePromise result item |> ignore
-                i <- i + 1L
+                    JsHeap.call1 (JsHeap.arrayGetIndex controller ControllerSlot.resolve) (JsHeap.undefined()) values |> ignore
+            JsHeap.undefined()
+
+        and recordMember (controller: JsHeap.Value) (index: JsHeap.Value) (value: JsHeap.Value) (fulfilled: bool) =
+            let item =
+                if JsHeap.arrayGetIndex controller ControllerSlot.kind <> JsHeap.int Combinator.allSettled then value
+                elif fulfilled then makeSettledResult (JsHeap.stringLiteral "fulfilled") (JsHeap.nameLiteral "value") value
+                else makeSettledResult (JsHeap.stringLiteral "rejected") (JsHeap.nameLiteral "reason") value
+            JsHeap.arraySet (JsHeap.arrayGetIndex controller ControllerSlot.values) (JsHeap.intValue index) item |> ignore
+            completeMember controller
+
+        and subscribeMember (controller: JsHeap.Value) (target: JsHeap.Value) =
+            let resolve = JsHeap.arrayGetIndex controller ControllerSlot.resolve
+            let reject = JsHeap.arrayGetIndex controller ControllerSlot.reject
+            let kind = JsHeap.intValue (JsHeap.arrayGetIndex controller ControllerSlot.kind)
+            if kind = Combinator.race then
+                subscribeMemberThen target resolve reject
+            else
+                let values = JsHeap.arrayGetIndex controller ControllerSlot.values
+                // The tagged index doubles as AlreadyCalled, shared by both
+                // allSettled callbacks. Only tagged values may escape in closures.
+                let mutable index = JsHeap.int (JsHeap.arrayLength values)
+                JsHeap.arrayPush values (JsHeap.undefined()) |> ignore
+                let remaining = JsHeap.intValue (JsHeap.arrayGetIndex controller ControllerSlot.remaining)
+                JsHeap.arraySet controller ControllerSlot.remaining (JsHeap.int (remaining + 1L)) |> ignore
+                let fulfilled (_this: JsHeap.Value) (value: JsHeap.Value) =
+                    if index = JsHeap.undefined() then JsHeap.undefined()
+                    else
+                        let slot = index
+                        index <- JsHeap.undefined()
+                        recordMember controller slot value true
+                let rejected (_this: JsHeap.Value) (reason: JsHeap.Value) =
+                    if index = JsHeap.undefined() then JsHeap.undefined()
+                    else
+                        let slot = index
+                        index <- JsHeap.undefined()
+                        recordMember controller slot reason false
+                let onFulfilled =
+                    if kind = Combinator.any then resolve
+                    else JsHeap.functionValue fulfilled (JsHeap.nameLiteral "Promise.fulfillElement")
+                let onRejected =
+                    if kind = Combinator.all then reject
+                    else JsHeap.functionValue rejected (JsHeap.nameLiteral "Promise.rejectElement")
+                subscribeMemberThen target onFulfilled onRejected
+
+        and performCombinator (constructor: JsHeap.Value) (controller: JsHeap.Value) (iterable: JsHeap.Value) =
+            let resolve = JsHeap.getInvokingAccessors constructor (JsHeap.nameLiteral "resolve")
+            if not (isFunction resolve) then typeError (JsHeap.stringLiteral "Promise resolve is not callable")
+            else
+                let method = JsHeap.getInvokingAccessors iterable (JsHeap.nameLiteral "@@1")
+                if not (isFunction method) then typeError (JsHeap.stringLiteral "Object is not iterable")
+                else
+                    let iterator = forAwaitResult (JsHeap.undefined()) (JsHeap.call0 method iterable)
+                    let next = JsHeap.getInvokingAccessors iterator (JsHeap.nameLiteral "next")
+                    let mutable running = true
+                    while running do
+                        let step = forAwaitResult (JsHeap.undefined()) (JsHeap.call0 next iterator)
+                        if iteratorDone step then
+                            running <- false
+                        else
+                            let item = JsHeap.getInvokingAccessors step (JsHeap.nameLiteral "value")
+                            // IteratorStepValue failures do not close the iterator.
+                            // Only a failure processing a yielded value does.
+                            JsHeap.arraySet controller ControllerSlot.activeIterator iterator |> ignore
+                            let target = JsHeap.call1 resolve constructor item
+                            subscribeMember controller target |> ignore
+                            JsHeap.arraySet controller ControllerSlot.activeIterator (JsHeap.undefined()) |> ignore
+                    if JsHeap.arrayGetIndex controller ControllerSlot.kind <> JsHeap.int Combinator.race then
+                        completeMember controller |> ignore
+                    JsHeap.undefined()
+
+        and promiseCombinator (constructor: JsHeap.Value) (iterable: JsHeap.Value) (kind: int64) =
+            let controller = JsHeap.newArray ControllerSlot.count
+            let result =
+                if constructor = JsHeap.runtimeContextGet Layout.ContextSlot.promiseConstructor then
+                    let promise = makePromise 0L (JsHeap.undefined())
+                    // Lock on the first call even if adopting a still-pending thenable.
+                    let mutable called = JsHeap.bool false
+                    let resolve (_this: JsHeap.Value) (value: JsHeap.Value) =
+                        if called = JsHeap.bool false then
+                            called <- JsHeap.bool true
+                            resolvePromise promise value |> ignore
+                        JsHeap.undefined()
+                    let reject (_this: JsHeap.Value) (reason: JsHeap.Value) =
+                        if called = JsHeap.bool false then
+                            called <- JsHeap.bool true
+                            rejectPromise promise reason |> ignore
+                        JsHeap.undefined()
+                    JsHeap.arraySet controller ControllerSlot.resolve (JsHeap.functionValue resolve (JsHeap.nameLiteral "Promise.combinatorResolve")) |> ignore
+                    JsHeap.arraySet controller ControllerSlot.reject (JsHeap.functionValue reject (JsHeap.nameLiteral "Promise.combinatorReject")) |> ignore
+                    promise
+                else constructCapability constructor controller
+            JsHeap.arraySet controller ControllerSlot.kind (JsHeap.int kind) |> ignore
+            JsHeap.arraySet controller ControllerSlot.activeIterator (JsHeap.undefined()) |> ignore
+            if kind <> Combinator.race then
+                JsHeap.arraySet controller ControllerSlot.values (JsHeap.newArray 0L) |> ignore
+                JsHeap.arraySet controller ControllerSlot.remaining (JsHeap.int 1L) |> ignore
+            JsHeap.call2Protected (JsHeap.functionValue performCombinator (JsHeap.nameLiteral "Promise.performCombinator"))
+                constructor controller iterable |> ignore
+            if JsHeap.hasException() then
+                let reason = JsHeap.takeException()
+                let iterator = JsHeap.arrayGetIndex controller ControllerSlot.activeIterator
+                if usable iterator then
+                    JsHeap.arraySet controller ControllerSlot.activeIterator (JsHeap.undefined()) |> ignore
+                    closeAfterThrow iterator
+                JsHeap.call1 (JsHeap.arrayGetIndex controller ControllerSlot.reject) (JsHeap.undefined()) reason |> ignore
             result
 
-        and promiseAllSettled (_thisArg: JsHeap.Value) (iterable: JsHeap.Value) =
-            let values = iterableToList iterable
-            let len = JsHeap.arrayLength values
-            let result = makePromise 0L (JsHeap.undefined())
-            let out = JsHeap.newArray len
-            let controller = makeController result out len
-            if len <= 0L then
-                resolveControllerIfDone controller |> ignore
-            else
-                let mutable i = 0L
-                while i < len do
-                    // The closures below capture the element index. A captured variable
-                    // lives in a closure environment slot, which the collector traces, so
-                    // it must hold a JS value: a raw int64 such as 32 is indistinguishable
-                    // from a compressed heap reference and was rewritten to the address the
-                    // object at heap offset 32 moved to (the element then landed at index
-                    // 2320). Capture the tagged number; untag where it is used.
-                    let indexValue = JsHeap.int i
-                    let item = JsHeap.arrayGetIndex values i
-                    if isPromise item then
-                        let onFulfilled (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
-                            if not (controllerDone controller) then
-                                let settled =
-                                    makeSettledResult (JsHeap.stringLiteral "fulfilled") (JsHeap.nameLiteral "value") value
-                                JsHeap.arraySet (controllerValues controller) (JsHeap.intValue indexValue) settled |> ignore
-                                decrementRemaining controller |> ignore
-                                resolveControllerIfDone controller |> ignore
-                            JsHeap.undefined()
-                        let onRejected (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
-                            if not (controllerDone controller) then
-                                let settled =
-                                    makeSettledResult (JsHeap.stringLiteral "rejected") (JsHeap.nameLiteral "reason") reason
-                                JsHeap.arraySet (controllerValues controller) (JsHeap.intValue indexValue) settled |> ignore
-                                decrementRemaining controller |> ignore
-                                resolveControllerIfDone controller |> ignore
-                            JsHeap.undefined()
-                        subscribeMemberThen
-                            item
-                            (JsHeap.functionValue onFulfilled (JsHeap.nameLiteral "Promise.allSettled.fulfill"))
-                            (JsHeap.functionValue onRejected (JsHeap.nameLiteral "Promise.allSettled.reject"))
-                        |> ignore
-                    else
-                        if not (controllerDone controller) then
-                            let settled =
-                                makeSettledResult (JsHeap.stringLiteral "fulfilled") (JsHeap.nameLiteral "value") item
-                            JsHeap.arraySet (controllerValues controller) (JsHeap.intValue indexValue) settled |> ignore
-                            decrementRemaining controller |> ignore
-                            resolveControllerIfDone controller |> ignore
-                    i <- i + 1L
-            result
+        and promiseAll (constructor: JsHeap.Value) (iterable: JsHeap.Value) =
+            promiseCombinator constructor iterable Combinator.all
 
-        and promiseAny (_thisArg: JsHeap.Value) (iterable: JsHeap.Value) =
-            let values = iterableToList iterable
-            let len = JsHeap.arrayLength values
-            let result = makePromise 0L (JsHeap.undefined())
-            let controller = makeController result (JsHeap.undefined()) len
-            if len <= 0L then
-                rejectController controller (makeAnyError()) |> ignore
-            else
-                let mutable i = 0L
-                while i < len do
-                    let item = JsHeap.arrayGetIndex values i
-                    if isPromise item then
-                        let onFulfilled (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
-                            if not (controllerDone controller) then
-                                markControllerDone controller
-                                resolvePromise (controllerResult controller) value |> ignore
-                            JsHeap.undefined()
-                        let onRejected (_thisArg: JsHeap.Value) (_reason: JsHeap.Value) =
-                            if not (controllerDone controller) then
-                                if decrementRemaining controller <= 0L then
-                                    rejectController controller (makeAnyError()) |> ignore
-                            JsHeap.undefined()
-                        subscribeMemberThen
-                            item
-                            (JsHeap.functionValue onFulfilled (JsHeap.nameLiteral "Promise.any.fulfill"))
-                            (JsHeap.functionValue onRejected (JsHeap.nameLiteral "Promise.any.reject"))
-                        |> ignore
-                    else
-                        if not (controllerDone controller) then
-                            markControllerDone controller
-                            resolvePromise result item |> ignore
-                    i <- i + 1L
-            result
+        and promiseRace (constructor: JsHeap.Value) (iterable: JsHeap.Value) =
+            promiseCombinator constructor iterable Combinator.race
+
+        and promiseAllSettled (constructor: JsHeap.Value) (iterable: JsHeap.Value) =
+            promiseCombinator constructor iterable Combinator.allSettled
+
+        and promiseAny (constructor: JsHeap.Value) (iterable: JsHeap.Value) =
+            promiseCombinator constructor iterable Combinator.any
 
         let objectCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Object")
         let objectProtoCandidate = JsHeap.get objectCtor (JsHeap.nameLiteral "prototype")

@@ -1124,6 +1124,9 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installPromiseRuntimeGlobals jit
     installMessageRuntimeGlobals jit
     installSpecGapsRuntime jit
+    // Symbol.match, replace, search, split and species now exist.
+    let protocols = compileObjectDefThunk jit "quotelang-regexp-protocols" Js.QuoteLang.StringRuntime.regExpMethodsQuotation
+    runObjectDefThunk "quotelang-regexp-protocols" protocols [||] |> ignore
     let sabSpeciesQuotation =
         <@
             let rec speciesGetter (thisArg: Js.QuoteLang.JsHeap.Value) = thisArg

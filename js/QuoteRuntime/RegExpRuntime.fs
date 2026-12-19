@@ -33,11 +33,8 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
                     let mantissaMask = 4503599627370495L
                     let isNaN = (bits &&& expMask) = expMask && (bits &&& mantissaMask) <> 0L
                     bits <> 0L && bits <> negativeZeroBits && not isNaN
-                else
-                    true
-
-        and globalFn (name: JsHeap.Name) =
-            JsHeap.get (JsHeap.globalThis()) name
+                elif kind = JsHeap.ValueKind.bigint then JsHeap.bi_float_bits value <> 0L
+                else true
 
         and isUndefined (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.undefined
@@ -111,8 +108,26 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
                     text <- JsHeap.concat text (JsHeap.stringLiteral "y")
                 text
 
+        and requireObject (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            if kind <> JsHeap.ValueKind.object && kind <> JsHeap.ValueKind.array
+               && kind <> JsHeap.ValueKind.function_ && not (isRegex value) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "RegExp method called on non-object")) |> ignore
+
+        // The public getter observes each property independently, in flag order.
+        // Cloning a RegExp in the constructor instead reads [[OriginalFlags]].
         and regexFlagsText (thisArg: JsHeap.Value) =
-            regexFlagsTextFromBits (regexFlagsValue thisArg)
+            requireObject thisArg
+            let mutable bits = 0L
+            if truthy (JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "hasIndices")) then bits <- bits ||| 128L
+            if truthy (JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "global")) then bits <- bits ||| 1L
+            if truthy (JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "ignoreCase")) then bits <- bits ||| 2L
+            if truthy (JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "multiline")) then bits <- bits ||| 4L
+            if truthy (JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "dotAll")) then bits <- bits ||| 8L
+            if truthy (JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "unicode")) then bits <- bits ||| 32L
+            if truthy (JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "unicodeSets")) then bits <- bits ||| 64L
+            if truthy (JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "sticky")) then bits <- bits ||| 16L
+            regexFlagsTextFromBits (JsHeap.int bits)
 
         and regexCompile (source: JsHeap.Value) (flags: JsHeap.Value) =
             let compiled = JsHeap.regexCompile source flags
@@ -137,34 +152,28 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
                 if flagsProvided then
                     JsHeap.toString flagsArg
                 elif patternIsRegex then
-                    regexFlagsText pattern
+                    regexFlagsTextFromBits (regexFlagsValue pattern)
                 else
                     JsHeap.stringLiteral ""
             regexCompile source flags
 
         and regexToString (thisArg: JsHeap.Value) =
-            JsHeap.concat
-                (JsHeap.concat
-                    (JsHeap.concat (JsHeap.stringLiteral "/") (regexSource thisArg))
-                    (JsHeap.stringLiteral "/"))
-                (regexFlagsText thisArg)
+            requireObject thisArg
+            let source = JsHeap.toString (JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "source"))
+            let flags = JsHeap.toString (JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "flags"))
+            let slash = JsHeap.stringLiteral "/"
+            JsHeap.concat (JsHeap.concat slash source) (JsHeap.concat slash flags)
 
         and regexIsStateful (regex: JsHeap.Value) =
             JsHeap.intValue (regexFlagsValue regex) &&& 17L <> 0L
 
-        /// Both global and sticky regexps write lastIndex on every exec / test.
-        and requireWritableLastIndex (thisArg: JsHeap.Value) =
-            if regexIsStateful thisArg && JsHeap.obj_integrity_level thisArg >= 3L then
-                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot assign to read only property 'lastIndex' of object")) |> ignore
-
-        and regexTest (thisArg: JsHeap.Value) (input: JsHeap.Value) =
-            requireWritableLastIndex thisArg
-            JsHeap.regexTest thisArg (JsHeap.toString input)
-
         and regexExec (thisArg: JsHeap.Value) (input: JsHeap.Value) =
-            requireWritableLastIndex thisArg
+            if not (isRegex thisArg) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "RegExp.prototype.exec called on incompatible receiver")) |> ignore
             let str = JsHeap.toString input
             let stateful = regexIsStateful thisArg
+            if stateful && JsHeap.obj_integrity_level thisArg >= 3L then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot assign to read only property 'lastIndex' of object")) |> ignore
             let start = if stateful then JsHeap.regexGetLastIndex thisArg else JsHeap.int 0L
             let result = (%JsHeap.regexExecResultQuotation) thisArg str start
             if result = JsHeap.null_() && stateful then
@@ -364,10 +373,6 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "toString")
                 (JsHeap.nameLiteral "RegExp.prototype.toString")
                 regexToString
-            |> JsObjectDef.defineNamedMethod
-                (JsHeap.nameLiteral "test")
-                (JsHeap.nameLiteral "RegExp.prototype.test")
-                regexTest
             |> JsObjectDef.defineNamedMethod
                 (JsHeap.nameLiteral "exec")
                 (JsHeap.nameLiteral "RegExp.prototype.exec")

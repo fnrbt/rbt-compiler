@@ -1293,17 +1293,13 @@ let private emitRspCheckSave (buf: B4Asm) =
 /// eval-stack contexts, so both rely on it. ud2 on violation.
 let private emitValueStackAtBaseCheck (buf: B4Asm) =
     if stackCheckEnabledLazy.Value then
-        buf.Load(Reg.R11, Reg.FP, valueStackBaseDisp)
-        buf.TrapUnless(C.cmpR Eq evalSp Reg.R11)
+        buf.TrapUnless(CCmpMem(Eq, W64, evalSp, Mem.at Reg.FP valueStackBaseDisp))
 
 let private emitValueStackDepthCheckCountedSlots (buf: B4Asm) fixedSlots countReg =
     if stackCheckEnabledLazy.Value then
+        // Inside a framed word, Load follows [FP] to the JS frame.
         buf.Load(Reg.R11, Reg.FP, valueStackBaseDisp)
-        buf.Mov(Reg.R9, countReg)
-        if fixedSlots <> 0 then
-            buf.Add(Reg.R9, fixedSlots)
-        buf.Shl(Reg.R9, 3)
-        buf.AddR(Reg.R11, Reg.R9)
+        buf.LeaX(Reg.R11, Reg.R11, countReg, 8, fixedSlots * 8)
         buf.TrapUnless(C.cmpR GeU evalSp Reg.R11)
 
 let private emitThreadedCallUnchecked (emitter: ThreadedEmitter) (target: int64) =
@@ -1312,16 +1308,15 @@ let private emitThreadedCallUnchecked (emitter: ThreadedEmitter) (target: int64)
     // perf-mapped trap instead of a delayed stack-collision crash.
     if stackCheckEnabledLazy.Value then
         let b = emitter.Buffer
-        // R15 is a word-local temporary (words save it); body code never holds a value in it.
-        b.Load(Reg.R11, Reg.FP, rspCheckDisp)
-        b.Mov(Reg.R15, Reg.SP)
-        b.TrapUnless(C.cmpR Eq Reg.R15 Reg.R11)
+        // Only R11 is scratch here. In particular, environment stores keep
+        // their value in R15 across the word that normalizes the environment.
+        b.Mov(Reg.R11, Reg.SP)
+        b.TrapUnless(CCmpMem(Eq, W64, Reg.R11, Mem.at Reg.FP rspCheckDisp))
         // Value-stack underflow check: R13 must never sink below the value
         // stack base (body SP). Underflow means a word popped operands that
         // were never pushed on this control path - the next word's result
         // store would land in the frame's fixed slots.
-        b.Load(Reg.R11, Reg.FP, valueStackBaseDisp)
-        b.TrapUnless(C.cmpR GeU evalSp Reg.R11)
+        b.TrapUnless(CCmpMem(GeU, W64, evalSp, Mem.at Reg.FP valueStackBaseDisp))
     emitter.Buffer.CallAbs target
     emitter.WordCount <- emitter.WordCount + 1
 
@@ -5080,6 +5075,21 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
 
     writePerfMappedBuffer jit "b4_compileNamedWriteICWord" buf
 
+// RequireObjectCoercible failed on a computed reference. R7 still holds the
+// receiver; no property key conversion (and, for a call, no arguments) ran.
+let private emitComputedReceiverTypeError (buf: B4Asm) =
+    buf.Zero(Reg.R1)
+    buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagPropHashAddr))
+    buf.Store(Reg.R2, 0, Reg.R1)
+    buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr))
+    buf.Store(Reg.R2, 0, Reg.R1)
+    buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagReasonAddr))
+    buf.MovImm(Reg.R1, int64 (6UL))
+    buf.Store(Reg.R2, 0, Reg.R1)
+    buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagAuxAddr))
+    buf.Store(Reg.R2, 0, Reg.R7)
+    emitCallWithStackArgs buf [ Reg.R7 ] (fun () -> buf.MovAddr(Reg.R0, Js.IR.LowCodeGen.getTypeErrorThrow()); buf.CallReg(Reg.R0))
+
 let private compilePropertyDeleteKeyWord (jit: JitCompiler) =
     let buf = B4Asm.Word(true)
     buf.Sub(evalSp, 16)
@@ -5100,17 +5110,7 @@ let private compilePropertyDeleteKeyWord (jit: JitCompiler) =
     let throwPos = buf.Position
     buf.PatchTo(jeUndefinedReceiverPatch, throwPos)
     buf.PatchTo(jeNullReceiverPatch, throwPos)
-    buf.Zero(Reg.R1)
-    buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagPropHashAddr))
-    buf.Store(Reg.R2, 0, Reg.R1)
-    buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr))
-    buf.Store(Reg.R2, 0, Reg.R1)
-    buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagReasonAddr))
-    buf.MovImm(Reg.R1, int64 (6UL))
-    buf.Store(Reg.R2, 0, Reg.R1)
-    buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagAuxAddr))
-    buf.Store(Reg.R2, 0, Reg.R7)
-    emitCallWithStackArgs buf [ Reg.R7 ] (fun () -> buf.MovAddr(Reg.R0, Js.IR.LowCodeGen.getTypeErrorThrow()); buf.CallReg(Reg.R0))
+    emitComputedReceiverTypeError buf
     buf.MovImm(Reg.R0, int64 ((uint64 Js.Value.Tagged.jsUndefined)))
     buf.Store(evalSp, 0, Reg.R0)
     buf.Add(evalSp, 8)
@@ -5600,17 +5600,7 @@ let private compilePropertyReadWordCore (jit: JitCompiler) (depth: int) =
     let throwPos = buf.Position
     buf.PatchTo(jeUndefinedReceiverPatch, throwPos)
     buf.PatchTo(jeNullReceiverPatch, throwPos)
-    buf.Zero(Reg.R1)
-    buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagPropHashAddr))
-    buf.Store(Reg.R2, 0, Reg.R1)
-    buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr))
-    buf.Store(Reg.R2, 0, Reg.R1)
-    buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagReasonAddr))
-    buf.MovImm(Reg.R1, int64 (6UL))
-    buf.Store(Reg.R2, 0, Reg.R1)
-    buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagAuxAddr))
-    buf.Store(Reg.R2, 0, Reg.R7)
-    emitCallWithStackArgs buf [ Reg.R7 ] (fun () -> buf.MovAddr(Reg.R0, Js.IR.LowCodeGen.getTypeErrorThrow()); buf.CallReg(Reg.R0))
+    emitComputedReceiverTypeError buf
     buf.MovImm(Reg.R0, int64 ((uint64 Js.Value.Tagged.jsUndefined)))
     if depth = 0 then
         buf.Store(evalSp, 0, Reg.R0)
@@ -5632,6 +5622,9 @@ let private compileMethodValueReadWord (jit: JitCompiler) =
 
     buf.Load(Reg.R7, evalSp, -16)
     buf.Load(Reg.R6, evalSp, -8)
+
+    let undefinedReceiver = buf.Branch(C.cmpI Eq Reg.R7 (int32 Js.Value.Tagged.jsUndefined))
+    let nullReceiver = buf.Branch(C.cmpI Eq Reg.R7 (int32 Js.Value.Tagged.jsNull))
 
     let genericMethodGetPatches = System.Collections.Generic.List<Site>()
     let namedMethodSlowPatches = System.Collections.Generic.List<Site>()
@@ -5726,6 +5719,12 @@ let private compileMethodValueReadWord (jit: JitCompiler) =
     let methodGetDonePos = buf.Position
     buf.PatchTo(computedMethodGetDonePatch, methodGetDonePos)
     buf.PatchTo(namedMethodGetDonePatch, methodGetDonePos)
+    emitResultWithReceiver ()
+
+    buf.PatchHere(undefinedReceiver)
+    buf.PatchHere(nullReceiver)
+    emitComputedReceiverTypeError buf
+    buf.MovImm(Reg.R0, int64 Js.Value.Tagged.jsUndefined)
     emitResultWithReceiver ()
     writePerfMappedBuffer jit "b4_compileMethodValueReadWord" buf
 
@@ -6054,17 +6053,7 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     buf.PatchTo(jeNullReceiverPatch, throwPos)
     if depth > 0 then
         buf.Sub(evalSp, 24)
-    buf.Zero(Reg.R1)
-    buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagPropHashAddr))
-    buf.Store(Reg.R2, 0, Reg.R1)
-    buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr))
-    buf.Store(Reg.R2, 0, Reg.R1)
-    buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagReasonAddr))
-    buf.MovImm(Reg.R1, int64 (6UL))
-    buf.Store(Reg.R2, 0, Reg.R1)
-    buf.MovImm(Reg.R2, int64 (Js.IR.LowCodeGen.typeErrorDiagAuxAddr))
-    buf.Store(Reg.R2, 0, Reg.R7)
-    emitCallWithStackArgs buf [ Reg.R7 ] (fun () -> buf.MovAddr(Reg.R0, Js.IR.LowCodeGen.getTypeErrorThrow()); buf.CallReg(Reg.R0))
+    emitComputedReceiverTypeError buf
     if not voidResult then
         buf.MovImm(Reg.R0, int64 ((uint64 Js.Value.Tagged.jsUndefined)))
         if depth = 0 then
@@ -9399,7 +9388,6 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
         let reason =
             if fn.Kind <> Ordinary then Some "suspendable function"
             elif not (Set.isEmpty emitter.RestFrameReadNames) then Some "rest-frame-read frame"
-            elif emitter.ActiveExceptionHandlers <> 0 || not emitter.FinallyStack.IsEmpty then Some "live handler"
             elif isFastAsync then
                 // Zero-allocation bounded pre-filter: skips oversized, call/alloc-dominated,
                 // or unreachable/unsupported loops before calling canExtractTierLoopTail,
@@ -9408,7 +9396,7 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
                     Some "loop prefilter skipped"
                 else None
             elif not (Js.Compile.JsIRToHL.canExtractTierLoopTail siteId fn.Body) then
-                Some "not a direct function-body loop"
+                Some "no resumable loop continuation"
             else None
         match reason with
         | Some why ->
@@ -9434,7 +9422,7 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
                     let parentEnvsList = emitter.Layout.ParentEnvs
                     let preCheck () =
                         if not (Js.Compile.JsIRToHL.canExtractTierLoopTail siteId fn.Body) then
-                            Error "not a direct function-body loop"
+                            Error "no resumable loop continuation"
                         else
                         match envsForParts needsEnv envSlots constLocals parentEnvsList bindings with
                         | Error why -> Error why
@@ -9521,6 +9509,12 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
                         skipPatches.Add(buf.Branch(C.isZero Reg.R0))
                         buf.PatchHere(alreadyCompiled)
 
+                    // Commit only on the taken transfer. The side entry rebuilds
+                    // every active try/catch/finally around the residual body; a
+                    // throw past it must unwind to the caller, never back into
+                    // these superseded handlers. Skip paths retain the originals.
+                    let baselineDepth = buf.Depth
+                    emitPopActiveExceptionHandlersInline emitter
                     // JS-call entry: receiver, count (including the closure), closure,
                     // then the canonical stack locals (plus live b4Env when NeedsEnv).
                     // No JS heap allocation or safepoint occurs while building this area.
@@ -9552,6 +9546,7 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
                     buf.AdjustSp(area)
                     buf.Mov32(Reg.R0, Reg.R0)
                     emitReturnRaxWithEpilogue emitter
+                    buf.Depth <- baselineDepth
                     buf.PatchAllHere(Seq.toList skipPatches)
     | _ -> ()
 

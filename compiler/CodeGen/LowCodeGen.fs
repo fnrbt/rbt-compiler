@@ -8775,62 +8775,50 @@ let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRoo
         asmBytes (fun a ->
             let slow = a.NewLabel()
             let getter = a.NewLabel()
+            let ownGetter = a.NewLabel()
             let hit = a.NewLabel()
             let fin = a.NewLabel()
             let entryLabels = Array.init 4 (fun _ -> a.NewLabel())
+            let loadSlot () =
+                a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objSlots)
+                a.Emit(Mc.add Reg.R0 heapBaseReg)
+                a.Emit(Masm.load Machine.W32 false Reg.R0 (Mem.idx Reg.R0 Reg.R1 1 IcLayout.slotFromEnd))
             a.Branch(CZero Reg.R0, slow)
             a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), slow)
             a.Emit(Mc.add Reg.R0 heapBaseReg)
             a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
             a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 2L), slow)
+            // R2 holds the receiver shape across the proxy guard and all shape
+            // misses. All four shape words are in the fixed slot, but even a
+            // matching word can be stale: check count before using its payload.
+            a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
             if proxyShapeId <> 0L then
-                a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
                 a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm proxyShapeId), slow)
             a.Emit(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-            a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
-            a.Branch(CZero Reg.R2, slow)
             for entry in 0 .. 3 do
-                let ownLbl = a.NewLabel()
                 let nonOwnLbl = a.NewLabel()
-                let ownAccLbl = a.NewLabel()
                 let inhLbl = a.NewLabel()
-                let inhReloadNext = a.NewLabel()
                 let inhVcLbl = a.NewLabel()
-                let inhAccLbl = a.NewLabel()
                 let nextLbl = if entry < 3 then entryLabels.[entry + 1] else slow
-                let inhNextLbl = if entry < 3 then inhReloadNext else slow
+                let inhNextLbl = if entry < 3 then a.NewLabel() else slow
                 a.Bind entryLabels.[entry]
-                if entry > 0 then
-                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
-                    a.Branch(CCmp(Machine.Le, Machine.W32, Reg.R2, Imm(int64 entry)), slow)
-                a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
                 a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset entry)), nextLbl)
+                a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
+                a.Branch(CCmp(Machine.Le, Machine.W32, Reg.R2, Imm(int64 entry)), slow)
                 a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset entry))
-                a.Branch(CZero Reg.R2, ownLbl)
+                a.Branch(CNotZero Reg.R2, nonOwnLbl)
+                a.Emit(Mc.ld32 Reg.R1 Reg.R1 (IcLayout.entryByteOffset entry))
+                loadSlot ()
+                a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R0, Imm 7L), slow)
+                a.Jump(fin) // own-data guard already left the hit code (0) in R2
                 a.Bind nonOwnLbl
                 a.Branch(CCmp(Machine.Lt, Machine.W32, Reg.R2, Imm 0L), inhLbl)
-                a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm(int64 IcLayout.ownAccessorGuardId)), ownAccLbl)
-                a.Jump(slow)
-                a.Bind ownLbl
+                a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R2, Imm(int64 IcLayout.ownAccessorGuardId)), slow)
                 a.Emit(Mc.ld32 Reg.R1 Reg.R1 (IcLayout.entryByteOffset entry))
-                a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objSlots)
-                a.Emit(Mc.add Reg.R0 heapBaseReg)
-                a.Emit(Mc.add Reg.R0 Reg.R1)
-                a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.slotFromEnd)
-                a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R0, Imm 7L), slow)
-                a.Jump(hit)
-                a.Bind ownAccLbl
-                a.Emit(Mc.ld32 Reg.R1 Reg.R1 (IcLayout.entryByteOffset entry))
-                a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objSlots)
-                a.Emit(Mc.add Reg.R2 heapBaseReg)
-                a.Emit(Mc.add Reg.R2 Reg.R1)
-                a.Emit(Mc.ld32 Reg.R2 Reg.R2 IcLayout.slotFromEnd)
-                a.Branch(CZero Reg.R2, slow)
-                a.Branch(CTest(false, Machine.W64, Reg.R2, Imm 7L), slow)
-                a.Jump(getter)
+                a.Jump(ownGetter)
                 a.Bind inhLbl
                 a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProto32Offset entry))
-                a.Branch(CZero Reg.R2, nextLbl)
+                a.Branch(CZero Reg.R2, inhNextLbl)
                 a.Emit(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objSlots)
                 a.Branch(CZero Reg.R1, inhNextLbl)
                 a.Emit(Mc.add Reg.R1 heapBaseReg)
@@ -8856,22 +8844,23 @@ let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRoo
                 a.Branch(CZero Reg.R0, slow)
                 a.Emit(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
                 a.Emit(Mc.ld32 Reg.R0 Reg.R1 (IcLayout.entryByteOffset entry))
-                a.Branch(CTest(false, Machine.W32, Reg.R2, Imm(int64 IcLayout.inheritedAccessorFlag)), inhAccLbl)
+                a.Branch(CTest(false, Machine.W32, Reg.R2, Imm(int64 IcLayout.inheritedAccessorFlag)), getter)
                 a.Jump(hit)
-                a.Bind inhAccLbl
-                a.Emit(Mc.mov Reg.R2 Reg.R0)
-                a.Branch(CZero Reg.R2, slow)
-                a.Branch(CTest(false, Machine.W64, Reg.R2, Imm 7L), slow)
-                a.Jump(getter)
                 if entry < 3 then
-                    a.Bind inhReloadNext
+                    // A shape match with a different prototype consumed both
+                    // scratch registers. Resume probing with the original shape.
+                    a.Bind inhNextLbl
                     a.Emit(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-                    a.Jump(nextLbl)
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
             a.Bind hit
             a.Emit(Mc.zero Reg.R2)
             a.Jump(fin)
+            a.Bind ownGetter
+            loadSlot ()
             a.Bind getter
-            a.Emit(Mc.mov Reg.R1 Reg.R2)
+            a.Branch(CZero Reg.R0, slow)
+            a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), slow)
+            a.Emit(Mc.mov Reg.R1 Reg.R0)
             a.Emit(movImmBest Reg.R2 2L)
             a.Jump(fin)
             a.Bind slow

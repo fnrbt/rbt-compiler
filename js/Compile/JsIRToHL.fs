@@ -63,6 +63,9 @@ type private LowerCtx = {
     ScopeNames: Set<string>
     WithScopes: Ident list
     Frames: Frame list
+    /// Only an OSR entry can begin partway through enclosing iterations. These
+    /// initializer blocks (by identity) run inside their loop's jump targets.
+    ResumedIterations: Stmt list
     /// Lexical names of the enclosing functions that are held in a heap cell (see
     /// `capturedNames`): the binding is the cell, the value is its element 0.
     CellNames: Set<string>
@@ -97,6 +100,7 @@ let private emptyCtx () = {
     ScopeNames = Set.empty
     WithScopes = []
     Frames = []
+    ResumedIterations = []
     CellNames = Set.empty
     LocalEnvs = Map.empty
     ParentEnvs = Map.empty
@@ -1148,6 +1152,7 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
         ScopeNames = localScope
         // Break/continue targets and completion scopes never cross a function boundary.
         Frames = []
+        ResumedIterations = []
         CellNames = Set.union (Set.difference ctx.CellNames hiddenOuterNames) cellNames
         LocalEnvs = Map.empty
         ParentEnvs = childParentEnvs
@@ -1437,9 +1442,10 @@ and private lowerStmtListWithTopLevelReturn (ctx: LowerCtx) (stmts: Stmt list) =
 and private lowerLoopExpr (ctx: LowerCtx) (labels: string list) kind init cond step body = lower {
     let one = HL.Const((1L <<< 3) ||| 1L)
     let bodyCtx = { ctx with Frames = ContinueFrame labels :: BreakFrame(labels, true) :: ctx.Frames; InLoopBody = true }
-    let iteration () = lower {
-        let! e = lowerStmtListNested bodyCtx body
+    let lowerIteration stmts = lower {
+        let! e = lowerStmtListNested bodyCtx stmts
         return HL.Block(HL.Seq(e,HL.Lit HL.LUndefined)) }
+    let iteration () = lowerIteration body
     let withInit expr =
         match init with Some s -> lowerStmtInto ctx s expr | None -> lower.Return expr
     let branchOnLoopCond thn els = lower {
@@ -1450,10 +1456,21 @@ and private lowerLoopExpr (ctx: LowerCtx) (labels: string list) kind init cond s
         | None -> return HL.IfRawBool(HL.Lit(HL.LInt 1L),thn,els) }
     match kind with
     | IterationKind.While | IterationKind.For ->
-        let! iteration = iteration ()
-        let! update = optLower (lowerExpr ctx) step
-        let! branch = branchOnLoopCond (HL.seqList [iteration; update; HL.Continue 0]) (HL.Break(0,[]))
-        return! withInit (HL.Loop branch)
+        match init with
+        | Some (SBlock tail as block) when List.exists (fun s -> obj.ReferenceEquals(s, block)) ctx.ResumedIterations ->
+            // Finish the interrupted iteration once, then enter the normal header.
+            // Continue leaves the inner block for the update, break skips both the
+            // update and the loop. Count the outer block in later jumps too.
+            let! current = lowerIteration tail
+            let! update = optLower (lowerExpr ctx) step
+            let nextCtx = { ctx with Frames = BreakFrame(labels, true) :: ctx.Frames }
+            let! next = lowerLoopExpr nextCtx labels kind None cond step body
+            return HL.Block(HL.seqList [current; update; next; HL.Lit HL.LUndefined])
+        | _ ->
+            let! iteration = iteration ()
+            let! update = optLower (lowerExpr ctx) step
+            let! branch = branchOnLoopCond (HL.seqList [iteration; update; HL.Continue 0]) (HL.Break(0,[]))
+            return! withInit (HL.Loop branch)
     | IterationKind.DoWhile ->
         let! iteration = iteration ()
         let! update = optLower (lowerExpr ctx) step
@@ -1870,52 +1887,6 @@ let private assignedNames stmts =
         true) |> ignore
     names
 
-let rec private containsLoopSite (site: int) (stmts: Stmt list) : bool =
-    let mutable found = false
-    Walk.run (Walk.body stmts) (fun push node ->
-        if found then false
-        else
-        match node with
-        | Walk.Function _ -> false
-        | Walk.Statement(SLoop(s, _, _, _, _, _)) when s = site ->
-            found <- true
-            false
-        | _ ->
-            Walk.children push node
-            true) |> ignore
-    found
-
-let private hasUnmatchedLabelledJump (stmts: Stmt list) : bool =
-    let rec walk (defined: Set<string>) (xs: Stmt list) : bool =
-        xs |> List.exists (function
-            | SBreak(Some lbl) | SContinue(Some lbl) -> not (Set.contains lbl defined)
-            | SLabel(lbl, body) -> walk (Set.add lbl defined) body
-            | SBlock body -> walk defined body
-            | SIf(_, t, f) -> walk defined t || (match f with Some e -> walk defined e | None -> false)
-            | SLoop(_, _, _, _, _, body) -> walk defined body
-            | STry(body, catchOpt, finallyOpt) ->
-                walk defined body
-                || (match catchOpt with Some c -> walk defined c.Body | None -> false)
-                || (match finallyOpt with Some f -> walk defined f | None -> false)
-            | SSwitch(_, cases) -> cases |> List.exists (fun c -> walk defined c.Body)
-            | SWith(_, body) -> walk defined body
-            | _ -> false)
-    walk Set.empty stmts
-
-let private topLevelHasUnlabelledJump (stmts: Stmt list) : bool =
-    let rec walk (xs: Stmt list) : bool =
-        xs |> List.exists (function
-            | SBreak None | SContinue None -> true
-            | SBlock body | SLabel(_, body) | SWith(_, body) -> walk body
-            | SIf(_, t, f) -> walk t || (match f with Some e -> walk e | None -> false)
-            | STry(body, catchOpt, finallyOpt) ->
-                walk body
-                || (match catchOpt with Some c -> walk c.Body | None -> false)
-                || (match finallyOpt with Some f -> walk f | None -> false)
-            | SLoop _ | SSwitch _ -> false
-            | _ -> false)
-    walk stmts
-
 let private loopInitCapturesLexical (localEnvs: Map<string, int * bool>) (capturedLexicals: Set<string>) (init: Stmt option) =
     match init with
     | None -> false
@@ -1930,44 +1901,67 @@ let private loopInitCapturesLexical (localEnvs: Map<string, int * bool>) (captur
                     | Var -> true)
             | _ -> true))
 
-let rec private tryBuildLoopTailBody (funcId: int) (localEnvs: Map<string, int * bool>) (site: int) (stmts: Stmt list) : Result<Stmt list, string> =
-    match stmts with
-    | [] -> Error (sprintf "site %d is not a direct loop in function %d" site funcId)
-    | SLoop(s, ((While | For | DoWhile) as kind), _, cond, step, body) :: rest when s = site ->
-        Ok (SLoop(s, kind, None, cond, step, body) :: rest)
-    | SLoop(s, _, _, _, _, _) :: _ when s = site ->
-        Error "iterator loop state"
-    | SBlock inner :: rest when containsLoopSite site inner ->
-        match tryBuildLoopTailBody funcId localEnvs site inner with
-        | Ok innerTail when not (hasUnmatchedLabelledJump innerTail) ->
-            Ok (innerTail @ rest)
-        | Ok _ -> Error (sprintf "site %d is not a direct loop in function %d" site funcId)
-        | Error err -> Error err
-    | SIf(_, thn, elsOpt) :: rest when containsLoopSite site thn ->
-        match tryBuildLoopTailBody funcId localEnvs site thn with
-        | Ok thnTail when not (hasUnmatchedLabelledJump thnTail) ->
-            Ok (thnTail @ rest)
-        | Ok _ -> Error (sprintf "site %d is not a direct loop in function %d" site funcId)
-        | Error err -> Error err
-    | SIf(_, _, Some els) :: rest when containsLoopSite site els ->
-        match tryBuildLoopTailBody funcId localEnvs site els with
-        | Ok elsTail when not (hasUnmatchedLabelledJump elsTail) ->
-            Ok (elsTail @ rest)
-        | Ok _ -> Error (sprintf "site %d is not a direct loop in function %d" site funcId)
-        | Error err -> Error err
-    | SLoop(outerSite, ((While | For | DoWhile) as outerKind), outerInit, outerCond, outerStep, outerBody) :: rest
-        when containsLoopSite site outerBody && not (loopInitCapturesLexical localEnvs Set.empty outerInit) ->
-        match tryBuildLoopTailBody funcId localEnvs site outerBody with
-        | Ok innerTail
-            when not (hasUnmatchedLabelledJump innerTail)
-                 && not (topLevelHasUnlabelledJump innerTail.Tail) ->
-            let nextOuterKind = if outerKind = DoWhile then While else outerKind
-            let stepStmts = match outerStep with Some s -> [SExpr s] | None -> []
-            Ok (innerTail @ stepStmts @ [SLoop(outerSite, nextOuterKind, None, outerCond, outerStep, outerBody)] @ rest)
-        | Ok _ -> Error (sprintf "site %d is not a direct loop in function %d" site funcId)
-        | Error err -> Error err
-    | _ :: rest ->
-        tryBuildLoopTailBody funcId localEnvs site rest
+/// Rebuild the continuation from the taken edge outwards. A successful search
+/// always starts with a statement; [] means the site wasn't on a resumable path.
+let private tryBuildLoopTailBody (funcId: int) (localEnvs: Map<string, int * bool>) (site: int) (stmts: Stmt list) =
+    let mutable resumed = []
+    let rec search statements =
+        match statements with
+        | [] -> Ok []
+        | stmt :: rest ->
+            let result =
+                match stmt with
+                | SLoop(s, ((While | For | DoWhile) as kind), init, cond, step, body) ->
+                    match (if s = site then Ok [] else search body) with
+                    | Error reason -> Error reason
+                    | Ok [] when s <> site -> Ok []
+                    | Ok _ when loopInitCapturesLexical localEnvs Set.empty init ->
+                        Error "captured loop lexical binding"
+                    | Ok [] -> Ok [SLoop(s, kind, None, cond, step, body)]
+                    | Ok tail ->
+                        // The enclosing loop has already passed its test.
+                        // After the partial iteration even do/while must
+                        // test before running the complete body again.
+                        let block = SBlock tail
+                        resumed <- block :: resumed
+                        let nextKind = if kind = DoWhile then While else kind
+                        Ok [SLoop(s, nextKind, Some block, cond, step, body)]
+                | SLoop(s, _, _, _, _, _) when s = site -> Error "iterator loop state"
+                | SBlock body -> search body
+                | SIf(_, yes, no) ->
+                    match search yes, no with
+                    | Ok [], Some other -> search other
+                    | result, _ -> result
+                | SLabel(label, body) ->
+                    match search body with
+                    | Ok (_ :: _ as tail) ->
+                        match body with
+                        | [SLoop _] | [SLabel _] -> Ok [SLabel(label, tail)]
+                        | _ -> Ok [SLabel(label, [SBlock tail])]
+                    | other -> other
+                | STry(body, handler, finalizer) ->
+                    // The catch parameter, if already bound, arrives in the
+                    // ordinary frame. A throw from catch must not re-enter it.
+                    // Never descend into finally: its pending completion is not
+                    // part of the transferred bindings.
+                    match search body, handler with
+                    | Ok (_ :: _ as tail), _ -> Ok [STry(tail, handler, finalizer)]
+                    | Ok [], Some clause ->
+                        match search clause.Body, finalizer with
+                        | Ok (_ :: _ as tail), Some _ -> Ok [STry(tail, None, finalizer)]
+                        | result, _ -> result
+                    | result, _ -> result
+                // Iterator state, with scopes and switch selection aren't copied.
+                | _ -> Ok []
+            match result with
+            | Ok [] -> search rest
+            | Ok _ when rest.IsEmpty -> result
+            | Ok tail -> Ok (tail @ rest)
+            | Error reason -> Error reason
+    match search stmts with
+    | Ok [] -> Error (sprintf "no resumable path to site %d in function %d" site funcId)
+    | Ok body -> Ok (body, resumed)
+    | Error reason -> Error reason
 
 let canExtractTierLoopTail (site: int) (body: Stmt list) : bool =
     match tryBuildLoopTailBody 0 Map.empty site body with
@@ -2200,7 +2194,7 @@ let private validateTierFunctionCore (materializeChildren: bool) (maxNodes: int)
                     match checkTierBody materializeChildren maxNodes requireProfitable scope allowedGlobals allowEnvCapture Set.empty localEnvs parentEnvs Set.empty fn.Body with
                     | Error reason -> Error reason
                     | Ok readsReceiver ->
-                        Ok (fn, sprintf "tier_call_%d" fn.FuncId, fn.Parameters, initialized, hoistFunctionDeclarations fn.Body, true, readsReceiver, localEnvs, parentEnvs, false)
+                        Ok (fn, sprintf "tier_call_%d" fn.FuncId, fn.Parameters, initialized, hoistFunctionDeclarations fn.Body, true, readsReceiver, localEnvs, parentEnvs, None)
 
 let private validateTierFunction (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) =
     validateTierFunctionCore true 0 false allowedGlobals localEnvs parentEnvs fn
@@ -2238,7 +2232,7 @@ let private validateTierLoopCore (materializeChildren: bool) (maxNodes: int) (al
         | Some site ->
             match tryBuildLoopTailBody fn.FuncId localEnvs site fn.Body with
             | Error reason -> Error reason
-            | Ok tailBody ->
+            | Ok (tailBody, resumed) ->
                 match fn.CalleeBinding with
                 | Some callee when Set.contains callee (collectMentions tailBody (fun _ -> false)) ->
                     Error "callee binding in tier loop tail"
@@ -2260,7 +2254,7 @@ let private validateTierLoopCore (materializeChildren: bool) (maxNodes: int) (al
                         match checkTierBody materializeChildren maxNodes false localSet allowedGlobals allowEnvCapture Set.empty localEnvs parentEnvs Set.empty tailBody with
                         | Error reason -> Error reason
                         | Ok readsReceiver ->
-                            Ok (fn, sprintf "tier_backedge_%d_%d" fn.FuncId site, locals, Set.empty, tailBody, false, readsReceiver, localEnvs, parentEnvs, true)
+                            Ok (fn, sprintf "tier_backedge_%d_%d" fn.FuncId site, locals, Set.empty, tailBody, false, readsReceiver, localEnvs, parentEnvs, Some resumed)
 
 let private validateTierLoop (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
     validateTierLoopCore true 0 allowedGlobals localEnvs parentEnvs fn loop locals
@@ -2579,8 +2573,7 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
         and visitStmts ss =
             for s in ss do
                 if not abort then visitStmt s
-        // Walk from fn.Body until entering the matching direct loop (siteId);
-        // only count & validate nodes inside the loop and its tail.
+        // Mirror the resumable paths and count only the loop and its continuation.
         let rec scanTail ss =
             match ss with
             | [] -> ()
@@ -2595,7 +2588,7 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                     if not abort then visitStmts rest
             | SLoop(s, _, _, _, _, _) :: _ when s = siteId ->
                 abort <- true
-            | SBlock inner :: rest ->
+            | (SBlock inner | SLabel(_, inner)) :: rest ->
                 scanTail inner
                 if foundLoop then
                     if not abort then visitStmts rest
@@ -2615,15 +2608,32 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                             scanTail rest
                     | _ ->
                         if not abort then scanTail rest
-            | (SLoop(_, (While | For | DoWhile), _, outerCond, outerStep, outerBody) as outer) :: rest ->
+            | SLoop(_, (While | For | DoWhile), _, outerCond, outerStep, outerBody) :: rest ->
                 scanTail outerBody
                 if foundLoop then
+                    if not abort && bump () then
+                        match outerStep with Some st -> visitExpr st | None -> ()
+                    if not abort then
+                        match outerCond with Some c -> visitExpr c | None -> ()
                     if not abort then
                         match outerStep with Some st -> visitExpr st | None -> ()
-                    if not abort then visitStmt outer
+                    if not abort then visitStmts outerBody
                     if not abort then visitStmts rest
                 elif not abort then
                     scanTail rest
+            | STry(body, handler, finalizer) :: rest ->
+                scanTail body
+                match handler with
+                | Some clause when not abort ->
+                    if foundLoop then
+                        if bump () then visitStmts clause.Body
+                    else scanTail clause.Body
+                | _ -> ()
+                if foundLoop then
+                    if not abort && bump () then
+                        match finalizer with Some f -> visitStmts f | None -> ()
+                    if not abort then visitStmts rest
+                elif not abort then scanTail rest
             | _ :: rest ->
                 scanTail rest
         scanTail fn.Body
@@ -2703,8 +2713,9 @@ let checkTierLoopEligibility (allowedGlobals: Set<string>) (fn: FuncDef) (loop: 
 let isTierLoopEligible (allowedGlobals: Set<string>) (fn: FuncDef) (loop: Stmt) (locals: string list) : bool =
     isTierLoopEligibleWithEnv allowedGlobals Map.empty fn loop locals
 
-let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initialized, body, normalizeThis, readsReceiver, localEnvs, parentEnvs, isOsr) =
+let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initialized, body, normalizeThis, readsReceiver, localEnvs, parentEnvs, osrIterations) =
     try
+        let isOsr = Option.isSome osrIterations
         let envSlotCount = Map.count localEnvs
         let needsEnv = envSlotCount > 0
         let needsParentEnvVar = not needsEnv && not (Map.isEmpty parentEnvs)
@@ -2747,6 +2758,7 @@ let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initializ
         let ctx = {
             emptyCtx () with
                 ScopeNames = scope
+                ResumedIterations = Option.defaultValue [] osrIterations
                 LocalEnvs = localEnvs
                 ParentEnvs = parentEnvs
                 B4EnvVar = b4EnvIdentOpt
@@ -2857,7 +2869,7 @@ let tryCompileTierFunction (fn: FuncDef) =
 /// its update/test) have already executed. Resume using the original loop form
 /// minus its initializer, followed by the original continuation. Thus `continue`
 /// still flows through the update; a do-while starts at its already-tested body.
-/// A nested site would also need its enclosing control/handler continuation.
+/// Enclosing iterations and protected regions resume at their remaining bodies.
 let tryCompileTierLoopWithEnvs (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) (loop: Stmt) (locals: string list) =
     match validateTierLoop allowedGlobals localEnvs parentEnvs fn loop locals with
     | Error reason -> Error reason

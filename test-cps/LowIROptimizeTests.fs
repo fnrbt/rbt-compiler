@@ -2870,6 +2870,73 @@ let private testJsCounterUnboxing () =
          && countPrim (LowJsOp JsSub) (runJsIv down) = 1
          && countPrim (LowJsOp JsAdd) disabled = 1)
 
+let private testJsBackedgeCounter () =
+    let cell = Marshal.AllocHGlobal(8)
+    try
+        let smi n = Lit(jsMkSmi n)
+        let jit = Js.Program.ensureJitInitialized()
+        let compile input =
+            let program = optimizeProgram { Functions = []; Main = input }
+            let code, _ = Js.Compile.Compile.compileLowProgramForTesting jit program
+            code, program.Main
+        let run expr cases =
+            let code, lowered = compile (LetLoad(rv 0, W64, Lit(int64 cell), expr))
+            let outcomes =
+                cases |> List.forall (fun (seed: int64, expected: int64) ->
+                    Marshal.WriteInt64(cell, seed)
+                    let actual = Js.Compile.Compile.runWithHeapNamed "js-iv-backedge" code
+                    uint32 actual = uint32 expected)
+            outcomes && List.isEmpty (verifyKinds "js-iv-backedge" [] lowered)
+            && countPrim (LowOp(IAdd W64)) lowered = 1
+            && countPrim (LowOp(IShr W64)) lowered = 1
+
+        // Reduced B71 OSR shape: two carried values, !!test, a computed
+        // read's side exit, an inner join and both ++ arms jumping directly
+        // to the loop header. The accumulator must see the tagged iv.
+        let back v = GotoArgs("loop", [Vreg (rv 10); Vreg v])
+        let update =
+            LetPrim(rv 11, javaScriptLowBuiltin "to_numeric", [Vreg (rv 2)],
+                LetPrim(ri 12, LowOp(IAnd W64), [Vreg (rv 11); Lit Tag.Mask],
+                    LetPrim(ri 13, LowOp(ICmp(W64, Eq)), [Vreg (ri 12); Lit Tag.Smi],
+                        CaseRawBool(Vreg (ri 13),
+                            LetPrim(rv 14, LowJsOp JsAdd, [Vreg (rv 11); smi 1], back (rv 14)),
+                            LetPrim(rv 15, javaScriptLowBuiltin "js_increment", [Vreg (rv 11)], back (rv 15))))))
+        let join =
+            MultiLabel [
+                "select", [],
+                    LetPrim(ri 8, LowOp(ICmp(W32, Eq)), [Vreg (rv 6); smi 0],
+                        CaseRawBool(Vreg (ri 8), GotoArgs("value", [smi 4]), GotoArgs("value", [Vreg (rv 6)])))
+                "value", [rv 9], LetPrim(rv 10, LowJsOp JsAdd, [Vreg (rv 1); Vreg (rv 9)], update)
+            ]
+        let body =
+            LetPrim(rv 6, LowJsOp JsMod, [Vreg (rv 2); smi 3],
+                LetPrim(ri 7, LowOp(ICmp(W32, Eq)), [Vreg (rv 6); smi -1],
+                    CaseRawBool(Vreg (ri 7), Return(Vreg (rv 1)), join)))
+        let loop =
+            MultiLabel [
+                "entry", [], GotoArgs("loop", [smi 7; Vreg (rv 0)])
+                "loop", [rv 1; rv 2],
+                    LetPrim(rv 3, LowJsOp JsLt, [Vreg (rv 2); smi 3],
+                        LetPrim(rv 4, javaScriptLowBuiltin "js_not", [Vreg (rv 3)],
+                            LetPrim(rv 5, javaScriptLowBuiltin "js_not", [Vreg (rv 4)],
+                                CaseTaggedBool(Vreg (rv 5), body, Return(Vreg (rv 1))))))
+            ]
+        let down = jsCounter (Vreg (rv 0)) JsGe (smi -4) JsSub (smi 2)
+        // A boxed number above Smi max must go through JS even when the
+        // very first decrement brings the value back into the Smi range.
+        let boxed, _ =
+            compile (LetPrim(rv 0, LowJsOp JsAdd, [smi 268435455; smi 1],
+                        jsCounter (Vreg (rv 0)) JsGt (smi 268435454) JsSub (smi 1)))
+        let result = Js.Compile.Compile.runWithHeapNamed "js-iv-boxed" boxed |> int32 |> Js.Value.Tagged.toNumber
+        expect "JS LowIR guards OSR counters once, preserving nested joins, coercions, signed steps and side exits"
+            (run loop [jsMkSmi 0, jsMkSmi 14; jsMkSmi 2, jsMkSmi 9; jsMkSmi 3, jsMkSmi 7
+                       jsMkSmi -2, jsMkSmi 5; Tag.True, jsMkSmi 10; Tag.Undefined, jsMkSmi 7]
+             && run down [jsMkSmi -1, jsMkSmi -5; int64 (uint32 (jsMkSmi -2)), jsMkSmi -6
+                          jsMkSmi -7, jsMkSmi -7; Tag.False, jsMkSmi -6; Tag.Undefined, Tag.Undefined]
+             && result = 268435454.0)
+    finally
+        Marshal.FreeHGlobal(cell)
+
 let private testJsCounterFallbacks () =
     let smi n = Lit(jsMkSmi n)
     let unchanged e = runJsIv e = e
@@ -2886,7 +2953,9 @@ let private testJsCounterFallbacks () =
          && unchanged (jsCounter (smi 268435454) JsLt (smi 268435455) JsAdd (smi 2))
          && unchanged (jsCounter (smi -268435455) JsGt (smi -268435456) JsSub (smi 2))
          && unchanged (jsCounter (smi 0) JsLt (smi 8) JsMul (smi -1))
-         && unchanged (jsCounter (Vreg (rv 0)) JsLt (smi 8) JsAdd (smi 1))
+         && unchanged (jsCounter (Vreg (rv 0)) JsLe (smi 268435455) JsAdd (smi 1))
+         && unchanged (jsCounter (Vreg (rv 0)) JsGt (smi -268435456) JsSub (smi 2))
+         && unchanged (jsCounter (Vreg (ri 0)) JsLt (smi 8) JsAdd (smi 1))
          && unchanged (jsCounter (smi 0) JsLt (Vreg (rv 0)) JsAdd (smi 1))
          && unchanged (jsCounter (smi 0) JsLt (smi 8) JsAdd (Lit Tag.True))
          && unchanged (jsCounter (smi 0) JsLt (smi 8) JsSub (smi 1))
@@ -3008,6 +3077,7 @@ let runAll () =
       testJsLicmStringLengthCseAndHoist
       testJsLicmEnvSlotGetSafetyAndHoist
       testJsCounterUnboxing
+      testJsBackedgeCounter
       testJsCounterFallbacks
       testJsPackLowIRPassesWired ]
     |> List.sumBy (fun test -> test ())

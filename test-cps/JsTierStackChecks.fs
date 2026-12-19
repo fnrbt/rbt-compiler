@@ -2382,7 +2382,7 @@ let private unblockedTierEntriesGcPoison depth =
             "  }"
             "  return acc;"
             "}"
-            // Outer-targeted unlabelled break inside nested loop must stay safely skipped (not miscompiled)
+            // A break in the interrupted outer iteration must skip its update and remaining iterations.
             "function nestedOuterBreak(limit) {"
             "  var s = 0;"
             "  for (var i = 0; i < 5; i++) {"
@@ -2427,8 +2427,8 @@ let private unblockedTierEntriesGcPoison depth =
         expect (sprintf "unexpected non-local binding skip in log:\n%s" skipLog) (not (skipLog.Contains("non-local binding", StringComparison.Ordinal)))
         expect (sprintf "unexpected non-direct loop skip in osrNonDirectLoops (FuncId=8) in log:\n%s" skipLog)
             (not (skipLog.Contains("[tier-skip] backedge FuncId=8 ", StringComparison.Ordinal)))
-        expect (sprintf "expected nestedOuterBreak inner loop (FuncId=9) to still skip in log:\n%s" skipLog)
-            (skipLog.Contains("[tier-skip] backedge FuncId=9 ", StringComparison.Ordinal))
+        expect (sprintf "nestedOuterBreak did not enter the backedge tier:\n%s" syncTrace)
+            (syncTrace.Contains("[tier-enter] backedge FuncId=9 ", StringComparison.Ordinal))
         expect (sprintf "unblockedTierEntries expected call tier entry for selfFib in:\n%s" syncTrace) (syncTrace.Contains("[tier-enter] call FuncId=1 ", StringComparison.Ordinal))
         expect (sprintf "unblockedTierEntries expected tier entry for middleNoLocalEnv (FuncId=6) in:\n%s" syncTrace)
             (syncTrace.Contains("[tier-enter] call FuncId=6 ", StringComparison.Ordinal) || syncTrace.Contains("[tier-enter] backedge FuncId=6 ", StringComparison.Ordinal))
@@ -3471,8 +3471,8 @@ let private b73PrefilterWorthProbing _depth =
                 Some { Binding = Some "e"; Body = [] },
                 None)
               SReturn(Some(num 0)) ]
-    expect "b74 loop prefilter skips try-wrapped loop"
-        (not (Tier.isTierLoopWorthProbing 2500 2000 3 tryWrappedLoopFn))
+    expect "b74 loop prefilter keeps try-wrapped loop"
+        (Tier.isTierLoopWorthProbing 2500 2000 3 tryWrappedLoopFn)
 
     // Consistency: never reject any function that checkTierFunctionPreEligibilityForThresholdWithEnvs accepts.
     let pureLongLoopFree =
@@ -3823,6 +3823,60 @@ s"""
     finally
         Js.Program.resetForNavigation()
 
+let private b81Tier2ReadIc _depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let opts =
+        [ "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"; "JS_HOT_CALL","1"
+          "JS_HOT_BACKEDGE","0"; "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+    try
+        environment opts (fun () ->
+            let run label expected js =
+                let entry = Engine.compilePageScript jit js
+                expectNumber label expected (Engine.runWithHeapNamedWithoutCheckpoint label entry)
+            run "b81 read warmup" 101 """
+function pair(o) {
+  var first = o.v;
+  var second = o.v;
+  return first.n * 100 + second.n;
+}
+var own = { pad: 0, v: { n: 1 } };
+var left = { v: { n: 2 } }, right = { v: { n: 3 } };
+var a = Object.create(left), b = Object.create(right);
+var calls = 0, stopAt = 0;
+var acc = { get v() {
+  if (++calls === stopAt) throw 42;
+  return { n: calls };
+} };
+pair(own); pair(own)"""
+            expect "b81 read compiler timed out" (B4.waitForIdlePageTierCompilerForTesting 5000)
+            B4.drainCompletedPageTiers ()
+            // Same receiver layout, different prototypes. Keep the first result
+            // live across the second access, including calls that allocate.
+            run "b81 read polymorphic" 506 """
+for (var i = 0; i < 2; ++i) {
+  if (pair(a) !== 202 || pair(b) !== 303 || pair(own) !== 101) throw 1;
+  if (pair(acc) !== 102 + 202 * i) throw 2;
+}
+pair(acc)"""
+            expect "b81 pair never entered Tier 2" ((captureTierTrace ()).Contains("[tier-enter] call FuncId=1 ", StringComparison.Ordinal))
+            run "b81 read throwing getter" 42 """
+stopAt = 8;
+var caught = 0;
+try { pair(acc); } catch (e) { caught = e; }
+caught"""
+            run "b81 read invalidation" 707 """
+right.v = { n: 7 };
+if (pair(a) !== 202) throw 3;
+pair(b)"""
+            run "b81 read proxy receiver" 910 """
+var proxy = new Proxy(own, { get: function(target, key, receiver) {
+  if (receiver !== proxy || key !== "v") throw 4;
+  return { n: ++calls };
+} });
+pair(proxy)""")
+    finally
+        Js.Program.resetForNavigation()
+
 let private b78BitwiseFastPath _depth =
     let jit = Js.Program.ensureJitInitialized()
     let js = """
@@ -3887,6 +3941,112 @@ bitSuite(2000)"""
     expect (sprintf "b78 bitwise expected SMI result, got 0x%016X" t2b) ((t2b &&& 7L) = 1L)
     let gotVal = (int32 (uint32 t2b)) >>> 3
     expect (sprintf "b78 bitwise edge bits failed: got %d" gotVal) (not (gotVal >= -65535 && gotVal <= 0))
+
+let private b81BackedgeContinuations _depth =
+    let loop = SLoop(1, While, None, Some(EVar "x"), None, [SBreak None])
+    let checkPath expected name statement =
+        let f = fn 1 ["x"] [statement; SReturn(Some(EVar "x"))]
+        expect (name + " prefilter") (Tier.isTierLoopWorthProbing 2500 8000 1 f = expected)
+        expect (name + " eligibility") (Tier.isTierLoopEligible Set.empty f loop ["x"] = expected)
+    checkPath true "catch continuation" (STry([SThrow(num 1)], Some { Binding = None; Body = [loop] }, Some []))
+    checkPath false "pending finally completion" (STry([SReturn(Some(num 1))], None, Some [loop]))
+    checkPath false "live iterator" (SLoop(2, ForOf, Some(SExpr(EVar "x")), Some(EVar "x"), None, [loop]))
+    let captured = SLoop(3, For, Some(SVarDecl [{ Name = "x"; Kind = Let; Value = Some(num 0) }]), None, None, [loop])
+    let capturedFn = fn 2 [] [captured]
+    let env = Map.ofList ["x", (0, false)]
+    for target in [captured; loop] do
+        expect "cannot resume across per-iteration environment cloning"
+            (not (Tier.isTierLoopEligibleWithEnvs Set.empty env Map.empty capturedFn target []))
+
+    // The outer loops take at most one backedge. At threshold two a witness
+    // therefore proves entry at the inner site, not merely the enclosing loop.
+    let source = """
+function nested() {
+  var s = 0, i = 0, tests = 0;
+  outer: for (; ++tests < 5; ++i) {
+    s += 100;
+    try {
+      for (var j = 0; j < 5; j++) {
+        s += 1;
+        if (i === 0 && j === 3) continue outer;
+      }
+      if (i === 1) break;
+      s += 1000;
+    } finally { s += 10; }
+  }
+  return s + i + tests;
+}
+function protectedLoop() {
+  var s = 0, i = 0;
+  try {
+    try {
+      s += 100;
+      while (i < 5) {
+        ++i;
+        if (i === 4) throw 7;
+        s += i;
+      }
+    } finally { s += 10; }
+  } catch (e) { s += e; }
+  return s;
+}
+function fromCatch(o) {
+  try { throw 7; }
+  catch (e) {
+    for (var i = 0; i < 4; i++) e += i;
+    throw e;
+  } finally { o.n += 1; }
+}
+function pending(o) {
+  try { return 17; }
+  finally { for (var i = 0; i < 4; i++) o.n += 1; }
+}
+function doOuter() {
+  var i = 0, n = 0;
+  do {
+    ++i;
+    for (var j = 0; j < 4; ++j) n += i;
+    if (i === 1) continue;
+    n += 10;
+  } while (i < 2);
+  return n;
+}
+function breakAndReturn() {
+  var i = 0, n = 0;
+  try {
+    for (; i < 3; ++i) {
+      while (n < 5) ++n;
+      if (n === 5) break;
+    }
+    return 7;
+  } finally {
+    if (i === 0 && n === 5) return 8;
+  }
+}
+function run() {
+  var o = {n: 0}, caught = 0;
+  if (nested() !== 232) return -1;
+  if (protectedLoop() !== 123) return -2;
+  try { fromCatch(o); } catch (e) { caught = e; }
+  if (caught !== 13 || o.n !== 1) return -3;
+  if (pending(o) !== 17 || o.n !== 5) return -4;
+  if (doOuter() !== 22) return -5;
+  if (breakAndReturn() !== 8) return -6;
+  return 1;
+}
+run()"""
+    let options =
+        [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","1"
+          "JS_HOT_CALL","0"; "JS_HOT_BACKEDGE","2"; "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+    try
+        let actual, trace = runTieredPageScript "b81-backedge-continuations" options source
+        expectNumber "backedge control flow" 1 actual
+        let entered id = trace.Contains(sprintf "[tier-enter] backedge FuncId=%d " id, StringComparison.Ordinal)
+        for id in [1; 2; 3; 5; 6] do
+            expect (sprintf "missing backedge entry for FuncId=%d:\n%s" id trace) (entered id)
+        expect "resumed inside a finally with pending return" (not (entered 4))
+    finally
+        Js.Program.resetForNavigation()
 
 let private b79BranchFusionAndMul _depth =
     let jit = Js.Program.ensureJitInitialized()
@@ -4174,7 +4334,9 @@ let cases : (string * (int -> unit)) list =
       "js-b75-error-stack-frames", b75ErrorStackFrames
       "js-b76-collapsed-ops-and-backedge-disarm", b76CollapsedOpsAndBackedgeDisarm
       "js-b77-osr-prefilter-and-default-policy", b77OsrPrefilterAndDefaultPolicy
+      "js-b81-tier2-read-ic", b81Tier2ReadIc
       "js-b78-tier2-bitwise-fast", b78BitwiseFastPath
+      "js-b81-backedge-continuations", b81BackedgeContinuations
       "js-b79-tier2-branch-fusion-and-mul", b79BranchFusionAndMul
       "js-b80-tier2-smi-guards", b80SmiGuards
       "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions

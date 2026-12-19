@@ -372,22 +372,22 @@ let coroutineGlobalsQuotation : Expr<JsHeap.Value> =
 
         // %GeneratorPrototype% inherits @@iterator from %IteratorPrototype%.
         let generatorPrototype = JsHeap.newObjectWithPrototype (iteratorPrototype ())
-        define generatorPrototype (JsHeap.nameLiteral "next")
-            (JsHeap.functionValue generatorNext (JsHeap.nameLiteral "next")) |> ignore
-        define generatorPrototype (JsHeap.nameLiteral "return")
-            (JsHeap.functionValue generatorReturn (JsHeap.nameLiteral "return")) |> ignore
-        define generatorPrototype (JsHeap.nameLiteral "throw")
-            (JsHeap.functionValue generatorThrow (JsHeap.nameLiteral "throw")) |> ignore
-        define generatorPrototype (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "Generator") |> ignore
+        JsHeap.defineOwnDataWithFlags generatorPrototype (JsHeap.stringLiteral "next")
+            (JsHeap.functionValue generatorNext (JsHeap.nameLiteral "next")) 5L |> ignore
+        JsHeap.defineOwnDataWithFlags generatorPrototype (JsHeap.stringLiteral "return")
+            (JsHeap.functionValue generatorReturn (JsHeap.nameLiteral "return")) 5L |> ignore
+        JsHeap.defineOwnDataWithFlags generatorPrototype (JsHeap.stringLiteral "throw")
+            (JsHeap.functionValue generatorThrow (JsHeap.nameLiteral "throw")) 5L |> ignore
+        JsHeap.defineOwnDataWithFlags generatorPrototype (JsHeap.stringLiteral "@@3") (JsHeap.stringLiteral "Generator") 4L |> ignore
 
         let functionCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Function")
         let functionPrototype = JsHeap.get functionCtor (JsHeap.nameLiteral "prototype")
         let generatorFunctionPrototype =
             if isObjectLike functionPrototype then JsHeap.newObjectWithPrototype functionPrototype
             else JsHeap.newObject()
-        define generatorFunctionPrototype (JsHeap.nameLiteral "prototype") generatorPrototype |> ignore
-        define generatorPrototype (JsHeap.nameLiteral "constructor") generatorFunctionPrototype |> ignore
-        define generatorFunctionPrototype (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "GeneratorFunction") |> ignore
+        JsHeap.defineOwnDataWithFlags generatorFunctionPrototype (JsHeap.stringLiteral "prototype") generatorPrototype 4L |> ignore
+        JsHeap.defineOwnDataWithFlags generatorPrototype (JsHeap.stringLiteral "constructor") generatorFunctionPrototype 4L |> ignore
+        JsHeap.defineOwnDataWithFlags generatorFunctionPrototype (JsHeap.stringLiteral "@@3") (JsHeap.stringLiteral "GeneratorFunction") 4L |> ignore
 
         JsHeap.runtimeContextSet Layout.ContextSlot.generatorPrototype generatorPrototype |> ignore
         JsHeap.runtimeContextSet Layout.ContextSlot.generatorFunctionPrototype generatorFunctionPrototype |> ignore

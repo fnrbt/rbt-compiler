@@ -1277,11 +1277,11 @@ let private safeCounterStep cmp limit delta =
     | Ge -> delta < 0L && limit + delta >= smiMin
     | _ -> false
 
-/// Follow one straight-line iteration to its sole backedge. For ++/-- the
-/// frontend first tests the Smi tag, then merges fast/slow results at a join.
-/// Under the induction hypothesis only the fast arm can reach that join.
-let private counterLatch (iv: VReg) header slot arity singleUse body =
-    let prefix = ResizeArray<Expr>()
+/// For ++/-- the frontend tests the Smi tag, then merges fast/slow results
+/// at a join (or jumps from both arms directly to the loop header). Under
+/// the induction hypothesis only the fast arm can reach that join.
+let private counterLatch (iv: VReg) header slot arity singleUse allowPrefix body =
+    let mutable prefix = []
     let copies = HashSet<VReg>()
     copies.Add iv |> ignore
     let mutable mask = ValueNone
@@ -1334,29 +1334,110 @@ let private counterLatch (iv: VReg) header slot arity singleUse body =
             guarded <- true
             walk fast
         | Label _ | MultiLabel _ | PushCatch _ | PopCatch _ -> ValueNone
-        | _ ->
+        | _ when allowPrefix ->
             match exprSingleStep e with
             | ValueSome rest ->
-                prefix.Add e
+                prefix <- e :: prefix
                 walk rest
             | ValueNone -> ValueNone
+        | _ -> ValueNone
     walk body
+
+/// A computed read or IC can have throwing arms, and the callee can
+/// itself be a join. Keep all of that control flow *outside* the update.
+/// Every edge back must be accounted for by the same recognized latch.
+let private findCounterLatch iv entry header slot arity singleUse dynamicStart body =
+    let work = Stack<Expr>()
+    let mutable valid = true
+    let mutable found = ValueNone
+    work.Push body
+    while valid && work.Count > 0 do
+        let node = work.Pop()
+        let candidate =
+            match node with
+            // Try the straight-line form only once. A shared dynamic body
+            // splits immediately before the update, never before its effects.
+            | _ when not dynamicStart && obj.ReferenceEquals(node, body) ->
+                counterLatch iv header slot arity singleUse true node
+            | LetPrim(_, LowJsOp (JsAdd | JsSub), [Vreg src; Lit _], GotoArgs _)
+            | LetPrim(_, LowJsOp JsAdd, [Lit _; Vreg src], GotoArgs _)
+            | LetPrim(_, LowOp(IAnd W64), [Vreg src; Lit Tag.Mask], _) when src = iv ->
+                counterLatch iv header slot arity singleUse false node
+            | LetPrim(_, op, [Vreg src], _) when src = iv && primopBuiltinName op = Some "to_numeric" ->
+                counterLatch iv header slot arity singleUse false node
+            | MultiLabel [_, [], _; _, [_], GotoArgs(dst, _)] when dst = header ->
+                counterLatch iv header slot arity singleUse false node
+            | _ -> ValueNone
+        match candidate with
+        | ValueSome latch ->
+            if found.IsSome then valid <- false
+            else found <- ValueSome(node, latch)
+        | ValueNone ->
+            match node with
+            | Goto t | GotoArgs(t, _) | Throw(t, _) when t = header || t = entry -> valid <- false
+            | Label _ | PushCatch _ | PopCatch _ | PushCatchFrame _ | Loop _ -> valid <- false
+            | _ -> iterExprSteps work.Push node
+    if valid then found else ValueNone
 
 let private unboxJsCounters expr =
     let mutable nextId = -1
-    let freshInt () =
+    let freshId () =
         if nextId < 0 then nextId <- exprMaxVReg expr + 1
-        let v = VReg.stated nextId ValueKind.Int
+        let id = nextId
         nextId <- nextId + 1
-        v
+        id
+    let freshInt () = VReg.stated (freshId()) ValueKind.Int
+    let freshLike v = VReg.like (freshId()) v
+    let labels = lazy (
+        let names = HashSet<string>(System.StringComparer.Ordinal)
+        let work = Stack<Expr>()
+        work.Push expr
+        while work.Count > 0 do
+            let node = work.Pop()
+            match node with
+            | Label(n, _) | Goto n | GotoArgs(n, _) | Throw(n, _) | PushCatch(n, _)
+            | PushCatchFrame(_, n, _, _) | Call(_, n, _, _) | JsCall(_, n, _, _, _) | LetFuncAddr(_, n, _) ->
+                names.Add n |> ignore
+            | MultiLabel blocks -> for n, _, _ in blocks do names.Add n |> ignore
+            | _ -> ()
+            iterExprSteps work.Push node
+        names)
+    let freshLabel header =
+        let mutable label = header + "$iv"
+        while not (labels.Value.Add label) do label <- label + "$"
+        label
+    let rebox raw dst tail =
+        let shifted = freshInt()
+        LetPrim(shifted, LowOp(IShl W32), [Vreg raw; Lit(int64 smiShift)],
+            LetPrim(dst, LowOp(IOr W32), [Vreg shifted; Lit Tag.Smi], tail))
+    // Backedge entry receives ordinary JS values. Accept both signed and
+    // zero-extended tagged words, just as tryDecodeSmi does. Shift the sign
+    // bit to bit 63 before decoding, including for a zero-extended negative.
+    let guardSeed seed slot initial fast slow =
+        let mask, tagOk, biased, fits, ok = freshInt(), freshInt(), freshInt(), freshInt(), freshInt()
+        let high, decoded = freshInt(), freshInt()
+        let lo = int64 System.Int32.MinValue
+        let hi = int64 System.UInt32.MaxValue
+        let enter =
+            LetPrim(high, LowOp(IShl W64), [seed; Lit 32L],
+                LetPrim(decoded, LowOp(IShr W64), [Vreg high; Lit(32L + int64 smiShift)],
+                    GotoArgs(fast, List.updateAt slot (Vreg decoded) initial)))
+        LetPrim(mask, LowOp(IAnd W64), [seed; Lit Tag.Mask],
+            LetPrim(tagOk, LowOp(ICmp(W64, Eq)), [Vreg mask; Lit Tag.Smi],
+                LetPrim(biased, LowOp(ISub W64), [seed; Lit lo],
+                    LetPrim(fits, LowOp(ICmpU(W64, Le)), [Vreg biased; Lit(hi - lo)],
+                        LetPrim(ok, LowOp(IAnd W64), [Vreg tagOk; Vreg fits],
+                            CaseRawBool(Vreg ok, enter, GotoArgs(slow, initial)))))))
     let mutable removed = 0L
     let mutable branches = 0L
     let rec seed iv slot pars args =
         match pars, args with
         | p :: _, Lit n :: _ when p = iv ->
             match tryDecodeSmi n with
-            | ValueSome start -> ValueSome(slot, start)
+            | ValueSome start -> ValueSome(slot, Lit start)
             | _ -> ValueNone
+        | p :: _, (Vreg v as a) :: _ when p = iv && v.Kind = ValueKind.Value ->
+            ValueSome(slot, a)
         | _ :: ps, _ :: rest -> seed iv (slot + 1) ps rest
         | _ -> ValueNone
     let rewrite e =
@@ -1395,36 +1476,78 @@ let private unboxJsCounters expr =
                 if not exits || not (singleUse test && List.forall singleUse nots)
                    || ((collectMultiLabelBinders blocks).Values |> Seq.exists ((<>) 1)) then e
                 else
-                    match counterLatch iv header slot pars.Length singleUse yes with
-                    | ValueSome(prefix, edge, delta, copies, dropped, guarded) when safeCounterStep cmp bound delta ->
+                    let dynamicStart = match start with Vreg _ -> true | Lit _ -> false
+                    match findCounterLatch iv entry header slot pars.Length singleUse dynamicStart yes with
+                    | ValueSome(target, (prefix, edge, delta, copies, dropped, guarded)) when safeCounterStep cmp bound delta ->
                         let raw, cond, step = freshInt(), freshInt(), freshInt()
-                        let jump = GotoArgs(header, List.updateAt slot (Vreg step) edge)
-                        let mutable latch = LetPrim(step, LowOp(IAdd W64), [Vreg raw; Lit delta], jump)
-                        for i = prefix.Count - 1 downto 0 do
-                            latch <- mapChildren (fun _ -> latch) prefix.[i]
-                        // A JS consumer still sees the original tagged Value.
-                        // Keep the conversion off the backedge for exit-only uses.
-                        let rebox tail =
-                            let shifted = freshInt()
-                            LetPrim(shifted, LowOp(IShl W32), [Vreg raw; Lit(int64 smiShift)],
-                                LetPrim(iv, LowOp(IOr W32), [Vreg shifted; Lit Tag.Smi], tail))
-                        let mutable hot = false
-                        // Restore only ToNumeric results still read after the
-                        // guard and step are gone, once per distinct copy.
-                        iterRegisters (fun v ->
-                            if copies.Remove v then
-                                hot <- true
-                                if v <> iv then latch <- LetAtom(v, Vreg iv, latch)) latch
-                        let exit = if cold && not hot then rebox no else no
-                        let branch =
-                            LetPrim(cond, LowOp(ICmp(W64, cmp)), [Vreg raw; Lit bound], CaseRawBool(Vreg cond, latch, exit))
-                        removed <- removed + dropped + int64 nots.Length
-                        if guarded then branches <- branches + 1L
-                        if traceEnabled() then eprintfn "[js-iv] unboxed %d %A %d step=%d" start cmp bound delta
-                        MultiLabel [
-                            entry, [], GotoArgs(header, List.updateAt slot (Lit start) initial)
-                            header, List.updateAt slot raw pars, (if hot then rebox branch else branch)
-                        ]
+                        let fast = if dynamicStart then freshLabel header else header
+                        // A postfix update may carry its ToNumeric result to
+                        // another slot. On the Smi path this is just the old iv.
+                        let passed =
+                            edge |> List.mapi (fun i a ->
+                                if i = slot then Vreg step
+                                else match a with Vreg v when copies.Contains v -> Vreg iv | _ -> a)
+                        let latch = LetPrim(step, LowOp(IAdd W64), [Vreg raw; Lit delta], GotoArgs(fast, passed))
+                        let replaceLatch replacement =
+                            if obj.ReferenceEquals(yes, target) then replacement
+                            else
+                                rewriteBottomUp (fun changed child node ->
+                                    if obj.ReferenceEquals(node, target) then replacement
+                                    elif changed then mapChildren child node
+                                    else node) yes
+                        removed <- removed + int64 nots.Length
+                        match start with
+                        | Lit n ->
+                            let mutable taken = latch
+                            if not prefix.IsEmpty then
+                                for node in prefix do
+                                    taken <- mapChildren (fun _ -> taken) node
+                                iterRegisters (fun v ->
+                                    if copies.Remove v && v <> iv then taken <- LetAtom(v, Vreg iv, taken)) taken
+                            let taken = replaceLatch taken
+                            let mutable hot = false
+                            iterRegisters (fun v -> if v = iv then hot <- true) taken
+                            let exit = if cold && not hot then rebox raw iv no else no
+                            let branch =
+                                LetPrim(cond, LowOp(ICmp(W64, cmp)), [Vreg raw; Lit bound], CaseRawBool(Vreg cond, taken, exit))
+                            removed <- removed + dropped
+                            if guarded then branches <- branches + 1L
+                            if traceEnabled() then eprintfn "[js-iv] unboxed %d %A %d step=%d" n cmp bound delta
+                            MultiLabel [
+                                entry, [], GotoArgs(header, List.updateAt slot start initial)
+                                header, List.updateAt slot raw pars, (if hot then rebox raw iv branch else branch)
+                            ]
+                        | Vreg _ ->
+                            // Version only the test and update, not calls, ICs, throwing
+                            // branches or the exit. The common body sees the original
+                            // tagged parameters plus a raw counter (an impossible Smi
+                            // marks the generic path). A generic update always goes
+                            // back to the original JS test, even if its type changes.
+                            let shared = freshLabel header
+                            let generic = Lit(smiMax + 1L)
+                            let fastPars = pars |> List.map (fun p -> if p = iv then freshInt() else freshLike p)
+                            let slowPars = List.map freshLike pars
+                            let fastIv, slowIv = fastPars.[slot], slowPars.[slot]
+                            let tagged, fastTest, slowTest, useRaw = freshLike iv, freshInt(), freshInt(), freshInt()
+                            let fastBody =
+                                let passed = fastPars |> List.map (fun p -> Vreg(if p = fastIv then tagged else p))
+                                LetPrim(fastTest, LowOp(ICmp(W64, cmp)), [Vreg fastIv; Lit bound],
+                                    rebox fastIv tagged (GotoArgs(shared, Vreg fastIv :: Vreg fastTest :: passed)))
+                            let slowBody =
+                                let operands = args |> List.map (function Vreg v when v = iv -> Vreg slowIv | a -> a)
+                                LetPrim(test, LowJsOp op, operands,
+                                    LetPrim(slowTest, LowOp(ICmp(W64, Eq)), [Vreg test; Lit Tag.True],
+                                        GotoArgs(shared, generic :: Vreg slowTest :: List.map Vreg slowPars)))
+                            let update =
+                                LetPrim(useRaw, LowOp(ICmp(W64, Ne)), [Vreg raw; generic],
+                                    CaseRawBool(Vreg useRaw, latch, target))
+                            if traceEnabled() then eprintfn "[js-iv] guarded %A %d step=%d" cmp bound delta
+                            MultiLabel [
+                                entry, [], guardSeed start slot initial fast header
+                                fast, fastPars, fastBody
+                                header, slowPars, slowBody
+                                shared, raw :: cond :: pars, CaseRawBool(Vreg cond, replaceLatch update, no)
+                            ]
                     | _ -> e
             | _ -> e
         | _ -> e
