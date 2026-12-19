@@ -5235,18 +5235,170 @@ let private genJsSetByValFastPath (ctx: AllocCtx) (builtins: BuiltinRegistry) (c
     let hit = p + "_hit"
     let fallback = p + "_fallback"
     let doneLabel = p + "_done"
+    let valueNoRef =
+        match value with
+        | Lit _ -> true
+        | Vreg v -> ctx.NonReferenceWords.Contains v
     LabelBlock [
         (entry, seqList [
             Instr(genJsSetByValFastPathRaw ctx obj key value)
             Br(Cond.CZero Reg.R2, fallback, hit)
         ])
         (hit, seqList [
-            if (GcPolicy.current ()).WriteBarrier <> NoBarrier then yield narrowStoreBarrierCall ()
+            if (GcPolicy.current ()).WriteBarrier <> NoBarrier && not valueNoRef then yield narrowStoreBarrierCall ()
             yield loadAtom ctx value
             yield Goto doneLabel
         ])
         (fallback, seqList [
             genRegisteredBuiltinCall ctx builtins callerSavedRegs name [obj; key; value]
+            Goto doneLabel
+        ])
+        (doneLabel, Nil)
+    ]
+
+type private JsBitwiseOp =
+    | BitAnd
+    | BitOr
+    | BitXor
+    | BitShl
+    | BitShr
+    | BitUShr
+
+let private isSmiLiteralAtom (atom: Atom) =
+    match atom with
+    | Lit v -> (v &&& Value.tagMask) = Value.smiTag
+    | _ -> false
+
+/// Fast path for JS bitwise binary builtins (`js_bitand`, `js_bitor`, `js_bitxor`,
+/// `js_shl`, `js_shr`, `js_ushr`) on 29-bit signed SMIs. Leaves R2 = 1 and R0 = tagged
+/// SMI result on hit, R2 = 0 on miss (non-SMI operand or shift overflow).
+let private genJsBitwiseBinaryFastPathRaw (ctx: AllocCtx) (op: JsBitwiseOp) (a: Atom) (b: Atom) =
+    asmBytes (fun asm ->
+        let fail = asm.NewLabel()
+        let fin = asm.NewLabel()
+        asm.Emit(loadAtomToBytes ctx a Reg.R0)
+        if not (isSmiLiteralAtom a) then
+            asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask))
+            asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
+        match op, b with
+        | BitOr, Lit v when (int64 (int32 v)) = Value.smiTag ->
+            asm.Emit(Mc.mov32 Reg.R0 Reg.R0)
+        | _ ->
+            asm.Emit(loadAtomToBytes ctx b Reg.R1)
+            if not (isSmiLiteralAtom b) then
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm Value.tagMask))
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
+            match op with
+            | BitAnd ->
+                asm.Emit(Masm.alu And Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
+            | BitOr ->
+                asm.Emit(Masm.alu Or Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
+            | BitXor ->
+                asm.Emit(Masm.alu Xor Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
+                asm.Emit(Masm.alu Or Machine.W32 Reg.R0 Reg.R0 (Imm Value.smiTag))
+            | BitShr ->
+                asm.Emit(Masm.alu Sar Machine.W32 Reg.R0 Reg.R0 (Imm(int64 Value.smiShift)))
+                asm.Emit(Masm.alu Sar Machine.W32 Reg.R1 Reg.R1 (Imm(int64 Value.smiShift)))
+                asm.Emit(Masm.alu Sar Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
+                asm.Emit(Masm.alu Shl Machine.W32 Reg.R0 Reg.R0 (Imm(int64 Value.smiShift)))
+                asm.Emit(Masm.alu Or Machine.W32 Reg.R0 Reg.R0 (Imm Value.smiTag))
+            | BitShl ->
+                asm.Emit(Masm.alu Sar Machine.W32 Reg.R0 Reg.R0 (Imm(int64 Value.smiShift)))
+                asm.Emit(Masm.alu Sar Machine.W32 Reg.R1 Reg.R1 (Imm(int64 Value.smiShift)))
+                asm.Emit(Masm.alu Shl Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
+                asm.Emit(Masm.alu Add Machine.W32 Reg.R2 Reg.R0 (Imm 0x10000000L))
+                asm.Branch(CCmp(GeU, Machine.W32, Reg.R2, Imm 0x20000000L), fail)
+                asm.Emit(Masm.alu Shl Machine.W32 Reg.R0 Reg.R0 (Imm(int64 Value.smiShift)))
+                asm.Emit(Masm.alu Or Machine.W32 Reg.R0 Reg.R0 (Imm Value.smiTag))
+            | BitUShr ->
+                asm.Emit(Masm.alu Sar Machine.W32 Reg.R0 Reg.R0 (Imm(int64 Value.smiShift)))
+                asm.Emit(Masm.alu Sar Machine.W32 Reg.R1 Reg.R1 (Imm(int64 Value.smiShift)))
+                asm.Emit(Masm.alu Shr Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
+                asm.Branch(CCmp(GeU, Machine.W32, Reg.R0, Imm 0x10000000L), fail)
+                asm.Emit(Masm.alu Shl Machine.W32 Reg.R0 Reg.R0 (Imm(int64 Value.smiShift)))
+                asm.Emit(Masm.alu Or Machine.W32 Reg.R0 Reg.R0 (Imm Value.smiTag))
+        asm.Emit(movImmBest Reg.R2 1L)
+        asm.Jump(fin)
+        asm.Bind fail
+        asm.Emit(Mc.zero Reg.R2)
+        asm.Bind fin)
+
+let private genJsBitwiseBinaryFastPath (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSavedRegs: Reg list option) (name: string) (op: JsBitwiseOp) (a: Atom) (b: Atom) =
+    let p = freshGuardLabel name
+    let entry = p + "_entry"
+    let fallback = p + "_fallback"
+    let doneLabel = p + "_done"
+    LabelBlock [
+        (entry, seqList [
+            Instr(genJsBitwiseBinaryFastPathRaw ctx op a b)
+            Br(Cond.CZero Reg.R2, fallback, doneLabel)
+        ])
+        (fallback, seqList [
+            genRegisteredBuiltinCall ctx builtins callerSavedRegs name [a; b]
+            Goto doneLabel
+        ])
+        (doneLabel, Nil)
+    ]
+
+/// Fast path for `js_bitnot` on 29-bit signed SMIs.
+let private genJsBitNotFastPath (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSavedRegs: Reg list option) (a: Atom) =
+    let p = freshGuardLabel "js_bitnot"
+    let entry = p + "_entry"
+    let fallback = p + "_fallback"
+    let doneLabel = p + "_done"
+    let fastBytes =
+        asmBytes (fun asm ->
+            let fail = asm.NewLabel()
+            let fin = asm.NewLabel()
+            asm.Emit(loadAtomToBytes ctx a Reg.R0)
+            if not (isSmiLiteralAtom a) then
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask))
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
+            asm.Emit(movImmBest Reg.R1 0xFFFFFFF8L)
+            asm.Emit(Masm.alu Xor Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
+            asm.Emit(movImmBest Reg.R2 1L)
+            asm.Jump(fin)
+            asm.Bind fail
+            asm.Emit(Mc.zero Reg.R2)
+            asm.Bind fin)
+    LabelBlock [
+        (entry, seqList [
+            Instr(fastBytes)
+            Br(Cond.CZero Reg.R2, fallback, doneLabel)
+        ])
+        (fallback, seqList [
+            genRegisteredBuiltinCall ctx builtins callerSavedRegs "js_bitnot" [a]
+            Goto doneLabel
+        ])
+        (doneLabel, Nil)
+    ]
+
+/// Fast path for `to_number_runtime` / `to_numeric`: SMIs are already numeric values.
+let private genJsToNumberSmiFastPath (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSavedRegs: Reg list option) (name: string) (a: Atom) =
+    let p = freshGuardLabel name
+    let entry = p + "_entry"
+    let fallback = p + "_fallback"
+    let doneLabel = p + "_done"
+    let fastBytes =
+        asmBytes (fun asm ->
+            let fail = asm.NewLabel()
+            let fin = asm.NewLabel()
+            asm.Emit(loadAtomToBytes ctx a Reg.R0)
+            asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask))
+            asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
+            asm.Emit(Mc.mov32 Reg.R0 Reg.R0)
+            asm.Emit(movImmBest Reg.R2 1L)
+            asm.Jump(fin)
+            asm.Bind fail
+            asm.Emit(Mc.zero Reg.R2)
+            asm.Bind fin)
+    LabelBlock [
+        (entry, seqList [
+            Instr(fastBytes)
+            Br(Cond.CZero Reg.R2, fallback, doneLabel)
+        ])
+        (fallback, seqList [
+            genRegisteredBuiltinCall ctx builtins callerSavedRegs name [a]
             Goto doneLabel
         ])
         (doneLabel, Nil)
@@ -7415,6 +7567,33 @@ let rec private genPrimopWithCallerSaved
 
     | LowBuiltin("obj_set_by_val_strict"), [obj; key; value] when BuiltinRegistry.isRegistered builtins "obj_set_by_val_strict" ->
         genJsSetByValFastPath ctx builtins callerSavedRegs "obj_set_by_val_strict" obj key value
+
+    | LowBuiltin("js_bitand"), [a; b] when BuiltinRegistry.isRegistered builtins "js_bitand" ->
+        genJsBitwiseBinaryFastPath ctx builtins callerSavedRegs "js_bitand" BitAnd a b
+
+    | LowBuiltin("js_bitor"), [a; b] when BuiltinRegistry.isRegistered builtins "js_bitor" ->
+        genJsBitwiseBinaryFastPath ctx builtins callerSavedRegs "js_bitor" BitOr a b
+
+    | LowBuiltin("js_bitxor"), [a; b] when BuiltinRegistry.isRegistered builtins "js_bitxor" ->
+        genJsBitwiseBinaryFastPath ctx builtins callerSavedRegs "js_bitxor" BitXor a b
+
+    | LowBuiltin("js_shl"), [a; b] when BuiltinRegistry.isRegistered builtins "js_shl" ->
+        genJsBitwiseBinaryFastPath ctx builtins callerSavedRegs "js_shl" BitShl a b
+
+    | LowBuiltin("js_shr"), [a; b] when BuiltinRegistry.isRegistered builtins "js_shr" ->
+        genJsBitwiseBinaryFastPath ctx builtins callerSavedRegs "js_shr" BitShr a b
+
+    | LowBuiltin("js_ushr"), [a; b] when BuiltinRegistry.isRegistered builtins "js_ushr" ->
+        genJsBitwiseBinaryFastPath ctx builtins callerSavedRegs "js_ushr" BitUShr a b
+
+    | LowBuiltin("js_bitnot"), [a] when BuiltinRegistry.isRegistered builtins "js_bitnot" ->
+        genJsBitNotFastPath ctx builtins callerSavedRegs a
+
+    | LowBuiltin("to_number_runtime"), [a] when BuiltinRegistry.isRegistered builtins "to_number_runtime" ->
+        genJsToNumberSmiFastPath ctx builtins callerSavedRegs "to_number_runtime" a
+
+    | LowBuiltin("to_numeric"), [a] when BuiltinRegistry.isRegistered builtins "to_numeric" ->
+        genJsToNumberSmiFastPath ctx builtins callerSavedRegs "to_numeric" a
 
     | LowBuiltin(("fn_call0" | "fn_call1" | "fn_call2" | "fn_call3" | "fn_call4") as name), args
         when CodegenThread.AotState.IsNone && allocCallICSlotFn.IsSome && funcTableBaseAddr <> 0L && BuiltinRegistry.isRegistered builtins name ->

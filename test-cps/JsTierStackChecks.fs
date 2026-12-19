@@ -3823,6 +3823,71 @@ s"""
     finally
         Js.Program.resetForNavigation()
 
+let private b78BitwiseFastPath _depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let js = """
+function bitSuite(n) {
+  var a = 0x0FFFFFFF;
+  var b = -0x10000000;
+  var acc = 0;
+  for (var i = 0; i < n; i++) {
+    var x = (i * 7 - 500) | 0;
+    var y = (i * 3 + 11) | 0;
+    acc = (acc + (x & y)) | 0;
+    acc = (acc + (x & 255)) | 0;
+    acc = (acc + (x | y)) | 0;
+    acc = (acc + (x ^ y)) | 0;
+    acc = (acc + (~x)) | 0;
+    acc = (acc + (x >> (y & 7))) | 0;
+    acc = (acc + (x << (y & 3))) | 0;
+    acc = (acc + ((x & 0xFFFF) >>> (y & 3))) | 0;
+    acc = (acc + (+x)) | 0;
+  }
+  // Boundary & overflow checks (must match HeapNumber fallback exactly)
+  var edge = 0;
+  if ((a << 1) === 536870910) edge += 1;
+  if ((1 << 31) === -2147483648) edge += 2;
+  if ((-1 << 28) === -268435456) edge += 4;
+  if ((-1 << 29) === -536870912) edge += 8;
+  if ((-1 >>> 0) === 4294967295) edge += 16;
+  if ((-1 >>> 4) === 268435455) edge += 32;
+  if ((-1 >>> 31) === 1) edge += 64;
+  if ((1 << 32) === 1) edge += 128;
+  if ((16 >> -31) === 8) edge += 256;
+  if ((-1 >> -1) === -1) edge += 512;
+  if ((~0) === -1 && (~1) === -2 && (~(-1)) === 0) edge += 1024;
+  if (((3.7 | 0) === 3) && ((-3.7 | 0) === -3)) edge += 2048;
+  if ((("42" & 255) === 42) && ((true << 2) === 4)) edge += 4096;
+  if (((null | 5) === 5) && ((undefined ^ 7) === 7) && ((NaN | 0) === 0)) edge += 8192;
+  if ((b >> 0) === -268435456) edge += 16384;
+  if ((+(3.5)) === 3.5 && (+"12") === 12 && (+true) === 1) edge += 32768;
+  if (edge !== 65535) return -edge;
+  return acc;
+}
+bitSuite(2000)"""
+    let runOne label opts =
+        try
+            environment opts (fun () ->
+                let entry = Engine.compilePageScript jit js
+                let r1 = Engine.runWithHeapNamedWithoutCheckpoint (label + "-1") entry
+                if opts |> List.exists (fun (k, v) -> k = "JS_HOT_TIER" && v = "1") then
+                    expect "b78 async compiler timed out" (B4.waitForIdlePageTierCompilerForTesting 5000)
+                    B4.drainCompletedPageTiers ()
+                    let e2 = Engine.compilePageScript jit "bitSuite(2000)"
+                    let r2 = Engine.runWithHeapNamedWithoutCheckpoint (label + "-2") e2
+                    r1, r2
+                else
+                    r1, r1)
+        finally
+            Js.Program.resetForNavigation()
+    let b4a, _ = runOne "b78-bit-b4" [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","0"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+    let t2a, t2b = runOne "b78-bit-t2" [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","100"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+    expect (sprintf "b78 bitwise warm mismatch: b4=0x%08X t2=0x%08X" (uint32 b4a) (uint32 t2a)) (uint32 b4a = uint32 t2a)
+    expect (sprintf "b78 bitwise hot mismatch: b4=0x%08X t2=0x%08X" (uint32 b4a) (uint32 t2b)) (uint32 b4a = uint32 t2b)
+    expect (sprintf "b78 bitwise expected SMI result, got 0x%016X" t2b) ((t2b &&& 7L) = 1L)
+    let gotVal = (int32 (uint32 t2b)) >>> 3
+    expect (sprintf "b78 bitwise edge bits failed: got %d" gotVal) (not (gotVal >= -65535 && gotVal <= 0))
+
 let cases : (string * (int -> unit)) list =
     [ "gc-pushcatch-handler-phi", gcPushCatchHandlerPhiCase
       "js-idb-proxy-rest-spread", idbProxyRestAndSpreadTier
@@ -3840,6 +3905,7 @@ let cases : (string * (int -> unit)) list =
       "js-b75-error-stack-frames", b75ErrorStackFrames
       "js-b76-collapsed-ops-and-backedge-disarm", b76CollapsedOpsAndBackedgeDisarm
       "js-b77-osr-prefilter-and-default-policy", b77OsrPrefilterAndDefaultPolicy
+      "js-b78-tier2-bitwise-fast", b78BitwiseFastPath
       "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
       "js-tier-enter-backedge",promoted true; "js-tier-eobject-operands",objectTierOperands
