@@ -2048,6 +2048,8 @@ and private checkTierBody
     let mutable hasLoop = false
     let mutable callCount = 0
     let mutable slowOpCount = 0
+    let mutable allocCount = 0
+    let effectiveMaxNodes = if requireProfitable && maxNodes > 900 then 900 else maxNodes
     let fail reason =
         errorReason <- Some reason
         false
@@ -2060,7 +2062,7 @@ and private checkTierBody
     let loopInitCapturesLexicalFn init = loopInitCapturesLexical localEnvs capturedLexicals init
     Walk.run (Walk.body body) (fun push node ->
         visitedNodes <- visitedNodes + 1
-        if maxNodes > 0 && visitedNodes > maxNodes then
+        if effectiveMaxNodes > 0 && visitedNodes > effectiveMaxNodes then
             fail "tier function exceeds node budget"
         else
         if requireProfitable then
@@ -2069,8 +2071,12 @@ and private checkTierBody
             | Walk.Expression(ECall(_, _, _, CallKind.Construct, _)) ->
                 callCount <- callCount + 1
                 slowOpCount <- slowOpCount + 1
+                allocCount <- allocCount + 1
             | Walk.Expression(ECall _) -> callCount <- callCount + 1
-            | Walk.Expression(EWrite _ | ERead(_, Computed _, _) | EObject _) ->
+            | Walk.Expression(EObject _) ->
+                slowOpCount <- slowOpCount + 1
+                allocCount <- allocCount + 1
+            | Walk.Expression(EWrite _ | ERead(_, Computed _, _)) ->
                 slowOpCount <- slowOpCount + 1
             | _ -> ()
         match node with
@@ -2155,6 +2161,10 @@ and private checkTierBody
     | Some reason -> Error reason
     | None when requireProfitable && not hasLoop && (visitedNodes < 48 || ((callCount + slowOpCount) > 0 && (callCount + slowOpCount) * 12 >= visitedNodes)) ->
         Error (if visitedNodes < 48 then "trivial loop-free function" else "call-dominated loop-free function")
+    | None when requireProfitable && hasLoop && callCount >= 4 && callCount * 10 >= visitedNodes ->
+        Error "call-dominated loop function"
+    | None when requireProfitable && hasLoop && allocCount >= 4 && allocCount * 12 >= visitedNodes ->
+        Error "allocation-dominated loop function"
     | None -> Ok readsReceiver
 
 let private validateTierFunctionCore (materializeChildren: bool) (maxNodes: int) (requireProfitable: bool) (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) =
@@ -2263,14 +2273,16 @@ let isTierCallWorthProbing (maxNodes: int) (callThreshold: int) (fn: FuncDef) : 
     if fn.Kind <> Ordinary then false
     else
         let requireProfitable = callThreshold >= 100
+        let effectiveMaxNodes = if requireProfitable && maxNodes > 900 then 900 else maxNodes
         let mutable visited = 0
         let mutable hasLoop = false
         let mutable callCount = 0
         let mutable slowOpCount = 0
+        let mutable allocCount = 0
         let mutable abort = false
         let bump () =
             visited <- visited + 1
-            if maxNodes > 0 && visited > maxNodes then abort <- true
+            if effectiveMaxNodes > 0 && visited > effectiveMaxNodes then abort <- true
             not abort
         let rec visitKey k =
             if bump () then
@@ -2292,7 +2304,9 @@ let isTierCallWorthProbing (maxNodes: int) (callThreshold: int) (fn: FuncDef) : 
                 | EFunction child ->
                     if child.Kind <> Ordinary then abort <- true
                 | EObject props ->
-                    if requireProfitable then slowOpCount <- slowOpCount + 1
+                    if requireProfitable then
+                        slowOpCount <- slowOpCount + 1
+                        allocCount <- allocCount + 1
                     for k, v in props do
                         if not abort then
                             visitKey k
@@ -2328,7 +2342,9 @@ let isTierCallWorthProbing (maxNodes: int) (callThreshold: int) (fn: FuncDef) : 
                 | ECall(t, r, args, kind, false) ->
                     if requireProfitable then
                         callCount <- callCount + 1
-                        if kind = CallKind.Construct then slowOpCount <- slowOpCount + 1
+                        if kind = CallKind.Construct then
+                            slowOpCount <- slowOpCount + 1
+                            allocCount <- allocCount + 1
                     match t, r, kind with
                     | ERead(b, _, _), Some recv, CallKind.Method when obj.ReferenceEquals(b, recv) ->
                         visitExpr t
@@ -2358,7 +2374,7 @@ let isTierCallWorthProbing (maxNodes: int) (callThreshold: int) (fn: FuncDef) : 
                 | SReturn v -> match v with Some value -> visitExpr value | None -> ()
                 | SDeferredBody(refs, _) ->
                     visited <- visited + refs.Length
-                    if maxNodes > 0 && visited > maxNodes then abort <- true
+                    if effectiveMaxNodes > 0 && visited > effectiveMaxNodes then abort <- true
                 | SBlock ss | SLabel(_, ss) -> visitStmts ss
                 | SWith _ | SExportNamed _ | SExportDefault _ -> abort <- true
                 | SVarDecl ds ->
@@ -2403,6 +2419,200 @@ let isTierCallWorthProbing (maxNodes: int) (callThreshold: int) (fn: FuncDef) : 
         if abort then false
         elif requireProfitable && not hasLoop && (visited < 48 || ((callCount + slowOpCount) > 0 && (callCount + slowOpCount) * 12 >= visited)) then
             false
+        elif requireProfitable && hasLoop && callCount >= 4 && callCount * 10 >= visited then
+            false
+        elif requireProfitable && hasLoop && allocCount >= 4 && allocCount * 12 >= visited then
+            false
+        else true
+
+/// Zero-allocation bounded pre-filter for BaselineV4 backedge OSR probes in
+/// production async mode before calling `canExtractTierLoopTail`, allocating a
+/// PendingTierSite/tier-site cell, flushing the stack cache, or emitting a probe.
+let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int) (fn: FuncDef) : bool =
+    if fn.Kind <> Ordinary then false
+    else
+        let requireProfitable = backedgeThreshold >= 100
+        let effectiveMaxNodes = if requireProfitable && maxNodes > 900 then 900 else maxNodes
+        let mutable visited = 0
+        let mutable callCount = 0
+        let mutable allocCount = 0
+        let mutable abort = false
+        let mutable foundLoop = false
+        let bump () =
+            visited <- visited + 1
+            if effectiveMaxNodes > 0 && visited > effectiveMaxNodes then abort <- true
+            not abort
+        let rec visitKey k =
+            if bump () then
+                match k with
+                | Private _ -> abort <- true
+                | Computed e -> visitExpr e
+                | Named _ -> ()
+        and visitExpr e =
+            if bump () then
+                match e with
+                | EVar _ | ELiteral _ | EThis | EGlobalThis -> ()
+                | EIntrinsic Js.Lang.Ast.DirectEval
+                | EIntrinsic Js.Lang.Ast.NamedEvaluation
+                | EIntrinsic Js.Lang.Ast.CallWithThis -> abort <- true
+                | EIntrinsic intrinsic ->
+                    match realmIntrinsicIndex intrinsic with
+                    | ValueSome _ -> abort <- true
+                    | ValueNone -> ()
+                | EFunction child ->
+                    if child.Kind <> Ordinary then abort <- true
+                | EObject props ->
+                    if requireProfitable then allocCount <- allocCount + 1
+                    for k, v in props do
+                        if not abort then
+                            visitKey k
+                            if not abort then visitExpr v
+                | EArray items | ESequence items ->
+                    for item in items do if not abort then visitExpr item
+                | EBuiltinCall(name, args) ->
+                    if not (Set.contains name safeTierBuiltinNames) then abort <- true
+                    else
+                        for arg in args do if not abort then visitExpr arg
+                | ERead(EIntrinsic Js.Lang.Ast.DirectEval, Computed(ELiteral(LNumber n)), false) ->
+                    if not (Set.contains n safeRealmIntrinsicIndices) then abort <- true
+                | ERead(_, _, true) -> abort <- true
+                | ERead(b, k, false) ->
+                    visitExpr b
+                    if not abort then visitKey k
+                | EDelete(b, k) ->
+                    visitExpr b
+                    if not abort then visitKey k
+                | EWrite(b, k, v, _) ->
+                    visitExpr b
+                    if not abort then visitKey k
+                    if not abort then visitExpr v
+                | RealmIntrinsicCall Js.Lang.Ast.TdzError args
+                | RealmIntrinsicCall Js.Lang.Ast.MakeArguments args ->
+                    for arg in args do if not abort then visitExpr arg
+                | ECall(_, _, _, _, true) -> abort <- true
+                | ECall(t, r, args, kind, false) ->
+                    if requireProfitable then
+                        callCount <- callCount + 1
+                        if kind = CallKind.Construct then allocCount <- allocCount + 1
+                    match t, r, kind with
+                    | ERead(b, _, _), Some recv, CallKind.Method when obj.ReferenceEquals(b, recv) ->
+                        visitExpr t
+                        if not abort then
+                            for arg in args do if not abort then visitExpr arg
+                    | _ ->
+                        visitExpr t
+                        if not abort then
+                            match r with Some recv -> visitExpr recv | None -> ()
+                        if not abort then
+                            for arg in args do if not abort then visitExpr arg
+                | EAwait _ | EYield _ | EYieldStar _ -> abort <- true
+                | EUnary(_, v) -> visitExpr v
+                | EAssign(EVar _, v) -> visitExpr v
+                | EAssign _ -> abort <- true
+                | EBinary(_, a, b) ->
+                    visitExpr a
+                    if not abort then visitExpr b
+                | EConditional(c, t, f) ->
+                    visitExpr c
+                    if not abort then visitExpr t
+                    if not abort then visitExpr f
+        and visitStmt s =
+            if bump () then
+                match s with
+                | SExpr e | SThrow e -> visitExpr e
+                | SReturn v -> match v with Some value -> visitExpr value | None -> ()
+                | SDeferredBody(refs, _) ->
+                    visited <- visited + refs.Length
+                    if effectiveMaxNodes > 0 && visited > effectiveMaxNodes then abort <- true
+                | SBlock ss | SLabel(_, ss) -> visitStmts ss
+                | SWith _ | SExportNamed _ | SExportDefault _ -> abort <- true
+                | SVarDecl ds ->
+                    for d in ds do
+                        if bump () then
+                            match d.Value with Some v -> visitExpr v | None -> ()
+                | SFunctionDecl(_, child) ->
+                    if child.Kind <> Ordinary then abort <- true
+                | SIf(c, t, f) ->
+                    visitExpr c
+                    if not abort then visitStmts t
+                    if not abort then
+                        match f with Some otherwise -> visitStmts otherwise | None -> ()
+                | STry(ss, c, f) ->
+                    visitStmts ss
+                    if not abort then
+                        match c with
+                        | Some clause ->
+                            if bump () then visitStmts clause.Body
+                        | None -> ()
+                    if not abort then
+                        match f with Some finallyBody -> visitStmts finallyBody | None -> ()
+                | SSwitch(e, cases) ->
+                    visitExpr e
+                    for c in cases do
+                        if not abort then
+                            match c.Test with Some test -> visitExpr test | None -> ()
+                        if not abort then visitStmts c.Body
+                | SLoop(_, _, i, c, step, ss) ->
+                    match i with Some initial -> visitStmt initial | None -> ()
+                    if not abort then
+                        match c with Some condition -> visitExpr condition | None -> ()
+                    if not abort then
+                        match step with Some increment -> visitExpr increment | None -> ()
+                    if not abort then visitStmts ss
+                | SBreak _ | SContinue _ -> ()
+        and visitStmts ss =
+            for s in ss do
+                if not abort then visitStmt s
+        // Walk from fn.Body until entering the matching direct loop (siteId);
+        // only count & validate nodes inside the loop and its tail.
+        let rec scanTail ss =
+            match ss with
+            | [] -> ()
+            | SLoop(s, (While | For | DoWhile), _, cond, step, body) :: rest when s = siteId ->
+                foundLoop <- true
+                if bump () then
+                    match cond with Some c -> visitExpr c | None -> ()
+                    if not abort then
+                        match step with Some st -> visitExpr st | None -> ()
+                    if not abort then visitStmts body
+                    if not abort then visitStmts rest
+            | SLoop(s, _, _, _, _, _) :: _ when s = siteId ->
+                abort <- true
+            | SBlock inner :: rest ->
+                scanTail inner
+                if foundLoop then
+                    if not abort then visitStmts rest
+                elif not abort then
+                    scanTail rest
+            | SIf(_, thn, elsOpt) :: rest ->
+                scanTail thn
+                if foundLoop then
+                    if not abort then visitStmts rest
+                else
+                    match elsOpt with
+                    | Some els when not abort ->
+                        scanTail els
+                        if foundLoop then
+                            if not abort then visitStmts rest
+                        elif not abort then
+                            scanTail rest
+                    | _ ->
+                        if not abort then scanTail rest
+            | (SLoop(_, (While | For | DoWhile), _, outerCond, outerStep, outerBody) as outer) :: rest ->
+                scanTail outerBody
+                if foundLoop then
+                    if not abort then
+                        match outerStep with Some st -> visitExpr st | None -> ()
+                    if not abort then visitStmt outer
+                    if not abort then visitStmts rest
+                elif not abort then
+                    scanTail rest
+            | _ :: rest ->
+                scanTail rest
+        scanTail fn.Body
+        if not foundLoop || abort then false
+        elif requireProfitable && callCount >= 4 && callCount * 10 >= visited then false
+        elif requireProfitable && allocCount >= 4 && allocCount * 12 >= visited then false
         else true
 
 let checkTierFunctionPreEligibilityForThresholdWithEnvs (maxNodes: int) (callThreshold: int) (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : Result<unit, string> =

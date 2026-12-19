@@ -420,19 +420,26 @@ let private prefilterSkipsNonTierable _depth =
         expectNumber "prefilterSkipsNonTierable result" 63 actual
         Js.Program.resetForNavigation()
 
-        // Rest-parameter function remains completely non-tierable.
+        // Rest-parameter functions are tier-eligible since 2eb2931; check result
+        // and verify a genuinely non-tierable async function is skipped and logs [tier-skip].
+        let actualRest, _ =
+            runTieredPageScript "stack-js-tier-prefilter-rest" options
+                "function sumRest(...xs){return xs.length;}sumRest(1,2)+sumRest(3,4,5)+sumRest(6)"
+        expectNumber "prefilterSkipsNonTierable rest result" 6 actualRest
+        Js.Program.resetForNavigation()
+
         let oldErr2 = Console.Error
         use capturedErr2 = new StringWriter()
-        let actualRest, enterRest =
+        let actualEval, enterEval =
             try
                 Console.SetError capturedErr2
-                runTieredPageScript "stack-js-tier-prefilter-rest" options
-                    "function sumRest(...xs){return xs.length;}sumRest(1,2)+sumRest(3,4,5)+sumRest(6)"
+                runTieredPageScript "stack-js-tier-prefilter-eval" options
+                    "function evalSkip(x){return eval(x);}evalSkip('1')+evalSkip('2')+evalSkip('4')"
             finally Console.SetError oldErr2
-        let skipRest = capturedErr2.ToString()
-        expect "pre-filter must not enter tier for rest function" (not (enterRest.Contains("[tier-enter]",StringComparison.Ordinal)))
-        expect "pre-filter should log tier-skip for rest function" (skipRest.Contains("[tier-skip]",StringComparison.Ordinal))
-        expectNumber "prefilterSkipsNonTierable rest result" 6 actualRest
+        let skipEval = capturedErr2.ToString()
+        expect "pre-filter must not enter tier for direct-eval function" (not (enterEval.Contains("[tier-enter]",StringComparison.Ordinal)))
+        expect "pre-filter should log tier-skip for direct-eval function" (skipEval.Contains("[tier-skip]",StringComparison.Ordinal))
+        expectNumber "prefilterSkipsNonTierable eval result" 7 actualEval
     finally
         Js.Program.resetForNavigation()
 
@@ -3430,6 +3437,43 @@ let private b73PrefilterWorthProbing _depth =
     expect "b73 maxNodes budget respected"
         (not (Tier.isTierCallWorthProbing 5 1000 loopFn))
 
+    let callDomLoopFn =
+        fn 7308 ["n"]
+            [ SLoop(2, For,
+                    Some(SVarDecl [ { Name = "i"; Kind = Var; Value = Some(num 0) } ]),
+                    Some(EBinary(Js.Lang.Ast.Lt, EVar "i", EVar "n")),
+                    Some(EAssign(EVar "i", EBinary(Js.Lang.Ast.Add, EVar "i", num 1))),
+                    [ for k in 0 .. 7 -> SExpr(ECall(EVar (sprintf "f%d" k), None, [EVar "i"], Plain, false)) ])
+              SReturn(Some(num 0)) ]
+    expect "b74 call-dominated loop fn skipped at callThreshold=1000"
+        (not (Tier.isTierCallWorthProbing 2500 1000 callDomLoopFn))
+    expect "b74 call-dominated loop fn allowed at callThreshold=1"
+        (Tier.isTierCallWorthProbing 2500 1 callDomLoopFn)
+    expect "b74 loop prefilter keeps tight numeric loop"
+        (Tier.isTierLoopWorthProbing 2500 2000 1 loopFn)
+    expect "b74 loop prefilter skips call-dominated loop at threshold=2000"
+        (not (Tier.isTierLoopWorthProbing 2500 2000 2 callDomLoopFn))
+    expect "b74 loop prefilter allows call-dominated loop at threshold=10"
+        (Tier.isTierLoopWorthProbing 2500 10 2 callDomLoopFn)
+    expect "b74 loop prefilter skips missing siteId"
+        (not (Tier.isTierLoopWorthProbing 2500 2000 999 loopFn))
+    expect "b74 loop prefilter respects maxNodes budget"
+        (not (Tier.isTierLoopWorthProbing 5 2000 1 loopFn))
+
+    let tryWrappedLoopFn =
+        fn 7309 ["n"]
+            [ STry(
+                [ SLoop(3, For,
+                        Some(SVarDecl [ { Name = "i"; Kind = Var; Value = Some(num 0) } ]),
+                        Some(EBinary(Js.Lang.Ast.Lt, EVar "i", EVar "n")),
+                        Some(EAssign(EVar "i", EBinary(Js.Lang.Ast.Add, EVar "i", num 1))),
+                        []) ],
+                Some { Binding = Some "e"; Body = [] },
+                None)
+              SReturn(Some(num 0)) ]
+    expect "b74 loop prefilter skips try-wrapped loop"
+        (not (Tier.isTierLoopWorthProbing 2500 2000 3 tryWrappedLoopFn))
+
     // Consistency: never reject any function that checkTierFunctionPreEligibilityForThresholdWithEnvs accepts.
     let pureLongLoopFree =
         fn 7307 ["a"; "b"]
@@ -3437,7 +3481,7 @@ let private b73PrefilterWorthProbing _depth =
               for i in 1 .. 15 do
                   yield SVarDecl [ { Name = sprintf "v%d" i; Kind = Var; Value = Some(EBinary(Js.Lang.Ast.Add, EVar (if i = 1 then "x" else sprintf "v%d" (i - 1)), num i)) } ]
               yield SReturn(Some(EVar "v15")) ]
-    for f in [ trivialFn; callDomFn; loopFn; asyncFn; withFn; awaitFn; pureLongLoopFree ] do
+    for f in [ trivialFn; callDomFn; loopFn; callDomLoopFn; asyncFn; withFn; awaitFn; pureLongLoopFree ] do
         for th in [ 1; 100; 1000 ] do
             match Tier.checkTierFunctionPreEligibilityForThresholdWithEnvs 2500 th Set.empty Map.empty Map.empty f with
             | Ok () ->

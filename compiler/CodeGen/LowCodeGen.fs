@@ -6902,6 +6902,106 @@ let rec private genPrimopWithCallerSaved
         // strictEqual of the baseline tier, in the JS-operator frame.
         let slowAddr = BuiltinRegistry.getAddress builtins "strictEqual"
         let yes, no = (match op with JsStrictNe -> 4u, 5u | _ -> 5u, 4u)
+        let fastBytes =
+            asmBytes (fun a ->
+                let differ = a.NewLabel()
+                let bothHeap = a.NewLabel()
+                let smiCheck = a.NewLabel()
+                let checkStr = a.NewLabel()
+                let strChars = a.NewLabel()
+                let popSlow = a.NewLabel()
+                let popFalse = a.NewLabel()
+                let popTrue = a.NewLabel()
+                let goSlow = a.NewLabel()
+                let retFalse = a.NewLabel()
+                let retTrue = a.NewLabel()
+                let fin = a.NewLabel()
+                // Same 32-bit word: equal unless heap number (NaN !== NaN).
+                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R1), differ)
+                a.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+                a.Branch(CNotZero Reg.R2, retTrue)
+                a.Branch(CZero Reg.R0, retTrue)
+                a.Emit(Mc.ld8x Reg.R2 heapBaseReg Reg.R0 1 0)
+                a.Branch(CNotZero Reg.R2, retTrue)
+                a.Jump(goSlow)
+                // Different 32-bit words.
+                a.Bind differ
+                a.Emit(Masm.alu Or Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
+                a.Emit(Mc.andImm Reg.R2 6)
+                a.Branch(CNotZero Reg.R2, retFalse)
+                a.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
+                a.Emit(Mc.andImm Reg.R2 1)
+                a.Branch(CNotZero Reg.R2, retFalse)
+                // If either operand is 0 (impossible for valid JS heap refs), fall back.
+                a.Branch(CZero Reg.R0, goSlow)
+                a.Branch(CZero Reg.R1, goSlow)
+                // Test if (R0 | R1) & 1 == 0 -> both heap pointers.
+                a.Emit(Masm.alu Or Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
+                a.Branch(CTest(true, Machine.W64, Reg.R2, Imm 1L), bothHeap)
+                // Exactly one is Smi, the other is a heap pointer: load heap tag byte.
+                a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 1L), smiCheck)
+                a.Emit(Mc.ld8x Reg.R2 heapBaseReg Reg.R0 1 0)
+                a.Branch(CZero Reg.R2, goSlow)
+                a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 7L), goSlow)
+                a.Jump(retFalse)
+                a.Bind smiCheck
+                a.Emit(Mc.ld8x Reg.R2 heapBaseReg Reg.R1 1 0)
+                a.Branch(CZero Reg.R2, goSlow)
+                a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 7L), goSlow)
+                a.Jump(retFalse)
+                // Both are non-zero heap pointers: compare header tags and string prefix.
+                a.Bind bothHeap
+                a.Emit(Mc.push [Reg.R0; Reg.R1])
+                a.Emit(Mc.ld32x Reg.R0 heapBaseReg Reg.R0 1 0)
+                a.Emit(Mc.ld32x Reg.R1 heapBaseReg Reg.R1 1 0)
+                a.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 0xFFL))
+                a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 7L), popSlow)
+                a.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm 0xFFL))
+                a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 7L), popSlow)
+                // Different heap tag bytes cannot be ===.
+                a.Emit(Masm.alu Xor Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
+                a.Branch(CTest(false, Machine.W64, Reg.R2, Imm 0xFFL), popFalse)
+                // Same tag byte: Object(2), Function(3), Array(4), Symbol(5), RegExp(6) are identity-compared.
+                a.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 0xFFL))
+                a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 1L), checkStr)
+                a.Branch(CZero Reg.R2, popSlow)
+                a.Branch(CCmp(LeU, Machine.W64, Reg.R2, Imm 6L), popFalse)
+                a.Jump(popSlow)
+                // Both are String (tag == 1): compare lengths, then first 1-2 UTF-16 code units.
+                a.Bind checkStr
+                a.Emit(Mc.shrImm Reg.R0 8)
+                a.Emit(Mc.shrImm Reg.R1 8)
+                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R1), popFalse)
+                a.Branch(CZero Reg.R0, popTrue)
+                a.Emit(Mc.ld64 Reg.R1 Reg.SP 8) // orig R0 (push [R0; R1] leaves R1 at SP+0, R0 at SP+8)
+                a.Emit(Mc.add Reg.R1 heapBaseReg)
+                a.Emit(Mc.ld64 Reg.R2 Reg.SP 0) // orig R1
+                a.Emit(Mc.add Reg.R2 heapBaseReg)
+                a.Branch(CCmp(GeU, Machine.W64, Reg.R0, Imm 2L), strChars)
+                a.Emit(Masm.load Machine.W16 false Reg.R0 (Mem.at Reg.R1 (int Js.QuoteLang.TypedPtr.Offsets.StringData)))
+                a.Emit(Masm.load Machine.W16 false Reg.R1 (Mem.at Reg.R2 (int Js.QuoteLang.TypedPtr.Offsets.StringData)))
+                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R1), popFalse)
+                a.Jump(popTrue)
+                a.Bind strChars
+                a.Emit(Mc.ld32 Reg.R0 Reg.R1 (int Js.QuoteLang.TypedPtr.Offsets.StringData))
+                a.Emit(Mc.ld32 Reg.R1 Reg.R2 (int Js.QuoteLang.TypedPtr.Offsets.StringData))
+                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R1), popFalse)
+                a.Jump(popSlow)
+                a.Bind popSlow
+                a.Emit(Mc.pop [Reg.R0; Reg.R1])
+                a.Bind goSlow
+                a.Emit(Mc.zero Reg.R2)
+                a.Jump(fin)
+                a.Bind popFalse
+                a.Emit(Mc.pop [Reg.R0; Reg.R1])
+                a.Bind retFalse
+                a.Emit(movImmBest Reg.R2 1L)
+                a.Jump(fin)
+                a.Bind popTrue
+                a.Emit(Mc.pop [Reg.R0; Reg.R1])
+                a.Bind retTrue
+                a.Emit(movImmBest Reg.R2 2L)
+                a.Bind fin)
         seqList [
             loadAtomTo ctx a Reg.R0
             loadAtomTo ctx b Reg.R1
@@ -6910,116 +7010,11 @@ let rec private genPrimopWithCallerSaved
             Instr(Mc.mov32 Reg.R0 Reg.R0)
             Instr(Mc.mov32 Reg.R1 Reg.R1)
             LabelBlock [
-                ("entry", Br(Cond.CEqual(Reg.R0, Reg.R1), "same_tag", "differ"))
-                ("same_tag", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                    Br(Cond.CNotZero(Reg.R2), "true", "same_zero")
+                ("entry", seqList [
+                    Instr(fastBytes)
+                    Br(Cond.CZero Reg.R2, "slow", "fast_res")
                 ])
-                ("same_zero", Br(Cond.CZero(Reg.R0), "true", "same_heap"))
-                ("same_heap", seqList [
-                    Instr(Mc.ld8x Reg.R2 heapBaseReg Reg.R0 1 0)
-                    // Heap tag 0 is a number (NaN is not equal to itself).
-                    Br(Cond.CNotZero(Reg.R2), "true", "slow")
-                ])
-                ("differ", seqList [
-                    Instr(Masm.alu Or Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
-                    Instr(Mc.andImm Reg.R2 (int 6))
-                    Br(Cond.CNotZero(Reg.R2), "false", "differ_smi")
-                ])
-                // Both tags are 0 or 1: two small integers are unequal.
-                ("differ_smi", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
-                    Instr(Mc.andImm Reg.R2 (int 1))
-                    Br(Cond.CNotZero(Reg.R2), "false", "differ_heap_or_smi")
-                ])
-                ("differ_heap_or_smi", seqList [
-                    Instr(asmBytes (fun a ->
-                        let bothHeap = a.NewLabel()
-                        let smiCheck = a.NewLabel()
-                        let retFalse = a.NewLabel()
-                        let retTrue = a.NewLabel()
-                        let goSlow = a.NewLabel()
-                        let popSlow = a.NewLabel()
-                        let popFalse = a.NewLabel()
-                        let popTrue = a.NewLabel()
-                        let checkStr = a.NewLabel()
-                        let strLen = a.NewLabel()
-                        let strChars = a.NewLabel()
-                        // If either operand is 0 (impossible for valid JS heap refs), fall back.
-                        a.Branch(CZero Reg.R0, goSlow)
-                        a.Branch(CZero Reg.R1, goSlow)
-                        // Test if (R0 | R1) & 1 == 0 -> both heap pointers.
-                        a.Emit(Masm.alu Or Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
-                        a.Branch(CTest(true, Machine.W64, Reg.R2, Imm 1L), bothHeap)
-                        // Exactly one is Smi, the other is a heap pointer: load heap tag byte.
-                        a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 1L), smiCheck)
-                        a.Emit(Mc.ld8x Reg.R2 heapBaseReg Reg.R0 1 0)
-                        a.Branch(CZero Reg.R2, goSlow)
-                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 7L), goSlow)
-                        a.Jump(retFalse)
-                        a.Bind smiCheck
-                        a.Emit(Mc.ld8x Reg.R2 heapBaseReg Reg.R1 1 0)
-                        a.Branch(CZero Reg.R2, goSlow)
-                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 7L), goSlow)
-                        a.Jump(retFalse)
-                        // Both are non-zero heap pointers: compare header tags and string prefix.
-                        a.Bind bothHeap
-                        a.Emit(Mc.push [Reg.R0; Reg.R1])
-                        a.Emit(Mc.ld32x Reg.R0 heapBaseReg Reg.R0 1 0)
-                        a.Emit(Mc.ld32x Reg.R1 heapBaseReg Reg.R1 1 0)
-                        a.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 0xFFL))
-                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 7L), popSlow)
-                        a.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm 0xFFL))
-                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 7L), popSlow)
-                        // Different heap tag bytes cannot be ===.
-                        a.Emit(Masm.alu Xor Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
-                        a.Branch(CTest(false, Machine.W64, Reg.R2, Imm 0xFFL), popFalse)
-                        // Same tag byte: Object(2), Function(3), Array(4), Symbol(5), RegExp(6) are identity-compared.
-                        a.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 0xFFL))
-                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 1L), checkStr)
-                        a.Branch(CZero Reg.R2, popSlow)
-                        a.Branch(CCmp(LeU, Machine.W64, Reg.R2, Imm 6L), popFalse)
-                        a.Jump(popSlow)
-                        // Both are String (tag == 1): compare lengths, then first 1-2 UTF-16 code units.
-                        a.Bind checkStr
-                        a.Emit(Mc.shrImm Reg.R0 8)
-                        a.Emit(Mc.shrImm Reg.R1 8)
-                        a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R1), popFalse)
-                        a.Branch(CZero Reg.R0, popTrue)
-                        a.Bind strLen
-                        a.Emit(Mc.ld64 Reg.R1 Reg.SP 8) // orig R0 (push [R0; R1] leaves R1 at SP+0, R0 at SP+8)
-                        a.Emit(Mc.add Reg.R1 heapBaseReg)
-                        a.Emit(Mc.ld64 Reg.R2 Reg.SP 0) // orig R1
-                        a.Emit(Mc.add Reg.R2 heapBaseReg)
-                        a.Branch(CCmp(GeU, Machine.W64, Reg.R0, Imm 2L), strChars)
-                        a.Emit(Masm.load Machine.W16 false Reg.R0 (Mem.at Reg.R1 (int Js.QuoteLang.TypedPtr.Offsets.StringData)))
-                        a.Emit(Masm.load Machine.W16 false Reg.R1 (Mem.at Reg.R2 (int Js.QuoteLang.TypedPtr.Offsets.StringData)))
-                        a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R1), popFalse)
-                        a.Jump(popTrue)
-                        a.Bind strChars
-                        a.Emit(Mc.ld32 Reg.R0 Reg.R1 (int Js.QuoteLang.TypedPtr.Offsets.StringData))
-                        a.Emit(Mc.ld32 Reg.R1 Reg.R2 (int Js.QuoteLang.TypedPtr.Offsets.StringData))
-                        a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R1), popFalse)
-                        a.Jump(popSlow)
-                        a.Bind popSlow
-                        a.Emit(Mc.pop [Reg.R0; Reg.R1])
-                        a.Bind goSlow
-                        a.Emit(Mc.zero Reg.R2)
-                        let fin = a.NewLabel()
-                        a.Jump(fin)
-                        a.Bind popFalse
-                        a.Emit(Mc.pop [Reg.R0; Reg.R1])
-                        a.Bind retFalse
-                        a.Emit(movImmBest Reg.R2 1L)
-                        a.Jump(fin)
-                        a.Bind popTrue
-                        a.Emit(Mc.pop [Reg.R0; Reg.R1])
-                        a.Bind retTrue
-                        a.Emit(movImmBest Reg.R2 2L)
-                        a.Bind fin))
-                    Br(Cond.CZero Reg.R2, "slow", "differ_fast_res")
-                ])
-                ("differ_fast_res", seqList [
+                ("fast_res", seqList [
                     Instr(Mc.subImm Reg.R2 1)
                     Br(Cond.CZero Reg.R2, "false", "true")
                 ])

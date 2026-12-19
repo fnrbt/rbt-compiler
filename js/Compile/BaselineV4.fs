@@ -717,9 +717,18 @@ let private commitPublishedTier (pending: PendingTierSite) (addr: int64) : int64
     lock asyncQueueLock (fun () ->
         committedTierSites.Add(struct (pending.Site, pending.FtIdx, oldEntry))
         if pending.Trace then
-            tierWitnesses.Add(struct (pending.Site, pending.FuncId, pending.FtIdx, pending.LoopSite)))
+            tierWitnesses.Add(struct (pending.Site, pending.FuncId, pending.FtIdx, pending.LoopSite))
+        if Option.isNone pending.LoopSite && pendingTierSites.Count > 0 then
+            let siblings = ResizeArray<int>()
+            for KeyValue(s, entry) in pendingTierSites do
+                if entry.FtIdx = pending.FtIdx then
+                    siblings.Add s
+            for s in siblings do
+                pendingTierSites.Remove s |> ignore
+                Marshal.WriteInt64(nativeint (tierCellAddress s), -1L))
     pending.Publish addr
     Marshal.WriteInt64(nativeint (tierCellAddress pending.Site) + 8n, addr)
+    System.Threading.Thread.MemoryBarrier()
     Marshal.WriteInt64(nativeint (tierCellAddress pending.Site), 0L)
     if pending.Trace then
         match pending.LoopSite with
@@ -9326,10 +9335,19 @@ let private envsForLayout (layout: FunctionLayout) : Result<Map<string, int * bo
 let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
     match emitter.Tiering, emitter.Layout.Function, emitter.FunctionIndex with
     | Some options, Some fn, Some ftIdx when options.BackedgeThreshold > 0 ->
+        let isFastAsync = not options.Trace && options.BackedgeThreshold > 20
+        let maxNodes = if isFastAsync then hotTierMaxNodes () else 0
         let reason =
             if fn.Kind <> Ordinary then Some "suspendable function"
             elif not (Set.isEmpty emitter.RestFrameReadNames) then Some "rest-frame-read frame"
             elif emitter.ActiveExceptionHandlers <> 0 || not emitter.FinallyStack.IsEmpty then Some "live handler"
+            elif isFastAsync then
+                // Zero-allocation bounded pre-filter: skips oversized, call/alloc-dominated,
+                // or unreachable/unsupported loops before calling canExtractTierLoopTail,
+                // allocating a PendingTierSite/tier-site cell, or flushing the stack cache.
+                if not (Js.Compile.JsIRToHL.isTierLoopWorthProbing maxNodes options.BackedgeThreshold siteId fn) then
+                    Some "loop prefilter skipped"
+                else None
             elif not (Js.Compile.JsIRToHL.canExtractTierLoopTail siteId fn.Body) then
                 Some "not a direct function-body loop"
             else None
@@ -9338,7 +9356,7 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
             if options.Trace then
                 eprintfn "[tier-skip] backedge FuncId=%d siteId=%d: %s" fn.FuncId siteId why
         | None ->
-            let maxNodes = hotTierMaxNodes ()
+            let maxNodes = if isFastAsync then maxNodes else hotTierMaxNodes ()
             let hasEnv = emitter.Layout.NeedsEnv
             let names =
                 if hasEnv then
@@ -9348,7 +9366,7 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
                     emitter.SnapshotLocals
             let mutable preparedOpt : (Set<string> * Map<string, int * bool> * Map<string, int * int * bool>) option = None
             let siteOpt =
-                if not options.Trace && options.BackedgeThreshold > 20 then
+                if isFastAsync then
                     let bindings = emitter.Layout.Bindings
                     let globalLexicals = emitter.Layout.GlobalLexicals
                     let needsEnv = emitter.Layout.NeedsEnv
@@ -9356,6 +9374,9 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
                     let constLocals = emitter.Layout.ConstLocals
                     let parentEnvsList = emitter.Layout.ParentEnvs
                     let preCheck () =
+                        if not (Js.Compile.JsIRToHL.canExtractTierLoopTail siteId fn.Body) then
+                            Error "not a direct function-body loop"
+                        else
                         match envsForParts needsEnv envSlots constLocals parentEnvsList bindings with
                         | Error why -> Error why
                         | Ok (localEnvs, parentEnvs) ->
@@ -9403,21 +9424,43 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
                     markThisRooted emitter
                     markLocalRootDisp emitter 32
                     buf.MovImm(Reg.R11, int64 ((uint64 (tierCellAddress site))))
-                    buf.Load(Reg.R0, Reg.R11, 8)
-                    let alreadyCompiled = buf.Branch(C.notZero Reg.R0)
-                    buf.Load(Reg.R1, Reg.R11, 0)
-                    let disabled = buf.Branch(C.cmpI Le Reg.R1 0)
-                    buf.Sub(Reg.R1, 1)
-                    buf.Store(Reg.R11, 0, Reg.R1)
-                    let cold = buf.Branch(C.notZero Reg.R1)
+                    let skipPatches = ResizeArray<Site>()
+                    if not options.Trace then
+                        // Hot warmup/rejected/in-flight path: single load from +0.
+                        // +0 states: >0 counting down, 0 check +8 (compiled or invalidated), -1/-2 rejected/in-flight.
+                        buf.Load(Reg.R1, Reg.R11, 0)
+                        let notCounting = buf.Branch(C.cmpI Le Reg.R1 0)
+                        buf.Sub(Reg.R1, 1)
+                        buf.Store(Reg.R11, 0, Reg.R1)
+                        skipPatches.Add(buf.Branch(C.notZero Reg.R1))
+                        // Compilation may allocate. Re-read the receiver, callee and
+                        // every binding from the rewritten frame, not from old registers.
+                        emitPushValueStackRootFrame buf 0
+                        emitTierCompileCall buf site
+                        emitPopRootDescriptor buf
+                        skipPatches.Add(buf.Branch(C.isZero Reg.R0))
+                        let goCompiled = emitJumpInline emitter
+                        buf.PatchHere(notCounting)
+                        skipPatches.Add(buf.Branch(C.cmpI Lt Reg.R1 0))
+                        buf.Load(Reg.R0, Reg.R11, 8)
+                        skipPatches.Add(buf.Branch(C.isZero Reg.R0))
+                        buf.PatchHere(goCompiled)
+                    else
+                        buf.Load(Reg.R0, Reg.R11, 8)
+                        let alreadyCompiled = buf.Branch(C.notZero Reg.R0)
+                        buf.Load(Reg.R1, Reg.R11, 0)
+                        skipPatches.Add(buf.Branch(C.cmpI Le Reg.R1 0))
+                        buf.Sub(Reg.R1, 1)
+                        buf.Store(Reg.R11, 0, Reg.R1)
+                        skipPatches.Add(buf.Branch(C.notZero Reg.R1))
 
-                    // Compilation may allocate. Re-read the receiver, callee and
-                    // every binding from the rewritten frame, not from old registers.
-                    emitPushValueStackRootFrame buf 0
-                    emitTierCompileCall buf site
-                    emitPopRootDescriptor buf
-                    let declined = buf.Branch(C.isZero Reg.R0)
-                    buf.PatchHere(alreadyCompiled)
+                        // Compilation may allocate. Re-read the receiver, callee and
+                        // every binding from the rewritten frame, not from old registers.
+                        emitPushValueStackRootFrame buf 0
+                        emitTierCompileCall buf site
+                        emitPopRootDescriptor buf
+                        skipPatches.Add(buf.Branch(C.isZero Reg.R0))
+                        buf.PatchHere(alreadyCompiled)
 
                     // JS-call entry: receiver, count (including the closure), closure,
                     // then the canonical stack locals (plus live b4Env when NeedsEnv).
@@ -9450,7 +9493,7 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
                     buf.AdjustSp(area)
                     buf.Mov32(Reg.R0, Reg.R0)
                     emitReturnRaxWithEpilogue emitter
-                    buf.PatchAllHere([disabled; cold; declined])
+                    buf.PatchAllHere(Seq.toList skipPatches)
     | _ -> ()
 
 // ---------------------------------------------------------------------------
