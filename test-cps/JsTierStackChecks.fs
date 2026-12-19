@@ -3621,6 +3621,52 @@ run(400)"""
     finally
         Js.Program.resetForNavigation()
 
+// Batch 75 Track 1: BaselineV4 framed call/construct words save up to 16 bytes
+// plus FP/LR between the BaselineFrame.Kind descriptor and the caller return address
+// (placing it at d + 56). FuncTable.describeStack must accept it without admitting
+// stale return addresses from returned calls.
+let private b75ErrorStackFrames _depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let js = """function where() { return new Error('w').stack.split('\n') }
+function outer() { return where() }
+var a = where();
+var b = outer();
+function lineOf(s) { var m = /:(\d+):(\d+)\)?$/.exec(s); return m ? +m[1] : -1 }
+function nameOf(s) { var m = /^\s+at (\S+) \(/.exec(s); return m ? m[1] : '' }
+var r = [a[0], nameOf(a[1]), nameOf(b[1]), nameOf(b[2]), lineOf(b[2]) - lineOf(a[2]), lineOf(b[1]) === lineOf(a[1])];
+try { undefined.x } catch (e) { var s = e.stack.split('\n'); r.push(/^\s+at /.test(s[1]), lineOf(s[1]) - lineOf(a[2])) }
+try { (function inner() { null.y })() } catch (e) { r.push(nameOf(e.stack.split('\n')[1])) }
+var got1 = r.join();
+var exp1 = 'Error: w,where,where,outer,-1,true,true,5,inner';
+if (got1 !== exp1) throw new Error('stack1: got ' + got1 + ', expected ' + exp1);
+
+var o = { m() { return new Error('m') }, get g() { return new Error('g') } };
+function viaMethod() { return o.m() }
+function viaGetter() { return o.g }
+function viaCallback() { var r; [1].forEach(function cb() { r = new Error('f') }); return r }
+viaMethod();
+var g = viaGetter().stack, f = viaCallback().stack;
+var got2 = [/^\s+at viaGetter /.test(g.split('\n')[2]), !/ at (Object\.)?m \(/.test(g),
+     f.indexOf(' at cb ') > 0, f.indexOf(' at cb ') < f.indexOf(' at viaCallback ')].join();
+var exp2 = 'true,true,true,true';
+if (got2 !== exp2) throw new Error('stack2: got ' + got2 + ', expected ' + exp2);
+
+function CtorFrame() { this.err = new Error('c'); }
+function viaNew() { return new CtorFrame().err.stack; }
+var ns = viaNew();
+if (ns.indexOf(' at CtorFrame ') <= 0 || ns.indexOf(' at viaNew ') <= ns.indexOf(' at CtorFrame ')) {
+  throw new Error('stack3 (new): ' + ns);
+}
+1"""
+    try
+        let res =
+            environment [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","0"; "JS_BASELINE_V4_DEFER_BODIES","0" ] (fun () ->
+                let entry = Engine.compilePageScript jit js
+                Engine.runWithHeapNamedWithoutCheckpoint "b75-error-stack" entry)
+        expectNumber "b75 error stack frames result" 1 res
+    finally
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "gc-pushcatch-handler-phi", gcPushCatchHandlerPhiCase
       "js-idb-proxy-rest-spread", idbProxyRestAndSpreadTier
@@ -3635,6 +3681,7 @@ let cases : (string * (int -> unit)) list =
       "js-b73-tier2-prefilter-fast", b73PrefilterWorthProbing
       "js-b73-tier2-typeof-fast", b73TypeofFastPath
       "js-b73-array-capacity-header", b73ArrayCapacityHeader
+      "js-b75-error-stack-frames", b75ErrorStackFrames
       "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
       "js-tier-enter-backedge",promoted true; "js-tier-eobject-operands",objectTierOperands

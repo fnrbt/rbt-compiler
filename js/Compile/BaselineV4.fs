@@ -668,6 +668,8 @@ let private tierCellAddress = Js.Runtime.FuncTable.tierSiteAddress
 let private asyncQueueLock = obj()
 let private pendingTierSites = Dictionary<int, PendingTierSite>()
 let private inFlightTierSites = HashSet<int>()
+let private inFlightCallFtIdxs = HashSet<int>()
+let private committedCallFtIdxs = HashSet<int>()
 let private committedTierSites = ResizeArray<struct (int * int * int64)>()
 let private tierWitnesses = ResizeArray<struct (int * int * int * int option)>()
 let private asyncPendingQueue = Queue<AsyncTierJob>()
@@ -718,14 +720,17 @@ let private commitPublishedTier (pending: PendingTierSite) (addr: int64) : int64
         committedTierSites.Add(struct (pending.Site, pending.FtIdx, oldEntry))
         if pending.Trace then
             tierWitnesses.Add(struct (pending.Site, pending.FuncId, pending.FtIdx, pending.LoopSite))
-        if Option.isNone pending.LoopSite && pendingTierSites.Count > 0 then
-            let siblings = ResizeArray<int>()
-            for KeyValue(s, entry) in pendingTierSites do
-                if entry.FtIdx = pending.FtIdx then
-                    siblings.Add s
-            for s in siblings do
-                pendingTierSites.Remove s |> ignore
-                Marshal.WriteInt64(nativeint (tierCellAddress s), -1L))
+        if Option.isNone pending.LoopSite then
+            inFlightCallFtIdxs.Remove(pending.FtIdx) |> ignore
+            committedCallFtIdxs.Add(pending.FtIdx) |> ignore
+            if pendingTierSites.Count > 0 then
+                let siblings = ResizeArray<int>()
+                for KeyValue(s, entry) in pendingTierSites do
+                    if entry.FtIdx = pending.FtIdx then
+                        siblings.Add s
+                for s in siblings do
+                    pendingTierSites.Remove s |> ignore
+                    Marshal.WriteInt64(nativeint (tierCellAddress s), -1L))
     pending.Publish addr
     Marshal.WriteInt64(nativeint (tierCellAddress pending.Site) + 8n, addr)
     System.Threading.Thread.MemoryBarrier()
@@ -763,6 +768,8 @@ let private asyncCompilerLoop () =
                 Volatile.Write(&completedTierCount, completedTierQueue.Count)
             | _ ->
                 inFlightTierSites.Remove(job.Pending.Site) |> ignore
+                if Option.isNone job.Pending.LoopSite then
+                    inFlightCallFtIdxs.Remove(job.Pending.FtIdx) |> ignore
             compilerActive <- false
             Monitor.PulseAll(asyncQueueLock))
 
@@ -804,7 +811,9 @@ let drainCompletedPageTiers () =
                             eprintfn "[tier-error] site=%d: %s" pending.Site (ex.ToString())
                             pending.RejectSite ()
                     lock asyncQueueLock (fun () ->
-                        inFlightTierSites.Remove(pending.Site) |> ignore))
+                        inFlightTierSites.Remove(pending.Site) |> ignore
+                        if Option.isNone pending.LoopSite then
+                            inFlightCallFtIdxs.Remove(pending.FtIdx) |> ignore))
 
 let hasPendingAsyncPageTiers () =
     lock asyncQueueLock (fun () ->
@@ -877,6 +886,8 @@ let invalidatePageTiers () =
                     Marshal.WriteInt64(nativeint (tierCellAddress site), 0L)
                     Marshal.WriteInt64(nativeint (tierCellAddress site) + 8n, 0L)
                 inFlightTierSites.Clear()
+                inFlightCallFtIdxs.Clear()
+                committedCallFtIdxs.Clear()
                 asyncPendingQueue.Clear()
                 completedTierQueue.Clear()
                 Volatile.Write(&completedTierCount, 0)
@@ -935,12 +946,28 @@ let private tierCompileDelegate = TierCompileDelegate(fun site ->
                 preInternAllowedGlobals allowedGlobals
                 let enqueued =
                     lock asyncQueueLock (fun () ->
-                        if Volatile.Read(&tierGeneration) <> gen || asyncPendingQueue.Count >= maxAsyncPendingJobs then
+                        let redundantBackedge =
+                            not pending.Trace
+                            && Option.isSome pending.LoopSite
+                            && (inFlightCallFtIdxs.Contains pending.FtIdx || committedCallFtIdxs.Contains pending.FtIdx)
+                        if redundantBackedge
+                           || Volatile.Read(&tierGeneration) <> gen
+                           || asyncPendingQueue.Count >= maxAsyncPendingJobs then
                             false
                         else
                             // -2L marks an in-flight async compile; both call and backedge probes branch past <= 0.
                             Marshal.WriteInt64(nativeint (tierCellAddress site), -2L)
                             inFlightTierSites.Add(site) |> ignore
+                            if Option.isNone pending.LoopSite then
+                                inFlightCallFtIdxs.Add(pending.FtIdx) |> ignore
+                                if not pending.Trace && pendingTierSites.Count > 0 then
+                                    let siblings = ResizeArray<int>()
+                                    for KeyValue(s, entry) in pendingTierSites do
+                                        if entry.FtIdx = pending.FtIdx then
+                                            siblings.Add s
+                                    for s in siblings do
+                                        pendingTierSites.Remove s |> ignore
+                                        Marshal.WriteInt64(nativeint (tierCellAddress s), -1L)
                             asyncPendingQueue.Enqueue({ Pending = pending; Generation = gen; HeapBase = heapBase; Witness = witness })
                             ensureCompilerThreadStarted ()
                             Monitor.PulseAll(asyncQueueLock)

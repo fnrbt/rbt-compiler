@@ -341,12 +341,14 @@ let describeStack (low: int64) (high: int64) (limit: int) : string =
             while d >= low && d + 32L <= high && steps < 100000 do
                 if Marshal.ReadInt64(nativeint (d + 8L)) = Js.Runtime.Context.BaselineFrame.Kind then
                     // The return address is the first one above the 32-byte descriptor:
-                    // alignment padding may sit between them, so not necessarily at d + 32.
+                    // framed call/construct/builtin words may save up to 16 bytes
+                    // (e.g. saved R15/evalSp) and FP/LR between the descriptor and the
+                    // return address, placing it up to d + 56.
                     let mutable k = 0
                     let mutable hit = false
                     while not hit && k < candidates.Count do
                         let struct(slot, _, _) = candidates.[k]
-                        if slot >= d + 32L && slot < d + 48L then
+                        if slot >= d + 32L && slot < d + 64L then
                             accepted.Add slot |> ignore
                             hit <- true
                         k <- k + 1

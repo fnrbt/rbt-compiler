@@ -5617,170 +5617,147 @@ let rec private genPrimopWithCallerSaved
             ]) ]
 
     // Helper: relational operator with Smi, string (lexicographic), and float paths
+    // collapsed into a single asmBytes block (eliminates ~25 CFG blocks per `<`/`<=`/`>`/`>=`).
     let jsRelational a b smiCC strCC strLenCC floatCC (slowName: string) (swapped: bool) =
         let slowAddr = BuiltinRegistry.getAddress builtins slowName
+        let fastBytes =
+            asmBytes (fun asm ->
+                let notBothSmi = asm.NewLabel()
+                let aIsSmi = asm.NewLabel()
+                let aIsHeap = asm.NewLabel()
+                let aIsNum = asm.NewLabel()
+                let bSmiForANum = asm.NewLabel()
+                let floatASmi = asm.NewLabel()
+                let floatAHeapBSmi = asm.NewLabel()
+                let floatBothHeap = asm.NewLabel()
+                let floatOp = asm.NewLabel()
+                let aIsStr = asm.NewLabel()
+                let strCmp = asm.NewLabel()
+                let strLoopTest = asm.NewLabel()
+                let strLoopBody = asm.NewLabel()
+                let strDiff = asm.NewLabel()
+                let strLenCmp = asm.NewLabel()
+                let slow = asm.NewLabel()
+                let fin = asm.NewLabel()
+                // Both-SMI check: (a & 7) == 1 && (b & 7) == 1
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), notBothSmi)
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm 7L))
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), notBothSmi)
+                asm.Emit(Mc.setCond (CCmp(smiCC, Machine.W32, Reg.R0, Rg Reg.R1)) Reg.R0)
+                asm.Emit(Mc.addImm Reg.R0 4)
+                asm.Emit(movImmBest Reg.R2 1L)
+                asm.Jump(fin)
+                // Not both SMI: classify A and B without pushing originals (slow reloads from ctx)
+                asm.Bind notBothSmi
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+                asm.Branch(CZero Reg.R2, aIsHeap)
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), slow)
+                // A is SMI: check if B is HeapNumber
+                asm.Bind aIsSmi
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm 7L))
+                asm.Branch(CNotZero Reg.R2, slow)
+                asm.Emit(Mc.ld8x Reg.R2 heapBaseReg Reg.R1 1 0)
+                asm.Branch(CZero Reg.R2, floatASmi)
+                asm.Jump(slow)
+                // A is heap: 0=Number, 1=String, other=slow
+                asm.Bind aIsHeap
+                asm.Emit(Mc.ld8x Reg.R2 heapBaseReg Reg.R0 1 0)
+                asm.Branch(CZero Reg.R2, aIsNum)
+                asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 1L), aIsStr)
+                asm.Jump(slow)
+                // A is HeapNumber
+                asm.Bind aIsNum
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm 7L))
+                asm.Branch(CNotZero Reg.R2, bSmiForANum)
+                asm.Emit(Mc.ld8x Reg.R2 heapBaseReg Reg.R1 1 0)
+                asm.Branch(CZero Reg.R2, floatBothHeap)
+                asm.Jump(slow)
+                asm.Bind bSmiForANum
+                asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 1L), floatAHeapBSmi)
+                asm.Jump(slow)
+                // A is String: check B is also String
+                asm.Bind aIsStr
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm 7L))
+                asm.Branch(CNotZero Reg.R2, slow)
+                asm.Emit(Mc.ld8x Reg.R2 heapBaseReg Reg.R1 1 0)
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), slow)
+                asm.Bind strCmp
+                asm.Emit(Mc.push [Reg.R8; Reg.R9; Reg.R10; Reg.R11])
+                asm.Emit(Mc.add Reg.R0 heapBaseReg)
+                asm.Emit(Mc.add Reg.R1 heapBaseReg)
+                asm.Emit(Mc.ld32 Reg.R8 Reg.R0 0)
+                asm.Emit(Mc.shrImm Reg.R8 8)
+                asm.Emit(Mc.ld32 Reg.R9 Reg.R1 0)
+                asm.Emit(Mc.shrImm Reg.R9 8)
+                asm.Emit(Mc.mov Reg.R2 Reg.R8)
+                let useLenA = asm.NewLabel()
+                asm.Branch(CCmp(GeU, Machine.W64, Reg.R9, Rg Reg.R2), useLenA)
+                asm.Emit(Mc.mov Reg.R2 Reg.R9)
+                asm.Bind useLenA
+                asm.Emit(Mc.addImm Reg.R0 4)
+                asm.Emit(Mc.addImm Reg.R1 4)
+                asm.Bind strLoopTest
+                asm.Branch(CZero Reg.R2, strLenCmp)
+                asm.Bind strLoopBody
+                asm.Emit(Mc.ld16 Reg.R10 Reg.R0 0)
+                asm.Emit(Mc.ld16 Reg.R11 Reg.R1 0)
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R10, Rg Reg.R11), strDiff)
+                asm.Emit(Mc.addImm Reg.R0 2)
+                asm.Emit(Mc.addImm Reg.R1 2)
+                asm.Emit(Mc.subImm Reg.R2 1)
+                asm.Jump(strLoopTest)
+                asm.Bind strDiff
+                asm.Emit(Mc.setCond (CCmp(strCC, Machine.W64, Reg.R10, Rg Reg.R11)) Reg.R0)
+                asm.Emit(Mc.addImm Reg.R0 4)
+                asm.Emit(Mc.pop [Reg.R8; Reg.R9; Reg.R10; Reg.R11])
+                asm.Emit(movImmBest Reg.R2 1L)
+                asm.Jump(fin)
+                asm.Bind strLenCmp
+                asm.Emit(Mc.setCond (CCmp(strLenCC, Machine.W64, Reg.R8, Rg Reg.R9)) Reg.R0)
+                asm.Emit(Mc.addImm Reg.R0 4)
+                asm.Emit(Mc.pop [Reg.R8; Reg.R9; Reg.R10; Reg.R11])
+                asm.Emit(movImmBest Reg.R2 1L)
+                asm.Jump(fin)
+                // Float fast paths
+                asm.Bind floatASmi
+                asm.Emit(Mc.sext32 Reg.R0 Reg.R0)
+                asm.Emit(Mc.sarImm Reg.R0 3)
+                asm.Emit(Masm.intToFloat true Machine.W64 Machine.Double FReg.F0 Reg.R0)
+                asm.Emit(Mc.add Reg.R1 heapBaseReg)
+                asm.Emit(Masm.fLoad Machine.Double FReg.F1 (Mem.at Reg.R1 4))
+                asm.Jump(floatOp)
+                asm.Bind floatAHeapBSmi
+                asm.Emit(Mc.add Reg.R0 heapBaseReg)
+                asm.Emit(Masm.fLoad Machine.Double FReg.F0 (Mem.at Reg.R0 4))
+                asm.Emit(Mc.sext32 Reg.R1 Reg.R1)
+                asm.Emit(Mc.sarImm Reg.R1 3)
+                asm.Emit(Masm.intToFloat true Machine.W64 Machine.Double FReg.F1 Reg.R1)
+                asm.Jump(floatOp)
+                asm.Bind floatBothHeap
+                asm.Emit(Mc.add Reg.R0 heapBaseReg)
+                asm.Emit(Masm.fLoad Machine.Double FReg.F0 (Mem.at Reg.R0 4))
+                asm.Emit(Mc.add Reg.R1 heapBaseReg)
+                asm.Emit(Masm.fLoad Machine.Double FReg.F1 (Mem.at Reg.R1 4))
+                asm.Bind floatOp
+                asm.Emit(Mc.setCond (CFloat(floatCC, Machine.Double, FReg.F0, FReg.F1)) Reg.R0)
+                asm.Emit(Mc.addImm Reg.R0 4)
+                asm.Emit(movImmBest Reg.R2 1L)
+                asm.Jump(fin)
+                asm.Bind slow
+                asm.Emit(Mc.zero Reg.R2)
+                asm.Bind fin)
         seqList [
             loadAtomTo ctx a Reg.R0
             loadAtomTo ctx b Reg.R1
-            // Both-SMI check: verify both tags are exactly 1 (not 3=undefined or 5=true)
-            Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-            Instr(Mc.subImm Reg.R2 (int 1))
             LabelBlock [
-                ("smi_chkA", Br(Cond.CZero(Reg.R2), "smi_chkB", "not_both_smi"))
-                ("smi_chkB", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Br(Cond.CZero(Reg.R2), "smi", "not_both_smi")
+                ("cmp_fast", seqList [
+                    Instr(fastBytes)
+                    Br(Cond.CZero Reg.R2, "cmp_slow", "done")
                 ])
-                ("smi", seqList [
-                    // 32-bit compare so signed conditions use bit 31 as sign
-                    Instr(Mc.setCond (CCmp(smiCC, Machine.W32, Reg.R0, Rg Reg.R1)) Reg.R0)
-                    Instr(Mc.addImm Reg.R0 (int 4))
-                    Goto "done"
-                ])
-                // Not both SMI: save originals on stack, then classify types
-                ("not_both_smi", seqList [
-                    Instr(Mc.push [Reg.R0; Reg.R1])  // save original a, b
-                    // Classify A: check low 3-bit tag (0=heap, 1=smi, 2+=null/undef/bool → slow)
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                    Br(Cond.CZero(Reg.R2), "chk_a_heap", "chk_a_smi_or_special")
-                ])
-                ("chk_a_smi_or_special", seqList [
-                    // RDX = tag & 7; if tag == 1 → SMI, else (2,3,4,5) → special → slow
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Br(Cond.CZero(Reg.R2), "a_is_smi", "cmp_slow")
-                ])
-                // A is SMI: check if B is a heap number → fast float path
-                ("a_is_smi", seqList [
-                    // B could be heap, null, undefined, bool — check tag
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
-                    Br(Cond.CZero(Reg.R2), "a_smi_b_heap", "cmp_slow")
-                ])
-                ("a_smi_b_heap", seqList [
-                    // B is heap: check heap tag for HeapNumber
-                    Instr(Mc.ld8x Reg.R2 heapBaseReg Reg.R1 1 0)
-                    // HeapTag 0 = Number → float fast path
-                    Br(Cond.CZero(Reg.R2), "float_a_smi", "cmp_slow")
-                ])
-                // A is heap: check heap tag
-                ("chk_a_heap", seqList [
-                    Instr(Mc.ld8x Reg.R2 heapBaseReg Reg.R0 1 0)
-                    // 0=Number, 1=String, other=slow
-                    Br(Cond.CZero(Reg.R2), "a_is_num", "chk_a_str")
-                ])
-                // A is HeapNumber: check B type (tag & 7)
-                ("a_is_num", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
-                    Br(Cond.CZero(Reg.R2), "chk_b_for_anum", "chk_b_smi_for_anum")
-                ])
-                ("chk_b_smi_for_anum", seqList [
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Br(Cond.CZero(Reg.R2), "float_a_heap_b_smi", "cmp_slow")
-                ])
-                ("chk_b_for_anum", seqList [
-                    // B is heap: check if HeapNumber
-                    Instr(Mc.ld8x Reg.R2 heapBaseReg Reg.R1 1 0)
-                    Br(Cond.CZero(Reg.R2), "float_both_heap", "cmp_slow")
-                ])
-                // A has HeapTag != 0: check if string
-                ("chk_a_str", seqList [
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Br(Cond.CZero(Reg.R2), "a_is_str", "cmp_slow")
-                ])
-                // A is string: check if B is also a string (check tag & 7 first)
-                ("a_is_str", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
-                    Br(Cond.CZero(Reg.R2), "chk_b_str_tag", "cmp_slow")
-                ])
-                ("chk_b_str_tag", seqList [
-                    Instr(Mc.ld8x Reg.R2 heapBaseReg Reg.R1 1 0)
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Br(Cond.CZero(Reg.R2), "str_cmp", "cmp_slow")
-                ])
-                // Both strings: lexicographic comparison
-                ("str_cmp", seqList [
-                    Instr(Mc.push [Reg.R8; Reg.R9; Reg.R10; Reg.R11])
-                    Heap.addBase Reg.R0
-                    Heap.addBase Reg.R1
-                    Instr(Mc.ld32 Reg.R8 Reg.R0 0)
-                    Instr(Mc.shrImm Reg.R8 8)
-                    Instr(Mc.ld32 Reg.R9 Reg.R1 0)
-                    Instr(Mc.shrImm Reg.R9 8)
-                    Instr(Mc.mov Reg.R2 Reg.R8)
-                ])
-                ("str_min", Br(Cond.CBelow(Reg.R9, Reg.R2), "str_use_b", "str_loop_init"))
-                ("str_use_b", seqList [
-                    Instr(Mc.mov Reg.R2 Reg.R9)
-                    Goto "str_loop_init"
-                ])
-                ("str_loop_init", seqList [
-                    Instr(Mc.addImm Reg.R0 (int 4))
-                    Instr(Mc.addImm Reg.R1 (int 4))
-                ])
-                ("str_loop_test", Br(Cond.CZero(Reg.R2), "str_len_cmp", "str_loop_body"))
-                ("str_loop_body", seqList [
-                    Instr(Mc.ld16 Reg.R10 Reg.R0 0)
-                    Instr(Mc.ld16 Reg.R11 Reg.R1 0)
-                ])
-                ("str_char_eq", Br(Cond.CEqual(Reg.R10, Reg.R11), "str_next", "str_diff"))
-                ("str_diff", seqList [
-                    Instr(Mc.setCond (CCmp(strCC, Machine.W64, Reg.R10, Rg Reg.R11)) Reg.R0)
-                    Instr(Mc.addImm Reg.R0 (int 4))
-                    Instr(Mc.pop [Reg.R8; Reg.R9; Reg.R10; Reg.R11])
-                    Instr(Mc.adjustSp (Js.Asm.Abi.pushSize 2))  // discard saved originals
-                    Goto "done"
-                ])
-                ("str_next", seqList [
-                    Instr(Mc.addImm Reg.R0 (int 2))
-                    Instr(Mc.addImm Reg.R1 (int 2))
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Goto "str_loop_test"
-                ])
-                ("str_len_cmp", seqList [
-                    Instr(Mc.setCond (CCmp(strLenCC, Machine.W64, Reg.R8, Rg Reg.R9)) Reg.R0)
-                    Instr(Mc.addImm Reg.R0 (int 4))
-                    Instr(Mc.pop [Reg.R8; Reg.R9; Reg.R10; Reg.R11])
-                    Instr(Mc.adjustSp (Js.Asm.Abi.pushSize 2))  // discard saved originals
-                    Goto "done"
-                ])
-                // Numeric float paths: A=SMI, B=HeapNumber
-                ("float_a_smi", seqList [
-                    Instr(Mc.sext32 Reg.R0 Reg.R0)
-                    Instr(Mc.sarImm Reg.R0 3)
-                    Instr(Masm.intToFloat true Machine.W64 Machine.Double FReg.F0 Reg.R0)
-                    Heap.addBase Reg.R1
-                    Instr(Masm.fLoad Machine.Double FReg.F1 (Mem.at Reg.R1 4))
-                    Goto "float_op"
-                ])
-                // A=HeapNumber, B=SMI
-                ("float_a_heap_b_smi", seqList [
-                    Heap.addBase Reg.R0
-                    Instr(Masm.fLoad Machine.Double FReg.F0 (Mem.at Reg.R0 4))
-                    Instr(Mc.sext32 Reg.R1 Reg.R1)
-                    Instr(Mc.sarImm Reg.R1 3)
-                    Instr(Masm.intToFloat true Machine.W64 Machine.Double FReg.F1 Reg.R1)
-                    Goto "float_op"
-                ])
-                // Both HeapNumber
-                ("float_both_heap", seqList [
-                    Heap.addBase Reg.R0
-                    Instr(Masm.fLoad Machine.Double FReg.F0 (Mem.at Reg.R0 4))
-                    Heap.addBase Reg.R1
-                    Instr(Masm.fLoad Machine.Double FReg.F1 (Mem.at Reg.R1 4))
-                    Goto "float_op"
-                ])
-                ("float_op", seqList [
-                    // Ordered float relation: false when either side is NaN.
-                    Instr(Mc.setCond (CFloat(floatCC, Machine.Double, FReg.F0, FReg.F1)) Reg.R0)
-                    Instr(Mc.addImm Reg.R0 (int 4))
-                    Instr(Mc.adjustSp (Js.Asm.Abi.pushSize 2))  // discard saved originals
-                    Goto "done"
-                ])
-                // Slow path: restore the originals; the shared relational operation
-                // (ToPrimitive, strings, BigInt; what the baseline tier calls), in the
-                // JS-operator frame. `a > b` is LessThan(b, a), as on the baseline tier.
                 ("cmp_slow", seqList [
-                    Instr(Mc.pop [Reg.R0; Reg.R1])   // restore original a, b
+                    loadAtomTo ctx a Reg.R0
+                    loadAtomTo ctx b Reg.R1
                     enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
                     loadJsOpSlot Reg.R0 0
                     loadJsOpSlot Reg.R1 1
@@ -6593,91 +6570,88 @@ let rec private genPrimopWithCallerSaved
     // JS semantics operations
     | LowJsOp(JsAdd), [a; b] ->
         let slowAddr = BuiltinRegistry.getAddress builtins "js_add_slow_runtime"
-        // JsAdd does NOT use jsArithNorm: we must pass original tagged values to
-        // js_add_slow so it can distinguish string coercion (true→"true") from
-        // number coercion (true→1). Use strict Smi check: (v & 7) == 1 to avoid
-        // treating true(101) or undefined(011) as Smi.
+        let fastBytes =
+            asmBytes (fun asm ->
+                let fail = asm.NewLabel()
+                let fin = asm.NewLabel()
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), fail)
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm 7L))
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), fail)
+                asm.Emit(Mc.sext32 Reg.R0 Reg.R0)
+                asm.Emit(Mc.sext32 Reg.R1 Reg.R1)
+                asm.Emit(Mc.add Reg.R0 Reg.R1)
+                asm.Emit(Mc.subImm Reg.R0 1)
+                asm.Emit(Mc.sext32 Reg.R2 Reg.R0)
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R2), fail)
+                asm.Emit(Mc.mov32 Reg.R0 Reg.R0)
+                asm.Emit(movImmBest Reg.R2 1L)
+                asm.Jump(fin)
+                asm.Bind fail
+                asm.Emit(Mc.zero Reg.R2)
+                asm.Bind fin)
         seqList [
             loadAtomTo ctx a Reg.R0
             loadAtomTo ctx b Reg.R1
             LabelBlock [
-                // Strict Smi check for a: (a & 7) == 1
-                ("smi_chkA", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Br(Cond.CNotZero(Reg.R2), "slow", "smi_chkB")
+                ("add_fast", seqList [
+                    Instr(fastBytes)
+                    Br(Cond.CZero Reg.R2, "slow", "done")
                 ])
-                // Strict Smi check for b: (b & 7) == 1
-                ("smi_chkB", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Br(Cond.CNotZero(Reg.R2), "slow", "smi")
-                ])
-                ("smi", seqList [
-                    // Both Smi: add tagged values, subtract tag
-                    // Save originals for overflow fallback
-                    Instr(Mc.push [Reg.R0; Reg.R1])
-                    // Sign-extend 32-bit tagged values to 64-bit before arithmetic
-                    Instr(Mc.sext32 Reg.R0 Reg.R0)
-                    Instr(Mc.sext32 Reg.R1 Reg.R1)
-                    Instr(Mc.add Reg.R0 Reg.R1)
-                    Instr(Mc.subImm Reg.R0 (int 1))
-                    // Check overflow: does result fit in signed 32 bits?
-                    Instr(Mc.sext32 Reg.R2 Reg.R0)
-                    Br(Cond.CNotEqual(Reg.R0, Reg.R2), "add_overflow", "add_ok")
-                ])
-                ("add_ok", seqList [
-                    Instr(Mc.adjustSp (Js.Asm.Abi.pushSize 2))  // discard saved values
-                    Instr(Mc.mov32 Reg.R0 Reg.R0)
+                ("slow", seqList [
+                    loadAtomTo ctx a Reg.R0
+                    loadAtomTo ctx b Reg.R1
+                    enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
+                    loadJsOpSlot Reg.R0 0
+                    loadJsOpSlot Reg.R1 1
+                    callInJsOpFrame slowAddr [ Rg Reg.R1; Rg Reg.R0 ]
+                    leaveJsOpSlowPath 2
                     Goto "done"
                 ])
-                ("add_overflow", seqList [
-                    Instr(Mc.pop [Reg.R0; Reg.R1])   // restore the saved originals
-                    Goto "slow"
-                ])
-                yield! genArithSlowWithConversion slowAddr "done"
                 ("done", Nil)
             ]
         ]
 
     | LowJsOp(JsSub), [a; b] ->
         let slowAddr = BuiltinRegistry.getAddress builtins "js_sub_slow_runtime"
+        let fastBytes =
+            asmBytes (fun asm ->
+                let fail = asm.NewLabel()
+                let fin = asm.NewLabel()
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), fail)
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm 7L))
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), fail)
+                asm.Emit(Mc.sext32 Reg.R0 Reg.R0)
+                asm.Emit(Mc.sext32 Reg.R1 Reg.R1)
+                asm.Emit(Mc.sub Reg.R0 Reg.R1)
+                asm.Emit(Mc.addImm Reg.R0 1)
+                asm.Emit(Mc.sext32 Reg.R2 Reg.R0)
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R2), fail)
+                asm.Emit(Mc.mov32 Reg.R0 Reg.R0)
+                asm.Emit(movImmBest Reg.R2 1L)
+                asm.Jump(fin)
+                asm.Bind fail
+                asm.Emit(Mc.zero Reg.R2)
+                asm.Bind fin)
         seqList [
             loadAtomTo ctx a Reg.R0
             loadAtomTo ctx b Reg.R1
             LabelBlock [
-                ("smi_chkA", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Br(Cond.CNotZero(Reg.R2), "slow", "smi_chkB")
+                ("sub_fast", seqList [
+                    Instr(fastBytes)
+                    Br(Cond.CZero Reg.R2, "slow", "done")
                 ])
-                ("smi_chkB", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Br(Cond.CNotZero(Reg.R2), "slow", "smi")
-                ])
-                ("smi", seqList [
-                    // Save originals for overflow fallback
-                    Instr(Mc.push [Reg.R0; Reg.R1])
-                    // Sign-extend 32-bit tagged values to 64-bit before arithmetic
-                    Instr(Mc.sext32 Reg.R0 Reg.R0)
-                    Instr(Mc.sext32 Reg.R1 Reg.R1)
-                    Instr(Mc.sub Reg.R0 Reg.R1)
-                    Instr(Mc.addImm Reg.R0 (int 1))
-                    // Check overflow: does result fit in signed 32 bits?
-                    Instr(Mc.sext32 Reg.R2 Reg.R0)
-                    Br(Cond.CNotEqual(Reg.R0, Reg.R2), "sub_overflow", "sub_ok")
-                ])
-                ("sub_ok", seqList [
-                    Instr(Mc.adjustSp (Js.Asm.Abi.pushSize 2))
-                    Instr(Mc.mov32 Reg.R0 Reg.R0)
+                ("slow", seqList [
+                    loadAtomTo ctx a Reg.R0
+                    loadAtomTo ctx b Reg.R1
+                    enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
+                    loadJsOpSlot Reg.R0 0
+                    loadJsOpSlot Reg.R1 1
+                    callInJsOpFrame slowAddr [ Rg Reg.R1; Rg Reg.R0 ]
+                    leaveJsOpSlowPath 2
                     Goto "done"
                 ])
-                ("sub_overflow", seqList [
-                    Instr(Mc.pop [Reg.R0; Reg.R1])   // restore the saved originals
-                    Goto "slow"
-                ])
-                yield! genArithSlowWithConversion slowAddr "done"
                 ("done", Nil)
             ]
         ]
@@ -8352,8 +8326,8 @@ let private structuredSequence (acc: ResizeArray<S>) =
 /// A named read (LetICGet): inline 4-entry polymorphic fast path (own-data,
 /// own-accessor, and inherited/negative-missing/inherited-accessor with
 /// prototype + empty-dynmap + validity-cell guards; Proxy objects bypass to
-/// baseline_named_get) before entering the root frame or saving allocatable
-/// registers; misses fall back to ic_slow_get.
+/// baseline_named_get) collapsed into asmBytes (~13 CFG blocks instead of ~103)
+/// before entering the root frame or saving allocatable registers.
 let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRootFrame: GcStackMap option) (loc: Location) (obj: Atom) (propHash: int64) (icDataAddr: int64) (lbl: string -> string) (doneS: S) : S =
     let regsToSave = allocatableRegs
     let saveInstrs = [ Instr(Mc.push regsToSave) ]
@@ -8363,132 +8337,156 @@ let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRoo
     let useProxyFastBypass = proxyShapeId <> 0L && baselineNamedGetAddr <> 0L
     // ic_slow_get(obj, propHash, icData) / baseline_named_get(obj, nameStr): stack words from [SP] up.
     let reserve = outgoingWordsBytes (Js.Asm.Abi.pushSize regsToSave.Length) 3
+    // Exit codes in R2: 0 = hit (value in R0), 1 = slow miss, 2 = getter hit (fn ref in R1).
+    let icGetFastBytes =
+        asmBytes (fun a ->
+            let slow = a.NewLabel()
+            let getter = a.NewLabel()
+            let hit = a.NewLabel()
+            let fin = a.NewLabel()
+            let entryLabels = Array.init 4 (fun _ -> a.NewLabel())
+            a.Branch(CZero Reg.R0, slow)
+            a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), slow)
+            a.Emit(Mc.add Reg.R0 heapBaseReg)
+            a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
+            a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 2L), slow)
+            if proxyShapeId <> 0L then
+                a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm proxyShapeId), slow)
+            a.Emit(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
+            a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
+            a.Branch(CZero Reg.R2, slow)
+            for entry in 0 .. 3 do
+                let ownLbl = a.NewLabel()
+                let nonOwnLbl = a.NewLabel()
+                let ownAccLbl = a.NewLabel()
+                let inhLbl = a.NewLabel()
+                let inhReloadNext = a.NewLabel()
+                let inhVcLbl = a.NewLabel()
+                let inhAccLbl = a.NewLabel()
+                let nextLbl = if entry < 3 then entryLabels.[entry + 1] else slow
+                let inhNextLbl = if entry < 3 then inhReloadNext else slow
+                a.Bind entryLabels.[entry]
+                if entry > 0 then
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
+                    a.Branch(CCmp(Machine.Le, Machine.W32, Reg.R2, Imm(int64 entry)), slow)
+                a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset entry)), nextLbl)
+                a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset entry))
+                a.Branch(CZero Reg.R2, ownLbl)
+                a.Bind nonOwnLbl
+                a.Branch(CCmp(Machine.Lt, Machine.W32, Reg.R2, Imm 0L), inhLbl)
+                a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm(int64 IcLayout.ownAccessorGuardId)), ownAccLbl)
+                a.Jump(slow)
+                a.Bind ownLbl
+                a.Emit(Mc.ld32 Reg.R1 Reg.R1 (IcLayout.entryByteOffset entry))
+                a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objSlots)
+                a.Emit(Mc.add Reg.R0 heapBaseReg)
+                a.Emit(Mc.add Reg.R0 Reg.R1)
+                a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.slotFromEnd)
+                a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R0, Imm 7L), slow)
+                a.Jump(hit)
+                a.Bind ownAccLbl
+                a.Emit(Mc.ld32 Reg.R1 Reg.R1 (IcLayout.entryByteOffset entry))
+                a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objSlots)
+                a.Emit(Mc.add Reg.R2 heapBaseReg)
+                a.Emit(Mc.add Reg.R2 Reg.R1)
+                a.Emit(Mc.ld32 Reg.R2 Reg.R2 IcLayout.slotFromEnd)
+                a.Branch(CZero Reg.R2, slow)
+                a.Branch(CTest(false, Machine.W64, Reg.R2, Imm 7L), slow)
+                a.Jump(getter)
+                a.Bind inhLbl
+                a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProto32Offset entry))
+                a.Branch(CZero Reg.R2, nextLbl)
+                a.Emit(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objSlots)
+                a.Branch(CZero Reg.R1, inhNextLbl)
+                a.Emit(Mc.add Reg.R1 heapBaseReg)
+                a.Emit(Mc.ld32 Reg.R1 Reg.R1 4)
+                a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R1, Rg Reg.R2), inhNextLbl)
+                a.Emit(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objDynMapRef)
+                a.Branch(CZero Reg.R1, inhVcLbl)
+                a.Branch(CTest(false, Machine.W64, Reg.R1, Imm 7L), slow)
+                a.Emit(Mc.add Reg.R1 heapBaseReg)
+                a.Emit(Mc.ld8 Reg.R2 Reg.R1 0)
+                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm(int64 IcLayout.dynMapTag)), slow)
+                a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.dynMapLiveCountSmiDisp)
+                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), slow)
+                a.Bind inhVcLbl
+                a.Emit(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
+                a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset entry))
+                a.Emit(Mc.mov Reg.R0 Reg.R2)
+                a.Emit(Mc.andImm Reg.R0 IcLayout.inheritedCellMask)
+                a.Branch(CZero Reg.R0, slow)
+                a.Emit(Context.loadFieldBytes Reg.R1 IcLayout.validityCellBaseOffset)
+                a.Emit(Mc.add Reg.R1 Reg.R0)
+                a.Emit(Mc.ld32 Reg.R0 Reg.R1 0)
+                a.Branch(CZero Reg.R0, slow)
+                a.Emit(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
+                a.Emit(Mc.ld32 Reg.R0 Reg.R1 (IcLayout.entryByteOffset entry))
+                a.Branch(CTest(false, Machine.W32, Reg.R2, Imm(int64 IcLayout.inheritedAccessorFlag)), inhAccLbl)
+                a.Jump(hit)
+                a.Bind inhAccLbl
+                a.Emit(Mc.mov Reg.R2 Reg.R0)
+                a.Branch(CZero Reg.R2, slow)
+                a.Branch(CTest(false, Machine.W64, Reg.R2, Imm 7L), slow)
+                a.Jump(getter)
+                if entry < 3 then
+                    a.Bind inhReloadNext
+                    a.Emit(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
+                    a.Jump(nextLbl)
+            a.Bind hit
+            a.Emit(Mc.zero Reg.R2)
+            a.Jump(fin)
+            a.Bind getter
+            a.Emit(Mc.mov Reg.R1 Reg.R2)
+            a.Emit(movImmBest Reg.R2 2L)
+            a.Jump(fin)
+            a.Bind slow
+            a.Emit(movImmBest Reg.R2 1L)
+            a.Bind fin)
+    let slowProxyBytes =
+        if not useProxyFastBypass then [||]
+        else
+            asmBytes (fun a ->
+                let miss = a.NewLabel()
+                let fwdLoop = a.NewLabel()
+                let notFwd = a.NewLabel()
+                let fin = a.NewLabel()
+                a.Branch(CZero Reg.R0, miss)
+                a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), miss)
+                a.Bind fwdLoop
+                a.Emit(Mc.add Reg.R0 heapBaseReg)
+                a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
+                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 7L), notFwd)
+                a.Emit(Mc.ld32 Reg.R0 Reg.R0 4)
+                a.Branch(CZero Reg.R0, miss)
+                a.Jump(fwdLoop)
+                a.Bind notFwd
+                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 2L), miss)
+                a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm proxyShapeId), miss)
+                a.Emit(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
+                a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.nameMagicOffset)
+                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm(int64 IcLayout.nameMagicValue)), miss)
+                a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.nameStrOffset)
+                a.Emit(movImmBest Reg.R0 1L)
+                a.Jump(fin)
+                a.Bind miss
+                a.Emit(Mc.zero Reg.R0)
+                a.Bind fin)
     LabelBlock [
         yield (lbl "fast", seqList [
             loadAtom ctx obj
-            Br(Cond.CZero Reg.R0, lbl "slow", lbl "f_tag")
+            Instr(icGetFastBytes)
+            Br(Cond.CZero Reg.R2, lbl "f_hit", lbl "f_miss")
         ])
-        yield (lbl "f_tag", seqList [
-            Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-            Br(Cond.CNotZero Reg.R2, lbl "slow", lbl "f_htag")
-        ])
-        yield (lbl "f_htag", seqList [
-            Instr(Mc.add Reg.R0 heapBaseReg)
-            Instr(Mc.ld8 Reg.R2 Reg.R0 0)
-            Br(Cond.CNotEqualImm32(Reg.R2, 2), lbl "slow", lbl (if proxyShapeId <> 0L then "f_proxy" else "f_ic"))
-        ])
-        if proxyShapeId <> 0L then
-            yield (lbl "f_proxy", seqList [
-                Instr(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
-                Br(Cond.CEqualImm32(Reg.R2, int proxyShapeId), lbl "slow", lbl "f_ic")
-            ])
-        yield (lbl "f_ic", seqList [
-            Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-            Instr(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
-            Br(Cond.CZero Reg.R2, lbl "slow", lbl "f_e0_chk")
-        ])
-        for entry in 0 .. 3 do
-            let p = sprintf "f_e%d" entry
-            let nextLbl = if entry < 3 then lbl (sprintf "f_e%d" (entry + 1)) else lbl "slow"
-            if entry > 0 then
-                yield (lbl p, seqList [
-                    Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-                    Instr(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
-                    Br(Cond.CCmp(Machine.Le, Machine.W32, Reg.R2, Imm(int64 entry)), lbl "slow", lbl (p + "_chk"))
-                ])
-            yield (lbl (p + "_chk"), seqList [
-                Instr(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
-                Br(Cond.CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset entry)), nextLbl, lbl (p + "_kind"))
-            ])
-            yield (lbl (p + "_kind"), seqList [
-                Instr(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset entry))
-                Br(Cond.CZero Reg.R2, lbl (p + "_own"), lbl (p + "_nonown"))
-            ])
-            yield (lbl (p + "_nonown"), seqList [
-                Br(Cond.CCmp(Machine.Lt, Machine.W32, Reg.R2, Imm 0L), lbl (p + "_inh"), lbl (p + "_accchk"))
-            ])
-            yield (lbl (p + "_accchk"), seqList [
-                Br(Cond.CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm(int64 IcLayout.ownAccessorGuardId)), lbl (p + "_ownacc"), lbl "slow")
-            ])
-            yield (lbl (p + "_own"), seqList [
-                Instr(Mc.ld32 Reg.R1 Reg.R1 (IcLayout.entryByteOffset entry))
-                Instr(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objSlots)
-                Instr(Mc.add Reg.R0 heapBaseReg)
-                Instr(Mc.add Reg.R0 Reg.R1)
-                Instr(Mc.ld32 Reg.R0 Reg.R0 IcLayout.slotFromEnd)
-                Br(Cond.CEqualImm32(Reg.R0, 7), lbl "slow", lbl "f_hit")
-            ])
-            yield (lbl (p + "_ownacc"), seqList [
-                Instr(Mc.ld32 Reg.R1 Reg.R1 (IcLayout.entryByteOffset entry))
-                Instr(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objSlots)
-                Instr(Mc.add Reg.R2 heapBaseReg)
-                Instr(Mc.add Reg.R2 Reg.R1)
-                Instr(Mc.ld32 Reg.R2 Reg.R2 IcLayout.slotFromEnd)
-                Br(Cond.CZero Reg.R2, lbl "slow", lbl (p + "_ownacc_tag"))
-            ])
-            yield (lbl (p + "_ownacc_tag"), seqList [
-                Br(Cond.CTest(false, Machine.W64, Reg.R2, Imm 7L), lbl "slow", lbl "slow_getter_enter")
-            ])
-            yield (lbl (p + "_inh"), seqList [
-                Instr(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProto32Offset entry))
-                Br(Cond.CZero Reg.R2, nextLbl, lbl (p + "_inh_slots"))
-            ])
-            yield (lbl (p + "_inh_slots"), seqList [
-                Instr(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objSlots)
-                Br(Cond.CZero Reg.R1, nextLbl, lbl (p + "_inh_proto"))
-            ])
-            yield (lbl (p + "_inh_proto"), seqList [
-                Instr(Mc.add Reg.R1 heapBaseReg)
-                Instr(Mc.ld32 Reg.R1 Reg.R1 4)
-                Br(Cond.CNotEqual32(Reg.R1, Reg.R2), nextLbl, lbl (p + "_inh_dyn"))
-            ])
-            yield (lbl (p + "_inh_dyn"), seqList [
-                Instr(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objDynMapRef)
-                Br(Cond.CZero Reg.R1, lbl (p + "_inh_vc"), lbl (p + "_inh_dyntag"))
-            ])
-            yield (lbl (p + "_inh_dyntag"), seqList [
-                Br(Cond.CTest(false, Machine.W64, Reg.R1, Imm 7L), lbl "slow", lbl (p + "_inh_dynhdr"))
-            ])
-            yield (lbl (p + "_inh_dynhdr"), seqList [
-                Instr(Mc.add Reg.R1 heapBaseReg)
-                Instr(Mc.ld8 Reg.R2 Reg.R1 0)
-                Br(Cond.CNotEqualImm32(Reg.R2, IcLayout.dynMapTag), lbl "slow", lbl (p + "_inh_dyncnt"))
-            ])
-            yield (lbl (p + "_inh_dyncnt"), seqList [
-                Instr(Mc.ld32 Reg.R2 Reg.R1 IcLayout.dynMapLiveCountSmiDisp)
-                Br(Cond.CNotEqualImm32(Reg.R2, 1), lbl "slow", lbl (p + "_inh_vc"))
-            ])
-            yield (lbl (p + "_inh_vc"), seqList [
-                Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-                Instr(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset entry))
-                Instr(Mc.mov Reg.R0 Reg.R2)
-                Instr(Mc.andImm Reg.R0 IcLayout.inheritedCellMask)
-                Br(Cond.CZero Reg.R0, lbl "slow", lbl (p + "_inh_vcload"))
-            ])
-            yield (lbl (p + "_inh_vcload"), seqList [
-                loadContextField Reg.R1 IcLayout.validityCellBaseOffset
-                Instr(Mc.add Reg.R1 Reg.R0)
-                Instr(Mc.ld32 Reg.R0 Reg.R1 0)
-                Br(Cond.CZero Reg.R0, lbl "slow", lbl (p + "_inh_res"))
-            ])
-            yield (lbl (p + "_inh_res"), seqList [
-                Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-                Instr(Mc.ld32 Reg.R0 Reg.R1 (IcLayout.entryByteOffset entry))
-                Br(Cond.CTest(false, Machine.W32, Reg.R2, Imm(int64 IcLayout.inheritedAccessorFlag)), lbl (p + "_inh_acc"), lbl "f_hit")
-            ])
-            yield (lbl (p + "_inh_acc"), seqList [
-                Instr(Mc.mov Reg.R2 Reg.R0)
-                Br(Cond.CZero Reg.R2, lbl "slow", lbl (p + "_inh_acctag"))
-            ])
-            yield (lbl (p + "_inh_acctag"), seqList [
-                Br(Cond.CTest(false, Machine.W64, Reg.R2, Imm 7L), lbl "slow", lbl "slow_getter_enter")
-            ])
+        yield (lbl "f_miss", Br(Cond.CEqualImm32(Reg.R2, 2), lbl "slow_getter_enter", lbl "slow"))
         yield (lbl "f_hit", seqList [
             storeTo ctx loc
             Goto (lbl "done")
         ])
         yield (lbl "slow_getter_enter", seqList (
-            [ storeContextField Context.AccessorGetterFn Reg.R2
+            [ storeContextField Context.AccessorGetterFn Reg.R1
               Instr(Mc.movImmFixed Reg.R1 0UL)
               storeContextField Context.ProxyTarget Reg.R1
               enterICGetRootFrame icRootFrame ] @
@@ -8511,35 +8509,10 @@ let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRoo
               Goto (if useProxyFastBypass then lbl "slow_proxy_chk" else lbl "slow_ic") ]))
         if useProxyFastBypass then
             yield (lbl "slow_proxy_chk", seqList [
-                Br(Cond.CZero Reg.R0, lbl "slow_ic", lbl "slow_proxy_tag")
-            ])
-            yield (lbl "slow_proxy_tag", seqList [
-                Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                Br(Cond.CNotZero Reg.R2, lbl "slow_ic", lbl "slow_proxy_loop")
-            ])
-            yield (lbl "slow_proxy_loop", seqList [
-                Instr(Mc.add Reg.R0 heapBaseReg)
-                Instr(Mc.ld8 Reg.R2 Reg.R0 0)
-                Br(Cond.CEqualImm32(Reg.R2, 7), lbl "slow_proxy_fwd", lbl "slow_proxy_htag")
-            ])
-            yield (lbl "slow_proxy_fwd", seqList [
-                Instr(Mc.ld32 Reg.R0 Reg.R0 4)
-                Br(Cond.CZero Reg.R0, lbl "slow_ic", lbl "slow_proxy_loop")
-            ])
-            yield (lbl "slow_proxy_htag", seqList [
-                Br(Cond.CNotEqualImm32(Reg.R2, 2), lbl "slow_ic", lbl "slow_proxy_shape")
-            ])
-            yield (lbl "slow_proxy_shape", seqList [
-                Instr(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
-                Br(Cond.CNotEqualImm32(Reg.R2, int proxyShapeId), lbl "slow_ic", lbl "slow_proxy_magic")
-            ])
-            yield (lbl "slow_proxy_magic", seqList [
-                Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-                Instr(Mc.ld32 Reg.R2 Reg.R1 IcLayout.nameMagicOffset)
-                Br(Cond.CNotEqualImm32(Reg.R2, IcLayout.nameMagicValue), lbl "slow_ic", lbl "slow_proxy_call")
+                Instr(slowProxyBytes)
+                Br(Cond.CZero Reg.R0, lbl "slow_ic", lbl "slow_proxy_call")
             ])
             yield (lbl "slow_proxy_call", seqList [
-                Instr(Mc.ld32 Reg.R2 Reg.R1 IcLayout.nameStrOffset)
                 storeOutgoingWord 1 Reg.R2
                 CallAddr baselineNamedGetAddr
                 releaseOutgoing reserve
@@ -8579,9 +8552,10 @@ let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRoo
     ]
 
 /// A named write (LetICSet): inline 4-entry polymorphic fast path (own-shape data,
-/// WriteTransition adding-property fast path at Entry 0, and own-dynmap helper;
-/// Proxy, accessors, and uncached shapes fall back to baseline_named_set[_strict]
-/// and populate the IC slot via ic_populate_own_data).
+/// WriteTransition adding-property fast path at Entry 0, and own-dynmap helper)
+/// collapsed into asmBytes (~11 CFG blocks instead of ~60); Proxy, accessors, and
+/// uncached shapes fall back to baseline_named_set[_strict] and populate the IC slot
+/// via ic_populate_own_data.
 let private icSetViaSlowPathS
     (ctx: AllocCtx)
     (builtins: BuiltinRegistry)
@@ -8636,34 +8610,109 @@ let private icSetViaSlowPathS
                     | Some home -> loadStackSlotToReg home Reg.R0
                     | None -> loadAtomTo ctx obj Reg.R0
                 | None -> loadAtomTo ctx obj Reg.R0
-    let writeTransBytes =
+    // Exit codes in R2: 0 = own/WT hit (slot addr in R1), 1 = slow miss, 2 = own-dynmap helper.
+    let icSetFastBytes =
         asmBytes (fun a ->
-            let wtFail = a.NewLabel()
+            let slow = a.NewLabel()
+            let ownDynMap = a.NewLabel()
+            let ownHit = a.NewLabel()
+            let ownStore = a.NewLabel()
+            let writeTrans = a.NewLabel()
+            let fin = a.NewLabel()
+            let entryLabels = Array.init 4 (fun _ -> a.NewLabel())
+            a.Branch(CZero Reg.R0, slow)
+            a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), slow)
+            a.Emit(Mc.add Reg.R0 heapBaseReg)
+            a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
+            a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 2L), slow)
+            if proxyShapeId <> 0L then
+                a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm proxyShapeId), slow)
+            a.Emit(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
+            a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
+            a.Branch(CZero Reg.R2, slow)
+            for entry in 0 .. 3 do
+                let kindLbl = a.NewLabel()
+                let ownLbl = a.NewLabel()
+                let nextLbl = if entry < 3 then entryLabels.[entry + 1] else slow
+                let missShapeLbl = if entry = 0 then a.NewLabel() else nextLbl
+                a.Bind entryLabels.[entry]
+                if entry > 0 then
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
+                    a.Branch(CCmp(Machine.Le, Machine.W32, Reg.R2, Imm(int64 entry)), slow)
+                a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset entry)), missShapeLbl)
+                a.Jump(kindLbl)
+                if entry = 0 then
+                    a.Bind missShapeLbl
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset 0))
+                    a.Branch(CTest(true, Machine.W32, Reg.R2, Imm(int64 IcLayout.writeTransitionFlag)), entryLabels.[1])
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                    a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset 0 + 4)), entryLabels.[1])
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryByteOffset 0))
+                    a.Emit(Mc.shlImm Reg.R2 2)
+                    a.Emit(Mc.addImm Reg.R2 8)
+                    a.Jump(ownHit)
+                a.Bind kindLbl
+                a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset entry))
+                a.Branch(CZero Reg.R2, ownLbl)
+                if entry = 0 then
+                    if icTrySetDynAddr <> 0L then
+                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm(int64 IcLayout.ownDynMapGuardId)), ownDynMap)
+                    a.Branch(CTest(false, Machine.W32, Reg.R2, Imm(int64 IcLayout.writeTransitionFlag)), writeTrans)
+                    a.Jump(slow)
+                else
+                    a.Jump(nextLbl)
+                a.Bind ownLbl
+                a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryByteOffset entry))
+                a.Jump(ownHit)
+            // Own-slot hit: verify slots ref, non-accessor sentinel, invalidate validity cell.
+            a.Bind ownHit
+            a.Emit(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objSlots)
+            a.Branch(CZero Reg.R1, slow)
+            a.Emit(Mc.add Reg.R1 heapBaseReg)
+            a.Emit(Mc.add Reg.R1 Reg.R2)
+            a.Emit(Mc.subImm Reg.R1 4)
+            a.Emit(Mc.ld32 Reg.R2 Reg.R1 0)
+            a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 7L), slow)
+            a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objShape)
+            a.Emit(Mc.shrImm Reg.R0 8)
+            a.Emit(Mc.shlImm Reg.R0 IcLayout.shapeDescriptorLog2)
+            a.Emit(Context.loadFieldBytes Reg.R2 IcLayout.shapeTableBaseOffset)
+            a.Emit(Mc.add Reg.R0 Reg.R2)
+            a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.validityCellIdxOffset)
+            a.Branch(CZero Reg.R0, ownStore)
+            a.Emit(Context.loadFieldBytes Reg.R2 IcLayout.validityCellBaseOffset)
+            a.Emit(Mc.add Reg.R0 Reg.R2)
+            a.Emit(Mc.zero Reg.R2)
+            a.Emit(Mc.st32 Reg.R0 0 Reg.R2)
+            a.Jump(ownStore)
+            // WriteTransition fast path (entry 0): adds a new slot and advances objShape.
+            a.Bind writeTrans
             let wtNoCell = a.NewLabel()
-            let wtFin = a.NewLabel()
             a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objDynMapRef)
-            a.Branch(CNotZero Reg.R2, wtFail)
+            a.Branch(CNotZero Reg.R2, slow)
             a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objSlots)
-            a.Branch(CZero Reg.R0, wtFail)
-            a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), wtFail)
+            a.Branch(CZero Reg.R0, slow)
+            a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), slow)
             a.Emit(Mc.add Reg.R0 heapBaseReg)
             a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
             a.Emit(Mc.andImm Reg.R2 0xFF)
-            a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm(int64 IcLayout.propsArrayTag)), wtFail)
+            a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm(int64 IcLayout.propsArrayTag)), slow)
             a.Emit(Mc.ld32 Reg.R2 Reg.R0 4)
-            a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 24), wtFail)
+            a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 24), slow)
             a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
             a.Emit(Mc.shrImm Reg.R2 16)
             a.Emit(Mc.andImm Reg.R2 0xFFFF)
-            a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 0xFFFFL), wtFail)
+            a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 0xFFFFL), slow)
             a.Emit(Mc.ld32 Reg.R0 Reg.R1 (IcLayout.entryByteOffset 0))
-            a.Branch(CCmp(Machine.Ge, Machine.W64, Reg.R0, Rg Reg.R2), wtFail)
+            a.Branch(CCmp(Machine.Ge, Machine.W64, Reg.R0, Rg Reg.R2), slow)
             a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset 0))
             a.Emit(Mc.andImm Reg.R2 IcLayout.writeTransitionCellMask)
             a.Emit(Context.loadFieldBytes Reg.R0 IcLayout.validityCellBaseOffset)
             a.Emit(Mc.add Reg.R0 Reg.R2)
             a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
-            a.Branch(CZero Reg.R2, wtFail)
+            a.Branch(CZero Reg.R2, slow)
             // Commit WriteTransition (no bailouts below).
             a.Emit(loadAtomToBytes ctx obj Reg.R0)
             a.Emit(Obj.absFromRef Reg.R0 Reg.R0)
@@ -8689,11 +8738,18 @@ let private icSetViaSlowPathS
             a.Emit(Mc.addImm Reg.R2 4)
             a.Emit(Mc.add Reg.R0 Reg.R2)
             a.Emit(Mc.mov Reg.R1 Reg.R0)
-            a.Emit(movImmBest Reg.R2 1L)
-            a.Jump(wtFin)
-            a.Bind wtFail
+            a.Bind ownStore
             a.Emit(Mc.zero Reg.R2)
-            a.Bind wtFin)
+            a.Jump(fin)
+            if icTrySetDynAddr <> 0L then
+                a.Bind ownDynMap
+                a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objDynMapRef)
+                a.Branch(CZero Reg.R2, slow)
+                a.Emit(movImmBest Reg.R2 2L)
+                a.Jump(fin)
+            a.Bind slow
+            a.Emit(movImmBest Reg.R2 1L)
+            a.Bind fin)
     let oldShapeBytes =
         asmBytes (fun a ->
             let zeroShape = a.NewLabel()
@@ -8721,105 +8777,11 @@ let private icSetViaSlowPathS
     LabelBlock [
         yield (lbl "fast", seqList [
             loadAtom ctx obj
-            Br(Cond.CZero Reg.R0, lbl "slow", lbl "f_tag")
+            Instr(icSetFastBytes)
+            Br(Cond.CZero Reg.R2, lbl "f_own_store", lbl (if icTrySetDynAddr <> 0L then "f_miss" else "slow"))
         ])
-        yield (lbl "f_tag", seqList [
-            Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
-            Br(Cond.CNotZero Reg.R2, lbl "slow", lbl "f_htag")
-        ])
-        yield (lbl "f_htag", seqList [
-            Instr(Mc.add Reg.R0 heapBaseReg)
-            Instr(Mc.ld8 Reg.R2 Reg.R0 0)
-            Br(Cond.CNotEqualImm32(Reg.R2, 2), lbl "slow", lbl (if proxyShapeId <> 0L then "f_proxy" else "f_ic"))
-        ])
-        if proxyShapeId <> 0L then
-            yield (lbl "f_proxy", seqList [
-                Instr(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
-                Br(Cond.CEqualImm32(Reg.R2, int proxyShapeId), lbl "slow", lbl "f_ic")
-            ])
-        yield (lbl "f_ic", seqList [
-            Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-            Instr(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
-            Br(Cond.CZero Reg.R2, lbl "slow", lbl "f_e0_chk")
-        ])
-        for entry in 0 .. 3 do
-            let p = sprintf "f_e%d" entry
-            let nextLbl = if entry < 3 then lbl (sprintf "f_e%d" (entry + 1)) else lbl "slow"
-            let missShapeTarget = if entry = 0 then lbl "f_e0_wtchk" else nextLbl
-            if entry > 0 then
-                yield (lbl p, seqList [
-                    Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-                    Instr(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
-                    Br(Cond.CCmp(Machine.Le, Machine.W32, Reg.R2, Imm(int64 entry)), lbl "slow", lbl (p + "_chk"))
-                ])
-            yield (lbl (p + "_chk"), seqList [
-                Instr(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
-                Br(Cond.CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset entry)), missShapeTarget, lbl (p + "_kind"))
-            ])
-            if entry = 0 then
-                yield (lbl "f_e0_wtchk", seqList [
-                    Instr(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset 0))
-                    Br(Cond.CTest(false, Machine.W32, Reg.R2, Imm(int64 IcLayout.writeTransitionFlag)), lbl "f_e1", lbl "f_e0_wtnew")
-                ])
-                yield (lbl "f_e0_wtnew", seqList [
-                    Instr(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
-                    Br(Cond.CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset 0 + 4)), lbl "f_e1", lbl "f_e0_wtnew_hit")
-                ])
-                yield (lbl "f_e0_wtnew_hit", seqList [
-                    Instr(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryByteOffset 0))
-                    Instr(Mc.shlImm Reg.R2 2)
-                    Instr(Mc.addImm Reg.R2 8)
-                    Goto (lbl "f_own_hit")
-                ])
-            yield (lbl (p + "_kind"), seqList [
-                Instr(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset entry))
-                if entry = 0 then
-                    Br(Cond.CZero Reg.R2, lbl "f_e0_own", lbl "f_e0_nonown")
-                else
-                    Br(Cond.CZero Reg.R2, lbl (p + "_own"), nextLbl)
-            ])
-            if entry = 0 then
-                yield (lbl "f_e0_nonown", seqList [
-                    Br(Cond.CEqualImm32(Reg.R2, IcLayout.ownDynMapGuardId), lbl "slow_owndynmap_chk", lbl "f_e0_wtflag")
-                ])
-                yield (lbl "f_e0_wtflag", seqList [
-                    Br(Cond.CTest(false, Machine.W32, Reg.R2, Imm(int64 IcLayout.writeTransitionFlag)), lbl "slow", lbl "f_write_trans")
-                ])
-            yield (lbl (p + "_own"), seqList [
-                Instr(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryByteOffset entry))
-                Goto (lbl "f_own_hit")
-            ])
-        yield (lbl "f_own_hit", seqList [
-            Instr(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objSlots)
-            Br(Cond.CZero Reg.R1, lbl "slow", lbl "f_own_slots")
-        ])
-        yield (lbl "f_own_slots", seqList [
-            Instr(Mc.add Reg.R1 heapBaseReg)
-            Instr(Mc.add Reg.R1 Reg.R2)
-            Instr(Mc.subImm Reg.R1 4)
-            Instr(Mc.ld32 Reg.R2 Reg.R1 0)
-            Br(Cond.CEqualImm32(Reg.R2, 7), lbl "slow", lbl "f_own_commit")
-        ])
-        yield (lbl "f_own_commit", seqList [
-            Instr(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objShape)
-            Instr(Mc.shrImm Reg.R0 8)
-            Instr(Mc.shlImm Reg.R0 IcLayout.shapeDescriptorLog2)
-            loadContextField Reg.R2 IcLayout.shapeTableBaseOffset
-            Instr(Mc.add Reg.R0 Reg.R2)
-            Instr(Mc.ld32 Reg.R0 Reg.R0 IcLayout.validityCellIdxOffset)
-            Br(Cond.CZero Reg.R0, lbl "f_own_store", lbl "f_own_inv")
-        ])
-        yield (lbl "f_own_inv", seqList [
-            loadContextField Reg.R2 IcLayout.validityCellBaseOffset
-            Instr(Mc.add Reg.R0 Reg.R2)
-            Instr(Mc.zero Reg.R2)
-            Instr(Mc.st32 Reg.R0 0 Reg.R2)
-            Goto (lbl "f_own_store")
-        ])
-        yield (lbl "f_write_trans", seqList [
-            Instr(writeTransBytes)
-            Br(Cond.CZero Reg.R2, lbl "slow", lbl "f_own_store")
-        ])
+        if icTrySetDynAddr <> 0L then
+            yield (lbl "f_miss", Br(Cond.CEqualImm32(Reg.R2, 2), lbl "slow_owndynmap", lbl "slow"))
         yield (lbl "f_own_store", seqList [
             yield loadAtomTo ctx value Reg.R2
             yield Instr(Mc.st32 Reg.R1 0 Reg.R2)
@@ -8828,19 +8790,9 @@ let private icSetViaSlowPathS
                 yield Instr(Mc.mov Reg.R1 Reg.R2)
                 yield narrowStoreBarrierCall ()
             yield loadAtom ctx value
-            yield Goto (lbl "f_hit")
+            yield storeTo ctx loc
+            yield Goto (lbl "done")
         ])
-        yield (lbl "f_hit", seqList [
-            storeTo ctx loc
-            Goto (lbl "done")
-        ])
-        yield (lbl "slow_owndynmap_chk",
-            if icTrySetDynAddr = 0L then Goto (lbl "slow")
-            else
-                seqList [
-                    Instr(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objDynMapRef)
-                    Br(Cond.CZero Reg.R2, lbl "slow", lbl "slow_owndynmap")
-                ])
         if icTrySetDynAddr <> 0L then
             yield (lbl "slow_owndynmap", seqList (
                 [ enterICGetRootFrame icRootFrame ] @
