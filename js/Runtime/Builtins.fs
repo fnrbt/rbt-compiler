@@ -2308,32 +2308,12 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                                         bumpCounter icSlowOwnShapeHitCounterAddr
                                                         earlyResult <- Val (int32 slotValF)
                                                         fnFastDone <- 1L
-                                        elif not compHasLiveDynF && (compFlagsF &&& 0x802L) = 0L then
-                                            if (compFlagsF &&& 1L) = 0L then
-                                                compCanUseProtoNoCacheF <- 1L
-                                            else
-                                                let mutable cPropsF = int64 (load32i(compAbsF + 8L))
-                                                if cPropsF <> 0L && (cPropsF &&& 7L) = 0L then
-                                                    let mutable cPropsAbsF = cPropsF + heapBaseF
-                                                    while (int64 (load32int cPropsAbsF) &&& 0xFFL) = 7L do
-                                                        cPropsF <- int64 (load32i(cPropsAbsF + 4L))
-                                                        cPropsAbsF <- cPropsF + heapBaseF
-                                                    if int64 (load32i(cPropsAbsF + 4L)) = 2L then
-                                                        compCanUseProtoNoCacheF <- 1L
+                                        elif not compHasLiveDynF && (compFlagsF &&& 0x803L) = 0L && (%shapeFindDescIC) compTableIdxF compDescAddrF protoNameHash = 0L then
+                                            compCanUseProtoNoCacheF <- 1L
                                     elif compCanShadowF = 0L then
                                         ()
-                                    elif not compHasLiveDynF && (compFlagsF &&& 0x802L) = 0L then
-                                        if (compFlagsF &&& 1L) = 0L then
-                                            compCanUseProtoNoCacheF <- 1L
-                                        else
-                                            let mutable cPropsF = int64 (load32i(compAbsF + 8L))
-                                            if cPropsF <> 0L && (cPropsF &&& 7L) = 0L then
-                                                let mutable cPropsAbsF = cPropsF + heapBaseF
-                                                while (int64 (load32int cPropsAbsF) &&& 0xFFL) = 7L do
-                                                    cPropsF <- int64 (load32i(cPropsAbsF + 4L))
-                                                    cPropsAbsF <- cPropsF + heapBaseF
-                                                if int64 (load32i(cPropsAbsF + 4L)) = 2L then
-                                                    compCanUseProtoNoCacheF <- 1L
+                                    elif not compHasLiveDynF && (compFlagsF &&& 0x803L) = 0L then
+                                        compCanUseProtoNoCacheF <- 1L
                                     if fnFastDone = 0L && compCanShadowF <> 0L && compCanUseProtoNoCacheF <> 0L then
                                         let fnProtoRawF = load64i(ctxAddr + functionProtoOffset)
                                         if fnProtoRawF <> 0L && (fnProtoRawF &&& 7L) = 0L then
