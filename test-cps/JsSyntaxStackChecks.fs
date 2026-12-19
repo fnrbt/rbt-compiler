@@ -758,6 +758,123 @@ let private vmHeaderAndLayoutInvariants (_: int) : unit =
         assertEq "smiCap.tag" Js.QuoteLang.TypedPtr.HeapHeader.SmiTag (enc &&& 7L)
         assertEq "smiCap.val" cap (enc >>> Js.QuoteLang.TypedPtr.HeapHeader.SmiShift)
 
+// Batch 74 Track 2
+let private b74Track2ConformanceAndHotspotChecks (_depth: int) =
+    let jit = Js.Program.ensureJitInitialized()
+    let source = String.concat "\n" [
+        "(function () {"
+        "try {"
+        "function assertEq(label, got, want) {"
+        "  if (got !== want) throw new Error(label + ': got ' + String(got) + ', want ' + String(want));"
+        "}"
+        "// 1. Array literal string index reads (SuspendConformance: array-index-and-property-key-coercion, rest-and-arguments-element-method-call)"
+        "var a = [10, 20, 30];"
+        "assertEq('a[\"1\"]', a['1'], 20);"
+        "assertEq('a[\"0\"]', a['0'], 10);"
+        "assertEq('a[\"2\"]', a['2'], 30);"
+        "assertEq('a[\"9\"]', a['9'], undefined);"
+        "assertEq('a[\"01\"]', a['01'], undefined);"
+        "function f(...r) { return r[0](2); }"
+        "function g(...r) { var o = r; return o['1'](3); }"
+        "function h(x) { return arguments['0'](4); }"
+        "function t(...r) { return r['0']() === r; }"
+        "assertEq('rest f', f(function (x) { return x + 1; }), 3);"
+        "assertEq('rest g', g(0, function (x) { return x * 2; }), 6);"
+        "assertEq('args h', h(function (x) { return x - 1; }), 3);"
+        "assertEq('rest this', t(function () { return this; }), true);"
+        "// Hole falls through to Array.prototype"
+        "var sparse = [1, , 3];"
+        "Array.prototype[1] = 99;"
+        "try {"
+        "  assertEq('sparse hole[\"1\"]', sparse['1'], 99);"
+        "  assertEq('dense[\"1\"] shadows proto', a['1'], 20);"
+        "} finally {"
+        "  delete Array.prototype[1];"
+        "}"
+        "// Expando string key with non-canonical numeric prefix"
+        "a['01'] = 'leading-zero';"
+        "assertEq('a[\"01\"] expando', a['01'], 'leading-zero');"
+        "assertEq('a[1] unchanged', a['1'], 20);"
+        "// 2. parseFloat precision and exponent bounds (SuspendConformance: num-parse-detect)"
+        "assertEq('parseFloat 0.30000000000000004', parseFloat('0.30000000000000004') === 0.30000000000000004, true);"
+        "assertEq('parseFloat -0', 1 / parseFloat('-0'), -Infinity);"
+        "assertEq('parseFloat -0.0e5', parseFloat('-0.0e5') === 0, true);"
+        "assertEq('parseFloat 1e21', parseFloat('1e21'), 1e21);"
+        "assertEq('parseFloat -.5', parseFloat('-.5'), -0.5);"
+        "assertEq('parseFloat 1e999999999', parseFloat('1e999999999'), Infinity);"
+        "assertEq('parseFloat -1e999999999', parseFloat('-1e999999999'), -Infinity);"
+        "assertEq('parseFloat 1e-999999999', parseFloat('1e-999999999'), 0);"
+        "assertEq('parseFloat 1e-999999999 neg', 1 / parseFloat('-1e-999999999'), -Infinity);"
+        "assertEq('parseFloat 0x10', parseFloat('0x10'), 0);"
+        "assertEq('parseFloat Infinity', parseFloat('Infinity'), Infinity);"
+        "assertEq('parseFloat -Infinity', parseFloat('-Infinity'), -Infinity);"
+        "assertEq('parseFloat NaN', isNaN(parseFloat('abc')), true);"
+        "// 3. chainValidityCell stability & invalidation across sibling prototype chains"
+        "function A() { this.x = 1; }"
+        "function B() { this.y = 2; }"
+        "var oa = new A();"
+        "var ob = new B();"
+        "function readMissing(o) { return o.__b74_missing; }"
+        "for (var i = 0; i < 50; i++) {"
+        "  assertEq('missing A', readMissing(oa), undefined);"
+        "  assertEq('missing B', readMissing(ob), undefined);"
+        "}"
+        "A.prototype.__b74_missing = 'fromA';"
+        "assertEq('shadow A', readMissing(oa), 'fromA');"
+        "assertEq('still missing B', readMissing(ob), undefined);"
+        "Object.prototype.__b74_missing = 'fromObj';"
+        "try {"
+        "  assertEq('A keeps own proto', readMissing(oa), 'fromA');"
+        "  assertEq('B sees Object.prototype', readMissing(ob), 'fromObj');"
+        "} finally {"
+        "  delete A.prototype.__b74_missing;"
+        "  delete Object.prototype.__b74_missing;"
+        "}"
+        "assertEq('after delete A', readMissing(oa), undefined);"
+        "assertEq('after delete B', readMissing(ob), undefined);"
+        "// 4. computed_string_dynmap_get_ic cache-first & direct prototype fallback"
+        "var p = { inheritedKey: 42 };"
+        "var child = Object.create(p);"
+        "child.ownKey = 7;"
+        "var nullObj = Object.create(null);"
+        "nullObj.n = 11;"
+        "var kOwn = 'ownKey';"
+        "var kInh = 'inheritedKey';"
+        "var kMiss = 'noSuchKey';"
+        "for (var j = 0; j < 20; j++) {"
+        "  assertEq('dyn own', child[kOwn], 7);"
+        "  assertEq('dyn inh', child[kInh], 42);"
+        "  assertEq('dyn miss', child[kMiss], undefined);"
+        "  assertEq('dyn null own', nullObj['n'], 11);"
+        "  assertEq('dyn null miss', nullObj[kMiss], undefined);"
+        "}"
+        "child[kInh] = 100;"
+        "assertEq('dyn shadowed', child[kInh], 100);"
+        "assertEq('dyn proto intact', p[kInh], 42);"
+        "// 5. obj_get_prop_flags fast path on empty DynMap"
+        "var em = { a: 1 };"
+        "for (var m = 0; m < 45; m++) { em['d' + m] = m; }"
+        "for (var m2 = 0; m2 < 45; m2++) { delete em['d' + m2]; }"
+        "assertEq('empty dynmap has a', 'a' in em, true);"
+        "assertEq('empty dynmap no d0', 'd0' in em, false);"
+        "assertEq('empty dynmap hasOwn a', Object.prototype.hasOwnProperty.call(em, 'a'), true);"
+        "assertEq('empty dynmap hasOwn d0', Object.prototype.hasOwnProperty.call(em, 'd0'), false);"
+        "return 777;"
+        "} catch (e) { console.log('JS ERR:', e && e.message ? e.message : String(e)); return -1; }"
+        "})()"
+    ]
+    try
+        let entry = Js.Compile.Compile.compilePageScript jit source
+        let actual = Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint "stack-js-b74-t2" entry
+        let expected = uint32 (Js.Value.Tagged.mkSmi 777)
+        if uint32 actual <> expected then
+            failwithf "b74Track2ConformanceAndHotspotChecks: expected 777 (0x%08X), got 0x%016X" expected actual
+        let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+        if verifySlot <> 0L || verifyVal <> 0L then
+            failwithf "b74Track2ConformanceAndHotspotChecks: gc verify failed slot=%d val=%d" verifySlot verifyVal
+    finally
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-ast-arithmetic", arithmetic
       "js-ast-sequence", sequences
@@ -771,4 +888,5 @@ let cases : (string * (int -> unit)) list =
       "js-regex-class-octal-and-symbol-wrapper", regexClassOctalAndSymbolWrapper
       "js-old-space-array-relocate-gc-verify", jsOldSpaceArrayAndDynMapGcVerify
       "fsharp-old-space-resize-hashtable-dynmap-gc-verify", fsharpOldSpaceResizeArrayAndHashTableGcVerify
-      "vm-header-and-layout-invariants", vmHeaderAndLayoutInvariants ]
+      "vm-header-and-layout-invariants", vmHeaderAndLayoutInvariants
+      "b74-t2-conformance-and-hotspots", b74Track2ConformanceAndHotspotChecks ]

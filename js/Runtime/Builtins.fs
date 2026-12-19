@@ -1857,7 +1857,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                             ok <- 0L
                             walking <- 0L
                         else
-                            if cell = 0L && idx > 0L && int64 (load32int(vcBase + idx)) > 0L then
+                            if idx > 0L && int64 (load32int(vcBase + idx)) > 0L then
                                 cell <- idx
                             if holderAbs <> 0L && cur = holderAbs then
                                 walking <- 0L
@@ -2091,99 +2091,155 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         // __proto__ on array → its [[Prototype]]
                         earlyResult <- Val (int32 (arr_get_proto (ptr - QMarkers.heapBase())))
                         protoOff <- -1L
-                    elif arrIsLarge && (arrMapRef = 0L || (arrMapRef &&& 7L) <> 0L || load8i (arrMapRef + QMarkers.heapBase()) <> 2L) then
-                        let largeNameStr = load32i(icDataAddr + icNameStrOffset)
-                        let mutable largeFound = 0L
-                        if icAddrOk <> 0L && int32 largeNameStr <> 0 then
-                            let dynValue = objDynMapRead (toOffset ptr) largeNameStr obj
-                            if load64i(ctxAddr + propertyLookupFoundOffsetIC) <> 0L then
-                                earlyResult <- dynValue
-                                largeFound <- 1L
-                        if largeFound = 1L then protoOff <- -1L
-                        else
-                            protoDirect <- arr_get_proto (ptr - QMarkers.heapBase())
-                            if (protoDirect &&& 7L) <> 0L || protoDirect = 0L then protoOff <- -1L
-                            elif protoDirect = load64i(ctxAddr + arrayProtoOffset) then
-                                protoOff <- arrayProtoOffset
-                                if icAddrOk <> 0L && arrMapRef = 0L && int32 largeNameStr <> 0 && (int64 largeNameStr &&& 7L) = 0L then
-                                    let ks = Str.open_ largeNameStr
-                                    if Str.length ks = 0L || Str.get ks 0L < 48L || Str.get ks 0L > 57L then
-                                        protoCacheGuardId <- arrayPrototypeGuardId
-                            else
-                                // Another [[Prototype]] (a subclass, setPrototypeOf): the generic
-                                // lookup, which also reads dictionary-mode prototypes.
-                                let arrNameStr = load32i(icDataAddr + icNameStrOffset)
-                                if icAddrOk <> 0L && int32 arrNameStr <> 0 then
-                                    earlyResult <- obj_get_by_name obj arrNameStr
-                                    protoOff <- -1L
-                                else protoOff <- -3L
                     else
-                        // A promoted large array can retain the small array's private
-                        // shape-bearing expando companion at MapRef.
-                        let mutable companionRaw = if arrIsLarge then arrMapRef else int64 (load32i(ptr + 4L))
-                        let mutable found = 0L
-                        if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
-                            let hbComp = QMarkers.heapBase()
-                            let mutable compAbs = companionRaw + hbComp
-                            let mutable compTag = int64 (load32int compAbs) &&& 0xFFL
-                            while compTag = 7L do
-                                companionRaw <- int64 (load32i(compAbs + 4L))
-                                store32i(ptr + (if arrIsLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L)) (int32 companionRaw) |> ignore
-                                compAbs <- companionRaw + hbComp
-                                compTag <- int64 (load32int compAbs) &&& 0xFFL
-                            if compTag = 2L then
-                                let shapeId = int64 (load32i(compAbs + 4L))
-                                let tableIdx = shapeId >>> 8
-                                let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)
-                                let descAddr = shapeTableBase2 + tableIdx * shapeDescSize
-                                let propCount = int64 (Shape.propCountPtr (Shape.header descAddr) |> deref)
-                                let mutable blk = descAddr
-                                let mutable bj = 0L
-                                let mutable ci = 0L
-                                while ci < propCount && found = 0L do
-                                    if bj >= maxPB then
-                                        blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
-                                        bj <- 0L
-                                    let d = blk + shapeHeaderSize + bj * propDescSize
-                                    if load64i(d + descNameHashOffset) = propHash then
-                                        let rawSI = int64 (load32int(d + descSlotIndexOffset))
-                                        let si = rawSI &&& 0xFFFFL
-                                        let propFlags = (rawSI >>> 16) &&& 0xFFL
-                                        let v = int64 (load32i(int64 (load32i(compAbs + 8L)) + QMarkers.heapBase() + 4L + si * 4L))
-                                        if (propFlags &&& 8L) <> 0L then
-                                            bumpCounter icSlowAccessorHitCounterAddr
-                                            store64i(ctxAddr + accessorGetterFnOffset) v |> ignore
-                                            store64i(ctxAddr + accessorThisObjOffset) (int64 obj) |> ignore
-                                            earlyResult <- Val 7
-                                            found <- 1L
-                                        elif v = 7L then
-                                            ci <- propCount
-                                        else
-                                            earlyResult <- Val (int32 v)
-                                            found <- 1L
-                                    else
-                                        bj <- bj + 1L
-                                        ci <- ci + 1L
-                        if found = 1L then protoOff <- -1L
-                        else
-                            protoDirect <- arr_get_proto (ptr - QMarkers.heapBase())
-                            if (protoDirect &&& 7L) <> 0L || protoDirect = 0L then protoOff <- -1L
-                            elif protoDirect = load64i(ctxAddr + arrayProtoOffset) then
-                                protoOff <- arrayProtoOffset
-                                if icAddrOk <> 0L && not arrIsLarge && (companionRaw = 0L || (companionRaw &&& 7L) = 1L) then
-                                    let arrNameStr = load32i(icDataAddr + icNameStrOffset)
-                                    if int32 arrNameStr <> 0 && (int64 arrNameStr &&& 7L) = 0L then
-                                        let ks = Str.open_ arrNameStr
+                        // Canonical array index strings (e.g. a["1"], lowered as named reads).
+                        let mutable arrIdxHit = false
+                        if icAddrOk <> 0L then
+                            let mutable arrIdxNameStr = load32i(icDataAddr + icNameStrOffset)
+                            if int32 arrIdxNameStr <> 0 && (int64 arrIdxNameStr &&& 7L) = 0L then
+                                let hbIdx = QMarkers.heapBase()
+                                let mutable kAbs = int64 arrIdxNameStr + hbIdx
+                                let mutable kTag = int64 (load32int kAbs) &&& 0xFFL
+                                while kTag = 7L do
+                                    arrIdxNameStr <- load32i(kAbs + 4L)
+                                    kAbs <- int64 arrIdxNameStr + hbIdx
+                                    kTag <- int64 (load32int kAbs) &&& 0xFFL
+                                if kTag = 1L then
+                                    let ks = Str.open_ arrIdxNameStr
+                                    let kLen = Str.length ks
+                                    let mutable idx = -1L
+                                    if kLen > 0L && kLen <= 10L then
+                                        let c0 = Str.get ks 0L
+                                        if c0 = 48L && kLen = 1L then
+                                            idx <- 0L
+                                        elif c0 >= 49L && c0 <= 57L then
+                                            let mutable acc = c0 - 48L
+                                            let mutable ki = 1L
+                                            let mutable ok = true
+                                            while ki < kLen && ok do
+                                                let ch = Str.get ks ki
+                                                if ch >= 48L && ch <= 57L then
+                                                    acc <- acc * 10L + (ch - 48L)
+                                                else
+                                                    ok <- false
+                                                ki <- ki + 1L
+                                            if ok && acc <= 0xFFFFFFFEL then
+                                                idx <- acc
+                                    if idx >= 0L then
+                                        let arrLen =
+                                            if arrIsLarge then (int64 (load32i(ptr + Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength))) &&& 0xFFFFFFFFL
+                                            else ((int64 (load32i ptr)) >>> 16) &&& 0xFFFFL
+                                        if idx < arrLen then
+                                            let dataOff =
+                                                if arrIsLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayData
+                                                else Js.QuoteLang.TypedPtr.Offsets.ArrayData
+                                            let mutable elemRaw = int64 (load32i(ptr + dataOff + idx * 4L))
+                                            if elemRaw <> 7L then
+                                                if (elemRaw &&& 7L) = 0L && elemRaw <> 0L then
+                                                    let mutable eAbs = elemRaw + hbIdx
+                                                    let mutable eTag = int64 (load32int eAbs) &&& 0xFFL
+                                                    while eTag = 7L do
+                                                        elemRaw <- int64 (load32i(eAbs + 4L))
+                                                        eAbs <- elemRaw + hbIdx
+                                                        eTag <- int64 (load32int eAbs) &&& 0xFFL
+                                                earlyResult <- Val (int32 elemRaw)
+                                                protoOff <- -1L
+                                                arrIdxHit <- true
+                        if arrIdxHit then
+                            ()
+                        elif arrIsLarge && (arrMapRef = 0L || (arrMapRef &&& 7L) <> 0L || load8i (arrMapRef + QMarkers.heapBase()) <> 2L) then
+                            let largeNameStr = load32i(icDataAddr + icNameStrOffset)
+                            let mutable largeFound = 0L
+                            if icAddrOk <> 0L && int32 largeNameStr <> 0 then
+                                let dynValue = objDynMapRead (toOffset ptr) largeNameStr obj
+                                if load64i(ctxAddr + propertyLookupFoundOffsetIC) <> 0L then
+                                    earlyResult <- dynValue
+                                    largeFound <- 1L
+                            if largeFound = 1L then protoOff <- -1L
+                            else
+                                protoDirect <- arr_get_proto (ptr - QMarkers.heapBase())
+                                if (protoDirect &&& 7L) <> 0L || protoDirect = 0L then protoOff <- -1L
+                                elif protoDirect = load64i(ctxAddr + arrayProtoOffset) then
+                                    protoOff <- arrayProtoOffset
+                                    if icAddrOk <> 0L && arrMapRef = 0L && int32 largeNameStr <> 0 && (int64 largeNameStr &&& 7L) = 0L then
+                                        let ks = Str.open_ largeNameStr
                                         if Str.length ks = 0L || Str.get ks 0L < 48L || Str.get ks 0L > 57L then
                                             protoCacheGuardId <- arrayPrototypeGuardId
+                                else
+                                    // Another [[Prototype]] (a subclass, setPrototypeOf): the generic
+                                    // lookup, which also reads dictionary-mode prototypes.
+                                    let arrNameStr = load32i(icDataAddr + icNameStrOffset)
+                                    if icAddrOk <> 0L && int32 arrNameStr <> 0 then
+                                        earlyResult <- obj_get_by_name obj arrNameStr
+                                        protoOff <- -1L
+                                    else protoOff <- -3L
+                        else
+                            // A promoted large array can retain the small array's private
+                            // shape-bearing expando companion at MapRef.
+                            let mutable companionRaw = if arrIsLarge then arrMapRef else int64 (load32i(ptr + 4L))
+                            let mutable found = 0L
+                            if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
+                                let hbComp = QMarkers.heapBase()
+                                let mutable compAbs = companionRaw + hbComp
+                                let mutable compTag = int64 (load32int compAbs) &&& 0xFFL
+                                while compTag = 7L do
+                                    companionRaw <- int64 (load32i(compAbs + 4L))
+                                    store32i(ptr + (if arrIsLarge then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L)) (int32 companionRaw) |> ignore
+                                    compAbs <- companionRaw + hbComp
+                                    compTag <- int64 (load32int compAbs) &&& 0xFFL
+                                if compTag = 2L then
+                                    let shapeId = int64 (load32i(compAbs + 4L))
+                                    let tableIdx = shapeId >>> 8
+                                    let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)
+                                    let descAddr = shapeTableBase2 + tableIdx * shapeDescSize
+                                    let propCount = int64 (Shape.propCountPtr (Shape.header descAddr) |> deref)
+                                    let mutable blk = descAddr
+                                    let mutable bj = 0L
+                                    let mutable ci = 0L
+                                    while ci < propCount && found = 0L do
+                                        if bj >= maxPB then
+                                            blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                                            bj <- 0L
+                                        let d = blk + shapeHeaderSize + bj * propDescSize
+                                        if load64i(d + descNameHashOffset) = propHash then
+                                            let rawSI = int64 (load32int(d + descSlotIndexOffset))
+                                            let si = rawSI &&& 0xFFFFL
+                                            let propFlags = (rawSI >>> 16) &&& 0xFFL
+                                            let v = int64 (load32i(int64 (load32i(compAbs + 8L)) + QMarkers.heapBase() + 4L + si * 4L))
+                                            if (propFlags &&& 8L) <> 0L then
+                                                bumpCounter icSlowAccessorHitCounterAddr
+                                                store64i(ctxAddr + accessorGetterFnOffset) v |> ignore
+                                                store64i(ctxAddr + accessorThisObjOffset) (int64 obj) |> ignore
+                                                earlyResult <- Val 7
+                                                found <- 1L
+                                            elif v = 7L then
+                                                ci <- propCount
+                                            else
+                                                earlyResult <- Val (int32 v)
+                                                found <- 1L
+                                        else
+                                            bj <- bj + 1L
+                                            ci <- ci + 1L
+                            if found = 1L then protoOff <- -1L
                             else
-                                // Another [[Prototype]] (a subclass, setPrototypeOf): the generic
-                                // lookup, which also reads dictionary-mode prototypes.
-                                let arrNameStr = load32i(icDataAddr + icNameStrOffset)
-                                if icAddrOk <> 0L && int32 arrNameStr <> 0 then
-                                    earlyResult <- obj_get_by_name obj arrNameStr
-                                    protoOff <- -1L
-                                else protoOff <- -3L
+                                protoDirect <- arr_get_proto (ptr - QMarkers.heapBase())
+                                if (protoDirect &&& 7L) <> 0L || protoDirect = 0L then protoOff <- -1L
+                                elif protoDirect = load64i(ctxAddr + arrayProtoOffset) then
+                                    protoOff <- arrayProtoOffset
+                                    if icAddrOk <> 0L && not arrIsLarge && (companionRaw = 0L || (companionRaw &&& 7L) = 1L) then
+                                        let arrNameStr = load32i(icDataAddr + icNameStrOffset)
+                                        if int32 arrNameStr <> 0 && (int64 arrNameStr &&& 7L) = 0L then
+                                            let ks = Str.open_ arrNameStr
+                                            if Str.length ks = 0L || Str.get ks 0L < 48L || Str.get ks 0L > 57L then
+                                                protoCacheGuardId <- arrayPrototypeGuardId
+                                else
+                                    // Another [[Prototype]] (a subclass, setPrototypeOf): the generic
+                                    // lookup, which also reads dictionary-mode prototypes.
+                                    let arrNameStr = load32i(icDataAddr + icNameStrOffset)
+                                    if icAddrOk <> 0L && int32 arrNameStr <> 0 then
+                                        earlyResult <- obj_get_by_name obj arrNameStr
+                                        protoOff <- -1L
+                                    else protoOff <- -3L
                 elif tag = 3L then
                     bumpCounter icSlowNonOrdinaryCounterAddr
                     let propNameStr = load32i(icDataAddr + icNameStrOffset)
@@ -5537,7 +5593,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                 let mutable idx = 0L
                 let mutable valid = 1L
                 let mutable pi = 0L
-                if strLen = 0L then valid <- 0L
+                if strLen = 0L || (strLen > 1L && Str.get s 0L = 48L) then valid <- 0L
                 while pi < strLen && valid = 1L do
                     let ch = Str.get s pi
                     if ch >= 48L && ch <= 57L then
@@ -6844,7 +6900,7 @@ let createObjGetArrayByNameBuiltin (ctxAddr: int64) : Builtin =
                 let mutable idx = 0L
                 let mutable valid = 1L
                 let mutable pi = 0L
-                if strLen = 0L then valid <- 0L
+                if strLen = 0L || (strLen > 1L && Str.get s 0L = 48L) then valid <- 0L
                 while pi < strLen && valid = 1L do
                     let ch = Str.get s pi
                     if ch >= 48L && ch <= 57L then
@@ -9643,46 +9699,57 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
                 if (int64 (load32int keyAbs) &&& 0xFFL) <> 1L then
                     genericFallback obj liveKey
                 else
-                    let propHash = stringHash liveKey
                     let icDataBase = load64i(ctxAddr + icDataBaseOffset)
                     let icSlotCount = load64i(ctxAddr + icSlotCountOffset)
                     let icDataEnd = icDataBase + icSlotCount * icDataSlotSize
                     let icAddrOk =
                         if icDataAddr >= icDataBase && (icDataAddr + icDataSlotSize) <= icDataEnd then 1L else 0L
-                    if icAddrOk <> 0L then
-                        store32i(icDataAddr + icNameStrOffset) (int32 liveKey) |> ignore
-                        store32i(icDataAddr + icNameMagicOffset) 0x344E4943 |> ignore
-                        store64i(icDataAddr + icPropHashOffset) propHash |> ignore
-
                     let liveObj = normalizeHeapBits obj
                     if int32 liveObj = 0 || (int32 liveObj &&& 7) <> 0 then
+                        let propHash = stringHash liveKey
+                        if icAddrOk <> 0L then
+                            store32i(icDataAddr + icNameStrOffset) (int32 liveKey) |> ignore
+                            store32i(icDataAddr + icNameMagicOffset) 0x344E4943 |> ignore
+                            store64i(icDataAddr + icPropHashOffset) propHash |> ignore
                         store64i(ctxAddr + currentNameSymbolOffset) (name_symbol_try_find_by_string liveKey) |> ignore
                         genericFallback obj liveKey
                     else
                         let objAbs = int64 liveObj + hb
                         let objTag = int64 (load32int objAbs) &&& 0xFFL
-                        let keyIsLength = isLengthString liveKey
-                        if keyIsLength && objTag = 4L then
-                            store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
-                            arr_len_smi liveObj
-                        elif keyIsLength && objTag = 1L then
-                            let str = Str.open_ (Val (int32 liveObj))
-                            store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
-                            int64 (mkSmi (int32 (Str.length str)))
-                        elif objTag <> 2L || propHash = protoHash then
-                            store64i(ctxAddr + currentNameSymbolOffset) (name_symbol_try_find_by_string liveKey) |> ignore
-                            genericFallback liveObj liveKey
+                        if objTag <> 2L then
+                            let propHash = stringHash liveKey
+                            if icAddrOk <> 0L then
+                                store32i(icDataAddr + icNameStrOffset) (int32 liveKey) |> ignore
+                                store32i(icDataAddr + icNameMagicOffset) 0x344E4943 |> ignore
+                                store64i(icDataAddr + icPropHashOffset) propHash |> ignore
+                            let keyIsLength = isLengthString liveKey
+                            if keyIsLength && objTag = 4L then
+                                store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
+                                arr_len_smi liveObj
+                            elif keyIsLength && objTag = 1L then
+                                let str = Str.open_ (Val (int32 liveObj))
+                                store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
+                                int64 (mkSmi (int32 (Str.length str)))
+                            else
+                                store64i(ctxAddr + currentNameSymbolOffset) (name_symbol_try_find_by_string liveKey) |> ignore
+                                genericFallback liveObj liveKey
                         else
                             let shapeId = int64 (load32i(objAbs + 4L))
                             let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                             let descHdr = shapeTableBase + (shapeId >>> 8) * shapeDescSize
                             let shapeFlags = int64 (load32int(descHdr + flagsOffset))
                             if (shapeFlags &&& 2L) <> 0L then
+                                let propHash = stringHash liveKey
+                                if icAddrOk <> 0L then
+                                    store32i(icDataAddr + icNameStrOffset) (int32 liveKey) |> ignore
+                                    store32i(icDataAddr + icNameMagicOffset) 0x344E4943 |> ignore
+                                    store64i(icDataAddr + icPropHashOffset) propHash |> ignore
                                 store64i(ctxAddr + currentNameSymbolOffset) (name_symbol_try_find_by_string liveKey) |> ignore
                                 genericFallback liveObj liveKey
                             else
                                 let objHdr = ptr<JsObjectHeader> objAbs
                                 let mutable cached = 0x7L
+                                // Probe the 4-entry inline cache before hashing liveKey.
                                 if icAddrOk <> 0L then
                                     let mutable found = 0L
                                     let mutable entryCount = int64 (load32int(icDataAddr + icEntryCountOffset))
@@ -9752,6 +9819,15 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
                                 if cached <> 0x7L then
                                     cached
                                 else
+                                    let propHash = stringHash liveKey
+                                    if icAddrOk <> 0L then
+                                        store32i(icDataAddr + icNameStrOffset) (int32 liveKey) |> ignore
+                                        store32i(icDataAddr + icNameMagicOffset) 0x344E4943 |> ignore
+                                        store64i(icDataAddr + icPropHashOffset) propHash |> ignore
+                                    if propHash = protoHash then
+                                        store64i(ctxAddr + currentNameSymbolOffset) (name_symbol_try_find_by_string liveKey) |> ignore
+                                        genericFallback liveObj liveKey
+                                    else
                                     let cacheComputedEntry (icOk: int64) (guardId: int64) (payloadVal: int64) =
                                         if icOk <> 0L && payloadVal >= 0L then
                                             let packedShapeId =
@@ -9830,7 +9906,23 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
                                                             cacheComputedEntry icAddrOk ownDynMapICGuardId pairIndex
                                             int64 ownDyn
                                         else
-                                            genericFallback liveObj liveKey
+                                            // Both ownShape and ownDyn missed on a non-Proxy plain object;
+                                            // walk the prototype chain directly instead of re-entering obj_get_by_name.
+                                            if (shapeFlags &&& 1L) = 0L then
+                                                store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
+                                                3L
+                                            else
+                                                let propsOff = int64 (load32i(objAbs + 8L))
+                                                if propsOff = 0L || (propsOff &&& 7L) <> 0L then
+                                                    store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
+                                                    3L
+                                                else
+                                                    let protoRaw = int64 (load32i(propsOff + hb + 4L))
+                                                    if protoRaw = 0L || (protoRaw &&& 7L) <> 0L then
+                                                        store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
+                                                        3L
+                                                    else
+                                                        int64 (objGetShapeChain (protoRaw + hb) propHash liveObj liveKey)
     @>
     defineBuiltin "computed_string_dynmap_get_ic" quot.Raw
 
@@ -12707,7 +12799,7 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                     else
                         valid <- 0L
                     i <- i + 1L
-                if valid = 1L && idx <= 0x0FFFFFFFL then idx else -1L
+                if valid = 1L && (len = 1L || Str.get s 0L <> 48L) && idx <= 0x0FFFFFFFL then idx else -1L
             let tryTypedArrayElement (objBits: Val) (idx: int64) (allowOrdinaryMissSkip: int64) =
                 let propsOff = (%typedArrayCachedPropsOff) objBits
                 let mutable infoBits = Val 3
@@ -13118,7 +13210,7 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                     else
                         valid <- 0L
                     i <- i + 1L
-                if valid = 1L && idx <= 0x0FFFFFFFL then idx else -1L
+                if valid = 1L && (len = 1L || Str.get s 0L <> 48L) && idx <= 0x0FFFFFFFL then idx else -1L
             let tryTypedArraySetElement (objBits: Val) (idx: int64) (newValue: Val) =
                 let propsOff = (%typedArrayCachedPropsOff) objBits
                 let mutable infoBits = Val 3
@@ -18136,6 +18228,16 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                             let dynRef0 = int64 (load32i(oAbs0 + objDynMapRefOff0))
                             if dynRef0 = 0L || (dynRef0 &&& 7L) <> 0L then
                                 fastDone <- true
+                            else
+                                let mutable mapRef0 = dynRef0
+                                let mutable mapHdr0 = heapPtr<JsDynMapHeader> mapRef0
+                                let mutable mapTag0 = int64 (((mapHdr0 .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                                while mapTag0 = 7L do
+                                    mapRef0 <- int64 (JsObject.shapeId (heapPtr<JsObjectHeader> mapRef0))
+                                    mapHdr0 <- heapPtr<JsDynMapHeader> mapRef0
+                                    mapTag0 <- int64 (((mapHdr0 .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                                if mapTag0 <> dynMapTag || ((int64 ((mapHdr0 .*-> fun h -> h.Reserved0) |> deref)) >>> 3) <= 0L then
+                                    fastDone <- true
             if fastDone then
                 fastRet
             else
