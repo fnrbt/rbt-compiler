@@ -599,6 +599,27 @@ let private lexicalNamesInStmtList stmts =
         | _ -> ()
     names |> Seq.distinct |> Seq.toList
 
+/// The parser stores try/catch/finally bodies and switch arms as statement
+/// lists, not SBlocks. Their lexical bindings are just as fresh on loop re-entry.
+let private withBlockIterations declarations catchBinding region (scope: LowerScope) =
+    if not scope.InLoop then scope
+    else
+        let mutable candidates = Option.toList catchBinding
+        for declaration in declarationLeaves declarations do
+            match declaration with
+            | AST.SLet(n,_) | AST.SConst(n,_) -> candidates <- n :: candidates
+            | _ -> ()
+        // Wrapper parameters are mutable. A write (including a failed write
+        // to const) must still target the original binding. byValueCaptures
+        // separately excludes pending and runtime-TDZ bindings.
+        withPerIteration [] candidates region scope
+
+let private blockScope body catchBinding scope =
+    withLexicalBindings (lexicalNamesInStmtList body) scope
+    |> markPending body
+    |> withBlockLexicalFunctions scope.IsStrict body
+    |> withBlockIterations body catchBinding (AST.SBlock body)
+
 let private scriptLexicalDecls stmts =
     declarationLeaves stmts
     |> Seq.choose (function
@@ -1577,10 +1598,6 @@ let private lowerMany r scope stmt = seq {
 }
 
 let private lowerStatement r scope stmt = seq {
-    let blockScope b =
-        withLexicalBindings (lexicalNamesInStmtList b) scope
-        |> markPending b
-        |> withBlockLexicalFunctions scope.IsStrict b
     match stmt with
     | AST.SVar _ | AST.SLet _ | AST.SConst _ | AST.SSyntheticDecl _ | AST.SExpr _ ->
         invalidOp "expected complex statement"
@@ -1665,7 +1682,7 @@ let private lowerStatement r scope stmt = seq {
         yield Statements(scope,b)
         r.S <- JIR.STry(r.Body, Some { Binding=Some exn; Body=close true @ [JIR.SThrow(JIR.EVar exn)] }, Some(close false))
     | AST.STry(b,n,h,f) ->
-        let sc = blockScope b
+        let sc = blockScope b None scope
         let mutable handler: JIR.CatchClause option = None
         // Lower the handler before the protected body: its fresh bindings,
         // function and suspension ids precede the body's in the reference IR.
@@ -1675,9 +1692,7 @@ let private lowerStatement r scope stmt = seq {
                 { scope with
                     Bound = boundChild scope.Bound [] [n] None ValueNone
                     Lexical = Map.add n name scope.Lexical }
-                |> withLexicalBindings (lexicalNamesInStmtList h)
-                |> markPending h
-                |> withBlockLexicalFunctions scope.IsStrict h
+                |> blockScope h (if n = "" then None else Some n)
             yield Statements(hs, hoistBlockFunctions scope.IsStrict h)
             handler <- Some { Binding=Some name; Body=r.Body }
         yield Statements(sc, hoistBlockFunctions scope.IsStrict b)
@@ -1685,7 +1700,7 @@ let private lowerStatement r scope stmt = seq {
         let mutable cleanup = None
         match f with
         | Some f ->
-            yield Statements(blockScope f, hoistBlockFunctions scope.IsStrict f)
+            yield Statements(blockScope f None scope, hoistBlockFunctions scope.IsStrict f)
             cleanup <- Some r.Body
         | None -> ()
         r.S <- JIR.STry(body,handler,cleanup)
@@ -1696,9 +1711,12 @@ let private lowerStatement r scope stmt = seq {
         // dead zone unless that case ran) in the others.
         let bodies = cases |> List.map (fun c -> c.Body)
         let keys = cases |> List.map (fun _ -> obj())
-        let sc0 = withLexicalBindings (lexicalNamesInStmtList (List.concat bodies)) scope
+        let declarations = List.concat bodies
+        let sc0 = withLexicalBindings (lexicalNamesInStmtList declarations) scope
         let holes = markPendingCases bodies keys sc0
-        let sc = withBlockLexicalFunctions scope.IsStrict (List.concat bodies) sc0
+        let sc =
+            withBlockLexicalFunctions scope.IsStrict declarations sc0
+            |> withBlockIterations declarations None stmt
         let hoistedFns = ResizeArray<AST.Stmt>()
         let arms = ResizeArray<JIR.SwitchCase>()
         for c, key in List.zip cases keys do
@@ -1957,26 +1975,7 @@ let rec private runLowering initial : LowerResults =
         | FinishPosition position -> AST.StatementPositions.record r.S position
         | Statement(sc,AST.SBlock body) ->
             push FinishBlock
-            let blockScope =
-                withLexicalBindings (lexicalNamesInStmtList body) sc
-                |> markPending body
-                |> withBlockLexicalFunctions sc.IsStrict body
-            let blockScope =
-                if not sc.InLoop then blockScope
-                else
-                    let isStatic name =
-                        match Map.tryFind name blockScope.Lexical with
-                        | Some renamed -> not (blockScope.Dynamic.ContainsKey renamed)
-                        | None -> false
-                    let leaves = declarationLeaves body |> Seq.toList
-                    let constNames =
-                        leaves
-                        |> List.choose (function AST.SConst(n,_) when isStatic n -> Some n | _ -> None)
-                    let letNames =
-                        leaves
-                        |> List.choose (function AST.SLet(n,_) when isStatic n -> Some n | _ -> None)
-                    withPerIteration constNames letNames (AST.SBlock body) blockScope
-            push (Statements(blockScope, hoistBlockFunctions sc.IsStrict body))
+            push (Statements(blockScope body None sc, hoistBlockFunctions sc.IsStrict body))
         | Statement(sc,AST.SSeq body) ->
             push FinishBlock
             push (Statements(sc,body))
