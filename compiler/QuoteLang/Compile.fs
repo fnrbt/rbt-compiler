@@ -5115,7 +5115,9 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
 
     // Arr.create: int64 → int64 (alloc + write uniform header + capacity, return absolute ptr)
     | Call(None, mi, [countExpr]) when (mi.Name = "create" || mi.Name = "createRaw") && mi.DeclaringType.Name = "Arr" ->
-        let arrayMagic = if mi.Name = "createRaw" then Js.QuoteLang.TypedPtr.Offsets.RawPayloadMagic else 0x42L
+        let arrayMagic =
+            if mi.Name = "createRaw" then Js.QuoteLang.TypedPtr.HeapHeader.RawPayloadMagic
+            else Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic
         let! (countImp, _, env') = child env countExpr
         let v = Ident.gen "__arr_alloc"
         let countVar = Ident.gen "__arr_count"
@@ -5125,13 +5127,16 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
                 HL.Op(ICmp(W64, Eq), [countRef; HL.Lit (HL.LInt 0L)]),
                 HL.Lit (HL.LInt 4L),
                 countRef)
-        let capSmi = HL.Op(IOr W64, [HL.Op(IShl W64, [cap; HL.Lit (HL.LInt 3L)]); HL.Lit (HL.LInt 1L)])
-        let sentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
+        let capSmi =
+            HL.Op(IOr W64,
+                [HL.Op(IShl W64, [cap; HL.Lit (HL.LInt (int64 Js.QuoteLang.TypedPtr.HeapHeader.SmiShift))])
+                 HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.HeapHeader.SmiTag)])
+        let sentinel = Js.QuoteLang.TypedPtr.HeapHeader.LargeArrayLengthSentinel
         let vRef = HL.Var v
         let smallBytes =
             HL.Op(IAnd W64,
                 [HL.Op(IAdd W64,
-                    [HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [cap; HL.Lit (HL.LInt 4L)])])
+                    [HL.Op(IAdd W64, [HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.ElementsOffset); HL.Op(IMul W64, [cap; HL.Lit (HL.LInt 4L)])])
                      HL.Lit (HL.LInt 7L)])
                  HL.Lit (HL.LInt -8L)])
         let largeBytes =
@@ -5144,14 +5149,17 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
                  HL.Lit (HL.LInt -8L)])
         let isLarge = HL.Op(ICmp(W64, Ge), [countRef; HL.Lit (HL.LInt sentinel)])
         let allocBytes = HL.IfRawBool(isLarge, largeBytes, smallBytes)
-        // Small: header = tag(4)|magic(0x42<<8)|(count<<16); companion@+4 = capSmi.
-        let smallHeader = HL.Op(IOr W64, [HL.Lit (HL.LInt (4L ||| (arrayMagic <<< 8))); HL.Op(IShl W64, [countRef; HL.Lit (HL.LInt 16L)])])
+        // Small: header = tag(Array)|magic|(count<<16); companion@+4 = capSmi.
+        let smallHeader =
+            HL.Op(IOr W64,
+                [HL.Lit (HL.LInt (Js.QuoteLang.TypedPtr.HeapHeader.tagMagicWord Js.QuoteLang.TypedPtr.HeapTags.Array arrayMagic))
+                 HL.Op(IShl W64, [countRef; HL.Lit (HL.LInt (int64 Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))])])
         let smallInit =
             HL.Seq(HL.Store(W32, vRef, smallHeader),
-                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt 4L)]), capSmi), vRef))
+                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.CapOrCompanionOffset)]), capSmi), vRef))
         // Large (count >= sentinel): header length bits = sentinel; full len32@+4,
         // raw capacity@+8, map ref@+12, elements at LargeArrayData.
-        let largeHeader = HL.Lit (HL.LInt (4L ||| (arrayMagic <<< 8) ||| (sentinel <<< 16)))
+        let largeHeader = HL.Lit (HL.LInt (Js.QuoteLang.TypedPtr.HeapHeader.largeArrayHeader arrayMagic))
         let largeInit =
             HL.Seq(HL.Store(W32, vRef, largeHeader),
                 HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]), countRef),
@@ -5174,13 +5182,13 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let smallLen16 = HL.Op(IAnd W64, [HL.Op(IShrU W64, [headerWordLoad aRef; HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)])
         let isLarge = HL.Op(ICmp(W64, Eq), [smallLen16; HL.Lit (HL.LInt sentinel)])
         // Small layout: len in bits 16-31, capacity (smi) @+4, elements @+8.
-        let len = HL.Op(IShrU W64, [headerWordLoad aRef; HL.Lit (HL.LInt 16L)])
-        let capRaw = HL.Load(W32, LoadKind.stated ValueKind.Int, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt 4L)]))
-        let capValue = HL.Op(IShr W64, [capRaw; HL.Lit (HL.LInt 3L)])
-        let hasCap = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [capRaw; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt 1L)])
+        let len = HL.Op(IShrU W64, [headerWordLoad aRef; HL.Lit (HL.LInt (int64 Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))])
+        let capRaw = HL.Load(W32, LoadKind.stated ValueKind.Int, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.CapOrCompanionOffset)]))
+        let capValue = HL.Op(IShr W64, [capRaw; HL.Lit (HL.LInt (int64 Js.QuoteLang.TypedPtr.HeapHeader.SmiShift))])
+        let hasCap = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [capRaw; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.HeapHeader.SmiTag)])
         let capBeatsLen = HL.Op(ICmp(W64, Gt), [capValue; len])
         let reserveLen = HL.IfRawBool(HL.Op(IAnd W64, [hasCap; capBeatsLen]), capValue, len)
-        let smallTotal = HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [reserveLen; HL.Lit (HL.LInt 4L)])])
+        let smallTotal = HL.Op(IAdd W64, [HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.ElementsOffset); HL.Op(IMul W64, [reserveLen; HL.Lit (HL.LInt 4L)])])
         // Large layout: len32 @+4, capacity (raw) @+8, map ref @+12,
         // elements at LargeArrayData.
         let largeLen = arrayIntLoad (HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]))
@@ -5246,8 +5254,8 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
     | Call(None, mi, [bitsExpr]) when mi.Name = "create" && mi.DeclaringType.Name = "Num" ->
         let! (bitsImp, _, env') = child env bitsExpr
         let v = "__num_alloc"
-        let storeHeader = HL.Store(W32, HL.Var (Ident.gen v), HL.Lit (HL.LInt 0x4200L))  // uniform header: tag=0, magic=0x42, slotCount=0
-        let storeBits = HL.Store(W64, HL.Op(IAdd W64, [HL.Var (Ident.gen v); HL.Lit (HL.LInt 4L)]), bitsImp)
+        let storeHeader = HL.Store(W32, HL.Var (Ident.gen v), HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.HeapHeader.numberHeader))  // uniform header: tag=Number, magic=StandardMagic, slotCount=0
+        let storeBits = HL.Store(W64, HL.Op(IAdd W64, [HL.Var (Ident.gen v); HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.NumberBits)]), bitsImp)
         let bump = runtimeBuiltin "AllocPtrSet" [HL.Op(IAdd W64, [HL.Var (Ident.gen v); HL.Lit (HL.LInt 16L)])]
         let offset = heapRefOfAddress (HL.Var (Ident.gen v))
         return (HL.Let([Ident.gen v], runtimeBuiltin "AllocPtr" [],
@@ -5256,7 +5264,7 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
     // Num.bits: int64 → int64 (load64 at offset 4)
     | Call(None, mi, [arg]) when mi.Name = "bits" && mi.DeclaringType.Name = "Num" ->
         let! (argImp, _, env') = child env arg
-        return (HL.Load(W64, LoadKind.stated ValueKind.Int, HL.Op(IAdd W64, [argImp; HL.Lit (HL.LInt 4L)])), TInt64, env')
+        return (HL.Load(W64, LoadKind.stated ValueKind.Int, HL.Op(IAdd W64, [argImp; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.NumberBits)])), TInt64, env')
 
     // ========================================================================
     // Float module: SSE float intrinsics (markers compiled to inline SSE)

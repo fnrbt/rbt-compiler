@@ -682,6 +682,82 @@ let private fsharpOldSpaceResizeArrayAndHashTableGcVerify (_depth: int) =
         finally
             Js.Program.resetForNavigation())
 
+// Batch 73 Track 1
+let private vmHeaderAndLayoutInvariants (_: int) : unit =
+    let assertEq (label: string) (expected: int64) (actual: int64) =
+        if expected <> actual then
+            failwithf "vmHeaderAndLayoutInvariants[%s]: expected 0x%X (%d), got 0x%X (%d)" label expected expected actual actual
+
+    let moduleTag = Js.QuoteLang.TypedPtr.HeapTags.Number
+    assertEq "tag.Number" (int64 Js.Value.Tagged.HeapTag.Number) moduleTag
+    assertEq "tag.Number.IR" Js.IR.Types.HeapTag.Number Js.QuoteLang.TypedPtr.HeapTags.Number
+    assertEq "tag.Number.Spec" Js.Runtime.SpecBuiltins.HeapTagI64.Number Js.QuoteLang.TypedPtr.HeapTags.Number
+    assertEq "tag.String" (int64 Js.Value.Tagged.HeapTag.String) Js.QuoteLang.TypedPtr.HeapTags.String
+    assertEq "tag.Object" (int64 Js.Value.Tagged.HeapTag.Object) Js.QuoteLang.TypedPtr.HeapTags.Object
+    assertEq "tag.Function" (int64 Js.Value.Tagged.HeapTag.Function) Js.QuoteLang.TypedPtr.HeapTags.Function
+    assertEq "tag.Array" (int64 Js.Value.Tagged.HeapTag.Array) Js.QuoteLang.TypedPtr.HeapTags.Array
+    assertEq "tag.Symbol" (int64 Js.Value.Tagged.HeapTag.Symbol) Js.QuoteLang.TypedPtr.HeapTags.Symbol
+    assertEq "tag.RegExp" (int64 Js.Value.Tagged.HeapTag.RegExp) Js.QuoteLang.TypedPtr.HeapTags.RegExp
+    assertEq "tag.Forwarded" Js.IR.Types.HeapTag.Forwarded Js.QuoteLang.TypedPtr.HeapTags.Forwarded
+    assertEq "tag.Forwarded.Spec" Js.Runtime.SpecBuiltins.HeapTagI64.Forwarded Js.QuoteLang.TypedPtr.HeapTags.Forwarded
+    assertEq "tag.Props" Js.QuoteLang.TypedPtr.Offsets.PropsArrayTag Js.QuoteLang.TypedPtr.HeapTags.Props
+    assertEq "tag.DynMap" Js.QuoteLang.TypedPtr.Offsets.DynMapTag Js.QuoteLang.TypedPtr.HeapTags.DynMap
+    assertEq "tag.FSharpAggregate" (int64 Js.Value.Tagged.HeapTag.FSharpAggregate) Js.QuoteLang.TypedPtr.HeapTags.FSharpAggregate
+    assertEq "tag.SlotsBlock" (int64 Js.Value.Tagged.HeapTag.SlotsBlock) Js.QuoteLang.TypedPtr.HeapTags.SlotsBlock
+    assertEq "tag.BytesBlock" (int64 Js.Value.Tagged.HeapTag.BytesBlock) Js.QuoteLang.TypedPtr.HeapTags.BytesBlock
+
+    // Struct-derived array layout offset invariants
+    assertEq "arr.HeaderOffset"
+        (int64 (System.Runtime.InteropServices.Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsArrayHeader>("Packed")))
+        Js.QuoteLang.TypedPtr.Offsets.HeaderOffset
+    assertEq "arr.CapOrCompanionOffset"
+        (int64 (System.Runtime.InteropServices.Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsArrayHeader>("Companion")))
+        Js.QuoteLang.TypedPtr.Offsets.CapOrCompanionOffset
+    assertEq "arr.ElementsOffset"
+        (int64 (System.Runtime.InteropServices.Marshal.SizeOf<Js.QuoteLang.TypedPtr.JsArrayHeader>()))
+        Js.QuoteLang.TypedPtr.Offsets.ElementsOffset
+    assertEq "arr.ArrayLength" Js.QuoteLang.TypedPtr.Offsets.HeaderOffset Js.QuoteLang.TypedPtr.Offsets.ArrayLength
+    assertEq "arr.ArrayData" Js.QuoteLang.TypedPtr.Offsets.ElementsOffset Js.QuoteLang.TypedPtr.Offsets.ArrayData
+
+    // Exact bit-pattern parity with legacy header encodings
+    assertEq "hdr.number" 0x4200L Js.QuoteLang.TypedPtr.HeapHeader.numberHeader
+    assertEq "hdr.objectTagMagic" 0x4202L (Js.QuoteLang.TypedPtr.HeapHeader.tagMagicWord Js.QuoteLang.TypedPtr.HeapTags.Object Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic)
+    assertEq "hdr.smallArray0" 0x4204L (Js.QuoteLang.TypedPtr.HeapHeader.smallArrayHeader Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic 0L)
+    assertEq "hdr.smallArrayRaw" 0x00054404L (Js.QuoteLang.TypedPtr.HeapHeader.smallArrayHeader Js.QuoteLang.TypedPtr.HeapHeader.RawPayloadMagic 5L)
+    assertEq "hdr.largeArrayStd" 0xFFFF4204L (Js.QuoteLang.TypedPtr.HeapHeader.largeArrayHeader Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic)
+    assertEq "hdr.largeArrayRaw" 0xFFFF4404L (Js.QuoteLang.TypedPtr.HeapHeader.largeArrayHeader Js.QuoteLang.TypedPtr.HeapHeader.RawPayloadMagic)
+    assertEq "hdr.forwardingZero" 0x4207L (Js.QuoteLang.TypedPtr.HeapHeader.forwardingHeader Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic 0L)
+    assertEq "hdr.forwardingCap24" 0x00184207L (Js.QuoteLang.TypedPtr.HeapHeader.forwardingHeader Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic 24L)
+    assertEq "hdr.forwardingLarge" 0xFFFF4207L (Js.QuoteLang.TypedPtr.HeapHeader.forwardingHeader Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic Js.QuoteLang.TypedPtr.HeapHeader.LargeArrayLengthSentinel)
+    assertEq "hdr.slotsBlock" 0x420CL Js.QuoteLang.TypedPtr.Offsets.SlotsBlockHeader
+    assertEq "hdr.bytesBlock8" 0x080DL (Js.QuoteLang.TypedPtr.Offsets.bytesBlockHeader 8L)
+
+    // Round-trip encode/decode across tags, magics, and boundary slot counts
+    let tags = [| Js.QuoteLang.TypedPtr.HeapTags.Number; Js.QuoteLang.TypedPtr.HeapTags.Object; Js.QuoteLang.TypedPtr.HeapTags.Function; Js.QuoteLang.TypedPtr.HeapTags.Array; Js.QuoteLang.TypedPtr.HeapTags.Symbol; Js.QuoteLang.TypedPtr.HeapTags.Forwarded; Js.QuoteLang.TypedPtr.HeapTags.Props; Js.QuoteLang.TypedPtr.HeapTags.FSharpAggregate |]
+    let magics = [| Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic; Js.QuoteLang.TypedPtr.HeapHeader.RuntimeMagic; Js.QuoteLang.TypedPtr.HeapHeader.RawPayloadMagic; Js.QuoteLang.TypedPtr.HeapHeader.WeakRecordMagic |]
+    let slots = [| 0L; 1L; 4L; 24L; 65534L; 65535L |]
+    for t in tags do
+        for m in magics do
+            for s in slots do
+                let packed = Js.QuoteLang.TypedPtr.HeapHeader.packHeader t m s
+                assertEq "rt.tag" t (Js.QuoteLang.TypedPtr.HeapHeader.tagOf packed)
+                assertEq "rt.magic" m (Js.QuoteLang.TypedPtr.HeapHeader.magicOf packed)
+                assertEq "rt.slotCount" s (Js.QuoteLang.TypedPtr.HeapHeader.slotCountOf packed)
+
+    // Forwarding preserves explicit magic and capacity/slotCount
+    for m in [| Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic; Js.QuoteLang.TypedPtr.HeapHeader.RawPayloadMagic |] do
+        for cap in [| 4L; 16L; 1024L; 65534L; Js.QuoteLang.TypedPtr.HeapHeader.LargeArrayLengthSentinel |] do
+            let fwd = Js.QuoteLang.TypedPtr.HeapHeader.forwardingHeader m cap
+            assertEq "fwd.tag" Js.QuoteLang.TypedPtr.HeapTags.Forwarded (Js.QuoteLang.TypedPtr.HeapHeader.tagOf fwd)
+            assertEq "fwd.magic" m (Js.QuoteLang.TypedPtr.HeapHeader.magicOf fwd)
+            assertEq "fwd.cap" cap (Js.QuoteLang.TypedPtr.HeapHeader.slotCountOf fwd)
+
+    // Smi capacity encoding round-trip
+    for cap in [| 0L; 1L; 4L; 16L; 65534L |] do
+        let enc = Js.QuoteLang.TypedPtr.HeapHeader.smiCapacity cap
+        assertEq "smiCap.tag" Js.QuoteLang.TypedPtr.HeapHeader.SmiTag (enc &&& 7L)
+        assertEq "smiCap.val" cap (enc >>> Js.QuoteLang.TypedPtr.HeapHeader.SmiShift)
+
 let cases : (string * (int -> unit)) list =
     [ "js-ast-arithmetic", arithmetic
       "js-ast-sequence", sequences
@@ -694,4 +770,5 @@ let cases : (string * (int -> unit)) list =
       "js-asi-restricted-productions", asiRestrictedProductions
       "js-regex-class-octal-and-symbol-wrapper", regexClassOctalAndSymbolWrapper
       "js-old-space-array-relocate-gc-verify", jsOldSpaceArrayAndDynMapGcVerify
-      "fsharp-old-space-resize-hashtable-dynmap-gc-verify", fsharpOldSpaceResizeArrayAndHashTableGcVerify ]
+      "fsharp-old-space-resize-hashtable-dynmap-gc-verify", fsharpOldSpaceResizeArrayAndHashTableGcVerify
+      "vm-header-and-layout-invariants", vmHeaderAndLayoutInvariants ]

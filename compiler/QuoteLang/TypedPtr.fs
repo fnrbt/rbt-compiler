@@ -443,6 +443,115 @@ module Sizes =
     let TrieLeaf = 128L         // 32 * 4 bytes (compressed values)
     let TailBuffer = 128L       // Same as TrieLeaf
 
+/// Single source of truth for heap object tag bytes (low 8 bits of packed header).
+/// Keep in sync with Js.Value.Tagged.HeapTag and Js.IR.Types.HeapTag.
+module HeapTags =
+    [<Literal>]
+    let Number = 0L
+    [<Literal>]
+    let String = 1L
+    [<Literal>]
+    let Object = 2L
+    [<Literal>]
+    let Function = 3L
+    [<Literal>]
+    let Array = 4L
+    [<Literal>]
+    let Symbol = 5L
+    [<Literal>]
+    let RegExp = 6L
+    [<Literal>]
+    let Forwarded = 7L
+    [<Literal>]
+    let Props = 8L
+    [<Literal>]
+    let DynMap = 9L
+    [<Literal>]
+    let FSharpAggregate = 10L
+    [<Literal>]
+    let SlotsBlock = 12L
+    [<Literal>]
+    let BytesBlock = 13L
+
+/// Single source of truth for uniform 32-bit heap header encoding:
+/// [tag:8 | magic:8 | slotCountOrLen:16].
+module HeapHeader =
+    /// Standard magic byte for JS objects, functions, arrays, symbols, props arrays,
+    /// dyn maps, numbers, F# aggregates, and slots blocks.
+    [<Literal>]
+    let StandardMagic = 0x42L
+    /// Magic byte for runtime-internal closures and BaselineV4 environment objects.
+    [<Literal>]
+    let RuntimeMagic = 0x43L
+    /// Header magic of an array whose elements are raw bytes (not GC references).
+    [<Literal>]
+    let RawPayloadMagic = 0x44L
+    /// Header magic of a weak-key F# record (first field weak, last field collector link).
+    [<Literal>]
+    let WeakRecordMagic = 0x45L
+
+    [<Literal>]
+    let MagicShift = 8
+    [<Literal>]
+    let SlotCountShift = 16
+    [<Literal>]
+    let SmiShift = 3
+    [<Literal>]
+    let SmiTag = 1L
+
+    [<Literal>]
+    let TagMask = 0xFFL
+    [<Literal>]
+    let MagicMask = 0xFFL
+    [<Literal>]
+    let TagMagicMask = 0xFFFFL
+    [<Literal>]
+    let MagicFieldMask = 0xFF00L
+    [<Literal>]
+    let SlotCountMask = 0xFFFFL
+
+    /// Packed length bits sentinel indicating a large (flat 32-bit) array header.
+    [<Literal>]
+    let LargeArrayLengthSentinel = 0xFFFFL
+
+    /// Pack [tag:8 | magic:8 | slotCount:16] into a 32-bit header word (returned as int64).
+    let inline packHeader (tag: int64) (magic: int64) (slotCount: int64) : int64 =
+        (tag &&& TagMask)
+        ||| ((magic &&& MagicMask) <<< MagicShift)
+        ||| ((slotCount &&& SlotCountMask) <<< SlotCountShift)
+
+    /// Pack [tag:8 | magic:8] (slotCount = 0) into the low 16 bits of a header word.
+    let inline tagMagicWord (tag: int64) (magic: int64) : int64 =
+        (tag &&& TagMask) ||| ((magic &&& MagicMask) <<< MagicShift)
+
+    /// Uniform HeapNumber header word: tag=Number(0), magic=StandardMagic(0x42), slotCount=0.
+    [<Literal>]
+    let numberHeader = HeapTags.Number ||| (StandardMagic <<< MagicShift)
+
+    /// Small-array header word: tag=Array(4), explicit magic, 16-bit element length.
+    let inline smallArrayHeader (magic: int64) (len: int64) : int64 =
+        packHeader HeapTags.Array magic len
+
+    /// Large-array header word: tag=Array(4), explicit magic, length sentinel 0xFFFF.
+    let inline largeArrayHeader (magic: int64) : int64 =
+        packHeader HeapTags.Array magic LargeArrayLengthSentinel
+
+    /// Forwarding header word: tag=Forwarded(7), explicit magic, explicit slotCount/capacity.
+    /// Callers must pass capacity explicitly so GC sizing never loses allocated array capacity.
+    let inline forwardingHeader (magic: int64) (slotCount: int64) : int64 =
+        packHeader HeapTags.Forwarded magic slotCount
+
+    /// Encode a raw element capacity as a tagged Smi for small array's +4 slot.
+    let inline smiCapacity (cap: int64) : int64 =
+        (cap <<< SmiShift) ||| SmiTag
+
+    /// Extract low 8-bit tag byte from a packed header word.
+    let inline tagOf (header: int64) : int64 = header &&& TagMask
+    /// Extract 8-bit magic byte (bits 8-15) from a packed header word.
+    let inline magicOf (header: int64) : int64 = (header >>> MagicShift) &&& MagicMask
+    /// Extract 16-bit slotCount / small length field (bits 16-31) from a packed header word.
+    let inline slotCountOf (header: int64) : int64 = (header >>> SlotCountShift) &&& SlotCountMask
+
 /// Offset constants for heap object field access. Prefer accessor modules below.
 module Offsets =
     // String layout: [packed:4 = tag:8|magic:8|length:16][chars...]
@@ -456,11 +565,11 @@ module Offsets =
     let ObjHiddenRef = 16L     // -> hidden-storage companion (0 = none)
     let ObjectFixedSize = 20L  // header(4)+shapeId(4)+props(4)+dynMap(4)+hidden(4)
     // Props array: [packed:4 = tag|magic|capacity:16][slot0][slot1]...
-    let PropsArrayCapShift = 16L
+    let PropsArrayCapShift = int64 HeapHeader.SlotCountShift
     let PropsArrayData = int64 (Marshal.SizeOf<JsPropsArrayHeader>())  // = 4, first slot
-    let PropsArrayTag = 8L
+    let PropsArrayTag = HeapTags.Props
     // Dynamic-property side map. Offsets derive from JsDynMapHeader.
-    let DynMapTag = 9L
+    let DynMapTag = HeapTags.DynMap
     let DynMapSize = int64 (Marshal.SizeOf<JsDynMapHeader>())
     let DynMapFlags = int64 (Marshal.OffsetOf<JsDynMapHeader>("Reserved1"))
     let DynMapCountSmi = int64 (Marshal.OffsetOf<JsDynMapHeader>("CountSmi"))
@@ -470,17 +579,23 @@ module Offsets =
     // Small array: [packed:4][companion ref or Smi capacity:4][elements...].
     // A private companion's raw reserved capacity uses its 24-byte object's
     // otherwise unused alignment word at +20; the collector traces no ref there.
+    [<Literal>]
+    let HeaderOffset = 0L
+    [<Literal>]
+    let CapOrCompanionOffset = 4L
+    [<Literal>]
+    let ElementsOffset = 8L
     let ArrayCompanionCapacity = int64 (Marshal.SizeOf<JsObjectHeader>()) // = 20
-    let ArrayLength = 0L       // Length is packed in header word (bits 16-31)
-    let ArrayData = 8L         // Offset to array elements (after companion)
+    let ArrayLength = HeaderOffset   // Length is packed in header word (bits 16-31)
+    let ArrayData = ElementsOffset   // Offset to array elements (after companion)
 
     // Large array (SAME heap tag 4, small length == LargeArrayLengthSentinel):
     // [packed:4][length:4 full-32-bit][capacity:4][mapRef:4][elements...].
     // MapRef holds a dynamic map or a promoted private companion.
     // Header magic of an array whose elements are raw data (Arr.createRaw: the backing store of an
     // ArrayBuffer). The collector sizes and moves it like any array but never reads its elements as references.
-    let RawPayloadMagic = 0x44L
-    let LargeArrayLengthSentinel = 0xFFFFL  // packed bits 16-31 == this => large
+    let RawPayloadMagic = HeapHeader.RawPayloadMagic
+    let LargeArrayLengthSentinel = HeapHeader.LargeArrayLengthSentinel  // packed bits 16-31 == this => large
     // Derived from JsLargeArrayHeader's struct layout — never hand-maintained.
     // Adding/moving a field re-derives these automatically.
     let LargeArrayLength = int64 (Marshal.OffsetOf<JsLargeArrayHeader>("Length"))
@@ -491,7 +606,7 @@ module Offsets =
     // F# aggregate layout: [packed][meta][fields...].
     // Keep in sync with Js.Value.Tagged.HeapTag.FSharpAggregate and Js.IR.Types.HeapTag.FSharpAggregate.
     // (Tag 11, the F# byte[] with a 16-bit length, is retired: byte[] is a bytes block.)
-    let FSharpAggregateTag = 10L
+    let FSharpAggregateTag = HeapTags.FSharpAggregate
     let HeapRecordTag = FSharpAggregateTag
 
     // The backend's storage primitives (docs/HEAP-LAYOUTS.md). Both have a 32-bit length at +4
@@ -503,21 +618,21 @@ module Offsets =
     //     bytes]: never traced. The element width (1, 2, 4 or 8) is the header's flags byte.
     // Keep the tags in sync with Js.Value.Tagged.HeapTag, Js.IR.Types.HeapTag and
     // Js.Runtime.SpecBuiltins.HeapTagI64.
-    let SlotsBlockTag = 12L
-    let BytesBlockTag = 13L
-    let SlotsBlockFlags = 0x42L
-    let SlotsBlockHeader = SlotsBlockTag ||| (SlotsBlockFlags <<< 8)
-    let bytesBlockHeader (width: int64) = BytesBlockTag ||| (width <<< 8)
+    let SlotsBlockTag = HeapTags.SlotsBlock
+    let BytesBlockTag = HeapTags.BytesBlock
+    let SlotsBlockFlags = HeapHeader.StandardMagic
+    let SlotsBlockHeader = HeapHeader.tagMagicWord SlotsBlockTag SlotsBlockFlags
+    let bytesBlockHeader (width: int64) = HeapHeader.tagMagicWord BytesBlockTag width
     let BlockLength = 4L
     let BlockData = 8L
     /// The largest block, in bytes after the 8-byte header: a heap reference is 32 bits.
     let MaxBlockPayloadBytes = 0x7FFFFFF0L
-    let FSharpAggregateMagic = 0x42L
+    let FSharpAggregateMagic = HeapHeader.StandardMagic
     // A weak-key record (BuiltinMetadata.WeakKeyRecord): the record layout with this magic. Its first
     // field is weak: the collector does not keep the referent alive, and when the referent dies the
     // field reads 0 after the collection. Its last field is raw and belongs to the collector (the link
     // of the records it found during one collection, cleared or updated after the copy is done).
-    let WeakRecordMagic = 0x45L
+    let WeakRecordMagic = HeapHeader.WeakRecordMagic
     let FSharpAggregateMeta = int64 (Marshal.OffsetOf<FSharpAggregateHeader>("Meta"))
     let FSharpAggregateData = int64 (Marshal.SizeOf<FSharpAggregateHeader>())
     let HeapRecordData = FSharpAggregateData

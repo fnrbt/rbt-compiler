@@ -274,7 +274,7 @@ type Heap(size: int) =
             raise (ArgumentOutOfRangeException("s", numCodeUnits, "Invalid string length: a JS string holds at most 2^24 - 1 code units"))
         let ptr = this.AllocRaw(4 + numCodeUnits * 2)  // 4 (uniform header) + code units * 2
         // Write string header: [tag:8=1][length:24=numCodeUnits]
-        let header = 1 ||| (numCodeUnits <<< 8)
+        let header = int32 Js.QuoteLang.TypedPtr.HeapTags.String ||| (numCodeUnits <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift)
         Marshal.WriteInt32(ptr, header)
         // Write UTF-16 code units at offset 4
         for i = 0 to numCodeUnits - 1 do
@@ -303,7 +303,7 @@ type Heap(size: int) =
         if numCodeUnits > int Js.QuoteLang.TypedPtr.PrebuiltRangeError.MaxStringLength then
             raise (ArgumentOutOfRangeException("s", numCodeUnits, "Invalid string length: a JS string holds at most 2^24 - 1 code units"))
         let ptr = this.AllocPermanent(4 + numCodeUnits * 2)
-        let header = 1 ||| (numCodeUnits <<< 8)
+        let header = int32 Js.QuoteLang.TypedPtr.HeapTags.String ||| (numCodeUnits <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift)
         Marshal.WriteInt32(ptr, header)
         for i = 0 to numCodeUnits - 1 do
             Marshal.WriteInt16(ptr + nativeint (4 + i * 2), int16 s.[i])
@@ -317,8 +317,8 @@ type Heap(size: int) =
     /// Allocate a heap number in permanent space (never collected by GC).
     member this.AllocPermanentNumberBits(bits: int64) : nativeint =
         let ptr = this.AllocPermanent(16)
-        Marshal.WriteInt32(ptr, 0x4200)  // uniform header: tag=0, magic=0x42, slotCount=0
-        Marshal.WriteInt64(ptr + 4n, bits)
+        Marshal.WriteInt32(ptr, int32 Js.QuoteLang.TypedPtr.HeapHeader.numberHeader)
+        Marshal.WriteInt64(ptr + nativeint Js.QuoteLang.TypedPtr.Offsets.NumberBits, bits)
         ptr
 
     /// Allocate or reuse a permanent heap number and return it as JsValue.
@@ -415,9 +415,9 @@ let allocStringValue (s: string) =
 let allocNumber (d: float) : Js.Value.Tagged.JsValue =
     let heap = get()
     let ptr = heap.AllocRaw(16)
-    Marshal.WriteInt32(ptr, 0x4200)  // uniform header: tag=0, magic=0x42, slotCount=0
+    Marshal.WriteInt32(ptr, int32 Js.QuoteLang.TypedPtr.HeapHeader.numberHeader)
     let bits = System.BitConverter.DoubleToInt64Bits(d)
-    Marshal.WriteInt64(ptr + 4n, bits)  // float at offset 4
+    Marshal.WriteInt64(ptr + nativeint Js.QuoteLang.TypedPtr.Offsets.NumberBits, bits)
     Js.Value.Tagged.ofPointer ptr  // heap offset (tag=000, converted from absolute)
 
 /// Read a string from pointer

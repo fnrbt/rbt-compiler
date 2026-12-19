@@ -100,18 +100,18 @@ module TypeofStrings =
 // ============================================================================
 
 module HeapTagI64 =
-    let Number = 0L
-    let String = 1L
-    let Object = 2L
-    let Function = 3L
-    let Array = 4L
-    let Symbol = 5L
-    let RegExp = 6L
-    let Forwarded = 7L
-    let FSharpAggregate = 10L
+    let Number = Js.QuoteLang.TypedPtr.HeapTags.Number
+    let String = Js.QuoteLang.TypedPtr.HeapTags.String
+    let Object = Js.QuoteLang.TypedPtr.HeapTags.Object
+    let Function = Js.QuoteLang.TypedPtr.HeapTags.Function
+    let Array = Js.QuoteLang.TypedPtr.HeapTags.Array
+    let Symbol = Js.QuoteLang.TypedPtr.HeapTags.Symbol
+    let RegExp = Js.QuoteLang.TypedPtr.HeapTags.RegExp
+    let Forwarded = Js.QuoteLang.TypedPtr.HeapTags.Forwarded
+    let FSharpAggregate = Js.QuoteLang.TypedPtr.HeapTags.FSharpAggregate
     // Backend storage primitives (Js.QuoteLang.TypedPtr.Offsets): a slots block and a bytes block.
-    let SlotsBlock = 12L
-    let BytesBlock = 13L
+    let SlotsBlock = Js.QuoteLang.TypedPtr.HeapTags.SlotsBlock
+    let BytesBlock = Js.QuoteLang.TypedPtr.HeapTags.BytesBlock
 
 // ============================================================================
 // IEEE 754 Float64 Bit Manipulation

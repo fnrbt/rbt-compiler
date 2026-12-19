@@ -993,8 +993,8 @@ type private FloatBoxSlowPathThread =
         with get () = FloatBoxSlowPathThread.active
         and set v = FloatBoxSlowPathThread.active <- v
 
-/// Uniform HeapNumber header word: HeapTag.Number (0) | magic (0x42 << 8) | gcSlotCount (0 << 16).
-let private heapNumberHeader = 0x4200L
+/// Uniform HeapNumber header word: HeapTags.Number | StandardMagic | gcSlotCount(0).
+let private heapNumberHeader = Js.QuoteLang.TypedPtr.HeapHeader.numberHeader
 
 /// Box raw IEEE-754 float64 bits into a tagged JS number (Smi when an exact integer in
 /// [-2^28, 2^28 - 1] excluding -0.0, else a 16-byte HeapNumber). Falls back to `num_from_f64_bits`

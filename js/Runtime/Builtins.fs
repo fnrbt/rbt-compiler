@@ -3880,7 +3880,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
     let descSlotsPerShapeBlock = int64 (MaxPropsPerBlock + 1)
     let shapeDescSize = int64 ShapeDescriptorSize
-    let forwardMarker = 7L
+    let forwardMarker = Js.QuoteLang.TypedPtr.HeapTags.Forwarded
     // Array layout offsets derived from struct layout (no hand-maintained offsets).
     let largeArrayLengthOff = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsLargeArrayHeader>("Length"))
     let largeArrayCapacityOff = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsLargeArrayHeader>("Capacity"))
@@ -4119,18 +4119,18 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let slotCount = (header >>> 16) &&& 0xFFFFL
                 header <> 0L
                 && (
-                    (tag = 0L && magic = 0x42L)
-                    || tag = 1L
-                    || ((tag = 2L || tag = 3L || tag = 4L || tag = 5L || tag = 8L) && (magic = 0x42L || magic = 0x43L))
-                    || (tag = 4L && magic = rawPayloadMagic)
-                    || tag = 6L
+                    (tag = Js.QuoteLang.TypedPtr.HeapTags.Number && magic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic)
+                    || tag = Js.QuoteLang.TypedPtr.HeapTags.String
+                    || ((tag = Js.QuoteLang.TypedPtr.HeapTags.Object || tag = Js.QuoteLang.TypedPtr.HeapTags.Function || tag = Js.QuoteLang.TypedPtr.HeapTags.Array || tag = Js.QuoteLang.TypedPtr.HeapTags.Symbol || tag = Js.QuoteLang.TypedPtr.HeapTags.Props) && (magic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic || magic = Js.QuoteLang.TypedPtr.HeapHeader.RuntimeMagic))
+                    || (tag = Js.QuoteLang.TypedPtr.HeapTags.Array && magic = rawPayloadMagic)
+                    || tag = Js.QuoteLang.TypedPtr.HeapTags.RegExp
                     || tag = fsharpAggregateTag
                     || header = slotsBlockHeader
                     || header = int64 Js.Runtime.BigInt.Header
                     || (tag = bytesBlockTag && slotCount = 0L
                         && (magic = 1L || magic = 2L || magic = 4L || magic = 8L))
                     || tag = dynMapTag
-                    || (tag = forwardMarker && (slotCount <> 0L || magic = 0x42L || magic = rawPayloadMagic)))
+                    || (tag = forwardMarker && (slotCount <> 0L || magic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic || magic = rawPayloadMagic)))
 
             let rec gcForwardVal (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (age1Cutoff: int64) (youngToSurvivorCap: int64) (forceOld: int64) (oldVal: int64) : int64 =
                 if oldVal = 0L || (oldVal &&& 7L) <> 0L then oldVal
@@ -4318,7 +4318,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     let expandoSlot = scanPtr + ((16L + bcLen + 7L) &&& ~~~7L)
                     if expandoSlot >= clipLo && expandoSlot < clipHi then
                         gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards expandoSlot
-                elif tag = 2L && magic = 0x43L then
+                elif tag = Js.QuoteLang.TypedPtr.HeapTags.Object && magic = Js.QuoteLang.TypedPtr.HeapHeader.RuntimeMagic then
                     // Baseline env object (BaselineV4.b4EnvHeaderBits): the parent env
                     // link at +4, then the captured-variable slots. slotCount counts
                     // the parent link plus the value slots.
@@ -4359,7 +4359,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                             store64i gcWeakFoundAddr (load64i gcWeakFoundAddr + 1L) |> ignore
                         else
                             gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards dataStart
-                elif magic = 0x42L || (tag = 3L && magic = 0x43L) then
+                elif magic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic || (tag = Js.QuoteLang.TypedPtr.HeapTags.Function && magic = Js.QuoteLang.TypedPtr.HeapHeader.RuntimeMagic) then
                     let mutable startOff = 0L
                     let mutable scanCount = 0L
                     if tag = 2L then
@@ -4517,16 +4517,16 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let mutable walkMask = -1L
                 let mutable walkSize = 0L
                 if fastWalk then
-                    if tag = 2L && magic = 0x42L then
+                    if tag = Js.QuoteLang.TypedPtr.HeapTags.Object && magic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic then
                         walkFrom <- scanPtr + 8L
                         walkCount <- if slotCount > 0L then slotCount - 1L else 0L
-                    elif tag = 3L && (magic = 0x42L || magic = 0x43L) then
+                    elif tag = Js.QuoteLang.TypedPtr.HeapTags.Function && (magic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic || magic = Js.QuoteLang.TypedPtr.HeapHeader.RuntimeMagic) then
                         walkFrom <- scanPtr + 8L
                         walkCount <- if slotCount > 0L then slotCount - 1L else 0L
-                    elif tag = 8L && magic = 0x42L then
+                    elif tag = Js.QuoteLang.TypedPtr.HeapTags.Props && magic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic then
                         walkFrom <- scanPtr + 4L
                         walkCount <- slotCount
-                    elif tag = fsharpAggregateTag && magic = 0x42L then
+                    elif tag = fsharpAggregateTag && magic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic then
                         walkFrom <- scanPtr + fsharpAggregateDataOff
                         walkCount <- if slotCount > 0L then slotCount - 1L else 0L
                         let rootMask = (int64 (load32i (scanPtr + fsharpAggregateMetaOff))) &&& 0xFFFFFFFFL
@@ -6962,14 +6962,14 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
             let gatePacked = int64 (load32int gateAbs)
             // (An HL-tier closure is one when its slot holds page metadata: metaPresent.)
             let noPrototype =
-                let gateMagic = (gatePacked >>> 8) &&& 0xFFL
-                if (gatePacked &&& 0xFFL) = 3L
-                   && ((gateMagic = 0x42L && ((gatePacked >>> 16) &&& 0xFFFFL) < 6L) || gateMagic = 0x43L) then
+                let gateMagic = (gatePacked >>> Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) &&& Js.QuoteLang.TypedPtr.HeapHeader.MagicMask
+                if (gatePacked &&& Js.QuoteLang.TypedPtr.HeapHeader.TagMask) = Js.QuoteLang.TypedPtr.HeapTags.Function
+                   && ((gateMagic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic && ((gatePacked >>> Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift) &&& Js.QuoteLang.TypedPtr.HeapHeader.SlotCountMask) < 6L) || gateMagic = Js.QuoteLang.TypedPtr.HeapHeader.RuntimeMagic) then
                     let idx = (int64 (load32i (gateAbs + 4L))) >>> 3
                     idx >= 0L
-                    && (gateMagic = 0x42L || (int64 (load32i (fnMetaTableBase + idx * 16L)) &&& int64 Js.Runtime.FuncTable.metaPresent) <> 0L)
+                    && (gateMagic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic || (int64 (load32i (fnMetaTableBase + idx * 16L)) &&& int64 Js.Runtime.FuncTable.metaPresent) <> 0L)
                     && (int64 (load32i (fnMetaTableBase + idx * 16L)) &&& int64 Js.Runtime.FuncTable.metaNoPrototype) <> 0L
-                elif (gatePacked &&& 0xFFL) = 3L && ((gatePacked >>> 8) &&& 0xFFL) = 0x42L then
+                elif (gatePacked &&& Js.QuoteLang.TypedPtr.HeapHeader.TagMask) = Js.QuoteLang.TypedPtr.HeapTags.Function && gateMagic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic then
                     // A bound function (fn_meta's layout: 6 slots or more, companion Smi 0,
                     // no name) has no `prototype` either.
                     let target = int64 (load32i (gateAbs + 16L))
@@ -7062,12 +7062,12 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                             ctorTag <- int64 (load32int ctorAbs) &&& 0xFFL
                         let ctorObj = heapRef ctorAbs
                         let protoPropsAddr = protoAllocPtr + 24L
-                        store32i protoAllocPtr (int32 (2L ||| (0x42L <<< 8) ||| (4L <<< 16))) |> ignore
+                        store32i protoAllocPtr (int32 (Js.QuoteLang.TypedPtr.HeapTags.Object ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (4L <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))) |> ignore
                         store32i (protoAllocPtr + 4L) (int32 protoCtorShapeId) |> ignore
                         store32i (protoAllocPtr + 8L) (int32 (heapRef protoPropsAddr)) |> ignore
                         store32i (protoAllocPtr + 12L) 0 |> ignore
                         store32i (protoAllocPtr + 16L) 0 |> ignore
-                        store32i protoPropsAddr (int32 (8L ||| (0x42L <<< 8) ||| (pcap <<< 16))) |> ignore
+                        store32i protoPropsAddr (int32 (Js.QuoteLang.TypedPtr.HeapTags.Props ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (pcap <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))) |> ignore
                         let mutable pzi = 4L
                         while pzi < 4L + pcap * 4L do
                             store32i (protoPropsAddr + pzi) 0 |> ignore
@@ -7134,12 +7134,12 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                         ctorTag <- int64 (load32int ctorAbs) &&& 0xFFL
                     let ctorObj = heapRef ctorAbs
                     let protoPropsAddr = protoAllocPtr + 24L
-                    store32i protoAllocPtr (int32 (2L ||| (0x42L <<< 8) ||| (4L <<< 16))) |> ignore
+                    store32i protoAllocPtr (int32 (Js.QuoteLang.TypedPtr.HeapTags.Object ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (4L <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))) |> ignore
                     store32i (protoAllocPtr + 4L) (int32 protoCtorShapeId) |> ignore
                     store32i (protoAllocPtr + 8L) (int32 (heapRef protoPropsAddr)) |> ignore
                     store32i (protoAllocPtr + 12L) 0 |> ignore
                     store32i (protoAllocPtr + 16L) 0 |> ignore
-                    store32i protoPropsAddr (int32 (8L ||| (0x42L <<< 8) ||| (pcap <<< 16))) |> ignore
+                    store32i protoPropsAddr (int32 (Js.QuoteLang.TypedPtr.HeapTags.Props ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (pcap <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))) |> ignore
                     let mutable pzi = 4L
                     while pzi < 4L + pcap * 4L do
                         store32i (protoPropsAddr + pzi) 0 |> ignore
@@ -7158,12 +7158,12 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                         else
                             let compAllocPtr = protoAllocPtr + protoTotal
                             let compPropsAddr = compAllocPtr + 24L
-                            store32i compAllocPtr (int32 (2L ||| (0x42L <<< 8) ||| (4L <<< 16))) |> ignore
+                            store32i compAllocPtr (int32 (Js.QuoteLang.TypedPtr.HeapTags.Object ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (4L <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))) |> ignore
                             store32i (compAllocPtr + 4L) (int32 funcProtoCompShapeId) |> ignore
                             store32i (compAllocPtr + 8L) (int32 (heapRef compPropsAddr)) |> ignore
                             store32i (compAllocPtr + 12L) 0 |> ignore
                             store32i (compAllocPtr + 16L) 0 |> ignore
-                            store32i compPropsAddr (int32 (8L ||| (0x42L <<< 8) ||| (ccap <<< 16))) |> ignore
+                            store32i compPropsAddr (int32 (Js.QuoteLang.TypedPtr.HeapTags.Props ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (ccap <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))) |> ignore
                             let mutable czi = 4L
                             while czi < 4L + ccap * 4L do
                                 store32i (compPropsAddr + czi) 0 |> ignore
@@ -8964,7 +8964,7 @@ let createObjSetNamedObjectPropEnsureCapacityBuiltin (ctxAddr: int64) : Builtin 
                 let hb = load64i(ctxAddr + heapBaseOffset)
                 let absPtr = int64 liveObjOff + hb
                 let propsAbs = int64 (load32i(absPtr + 8L)) + hb
-                store32i newPropsAbs (int32 (8L ||| (0x42L <<< 8) ||| (newCap <<< 16))) |> ignore
+                store32i newPropsAbs (int32 (Js.QuoteLang.TypedPtr.HeapTags.Props ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (newCap <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))) |> ignore
                 let mutable i = 0L
                 while i < curCap do
                     store32i(newPropsAbs + 4L + i * 4L) (int32 (load32i(propsAbs + 4L + i * 4L))) |> ignore
@@ -9220,10 +9220,10 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                         let auxBytes = (flagsDataOff + newAuxLen * 4L + 7L) &&& -8L
                         let newBucketsAbs0 = allocBytes bucketBytes
                         if nnb <= 65534L then
-                            store32i newBucketsAbs0 (int32 (4L ||| (0x42L <<< 8) ||| (nnb <<< 16))) |> ignore
-                            store32i (newBucketsAbs0 + smallBucketCompanionOff) (int32 ((nnb <<< 3) ||| 1L)) |> ignore
+                            store32i newBucketsAbs0 (int32 (Js.QuoteLang.TypedPtr.HeapTags.Array ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (nnb <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))) |> ignore
+                            store32i (newBucketsAbs0 + smallBucketCompanionOff) (int32 ((nnb <<< Js.QuoteLang.TypedPtr.HeapHeader.SmiShift) ||| Js.QuoteLang.TypedPtr.HeapHeader.SmiTag)) |> ignore
                         else
-                            store32i newBucketsAbs0 (int32 (4L ||| (0x42L <<< 8) ||| (0xFFFFL <<< 16))) |> ignore
+                            store32i newBucketsAbs0 (int32 (Js.QuoteLang.TypedPtr.HeapTags.Array ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (Js.QuoteLang.TypedPtr.HeapHeader.LargeArrayLengthSentinel <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))) |> ignore
                             store32i (newBucketsAbs0 + largeBucketLengthOff) (int32 nnb) |> ignore
                             store32i (newBucketsAbs0 + largeBucketCapacityOff) (int32 nnb) |> ignore
                         // Keep buckets and aux in separate allocations so gc_old_alloc marks objectBits for each.
@@ -9243,10 +9243,10 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                         // [flags | seq | nextSeq] layout.
                         let oldHasOrder = oldFlagsAbs <> 0L && Arr.length oldFlagsAbs > cap * 2L
                         if newAuxLen <= 65534L then
-                            store32i flagsAbs (int32 (4L ||| (0x42L <<< 8) ||| (newAuxLen <<< 16))) |> ignore
-                            store32i (flagsAbs + smallBucketCompanionOff) (int32 ((newAuxLen <<< 3) ||| 1L)) |> ignore
+                            store32i flagsAbs (int32 (Js.QuoteLang.TypedPtr.HeapTags.Array ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (newAuxLen <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))) |> ignore
+                            store32i (flagsAbs + smallBucketCompanionOff) (int32 ((newAuxLen <<< Js.QuoteLang.TypedPtr.HeapHeader.SmiShift) ||| Js.QuoteLang.TypedPtr.HeapHeader.SmiTag)) |> ignore
                         else
-                            store32i flagsAbs (int32 (4L ||| (0x42L <<< 8) ||| (0xFFFFL <<< 16))) |> ignore
+                            store32i flagsAbs (int32 (Js.QuoteLang.TypedPtr.HeapTags.Array ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (Js.QuoteLang.TypedPtr.HeapHeader.LargeArrayLengthSentinel <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))) |> ignore
                             store32i (flagsAbs + largeBucketLengthOff) (int32 newAuxLen) |> ignore
                             store32i (flagsAbs + largeBucketCapacityOff) (int32 newAuxLen) |> ignore
                         let newFlagsRef = heapRef flagsAbs
@@ -9906,17 +9906,17 @@ let createObjDynMapSetBuiltin (ctxAddr: int64) : Builtin =
                             zi <- zi + 8L
                         store64i(ctxAddr + allocPtrOffset) (bAbs + totalBytes) |> ignore
                         let bHdr = ptr<JsArrayHeader> bAbs
-                        (bHdr .*-> fun h -> h.Packed) *<- uint32 (4L ||| (0x42L <<< 8) ||| (nb <<< 16))
-                        (bHdr .*-> fun h -> h.Companion) *<- int32 ((nb <<< 3) ||| 1L)
+                        (bHdr .*-> fun h -> h.Packed) *<- uint32 (Js.QuoteLang.TypedPtr.HeapTags.Array ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (nb <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))
+                        (bHdr .*-> fun h -> h.Companion) *<- int32 ((nb <<< Js.QuoteLang.TypedPtr.HeapHeader.SmiShift) ||| Js.QuoteLang.TypedPtr.HeapHeader.SmiTag)
                         let xAbs = bAbs + bucketBytes
                         let xHdr = ptr<JsArrayHeader> xAbs
-                        (xHdr .*-> fun h -> h.Packed) *<- uint32 (4L ||| (0x42L <<< 8) ||| (auxLen <<< 16))
-                        (xHdr .*-> fun h -> h.Companion) *<- int32 ((auxLen <<< 3) ||| 1L)
+                        (xHdr .*-> fun h -> h.Packed) *<- uint32 (Js.QuoteLang.TypedPtr.HeapTags.Array ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (auxLen <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))
+                        (xHdr .*-> fun h -> h.Companion) *<- int32 ((auxLen <<< Js.QuoteLang.TypedPtr.HeapHeader.SmiShift) ||| Js.QuoteLang.TypedPtr.HeapHeader.SmiTag)
                         let xElems = tailArr<JsArrayHeader, JsArrayElem> xHdr auxLen
                         ((xElems .@. (cap * 2L)) .*-> fun e -> e.Value) *<- 1
                         let mAbs = xAbs + auxBytes
                         let mHdr = ptr<JsDynMapHeader> mAbs
-                        (mHdr .*-> fun h -> h.Packed) *<- uint32 (dynMapTag ||| (0x42L <<< 8))
+                        (mHdr .*-> fun h -> h.Packed) *<- uint32 (dynMapTag ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift))
                         (mHdr .*-> fun h -> h.Reserved0) *<- int32 1L
                         (mHdr .*-> fun h -> h.Reserved1) *<- int32 (heapRef xAbs)
                         (mHdr .*-> fun h -> h.CountSmi) *<- int32 1L
@@ -10073,10 +10073,10 @@ let createObjDynMapSetFlagsBuiltin (ctxAddr: int64) : Builtin =
                                 // again from its reference after it.
                                 let flagsAbs = allocBytes ((flagsDataOff + auxLen * 4L + 7L) &&& -8L)
                                 if auxLen <= 65534L then
-                                    store32i flagsAbs (int32 (4L ||| (0x42L <<< 8) ||| (auxLen <<< 16))) |> ignore
-                                    store32i (flagsAbs + smallArrayCompanionOff) (int32 ((auxLen <<< 3) ||| 1L)) |> ignore
+                                    store32i flagsAbs (int32 (Js.QuoteLang.TypedPtr.HeapTags.Array ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (auxLen <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))) |> ignore
+                                    store32i (flagsAbs + smallArrayCompanionOff) (int32 ((auxLen <<< Js.QuoteLang.TypedPtr.HeapHeader.SmiShift) ||| Js.QuoteLang.TypedPtr.HeapHeader.SmiTag)) |> ignore
                                 else
-                                    store32i flagsAbs (int32 (4L ||| (0x42L <<< 8) ||| (0xFFFFL <<< 16))) |> ignore
+                                    store32i flagsAbs (int32 (Js.QuoteLang.TypedPtr.HeapTags.Array ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (Js.QuoteLang.TypedPtr.HeapHeader.LargeArrayLengthSentinel <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))) |> ignore
                                     store32i (flagsAbs + largeArrayLengthOff) (int32 auxLen) |> ignore
                                     store32i (flagsAbs + largeArrayCapacityOff) (int32 auxLen) |> ignore
                                 store32i (flagsAbs + flagsDataOff + cap * 2L * 4L) 1 |> ignore
@@ -11695,7 +11695,7 @@ let createHiddenSlotSetBuiltin (ctxAddr: int64) : Builtin =
                             let storageHdrGrown = heapPtr<JsObjectHeader> (int64 hiddenRef)
                             let hb = QMarkers.heapBase()
                             let oldPropsAbs = int64 (JsObject.propsRef storageHdrGrown) + hb
-                            store32i newPropsAbs (int32 (8L ||| (0x42L <<< 8) ||| (newCap <<< 16))) |> ignore
+                            store32i newPropsAbs (int32 (Js.QuoteLang.TypedPtr.HeapTags.Props ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (newCap <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))) |> ignore
                             let mutable gi = 0L
                             while gi < curCap do
                                 store32i (newPropsAbs + 4L + gi * 4L) (int32 (load32i (oldPropsAbs + 4L + gi * 4L))) |> ignore
@@ -11789,7 +11789,7 @@ let createSharedRecordAllocBuiltin (ctxAddr: int64) : Builtin =
                 let capacity = slotCount + 8L
                 let propsBytes = (4L + capacity * 4L + 7L) &&& ~~~7L
                 let propsAbs = allocBytes propsBytes
-                store32i propsAbs (int32 (8L ||| (0x42L <<< 8) ||| (capacity <<< 16))) |> ignore
+                store32i propsAbs (int32 (Js.QuoteLang.TypedPtr.HeapTags.Props ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (capacity <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))) |> ignore
                 let storageHdr = heapPtr<JsObjectHeader> (int64 storage)
                 JsObject.propsRefPtr storageHdr *<- int32 (heapRef propsAbs)
                 (storageHdr .*-> fun h -> h.ShapeId) *<- int32 cachedShape
@@ -15902,14 +15902,14 @@ let createObjOwnKeysBuiltins (ctxAddr: int64) : Builtin list =
             else
                 let a = bits + QMarkers.heapBase()
                 let packed = int64 (load32i a)
-                let magic = (packed >>> 8) &&& 0xFFL
-                if load8i a = 3L && ((magic = 0x42L && ((packed >>> 16) &&& 0xFFFFL) < 6L) || magic = 0x43L) then
+                let magic = (packed >>> Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) &&& Js.QuoteLang.TypedPtr.HeapHeader.MagicMask
+                if load8i a = Js.QuoteLang.TypedPtr.HeapTags.Function && ((magic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic && ((packed >>> Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift) &&& Js.QuoteLang.TypedPtr.HeapHeader.SlotCountMask) < 6L) || magic = Js.QuoteLang.TypedPtr.HeapHeader.RuntimeMagic) then
                     let idx = (int64 (load32i (a + 4L))) >>> 3
                     if idx < 0L then 0L
                     else
                         let word = int64 (load32i (fnMetaTableBase + idx * 16L))
                         // An HL-tier closure is a page function when its slot holds page metadata.
-                        if magic = 0x43L && (word &&& int64 Js.Runtime.FuncTable.metaPresent) = 0L then 0L
+                        if magic = Js.QuoteLang.TypedPtr.HeapHeader.RuntimeMagic && (word &&& int64 Js.Runtime.FuncTable.metaPresent) = 0L then 0L
                         else 4L ||| ((word >>> 16) &&& 3L)
                 else 0L
 
@@ -16893,13 +16893,13 @@ let createFnMetaLiveBuiltin (fnMetaAddr: int64) : Builtin =
                 let packed = int64 (load32i fa)
                 let ownBits =
                     let magic = (packed >>> 8) &&& 0xFFL
-                    if load8i fa = 3L && ((magic = 0x42L && ((packed >>> 16) &&& 0xFFFFL) < 6L) || magic = 0x43L) then
+                    if load8i fa = Js.QuoteLang.TypedPtr.HeapTags.Function && ((magic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic && ((packed >>> Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift) &&& Js.QuoteLang.TypedPtr.HeapHeader.SlotCountMask) < 6L) || magic = Js.QuoteLang.TypedPtr.HeapHeader.RuntimeMagic) then
                         let idx = (int64 (load32i (fa + 4L))) >>> 3
                         if idx < 0L then 0L
                         else
                             let word = int64 (load32i (fnMetaTableBase + idx * 16L))
                             // An HL-tier closure is a page function when its slot holds page metadata.
-                            if magic = 0x43L && (word &&& int64 Js.Runtime.FuncTable.metaPresent) = 0L then 0L
+                            if magic = Js.QuoteLang.TypedPtr.HeapHeader.RuntimeMagic && (word &&& int64 Js.Runtime.FuncTable.metaPresent) = 0L then 0L
                             else 4L ||| ((word >>> 16) &&& 3L)
                     else 0L
                 if ownBits = 0L then r
@@ -18766,7 +18766,7 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                     let propsAddr = objAddr + descriptorObjectBytes
                     let objEnd = propsAddr + descriptorPropsBytes
                     let objHdr = JsObject.header objAddr
-                    (objHdr .*-> fun h -> h.Packed) *<- int32 (2L ||| (0x42L <<< 8) ||| (4L <<< 16))
+                    (objHdr .*-> fun h -> h.Packed) *<- int32 (Js.QuoteLang.TypedPtr.HeapTags.Object ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (4L <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))
                     if hasAccessor then
                         (objHdr .*-> fun h -> h.ShapeId) *<- accessorDescriptorShapeId
                     else
@@ -18775,7 +18775,7 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                     (JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) *<- 0
                     (JsObject.hiddenStorageSlot objHdr .*-> fun s -> s.Value) *<- 0
                     let propsHdr = JsPropsArray.header propsAddr
-                    (propsHdr .*-> fun h -> h.Packed) *<- uint32 (8L ||| (0x42L <<< 8) ||| (descriptorPropsCap <<< 16))
+                    (propsHdr .*-> fun h -> h.Packed) *<- uint32 (Js.QuoteLang.TypedPtr.HeapTags.Props ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (descriptorPropsCap <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))
                     let mutable zi = 0L
                     while zi < descriptorPropsCap do
                         let slot = JsPropsArray.slotPtr propsHdr zi
@@ -19642,7 +19642,7 @@ let createJsObjectDescriptorBuiltins
                     let propsAddr = objAddr + descriptorObjectBytes
                     let objEnd = propsAddr + descriptorPropsBytes
                     let objHdr = JsObject.header objAddr
-                    (objHdr .*-> fun h -> h.Packed) *<- int32 (2L ||| (0x42L <<< 8) ||| (4L <<< 16))
+                    (objHdr .*-> fun h -> h.Packed) *<- int32 (Js.QuoteLang.TypedPtr.HeapTags.Object ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (4L <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))
                     if hasAccessor then
                         (objHdr .*-> fun h -> h.ShapeId) *<- accessorDescriptorShapeId
                     else
@@ -19651,7 +19651,7 @@ let createJsObjectDescriptorBuiltins
                     (JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) *<- 0
                     (JsObject.hiddenStorageSlot objHdr .*-> fun s -> s.Value) *<- 0
                     let propsHdr = JsPropsArray.header propsAddr
-                    (propsHdr .*-> fun h -> h.Packed) *<- uint32 (8L ||| (0x42L <<< 8) ||| (descriptorPropsCap <<< 16))
+                    (propsHdr .*-> fun h -> h.Packed) *<- uint32 (Js.QuoteLang.TypedPtr.HeapTags.Props ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift) ||| (descriptorPropsCap <<< Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift))
                     let mutable zi = 0L
                     while zi < descriptorPropsCap do
                         let slot = JsPropsArray.slotPtr propsHdr zi
@@ -21921,7 +21921,7 @@ let createJsObjectAssignBuiltin (ctxAddr: int64) (objSetPropAddr: int64) (invoke
                         sTag <- int64 (load32int sAbs) &&& 0xFFL
                     let sLive = int64 (heapRef sAbs)
                     store64i (ctxAddr + sourceRootOffset) sLive |> ignore
-                    if ((int64 (load32i sAbs)) &&& 0xFFFFL) = 0x4202L && int64 (load32int (sAbs + 16L)) = 0L then
+                    if ((int64 (load32i sAbs)) &&& Js.QuoteLang.TypedPtr.HeapHeader.TagMagicMask) = (Js.QuoteLang.TypedPtr.HeapTags.Object ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift)) && int64 (load32int (sAbs + 16L)) = 0L then
                         let sMap = int64 (load32i(sAbs + objDynMapRefOff))
                         let sShapeId = int64 (load32i(sAbs + 4L))
                         if (sMap = 0L || (sMap &&& 7L) <> 0L)
@@ -22006,7 +22006,7 @@ let createJsObjectAssignBuiltin (ctxAddr: int64) (objSetPropAddr: int64) (invoke
                                                 tTag <- int64 (load32int tAbs) &&& 0xFFL
                                             let tLive = int64 (heapRef tAbs)
                                             store64i (ctxAddr + targetRootOffset) tLive |> ignore
-                                            if ((int64 (load32i tAbs)) &&& 0xFFFFL) = 0x4202L && int64 (load32int (tAbs + 16L)) = 0L then
+                                            if ((int64 (load32i tAbs)) &&& Js.QuoteLang.TypedPtr.HeapHeader.TagMagicMask) = (Js.QuoteLang.TypedPtr.HeapTags.Object ||| (Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic <<< Js.QuoteLang.TypedPtr.HeapHeader.MagicShift)) && int64 (load32int (tAbs + 16L)) = 0L then
                                                 let tMap = int64 (load32i(tAbs + objDynMapRefOff))
                                                 if tMap = 0L || (tMap &&& 7L) <> 0L then
                                                     let tShapeId = int64 (load32i(tAbs + 4L))
