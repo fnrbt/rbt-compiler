@@ -1287,6 +1287,181 @@ let private b77Track2Checks (_stack: int) =
     finally
         Js.Program.resetForNavigation()
 
+let private b78Track2Checks (_stack: int) =
+    let jit = Js.Program.ensureJitInitialized()
+    let source = String.concat "\n" [
+        "(function(){"
+        "try {"
+        "function assertEq(label, got, exp){"
+        "  if (got !== exp) throw new Error(label + ': got=' + String(got) + ' exp=' + String(exp));"
+        "}"
+        "// 1. Object.create(emptyProto) inherited/negative ICs stay hot across {} transitions & direct {} dynmap writes"
+        "var ep = {};"
+        "var childEp = Object.create(ep);"
+        "function readEpMiss(o){ return o.__b78_ep_miss; }"
+        "function readEpToString(o){ return o.toString; }"
+        "for (var i = 0; i < 16; i++) {"
+        "  assertEq('ep miss pre', readEpMiss(childEp), undefined);"
+        "  assertEq('ep toString pre', readEpToString(childEp), Object.prototype.toString);"
+        "}"
+        "// Two-hop empty {} prototype chain"
+        "var pA = {};"
+        "var pB = Object.create(pA);"
+        "var cAB = Object.create(pB);"
+        "function readAB(o){ return o.__b78_ab; }"
+        "for (var j = 0; j < 16; j++) {"
+        "  assertEq('ab miss pre', readAB(cAB), undefined);"
+        "}"
+        "// Thrash ProtoBaseShape with ordinary {} named transitions AND direct {} dynmap writes"
+        "var trash = [];"
+        "for (var t = 0; t < 200; t++) {"
+        "  var a = {};"
+        "  a.x = t;"
+        "  a['d_' + t] = t + 1;"
+        "  var b = {};"
+        "  b['direct_' + t] = t + 2;"
+        "  trash.push(a);"
+        "  trash.push(b);"
+        "}"
+        "var baseEp = 0;"
+        "for (var k = 0; k < 200; k++) {"
+        "  assertEq('ep miss hot', readEpMiss(childEp), undefined);"
+        "  assertEq('ep toString hot', readEpToString(childEp), Object.prototype.toString);"
+        "  assertEq('ab miss hot', readAB(cAB), undefined);"
+        "  baseEp += (readEpMiss(childEp) === undefined ? 1 : 0);"
+        "}"
+        "assertEq('ep loop count', baseEp, 200);"
+        "// Mutating the actual empty prototype MUST invalidate immediately"
+        "ep.__b78_ep_miss = 42;"
+        "assertEq('ep named write inv', readEpMiss(childEp), 42);"
+        "delete ep.__b78_ep_miss;"
+        "assertEq('ep delete inv', readEpMiss(childEp), undefined);"
+        "var dk = '__b78_ep_miss';"
+        "ep[dk] = 99;"
+        "assertEq('ep dyn write inv', readEpMiss(childEp), 99);"
+        "delete ep[dk];"
+        "assertEq('ep dyn delete inv', readEpMiss(childEp), undefined);"
+        "// Mutating outer hop of 2-hop chain MUST invalidate"
+        "pA.__b78_ab = 123;"
+        "assertEq('ab outer write inv', readAB(cAB), 123);"
+        "delete pA.__b78_ab;"
+        "assertEq('ab outer delete inv', readAB(cAB), undefined);"
+        "// 2. Function prototype chain (Object.prototype.toString / hasOwnProperty) & computed fn[k]"
+        "function sampleFn(){ return 1; }"
+        "function readFnToString(f){ return f.toString; }"
+        "function readFnHasOwn(f){ return f.hasOwnProperty; }"
+        "function readFnComputed(f, k){ return f[k]; }"
+        "for (var fi = 0; fi < 64; fi++) {"
+        "  assertEq('fn toString', readFnToString(sampleFn), Function.prototype.toString);"
+        "  assertEq('fn hasOwnProperty', readFnHasOwn(sampleFn), Object.prototype.hasOwnProperty);"
+        "  assertEq('fn[toString]', readFnComputed(sampleFn, 'toString'), Function.prototype.toString);"
+        "  assertEq('fn[hasOwnProperty]', readFnComputed(sampleFn, 'hasOwnProperty'), Object.prototype.hasOwnProperty);"
+        "  assertEq('fn[name]', readFnComputed(sampleFn, 'name'), 'sampleFn');"
+        "  assertEq('fn[length]', readFnComputed(sampleFn, 'length'), 0);"
+        "  assertEq('fn[__b78_fn_miss]', readFnComputed(sampleFn, '__b78_fn_miss'), undefined);"
+        "}"
+        "assertEq('Promise.resolve computed', readFnComputed(Promise, 'resolve'), Promise.resolve);"
+        "sampleFn.toString = 'shadowed';"
+        "assertEq('fn toString shadowed', readFnToString(sampleFn), 'shadowed');"
+        "delete sampleFn.toString;"
+        "assertEq('fn toString unshadowed', readFnToString(sampleFn), Function.prototype.toString);"
+        "// 3. Out-of-bounds numeric computed reads on Array/String respect prototype"
+        "var arr = [10, 20];"
+        "var str = 'hi';"
+        "function readIdx(x, idx){ return x[idx]; }"
+        "for (var ai = 0; ai < 32; ai++) {"
+        "  assertEq('arr oob', readIdx(arr, '50'), undefined);"
+        "  assertEq('str oob', readIdx(str, '50'), undefined);"
+        "}"
+        "Array.prototype[50] = 'ap50';"
+        "try {"
+        "  assertEq('arr oob proto', readIdx(arr, '50'), 'ap50');"
+        "} finally {"
+        "  delete Array.prototype[50];"
+        "}"
+        "assertEq('arr oob post', readIdx(arr, '50'), undefined);"
+        "// 4. objGetPropFlags / in / hasOwnProperty with empty-after-delete dynmap & non-ordinary objects"
+        "var dObj = {};"
+        "var key1 = 'b78_dyn_1';"
+        "dObj[key1] = 77;"
+        "assertEq('dyn has pre', Object.prototype.hasOwnProperty.call(dObj, key1), true);"
+        "assertEq('dyn in pre', key1 in dObj, true);"
+        "delete dObj[key1];"
+        "assertEq('dyn has post del', Object.prototype.hasOwnProperty.call(dObj, key1), false);"
+        "assertEq('dyn in post del', key1 in dObj, false);"
+        "// Re-populate and force allocation pressure across GC"
+        "dObj['b78_dyn_live'] = 555;"
+        "var gcKeep = [];"
+        "for (var gi = 0; gi < 400; gi++) gcKeep.push({ v: gi, s: 'str_' + gi });"
+        "assertEq('dyn has post gc', Object.prototype.hasOwnProperty.call(dObj, 'b78_dyn_live'), true);"
+        "assertEq('dyn in post gc', 'b78_dyn_live' in dObj, true);"
+        "assertEq('arr has no comp', Object.prototype.hasOwnProperty.call(arr, 'notThere'), false);"
+        "assertEq('fn has no comp', Object.prototype.hasOwnProperty.call(sampleFn, 'notThere'), false);"
+        "return 788;"
+        "} catch (e) { console.log('JS ERR:', e && e.message ? e.message : String(e)); return -1; }"
+        "})()"
+    ]
+    let warmCheckSource = String.concat "\n" [
+        "(function(){"
+        "var ep = {};"
+        "var child = Object.create(ep);"
+        "function readMiss(o){ return o.__b78_hot_miss; }"
+        "function readProto(o){ return o.toString; }"
+        "var sum = 0;"
+        "for (var i = 0; i < 400; i++) {"
+        "  if (readMiss(child) === undefined) sum++;"
+        "  if (readProto(child) === Object.prototype.toString) sum++;"
+        "}"
+        "var sink = [];"
+        "for (var t = 0; t < 100; t++) {"
+        "  var plain = {};"
+        "  plain.a = t;"
+        "  plain['k_' + t] = t;"
+        "  sink.push(plain);"
+        "}"
+        "for (var j = 0; j < 400; j++) {"
+        "  if (readMiss(child) === undefined) sum++;"
+        "  if (readProto(child) === Object.prototype.toString) sum++;"
+        "}"
+        "return sum;"
+        "})()"
+    ]
+    try
+        let entry = Js.Compile.Compile.compilePageScript jit source
+        let actual = Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint "stack-js-b78-t2" entry
+        let expected = uint32 (Js.Value.Tagged.mkSmi 788)
+        if uint32 actual <> expected then
+            failwithf "b78Track2Checks: expected 788 (0x%08X), got 0x%016X" expected actual
+        let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+        if verifySlot <> 0L || verifyVal <> 0L then
+            failwithf "b78Track2Checks: gc verify failed slot=%d val=%d" verifySlot verifyVal
+    finally
+        Js.Program.resetForNavigation()
+    // Second sub-check: assert Object.create(proto) inherited & negative ICs stay hot
+    // (do not revert to hundreds of icSlowGet misses / protoShapeHits) across {} thrashing.
+    let savedPerf = System.Runtime.InteropServices.Marshal.ReadInt64(nativeint Js.Runtime.Builtins.builtinPerfEnabledAddr)
+    try
+        System.Runtime.InteropServices.Marshal.WriteInt64(nativeint Js.Runtime.Builtins.builtinPerfEnabledAddr, 1L)
+        let before = Js.Runtime.Builtins.readBuiltinPerfCounters()
+        let entry = Js.Compile.Compile.compilePageScript jit warmCheckSource
+        let actual = Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint "stack-js-b78-t2-hot" entry
+        let after = Js.Runtime.Builtins.readBuiltinPerfCounters()
+        let expected = uint32 (Js.Value.Tagged.mkSmi 1600)
+        if uint32 actual <> expected then
+            failwithf "b78Track2Checks (hot): expected 1600 (0x%08X), got 0x%016X" expected actual
+        let deltaMissing = after.IcSlowMissing - before.IcSlowMissing
+        let deltaProtoHit = after.IcSlowProtoShapeHit - before.IcSlowProtoShapeHit
+        if deltaMissing > 32L then
+            failwithf "b78Track2Checks (hot): negative IC poisoned by {} writes (deltaMissing=%d)" deltaMissing
+        if deltaProtoHit > 32L then
+            failwithf "b78Track2Checks (hot): inherited IC poisoned by {} writes (deltaProtoHit=%d)" deltaProtoHit
+        let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+        if verifySlot <> 0L || verifyVal <> 0L then
+            failwithf "b78Track2Checks (hot): gc verify failed slot=%d val=%d" verifySlot verifyVal
+    finally
+        System.Runtime.InteropServices.Marshal.WriteInt64(nativeint Js.Runtime.Builtins.builtinPerfEnabledAddr, savedPerf)
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-ast-arithmetic", arithmetic
       "js-ast-sequence", sequences
@@ -1304,4 +1479,5 @@ let cases : (string * (int -> unit)) list =
       "b74-t2-conformance-and-hotspots", b74Track2ConformanceAndHotspotChecks
       "b75-t2-runtime-speed", b75Track2RuntimeSpeedChecks
       "b76-t2-missing-nonord-gc-speed", b76Track2Checks
-      "b77-t2-conformance-and-ic-speed", b77Track2Checks ]
+      "b77-t2-conformance-and-ic-speed", b77Track2Checks
+      "b78-t2-protobase-ic-and-speed", b78Track2Checks ]
