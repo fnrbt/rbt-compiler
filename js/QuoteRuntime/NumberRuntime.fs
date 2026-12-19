@@ -286,35 +286,49 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
                 else
                     JsHeap.numberFromFloat64Bits 9218868437227405312L
             else
-                let mutable intPart = 0L
-                let mutable intDigits = 0L
+                // Collect up to 18 significant decimal digits so values like
+                // "0.30000000000000004" round-trip without truncating past 15 digits.
+                let mutable sigVal = 0L
+                let mutable sigDigits = 0L
+                let mutable sawNonZero = false
+                let mutable expAdj = 0L
                 let mutable valid = false
                 while i < len do
                     let d = digitValue (JsHeap.stringCharCodeAt text i)
                     if d >= 0L then
-                        if intPart > 0L || d > 0L then
-                            intDigits <- intDigits + 1L
-                        intPart <- intPart * 10L + d
                         valid <- true
+                        if not sawNonZero then
+                            if d > 0L then
+                                sawNonZero <- true
+                                sigVal <- d
+                                sigDigits <- 1L
+                        elif sigDigits < 18L then
+                            sigVal <- sigVal * 10L + d
+                            sigDigits <- sigDigits + 1L
+                        else
+                            expAdj <- expAdj + 1L
                         i <- i + 1L
                     else
                         i <- i + len + 1L
                 if i > len then
                     i <- i - len - 1L
 
-                let mutable fracPart = 0L
-                let mutable fracDiv = 1L
-                let mutable fracDigits = 0L
                 if i < len && JsHeap.stringCharCodeAt text i = 46L then
                     i <- i + 1L
                     while i < len do
                         let d = digitValue (JsHeap.stringCharCodeAt text i)
                         if d >= 0L then
-                            if fracDigits < 15L then
-                                fracPart <- fracPart * 10L + d
-                                fracDiv <- fracDiv * 10L
-                            fracDigits <- fracDigits + 1L
                             valid <- true
+                            if not sawNonZero then
+                                expAdj <- expAdj - 1L
+                                if d > 0L then
+                                    sawNonZero <- true
+                                    sigVal <- d
+                                    sigDigits <- 1L
+                            elif sigDigits < 18L then
+                                sigVal <- sigVal * 10L + d
+                                sigDigits <- sigDigits + 1L
+                                expAdj <- expAdj - 1L
                             i <- i + 1L
                         else
                             i <- i + len + 1L
@@ -324,15 +338,7 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
                 if not valid then
                     JsHeap.numberFromFloat64Bits 9221120237041090560L
                 else
-                    let mutable result =
-                        if fracDiv > 1L && intDigits + fracDigits <= 15L then
-                            Float.div (Float.fromInt (intPart * fracDiv + fracPart)) (Float.fromInt fracDiv)
-                        else
-                            let mutable r = Float.fromInt intPart
-                            if fracDiv > 1L then
-                                r <- Float.add r (Float.div (Float.fromInt fracPart) (Float.fromInt fracDiv))
-                            r
-
+                    let mutable expTotal = expAdj
                     if i < len then
                         let marker = JsHeap.stringCharCodeAt text i
                         if marker = 101L || marker = 69L then
@@ -351,23 +357,48 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
                             while j < len do
                                 let d = digitValue (JsHeap.stringCharCodeAt text j)
                                 if d >= 0L then
-                                    expValue <- expValue * 10L + d
+                                    if expValue < 10000L then
+                                        expValue <- expValue * 10L + d
                                     expValid <- true
                                     j <- j + 1L
                                 else
                                     j <- len
                             if expValid then
                                 i <- j
-                                let ten = Float.fromInt 10L
-                                let mutable n = expValue
-                                while n > 0L do
-                                    if expSign > 0L then
-                                        result <- Float.mul result ten
-                                    else
-                                        result <- Float.div result ten
-                                    n <- n - 1L
+                                if expSign > 0L then
+                                    expTotal <- expTotal + expValue
+                                else
+                                    expTotal <- expTotal - expValue
                             else
                                 i <- expStart
+
+                    let mutable result = 0L
+                    if sigVal = 0L then
+                        result <- 0L
+                    elif expTotal > 325L then
+                        result <- 9218868437227405312L
+                    elif expTotal < -345L then
+                        result <- 0L
+                    else
+                        let mutable r = Float.fromInt sigVal
+                        let absExp = if expTotal < 0L then -expTotal else expTotal
+                        // Apply powers of 10 via exponentiation by squaring (single
+                        // exact division/multiplication for |exp| <= 22).
+                        let mutable p10 = Float.fromInt 1L
+                        let mutable base10 = Float.fromInt 10L
+                        let mutable rem = absExp
+                        while rem > 0L do
+                            if (rem &&& 1L) <> 0L then
+                                p10 <- Float.mul p10 base10
+                            rem <- rem >>> 1
+                            if rem > 0L then
+                                base10 <- Float.mul base10 base10
+                        if expTotal > 0L then
+                            result <- Float.mul r p10
+                        elif expTotal < 0L then
+                            result <- Float.div r p10
+                        else
+                            result <- r
 
                     if sign < 0L then
                         // Flip the sign bit: 0 - result would lose the sign of a zero.
