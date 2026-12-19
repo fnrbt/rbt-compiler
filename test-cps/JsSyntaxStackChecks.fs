@@ -988,6 +988,144 @@ let private b75Track2RuntimeSpeedChecks (_stack: int) =
     finally
         Js.Program.resetForNavigation()
 
+let private b76Track2Checks (_stack: int) =
+    let jit = Js.Program.ensureJitInitialized()
+    let source = String.concat "\n" [
+        "(function () {"
+        "try {"
+        "function assertEq(label, got, exp) {"
+        "  if (got !== exp) throw new Error(label + ': got ' + String(got) + ' expected ' + String(exp));"
+        "}"
+        "// 1. Object.create(null) negative IC caching & invalidation"
+        "var n1 = Object.create(null);"
+        "n1.a = 1;"
+        "var n2 = Object.create(null);"
+        "n2.a = 2;"
+        "function readNullMissing(o) { return o.__b76_missing; }"
+        "for (var i = 0; i < 40; i++) {"
+        "  assertEq('null miss 1', readNullMissing(n1), undefined);"
+        "  assertEq('null miss 2', readNullMissing(n2), undefined);"
+        "}"
+        "n1.__b76_missing = 'added';"
+        "assertEq('null after add', readNullMissing(n1), 'added');"
+        "assertEq('null sibling still miss', readNullMissing(n2), undefined);"
+        "delete n1.__b76_missing;"
+        "assertEq('null after delete', readNullMissing(n1), undefined);"
+        "var nProto = { __b76_missing: 'fromSetProto' };"
+        "Object.setPrototypeOf(n2, nProto);"
+        "assertEq('null after setPrototypeOf', readNullMissing(n2), 'fromSetProto');"
+        "// 2. Empty dynMap on receiver & prototype (grow then delete all)"
+        "var ep = { base: 10 };"
+        "for (var m = 0; m < 45; m++) { ep['k' + m] = m; }"
+        "for (var m2 = 0; m2 < 45; m2++) { delete ep['k' + m2]; }"
+        "var ec = Object.create(ep);"
+        "for (var m3 = 0; m3 < 45; m3++) { ec['c' + m3] = m3; }"
+        "for (var m4 = 0; m4 < 45; m4++) { delete ec['c' + m4]; }"
+        "function readEcBase(o) { return o.base; }"
+        "function readEcMiss(o) { return o.__b76_ec_miss; }"
+        "for (var ei = 0; ei < 30; ei++) {"
+        "  assertEq('empty dyn base', readEcBase(ec), 10);"
+        "  assertEq('empty dyn miss', readEcMiss(ec), undefined);"
+        "}"
+        "ep.__b76_ec_miss = 'revived';"
+        "assertEq('empty dyn proto revived', readEcMiss(ec), 'revived');"
+        "ec.__b76_ec_miss = 'shadow';"
+        "assertEq('empty dyn own shadow', readEcMiss(ec), 'shadow');"
+        "// 3. Function companion non-shadowing read falls through to Function.prototype"
+        "function fnComp() { return 42; }"
+        "fnComp.extra = 99;"
+        "function readFnCall(f) { return f.call; }"
+        "function readFnApply(f) { return f.apply; }"
+        "for (var fi = 0; fi < 30; fi++) {"
+        "  assertEq('fnComp.call', readFnCall(fnComp), Function.prototype.call);"
+        "  assertEq('fnComp.apply', readFnApply(fnComp), Function.prototype.apply);"
+        "}"
+        "fnComp.call = 'shadowCall';"
+        "assertEq('fnComp shadowed call', readFnCall(fnComp), 'shadowCall');"
+        "delete fnComp.call;"
+        "assertEq('fnComp unshadowed call', readFnCall(fnComp), Function.prototype.call);"
+        "Function.prototype.__b76_fn_proto = 'ok';"
+        "try {"
+        "  assertEq('fnComp new proto prop', fnComp.__b76_fn_proto, 'ok');"
+        "} finally {"
+        "  delete Function.prototype.__b76_fn_proto;"
+        "}"
+        "// 4. computed_string_dynmap_get_ic direct prototype path for String & Array"
+        "var kUpper = 'toUpperCase';"
+        "var kSlice = 'slice';"
+        "var kPush = 'push';"
+        "var kProto = '__proto__';"
+        "var kMiss = '__b76_comp_miss';"
+        "var s = 'hello';"
+        "var arr = [1, 2, 3];"
+        "var arrExp = [4, 5];"
+        "arrExp.custom = 77;"
+        "for (var ci = 0; ci < 30; ci++) {"
+        "  assertEq('str[toUpperCase]', s[kUpper], String.prototype.toUpperCase);"
+        "  assertEq('str[miss]', s[kMiss], undefined);"
+        "  assertEq('str getPrototypeOf', Object.getPrototypeOf(s), String.prototype);"
+        "  assertEq('arr[slice]', arr[kSlice], Array.prototype.slice);"
+        "  assertEq('arr[push]', arr[kPush], Array.prototype.push);"
+        "  assertEq('arr[miss]', arr[kMiss], undefined);"
+        "  assertEq('arr[__proto__]', arr[kProto], Array.prototype);"
+        "  assertEq('arrExp[custom]', arrExp['custom'], 77);"
+        "}"
+        "var arrSubProto = Object.create(Array.prototype);"
+        "arrSubProto.customTag = 'sub';"
+        "var arrSub = [7];"
+        "Object.setPrototypeOf(arrSub, arrSubProto);"
+        "assertEq('arrSub[customTag]', arrSub['customTag'], 'sub');"
+        "// 5. String.prototype.replace / replaceAll / split fast paths"
+        "var src = 'alpha-beta-gamma';"
+        "assertEq('replace no-match', src.replace(/zzz/, 'X'), src);"
+        "assertEq('replace global no-match', src.replace(/zzz/g, 'X'), src);"
+        "assertEq('replace single', src.replace(/beta/, 'BETA'), 'alpha-BETA-gamma');"
+        "assertEq('replace single start', 'foo-bar'.replace(/^foo/, 'baz'), 'baz-bar');"
+        "assertEq('replace single end', 'foo-bar'.replace(/bar$/, 'qux'), 'foo-qux');"
+        "assertEq('replace global', 'a1b2c3'.replace(/[0-9]/g, '#'), 'a#b#c#');"
+        "assertEq('replace cb', 'x=10,y=20'.replace(/([xy])=(\\d+)/g, function (m, k, v, pos, whole) {"
+        "  return k + ':' + (Number(v) + 1) + '@' + pos + '/' + whole.length;"
+        "}), 'x:11@0/9,y:21@5/9');"
+        "assertEq('replaceAll no-match', src.replaceAll('zzz', 'X'), src);"
+        "assertEq('replaceAll match', 'a-b-c'.replaceAll('-', '+'), 'a+b+c');"
+        "var sp0 = 'hello'.split();"
+        "assertEq('split no-arg len', sp0.length, 1);"
+        "assertEq('split no-arg 0', sp0[0], 'hello');"
+        "var spu = 'hello'.split(undefined);"
+        "assertEq('split undef len', spu.length, 1);"
+        "assertEq('split undef 0', spu[0], 'hello');"
+        "assertEq('split comma', 'a,b,c'.split(',').join('|'), 'a|b|c');"
+        "// 6. GC small-object inline copy/scan & null-proto negative cache survival"
+        "var surv = [];"
+        "for (var gi = 0; gi < 600; gi++) {"
+        "  var o8 = { v: gi };"
+        "  var nObj = Object.create(null);"
+        "  nObj.x = gi + 0.5;"
+        "  var sStr = 'k' + gi;"
+        "  surv.push(o8, nObj, sStr);"
+        "  if (gi % 5 === 0) assertEq('gc null miss', readNullMissing(nObj), undefined);"
+        "}"
+        "assertEq('gc surv obj', surv[0].v, 0);"
+        "assertEq('gc surv null', surv[1].x, 0.5);"
+        "assertEq('gc surv str', surv[2], 'k0');"
+        "assertEq('gc surv last', surv[surv.length - 3].v, 599);"
+        "assertEq('gc null miss post', readNullMissing(n1), undefined);"
+        "return 999;"
+        "} catch (e) { console.log('JS ERR:', e && e.message ? e.message : String(e)); return -1; }"
+        "})()"
+    ]
+    try
+        let entry = Js.Compile.Compile.compilePageScript jit source
+        let actual = Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint "stack-js-b76-t2" entry
+        let expected = uint32 (Js.Value.Tagged.mkSmi 999)
+        if uint32 actual <> expected then
+            failwithf "b76Track2Checks: expected 999 (0x%08X), got 0x%016X" expected actual
+        let verifySlot, verifyVal = Js.Runtime.Builtins.gcVerifyFailure ()
+        if verifySlot <> 0L || verifyVal <> 0L then
+            failwithf "b76Track2Checks: gc verify failed slot=%d val=%d" verifySlot verifyVal
+    finally
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "js-ast-arithmetic", arithmetic
       "js-ast-sequence", sequences
@@ -1003,4 +1141,5 @@ let cases : (string * (int -> unit)) list =
       "fsharp-old-space-resize-hashtable-dynmap-gc-verify", fsharpOldSpaceResizeArrayAndHashTableGcVerify
       "vm-header-and-layout-invariants", vmHeaderAndLayoutInvariants
       "b74-t2-conformance-and-hotspots", b74Track2ConformanceAndHotspotChecks
-      "b75-t2-runtime-speed", b75Track2RuntimeSpeedChecks ]
+      "b75-t2-runtime-speed", b75Track2RuntimeSpeedChecks
+      "b76-t2-missing-nonord-gc-speed", b76Track2Checks ]
