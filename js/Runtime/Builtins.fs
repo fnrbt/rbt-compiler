@@ -1853,10 +1853,14 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         ok <- 0L
                         walking <- 0L
                     else
-                        let desc = stBase + (int64 (load32i(cur + 4L)) >>> 8) * shapeDescSize
+                        let curShapeId = int64 (load32i(cur + 4L))
+                        let desc = stBase + (curShapeId >>> 8) * shapeDescSize
                         let flags = int64 (load32int(desc + flagsOffset))
                         let idx = int64 (load32int(desc + validityCellIdxFieldOffset))
-                        if (flags &&& 0x802L) <> 0L then
+                        // Do not stamp a prototype validity cell onto ProtoBaseShape (shared by
+                        // every `{}` literal): otherwise ordinary object transitions and dynmap
+                        // writes would zero Object.prototype's validity cell across the whole app.
+                        if (flags &&& 0x802L) <> 0L || curShapeId = protoBaseShapeId1 then
                             ok <- 0L
                             walking <- 0L
                         else
@@ -2443,15 +2447,31 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                                 if cellIdx > 0L then
                                                     bumpCounter icSlowProtoShapeHitCounterAddr
                                                     cacheInheritedPoly functionPrototypeICGuardId (int64 protoOwn) cellIdx 0L 0L
+                                elif companionCanShadowProto = 0L
+                                     && not isSpecialFnProp
+                                     && int32 earlyResult = 3
+                                     && load64i(ctxAddr + propertyLookupFoundOffsetIC) = 0L then
+                                    let fnProtoRawNeg = load64i(ctxAddr + functionProtoOffset)
+                                    if fnProtoRawNeg <> 0L && (fnProtoRawNeg &&& 7L) = 0L then
+                                        let cellIdxNeg = chainValidityCell (fnProtoRawNeg + heapBaseF) 0L
+                                        if cellIdxNeg > 0L then
+                                            cacheInheritedPoly functionPrototypeICGuardId 3L cellIdxNeg 0L 0L
                         protoOff <- -1L
                     else
                         protoOff <- functionProtoOffset
                 elif tag = 1L then
                     bumpCounter icSlowNonOrdinaryCounterAddr
-                    // String: check for .length intrinsic, then String.prototype
+                    // String: check for .length intrinsic, then __proto__, then String.prototype
                     if propHash = lengthHash then
                         let strLen = headerWord >>> 8
                         earlyResult <- Val (int32 ((strLen <<< 3) ||| 1L))
+                        protoOff <- -1L
+                    elif propHash = protoNameHash then
+                        let propNameStr = load32i(icDataAddr + icNameStrOffset)
+                        if int32 propNameStr <> 0 then
+                            earlyResult <- obj_get_by_name obj propNameStr
+                        else
+                            earlyResult <- Val (int32 (load64i(ctxAddr + stringProtoOffset)))
                         protoOff <- -1L
                     else
                         protoCacheGuardId <- stringPrimitiveProtoGuardId
@@ -2548,6 +2568,11 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                 else
                                     curProtoAbs <- nextPVal + heapBaseP
                     if chainFound = 0L then
+                        if icAddrOk <> 0L
+                           && (protoCacheGuardId = stringPrimitiveProtoGuardId || protoCacheGuardId = arrayPrototypeGuardId) then
+                            let cellIdxNeg = chainValidityCell (protoRaw + heapBaseP) 0L
+                            if cellIdxNeg > 0L then
+                                cacheInheritedPoly protoCacheGuardId 3L cellIdxNeg 0L 0L
                         bumpCounter icSlowMissingCounterAddr
                     chainResult
                 else
@@ -11303,6 +11328,18 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                     if strLen = 6L && Str.get s 0L = 108L && Str.get s 1L = 101L && Str.get s 2L = 110L && Str.get s 3L = 103L && Str.get s 4L = 116L && Str.get s 5L = 104L then
                         store64i(ctxAddr + propertyLookupFoundOffset3) 1L |> ignore
                         mkSmi (int32 sLen)
+                    elif strLen = 9L
+                         && Str.get s 0L = 95L
+                         && Str.get s 1L = 95L
+                         && Str.get s 2L = 112L
+                         && Str.get s 3L = 114L
+                         && Str.get s 4L = 111L
+                         && Str.get s 5L = 116L
+                         && Str.get s 6L = 111L
+                         && Str.get s 7L = 95L
+                         && Str.get s 8L = 95L then
+                        store64i(ctxAddr + propertyLookupFoundOffset3) 1L |> ignore
+                        Val (int32 (load64i(ctxAddr + stringProtoOffset3)))
                     else
                         let mutable idx = 0L
                         let mutable valid = 1L
