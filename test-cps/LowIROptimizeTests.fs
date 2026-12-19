@@ -52,6 +52,7 @@ let private countPrim prim expr =
         | LetArgCount(_, body)
         | LetArgsBase(_, body)
         | LetICGet(_, _, _, _, body)
+        | LetICSet(_, _, _, _, _, _, _, body)
         | Call(_, _, _, body)
         | CallIndirect(_, _, _, body)
         | CallDirect(_, _, _, body)
@@ -144,6 +145,7 @@ let private countCallIndirect expr =
         | LetArgCount(_, body)
         | LetArgsBase(_, body)
         | LetICGet(_, _, _, _, body)
+        | LetICSet(_, _, _, _, _, _, _, body)
         | Call(_, _, _, body)
         | CallDirect(_, _, _, body)
         | JsCall(_, _, _, _, body)
@@ -188,6 +190,7 @@ let private countHeapLoad expr =
         | LetArgCount(_, body)
         | LetArgsBase(_, body)
         | LetICGet(_, _, _, _, body)
+        | LetICSet(_, _, _, _, _, _, _, body)
         | Call(_, _, _, body)
         | CallIndirect(_, _, _, body)
         | CallDirect(_, _, _, body)
@@ -236,6 +239,7 @@ let private countGoto target expr =
         | LetArgCount(_, body)
         | LetArgsBase(_, body)
         | LetICGet(_, _, _, _, body)
+        | LetICSet(_, _, _, _, _, _, _, body)
         | Call(_, _, _, body)
         | CallIndirect(_, _, _, body)
         | CallDirect(_, _, _, body)
@@ -283,6 +287,7 @@ let private countMultiLabelBlock target expr =
         | LetArgCount(_, body)
         | LetArgsBase(_, body)
         | LetICGet(_, _, _, _, body)
+        | LetICSet(_, _, _, _, _, _, _, body)
         | Call(_, _, _, body)
         | CallIndirect(_, _, _, body)
         | CallDirect(_, _, _, body)
@@ -327,6 +332,7 @@ let private countMultiLabels expr =
         | LetArgCount(_, body)
         | LetArgsBase(_, body)
         | LetICGet(_, _, _, _, body)
+        | LetICSet(_, _, _, _, _, _, _, body)
         | Call(_, _, _, body)
         | CallIndirect(_, _, _, body)
         | CallDirect(_, _, _, body)
@@ -370,6 +376,7 @@ let private countLetAtomBinding target expr =
         | LetArgCount(_, body)
         | LetArgsBase(_, body)
         | LetICGet(_, _, _, _, body)
+        | LetICSet(_, _, _, _, _, _, _, body)
         | Call(_, _, _, body)
         | CallIndirect(_, _, _, body)
         | CallDirect(_, _, _, body)
@@ -416,6 +423,7 @@ let private countFSharpPackedAggregates expr =
         | LetArgCount(_, body)
         | LetArgsBase(_, body)
         | LetICGet(_, _, _, _, body)
+        | LetICSet(_, _, _, _, _, _, _, body)
         | Call(_, _, _, body)
         | CallIndirect(_, _, _, body)
         | CallDirect(_, _, _, body)
@@ -476,6 +484,7 @@ let private countCaseOn target expr =
         | LetArgCount(_, body)
         | LetArgsBase(_, body)
         | LetICGet(_, _, _, _, body)
+        | LetICSet(_, _, _, _, _, _, _, body)
         | Call(_, _, _, body)
         | CallIndirect(_, _, _, body)
         | CallDirect(_, _, _, body)
@@ -523,6 +532,7 @@ let private tryFindMultiLabelBlock target expr =
         | LetArgCount(_, body)
         | LetArgsBase(_, body)
         | LetICGet(_, _, _, _, body)
+        | LetICSet(_, _, _, _, _, _, _, body)
         | Call(_, _, _, body)
         | CallIndirect(_, _, _, body)
         | CallDirect(_, _, _, body)
@@ -2539,6 +2549,277 @@ let private testLowIRClosureCallIndirectDevirtualizesInlinesAndForwardsCapturesU
         "LowIR devirtualizes ClosureSlots CallIndirect, inlines EnvParam callee, forwards captures, and preserves non-inlined targets under GC"
         (shapeOk && mismatchSafe && result = 42L && afterGc > beforeGc)
 
+let private jsMkSmi (n: int32) = int64 ((n <<< 3) ||| int32 Tag.Smi)
+
+let private runJsFold expr =
+    let pass = Js.JavaScriptBackend.LowIRPasses.beforeCse |> List.find (fun p -> p.Name = "js-fold")
+    pass.Run expr
+
+let private runJsLicm expr =
+    let pass = Js.JavaScriptBackend.LowIRPasses.afterCse |> List.find (fun p -> p.Name = "js-licm")
+    pass.Run expr
+
+let private rv id = VReg.stated id ValueKind.Value
+
+let private jsReturnsConst expected expr =
+    let rec go env e =
+        match e with
+        | LetAtom(v, Lit lit, body) -> go (Map.add v.Id lit env) body
+        | LetAtom(v, Vreg src, body) ->
+            match Map.tryFind src.Id env with
+            | Some lit -> go (Map.add v.Id lit env) body
+            | None -> go env body
+        | LetPrim(_, _, _, body)
+        | LetHeapRecord(_, _, _, body) -> go env body
+        | Return(Lit actual) -> actual = expected
+        | Return(Vreg v) -> Map.tryFind v.Id env = Some expected
+        | _ -> false
+    go Map.empty expr
+
+let private testJsFoldArithAndCmpConstants () =
+    let makeBin op a b =
+        LetPrim(rv 1, LowJsOp op, [Lit a; Lit b], Return(Vreg (rv 1)))
+    let check op a b expected =
+        let out, stats = runJsFold (makeBin op a b)
+        jsReturnsConst expected out && stats.PrimitiveBindingsRemoved = 1L
+    let checkUnfolded op a b =
+        let out, stats = runJsFold (makeBin op a b)
+        countPrim (LowJsOp op) out = 1 && stats.PrimitiveBindingsRemoved = 0L
+    let ok =
+        check JsAdd (jsMkSmi 3) (jsMkSmi 4) (jsMkSmi 7)
+        && check JsSub (jsMkSmi 10) (jsMkSmi 3) (jsMkSmi 7)
+        && check JsMul (jsMkSmi -3) (jsMkSmi 4) (jsMkSmi -12)
+        && check JsMul (jsMkSmi 0) (jsMkSmi 0) (jsMkSmi 0)
+        && check JsAdd Tag.True (jsMkSmi 4) (jsMkSmi 5)
+        && check JsAdd Tag.Null (jsMkSmi 4) (jsMkSmi 4)
+        && checkUnfolded JsAdd Tag.Undefined (jsMkSmi 5)
+        && check JsLt (jsMkSmi 2) (jsMkSmi 5) Tag.True
+        && check JsLe (jsMkSmi 5) (jsMkSmi 5) Tag.True
+        && check JsGt (jsMkSmi 2) (jsMkSmi 5) Tag.False
+        && check JsGe (jsMkSmi 6) (jsMkSmi 5) Tag.True
+        && check JsLt Tag.Undefined (jsMkSmi 5) Tag.False
+        && check JsStrictEq Tag.Null Tag.Undefined Tag.False
+        && check JsStrictEq Tag.Undefined Tag.Undefined Tag.True
+        && check JsStrictEq (jsMkSmi 0) Tag.False Tag.False
+        && check JsStrictEq (jsMkSmi 5) (jsMkSmi 5) Tag.True
+        && check JsStrictNe (jsMkSmi 5) (jsMkSmi 6) Tag.True
+        // Negative-zero and 29-bit Smi overflow guards must NOT fold.
+        && checkUnfolded JsMul (jsMkSmi -1) (jsMkSmi 0)
+        && checkUnfolded JsMul (jsMkSmi 0) (jsMkSmi -1)
+        && checkUnfolded JsMul Tag.False (jsMkSmi -1)
+        && checkUnfolded JsAdd (jsMkSmi 268435455) (jsMkSmi 1)
+        && checkUnfolded JsSub (jsMkSmi -268435456) (jsMkSmi 1)
+        && checkUnfolded JsMul (jsMkSmi 16384) (jsMkSmi 16384)
+    expect "JS LowIR fold folds constant JsAdd/Sub/Mul/Rel/StrictEq/StrictNe and guards -0 and Smi overflow" ok
+
+let private testJsFoldKnownSmiBitwiseAndStrictEqSelf () =
+    // Known Smi via LetAtom literal: bitor(x, 0), bitand(x, -1), to_numeric(x), to_number_runtime(x) all fold.
+    let smiChain =
+        LetAtom(rv 1, Lit (jsMkSmi 42),
+            LetPrim(rv 2, LowBuiltin "js_bitor", [Vreg (rv 1); Lit (jsMkSmi 0)],
+                LetPrim(rv 3, LowBuiltin "js_bitand", [Vreg (rv 2); Lit (jsMkSmi -1)],
+                    LetPrim(rv 4, LowBuiltin "to_numeric", [Vreg (rv 3)],
+                        LetPrim(rv 5, LowBuiltin "to_number_runtime", [Vreg (rv 4)],
+                            LetPrim(rv 6, LowJsOp JsStrictEq, [Vreg (rv 5); Vreg (rv 5)],
+                                Return(Vreg (rv 6))))))))
+    let smiOut, smiStats = runJsFold smiChain
+    let smiOk =
+        countPrim (LowBuiltin "js_bitor") smiOut = 0
+        && countPrim (LowBuiltin "js_bitand") smiOut = 0
+        && countPrim (LowBuiltin "to_numeric") smiOut = 0
+        && countPrim (LowBuiltin "to_number_runtime") smiOut = 0
+        && countPrim (LowJsOp JsStrictEq) smiOut = 0
+        && jsReturnsConst Tag.True smiOut
+        && smiStats.PrimitiveBindingsRemoved = 5L
+        && List.isEmpty (verifyKinds "jsFoldSmi" [] smiOut)
+
+    // Unknown VReg: MUST NOT fold bitor(x, 0), bitand(x, -1), to_numeric(x), or NaN-unsafe x === x / x !== x.
+    let unkChain =
+        LetPrim(rv 1, LowBuiltin "js_bitor", [Vreg (rv 0); Lit (jsMkSmi 0)],
+            LetPrim(rv 2, LowBuiltin "js_bitand", [Vreg (rv 0); Lit (jsMkSmi -1)],
+                LetPrim(rv 3, LowBuiltin "to_numeric", [Vreg (rv 0)],
+                    LetPrim(rv 4, LowJsOp JsStrictEq, [Vreg (rv 0); Vreg (rv 0)],
+                        LetPrim(rv 5, LowJsOp JsStrictNe, [Vreg (rv 0); Vreg (rv 0)],
+                            Return(Vreg (rv 5)))))))
+    let unkOut, unkStats = runJsFold unkChain
+    let unkOk =
+        countPrim (LowBuiltin "js_bitor") unkOut = 1
+        && countPrim (LowBuiltin "js_bitand") unkOut = 1
+        && countPrim (LowBuiltin "to_numeric") unkOut = 1
+        && countPrim (LowJsOp JsStrictEq) unkOut = 1
+        && countPrim (LowJsOp JsStrictNe) unkOut = 1
+        && unkStats.PrimitiveBindingsRemoved = 0L
+
+    // KnownBool from comparison: strict-eq self folds to true, toBoolean(b) folds away.
+    let boolSelf =
+        LetPrim(rv 2, LowJsOp JsLt, [Vreg (rv 0); Vreg (rv 1)],
+            LetPrim(rv 3, LowBuiltin "toBoolean", [Vreg (rv 2)],
+                LetPrim(rv 4, LowJsOp JsStrictEq, [Vreg (rv 3); Vreg (rv 3)],
+                    Return(Vreg (rv 4)))))
+    let boolOut, _ = runJsFold boolSelf
+    let boolOk =
+        countPrim (LowBuiltin "toBoolean") boolOut = 0
+        && countPrim (LowJsOp JsStrictEq) boolOut = 0
+        && List.isEmpty (verifyKinds "jsFoldBool" [rv 0; rv 1] boolOut)
+
+    // js_shl overflow and js_ushr must NOT fold to Smi.
+    let shiftOverflow =
+        LetPrim(rv 1, LowBuiltin "js_shl", [Lit (jsMkSmi 1); Lit (jsMkSmi 28)],
+            LetPrim(rv 2, LowBuiltin "js_ushr", [Lit (jsMkSmi -1); Lit (jsMkSmi 0)],
+                Return(Vreg (rv 2))))
+    let shiftOut, shiftStats = runJsFold shiftOverflow
+    let shiftOk =
+        countPrim (LowBuiltin "js_shl") shiftOut = 1
+        && countPrim (LowBuiltin "js_ushr") shiftOut = 1
+        && shiftStats.PrimitiveBindingsRemoved = 0L
+
+    expect "JS LowIR fold simplifies known-Smi/bool identities and preserves NaN, unknown, and shift-overflow safety"
+        (smiOk && unkOk && boolOk && shiftOk)
+
+let private testJsFoldCaseTaggedBoolAndOptOut () =
+    let trueCase = CaseTaggedBool(Lit Tag.True, Return(Lit 11L), Return(Lit 22L))
+    let falseCase = CaseTaggedBool(Lit Tag.False, Return(Lit 11L), Return(Lit 22L))
+    // LowCodeGen branches on Tag.False (4) only; non-bool constants must NOT be folded as JS falsy!
+    let nullCase = CaseTaggedBool(Lit Tag.Null, Return(Lit 11L), Return(Lit 22L))
+    let smiZeroCase = CaseTaggedBool(Lit (jsMkSmi 0), Return(Lit 11L), Return(Lit 22L))
+    // toBoolean(null) folds to Tag.False, which then folds CaseTaggedBool to else branch.
+    let toBoolCase =
+        LetPrim(rv 1, LowBuiltin "toBoolean", [Lit Tag.Null],
+            CaseTaggedBool(Vreg (rv 1), Return(Lit 11L), Return(Lit 22L)))
+    let tOut, tStats = runJsFold trueCase
+    let fOut, fStats = runJsFold falseCase
+    let nOut, nStats = runJsFold nullCase
+    let zOut, zStats = runJsFold smiZeroCase
+    let bOut, bStats = runJsFold toBoolCase
+    let disabledOut, disabledStats =
+        withEnv "JS_LOWIR_OPT_JS_FOLD" "0" (fun () ->
+            runJsFold (LetPrim(rv 1, LowJsOp JsAdd, [Lit (jsMkSmi 2); Lit (jsMkSmi 3)], Return(Vreg (rv 1)))))
+    expect "JS LowIR fold folds boolean CaseTaggedBool and toBoolean, preserves non-bool CaseTaggedBool, and honors JS_LOWIR_OPT_JS_FOLD=0"
+        (returnsLiteral 11L tOut && tStats.BranchesFolded = 1L
+         && returnsLiteral 22L fOut && fStats.BranchesFolded = 1L
+         && (match nOut with CaseTaggedBool _ -> true | _ -> false) && nStats.BranchesFolded = 0L
+         && (match zOut with CaseTaggedBool _ -> true | _ -> false) && zStats.BranchesFolded = 0L
+         && returnsLiteral 22L bOut && bStats.BranchesFolded = 1L && bStats.PrimitiveBindingsRemoved = 1L
+         && countPrim (LowJsOp JsAdd) disabledOut = 1 && disabledStats.PrimitiveBindingsRemoved = 0L)
+
+let private testJsLicmStringLengthCseAndHoist () =
+    let strLen = LowBuiltin "js_string_length_value"
+    let s = rv 0
+    // Straight-line CSE succeeds even across JsCall and LetICSet because JS strings are immutable.
+    let straightLine =
+        LetPrim(ri 1, strLen, [Vreg s],
+            JsCall(rv 2, "sideEffect", Lit Tag.Undefined, [Vreg s],
+                LetICSet(rv 3, Vreg s, Lit Tag.Undefined, Lit (jsMkSmi 1), 123L, 0L, false,
+                    LetPrim(ri 4, strLen, [Vreg s],
+                        LetPrim(ri 5, LowOp(IAdd W64), [Vreg (ri 1); Vreg (ri 4)],
+                            Return(Vreg (ri 5)))))))
+    let slOut, slStats = runJsLicm straightLine
+
+    // Loop hoisting: invariant js_string_length_value(s) inside a MultiLabel loop with JsCall IS hoisted.
+    let loopBody =
+        MultiLabel [
+            "entry", [], GotoArgs("hdr", [Lit 0L])
+            "hdr", [ri 10],
+                CaseRawBool(Vreg (ri 10),
+                    LetPrim(ri 11, strLen, [Vreg s],
+                        JsCall(rv 12, "bodyFn", Lit Tag.Undefined, [Vreg (ri 11)],
+                            GotoArgs("hdr", [Vreg (ri 10)]))),
+                    Return(Lit 0L))
+        ]
+    let lpOut, lpStats = runJsLicm loopBody
+    let hoistedAboveLoop =
+        match lpOut with
+        | LetPrim(v, prim, [Vreg arg], MultiLabel _) ->
+            v.Id = 11 && primopBuiltinName prim = Some "js_string_length_value" && arg.Id = 0
+        | _ -> false
+
+    expect "JS LowIR LICM CSEs and loop-hoists immutable js_string_length_value across JsCall and LetICSet"
+        (countPrim strLen slOut = 1 && slStats.PrimitiveCseReuses = 1L
+         && countPrim strLen lpOut = 1 && lpStats.PrimitiveCseReuses = 1L && hoistedAboveLoop
+         && List.isEmpty (verifyKinds "jsLicmStrLen" [s] slOut)
+         && List.isEmpty (verifyKinds "jsLicmStrLenLoop" [s] lpOut))
+
+let private testJsLicmEnvSlotGetSafetyAndHoist () =
+    let envGet = LowBuiltin "baseline_env_slot_get"
+    let envSet = LowBuiltin "baseline_env_slot_set"
+    // 1. Straight-line forwarding (3-arg real form) succeeds with no intervening effect.
+    let fwd =
+        LetPrim(rv 1, envGet, [Lit 0L; Lit 1L; Lit 2L],
+            LetPrim(ri 2, LowOp(IAdd W64), [Lit 1L; Lit 2L],
+                LetPrim(rv 3, envGet, [Lit 0L; Lit 1L; Lit 2L],
+                    Return(Vreg (rv 3)))))
+    let fwdOut, fwdStats = runJsLicm fwd
+
+    // 2. Pure MultiLabel loop hoists baseline_env_slot_get.
+    let pureLoop =
+        MultiLabel [
+            "entry", [], GotoArgs("hdr", [Lit 0L])
+            "hdr", [ri 10],
+                CaseRawBool(Vreg (ri 10),
+                    LetPrim(rv 11, envGet, [Lit 0L; Lit 1L; Lit 2L],
+                        GotoArgs("hdr", [Vreg (ri 10)])),
+                    Return(Lit 0L))
+        ]
+    let pureLoopOut, pureLoopStats = runJsLicm pureLoop
+    let pureHoisted =
+        match pureLoopOut with
+        | LetPrim(v, prim, _, MultiLabel _) ->
+            v.Id = 11 && primopBuiltinName prim = Some "baseline_env_slot_get"
+        | _ -> false
+
+    // 3. Blocked across env_slot_set, Call, JsCall, LetICGet, LetICSet (both straight-line and loop).
+    let blockedBy (barrier: Expr -> Expr) =
+        let sl =
+            LetPrim(rv 1, envGet, [Lit 0L; Lit 1L; Lit 2L],
+                barrier (LetPrim(rv 3, envGet, [Lit 0L; Lit 1L; Lit 2L], Return(Vreg (rv 3)))))
+        let lp =
+            MultiLabel [
+                "entry", [], GotoArgs("hdr", [Lit 0L])
+                "hdr", [ri 10],
+                    CaseRawBool(Vreg (ri 10),
+                        barrier (LetPrim(rv 11, envGet, [Lit 0L; Lit 1L; Lit 2L], GotoArgs("hdr", [Vreg (ri 10)]))),
+                        Return(Lit 0L))
+            ]
+        let slOut, _ = runJsLicm sl
+        let lpOut, lpStats = runJsLicm lp
+        let notHoisted = match lpOut with MultiLabel _ -> true | _ -> false
+        countPrim envGet slOut = 2 && notHoisted && lpStats.PrimitiveCseReuses = 0L
+
+    let blockedSet = blockedBy (fun next -> LetPrim(rv 5, envSet, [Lit 0L; Lit 1L; Lit 2L; Lit (jsMkSmi 9)], next))
+    let blockedCall = blockedBy (fun next -> Call(rv 5, "helper", [], next))
+    let blockedJsCall = blockedBy (fun next -> JsCall(rv 5, "fn", Lit Tag.Undefined, [], next))
+    let blockedICGet = blockedBy (fun next -> LetICGet(rv 5, Vreg (rv 0), 42L, 0L, next))
+    let blockedICSet = blockedBy (fun next -> LetICSet(rv 5, Vreg (rv 0), Lit Tag.Undefined, Lit (jsMkSmi 1), 42L, 0L, false, next))
+
+    // 4. Env switch disables LICM cleanly.
+    let disabledOut, disabledStats =
+        withEnv "JS_LOWIR_OPT_JS_LICM" "0" (fun () -> runJsLicm fwd)
+
+    expect "JS LowIR LICM forwards/hoists pure baseline_env_slot_get, blocks on env_set/Call/JsCall/LetICGet/LetICSet, and honors JS_LOWIR_OPT_JS_LICM=0"
+        (countPrim envGet fwdOut = 1 && fwdStats.PrimitiveCseReuses = 1L
+         && countPrim envGet pureLoopOut = 1 && pureLoopStats.PrimitiveCseReuses = 1L && pureHoisted
+         && blockedSet && blockedCall && blockedJsCall && blockedICGet && blockedICSet
+         && countPrim envGet disabledOut = 2 && disabledStats.PrimitiveCseReuses = 0L
+         && List.isEmpty (verifyKinds "jsLicmEnv" [rv 0] fwdOut)
+         && List.isEmpty (verifyKinds "jsLicmEnvLoop" [rv 0] pureLoopOut))
+
+let private testJsPackLowIRPassesWired () =
+    Js.Program.ensureJitInitialized () |> ignore
+    let hasFold = packPassesBeforeCse |> List.exists (fun p -> p.Name = "js-fold")
+    let hasLicm = packPassesAfterCse |> List.exists (fun p -> p.Name = "js-licm")
+    let expr =
+        LetPrim(rv 1, LowJsOp JsAdd, [Lit (jsMkSmi 20); Lit (jsMkSmi 22)],
+            LetPrim(ri 2, LowBuiltin "js_string_length_value", [Vreg (rv 0)],
+                LetPrim(ri 3, LowBuiltin "js_string_length_value", [Vreg (rv 0)],
+                    LetPrim(ri 4, LowOp(IAdd W64), [Vreg (ri 2); Vreg (ri 3)],
+                        Return(Vreg (ri 4))))))
+    let opt, _ = optimize expr
+    expect "JavaScriptPack registers js-fold and js-licm and runs cleanly through optimizeProgram"
+        (hasFold && hasLicm
+         && countPrim (LowJsOp JsAdd) opt = 0
+         && countPrim (LowBuiltin "js_string_length_value") opt = 1
+         && List.isEmpty (verifyKinds "jsPackWired" [rv 0] opt))
+
 let runAll () =
     printfn ""
     printfn "=========================================="
@@ -2628,5 +2909,11 @@ let runAll () =
       testDirectCallInlinesSixParamsAndWidenedNodeBudget
       testDirectCallInlinesLetHeapRecordAndPreservesPinnedAndAddressTakenUnderGcVerify
       testInternalClosureCallDevirtualizesToDirectCallUnderGcVerify
-      testLowIRClosureCallIndirectDevirtualizesInlinesAndForwardsCapturesUnderGcVerify ]
+      testLowIRClosureCallIndirectDevirtualizesInlinesAndForwardsCapturesUnderGcVerify
+      testJsFoldArithAndCmpConstants
+      testJsFoldKnownSmiBitwiseAndStrictEqSelf
+      testJsFoldCaseTaggedBoolAndOptOut
+      testJsLicmStringLengthCseAndHoist
+      testJsLicmEnvSlotGetSafetyAndHoist
+      testJsPackLowIRPassesWired ]
     |> List.sumBy (fun test -> test ())
