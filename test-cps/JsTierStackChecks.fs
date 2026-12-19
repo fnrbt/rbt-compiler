@@ -3888,6 +3888,225 @@ bitSuite(2000)"""
     let gotVal = (int32 (uint32 t2b)) >>> 3
     expect (sprintf "b78 bitwise edge bits failed: got %d" gotVal) (not (gotVal >= -65535 && gotVal <= 0))
 
+let private b79BranchFusionAndMul _depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let js = """
+function b79Suite(n) {
+  var acc = 0;
+  var fail = 0;
+
+  // Hot loop exercising fused <, <=, >, >=, ===, !== on Smis & literals
+  for (var i = 0; i < n; i++) {
+    var x = i - 50;
+    var y = (i % 17) - 8;
+    if (i < 100) acc += 1;
+    if (i <= 50) acc += 2;
+    if (i > 120) acc += 3;
+    if (i >= 150) acc += 4;
+    if (10 < x) acc += 5;
+    if (10 <= x) acc += 6;
+    if (10 > x) acc += 7;
+    if (10 >= x) acc += 8;
+    if (x < y) acc += 1;
+    else if (x === y) acc += 2;
+    else if (x > y) acc += 3;
+    if (y !== 0) acc += 1;
+    if (0 === y) acc += 2;
+    if (x <= y) acc += 1;
+    if (x >= y) acc += 1;
+    // Literal add/sub in loop
+    acc = (acc + (y + 3)) | 0;
+    acc = (acc + (3 + y)) | 0;
+    acc = (acc + (y - 3)) | 0;
+    acc = (acc + (3 - y)) | 0;
+    acc = (acc + (y + (-1))) | 0;
+    acc = (acc + (y - (-1))) | 0;
+    acc = (acc + (y * 2)) | 0;
+    acc = (acc + (2 * y)) | 0;
+    // Value-producing comparisons with literals
+    var ltLit = x < 0;
+    var litLt = 0 < x;
+    var eqLit = y === 0;
+    var neLit = 0 !== y;
+    if (ltLit) acc += 1;
+    if (litLt) acc += 1;
+    if (eqLit) acc += 1;
+    if (neLit) acc += 1;
+  }
+
+  // Non-Smi & edge comparisons (must preserve exact JS semantics)
+  var nan = NaN;
+  var negZero = -0;
+  var posZero = +0;
+  var zero = 0;
+  var neg = -1;
+  var neg5 = -5;
+  var pos = 5;
+  var f1 = 1.5;
+  var f2 = -1.5;
+  var f3 = 3.0;
+  var smiMax = 0x0FFFFFFF;
+  var smiMin = -0x10000000;
+  var s1 = "ab";
+  var s2 = "abc";
+  var sDyn = "a" + "b";
+  var o1 = { a: 1 };
+  var o2 = { a: 1 };
+
+  // NaN
+  if (nan < 0) fail |= 1;
+  if (nan <= 0) fail |= 1;
+  if (nan > 0) fail |= 1;
+  if (nan >= 0) fail |= 1;
+  if (0 < nan) fail |= 1;
+  if (0 <= nan) fail |= 1;
+  if (0 > nan) fail |= 1;
+  if (0 >= nan) fail |= 1;
+  if (nan === nan) fail |= 1;
+  if (!(nan !== nan)) fail |= 1;
+  if (nan === 0) fail |= 1;
+  if (!(nan !== 0)) fail |= 1;
+
+  // -0 and +0
+  if (!(negZero === posZero)) fail |= 2;
+  if (!(posZero === negZero)) fail |= 2;
+  if (negZero !== posZero) fail |= 2;
+  if (!(negZero === 0)) fail |= 2;
+  if (!(0 === negZero)) fail |= 2;
+  if (negZero !== 0) fail |= 2;
+  if (0 !== negZero) fail |= 2;
+  if (negZero < 0) fail |= 2;
+  if (!(negZero <= 0)) fail |= 2;
+  if (negZero > 0) fail |= 2;
+  if (!(negZero >= 0)) fail |= 2;
+
+  // Floats & Smi boundaries
+  if (!(f2 < 0)) fail |= 4;
+  if (!(f1 > 1)) fail |= 4;
+  if (!(f3 === 3)) fail |= 4;
+  if (!(3 === f3)) fail |= 4;
+  if (!(smiMin < smiMax)) fail |= 4;
+  if (!(smiMin < 0)) fail |= 4;
+  if (!(0 < smiMax)) fail |= 4;
+  if (!(-1 < 0)) fail |= 4;
+  if (!(-1 <= -1)) fail |= 4;
+  if (!(0 > -1)) fail |= 4;
+  if (!(-1 >= -1)) fail |= 4;
+  if (!(smiMax + 1 === 268435456)) fail |= 4;
+  if (!(1 + smiMax === 268435456)) fail |= 4;
+  if (!(smiMin - 1 === -268435457)) fail |= 4;
+  if (!((-1) - smiMax === -268435456)) fail |= 4;
+  if (!(0 - smiMin === 268435456)) fail |= 4;
+  if (!(smiMax + 0 === 268435455)) fail |= 4;
+  if (!(0 + smiMin === -268435456)) fail |= 4;
+  if (!(smiMin - 0 === -268435456)) fail |= 4;
+  if (!(f1 + 1 === 2.5)) fail |= 4;
+  if (!(1 + f1 === 2.5)) fail |= 4;
+  if (!(f1 - 1 === 0.5)) fail |= 4;
+  if (!(1 - f1 === -0.5)) fail |= 4;
+
+  // Strings
+  if (!(s1 < s2)) fail |= 8;
+  if (!(s1 <= s2)) fail |= 8;
+  if (!(s2 > s1)) fail |= 8;
+  if (!(s2 >= s1)) fail |= 8;
+  if (!(s1 === sDyn)) fail |= 8;
+  if (s1 !== sDyn) fail |= 8;
+  if (s1 === s2) fail |= 8;
+  if (!(s1 !== s2)) fail |= 8;
+  if (!("a" + 1 === "a1")) fail |= 8;
+  if (!(1 + "a" === "1a")) fail |= 8;
+
+  // Objects, coercion, exceptions
+  if (!(o1 === o1)) fail |= 16;
+  if (o1 !== o1) fail |= 16;
+  if (o1 === o2) fail |= 16;
+  if (!(o1 !== o2)) fail |= 16;
+  var threw = false;
+  var boom = { valueOf: function() { throw "b79-boom"; } };
+  try {
+    if (boom < 1) fail |= 16;
+  } catch (e) {
+    if (e === "b79-boom") threw = true;
+  }
+  if (!threw) fail |= 16;
+
+  // null, undefined, booleans, BigInt
+  if (!(null === null)) fail |= 32;
+  if (!(undefined === undefined)) fail |= 32;
+  if (null === undefined) fail |= 32;
+  if (!(null !== undefined)) fail |= 32;
+  if (null === 0) fail |= 32;
+  if (undefined === 0) fail |= 32;
+  if (!(null < 1)) fail |= 32;
+  if (undefined < 1) fail |= 32;
+  if (!(true === true)) fail |= 32;
+  if (!(false === false)) fail |= 32;
+  if (true === 1) fail |= 32;
+  if (false === 0) fail |= 32;
+  if (!(true !== 1)) fail |= 32;
+  if (!(false !== 0)) fail |= 32;
+  if (!(false < true)) fail |= 32;
+  if (1n === 1) fail |= 32;
+  if (!(1n !== 1)) fail |= 32;
+  if (!(1n < 2)) fail |= 32;
+
+  // JsMul: -0 in both operand orders, +0, overflow into HeapNumber, non-Smi
+  if (!Object.is((-1) * 0, -0)) fail |= 64;
+  if (!Object.is(0 * (-1), -0)) fail |= 64;
+  if (!Object.is(neg * zero, -0)) fail |= 64;
+  if (!Object.is(zero * neg, -0)) fail |= 64;
+  if (!Object.is(neg5 * zero, -0)) fail |= 64;
+  if (!Object.is(zero * neg5, -0)) fail |= 64;
+  if (!Object.is(neg * 0, -0)) fail |= 64;
+  if (!Object.is(0 * neg, -0)) fail |= 64;
+  if (!Object.is(0 * 0, 0)) fail |= 128;
+  if (!Object.is(zero * zero, 0)) fail |= 128;
+  if (!Object.is(5 * 0, 0)) fail |= 128;
+  if (!Object.is(0 * 5, 0)) fail |= 128;
+  if (!Object.is(pos * zero, 0)) fail |= 128;
+  if (!Object.is(zero * pos, 0)) fail |= 128;
+  if (!(smiMax * 2 === 536870910)) fail |= 256;
+  if (!(smiMin * (-1) === 268435456)) fail |= 256;
+  if (!(65536 * 65536 === 4294967296)) fail |= 256;
+  if (!(smiMin * smiMin === 72057594037927936)) fail |= 256;
+  if (!(smiMin * 1 === -268435456)) fail |= 256;
+  if (!(smiMax * 1 === 268435455)) fail |= 256;
+  if (!(2 * f1 === 3)) fail |= 512;
+  if (!(f1 * 2 === 3)) fail |= 512;
+  if (!("3" * 4 === 12)) fail |= 512;
+  if (!(4 * "3" === 12)) fail |= 512;
+  if (!Object.is(null * -1, -0)) fail |= 512;
+  if (!(true * 5 === 5)) fail |= 512;
+  if (!Number.isNaN(nan * 0)) fail |= 512;
+
+  if (fail !== 0) return -fail;
+  return acc;
+}
+b79Suite(300)"""
+    let runOne label opts =
+        try
+            environment opts (fun () ->
+                let entry = Engine.compilePageScript jit js
+                let r1 = Engine.runWithHeapNamedWithoutCheckpoint (label + "-1") entry
+                if opts |> List.exists (fun (k, v) -> k = "JS_HOT_TIER" && v = "1") then
+                    expect "b79 async compiler timed out" (B4.waitForIdlePageTierCompilerForTesting 5000)
+                    B4.drainCompletedPageTiers ()
+                    let e2 = Engine.compilePageScript jit "b79Suite(300)"
+                    let r2 = Engine.runWithHeapNamedWithoutCheckpoint (label + "-2") e2
+                    r1, r2
+                else
+                    r1, r1)
+        finally
+            Js.Program.resetForNavigation()
+    let b4a, _ = runOne "b79-b4" [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","0"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+    let t2a, t2b = runOne "b79-t2" [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"; "JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","100"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+    expect (sprintf "b79 warm mismatch: b4=0x%08X t2=0x%08X" (uint32 b4a) (uint32 t2a)) (uint32 b4a = uint32 t2a)
+    expect (sprintf "b79 hot mismatch: b4=0x%08X t2=0x%08X" (uint32 b4a) (uint32 t2b)) (uint32 b4a = uint32 t2b)
+    expect (sprintf "b79 expected SMI result, got 0x%016X" t2b) ((t2b &&& 7L) = 1L)
+    let gotVal = (int32 (uint32 t2b)) >>> 3
+    expect (sprintf "b79 suite failed mask: %d" (-gotVal)) (gotVal > 0)
+
 let cases : (string * (int -> unit)) list =
     [ "gc-pushcatch-handler-phi", gcPushCatchHandlerPhiCase
       "js-idb-proxy-rest-spread", idbProxyRestAndSpreadTier
@@ -3906,6 +4125,7 @@ let cases : (string * (int -> unit)) list =
       "js-b76-collapsed-ops-and-backedge-disarm", b76CollapsedOpsAndBackedgeDisarm
       "js-b77-osr-prefilter-and-default-policy", b77OsrPrefilterAndDefaultPolicy
       "js-b78-tier2-bitwise-fast", b78BitwiseFastPath
+      "js-b79-tier2-branch-fusion-and-mul", b79BranchFusionAndMul
       "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
       "js-tier-enter-backedge",promoted true; "js-tier-eobject-operands",objectTierOperands
