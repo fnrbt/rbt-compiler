@@ -6658,211 +6658,176 @@ let rec private genPrimopWithCallerSaved
 
     | LowJsOp(JsMul), [a; b] ->
         let slowAddr = BuiltinRegistry.getAddress builtins "js_mul_slow_runtime"
+        let fastBytes =
+            asmBytes (fun asm ->
+                let fail = asm.NewLabel()
+                let fin = asm.NewLabel()
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), fail)
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm 7L))
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), fail)
+                asm.Emit(Mc.sext32 Reg.R0 Reg.R0)
+                asm.Emit(Mc.sarImm Reg.R0 3)
+                asm.Emit(Mc.sext32 Reg.R1 Reg.R1)
+                asm.Emit(Mc.sarImm Reg.R1 3)
+                asm.Emit(Mc.mul Reg.R0 Reg.R1)
+                // A zero product is -0 when one factor is negative (`0 * -1`), which no Smi holds.
+                asm.Branch(CZero Reg.R0, fail)
+                asm.Emit(Mc.shlImm Reg.R0 3)
+                asm.Emit(Mc.orImm Reg.R0 1)
+                asm.Emit(Mc.sext32 Reg.R2 Reg.R0)
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R2), fail)
+                asm.Emit(Mc.mov32 Reg.R0 Reg.R0)
+                asm.Emit(movImmBest Reg.R2 1L)
+                asm.Jump(fin)
+                asm.Bind fail
+                asm.Emit(Mc.zero Reg.R2)
+                asm.Bind fin)
         seqList [
             loadAtomTo ctx a Reg.R0
             loadAtomTo ctx b Reg.R1
             LabelBlock [
-                ("smi_chkA", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Br(Cond.CNotZero(Reg.R2), "slow", "smi_chkB")
+                ("mul_fast", seqList [
+                    Instr(fastBytes)
+                    Br(Cond.CZero Reg.R2, "slow", "done")
                 ])
-                ("smi_chkB", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Br(Cond.CNotZero(Reg.R2), "slow", "smi")
-                ])
-                ("smi", seqList [
-                    // Save original tagged values for overflow fallback
-                    Instr(Mc.push [Reg.R0; Reg.R1])
-                    Instr(Mc.sext32 Reg.R0 Reg.R0)
-                    Instr(Mc.sarImm Reg.R0 3)
-                    Instr(Mc.sext32 Reg.R1 Reg.R1)
-                    Instr(Mc.sarImm Reg.R1 3)
-                    Instr(Mc.mul Reg.R0 Reg.R1)
-                    // A zero product is -0 when one factor is negative (`0 * -1`), which
-                    // no Smi holds: zero takes the slow path, which decides the sign.
-                    Br(Cond.CZero(Reg.R0), "mul_overflow", "mul_tag")
-                ])
-                ("mul_tag", seqList [
-                    Instr(Mc.shlImm Reg.R0 3)
-                    Instr(Mc.orImm Reg.R0 (int 1))
-                    // Check if tagged result fits in signed 32-bit range
-                    Instr(Mc.sext32 Reg.R2 Reg.R0)
-                    Br(Cond.CNotEqual(Reg.R0, Reg.R2), "mul_overflow", "mul_ok")
-                ])
-                ("mul_ok", seqList [
-                    Instr(Mc.adjustSp (Js.Asm.Abi.pushSize 2))  // discard saved values
-                    Instr(Mc.mov32 Reg.R0 Reg.R0)
+                ("slow", seqList [
+                    loadAtomTo ctx a Reg.R0
+                    loadAtomTo ctx b Reg.R1
+                    enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
+                    loadJsOpSlot Reg.R0 0
+                    loadJsOpSlot Reg.R1 1
+                    callInJsOpFrame slowAddr [ Rg Reg.R1; Rg Reg.R0 ]
+                    leaveJsOpSlowPath 2
                     Goto "done"
                 ])
-                ("mul_overflow", seqList [
-                    Instr(Mc.pop [Reg.R0; Reg.R1])   // restore the saved originals
-                    Goto "slow"
-                ])
-                yield! genArithSlowWithConversion slowAddr "done"
                 ("done", Nil)
             ]
         ]
 
     | LowJsOp(JsDiv), [a; b] ->
         let slowAddr = BuiltinRegistry.getAddress builtins "js_div_slow_runtime"
+        let fastBytes =
+            asmBytes (fun asm ->
+                let fail = asm.NewLabel()
+                let exactTag = asm.NewLabel()
+                let frac = asm.NewLabel()
+                let fracFail = asm.NewLabel()
+                let fin = asm.NewLabel()
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), fail)
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm 7L))
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), fail)
+                asm.Emit(Mc.sext32 Reg.R0 Reg.R0)
+                asm.Emit(Mc.sarImm Reg.R0 3)
+                asm.Emit(Mc.sext32 Reg.R1 Reg.R1)
+                asm.Emit(Mc.sarImm Reg.R1 3)
+                asm.Branch(CZero Reg.R1, fail)
+                asm.Emit(Mc.push [Reg.R0; Reg.R1])
+                asm.Emit(Masm.divRem true Machine.W64 (ValueSome Reg.R0) (ValueSome Reg.R2) Reg.R0 Reg.R1)
+                asm.Branch(CNotZero Reg.R2, frac)
+                // 0 / negative is -0, which no Smi holds: take the slow path.
+                asm.Branch(CNotZero Reg.R0, exactTag)
+                asm.Branch(CCmp(Machine.Lt, Machine.W64, Reg.R1, Imm 0L), fracFail)
+                asm.Bind exactTag
+                asm.Emit(Mc.adjustSp (Js.Asm.Abi.pushSize 2))
+                asm.Emit(Mc.shlImm Reg.R0 3)
+                asm.Emit(Mc.orImm Reg.R0 1)
+                asm.Emit(Mc.mov32 Reg.R0 Reg.R0)
+                asm.Emit(movImmBest Reg.R2 1L)
+                asm.Jump(fin)
+                asm.Bind frac
+                asm.Emit(Mc.lea Reg.R2 allocPtrReg 16)
+                asm.Branch(CCmpMem(GtU, Machine.W64, Reg.R2, Context.mem Context.AllocEnd), fracFail)
+                asm.Emit(Mc.pop [Reg.R0; Reg.R1])
+                asm.Emit(Masm.intToFloat true Machine.W64 Machine.Double FReg.F0 Reg.R0)
+                asm.Emit(Masm.intToFloat true Machine.W64 Machine.Double FReg.F1 Reg.R1)
+                asm.Emit(Masm.fBin FDiv Machine.Double FReg.F0 FReg.F0 FReg.F1)
+                asm.Emit(Masm.fBitsToReg Machine.Double Reg.R0 FReg.F0)
+                asm.Emit(Mc.zero Reg.R2)
+                asm.Emit(Mc.st32 allocPtrReg 0 Reg.R2)
+                asm.Emit(Masm.store Machine.W64 (Mem.at allocPtrReg 4) Reg.R0)
+                asm.Emit(Masm.alu Sub Machine.W64 Reg.R0 allocPtrReg (Rg heapBaseReg))
+                asm.Emit(Mc.addImm allocPtrReg 16)
+                asm.Emit(Context.storeFieldBytes Context.AllocPtr allocPtrReg)
+                asm.Emit(movImmBest Reg.R2 1L)
+                asm.Jump(fin)
+                asm.Bind fracFail
+                asm.Emit(Mc.adjustSp (Js.Asm.Abi.pushSize 2))
+                asm.Bind fail
+                asm.Emit(Mc.zero Reg.R2)
+                asm.Bind fin)
         seqList [
             loadAtomTo ctx a Reg.R0
             loadAtomTo ctx b Reg.R1
             LabelBlock [
-                ("smi_chkA", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Br(Cond.CNotZero(Reg.R2), "slow", "smi_chkB")
+                ("div_fast", seqList [
+                    Instr(fastBytes)
+                    Br(Cond.CZero Reg.R2, "slow", "done")
                 ])
-                ("smi_chkB", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Br(Cond.CNotZero(Reg.R2), "slow", "smi")
-                ])
-                ("smi", seqList [
-                    Instr(Mc.sext32 Reg.R0 Reg.R0)
-                    Instr(Mc.sarImm Reg.R0 3)
-                    Instr(Mc.sext32 Reg.R1 Reg.R1)
-                    Instr(Mc.sarImm Reg.R1 3)
-                    Br(Cond.CZero(Reg.R1), "zero", "do_div")
-                ])
-                ("zero", seqList [
-                    Br(Cond.CZero Reg.R0, "zero_num", "pos_inf")
-                ])
-                ("zero_num", seqList [
-                    Instr(Mc.xorR Reg.R2 Reg.R2)
-                    Alloc.storeHeaderWord32 0 Reg.R2
-                    Instr(Mc.movImmFixed Reg.R1 0x7FF8000000000000UL)
-                    Alloc.storeHeaderWord32 4 Reg.R1
-                    Alloc.takeRef Reg.R0
-                    Alloc.bump 16
-                    (Context.syncAllocPtr ())
+                ("slow", seqList [
+                    loadAtomTo ctx a Reg.R0
+                    loadAtomTo ctx b Reg.R1
+                    enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
+                    loadJsOpSlot Reg.R0 0
+                    loadJsOpSlot Reg.R1 1
+                    callInJsOpFrame slowAddr [ Rg Reg.R1; Rg Reg.R0 ]
+                    leaveJsOpSlowPath 2
                     Goto "done"
                 ])
-                ("pos_inf", seqList [
-                    Instr(Mc.xorR Reg.R2 Reg.R2)
-                    Br(Cond.CLess(Reg.R0, Reg.R2), "neg_inf", "pos_inf_alloc")
-                ])
-                ("neg_inf", seqList [
-                    Instr(Mc.xorR Reg.R2 Reg.R2)
-                    Alloc.storeHeaderWord32 0 Reg.R2
-                    Instr(Mc.movImmFixed Reg.R1 0xFFF0000000000000UL)
-                    Alloc.storeHeaderWord32 4 Reg.R1
-                    Alloc.takeRef Reg.R0
-                    Alloc.bump 16
-                    (Context.syncAllocPtr ())
-                    Goto "done"
-                ])
-                ("pos_inf_alloc", seqList [
-                    Instr(Mc.xorR Reg.R2 Reg.R2)
-                    Alloc.storeHeaderWord32 0 Reg.R2
-                    Instr(Mc.movImmFixed Reg.R1 0x7FF0000000000000UL)
-                    Alloc.storeHeaderWord32 4 Reg.R1
-                    Alloc.takeRef Reg.R0
-                    Alloc.bump 16
-                    (Context.syncAllocPtr ())
-                    Goto "done"
-                ])
-                ("do_div", seqList [
-                    Instr(Mc.push [Reg.R0; Reg.R1])
-                    Instr(Masm.divRem true Machine.W64 (ValueSome Reg.R0) (ValueSome Reg.R2) Reg.R0 Reg.R1)
-                    Br(Cond.CZero Reg.R2, "do_div_exact", "do_div_frac")
-                ])
-                ("do_div_exact", seqList [
-                    // 0 / negative is -0, which no Smi holds: the double path computes it.
-                    Br(Cond.CZero Reg.R0, "do_div_zero_quotient", "do_div_exact_tag")
-                ])
-                ("do_div_zero_quotient", seqList [
-                    Br(Cond.CLessImm32(Reg.R1, 0), "do_div_frac", "do_div_exact_tag")
-                ])
-                ("do_div_exact_tag", seqList [
-                    Instr(Mc.adjustSp (Js.Asm.Abi.pushSize 2))
-                    Instr(Mc.shlImm Reg.R0 3)
-                    Instr(Mc.orImm Reg.R0 (int 1))
-                    Instr(Mc.mov32 Reg.R0 Reg.R0)
-                    Goto "done"
-                ])
-                ("do_div_frac", seqList [
-                    Instr(Mc.pop [Reg.R0; Reg.R1])
-                    Instr(Masm.intToFloat true Machine.W64 Machine.Double FReg.F0 Reg.R0)
-                    Instr(Masm.intToFloat true Machine.W64 Machine.Double FReg.F1 Reg.R1)
-                    Instr(Masm.fBin FDiv Machine.Double FReg.F0 FReg.F0 FReg.F1)
-                    Instr(Masm.fBitsToReg Machine.Double Reg.R0 FReg.F0)
-                    Instr(Mc.xorR Reg.R2 Reg.R2)
-                    Alloc.storeHeaderWord32 0 Reg.R2
-                    Alloc.storeHeaderWord32 4 Reg.R0
-                    Alloc.takeRef Reg.R0
-                    Alloc.bump 16
-                    (Context.syncAllocPtr ())
-                    Goto "done"
-                ])
-                yield! genArithSlowWithConversion slowAddr "done"
                 ("done", Nil)
             ]
         ]
 
     | LowJsOp(JsMod), [a; b] ->
         let slowAddr = BuiltinRegistry.getAddress builtins "js_mod_slow_runtime"
+        let fastBytes =
+            asmBytes (fun asm ->
+                let fail = asm.NewLabel()
+                let remTag = asm.NewLabel()
+                let fin = asm.NewLabel()
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), fail)
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm 7L))
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), fail)
+                asm.Emit(Mc.sext32 Reg.R0 Reg.R0)
+                asm.Emit(Mc.sarImm Reg.R0 3)
+                asm.Emit(Mc.sext32 Reg.R1 Reg.R1)
+                asm.Emit(Mc.sarImm Reg.R1 3)
+                asm.Branch(CZero Reg.R1, fail)
+                asm.Emit(Masm.divRem true Machine.W64 (ValueSome Reg.R0) (ValueSome Reg.R2) Reg.R0 Reg.R1)
+                asm.Branch(CNotZero Reg.R2, remTag)
+                // Zero remainder of negative dividend is -0; dividend is negative iff quotient != 0 and signs differ.
+                asm.Branch(CZero Reg.R0, remTag)
+                asm.Emit(Mc.xorR Reg.R0 Reg.R1)
+                asm.Branch(CCmp(Machine.Lt, Machine.W64, Reg.R0, Imm 0L), fail)
+                asm.Bind remTag
+                asm.Emit(Masm.alu Shl Machine.W64 Reg.R0 Reg.R2 (Imm 3L))
+                asm.Emit(Mc.orImm Reg.R0 1)
+                asm.Emit(Mc.mov32 Reg.R0 Reg.R0)
+                asm.Emit(movImmBest Reg.R2 1L)
+                asm.Jump(fin)
+                asm.Bind fail
+                asm.Emit(Mc.zero Reg.R2)
+                asm.Bind fin)
         seqList [
             loadAtomTo ctx a Reg.R0
             loadAtomTo ctx b Reg.R1
             LabelBlock [
-                ("smi_chkA", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Br(Cond.CNotZero(Reg.R2), "slow", "smi_chkB")
+                ("mod_fast", seqList [
+                    Instr(fastBytes)
+                    Br(Cond.CZero Reg.R2, "slow", "done")
                 ])
-                ("smi_chkB", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 7)))
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Br(Cond.CNotZero(Reg.R2), "slow", "smi")
-                ])
-                ("smi", seqList [
-                    Instr(Mc.sext32 Reg.R0 Reg.R0)
-                    Instr(Mc.sarImm Reg.R0 3)
-                    Instr(Mc.sext32 Reg.R1 Reg.R1)
-                    Instr(Mc.sarImm Reg.R1 3)
-                    Br(Cond.CZero(Reg.R1), "zero", "ok")
-                ])
-                ("zero", seqList [
-                    // mod by zero → NaN
-                    Instr(Mc.xorR Reg.R2 Reg.R2)
-                    Alloc.storeHeaderWord32 0 Reg.R2
-                    Instr(Mc.movImmFixed Reg.R1 0x7FF8000000000000UL)
-                    Alloc.storeHeaderWord32 4 Reg.R1
-                    Alloc.takeRef Reg.R0
-                    Alloc.bump 16
-                    (Context.syncAllocPtr ())
-                    Goto "done"
-                ])
-                ("ok", seqList [
-                    Instr(Masm.divRem true Machine.W64 (ValueSome Reg.R0) (ValueSome Reg.R2) Reg.R0 Reg.R1)
-                    Br(Cond.CZero Reg.R2, "rem_zero", "rem_tag")
-                ])
-                // A zero remainder of a negative dividend is -0 (`-4 % 2`), which no Smi
-                // holds. The dividend is quotient * divisor: negative when the quotient is
-                // not zero and the two signs differ. That case takes the slow path.
-                ("rem_zero", seqList [
-                    Br(Cond.CZero Reg.R0, "rem_tag", "rem_sign")
-                ])
-                ("rem_sign", seqList [
-                    Instr(Mc.xorR Reg.R0 Reg.R1)
-                    Br(Cond.CLessImm32(Reg.R0, 0), "rem_negative_zero", "rem_tag")
-                ])
-                ("rem_negative_zero", seqList [
+                ("slow", seqList [
                     loadAtomTo ctx a Reg.R0
                     loadAtomTo ctx b Reg.R1
-                    Goto "slow"
-                ])
-                ("rem_tag", seqList [
-                    Instr(Masm.alu Shl Machine.W64 Reg.R0 Reg.R2 (Imm(int64 3)))
-                    Instr(Mc.orImm Reg.R0 (int 1))
-                    Instr(Mc.mov32 Reg.R0 Reg.R0)
+                    enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
+                    loadJsOpSlot Reg.R0 0
+                    loadJsOpSlot Reg.R1 1
+                    callInJsOpFrame slowAddr [ Rg Reg.R1; Rg Reg.R0 ]
+                    leaveJsOpSlowPath 2
                     Goto "done"
                 ])
-                yield! genArithSlowWithConversion slowAddr "done"
                 ("done", Nil)
             ]
         ]
@@ -6883,6 +6848,10 @@ let rec private genPrimopWithCallerSaved
                 let smiCheck = a.NewLabel()
                 let checkStr = a.NewLabel()
                 let strChars = a.NewLabel()
+                let strLoop = a.NewLabel()
+                let strTail = a.NewLabel()
+                let strEq = a.NewLabel()
+                let strNe = a.NewLabel()
                 let popSlow = a.NewLabel()
                 let popFalse = a.NewLabel()
                 let popTrue = a.NewLabel()
@@ -6941,7 +6910,7 @@ let rec private genPrimopWithCallerSaved
                 a.Branch(CZero Reg.R2, popSlow)
                 a.Branch(CCmp(LeU, Machine.W64, Reg.R2, Imm 6L), popFalse)
                 a.Jump(popSlow)
-                // Both are String (tag == 1): compare lengths, then first 1-2 UTF-16 code units.
+                // Both are String (tag == 1): compare lengths, then UTF-16 code units inline.
                 a.Bind checkStr
                 a.Emit(Mc.shrImm Reg.R0 8)
                 a.Emit(Mc.shrImm Reg.R1 8)
@@ -6957,10 +6926,29 @@ let rec private genPrimopWithCallerSaved
                 a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R1), popFalse)
                 a.Jump(popTrue)
                 a.Bind strChars
-                a.Emit(Mc.ld32 Reg.R0 Reg.R1 (int Js.QuoteLang.TypedPtr.Offsets.StringData))
-                a.Emit(Mc.ld32 Reg.R1 Reg.R2 (int Js.QuoteLang.TypedPtr.Offsets.StringData))
-                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R1), popFalse)
-                a.Jump(popSlow)
+                a.Emit(Mc.push [Reg.R8; Reg.R9])
+                a.Emit(Mc.addImm Reg.R1 (int Js.QuoteLang.TypedPtr.Offsets.StringData))
+                a.Emit(Mc.addImm Reg.R2 (int Js.QuoteLang.TypedPtr.Offsets.StringData))
+                a.Bind strLoop
+                a.Branch(CCmp(LtU, Machine.W64, Reg.R0, Imm 2L), strTail)
+                a.Emit(Mc.ld32 Reg.R8 Reg.R1 0)
+                a.Emit(Mc.ld32 Reg.R9 Reg.R2 0)
+                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R8, Rg Reg.R9), strNe)
+                a.Emit(Mc.addImm Reg.R1 4)
+                a.Emit(Mc.addImm Reg.R2 4)
+                a.Emit(Mc.subImm Reg.R0 2)
+                a.Jump(strLoop)
+                a.Bind strTail
+                a.Branch(CZero Reg.R0, strEq)
+                a.Emit(Masm.load Machine.W16 false Reg.R8 (Mem.at Reg.R1 0))
+                a.Emit(Masm.load Machine.W16 false Reg.R9 (Mem.at Reg.R2 0))
+                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R8, Rg Reg.R9), strNe)
+                a.Bind strEq
+                a.Emit(Mc.pop [Reg.R8; Reg.R9])
+                a.Jump(popTrue)
+                a.Bind strNe
+                a.Emit(Mc.pop [Reg.R8; Reg.R9])
+                a.Jump(popFalse)
                 a.Bind popSlow
                 a.Emit(Mc.pop [Reg.R0; Reg.R1])
                 a.Bind goSlow
@@ -7009,147 +6997,78 @@ let rec private genPrimopWithCallerSaved
             ]
         ]
 
-    | LowJsOp(JsEq), [a; b] ->
-        // Loose equality: fast inline checks + slow builtin fallback
+    | LowJsOp((JsEq | JsNe) as op), [a; b] ->
+        // Loose equality / inequality: collapsed into a single asmBytes fast path.
         let slowAddr = BuiltinRegistry.getAddress builtins "loose_eq"
+        let yes, no = (match op with JsNe -> 4L, 5L | _ -> 5L, 4L)
+        let fastBytes =
+            asmBytes (fun asm ->
+                let differ = asm.NewLabel()
+                let nanTest = asm.NewLabel()
+                let nulB = asm.NewLabel()
+                let retTrue = asm.NewLabel()
+                let retFalse = asm.NewLabel()
+                let slow = asm.NewLabel()
+                let fin = asm.NewLabel()
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R1), differ)
+                // Bit-equal: only a heap number can be NaN.
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+                asm.Branch(CNotZero Reg.R2, retTrue)
+                asm.Branch(CZero Reg.R0, retTrue)
+                asm.Emit(Mc.ld8x Reg.R2 heapBaseReg Reg.R0 1 0)
+                asm.Branch(CNotZero Reg.R2, retTrue)
+                asm.Bind nanTest
+                asm.Emit(Masm.alu Add Machine.W64 Reg.R2 Reg.R0 (Rg heapBaseReg))
+                asm.Emit(Masm.fLoad Machine.Double FReg.F0 (Mem.at Reg.R2 4))
+                asm.Emit(Mc.setCond (CFloat(FUnordered, Machine.Double, FReg.F0, FReg.F0)) Reg.R2)
+                asm.Branch(CNotZero Reg.R2, retFalse)
+                asm.Jump(retTrue)
+                asm.Bind differ
+                // Both Smi (or either odd tag): slow path handles mixed/string/bigint/ToPrimitive.
+                asm.Emit(Masm.alu Or Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
+                asm.Emit(Mc.andImm Reg.R2 1)
+                asm.Branch(CNotZero Reg.R2, slow)
+                // Check if a is null(2) or undefined(3)
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm -2L))
+                asm.Emit(Mc.subImm Reg.R2 2)
+                asm.Branch(CNotZero Reg.R2, slow)
+                asm.Bind nulB
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm -2L))
+                asm.Emit(Mc.subImm Reg.R2 2)
+                asm.Branch(CNotZero Reg.R2, retFalse)
+                asm.Bind retTrue
+                asm.Emit(movImmBest Reg.R0 yes)
+                asm.Emit(movImmBest Reg.R2 1L)
+                asm.Jump(fin)
+                asm.Bind retFalse
+                asm.Emit(movImmBest Reg.R0 no)
+                asm.Emit(movImmBest Reg.R2 1L)
+                asm.Jump(fin)
+                asm.Bind slow
+                asm.Emit(Mc.zero Reg.R2)
+                asm.Bind fin)
         seqList [
             loadAtomTo ctx a Reg.R0
             loadAtomTo ctx b Reg.R1
             LabelBlock [
-                ("eq_chk", Br(Cond.CEqual(Reg.R0, Reg.R1), "eq_bit_eq_nan", "eq_smi_chk"))
-                // Bit-equal: check for NaN (NaN == NaN must be false). Only a heap
-                // reference can be a number: every immediate (small integer, null,
-                // undefined, booleans, well-known symbols - any non-zero tag) and the
-                // zero word are equal to themselves. (Testing bit 0 alone sent null and
-                // `false` to the heap-number test below, which then read the first words
-                // of the heap as a double: `null == null` was false whenever those bytes
-                // happened to be a NaN pattern - e.g. after JS_GC_POISON filled them.)
-                ("eq_bit_eq_nan", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                ])
-                ("eq_bit_eq_tag", Br(Cond.CNotZero(Reg.R2), "eq_true", "eq_bit_eq_zero"))
-                ("eq_bit_eq_zero", Br(Cond.CZero(Reg.R0), "eq_true", "eq_bit_eq_heap"))
-                ("eq_bit_eq_heap", seqList [
-                    Instr(Mc.ld8x Reg.R2 heapBaseReg Reg.R0 1 0)
-                ])
-                // HeapTag.Number = 0; if not number, equal
-                ("eq_bit_eq_numchk", Br(Cond.CNotZero(Reg.R2), "eq_true", "eq_bit_eq_nantest"))
-                ("eq_bit_eq_nantest", seqList [
-                    Instr(Masm.alu Add Machine.W64 Reg.R2 Reg.R0 (Rg heapBaseReg))
-                    Instr(Masm.fLoad Machine.Double FReg.F0 (Mem.at Reg.R2 4))
-                    Instr(Mc.setCond (CFloat(FUnordered, Machine.Double, FReg.F0, FReg.F0)) Reg.R2)   // 1 if NaN
-                ])
-                ("eq_bit_eq_result", Br(Cond.CNotZero(Reg.R2), "eq_false", "eq_true"))
-                // Both Smi (tag & 7 == 1): different values means not equal
-                ("eq_smi_chk", seqList [
-                    Instr(Masm.alu Or Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
-                    Instr(Mc.andImm Reg.R2 (int 1))
-                ])
-                ("eq_smi_chk2", Br(Cond.CNotZero(Reg.R2), "eq_pre_slow", "eq_nul_a"))
-                // Check if a is null/undefined: (a & ~1) - 2 == 0
-                ("eq_nul_a", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 -2)))
-                    Instr(Mc.subImm Reg.R2 (int 2))
-                ])
-                ("eq_nul_a2", Br(Cond.CNotZero(Reg.R2), "eq_pre_slow", "eq_nul_b"))
-                // Check if b is null/undefined
-                ("eq_nul_b", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 -2)))
-                    Instr(Mc.subImm Reg.R2 (int 2))
-                ])
-                ("eq_nul_b2", Br(Cond.CNotZero(Reg.R2), "eq_false", "eq_true"))
-                // Slow path, in the JS-operator frame: the shared loose equality
-                // (ToPrimitive of an object against a primitive, BigInt, strings).
-                ("eq_pre_slow", seqList [
-                    enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
-                    Goto "eq_slow"
+                ("eq_fast", seqList [
+                    Instr(fastBytes)
+                    Br(Cond.CZero Reg.R2, "eq_slow", "eq_done")
                 ])
                 ("eq_slow", seqList [
+                    loadAtomTo ctx a Reg.R0
+                    loadAtomTo ctx b Reg.R1
+                    enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
                     loadJsOpSlot Reg.R0 0
                     loadJsOpSlot Reg.R1 1
                     callInJsOpFrame slowAddr [ Rg Reg.R1; Rg Reg.R0 ]
                     leaveJsOpSlowPath 2
-                    Goto "eq_done"
-                ])
-                ("eq_true", seqList [
-                    Instr(Mc.movImm Reg.R0 (int64 5u))  // JS true
-                    Goto "eq_done"
-                ])
-                ("eq_false", seqList [
-                    Instr(Mc.movImm Reg.R0 (int64 4u))  // JS false
+                    (match op with
+                     | JsNe -> seqList [ Instr(Mc.movImm Reg.R2 (int64 1u)); Instr(Mc.xorR Reg.R0 Reg.R2) ]
+                     | _ -> Nil)
                     Goto "eq_done"
                 ])
                 ("eq_done", Nil)
-            ]
-        ]
-
-    | LowJsOp(JsNe), [a; b] ->
-        // Loose inequality: inverse of loose_eq
-        let slowAddr = BuiltinRegistry.getAddress builtins "loose_eq"
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            loadAtomTo ctx b Reg.R1
-            LabelBlock [
-                ("ne_chk", Br(Cond.CEqual(Reg.R0, Reg.R1), "ne_bit_eq_nan", "ne_smi_chk"))
-                // Bit-equal: check for NaN (NaN != NaN must be true)
-                // (Any non-zero tag and the zero word are immediates: see JsEq.)
-                ("ne_bit_eq_nan", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                ])
-                ("ne_bit_eq_tag", Br(Cond.CNotZero(Reg.R2), "ne_false", "ne_bit_eq_zero"))
-                ("ne_bit_eq_zero", Br(Cond.CZero(Reg.R0), "ne_false", "ne_bit_eq_heap"))
-                ("ne_bit_eq_heap", seqList [
-                    Instr(Mc.ld8x Reg.R2 heapBaseReg Reg.R0 1 0)
-                ])
-                // HeapTag.Number = 0; if not number, not-equal is false (they're equal)
-                ("ne_bit_eq_numchk", Br(Cond.CNotZero(Reg.R2), "ne_false", "ne_bit_eq_nantest"))
-                ("ne_bit_eq_nantest", seqList [
-                    Instr(Masm.alu Add Machine.W64 Reg.R2 Reg.R0 (Rg heapBaseReg))
-                    Instr(Masm.fLoad Machine.Double FReg.F0 (Mem.at Reg.R2 4))
-                    Instr(Mc.setCond (CFloat(FUnordered, Machine.Double, FReg.F0, FReg.F0)) Reg.R2)   // 1 if NaN
-                ])
-                ("ne_bit_eq_result", Br(Cond.CNotZero(Reg.R2), "ne_true", "ne_false"))
-                // Both Smi: different values means not equal
-                ("ne_smi_chk", seqList [
-                    Instr(Masm.alu Or Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
-                    Instr(Mc.andImm Reg.R2 (int 1))
-                ])
-                ("ne_smi_chk2", Br(Cond.CNotZero(Reg.R2), "ne_pre_slow", "ne_nul_a"))
-                ("ne_nul_a", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 -2)))
-                    Instr(Mc.subImm Reg.R2 (int 2))
-                ])
-                ("ne_nul_a2", Br(Cond.CNotZero(Reg.R2), "ne_pre_slow", "ne_nul_b"))
-                ("ne_nul_b", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm(int64 -2)))
-                    Instr(Mc.subImm Reg.R2 (int 2))
-                ])
-                ("ne_nul_b2", Br(Cond.CNotZero(Reg.R2), "ne_true", "ne_false"))
-                // Slow path, in the JS-operator frame: the shared loose equality
-                // (ToPrimitive of an object against a primitive, BigInt, strings).
-                ("ne_pre_slow", seqList [
-                    enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
-                    Goto "ne_slow"
-                ])
-                ("ne_slow", seqList [
-                    loadJsOpSlot Reg.R0 0
-                    loadJsOpSlot Reg.R1 1
-                    callInJsOpFrame slowAddr [ Rg Reg.R1; Rg Reg.R0 ]
-                    leaveJsOpSlowPath 2
-                    // Invert: loose_eq returns 5(true)/4(false), flip bit 0
-                    Instr(Mc.movImm Reg.R2 (int64 1u))
-                    Instr(Mc.xorR Reg.R0 Reg.R2)
-                    Goto "ne_done"
-                ])
-                ("ne_true", seqList [
-                    Instr(Mc.movImm Reg.R0 (int64 5u))  // JS true
-                    Goto "ne_done"
-                ])
-                ("ne_false", seqList [
-                    Instr(Mc.movImm Reg.R0 (int64 4u))  // JS false
-                    Goto "ne_done"
-                ])
-                ("ne_done", Nil)
             ]
         ]
 
@@ -7162,39 +7081,36 @@ let rec private genPrimopWithCallerSaved
     | LowJsOp(JsGe), [a; b] -> jsRelational a b Machine.Ge GtU GeU FGe "jsLessOrEqual" true
 
     | LowJsOp(JsNeg), [a] ->
-        // Negate. A small integer other than 0 and the smallest one: 2 - x (tagged).
-        // Everything else - -0, a heap number, a BigInt, a value to convert - is the
-        // shared unary minus of the baseline tier (ToNumeric, then the negation of its
-        // type), in the JS-operator frame (the result is allocated there, with the
-        // checked allocation of the builtin).
         let slowAddr = BuiltinRegistry.getAddress builtins "js_neg_runtime"
         let smiMin = 0x80000001u
+        let fastBytes =
+            asmBytes (fun asm ->
+                let fail = asm.NewLabel()
+                let fin = asm.NewLabel()
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), fail)
+                asm.Emit(Mc.mov32 Reg.R2 Reg.R0)
+                asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 1L), fail)
+                asm.Emit(movImmBest Reg.R1 (int64 smiMin))
+                asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Rg Reg.R1), fail)
+                asm.Emit(Mc.mov Reg.R1 Reg.R0)
+                asm.Emit(movImmBest Reg.R0 2L)
+                asm.Emit(Mc.sub Reg.R0 Reg.R1)
+                asm.Emit(Mc.mov32 Reg.R0 Reg.R0)
+                asm.Emit(movImmBest Reg.R2 1L)
+                asm.Jump(fin)
+                asm.Bind fail
+                asm.Emit(Mc.zero Reg.R2)
+                asm.Bind fin)
         seqList [
             loadAtomTo ctx a Reg.R0
             LabelBlock [
-                ("smi_chk", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Br(Cond.CNotZero(Reg.R2), "slow", "smi_zero")
-                ])
-                ("smi_zero", seqList [
-                    Instr(Mc.mov32 Reg.R2 Reg.R0)
-                    Instr(Mc.subImm Reg.R2 (int 1))
-                    Br(Cond.CZero(Reg.R2), "slow", "smi_min")
-                ])
-                ("smi_min", seqList [
-                    Instr(Mc.mov32 Reg.R2 Reg.R0)
-                    Instr(Mc.movImm Reg.R1 (int64 smiMin))
-                    Br(Cond.CEqual(Reg.R2, Reg.R1), "slow", "smi")
-                ])
-                ("smi", seqList [
-                    Instr(Mc.mov Reg.R1 Reg.R0)
-                    Instr(Mc.movImmFixed Reg.R0 2UL)
-                    Instr(Mc.sub Reg.R0 Reg.R1)
-                    Instr(Mc.mov32 Reg.R0 Reg.R0)
-                    Goto "done"
+                ("neg_fast", seqList [
+                    Instr(fastBytes)
+                    Br(Cond.CZero Reg.R2, "slow", "done")
                 ])
                 ("slow", seqList [
+                    loadAtomTo ctx a Reg.R0
                     enterJsOpSlowPath [ Reg.R0 ]
                     loadJsOpSlot Reg.R0 0
                     callInJsOpFrame slowAddr [ Rg Reg.R0 ]
@@ -7206,27 +7122,33 @@ let rec private genPrimopWithCallerSaved
         ]
 
     | LowJsOp(JsNot), [a] ->
-        // Logical not: true (5) if falsy, false (4) if truthy. An immediate is decided
-        // inline: Smi 0 (1), null (2), undefined (3), false (4) are the values below 5
-        // (unsigned: a negative Smi is a large word). A heap value (a string, a heap
-        // number, a BigInt can be falsy) is the shared ToBoolean (`!` of the baseline
-        // tier), in the JS-operator frame.
         let slowAddr = BuiltinRegistry.getAddress builtins "js_not"
+        let fastBytes =
+            asmBytes (fun asm ->
+                let isImm = asm.NewLabel()
+                let fail = asm.NewLabel()
+                let fin = asm.NewLabel()
+                asm.Emit(Mc.mov32 Reg.R0 Reg.R0)
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+                asm.Branch(CNotZero Reg.R2, isImm)
+                asm.Branch(CNotZero Reg.R0, fail)
+                asm.Bind isImm
+                asm.Emit(Mc.setCond (CCmp(LtU, Machine.W64, Reg.R0, Imm 5L)) Reg.R0)
+                asm.Emit(Mc.addImm Reg.R0 4)
+                asm.Emit(movImmBest Reg.R2 1L)
+                asm.Jump(fin)
+                asm.Bind fail
+                asm.Emit(Mc.zero Reg.R2)
+                asm.Bind fin)
         seqList [
             loadAtomTo ctx a Reg.R0
-            Instr(Mc.mov32 Reg.R0 Reg.R0)
             LabelBlock [
-                ("not_tag", seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                    Br(Cond.CNotZero(Reg.R2), "not_imm", "not_zero")
-                ])
-                ("not_zero", Br(Cond.CZero(Reg.R0), "not_imm", "not_heap"))
-                ("not_imm", seqList [
-                    Instr(Mc.setCond (CCmp(LtU, Machine.W64, Reg.R0, Imm 5L)) Reg.R0)
-                    Instr(Mc.addImm Reg.R0 (int 4))
-                    Goto "done"
+                ("not_fast", seqList [
+                    Instr(fastBytes)
+                    Br(Cond.CZero Reg.R2, "not_heap", "done")
                 ])
                 ("not_heap", seqList [
+                    loadAtomTo ctx a Reg.R0
                     enterJsOpSlowPath [ Reg.R0 ]
                     loadJsOpSlot Reg.R0 0
                     callInJsOpFrame slowAddr [ Rg Reg.R0 ]
@@ -7378,32 +7300,21 @@ let rec private genPrimopWithCallerSaved
     // leak stale heap offsets into global properties such as window/self.
     | LowBuiltin("load_global_this"), _ ->
         let disp = 136 - contextSize  // ContextOffsets.GlobalThis=136
-        let entry = freshGuardLabel "load_global_this"
-        let checkNonNull = freshGuardLabel "load_global_this_non_null"
-        let checkForward = freshGuardLabel "load_global_this_forward_check"
-        let forwarded = freshGuardLabel "load_global_this_forwarded"
-        let doneLabel = freshGuardLabel "load_global_this_done"
-        LabelBlock [
-            (entry, seqList [
-                Instr(Mc.ld32 Reg.R0 heapBaseReg disp)
-                Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                Br(Cond.CNotZero Reg.R2, doneLabel, checkNonNull)
-            ])
-            (checkNonNull,
-                Br(Cond.CZero Reg.R0, doneLabel, checkForward))
-            (checkForward, seqList [
-                Instr(Masm.alu Add Machine.W64 Reg.R1 Reg.R0 (Rg heapBaseReg))
-                Instr(Mc.ld8 Reg.R2 Reg.R1 0)
-                Instr(Mc.subImm Reg.R2 (int 7))
-                Br(Cond.CZero Reg.R2, forwarded, doneLabel)
-            ])
-            (forwarded, seqList [
-                Instr(Mc.ld32 Reg.R0 Reg.R1 4)
-                Instr(Mc.st32 heapBaseReg (int32 disp) Reg.R0)
-                Goto checkNonNull
-            ])
-            (doneLabel, Nil)
-        ]
+        Instr(asmBytes (fun asm ->
+            let checkNonNull = asm.NewLabel()
+            let fin = asm.NewLabel()
+            asm.Emit(Mc.ld32 Reg.R0 heapBaseReg disp)
+            asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+            asm.Branch(CNotZero Reg.R2, fin)
+            asm.Bind checkNonNull
+            asm.Branch(CZero Reg.R0, fin)
+            asm.Emit(Masm.alu Add Machine.W64 Reg.R1 Reg.R0 (Rg heapBaseReg))
+            asm.Emit(Mc.ld8 Reg.R2 Reg.R1 0)
+            asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 7L), fin)
+            asm.Emit(Mc.ld32 Reg.R0 Reg.R1 4)
+            asm.Emit(Mc.st32 heapBaseReg (int32 disp) Reg.R0)
+            asm.Jump(checkNonNull)
+            asm.Bind fin))
 
     | LowBuiltin("load_array_prototype"), _ ->
         loadContextField Reg.R0 Context.ArrayProtoAddr  // ContextOffsets.ArrayProtoAddr
@@ -7412,114 +7323,65 @@ let rec private genPrimopWithCallerSaved
         loadContextField Reg.R0 Context.StringProtoAddr  // ContextOffsets.StringProtoAddr
 
     | LowBuiltin("js_string_length_value"), [value] ->
-        let p = freshGuardLabel "js_str_len"
-        let entry = p + "_entry"
-        let nonZero = p + "_non_zero"
-        let deref = p + "_deref"
-        let checkTag = p + "_check_tag"
-        let forwarded = p + "_forwarded"
-        let stringCheck = p + "_string_check"
-        let length = p + "_length"
-        let zero = p + "_zero"
-        let doneLabel = p + "_done"
-        LabelBlock [
-            (entry, seqList [
-                loadAtomTo ctx value Reg.R0
-                Br(Cond.CZero Reg.R0, zero, nonZero)
-            ])
-            (nonZero, seqList [
-                Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                Br(Cond.CNotZero Reg.R2, zero, deref)
-            ])
-            (deref, seqList [
-                Instr(Mc.leax Reg.R0 heapBaseReg Reg.R0 1 0)
-                Goto checkTag
-            ])
-            (checkTag, seqList [
-                Instr(Mc.ld8 Reg.R2 Reg.R0 0)
-                Instr(Mc.subImm Reg.R2 (int 7))
-                Br(Cond.CZero Reg.R2, forwarded, stringCheck)
-            ])
-            (forwarded, seqList [
-                Instr(Mc.ld32 Reg.R0 Reg.R0 Obj.forwardedRefOffset)
-                Instr(Mc.leax Reg.R0 heapBaseReg Reg.R0 1 0)
-                Goto checkTag
-            ])
-            (stringCheck, seqList [
-                Instr(Mc.ld8 Reg.R2 Reg.R0 0)
-                Instr(Mc.subImm Reg.R2 (int 1))
-                Br(Cond.CZero Reg.R2, length, zero)
-            ])
-            (length, seqList [
-                Instr(Mc.ld32 Reg.R0 Reg.R0 0)
-                Instr(Mc.shrImm Reg.R0 8)
-                Goto doneLabel
-            ])
-            (zero, seqList [
-                Instr(Mc.xorR Reg.R0 Reg.R0)
-                Goto doneLabel
-            ])
-            (doneLabel, Nil)
-        ]
+        Instr(asmBytes (fun asm ->
+            let checkTag = asm.NewLabel()
+            let fwd = asm.NewLabel()
+            let strChk = asm.NewLabel()
+            let zero = asm.NewLabel()
+            let fin = asm.NewLabel()
+            asm.Emit(loadAtomToBytes ctx value Reg.R0)
+            asm.Branch(CZero Reg.R0, zero)
+            asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+            asm.Branch(CNotZero Reg.R2, zero)
+            asm.Emit(Mc.leax Reg.R0 heapBaseReg Reg.R0 1 0)
+            asm.Bind checkTag
+            asm.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
+            asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 7L), strChk)
+            asm.Bind fwd
+            asm.Emit(Mc.ld32 Reg.R0 Reg.R0 Obj.forwardedRefOffset)
+            asm.Emit(Mc.leax Reg.R0 heapBaseReg Reg.R0 1 0)
+            asm.Jump(checkTag)
+            asm.Bind strChk
+            asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), zero)
+            asm.Emit(Mc.ld32 Reg.R0 Reg.R0 0)
+            asm.Emit(Mc.shrImm Reg.R0 8)
+            asm.Jump(fin)
+            asm.Bind zero
+            asm.Emit(Mc.xorR Reg.R0 Reg.R0)
+            asm.Bind fin))
 
     | LowBuiltin("js_string_char_code_at"), [value; index] ->
-        let p = freshGuardLabel "js_str_char"
-        let entry = p + "_entry"
-        let nonZero = p + "_non_zero"
-        let deref = p + "_deref"
-        let checkTag = p + "_check_tag"
-        let forwarded = p + "_forwarded"
-        let stringCheck = p + "_string_check"
-        let boundsCheck = p + "_bounds_check"
-        let loadChar = p + "_load"
-        let zero = p + "_zero"
-        let doneLabel = p + "_done"
-        LabelBlock [
-            (entry, seqList [
-                loadAtomTo ctx value Reg.R0
-                loadAtomTo ctx index Reg.R1
-                Br(Cond.CZero Reg.R0, zero, nonZero)
-            ])
-            (nonZero, seqList [
-                Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-                Br(Cond.CNotZero Reg.R2, zero, deref)
-            ])
-            (deref, seqList [
-                Instr(Mc.leax Reg.R0 heapBaseReg Reg.R0 1 0)
-                Goto checkTag
-            ])
-            (checkTag, seqList [
-                Instr(Mc.ld8 Reg.R2 Reg.R0 0)
-                Instr(Mc.subImm Reg.R2 (int 7))
-                Br(Cond.CZero Reg.R2, forwarded, stringCheck)
-            ])
-            (forwarded, seqList [
-                Instr(Mc.ld32 Reg.R0 Reg.R0 Obj.forwardedRefOffset)
-                Instr(Mc.leax Reg.R0 heapBaseReg Reg.R0 1 0)
-                Goto checkTag
-            ])
-            (stringCheck, seqList [
-                Instr(Mc.ld8 Reg.R2 Reg.R0 0)
-                Instr(Mc.subImm Reg.R2 (int 1))
-                Br(Cond.CZero Reg.R2, boundsCheck, zero)
-            ])
-            (boundsCheck, seqList [
-                Instr(Mc.ld32 Reg.R2 Reg.R0 0)
-                Instr(Mc.shrImm Reg.R2 8)
-                Br(Cond.CBelow(Reg.R1, Reg.R2), loadChar, zero)
-            ])
-            (loadChar, seqList [
-                Instr(Mc.leax Reg.R0 Reg.R0 Reg.R1 2 0)
-                Instr(Mc.addImm Reg.R0 (int 4))
-                Instr(Mc.ld16 Reg.R0 Reg.R0 0)
-                Goto doneLabel
-            ])
-            (zero, seqList [
-                Instr(Mc.xorR Reg.R0 Reg.R0)
-                Goto doneLabel
-            ])
-            (doneLabel, Nil)
-        ]
+        Instr(asmBytes (fun asm ->
+            let checkTag = asm.NewLabel()
+            let fwd = asm.NewLabel()
+            let strChk = asm.NewLabel()
+            let zero = asm.NewLabel()
+            let fin = asm.NewLabel()
+            asm.Emit(loadAtomToBytes ctx value Reg.R0)
+            asm.Emit(loadAtomToBytes ctx index Reg.R1)
+            asm.Branch(CZero Reg.R0, zero)
+            asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+            asm.Branch(CNotZero Reg.R2, zero)
+            asm.Emit(Mc.leax Reg.R0 heapBaseReg Reg.R0 1 0)
+            asm.Bind checkTag
+            asm.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
+            asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 7L), strChk)
+            asm.Bind fwd
+            asm.Emit(Mc.ld32 Reg.R0 Reg.R0 Obj.forwardedRefOffset)
+            asm.Emit(Mc.leax Reg.R0 heapBaseReg Reg.R0 1 0)
+            asm.Jump(checkTag)
+            asm.Bind strChk
+            asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), zero)
+            asm.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
+            asm.Emit(Mc.shrImm Reg.R2 8)
+            asm.Branch(CCmp(GeU, Machine.W64, Reg.R1, Rg Reg.R2), zero)
+            asm.Emit(Mc.leax Reg.R0 Reg.R0 Reg.R1 2 0)
+            asm.Emit(Mc.addImm Reg.R0 4)
+            asm.Emit(Mc.ld16 Reg.R0 Reg.R0 0)
+            asm.Jump(fin)
+            asm.Bind zero
+            asm.Emit(Mc.xorR Reg.R0 Reg.R0)
+            asm.Bind fin))
 
     // Inline builtins supplied by the installed language pack. A pack emitter
     // that does not handle this argument shape falls through to the ordinary

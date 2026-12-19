@@ -3667,6 +3667,88 @@ if (ns.indexOf(' at CtorFrame ') <= 0 || ns.indexOf(' at viaNew ') <= ns.indexOf
     finally
         Js.Program.resetForNavigation()
 
+// Batch 76 Track 1: exercise collapsed LowCodeGen ops (JsMul, JsDiv, JsMod,
+// JsEq/JsNe, JsNeg, JsNot, inline JsStrictEq full string comparison, string
+// length/charCodeAt) and backedge-only duplicate ftIdx disarm.
+let private b76CollapsedOpsAndBackedgeDisarm _depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let js = """function checkOps(n) {
+  var acc = 0;
+  var negOne = -1;
+  var zero = 0;
+  var words = ["", "a", "ab", "object", "function", "undefined"];
+  var copies = ["", "a", "a" + "b", "obj" + "ect", "func" + "tion", "undef" + "ined"];
+  for (var i = 0; i < n; i++) {
+    var k = i % 6;
+    if ((zero * negOne) !== 0 || (1 / (zero * negOne)) !== -Infinity) return -1;
+    if ((zero / negOne) !== 0 || (1 / (zero / negOne)) !== -Infinity) return -2;
+    if ((1 / zero) !== Infinity || (-1 / zero) !== -Infinity || !isNaN(zero / zero)) return -3;
+    if ((3 / 2) !== 1.5 || (6 / 3) !== 2) return -4;
+    if ((5 % 2) !== 1) return -51;
+    if ((1 / ((-4) % 2)) !== -Infinity) return -52;
+    if ((7 % 3) !== 1) return -53;
+    if ((-(-42)) !== 42 || (1 / (-zero)) !== -Infinity) return -6;
+    if (!(!0) || !(!null) || !(!undefined) || !(!false) || !("") !== true || (!!"") !== false || !("x") !== false) return -7;
+    if ((null == undefined) !== true || (null != undefined) !== false) return -8;
+    if ((NaN == NaN) !== false || (NaN != NaN) !== true) return -9;
+    if ((words[k] === copies[k]) !== true || (words[k] !== copies[k]) !== false) return -10;
+    if (("object" === "objecX") !== false || ("function" === "functioX") !== false) return -11;
+    if (("undefined" === "undefineX") !== false || ("ab" === "ac") !== false) return -12;
+    acc = (acc + (3 * 7) + words[k].length + (copies[k].charCodeAt(0) || 0)) | 0;
+  }
+  return acc;
+}
+function twoLoops(n) {
+  var total = 0;
+  for (var a = 0; a < n; a++) {
+    total = (total + 1) | 0;
+  }
+  for (var b = 0; b < n; b++) {
+    total = (total + 2) | 0;
+  }
+  return total;
+}
+function nestedLoops(outer, inner) {
+  var total = 0;
+  for (var i = 0; i < outer; i++) {
+    for (var j = 0; j < inner; j++) {
+      total = (total + ((i * j) % 7)) | 0;
+    }
+  }
+  return total;
+}
+var c = checkOps(200);
+if (c < 0) return c;
+var t = twoLoops(300);
+var nl = nestedLoops(40, 30);
+c + t + nl"""
+    try
+        let res =
+            environment [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"; "JS_HOT_CALL","0"; "JS_HOT_BACKEDGE","100"; "JS_BASELINE_V4_DEFER_BODIES","0" ] (fun () ->
+                let entry = Engine.compilePageScript jit js
+                ignore (Engine.runWithHeapNamedWithoutCheckpoint "b76-ops-warm" entry)
+                expect "b76 compiler timed out" (B4.waitForIdlePageTierCompilerForTesting 5000)
+                B4.drainCompletedPageTiers ()
+                Engine.runWithHeapNamedWithoutCheckpoint "b76-ops-run" entry)
+        let expOps =
+            let lens = [| 0; 1; 2; 6; 8; 9 |]
+            let c0s = [| 0; 97; 97; 111; 102; 117 |]
+            let mutable s = 0
+            for i = 0 to 199 do
+                let k = i % 6
+                s <- s + 21 + lens.[k] + c0s.[k]
+            s
+        let expTwo = 900
+        let expNested =
+            let mutable s = 0
+            for i = 0 to 39 do
+                for j = 0 to 29 do
+                    s <- s + ((i * j) % 7)
+            s
+        expectNumber "b76 collapsed ops + backedge disarm result" (expOps + expTwo + expNested) res
+    finally
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "gc-pushcatch-handler-phi", gcPushCatchHandlerPhiCase
       "js-idb-proxy-rest-spread", idbProxyRestAndSpreadTier
@@ -3682,6 +3764,7 @@ let cases : (string * (int -> unit)) list =
       "js-b73-tier2-typeof-fast", b73TypeofFastPath
       "js-b73-array-capacity-header", b73ArrayCapacityHeader
       "js-b75-error-stack-frames", b75ErrorStackFrames
+      "js-b76-collapsed-ops-and-backedge-disarm", b76CollapsedOpsAndBackedgeDisarm
       "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
       "js-tier-enter-backedge",promoted true; "js-tier-eobject-operands",objectTierOperands
