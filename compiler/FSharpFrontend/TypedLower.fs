@@ -472,6 +472,9 @@ type private Env =
       /// The object under construction, inside a class CONSTRUCTOR body (FCS's `ThisValue` node).
       /// An instance MEMBER does not use this: its `this` is an ordinary first parameter.
       mutable This: Ident.Ident option
+      /// The local recursive-self cell of `type T(...) as self`, when FCS
+      /// keeps it in a let instead of storing it in an instance field.
+      ThisCell: Ident.Ident option
       /// The exception bound by each enclosing `try .. with` handler, innermost first. `reraise ()`
       /// (and the rethrow FCS synthesises for an incomplete handler match) throws the head again.
       mutable Handlers: Ident.Ident list
@@ -4556,7 +4559,10 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
     | Let((v, bind, _), body) ->
         let! bound = lower env bind
         let id = bindSourceValue env v
-        let! body = lower env body
+        let inner =
+            if v.IsConstructorThisValue && isRefCellType v.FullType then { env with ThisCell = Some id }
+            else env
+        let! body = lower inner body
         return HL.Let([ id ], bound, body)
 
     | Sequential(a, b) ->
@@ -4934,6 +4940,13 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
 
     // `this` inside a class CONSTRUCTOR body. (Inside an instance member `this` is an ordinary
     // parameter and arrives as a Value.)
+    // FCS also emits ThisValue<T ref> for the local `as self` binding,
+    // including inside callbacks. Its contents <- this initializes the cell;
+    // writing to the instance instead corrupts its first slot (possibly a tag).
+    | ThisValue ty when isRefCellType ty ->
+        match env.ThisCell with
+        | Some id -> return HL.Var id
+        | None -> return unsupported "unbound recursive constructor self reference" e
     | ThisValue _ ->
         match env.This with
         | Some id -> return HL.Var id
@@ -9804,6 +9817,7 @@ let private newEntryEnv () : Env =
       Arities = Dictionary<_, _>(symbolIdentity)
       Targets = []
       This = None
+      ThisCell = None
       Handlers = []
       SpecNames = HashSet<string>()
       CaptureShapes = Dictionary<_, _>()

@@ -57,6 +57,21 @@ let private cases : (string * string list * string list * int64 * int64) list =
         "    for c in counters do c.Add 2"
         "    calls * 100 + (a :> ICounter).Read() * 10 + counters.[1].Read()" ],
       4L, 265L
+      "constructor callback captures recursive self without overwriting its interface tag",
+      [],
+      [ "type Sink = abstract Fire: int -> int"
+        "type Target(value: int, register: (unit -> Sink) -> unit) as self ="
+        "    do register (fun () -> self :> Sink)"
+        "    member this.Focus() = this :> Sink"
+        "    interface Sink with"
+        "        member _.Fire key = value + key"
+        "let main (x: int) ="
+        "    let get: (unit -> Sink) ref = ref (fun () -> failwith \"not set\")"
+        "    let target = Target(x, fun f -> get.Value <- f)"
+        "    let saved = get.Value"
+        "    try target.Focus().Fire(38) * 10 + (saved ()).Fire(2)"
+        "    with :? System.NotSupportedException -> -1" ],
+      4L, 426L
       "default equality comparer: scalar, NaN, record and reference array",
       [],
       [ "open System.Collections.Generic"
