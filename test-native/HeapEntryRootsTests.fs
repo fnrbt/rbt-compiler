@@ -153,6 +153,17 @@ let runAll () : int =
             check "a local closure reaching a mutable module array without an attribute fails" (err6.Contains "He6.shared") err6
             let ok4, _ = compile 4 [ "let mutable hook : (unit -> unit) list = []"; "let main (x: int) : int = byName (fun () -> hook <- [])" ] []
             check "without the option byName is no heap entry" ok4.Roots.IsEmpty (sprintf "%d roots" ok4.Roots.Length)
+            // A root reaching a module-level record containing a closure reaches module values referenced by that closure.
+            let lowered7, _ =
+                compile 7 [
+                    "type Provider = { Run: unit -> int }"
+                    "[<Immutable>]"
+                    "let table = [| 7; 8; 9 |]"
+                    "let p : Provider = { Run = fun () -> table.[0] }"
+                    "let main (_: int) : int = start (fun () -> p.Run () |> ignore) + table.[1]" ] []
+            match lowered7.Roots with
+            | [ r ] -> check "a record-with-closure module value keeps transitive module values in r.Slots" (r.Slots.Length = 2 && r.Violations.IsEmpty) (sprintf "%A %A" r.Slots r.Violations)
+            | rs -> check "a record-with-closure module value: one root" false (sprintf "%d roots" rs.Length)
         with ex ->
             printfn "  FAIL: heap-entry roots crashed: %s" (ex.ToString())
             failures <- failures + 1

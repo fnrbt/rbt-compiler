@@ -10308,7 +10308,29 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
             | Value v -> owner |> List.contains v
             | _ -> false
         // what a root runs: the tops its expression names, closed over function bodies and
-        // function-typed values (their lambdas run too)
+        // values that may carry closures (functions, tuples, records, unions, classes, interfaces)
+        let rec typeContainsFn (visiting: HashSet<string>) (t: FSharpType) : bool =
+            let t = try t.StripAbbreviations() with _ -> t
+            if isFnType t then true
+            elif t.IsTupleType || t.IsAnonRecordType then
+                t.GenericArguments |> Seq.exists (typeContainsFn visiting)
+            elif t.HasTypeDefinition then
+                let ent = t.TypeDefinition
+                let name = try ent.FullName with _ -> ""
+                if visiting.Contains name then false
+                elif t.GenericArguments |> Seq.exists (typeContainsFn visiting) then true
+                elif ent.IsInterface then true
+                elif ent.IsFSharpRecord then
+                    visiting.Add name |> ignore
+                    ent.FSharpFields |> Seq.exists (fun f -> typeContainsFn visiting f.FieldType)
+                elif ent.IsFSharpUnion then
+                    visiting.Add name |> ignore
+                    ent.UnionCases |> Seq.exists (fun uc -> uc.Fields |> Seq.exists (fun f -> typeContainsFn visiting f.FieldType))
+                elif ent.IsClass && ent.IsFSharp then
+                    visiting.Add name |> ignore
+                    ent.FSharpFields |> Seq.exists (fun f -> typeContainsFn visiting f.FieldType)
+                else false
+            else false
         let reachFrom (start: seq<TopKey>) =
             let seen = HashSet<TopKey>(HashIdentity.Structural)
             let work = Stack<TopKey>(start)
@@ -10318,7 +10340,7 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
                     let follow =
                         env.TopFunctions.ContainsKey k
                         || (match valueByKey.TryGetValue k with
-                            | true, (v, _, _) -> isFnType v.FullType
+                            | true, (v, _, _) -> typeContainsFn (HashSet<string>()) v.FullType
                             | _ -> false)
                     if follow then
                         match deps.TryGetValue k with
