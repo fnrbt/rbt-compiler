@@ -378,7 +378,8 @@ let kernelRuntime () : AotModule =
 /// Compile the sources and run the entry natively in this process (JIT; `rbtc --run`), for tests
 /// that execute the same F# source under rbt and another compiler. The entry's arguments are
 /// `extraArgs` (e.g. a host buffer address) followed by `opts.EntryArgs`. The native JIT
-/// supplies F# runtime builtins and a 1 MiB semispace, not the kernel runtime.
+/// supplies F# runtime builtins and a 1 MiB semispace (override with RBTC_RUN_HEAP_MB),
+/// not the kernel runtime.
 /// Returns the entry's result.
 let runNative (opts: Options) (extraArgs: int64 list) : int64 =
     installPacks ()
@@ -397,6 +398,15 @@ let runNative (opts: Options) (extraArgs: int64 list) : int64 =
                 let cps = Pipeline.compile m
                 LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false))
     let runtimeBuiltins jit registry = Js.Runtime.NativeBuiltins.compileJit (Js.Asm.Backend.current ()) jit registry
+    let literals = pool.Value.Bytes
+    let semispace =
+        match System.Environment.GetEnvironmentVariable "RBTC_RUN_HEAP_MB" with
+        | null | "" -> 1 <<< 20
+        | value ->
+            match System.Int32.TryParse value with
+            | true, mb when mb > 0 && mb <= 1023 && int64 mb * (2L <<< 20) + int64 literals.Length + 8192L <= int64 System.Int32.MaxValue ->
+                mb <<< 20
+            | _ -> invalidArg "RBTC_RUN_HEAP_MB" "Expected a positive semispace size in MiB fitting the native heap window"
     let result, _, _ =
-        Js.Runtime.SemispaceRuntime.compileAndRunNativeWithLiterals (1 <<< 20) true None BuiltinRegistry.empty runtimeBuiltins pool.Value.Bytes table low
+        Js.Runtime.SemispaceRuntime.compileAndRunNativeWithLiterals semispace true None BuiltinRegistry.empty runtimeBuiltins literals table low
     result

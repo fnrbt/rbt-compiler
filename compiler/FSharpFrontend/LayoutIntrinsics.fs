@@ -631,6 +631,59 @@ let private charPredicateCategoryMask =
     | FSharpCharIsHighSurrogate
     | FSharpCharIsLowSurrogate -> 0L
 
+// A native image has no mapped UCD resource. Pool the runs of the requested
+// property in a permanent literal: pairs of 32-bit words (start, value).
+// The literal pool deduplicates call sites; unused tables are never generated.
+let private unicodeRuns property =
+    let data = Text.StringBuilder()
+    let append (n: int) = data.Append(char (n &&& 65535)).Append(char (n >>> 16)) |> ignore
+    let mutable last = -1
+    for cp = 0 to 0x10FFFF do
+        let value = property cp
+        if value <> last then
+            append cp
+            append value
+            last <- value
+    stringLit (data.ToString())
+
+let private categoryRuns =
+    lazy (unicodeRuns (fun cp ->
+        // UCD orders punctuation/symbols before separators/control, unlike .NET.
+        let category =
+            if cp >= 0xD800 && cp <= 0xDFFF then Globalization.UnicodeCategory.Surrogate
+            else Text.Rune.GetUnicodeCategory(Text.Rune cp)
+        match int category with
+        | n when n >= 11 && n <= 17 -> n + 11
+        | n when n >= 18 && n <= 28 -> n - 7
+        | n -> n))
+
+let private caseRuns (convert: Text.Rune -> Text.Rune) =
+    lazy (unicodeRuns (fun cp ->
+        let mapped = if cp >= 0xD800 && cp <= 0xDFFF then cp else (convert (Text.Rune cp)).Value
+        0x110000 + mapped - cp))
+
+let private upperRuns = caseRuns Text.Rune.ToUpperInvariant
+let private lowerRuns = caseRuns Text.Rune.ToLowerInvariant
+
+let private nativeUnicode () = Js.Runtime.NativeBuiltins.isDefined "fsharp_native_unicode_lookup"
+
+let generalCategoryExpr code =
+    if nativeUnicode () then call "fsharp_native_unicode_lookup" [ categoryRuns.Value; code ]
+    else call "fsharp_ucd_general_category" [ code ]
+
+let invariantStringCase op value =
+    if nativeUnicode () then
+        let table = if op = StringOps.FSharpStringToUpper then upperRuns else lowerRuns
+        call "fsharp_native_string_case" [ value; table.Value ]
+    else StringOps.caseConversion op value
+
+let private invariantCharCase upper code =
+    if nativeUnicode () then
+        let table = if upper then upperRuns else lowerRuns
+        let delta = call "fsharp_native_unicode_lookup" [ table.Value; code ]
+        HL.Op(IAdd W64, [ code; HL.Op(ISub W64, [ delta; intLit 0x110000L ]) ])
+    else call (if upper then "fsharp_char_to_upper_dotnet" else "fsharp_char_to_lower_dotnet") [ code ]
+
 /// Char.IsUpper & co, as .NET answers them for every char: an inline rule below U+0080 where the
 /// rule is short, the general category (`fsharp_ucd_general_category`) above it.
 let lowerResolvedFSharpCharPredicateValue operation (value: LoweredExpr) =
@@ -639,7 +692,7 @@ let lowerResolvedFSharpCharPredicateValue operation (value: LoweredExpr) =
     let charEq expected = HL.Op(ICmp(W64, Eq), [code; intLit expected])
     let anyOf (parts: HL.Expr list) = parts |> List.reduce (fun a b -> HL.Op(IOr W64, [a; b]))
     let inCategories () =
-        let category = call "fsharp_ucd_general_category" [code]
+        let category = generalCategoryExpr code
         HL.Op(ICmp(W64, Ne), [HL.Op(IAnd W64, [HL.Op(IShl W64, [intLit 1L; category]); intLit (charPredicateCategoryMask operation)]); intLit 0L])
     let asciiOrCategory (ascii: HL.Expr) =
         HL.IfRawBool(HL.Op(ICmp(W64, Lt), [code; intLit 0x80L]), ascii, inCategories ())
@@ -5551,11 +5604,11 @@ let lowerResolvedFSharpCharCaseConversionValue operation (value: LoweredExpr) : 
             HL.IfRawBool(
                 belowAscii,
                 HL.IfRawBool(asciiRange 97L 122L, HL.Op(ISub W64, [raw; intLit 32L]), raw),
-                call "fsharp_char_to_upper_dotnet" [ raw ])
+                invariantCharCase true raw)
         | FSharpCharToLower
         | FSharpCharToLowerInvariant ->
             HL.IfRawBool(
                 belowAscii,
                 HL.IfRawBool(asciiRange 65L 90L, HL.Op(IAdd W64, [raw; intLit 32L]), raw),
-                call "fsharp_char_to_lower_dotnet" [ raw ])
+                invariantCharCase false raw)
     { Expr = HL.Let([ rawId ], coerceIntExpr W64 value.Expr value.Shape, expr); Shape = CharValue }

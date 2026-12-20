@@ -36,6 +36,8 @@ let facts : (string * PackBuiltinFacts) list =
       group { fsharp with RootArgs = RootArgsAt [ 0 ]; Result = ResultIsNonRoot } [ "fsharp_string_utf8_length"; "fsharp_string_utf8_encode" ]
       group { fsharp with Result = ResultIsRoot } [ "fsharp_string_from_utf8" ]
       group { fsharp with Result = ResultIsNonRoot } [ "fsharp_utf8_decode_at" ]
+      group { fsharp with RootArgs = RootArgsAt [ 0 ]; Result = ResultIsNonRoot } [ "fsharp_native_unicode_lookup" ]
+      group { fsharp with RootArgs = RootArgsAt [ 0; 1 ]; Result = ResultIsRoot } [ "fsharp_native_string_case" ]
       // Char.ToUpperInvariant / ToLowerInvariant above U+007F: a code point in, a code point out.
       group { fsharp with Result = ResultIsNonRoot } [ "fsharp_char_to_upper_dotnet"; "fsharp_char_to_lower_dotnet" ]
       // A new array, a string, a boxed number (an integral one may be a Smi): a JS value.

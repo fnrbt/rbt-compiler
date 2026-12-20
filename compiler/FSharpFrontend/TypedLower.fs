@@ -412,6 +412,17 @@ type private Specialization =
       KnownParams: (int * FSharpType) list
       Ident: Ident.Ident }
 
+/// One closed interface slot. Its target set grows as lowering discovers concrete
+/// constructor instantiations; implementing a method can itself reach more constructors.
+type private InterfaceCall =
+    { Method: FSharpMemberOrFunctionOrValue
+      Interface: string
+      ParamTypes: string list
+      Args: Ident.Ident list
+      Name: Ident.Ident
+      Targets: ResizeArray<int64 * HL.Expr>
+      mutable Visited: int }
+
 type private Env =
     { Vars: Dictionary<FSharpMemberOrFunctionOrValue, Ident.Ident>
       /// Values already supplied to a compiler-generated partial application.
@@ -433,6 +444,9 @@ type private Env =
       Specializations: Dictionary<TopKey * string, Specialization>
       /// The ones still to be lowered.
       Pending: Queue<Specialization>
+      ClassTags: Dictionary<string, int64>
+      TaggedClasses: ResizeArray<FSharpType>
+      InterfaceCalls: Dictionary<TopKey * string, InterfaceCall>
       /// THE CURRENT INSTANTIATION. Every type read off the checker is instantiated through this
       /// before its shape is taken; that is what turns a generic body's `UnknownValue`s into
       /// exact shapes.
@@ -799,6 +813,16 @@ let private sharedRecordStore (ty: FSharpType) (field: FSharpField) shape receiv
         HL.Let([ storedId ], scannedFieldStoredValue shape shape value,
             sharedRecordSlotSet (HL.Var recordId) (sharedRecordFieldIndex layout field) (HL.Var storedId)))
 
+let private sourceInterface (ty: FSharpType) =
+    ty.HasTypeDefinition && ty.TypeDefinition.IsInterface && ty.TypeDefinition.IsFSharp
+
+/// Like a union tag, a class tag occupies slot zero. It is a tagged small integer so
+/// that even a wide record whose every slot is scanned can hold it. Upcasts remain
+/// representation-preserving, including for reference identity and mutable fields.
+let private needsClassTag (ent: FSharpEntity) =
+    ent.IsClass && not ent.IsFSharpRecord && not ent.IsFSharpUnion
+    && (ent.DeclaredInterfaces |> Seq.exists sourceInterface)
+
 /// The instance fields of a record / class type with their slots and per-slot GC flags.
 /// This is computed per monomorphisation, because field shapes can differ by type arguments.
 let private recordLayoutOfType (ty: FSharpType) =
@@ -808,7 +832,7 @@ let private recordLayoutOfType (ty: FSharpType) =
         |> Seq.filter (fun f -> not f.IsStatic)
         |> Seq.map (fun f -> f, shapeOfFSharpType (instantiatedFieldType ty f.FieldType))
         |> List.ofSeq
-    let withSlots, slotRoots, scanned = aggregateSlotOrder 0 fields
+    let withSlots, slotRoots, scanned = aggregateSlotOrder (if needsClassTag ent then 1 else 0) fields
     ent, withSlots, slotRoots, scanned
 
 /// Read the record / class / union-case field that starts at `slot`. `scanned` is the
@@ -2335,7 +2359,7 @@ let private withStructuralHooks (f: unit -> 'T) : 'T =
 /// approximation (the Kelvin sign IS 'k' there) and the known divergence.
 let private ignoreCaseFold (mode: int64) (e: HL.Expr) : HL.Expr =
     if mode = 5L then call "fsharp_string_ordinal_ignore_case_fold" [ e ]
-    else StringOps.caseConversion StringOps.FSharpStringToLower e
+    else invariantStringCase StringOps.FSharpStringToLower e
 
 let private hashCombine (acc: HL.Expr) (item: HL.Expr) : HL.Expr =
     // acc * 33 ^ item, kept non-negative in 31 bits. `acc` is used twice, so a compound one is
@@ -4465,6 +4489,19 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
                     else
                         return unsupported (sprintf "unbound value '%s'" v.FullName) e
 
+    // For `{ s with Field = ... }` on a struct record FCS binds the source
+    // address once, then projects the other fields from that temporary. A record
+    // is already a heap reference; bind that reference with its actual GC kind.
+    // Do not erase arbitrary byref parameters or out arguments.
+    | Let((v, AddressOf source, _), body) when v.IsCompilerGenerated
+            && (let t = (instantiate env source.Type).StripAbbreviations()
+                t.HasTypeDefinition && t.TypeDefinition.IsFSharpRecord && t.TypeDefinition.IsValueType) ->
+        let! bound = lower env source
+        let id = freshOfShape v.CompiledName (shapeOf env source)
+        env.Vars[v] <- id
+        let! result = lower env body
+        return HL.Let([ id ], bound, result)
+
     | Let((v, bind, _), body) when v.GenericParameters.Count > 0 && (match stripWrappers bind with Lambda _ -> true | _ -> false) ->
         return! lowerLocalGroup env [ v, bind ] body
 
@@ -4570,10 +4607,11 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
         // BOOL - which is not an error, it is a wrong answer (optionIsNoneBench came out 3864
         // instead of 12543, and `.Value`/`.IsSome`/every other property went the same way).
         //
-        // The idiom is recognised by the SYMBOL - `mfv` is a property getter - not by the shape:
-        // the Call node's own type here is `unit`, which is exactly as useless as it sounds.
+        // A function-valued property, however, is a real call: `node.Run ()`
+        // invokes the callback obtained from the getter, not just the getter.
         match stripDebugPoints f, args with
-        | Call(_, mfv, _, _, _), [ unitArg ] when isPropertyGetter mfv && isUnitExpr unitArg -> return! lower env f
+        | Call(_, mfv, _, _, _), [ unitArg ] when isPropertyGetter mfv && isUnitExpr unitArg
+                && (match shapeOf env f with FunctionValue _ -> false | _ -> true) -> return! lower env f
         // The printf family applied to its format arguments: `failwithf "format %d" a b`,
         // `sprintf "x%s" v`, `printfn "..." a`. See `printfHead` for the two shapes FCS uses.
         // `failwithf "format %d" a b`: the formatted message, thrown (see PRINTF). A conversion
@@ -4949,7 +4987,7 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
 // new object as `this`. Instance members are corpus functions whose first parameter is `this`.
 //
 // Not modelled, and refused loudly: inheritance from anything but System.Object, explicit
-// (non-primary) constructors, virtual dispatch (an abstract slot has no body to call).
+// (non-primary) constructors, virtual class members.
 // ---------------------------------------------------------------------------
 
 and private lowerNewObject env (e: FSharpExpr) (ctor: FSharpMemberOrFunctionOrValue) (typeArgs: FSharpType list) (args: FSharpExpr list) : Lowering<HL.Expr> =
@@ -4968,7 +5006,19 @@ and private lowerNewObject env (e: FSharpExpr) (ctor: FSharpMemberOrFunctionOrVa
             |> List.collect (fun (_, _, s) -> recordFieldStoreSlots scanned s s (zeroValueForShape s))
         // A class that captures nothing still needs an identity: one non-root slot.
         let zeroSlots, slotRoots =
-            if zeroSlots.IsEmpty then [ intLit 0L ], [ false ] else zeroSlots, slotRoots
+            if needsClassTag ent then
+                let key = typeKey ty
+                let tag =
+                    match env.ClassTags.TryGetValue key with
+                    | true, tag -> tag
+                    | _ ->
+                        let tag = smi (int64 (env.TaggedClasses.Count + 1))
+                        env.TaggedClasses.Add ty
+                        env.ClassTags.Add(key, tag)
+                        tag
+                intLit tag :: zeroSlots, true :: slotRoots
+            elif zeroSlots.IsEmpty then [ intLit 0L ], [ false ]
+            else zeroSlots, slotRoots
         let ctorId = specializationIdent env e ctor typeArgs
         let ps, _ = env.TopFunctions[topKey ctor]
         let objId = freshIdent "obj"
@@ -6272,6 +6322,13 @@ and private shapeOf (env: Env) (e: FSharpExpr) =
         | Application(fn, _, args) -> storedFunctionType (applied + args.Length) (stripWrappers fn)
         | Call(None, v, _, _, []) when env.TopValues.ContainsKey(topKey v) ->
             remainingFunction applied v.FullType
+        | Call(receiver, getter, _, _, _) when isPropertyGetter getter ->
+            let declared = getter.ReturnParameter.Type
+            let result =
+                match receiver with
+                | Some obj -> instantiatedFieldType (instantiate env obj.Type) declared
+                | None -> declared
+            remainingFunction applied result
         // The same synthetic types occur for callbacks.[i] a b. GetArray's
         // element type survives even when the inner Call reports the type of a.
         | Call(None, v, _, [elem], [_; _]) when
@@ -6743,6 +6800,8 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
                             HL.Op(ICmp(W64, Lt), [ HL.Var resultId; intLit 0L ]),
                             lowerOptionNone (),
                             lowerOptionSome elemShape (HL.Var resultId)))
+                | (IntValue _ | EnumValue _), [ cp ] when builtin = "fsharp_ucd_general_category" ->
+                    return generalCategoryExpr cp
                 | (IntValue _ | EnumValue _ | ArrayValue(IntValue(W32, Signed))), [ _ ] ->
                     return call builtin codePoints
                 | shape, _ ->
@@ -6874,6 +6933,38 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
                                     return conformToResultShape (shapeOfIn env e.Type) lowered
                                 | None ->
                                     match objOpt with
+                                    | Some receiverExpr when entity = "System.Collections.Generic.EqualityComparer`1" && name = "Equals" ->
+                                        match stripDebugPoints receiverExpr, args with
+                                        | Call(None, getter, _, _, []), [ a; b ] when getter.CompiledName = "get_Default"
+                                            && (getter.DeclaringEntity |> Option.exists (fun ent -> entityName ent = entity)) ->
+                                            let shape = shapeOf env a
+                                            let left, right = freshOfShape "left" shape, freshOfShape "right" shape
+                                            let! x = lower env a
+                                            let! y = lower env b
+                                            let eq =
+                                                match shape with
+                                                | ArrayValue _ -> rawSame (HL.Var left) (HL.Var right)
+                                                | _ -> tableKeyEq shape (HL.Var left) (HL.Var right)
+                                            return HL.Let([ left ], x, HL.Let([ right ], y, eq))
+                                        | _ -> return unsupported "non-default equality comparer" e
+                                    | Some receiverExpr when mfv.DeclaringEntity |> Option.exists (fun ent -> ent.IsInterface && ent.IsFSharp) ->
+                                        let ty = instantiate env receiverExpr.Type
+                                        let key = typeKey ty
+                                        let realArgs = args |> List.filter (isUnitExpr >> not)
+                                        let slot =
+                                            match env.InterfaceCalls.TryGetValue((topKey mfv, key)) with
+                                            | true, slot -> slot
+                                            | _ ->
+                                                let slot =
+                                                    { Method = mfv; Interface = key
+                                                      ParamTypes = realArgs |> List.map (fun a -> typeKey (instantiate env a.Type))
+                                                      Args = (receiverExpr :: realArgs) |> List.map (fun a -> freshOfShape "arg" (shapeOf env a))
+                                                      Name = freshOfShape ("dispatch_" + name) (shapeOf env e)
+                                                      Targets = ResizeArray(); Visited = 0 }
+                                                env.InterfaceCalls.Add((topKey mfv, key), slot)
+                                                slot
+                                        let! values = Lowering.mapList (lower env) (receiverExpr :: realArgs)
+                                        return HL.PlainClosureCall(HL.Var slot.Name, values)
                                     | Some receiverExpr when name = "get_Value" && (match shapeOf env receiverExpr with LazyValue _ -> true | _ -> false) ->
                                         let! receiver = valueOf env receiverExpr
                                         return (lowerLazyForce receiver).Expr
@@ -9414,9 +9505,9 @@ and private tryLowerTypedInstanceMethodDirect env (receiver: LoweredExpr) (name:
         Some { Expr = call "fsharp_string_substring" [ receiver.Expr; dwTaggedInt start.Expr; dwTaggedInt endIndex ]; Shape = StringValue }
     | "ToCharArray", StringValue, [] -> Some { Expr = lowerStringToArrayValue receiver; Shape = ArrayValue CharValue }
     | ("ToLower" | "ToLowerInvariant"), StringValue, [] ->
-        Some { Expr = StringOps.caseConversion StringOps.FSharpStringToLower receiver.Expr; Shape = StringValue }
+        Some { Expr = invariantStringCase StringOps.FSharpStringToLower receiver.Expr; Shape = StringValue }
     | ("ToUpper" | "ToUpperInvariant"), StringValue, [] ->
-        Some { Expr = StringOps.caseConversion StringOps.FSharpStringToUpper receiver.Expr; Shape = StringValue }
+        Some { Expr = invariantStringCase StringOps.FSharpStringToUpper receiver.Expr; Shape = StringValue }
     | "Trim", StringValue, [] -> Some { Expr = call "fsharp_string_trim" [ receiver.Expr ]; Shape = StringValue }
     | "TrimStart", StringValue, [] -> Some { Expr = call "fsharp_string_trim_start" [ receiver.Expr ]; Shape = StringValue }
     | "TrimEnd", StringValue, [] -> Some { Expr = call "fsharp_string_trim_end" [ receiver.Expr ]; Shape = StringValue }
@@ -9426,6 +9517,24 @@ and private tryLowerTypedInstanceMethodDirect env (receiver: LoweredExpr) (name:
         Some { Expr = call "fsharp_string_ends_with" [ receiver.Expr; charOrString suffix ]; Shape = int32Shape }
     | "Contains", StringValue, [ needle ] ->
         Some { Expr = jsBoolToRaw (call "fsharp_string_contains" [ receiver.Expr; charOrString needle ]); Shape = int32Shape }
+    | "Replace", StringValue, [ search; replacement ] when search.Shape = StringValue ->
+        // Evaluate both arguments before reporting an invalid oldValue. A null
+        // newValue means removal, not a string the runtime can open.
+        let sId, aId, bId = freshIdent "replace_s", freshIdent "replace_old", freshIdent "replace_new"
+        let a, b = HL.Var aId, HL.Var bId
+        let nullArg = "|System.ArgumentNullException|System.ArgumentException|System.SystemException|System.Exception|"
+        let replace =
+            call "fsharp_string_replace" [ HL.Var sId; a; HL.IfRawBool(rawEq b dwJsNullLit, stringLit "", b) ]
+        let body =
+            HL.IfRawBool(
+                rawEq a dwJsNullLit,
+                throwExn nullArg (stringLit "Value cannot be null. (Parameter 'oldValue')"),
+                HL.IfRawBool(
+                    rawEq (fsharpStringLengthValue a) (intLit 0L),
+                    throwExn ArgumentChain (stringLit "The value cannot be an empty string. (Parameter 'oldValue')"),
+                    replace))
+        Some { Expr = HL.Let([ sId ], receiver.Expr, HL.Let([ aId ], search.Expr, HL.Let([ bId ], replacement.Expr, body)))
+               Shape = StringValue }
     | "Replace", StringValue, [ search; replacement ] ->
         Some { Expr = call "fsharp_string_replace" [ receiver.Expr; charOrString search; charOrString replacement ]; Shape = StringValue }
     | "IndexOf", StringValue, [ needle ] ->
@@ -9617,17 +9726,25 @@ and private tryLowerTypedNumericTryParse env (e: FSharpExpr) (name: string) (arg
 // ---------------------------------------------------------------------------
 
 /// Every top-level binding referenced (as a value or as a call target) anywhere under `expr`.
-let private referencedTops (tops: HashSet<TopKey>) (expr: FSharpExpr) =
+let private referencedTops (implementations: Dictionary<string * string, ResizeArray<TopKey>>) (tops: HashSet<TopKey>) (expr: FSharpExpr) =
     let found = HashSet<TopKey>()
     let note (mfv: FSharpMemberOrFunctionOrValue) =
         let key = topKey mfv
         if tops.Contains key then found.Add key |> ignore
+        elif implementations.Count <> 0 && mfv.IsDispatchSlot then
+            match mfv.DeclaringEntity with
+            | Some ent when ent.IsInterface ->
+                match implementations.TryGetValue((entityName ent, mfv.CompiledName)) with
+                | true, keys -> found.UnionWith keys
+                | _ -> ()
+            | _ -> ()
     let noteExpr (e: FSharpExpr) =
         match e with
         | Value v -> note v
         // A write keeps the value too: a `do` (or a function) may be all that assigns it, and the
         // assignment needs its slot even where nothing reachable reads it.
         | ValueSet(v, _) -> note v
+        | NewObject(ctor, _, _) -> note ctor
         | Call(_, mfv, _, _, _) -> note mfv
         | CallWithWitnesses(_, mfv, _, _, _, _) -> note mfv
         | _ -> ()
@@ -9668,6 +9785,9 @@ let private newEntryEnv () : Env =
       TopFunctions = Dictionary<_, _>(HashIdentity.Structural)
       Specializations = Dictionary<_, _>(HashIdentity.Structural)
       Pending = Queue<_>()
+      ClassTags = Dictionary()
+      TaggedClasses = ResizeArray()
+      InterfaceCalls = Dictionary(HashIdentity.Structural)
       TypeInst = []
       Lambdas = Dictionary<_, _>(symbolIdentity)
       LambdaUsedAsValue = HashSet<_>(symbolIdentity)
@@ -9692,6 +9812,55 @@ let checkComposedApplier (depth: int) first second =
     let value = composedApplier split leaf depth int32Shape [{ Expr = intLit 0L; Shape = int32Shape }] |> Lowering.run
     if value.Shape <> int32Shape then failwith "composed applier changed its result type"
     value.Expr
+
+/// Close over just the instantiated classes and called slots. A class that implements
+/// the interface but is never constructed must not bring in unreachable method bodies.
+let private expandInterfaceCalls (env: Env) (methods: Dictionary<string, ResizeArray<FSharpMemberOrFunctionOrValue>>) =
+    for slot in env.InterfaceCalls.Values do
+        while slot.Visited < env.TaggedClasses.Count do
+            let ty = env.TaggedClasses[slot.Visited]
+            slot.Visited <- slot.Visited + 1
+            let implements (m: FSharpMemberOrFunctionOrValue) =
+                m.IsOverrideOrExplicitInterfaceImplementation
+                && (m.ImplementedAbstractSignatures |> Seq.exists (fun s ->
+                    s.Name = slot.Method.CompiledName
+                    && typeKey (instantiatedFieldType ty s.DeclaringType) = slot.Interface))
+            // Take symbols from implementation declarations, not the entity's
+            // signature: only the former include the enclosing generic parameters.
+            let candidates =
+                match methods.TryGetValue(entityName ty.TypeDefinition) with
+                | true, ms -> Seq.filter implements ms
+                | _ -> Seq.empty
+            let before = slot.Targets.Count
+            for m in candidates do
+                let ps, body = env.TopFunctions[topKey m]
+                let flat = List.concat ps
+                let typeArgs = List.ofSeq ty.GenericArguments
+                let inst = List.zip (List.ofSeq m.GenericParameters) typeArgs
+                let parameters =
+                    flat.Tail |> List.filter (fun p -> not (isUnitType p.FullType))
+                    |> List.map (fun p -> typeKey (p.FullType.Instantiate inst))
+                if parameters = slot.ParamTypes then
+                    let target = specializationIdent env body m typeArgs
+                    let mutable remaining = slot.Args
+                    let values =
+                        flat |> List.map (fun p ->
+                            if isUnitType p.FullType then unitLit
+                            else
+                                let arg = remaining.Head
+                                remaining <- remaining.Tail
+                                HL.Var arg)
+                    slot.Targets.Add(smi (int64 slot.Visited), HL.PlainClosureCall(HL.Var target, values))
+            if slot.Targets.Count = before && (ty.AllInterfaces |> Seq.exists (fun t -> typeKey t = slot.Interface)) then
+                failwithf "typed-lower: unable to resolve '%s' on '%s'" slot.Method.FullName (typeKey ty)
+
+let private interfaceDispatch (slot: InterfaceCall) =
+    let tag = compactRecordFieldGet UnknownValue false (HL.Var slot.Args.Head) 0L
+    let invalid = throwExn NotSupportedChain (stringLit "Invalid interface receiver")
+    let body =
+        (List.ofSeq slot.Targets, invalid)
+        ||> List.foldBack (fun (key, invoke) next -> HL.IfRawBool(rawEq tag (intLit key), invoke, next))
+    slot.Name, HL.Params.plain slot.Args, None, body
 
 let private buildEntryMainCore (persistentModule: bool) (entryName: string) (args: HL.Expr list) : HL.Expr =
     let results = TypedFrontend.parseAndCheckFSharpMany (getSourcePaths ())
@@ -9784,6 +9953,24 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     // instantiations: which top-level VALUES are live, and where each binding has to be bound.
     let topSymbols = HashSet<TopKey>()
     for (mfv, _, _) in tops do topSymbols.Add(topKey mfv) |> ignore
+
+    // Interface calls name an abstract symbol, not their concrete implementations.
+    // Account for the latter's module globals and heap-entry roots as well.
+    let implementations = Dictionary<string * string, ResizeArray<TopKey>>()
+    let methods = Dictionary<string, ResizeArray<FSharpMemberOrFunctionOrValue>>()
+    for (mfv, _, _) in functionBindings do
+        if mfv.IsOverrideOrExplicitInterfaceImplementation then
+            let owner = entityName mfv.DeclaringEntity.Value
+            match methods.TryGetValue owner with
+            | true, ms -> ms.Add mfv
+            | _ -> methods.Add(owner, ResizeArray([ mfv ]))
+            for s in mfv.ImplementedAbstractSignatures do
+                if sourceInterface s.DeclaringType then
+                    let key = entityName s.DeclaringType.TypeDefinition, s.Name
+                    match implementations.TryGetValue key with
+                    | true, keys -> keys.Add(topKey mfv)
+                    | _ -> implementations.Add(key, ResizeArray([ topKey mfv ]))
+    let referencedTops = referencedTops implementations
 
     let deps = Dictionary<TopKey, HashSet<TopKey>>()
     for (mfv, _, body) in tops do
@@ -10225,6 +10412,10 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         env.This <- None
         env.KnownTypes.Clear()
         loweredFns.Add(spec, (returning (shapeOfIn env spec.Body.Type) spec.Ident, HL.Params.plain paramIds, None, body))
+        if env.Pending.Count = 0 then
+            env.TypeInst <- []
+            expandInterfaceCalls env methods
+    for slot in env.InterfaceCalls.Values do structural.Defs.Add(interfaceDispatch slot)
     env.TypeInst <- []
 
     if gaps.Count > 0 then
@@ -10252,6 +10443,9 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         | Some fnId ->
             let tableSlot = slotCount
             slotCount <- slotCount + 1
+            // This compiler-generated module value has no source symbol for
+            // heap-entry reachability. A copied graph can contain identity keys.
+            lastRoots <- lastRoots |> List.map (fun root -> { root with Slots = root.Slots @ [ tableSlot ] })
             let objId, cellId = freshOfShape "physical_hash_obj" UnknownValue, freshIdent "physical_hash_cell"
             let lookup = HL.Let([ cellId ], moduleSlotGet env tableSlot, physicalHashBody (HL.Var cellId) objId)
             structural.Defs.Add(fnId, HL.Params.plain [ objId ], None, lookup)

@@ -10,6 +10,7 @@ module Js.FSharpBackend.NativeRuntime
 
 open Js.QuoteLang.QuoteLang
 open Js.Runtime
+module Float = Js.QuoteLang.Float
 
 type private NativeRuntimeMarker = class end
 
@@ -28,11 +29,169 @@ let arrayPack : NativeBuiltins.Pack =
         @>
         NativeBuiltins.define batch "fsharp_byte_array_alloc" <@ fun (len: Val) ->
             heap_bytes_alloc (int64 (decodeSmi len)) 1L
+        @>
+        let countOffset = int64 NativeHostLayout.NativeHost.GcCount
+        NativeBuiltins.defineNoGc batch "fsharp_gc_count" <@ fun (_: int64) ->
+            // A spawn copy also relocates references, even when both heaps have
+            // completed the same number of collections.
+            let ctx = contextBase ()
+            ctx + load64i (ctx + countOffset)
+        @>
+        NativeBuiltins.define batch "fsharp_float_box_raw" <@ fun (bits: int64) ->
+            Num.create bits
+        @>
+        NativeBuiltins.defineNoGc batch "fsharp_float_from_value_raw" <@ fun (value: Val) ->
+            if int32 value &&& 7 = 1 then Float.fromInt (int64 (decodeSmi value))
+            elif int32 value &&& 7 = 0 && int32 value <> 0 then Num.bits (toAbsolute value)
+            else 0x7FF8000000000000L
+        @>
+
+        NativeBuiltins.define batch "fsharp_float_arith" <@ fun (op: int64) (a: Val) (b: Val) ->
+            let x = if int32 a &&& 7 = 1 then Float.fromInt (int64 (decodeSmi a)) else Num.bits (toAbsolute a)
+            let y = if int32 b &&& 7 = 1 then Float.fromInt (int64 (decodeSmi b)) else Num.bits (toAbsolute b)
+            let bits =
+                if op = 0L then Float.add x y
+                elif op = 1L then Float.sub x y
+                elif op = 2L then Float.mul x y
+                elif op = 3L then Float.div x y
+                else
+                    // Truncating remainder. Scale |y| by powers of two then subtract
+                    // downwards; no overflowing/rounded integral quotient. Positive
+                    // IEEE bit patterns order like the finite numbers they encode.
+                    let mutable r = x &&& 0x7FFFFFFFFFFFFFFFL
+                    let divisor = y &&& 0x7FFFFFFFFFFFFFFFL
+                    if divisor = 0L || divisor > 0x7FF0000000000000L || r >= 0x7FF0000000000000L then
+                        0x7FF8000000000000L
+                    else
+                        let mutable step = divisor
+                        while Float.add step step <= r do
+                            step <- Float.add step step
+                        while step >= divisor && r >= divisor do
+                            if r >= step then r <- Float.sub r step
+                            step <- Float.mul step 0x3FE0000000000000L
+                        r ||| (x &&& 0x8000000000000000L)
+            Num.create bits
+        @>
+
+        // LowerToLowIR allocates ResizeArray as a small inline array. Its companion
+        // word is initially a Smi capacity (LowCodeGen's inline append). On growth
+        // replace it with a traced slots block [Smi length; elements...] and empty
+        // the inline payload. The original object remains the handle for all aliases.
+        let data = Js.QuoteLang.TypedPtr.Offsets.ArrayData
+        let payload = Js.QuoteLang.TypedPtr.Offsets.BlockData
+        let maxLength = 0x0FFFFFFFL
+        let invalidSize = NativeBuiltins.InvalidBlockSizeReason
+        NativeBuiltins.defineNoGc batch "fsharp_resize_array_len_smi" <@ fun (arr: Val) ->
+            let a = toAbsolute arr
+            let c = load32i (a + 4L)
+            if int32 c &&& 7 = 1 then mkSmi (int32 (load16i (a + 2L)))
+            else load32i (toAbsolute c + payload)
+        @>
+        NativeBuiltins.defineNoGc batch "fsharp_resize_array_get_index" <@ fun (arr: Val) (i: int64) ->
+            let a = toAbsolute arr
+            let c = load32i (a + 4L)
+            let small = int32 c &&& 7 = 1
+            let len = if small then load16i (a + 2L) else int64 (decodeSmi (load32i (toAbsolute c + payload)))
+            if i < 0L || i >= len then
+                heapExhausted invalidSize i |> ignore
+                Val 0
+            else
+                let start = if small then a + data else toAbsolute c + payload + 4L
+                load32i (start + i * 4L)
+        @>
+        NativeBuiltins.defineNoGc batch "fsharp_resize_array_set" <@ fun (arr: Val) (index: Val) (value: Val) ->
+            let a = toAbsolute arr
+            let c = load32i (a + 4L)
+            let small = int32 c &&& 7 = 1
+            let len = if small then load16i (a + 2L) else int64 (decodeSmi (load32i (toAbsolute c + payload)))
+            let i = int64 (decodeSmi index)
+            if i < 0L || i >= len then heapExhausted invalidSize i |> ignore
+            else
+                let start = if small then a + data else toAbsolute c + payload + 4L
+                store32i (start + i * 4L) (int32 value) |> ignore
+            value
+        @>
+        NativeBuiltins.define batch "method_arr_push" <@ fun (arr: Val) (value: Val) ->
+            let a = toAbsolute arr
+            let c = load32i (a + 4L)
+            let small = int32 c &&& 7 = 1
+            let len = if small then load16i (a + 2L) else int64 (decodeSmi (load32i (toAbsolute c + payload)))
+            let cap = if small then int64 (decodeSmi c) else int64 (load32int (toAbsolute c + 4L)) - 1L
+            let next = mkSmi (int32 (len + 1L))
+            if len < cap then
+                if small then
+                    store32i (a + data + len * 4L) (int32 value) |> ignore
+                    store16i (a + 2L) (len + 1L) |> ignore
+                else
+                    let block = toAbsolute c + payload
+                    store32i (block + 4L + len * 4L) (int32 value) |> ignore
+                    store32i block (int32 next) |> ignore
+            elif len >= maxLength then heapExhausted invalidSize len |> ignore
+            else
+                let capacity = if cap > maxLength / 2L then maxLength else cap * 2L
+                let fresh = heap_slots_alloc (capacity + 1L)
+                // The allocation can move both the handle and its old backing block.
+                let handle = toAbsolute arr
+                let src = if small then handle + data else toAbsolute (load32i (handle + 4L)) + payload + 4L
+                let dest = toAbsolute fresh + payload
+                let mutable i = 0L
+                while i < len do
+                    store32i (dest + 4L + i * 4L) (load32int (src + i * 4L)) |> ignore
+                    i <- i + 1L
+                store32i (dest + 4L + len * 4L) (int32 value) |> ignore
+                store32i dest (int32 next) |> ignore
+                store32i (handle + 4L) (int32 fresh) |> ignore
+                store16i (handle + 2L) 0L |> ignore
+            next
+        @>
+        NativeBuiltins.defineNoGc batch "fsharp_resize_array_splice" <@ fun (arr: Val) (index: Val) (count: Val) ->
+            let a = toAbsolute arr
+            let c = load32i (a + 4L)
+            let small = int32 c &&& 7 = 1
+            let len = if small then load16i (a + 2L) else int64 (decodeSmi (load32i (toAbsolute c + payload)))
+            let first = int64 (decodeSmi index)
+            let n = int64 (decodeSmi count)
+            if first < 0L || n < 0L || first + n > len then heapExhausted invalidSize first |> ignore
+            elif n > 0L then
+                let start = if small then a + data else toAbsolute c + payload + 4L
+                let mutable i = first
+                while i < len - n do
+                    store32i (start + i * 4L) (load32int (start + (i + n) * 4L)) |> ignore
+                    i <- i + 1L
+                while i < len do
+                    store32i (start + i * 4L) 0 |> ignore
+                    i <- i + 1L
+                if small then store16i (a + 2L) (len - n) |> ignore
+                else store32i (start - 4L) (int32 (mkSmi (int32 (len - n)))) |> ignore
+            0L
+        @>
+        NativeBuiltins.defineNoGc batch "fsharp_array_backed_pop" <@ fun (arr: Val) ->
+            let a = toAbsolute arr
+            let c = load32i (a + 4L)
+            let small = int32 c &&& 7 = 1
+            let len = if small then load16i (a + 2L) else int64 (decodeSmi (load32i (toAbsolute c + payload)))
+            if len = 0L then
+                heapExhausted invalidSize len |> ignore
+                Val 0
+            else
+                let start = if small then a + data else toAbsolute c + payload + 4L
+                let slot = start + (len - 1L) * 4L
+                let result = load32i slot
+                store32i slot 0 |> ignore
+                if small then store16i (a + 2L) (len - 1L) |> ignore
+                else store32i (start - 4L) (int32 (mkSmi (int32 (len - 1L)))) |> ignore
+                result
         @> }
 
 /// Marker of the group builtin below, for calls from other quotations.
 [<QuoteBuiltin>]
 let fsharp_utf8_decode_at (src: int64) (i: int64) (e: int64) : int64 = 0L
+
+[<QuoteBuiltin>]
+let fsharp_string_builder_length (parts: Val) : int64 = 0L
+
+[<QuoteBuiltin>]
+let fsharp_native_unicode_lookup (table: Val) (code: int64) : int64 = 0L
 
 /// Strings and raw memory (UTF-8), for code that hands text to devices, files or other heaps: a
 /// heap string is UTF-16 (TypedPtr.StringObject), so text leaves and enters the heap through these.
@@ -48,6 +207,46 @@ let stringPack : NativeBuiltins.Pack =
       Define = fun batch ->
         Js.QuoteLang.Compile.registerBuiltinAssembly typeof<NativeRuntimeMarker>.Assembly
         let stringData = Js.QuoteLang.TypedPtr.Offsets.StringData
+        NativeBuiltins.define batch "str_fromCharCode" <@ fun (code: Val) ->
+            Str.char (int64 (decodeSmi code))
+        @>
+        NativeBuiltins.defineNoGc batch "fsharp_native_unicode_lookup" <@ fun (table: Val) (code: int64) ->
+            let baseAddr = toAbsolute table
+            let mutable low = 0L
+            let mutable high = Str.length baseAddr >>> 2
+            while low + 1L < high do
+                let mid = (low + high) >>> 1
+                if int64 (load32int (baseAddr + stringData + mid * 8L)) <= code then low <- mid
+                else high <- mid
+            int64 (load32int (baseAddr + stringData + low * 8L + 4L))
+        @>
+        // Simple invariant casing is length preserving. Handle surrogate pairs
+        // as one scalar and leave lone surrogates unchanged.
+        NativeBuiltins.define batch "fsharp_native_string_case" <@ fun (text: Val) (table: Val) ->
+            let len = Str.length (toAbsolute text)
+            let mutable i = 0L
+            let mutable result = text
+            let mutable changed = 0L
+            while i < len do
+                let mutable code = Str.get (toAbsolute text) i
+                if code >= 0xD800L && code <= 0xDBFFL && i + 1L < len then
+                    let next = Str.get (toAbsolute text) (i + 1L)
+                    if next >= 0xDC00L && next <= 0xDFFFL then
+                        code <- 0x10000L + ((code - 0xD800L) <<< 10) + next - 0xDC00L
+                let mapped = code + fsharp_native_unicode_lookup table code - 0x110000L
+                if changed = 0L && code <> mapped then
+                    let out = Str.create len
+                    Str.copy out 0L (toAbsolute text) 0L i
+                    result <- Str.finish out
+                    changed <- 1L
+                if changed <> 0L then
+                    if mapped < 0x10000L then Str.set (toAbsolute result) i mapped
+                    else
+                        Str.set (toAbsolute result) i (0xD800L + ((mapped - 0x10000L) >>> 10))
+                        Str.set (toAbsolute result) (i + 1L) (0xDC00L + (mapped &&& 0x3FFL))
+                i <- i + (if code < 0x10000L then 1L else 2L)
+            result
+        @>
         NativeBuiltins.defineGroupNoGc batch <@
             let fsharp_string_utf8_encode (str: Val) (dst: int64) (cap: int64) =
                 if int32 str = 0 then 0L
@@ -201,6 +400,117 @@ let stringPack : NativeBuiltins.Pack =
         @>
         let maxConcatLength = Js.QuoteLang.TypedPtr.PrebuiltRangeError.MaxStringLength
         let invalidConcat = NativeBuiltins.InvalidBlockSizeReason
+        // Count non-overlapping ordinal matches, then copy the result in one
+        // allocation. Reload source references after the allocation can move them.
+        NativeBuiltins.define batch "fsharp_string_replace" <@ fun (text: Val) (search: Val) (replacement: Val) ->
+            let len = Str.length (toAbsolute text)
+            let size = Str.length (toAbsolute search)
+            let repl = Str.length (toAbsolute replacement)
+            let mutable matches = 0L
+            let mutable i = 0L
+            while i + size <= len do
+                let mutable k = 0L
+                while k < size && Str.get (toAbsolute text) (i + k) = Str.get (toAbsolute search) k do
+                    k <- k + 1L
+                if k = size then
+                    matches <- matches + 1L
+                    i <- i + size
+                else i <- i + 1L
+            let count = len + matches * (repl - size)
+            if matches = 0L then text
+            elif count > maxConcatLength then
+                heapExhausted invalidConcat count |> ignore
+                Val 0
+            else
+                let result = Str.create count
+                let src = toAbsolute text
+                let needle = toAbsolute search
+                let mutable pos = 0L
+                let mutable j = 0L
+                while j < len do
+                    let mutable k = 0L
+                    if j + size <= len then
+                        while k < size && Str.get src (j + k) = Str.get needle k do
+                            k <- k + 1L
+                    if k = size then
+                        if repl <> 0L then Str.copy result pos (toAbsolute replacement) 0L repl
+                        pos <- pos + repl
+                        j <- j + size
+                    else
+                        Str.set result pos (Str.get src j)
+                        pos <- pos + 1L
+                        j <- j + 1L
+                Str.finish result
+        @>
+        // StringBuilder and String.concat accumulate tagged UTF-16 units and
+        // string chunks in a ResizeArray. Length and indexing never flatten it.
+        let data = Js.QuoteLang.TypedPtr.Offsets.ArrayData
+        let payload = Js.QuoteLang.TypedPtr.Offsets.BlockData
+        NativeBuiltins.defineNoGc batch "fsharp_string_builder_length" <@ fun (parts: Val) ->
+            let a = toAbsolute parts
+            let c = load32i (a + 4L)
+            let small = int32 c &&& 7 = 1
+            let count = if small then load16i (a + 2L) else int64 (decodeSmi (load32i (toAbsolute c + payload)))
+            let start = if small then a + data else toAbsolute c + payload + 4L
+            let mutable len = 0L
+            let mutable i = 0L
+            while i < count do
+                let part = load32i (start + i * 4L)
+                if int32 part &&& 7 = 1 then len <- len + 1L
+                elif int32 part <> 0 then len <- len + Str.length (toAbsolute part)
+                i <- i + 1L
+            len
+        @>
+        NativeBuiltins.defineNoGc batch "fsharp_string_builder_char_at" <@ fun (parts: Val) (index: int64) ->
+            let a = toAbsolute parts
+            let c = load32i (a + 4L)
+            let small = int32 c &&& 7 = 1
+            let count = if small then load16i (a + 2L) else int64 (decodeSmi (load32i (toAbsolute c + payload)))
+            let start = if small then a + data else toAbsolute c + payload + 4L
+            let mutable result = 0L
+            let mutable offset = index
+            let mutable i = 0L
+            while i < count && offset >= 0L do
+                let part = load32i (start + i * 4L)
+                if int32 part &&& 7 = 1 then
+                    if offset = 0L then result <- int64 (decodeSmi part)
+                    offset <- offset - 1L
+                elif int32 part <> 0 then
+                    let chunk = toAbsolute part
+                    let len = Str.length chunk
+                    if offset < len then result <- Str.get chunk offset
+                    offset <- offset - len
+                i <- i + 1L
+            result
+        @>
+        NativeBuiltins.define batch "fsharp_string_builder_to_string" <@ fun (parts: Val) ->
+            let len = fsharp_string_builder_length parts
+            if len > maxConcatLength then
+                heapExhausted invalidConcat len |> ignore
+                Val 0
+            else
+                let result = Str.create len
+                // Open only after Str.create, which may move the builder and parts.
+                let a = toAbsolute parts
+                let c = load32i (a + 4L)
+                let small = int32 c &&& 7 = 1
+                let count = if small then load16i (a + 2L) else int64 (decodeSmi (load32i (toAbsolute c + payload)))
+                let start = if small then a + data else toAbsolute c + payload + 4L
+                let mutable pos = 0L
+                let mutable i = 0L
+                while i < count do
+                    let part = load32i (start + i * 4L)
+                    if int32 part &&& 7 = 1 then
+                        Str.set result pos (int64 (decodeSmi part))
+                        pos <- pos + 1L
+                    elif int32 part <> 0 then
+                        let chunk = toAbsolute part
+                        let size = Str.length chunk
+                        Str.copy result pos chunk 0L size
+                        pos <- pos + size
+                    i <- i + 1L
+                Str.finish result
+        @>
         NativeBuiltins.define batch "str_concat" <@ fun (a: Val) (b: Val) ->
             let lenA = if int32 a = 0 then 0L else (int64 (load32int (toAbsolute a)) &&& 0xFFFFFFFFL) >>> 8
             let lenB = if int32 b = 0 then 0L else (int64 (load32int (toAbsolute b)) &&& 0xFFFFFFFFL) >>> 8

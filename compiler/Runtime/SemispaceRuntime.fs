@@ -51,11 +51,12 @@ type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool, ?literals: byt
     let poison = defaultArg poisonOldSpace false
     let literalBytes = defaultArg literals [||]
     let literalAreaBytes = if literalBytes.Length = 0 then 0 else (8 + literalBytes.Length + 4095) &&& ~~~4095
-    let totalBytes = Context.size + literalAreaBytes + spaceSize * 2
+    // The native builtins read the collection epoch from the native host prefix.
+    let totalBytes = NativeHostLayout.NativeHost.Size + Context.size + literalAreaBytes + spaceSize * 2
     let rawMem = NativeMemory.AlignedAlloc(unativeint totalBytes, 4096un)
     let mutable disposed = false
 
-    let ctxAddr = int64 (NativePtr.toNativeInt (NativePtr.ofVoidPtr<byte> rawMem))
+    let ctxAddr = int64 (NativePtr.toNativeInt (NativePtr.ofVoidPtr<byte> rawMem)) + int64 NativeHostLayout.NativeHost.Size
     let heapBase = ctxAddr + int64 Context.size
     let space0 = heapBase + int64 literalAreaBytes
     let space1 = space0 + int64 spaceSize
@@ -217,6 +218,7 @@ type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool, ?literals: byt
             node <- prev
 
         // 4. Cheney breadth-first scan loop over copied objects in to-space.
+        let mutable weak = 0u
         while scan < free do
             let hdr = readU32 scan
             let size = objectSizeAt scan hdr
@@ -247,6 +249,11 @@ type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool, ?literals: byt
             elif tag = HeapTag.FSharpAggregate then
                 let fieldCount = (int (hdr >>> 16)) - 1
                 let mask = readU32 (scan + 4L)
+                if (hdr >>> 8) &&& 0xFFu = uint32 Js.QuoteLang.TypedPtr.Offsets.WeakRecordMagic then
+                    // The first field (key) and last field (collector link) are
+                    // excluded from the strong mask by heapRecordLayout.
+                    writeU32 (scan + 4L * int64 (hdr >>> 16)) weak
+                    weak <- uint32 (scan - heapBase)
                 for i = 0 to fieldCount - 1 do
                     if mask = 0xFFFFFFFFu || ((mask >>> i) &&& 1u) <> 0u then
                         rewriteSlot32 (scan + 8L + int64 (i * 4))
@@ -255,6 +262,18 @@ type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool, ?literals: byt
                 for i = 0 to cap - 1 do
                     rewriteSlot32 (scan + 8L + int64 (i * 4))
             scan <- scan + int64 size
+
+        // Update the identity table after all strong paths have been traced.
+        while weak <> 0u do
+            let entry = heapBase + int64 weak
+            let link = entry + 4L * int64 (readU32 entry >>> 16)
+            weak <- readU32 link
+            writeU32 link 0u
+            let key = readU32 (entry + 8L)
+            let a = heapBase + int64 key
+            if key <> 0u && key &&& 7u = 0u && a >= fromBase && a < fromEnd then
+                let forwarded = int64 (readU32 a &&& 0xFFu) = HeapTag.Forwarded
+                writeU32 (entry + 8L) (if forwarded then readU32 (a + 4L) else 0u)
 
         if poison then
             let span = Span<byte>(nativeint fromBase |> NativeInterop.NativePtr.ofNativeInt<byte> |> NativeInterop.NativePtr.toVoidPtr, int sSize)
@@ -265,6 +284,7 @@ type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool, ?literals: byt
         writeCtx Context.AllocPtr free
         writeCtx Context.AllocEnd toEnd
         collectionCount <- collectionCount + 1
+        writeCtx NativeHostLayout.NativeHost.GcCount (int64 collectionCount)
         liveBytesAfterLastGc <- free - toStart
         0L
 

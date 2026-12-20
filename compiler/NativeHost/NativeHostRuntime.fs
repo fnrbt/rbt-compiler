@@ -103,6 +103,7 @@ let pack : NB.Pack =
         let tagSymbol = HeapTag.Symbol
         let tagForwarded = HeapTag.Forwarded
         let tagAggregate = HeapTag.FSharpAggregate
+        let weakHeader = tagAggregate ||| (Js.QuoteLang.TypedPtr.Offsets.WeakRecordMagic <<< 8)
         let tagSlots = HeapTag.SlotsBlock
         let tagBytes = HeapTag.BytesBlock
         let numberSize = int64 Js.IR.JitConvention.HeapNumber.size
@@ -285,6 +286,45 @@ let pack : NB.Pack =
                         i <- i + 1L
                 rt_gc_size a
 
+            // The identity table's weak records use the last field as a collector
+            // link. Defer their keys until the Cheney walk has found all strong
+            // paths. A graph copy consults the side table, not forwarding headers.
+            let rt_gc_scan_graph (start: int64) (dst: int64) =
+                let ctx = contextBase ()
+                let hb = ctx + contextSize
+                let target = if dst = 0L then hb else dst + contextSize
+                let mutable weak = 0L
+                let mutable scan = start
+                while scan < load64i (ctx + gcFree) do
+                    if load16i scan = weakHeader then
+                        store32i (scan + 4L * load16i (scan + 2L)) (int32 weak) |> ignore
+                        weak <- scan - target
+                    scan <- scan + rt_gc_scan scan
+                let first = load64i (ctx + fromOff)
+                let limit = first + load64i (ctx + sizeOff)
+                while weak <> 0L do
+                    let entry = target + weak
+                    let link = entry + 4L * load16i (entry + 2L)
+                    weak <- int64 (load32int link) &&& 0xFFFFFFFFL
+                    store32i link 0 |> ignore
+                    let key = int64 (load32int (entry + 8L)) &&& 0xFFFFFFFFL
+                    let a = hb + key
+                    if key <> 0L && (key &&& 7L) = 0L && a >= first && a < limit then
+                        let mutable next = 0
+                        if dst = 0L then
+                            if load8i a = tagForwarded then next <- load32int (a + 4L)
+                        else
+                            let table = load64i (dst + toOff)
+                            let mask = load64i (ctx + copyCap) - 1L
+                            let mutable h = ((key >>> 3) * 0x9E3779B1L) &&& mask
+                            let mutable candidate = int64 (load32int (table + h * 8L)) &&& 0xFFFFFFFFL
+                            while candidate <> 0L && candidate <> key do
+                                h <- (h + 1L) &&& mask
+                                candidate <- int64 (load32int (table + h * 8L)) &&& 0xFFFFFFFFL
+                            if candidate = key then next <- load32int (table + h * 8L + 4L)
+                        store32i (entry + 8L) next |> ignore
+                0L
+
             let rt_gc_collect (framePtr: int64) (stackPtr: int64) : int64 =
                 let ctx = contextBase ()
                 if load64i (ctx + gcActive) = 0L then
@@ -336,9 +376,7 @@ let pack : NB.Pack =
                         rt_gc_slot64 (roots + ri * 8L) |> ignore
                         ri <- ri + 1L
                     // Cheney scan.
-                    let mutable scan = toStart
-                    while scan < load64i (ctx + gcFree) do
-                        scan <- scan + rt_gc_scan scan
+                    rt_gc_scan_graph toStart 0L |> ignore
                     // Cleaners: forward the survivors, fire the dead.
                     let table = load64i (ctx + cleanerBase)
                     let n = load64i (ctx + cleanerCount)
@@ -410,9 +448,7 @@ let pack : NB.Pack =
                     store64i (ctx + gcFree) start |> ignore
                     let newModule = if modRef = 0L then 0L else rt_gc_forward modRef
                     let newRoot = rt_gc_forward root
-                    let mutable scan = start
-                    while scan < load64i (ctx + gcFree) do
-                        scan <- scan + rt_gc_scan scan
+                    rt_gc_scan_graph start dst |> ignore
                     if load64i (ctx + oomReason) = 0L then
                         store64i (dst + allocPtrOff) (load64i (ctx + gcFree)) |> ignore
                         store64i (dst + embedderModuleOff) newModule |> ignore

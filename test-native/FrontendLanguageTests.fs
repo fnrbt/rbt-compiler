@@ -39,6 +39,118 @@ let private cases : (string * string list * string list * int64 * int64) list =
         "#endif"
         "let main (x: int) : int = width" ],
       0L, 4L
+      "interface dispatch through mixed generic objects preserves identity, fields and globals",
+      [],
+      [ "type ICounter ="
+        "    abstract Add: int -> unit"
+        "    abstract Read: unit -> int"
+        "let mutable calls = 0"
+        "type Counter<'T>(v: 'T, f: 'T -> int) ="
+        "    let mutable offset = 0"
+        "    interface ICounter with"
+        "        member _.Add n = calls <- calls + 1; offset <- offset + n"
+        "        member _.Read() = f v + offset"
+        "let main (x: int) ="
+        "    let a = Counter(x, fun v -> v)"
+        "    let b = Counter(\"abc\", fun v -> v.Length)"
+        "    let counters = [| a :> ICounter; b :> ICounter |]"
+        "    for c in counters do c.Add 2"
+        "    calls * 100 + (a :> ICounter).Read() * 10 + counters.[1].Read()" ],
+      4L, 265L
+      "default equality comparer: scalar, NaN, record and reference array",
+      [],
+      [ "open System.Collections.Generic"
+        "type Pair = { A: int; B: int }"
+        "let same (a: 'T) b = EqualityComparer<'T>.Default.Equals(a, b)"
+        "let main (x: int) ="
+        "    let a = { A = x; B = 42 }"
+        "    if same a { A = x; B = 42 } && same nan nan && not (same x 0)"
+        "       && not (same [| x |] [| x |]) then 1 else 0" ],
+      1L, 1L
+      "unit callback property is invoked and reads constructor globals",
+      [],
+      [ "let seed = ref 7"
+        "type Node() ="
+        "    let initial = seed.Value"
+        "    member val Run: unit -> unit = ignore with get, set"
+        "    member _.Initial = initial"
+        "let main (x: int) ="
+        "    let node = Node()"
+        "    let answer = ref 1"
+        "    node.Run <- fun () -> answer.Value <- node.Initial + x"
+        "    node.Run ()"
+        "    answer.Value" ],
+      5L, 12L
+      "resize array grows, shifts and clears without losing aliases or boxed values",
+      [],
+      [ "let main (x: int) ="
+        "    let a = ResizeArray<float>()"
+        "    let b = a"
+        "    for i = 0 to x do a.Add(float i + 0.25)"
+        "    b.RemoveRange(2, 5)"
+        "    b.[0] <- b.[2]"
+        "    let answer = b.Count + int (a.[0] * 4.0)"
+        "    a.Clear()"
+        "    b.Add(0.5)"
+        "    answer + a.Count" ],
+      30L, 56L
+      "floating remainder keeps the dividend sign and handles a very large quotient",
+      [],
+      [ "let main (x: int) ="
+        "    let d = float x"
+        "    let a = -7.25 % d"
+        "    let b = 1.2676506002282294e30 % d"
+        "    if a = -1.25 && b = 1.0 then 42 else 0" ],
+      3L, 42L
+      "class keys in a hash set survive collection and removed keys do not pin objects",
+      [],
+      [ "type Node(value: int) = member _.Value = value"
+        "let main (x: int) ="
+        "    let nodes = System.Collections.Generic.HashSet<Node>()"
+        "    let keep = Node(x)"
+        "    nodes.Add keep |> ignore"
+        "    let mutable found = 0"
+        "    for i = 0 to 14999 do"
+        "        let other = Node(i)"
+        "        if nodes.Add other && nodes.Remove other && nodes.Contains keep then found <- found + 1"
+        "    found + nodes.Count" ],
+      3L, 15001L
+      "struct record update retains unmodified fields and leaves source unchanged",
+      [],
+      [ "[<Struct>]"
+        "type Point = { X: float; Y: float }"
+        "let main (x: int) ="
+        "    let p = { X = float x; Y = 2.5 }"
+        "    let q = { p with X = p.X + 10.0 }"
+        "    int (q.X + q.Y + p.X + p.Y)" ],
+      3L, 21L
+      "StringBuilder indexes and joins mixed chunks after growing",
+      [],
+      [ "let main (x: int) ="
+        "    let sb = System.Text.StringBuilder()"
+        "    sb.Append(\"Åb\").Append('c').Append(\"def\").Append('g').Append(\"hi\") |> ignore"
+        "    if sb.Length = 9 && sb.[4] = 'e' && sb.[6] = 'g' && sb.ToString() = \"Åbcdefghi\" then x else 0" ],
+      11L, 11L
+      "Unicode category, invariant case and non-overlapping replacement",
+      [],
+      [ "let main (x: int) ="
+        "    let s = \"abé𐐨aaaa\".Replace(\"aa\", \"ø\").Replace('b', 'Z')"
+        "    let u = s.ToUpperInvariant()"
+        "    if System.Char.IsWhiteSpace '\\u2003' && System.Char.IsDigit '٣'"
+        "       && System.Char.ToUpperInvariant 'ø' = 'Ø' && u = \"AZÉ𐐀ØØ\""
+        "       && u.ToLowerInvariant() = \"azé𐐨øø\" then x else 0" ],
+      42L, 42L
+      "Replace removes with null and rejects empty or null searches",
+      [],
+      [ "let main (x: int) ="
+        "    let removed = \"abcabc\".Replace(\"ab\", null)"
+        "    let fails (s: string) ="
+        "        try \"test\".Replace(s, \"x\").Length"
+        "        with"
+        "        | :? System.ArgumentNullException -> 2"
+        "        | :? System.ArgumentException -> 3"
+        "    if removed = \"cc\" then fails null * 10 + fails \"\" else x" ],
+      42L, 23L
       "function array: saturated and staged calls preserve physical arity",
       [],
       [ "let invoke (fs: (int64 -> int -> int)[]) i = fs.[i] 5L 3"
