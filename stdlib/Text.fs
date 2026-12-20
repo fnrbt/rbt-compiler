@@ -1,6 +1,20 @@
 /// Portable ordinal operations on strings and indexed text (including ropes).
 module Rbt.Stdlib.Text
 
+/// Unicode White_Space, all of whose members fit in a single UTF-16 unit.
+let isWhiteSpace (c: char) =
+    let n = int c
+    n = 0x20 || (n >= 9 && n <= 13) || n = 0x85 || n = 0xA0 ||
+    n = 0x1680 || (n >= 0x2000 && n <= 0x200A) || n = 0x2028 ||
+    n = 0x2029 || n = 0x202F || n = 0x205F || n = 0x3000
+
+let isNullOrWhiteSpace (text: string) =
+    if isNull text then true
+    else
+        let mutable i = 0
+        while i < text.Length && isWhiteSpace text.[i] do i <- i + 1
+        i = text.Length
+
 /// Non-negative Int32, with ASCII digits only. No signs or whitespace.
 let tryDecimal (text: string) =
     let mutable value = 0

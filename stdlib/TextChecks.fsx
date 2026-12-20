@@ -6,6 +6,12 @@ open System
 let check expected actual =
     if expected <> actual then failwithf "expected %A, got %A" expected actual
 
+for code = 0 to 0xFFFF do
+    let c = char code
+    check (Char.IsWhiteSpace c) (Text.isWhiteSpace c)
+for text in [null; ""; " \t\n"; "\u00a0\u2028\u3000"; "\u200b"; "\u2001x "; " \000"] do
+    check (String.IsNullOrWhiteSpace text) (Text.isNullOrWhiteSpace text)
+
 for text in [""; "0"; "0012"; "2147483647"; "2147483648"; "3000000000"; "9000000000000"; "-1"; " 7"; "+2"; "7."; "2\n"] do
     let ok, n = Int32.TryParse(text, Globalization.NumberStyles.None, Globalization.CultureInfo.InvariantCulture)
     check (if ok then Some n else None) (Text.tryDecimal text)
@@ -23,4 +29,4 @@ for source in [""; "aaaaabaaa"; "ababa"; "\nabcABC\na"; "abcababcababcabd"] do
                 check (absolute (slice.IndexOf(value, StringComparison.Ordinal))) (Text.indexOf pattern read first limit)
                 check (absolute (slice.LastIndexOf(value, StringComparison.Ordinal))) (Text.lastIndexOf pattern read first limit)
 
-printfn "PASS: portable indexed search and decimal parsing against .NET"
+printfn "PASS: portable whitespace, indexed search and decimal parsing against .NET"
