@@ -22,6 +22,10 @@ let ToInt64 (value, startIndex) =
     check value startIndex 8
     (int64 (word value (startIndex + 4)) <<< 32) ||| (int64 (word value startIndex) &&& 0xFFFFFFFFL)
 
+let ToUInt32 (value, startIndex) = uint32 (ToInt32(value, startIndex))
+
+let ToUInt64 (value, startIndex) = uint64 (ToInt64(value, startIndex))
+
 let TryWriteBytes (destination: byte[], value: int) =
     if isNull destination || destination.Length < 4 then false
     else

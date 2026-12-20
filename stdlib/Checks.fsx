@@ -21,4 +21,6 @@ for seed in [0; 1; -1; 0x12345678; System.Int32.MinValue; System.Int32.MaxValue]
             for i in [-1; 0; 1; size; System.Int32.MaxValue] do
                 equal (outcome (fun () -> System.BitConverter.ToInt32(data, i))) (outcome (fun () -> B.ToInt32(data, i)))
                 equal (outcome (fun () -> System.BitConverter.ToInt64(data, i))) (outcome (fun () -> B.ToInt64(data, i)))
+                equal (outcome (fun () -> System.BitConverter.ToUInt32(data, i))) (outcome (fun () -> B.ToUInt32(data, i)))
+                equal (outcome (fun () -> System.BitConverter.ToUInt64(data, i))) (outcome (fun () -> B.ToUInt64(data, i)))
 printfn "PASS: BitConverter against .NET"
