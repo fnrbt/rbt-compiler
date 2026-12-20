@@ -20,6 +20,7 @@
 /// x86-64 only.
 module Js.CryptoBackend.Pack
 
+open Rbt.Crypto.CodeGen
 open Js.IR
 open Js.IR.LowCodeGen
 open Js.IR.BuiltinMetadata
