@@ -3763,6 +3763,9 @@ let private b77OsrPrefilterAndDefaultPolicy _depth =
         (not (Tier.isTierLoopWorthProbing 2500 8000 1 callDomLoop))
     expect "b77 call-dominated 2-call loop allowed at b=1"
         (Tier.isTierLoopWorthProbing 2500 1 1 callDomLoop)
+    let padded = { callDomLoop with Body = callDomLoop.Body @ [SReturn(Some(EArray(List.init 24 num)))] }
+    expect "cold return must not dilute the hot loop's call density"
+        (not (Tier.isTierLoopWorthProbing 2500 8000 1 padded))
 
     let arrAllocLoop =
         fn 7702 ["n"] [
@@ -3773,6 +3776,9 @@ let private b77OsrPrefilterAndDefaultPolicy _depth =
         ]
     expect "b77 array-alloc-dominated loop skipped at b=8000"
         (not (Tier.isTierLoopWorthProbing 2500 8000 2 arrAllocLoop))
+    let emptyArrays = fn 7706 ["n"] [SLoop(2, While, None, Some(EVar "n"), None, [SExpr(EArray []); SExpr(EArray [])])]
+    expect "empty arrays still allocate on each iteration"
+        (not (Tier.isTierLoopWorthProbing 2500 8000 2 emptyArrays))
 
     let deleteLoop =
         fn 7703 ["o"] [
@@ -3802,9 +3808,28 @@ let private b77OsrPrefilterAndDefaultPolicy _depth =
     expect "b77 >600-node loop skipped at b=8000"
         (not (Tier.isTierLoopWorthProbing 2500 8000 5 hugeLoop))
 
+    // The optimizer compiles closures in the residual body eagerly, but an
+    // already-created closure arrives as an ordinary frame value.
+    let returning child = { computeLoop with Body = computeLoop.Body @ [SReturn(Some(EFunction child))] }
+    let deferredBody = lazy [SReturn(Some(num 42))]
+    let deferred = fn 7707 [] [SDeferredBody([], deferredBody)]
+    expect "OSR continuation must budget nested code"
+        (not (Tier.isTierLoopWorthProbing 2500 8000 4 (returning hugeLoop)))
+    expect "production OSR must not admit an unbounded deferred closure"
+        (not (Tier.isTierLoopWorthProbing 2500 8000 4 (returning deferred)))
+    expect "forced OSR still supports deferred closures"
+        (Tier.isTierLoopWorthProbing 2500 1 4 (returning deferred))
+    let loop = computeLoop.Body.Head
+    let prefix = fn 7708 ["n"; "i"; "s"] [SFunctionDecl("init", deferred); loop; SReturn(Some(EVar "init"))]
+    expect "deferred closure in the prefix wrongly excluded a numeric loop"
+        (Tier.isTierLoopWorthProbing 2500 8000 4 prefix)
+    let jit = Js.Program.ensureJitInitialized()
+    match Tier.tryCompileTierLoop prefix loop ["n"; "i"; "s"; "init"] with
+    | Error why -> failwith why
+    | Ok _ -> expect "OSR parsed an already-created closure" (not deferredBody.IsValueCreated)
+
     // 2. Verify JS_HOT_TIER=1 with no JS_HOT_CALL/JS_HOT_BACKEDGE defaults to backedge-only (defaultCall = 0)
     //    and does not emit call-site tier probes for loop-free functions.
-    let jit = Js.Program.ensureJitInitialized()
     try
         let js = """
 function addOne(x) { return x + 1; }
@@ -3820,6 +3845,72 @@ s"""
             expect (sprintf "b77 default JS_HOT_TIER=1 should not call-tier loop-free functions, got:\n%s" trace)
                 (not (trace.Contains("[tier-enter] call ", StringComparison.Ordinal)))
             expectNumber "b77 default JS_HOT_TIER=1 result" 1200 r)
+
+        // Only the second edge is taken. It must unwind its own handler before
+        // using the first edge's transfer code, including the captured total.
+        environment [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"; "JS_HOT_CALL","0"; "JS_HOT_BACKEDGE","1"
+                      "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0" ] (fun () ->
+            let warm = Engine.compilePageScript jit """
+function multi(n) {
+  var total = 1;
+  function result() { return total; }
+  for (var i = 0; i < n; ++i) total += 2;
+  try {
+    for (var j = 0; j < 4; ++j) total += j;
+  } finally { total += 5; }
+  return result();
+}
+multi(0)"""
+            expectNumber "shared OSR warmup" 12 (Engine.runWithHeapNamedWithoutCheckpoint "b77-warm" warm)
+            expect "shared OSR compiler timed out" (B4.waitForIdlePageTierCompilerForTesting 5000)
+            B4.drainCompletedPageTiers ()
+            let hot = Engine.compilePageScript jit "multi(0)"
+            expectNumber "shared OSR handler and captured local" 12 (Engine.runWithHeapNamedWithoutCheckpoint "b77-hot" hot)
+            expect "shared OSR transfer not entered"
+                ((captureTierTrace ()).Contains("[tier-enter] backedge ", StringComparison.Ordinal)))
+    finally
+        Js.Program.resetForNavigation()
+
+let private b82NamedCallbackDispatch _depth =
+    let jit = Js.Program.ensureJitInitialized()
+    try
+        environment [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","0"; "JS_GC_VERIFY","1" ] (fun () ->
+            let js = """
+var gets = 0, methods = 0, traps = 0, expected;
+function capture(k) {
+  return function(a, b, c) {
+    if (this !== expected || arguments.length !== 3) throw 1;
+    return this.bias + k + 100*a + 10*b + c;
+  };
+}
+var proto = {
+  get v() { if (this !== expected) throw 2; ++gets; return this.bias; },
+  get m() { ++methods; return capture(this.bias); }
+};
+function combine(x, y) { return x*1000 + y; }
+function read(o, cb) { expected = o; return cb(o.v, o.m(1,2,3)); }
+var clean = Object.create(proto), busy = Object.create(proto);
+clean.bias = 4; busy.bias = 5;
+if (read(clean, combine) !== 4131 || read(clean, combine) !== 4131) throw 3;
+for (var j = 0; j < 80; ++j) busy["extra" + j] = j;
+if (read(busy, combine) !== 5133) throw 4;
+// Same low hash bits as v and m; an occupied home bucket cannot prove absence.
+busy["\u0176"] = 0; busy["\u016d"] = 0;
+Object.defineProperty(busy, "v", {value: 9, configurable: true});
+Object.defineProperty(busy, "m", {value: capture(8), configurable: true});
+if (read(busy, combine) !== 9136 || gets !== 3 || methods !== 3) throw 5;
+delete busy.v; delete busy.m;
+var proxy = new Proxy(combine, { apply: function(f, t, a) {
+  ++traps; return f(a[0], a[1]) + 1;
+} });
+if (read(busy, proxy) !== 5134) throw 6;
+Object.defineProperty(proto, "m", {get: function() { throw 42; }});
+var caught = 0;
+try { read(clean, proxy); } catch (e) { caught = e; }
+caught * 1000 + gets * 100 + methods * 10 + traps"""
+            let entry = Engine.compilePageScript jit js
+            let result = Engine.runWithHeapNamedWithoutCheckpoint "b82-named-callback-dispatch" entry
+            expectNumber "b82 getter effects and callback arguments" 42541 result)
     finally
         Js.Program.resetForNavigation()
 
@@ -4334,6 +4425,7 @@ let cases : (string * (int -> unit)) list =
       "js-b75-error-stack-frames", b75ErrorStackFrames
       "js-b76-collapsed-ops-and-backedge-disarm", b76CollapsedOpsAndBackedgeDisarm
       "js-b77-osr-prefilter-and-default-policy", b77OsrPrefilterAndDefaultPolicy
+      "js-b82-named-callback-dispatch", b82NamedCallbackDispatch
       "js-b81-tier2-read-ic", b81Tier2ReadIc
       "js-b78-tier2-bitwise-fast", b78BitwiseFastPath
       "js-b81-backedge-continuations", b81BackedgeContinuations

@@ -2880,13 +2880,50 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.finish newStr
         @>
 
-        // codePointAt(idx): same as charCodeAt for ASCII (single-byte encoding)
+        // Both operations skip complete pairs. Repair allocates only at the first
+        // lone surrogate, then copies unchanged runs directly from the source.
+        define "str_well_formed" <@ fun (source: Val) (repair: Val) ->
+            let len = Str.length (Str.open_ source)
+            let mutable result = source
+            let mutable start = 0L
+            let mutable i = 0L
+            while i < len do
+                let s = Str.open_ source
+                let c = Str.get s i
+                if c < 55296L || c > 57343L then
+                    i <- i + 1L
+                else
+                    let next = if c < 56320L && i + 1L < len then Str.get s (i + 1L) else 0L
+                    if next >= 56320L && next <= 57343L then
+                        i <- i + 2L
+                    elif int32 repair = 4 then
+                        i <- len + 1L
+                    else
+                        if start = 0L then
+                            result <- Str.finish (Str.create len)
+                        // Allocation may move source; reopen both tagged references.
+                        let dest = Str.open_ result
+                        Str.copy dest start (Str.open_ source) start (i - start)
+                        Str.set dest i 65533L
+                        i <- i + 1L
+                        start <- i
+            if int32 repair = 4 then
+                if i = len then Val 5 else Val 4
+            else
+                if start > 0L && start < len then
+                    Str.copy (Str.open_ result) start (Str.open_ source) start (len - start)
+                result
+        @>
         define "method_str_codePointAt" <@ fun (str: Val) (idx: Val) ->
             let s = Str.open_ str
             let len = Str.length s
             let i = int64 (decodeSmi idx)
             if i >= 0L && i < len then
-                mkSmi (int32 (Str.get s i))
+                let hi = Str.get s i
+                let lo = if hi >= 55296L && hi < 56320L && i + 1L < len then Str.get s (i + 1L) else 0L
+                if lo >= 56320L && lo <= 57343L then
+                    mkSmi (int32 (65536L + (hi - 55296L) * 1024L + lo - 56320L))
+                else mkSmi (int32 hi)
             else
                 Val 3  // undefined
         @>

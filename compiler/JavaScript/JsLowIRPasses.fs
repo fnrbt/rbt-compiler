@@ -2,7 +2,7 @@
 ///
 /// These are whole-function passes over JS-specific LowIR nodes and builtins
 /// (tagged JS ops, known-Smi / known-bool identities, immutable string length,
-/// and conservative env-slot forwarding/hoisting). They are supplied to the
+/// invariant loads and overwritten stores). They are supplied to the
 /// generic optimizer through the JavaScript language pack (JavaScriptPack.fs).
 module Js.JavaScriptBackend.LowIRPasses
 
@@ -185,12 +185,6 @@ let private collectMultiLabelBinders (blocks: (string * VReg list * Expr) list) 
             iterExprSteps (fun c -> work.Push c) e
     counts
 
-let private collectMultiLabelParams (blocks: (string * VReg list * Expr) list) : HashSet<int> =
-    let parsSet = HashSet<int>()
-    for (_, pars, _) in blocks do
-        for p in pars do parsSet.Add p.Id |> ignore
-    parsSet
-
 let private hasMultiLabelCycle (blocks: (string * VReg list * Expr) list) : bool =
     let labelSet = HashSet<string>(System.StringComparer.Ordinal)
     for (name, _, _) in blocks do labelSet.Add name |> ignore
@@ -316,6 +310,12 @@ let private tryFoldJsArith op aLit bLit =
             // A zero product with a negative factor yields -0, which no Smi holds.
             if p = 0L && (x < 0L || y < 0L) then ValueNone
             else tryEncodeSmi p
+        | JsDiv when y <> 0L && x % y = 0L && not (x = 0L && y < 0L) ->
+            tryEncodeSmi (x / y)
+        | JsMod when y <> 0L ->
+            // Remainder takes its sign from the dividend, even for zero.
+            let r = x % y
+            if r = 0L && x < 0L then ValueNone else tryEncodeSmi r
         | _ -> ValueNone
     | _ -> ValueNone
 
@@ -371,12 +371,36 @@ let private tryFoldJsPrim
     (args: Atom list)
     : (Atom * ValFact voption) voption =
     match prim, args with
-    | LowJsOp((JsAdd | JsSub | JsMul) as op), [a; b] ->
+    | LowJsOp((JsAdd | JsSub | JsMul | JsDiv | JsMod) as op), [a; b] ->
+        // Only discard coercion when the *other* operand is already a Smi.
+        // In particular x + 0 can concatenate, and x * 0 can produce -0.
+        let identity operand lit =
+            match op, tryDecodeSmi lit with
+            | (JsAdd | JsSub), ValueSome 0L
+            | (JsMul | JsDiv), ValueSome 1L
+                when isKnownSmiAtom facts operand && atomKindCompatibleWith dst operand ->
+                ValueSome(operand, ValueSome KnownSmi)
+            | _ -> ValueNone
         match resolveConstLit facts a, resolveConstLit facts b with
         | ValueSome al, ValueSome bl ->
             match tryFoldJsArith op al bl with
             | ValueSome resLit -> ValueSome(Lit resLit, ValueSome(ConstVal resLit))
             | ValueNone -> ValueNone
+        | _, ValueSome bl -> identity a bl
+        | ValueSome al, _ when op = JsAdd || op = JsMul -> identity b al
+        | _ when op = JsSub && isKnownSmiAtom facts a && sameVRegAtom aliases a b ->
+            ValueSome(Lit Tag.Smi, ValueSome(ConstVal Tag.Smi))
+        | _ -> ValueNone
+
+    | LowJsOp JsNeg, [a] ->
+        match resolveConstLit facts a with
+        | ValueSome lit ->
+            match tryToExactNumber lit with
+            | ValueSome x when x <> 0L ->
+                match tryEncodeSmi (-x) with
+                | ValueSome n -> ValueSome(Lit n, ValueSome(ConstVal n))
+                | ValueNone -> ValueNone
+            | _ -> ValueNone
         | _ -> ValueNone
 
     | LowJsOp((JsLt | JsLe | JsGt | JsGe) as op), [a; b] ->
@@ -511,7 +535,19 @@ let private inferJsPrimResultFact (facts: ScopedMap<int, ValFact>) (prim: Primop
         ValueSome KnownBool
     | _, _ ->
         match primopBuiltinName prim, args with
-        | Some ("js_bitand" | "js_bitor" | "js_bitxor" | "js_shr"), [a; b]
+        // Keep the potentially coercing/throwing operation itself. On a
+        // normal return a numeric mask can force the result into 29 bits.
+        | Some (("js_bitand" | "js_bitor") as name), [a; b] ->
+            let fits atom =
+                match resolveConstLit facts atom with
+                | ValueSome lit ->
+                    match tryDecodeSmi lit with
+                    | ValueSome mask -> if name = "js_bitand" then mask >= 0L else mask < 0L
+                    | ValueNone -> false
+                | _ -> false
+            if fits a || fits b || (isKnownSmiAtom facts a && isKnownSmiAtom facts b) then ValueSome KnownSmi
+            else ValueNone
+        | Some ("js_bitxor" | "js_shr"), [a; b]
             when isKnownSmiAtom facts a && isKnownSmiAtom facts b ->
             // 29-bit two's-complement &, |, ^, and arithmetic >> never escape [-2^28, 2^28-1].
             ValueSome KnownSmi
@@ -673,17 +709,19 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
                 work.Push(FoldEnterPlain thn)
 
             | MultiLabel blocks ->
-                let parsSet = collectMultiLabelParams blocks
+                // A backedge can reassign a register in any block, not just
+                // via a label parameter. Do not import its pre-loop value.
+                let binders = collectMultiLabelBinders blocks
                 let outerFacts = facts.Snapshot()
                 let outerAliases = aliases.Snapshot()
                 let cleanedFacts = Dictionary<int, ValFact>(outerFacts)
                 let cleanedAliases = Dictionary<int, VReg>(outerAliases)
-                for pid in parsSet do
+                for pid in binders.Keys do
                     cleanedFacts.Remove pid |> ignore
                     cleanedAliases.Remove pid |> ignore
                 let badAliasTargets = ResizeArray<int>()
                 for kv in cleanedAliases do
-                    if parsSet.Contains kv.Value.Id then badAliasTargets.Add kv.Key
+                    if binders.ContainsKey kv.Value.Id then badAliasTargets.Add kv.Key
                 for k in badAliasTargets do cleanedAliases.Remove k |> ignore
                 pushChildren e blocks.Length
                 work.Push(FoldRestoreMap(outerFacts, outerAliases))
@@ -710,6 +748,15 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
                 work.Push(FoldRestoreMap(loopFacts, loopAliases))
                 work.Push(FoldVisit body)
                 work.Push(FoldRestoreMap(loopFacts, loopAliases))
+
+            | Label(_, body) ->
+                let fm = facts.Checkpoint()
+                let am = aliases.Checkpoint()
+                work.Push(FoldPopScope(fm, am))
+                facts.Clear()
+                aliases.Clear()
+                pushChildren e 1
+                work.Push(FoldVisit body)
 
             | PushCatchFrame(_, _, body, afterBody) ->
                 pushChildren e 2
@@ -741,7 +788,7 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
         BranchesFolded = branchFolds }
 
 // ============================================================================
-// Pass 2: String-length & conservative env-slot CSE + MultiLabel loop LICM
+// Pass 2: Load forwarding, loop-invariant loads and overwritten stores
 // ============================================================================
 
 [<Struct>]
@@ -799,10 +846,34 @@ let private isEnvSafePrim = function
     | LowIntrinsic _
     | LowJsOp _ -> false
 
-let private isEnvSafeExpr (expr: Expr) : bool =
+// Only the static slots emitted by the tier frontend are known not to
+// overlap an environment header or parent link. Different closures (and
+// different depths) can share an environment; never use that as no-alias.
+let private validSlot depth slot =
+    depth >= 0L && depth <= int64 System.Int32.MaxValue
+    && slot >= 0L && slot <= int64 System.Int32.MaxValue
+
+let private staticSlot (EnvGetKey args) =
+    match args with
+    | [LitKey 0L; LitKey depth; LitKey index] when validSlot depth index -> ValueSome index
+    | _ -> ValueNone
+
+let private slotUnchanged writes key =
+    match writes with
+    | ValueNone -> false
+    | ValueSome slots when Set.isEmpty slots -> true
+    | ValueSome slots ->
+        match staticSlot key with
+        | ValueSome slot -> not (Set.contains slot slots)
+        | ValueNone -> false
+
+/// ValueNone means arbitrary effects. Otherwise the only writes are to
+/// these static environment slot indices. Heap loads require an empty set.
+let private envWrites (expr: Expr) =
     let work = Stack<Expr>()
     work.Push expr
     let mutable safe = true
+    let mutable slots = Set.empty
     while safe && work.Count > 0 do
         let e = work.Pop()
         match e with
@@ -814,6 +885,10 @@ let private isEnvSafeExpr (expr: Expr) : bool =
         | LetArgCount(_, body)
         | LetArgsBase(_, body)
         | Label(_, body) ->
+            work.Push body
+        | LetPrim(_, prim, [Lit 0L; Lit depth; Lit slot; _], body)
+            when primopBuiltinName prim = Some "baseline_env_slot_set" && validSlot depth slot ->
+            slots <- Set.add slot slots
             work.Push body
         | LetPrim(_, prim, _, body) ->
             if isEnvSafePrim prim then work.Push body
@@ -828,7 +903,7 @@ let private isEnvSafeExpr (expr: Expr) : bool =
         | MultiLabel blocks ->
             for (_, _, body) in blocks do work.Push body
         | Return _ | Goto _ | GotoArgs _ -> ()
-        // Everything else (calls, IC get/set, stores, allocs, env_slot_set, catch/throw) is unsafe.
+        // Calls, ICs, other stores, allocs, and catch/throw are barriers.
         | Call _ | CallIndirect _ | CallDirect _
         | JsCall _ | JsCallIndirect _
         | LetICGet _ | LetICSet _
@@ -838,23 +913,44 @@ let private isEnvSafeExpr (expr: Expr) : bool =
         | PushCatch _ | PushCatchFrame _ | PopCatch _
         | Throw _ | ThrowWithUnwind _ ->
             safe <- false
-    safe
+    if safe then ValueSome slots else ValueNone
 
-let private isEnvSafeBlocks (blocks: (string * VReg list * Expr) list) =
-    blocks |> List.forall (fun (_, _, body) -> isEnvSafeExpr body)
+// Look only up to the next memory operation. Even reads, trapping integer
+// operations, joins, and allocation checks end the window. A repeated store
+// must address the exact same cell; never elide native/context writes.
+let rec private nextEffect baseReg expr =
+    match expr with
+    | LetAtom(v, _, rest) | LetPtrAdd(v, _, _, rest) when ValueSome v <> baseReg ->
+        nextEffect baseReg rest
+    | LetPrim(v, LowOp op, _, rest) when ValueSome v <> baseReg && isNonTrappingPureLowOp op ->
+        nextEffect baseReg rest
+    | _ -> expr
+
+let private overwritesHeap width (ptr: VReg) offset body =
+    match nextEffect (ValueSome ptr) body with
+    | HeapStore(w, Vreg p, off, _, _) -> p = ptr && w = width && off = offset
+    | _ -> false
+
+let private overwritesSlot depth slot body =
+    match nextEffect ValueNone body with
+    | LetPrim(_, prim, [Lit 0L; Lit d; Lit s; _], _) ->
+        d = depth && s = slot && primopBuiltinName prim = Some "baseline_env_slot_set"
+    | _ -> false
+
+type private HoistKey =
+    | StringLength of AtomKey
+    | EnvSlot of EnvGetKey
+    | HeapField
 
 type private HoistCandidate = {
     Binder: VReg
-    Prim: Primop
-    Args: Atom list
-    IsStrLen: bool
-    StrKey: AtomKey
-    EnvKey: EnvGetKey
+    Node: Expr
+    Key: HoistKey
 }
 
 let private findHoistCandidates
     (blocks: (string * VReg list * Expr) list)
-    (envSafe: bool)
+    (writes: Set<int64> voption)
     (groupBinders: Dictionary<int, int>)
     (outerStrLen: Dictionary<AtomKey, VReg>)
     (outerEnvGet: Dictionary<EnvGetKey, VReg>)
@@ -876,59 +972,53 @@ let private findHoistCandidates
         && match groupBinders.TryGetValue v.Id with
            | true, 1 -> true
            | _ -> false
-    // Track whether a node lies inside a conditional arm or catch frame.
-    let work = Stack<struct (Expr * bool)>()
-    for (_, _, body) in blocks do
-        work.Push(struct (body, false))
+    let hoist (v: VReg) node key =
+        hoistedBinderIds.Add v.Id |> ignore
+        hoisted.Add { Binder = v; Node = node; Key = key }
+
+    // A heap read may fault. Move only the mandatory prefix of the first
+    // header reached by an unconditional entry jump, preserving load order.
+    // No writes (including through box aliases), calls or GC in the group.
+    match writes, blocks with
+    | ValueSome slots, [entry, [], (GotoArgs(dst, args) as jump); header, pars, first]
+        when slots.IsEmpty && dst = header && entry <> header && args.Length = pars.Length ->
+        let note (v: VReg) = outerFreeRefs.Add v.Id |> ignore
+        nodeRegisters jump note
+        let rec prefix node =
+            match node with
+            | LetHeapLoad(v, _, (Vreg p as ptr), _, rest)
+                when (p.Kind = ValueKind.Ref || p.Kind = ValueKind.Value)
+                     && isInvariant ptr && isSafeBinder v ->
+                hoist v node HeapField
+                prefix rest
+            | LetAtom(_, _, rest) | LetPtrAdd(_, _, _, rest) ->
+                nodeRegisters node note
+                prefix rest
+            | LetPrim(_, LowOp op, _, rest) when isNonTrappingPureLowOp op ->
+                nodeRegisters node note
+                prefix rest
+            | _ -> ()
+        prefix first
+    | _ -> ()
+
+    let work = Stack<Expr>()
+    for (_, _, body) in blocks do work.Push body
     while work.Count > 0 do
-        let struct (e, inBranch) = work.Pop()
+        let e = work.Pop()
         match e with
         | LetPrim(v, prim, args, body) ->
             match primopBuiltinName prim, args with
             | Some "js_string_length_value", [s] when isInvariant s ->
                 let sk = atomKey s
                 if not (outerStrLen.ContainsKey sk) && seenStr.Add sk && isSafeBinder v then
-                    hoistedBinderIds.Add v.Id |> ignore
-                    hoisted.Add {
-                        Binder = v
-                        Prim = prim
-                        Args = args
-                        IsStrLen = true
-                        StrKey = sk
-                        EnvKey = EnvGetKey []
-                    }
-            | Some "baseline_env_slot_get", (_ :: _ as envArgs) when envSafe && (envArgs |> List.forall isInvariant) ->
-                let isCurrentClosureEnv =
-                    match envArgs with
-                    | Lit 0L :: _ -> true
-                    | _ -> false
-                if isCurrentClosureEnv || not inBranch then
-                    let ek = EnvGetKey(envArgs |> List.map atomKey)
-                    if not (outerEnvGet.ContainsKey ek) && seenEnv.Add ek && isSafeBinder v then
-                        hoistedBinderIds.Add v.Id |> ignore
-                        hoisted.Add {
-                            Binder = v
-                            Prim = prim
-                            Args = args
-                            IsStrLen = false
-                            StrKey = LitKey 0L
-                            EnvKey = ek
-                        }
+                    hoist v e (StringLength sk)
+            | Some "baseline_env_slot_get", [Lit 0L; Lit depth; Lit slot] when validSlot depth slot ->
+                let ek = EnvGetKey(List.map atomKey args)
+                if slotUnchanged writes ek && not (outerEnvGet.ContainsKey ek) && seenEnv.Add ek && isSafeBinder v then
+                    hoist v e (EnvSlot ek)
             | _ -> ()
-            work.Push(struct (body, inBranch))
-        | CaseTaggedBool(_, thn, els)
-        | CaseRawBool(_, thn, els)
-        | PushCatchFrame(_, _, thn, els)
-        | Loop(_, _, _, thn, els) ->
-            work.Push(struct (els, true))
-            work.Push(struct (thn, true))
-        | MultiLabel nested ->
-            for (_, _, b) in List.rev nested do
-                work.Push(struct (b, true))
-        | _ ->
-            match exprSingleStep e with
-            | ValueSome body -> work.Push(struct (body, inBranch))
-            | ValueNone -> ()
+            work.Push body
+        | _ -> iterExprSteps work.Push e
     List.ofSeq hoisted
 
 [<NoEquality; NoComparison>]
@@ -948,6 +1038,8 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
     let results = ResizeArray<Expr>()
     let hoistedToDrop = HashSet<int>()
     let mutable cseReuses = 0L
+    let mutable deadStores = 0L
+    let mutable removedSets = 0L
 
     let invalidateId (id: int) =
         strLen.RemoveWhere(fun kv -> atomKeyUsesId id kv.Key || kv.Value.Id = id)
@@ -970,11 +1062,17 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
             | false, _ -> ()
 
     let pushChildren e count wrap =
-        work.Push(LicmRebuild(e, count, cseReuses, wrap))
+        work.Push(LicmRebuild(e, count, cseReuses + deadStores, wrap))
 
     let wrapWithHoisted (hoisted: HoistCandidate list) (inner: Expr) =
         (hoisted, inner)
-        ||> List.foldBack (fun h acc -> LetPrim(h.Binder, h.Prim, h.Args, acc))
+        ||> List.foldBack (fun h acc -> mapChildren (fun _ -> acc) h.Node)
+
+    let cacheHoist (strings: Dictionary<AtomKey, VReg>) (slots: Dictionary<EnvGetKey, VReg>) h =
+        match h.Key with
+        | StringLength key -> strings.[key] <- h.Binder
+        | EnvSlot key -> slots.[key] <- h.Binder
+        | HeapField -> ()
 
     work.Push(LicmVisit expr)
     while work.Count > 0 do
@@ -997,7 +1095,7 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
         | LicmRebuild(orig, count, br, wrap) ->
             if count = 0 then
                 results.Add(wrapWithHoisted wrap orig)
-            elif br = cseReuses && List.isEmpty wrap then
+            elif br = cseReuses + deadStores && List.isEmpty wrap then
                 results.RemoveRange(results.Count - count, count)
                 results.Add orig
             else
@@ -1044,6 +1142,26 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                             pushChildren e 1 []
                             work.Push(LicmVisit body)
 
+                    | Some "baseline_env_slot_set", [Lit 0L; Lit depth; Lit slot; value] when validSlot depth slot ->
+                        if atomKindCompatibleWith v value && overwritesSlot depth slot body then
+                            // The setter returns newVal. Keep that binding and
+                            // its operands' evaluation; the last barrier remains.
+                            deadStores <- deadStores + 1L
+                            removedSets <- removedSets + 1L
+                            work.Push(LicmVisit(LetAtom(v, value, body)))
+                        else
+                            let sm = strLen.Checkpoint()
+                            let em = envGet.Checkpoint()
+                            work.Push(LicmPopScope(sm, em, v.Id))
+                            pushOuterBinder v.Id
+                            invalidateId v.Id
+                            envGet.RemoveWhere(fun kv ->
+                                match staticSlot kv.Key with
+                                | ValueSome index -> index = slot
+                                | ValueNone -> true)
+                            pushChildren e 1 []
+                            work.Push(LicmVisit body)
+
                     | Some "baseline_env_slot_get", (_ :: _ as envArgs) ->
                         let ek = EnvGetKey(envArgs |> List.map atomKey)
                         match envGet.TryGet ek with
@@ -1079,6 +1197,16 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                         pushChildren e 1 []
                         work.Push(LicmVisit body)
 
+            | LetHeapLoad(v, _, _, _, body) when hoistedToDrop.Remove v.Id ->
+                cseReuses <- cseReuses + 1L
+                work.Push(LicmVisit body)
+
+            | HeapStore(width, Vreg ptr, offset, _, body)
+                when (ptr.Kind = ValueKind.Ref || ptr.Kind = ValueKind.Value)
+                     && overwritesHeap width ptr offset body ->
+                deadStores <- deadStores + 1L
+                work.Push(LicmVisit body)
+
             | LetAtom(v, _, body)
             | LetLoad(v, _, _, body)
             | LetHeapLoad(v, _, _, _, body)
@@ -1095,6 +1223,11 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                 work.Push(LicmVisit body)
 
             | Label(_, body) ->
+                let sm = strLen.Checkpoint()
+                let em = envGet.Checkpoint()
+                work.Push(LicmPopScope(sm, em, -1))
+                strLen.Clear()
+                envGet.Clear()
                 pushChildren e 1 []
                 work.Push(LicmVisit body)
 
@@ -1155,18 +1288,13 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                     for kv in loopStr do
                         if atomKeyUsesId v.Id kv.Key || kv.Value.Id = v.Id then bad.Add kv.Key
                     for k in bad do loopStr.Remove k |> ignore
-                let envSafe = isEnvSafeExpr body
-                let loopEnv =
-                    if envSafe then
-                        let d = Dictionary<EnvGetKey, VReg>(outerEnv)
-                        for v in vars do
-                            let bad = ResizeArray<EnvGetKey>()
-                            for kv in d do
-                                if envKeyUsesId v.Id kv.Key || kv.Value.Id = v.Id then bad.Add kv.Key
-                            for k in bad do d.Remove k |> ignore
-                        d
-                    else
-                        Dictionary<EnvGetKey, VReg>()
+                let loopEnv = Dictionary<EnvGetKey, VReg>()
+                if outerEnv.Count > 0 then
+                    let writes = envWrites body
+                    for kv in outerEnv do
+                        if slotUnchanged writes kv.Key
+                           && not (vars |> List.exists (fun v -> envKeyUsesId v.Id kv.Key || kv.Value.Id = v.Id)) then
+                            loopEnv.[kv.Key] <- kv.Value
                 pushChildren e 2 []
                 work.Push(LicmRestore(outerStr, outerEnv))
                 work.Push(LicmVisit after)
@@ -1179,7 +1307,7 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                 let outerEnv = envGet.Snapshot()
                 let isLoop = hasMultiLabelCycle blocks
                 let groupBinders = collectMultiLabelBinders blocks
-                let envSafe = isEnvSafeBlocks blocks
+                let writes = if isLoop || outerEnv.Count > 0 then envWrites e else ValueNone
                 let hoisted =
                     if isLoop then
                         // Avoid hoisting over any VReg already referenced in outer scope.
@@ -1192,7 +1320,7 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                             for a in args do
                                 match a with VregKey id -> outerRefs.Add id |> ignore | LitKey _ -> ()
                             outerRefs.Add kv.Value.Id |> ignore
-                        let cs = findHoistCandidates blocks envSafe groupBinders outerStr outerEnv outerBinders outerRefs
+                        let cs = findHoistCandidates blocks writes groupBinders outerStr outerEnv outerBinders outerRefs
                         for h in cs do hoistedToDrop.Add h.Binder.Id |> ignore
                         cs
                     else
@@ -1205,40 +1333,31 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                     if keyOk && not (groupBinders.ContainsKey kv.Value.Id) then
                         invStr.[kv.Key] <- kv.Value
                 let invEnv = Dictionary<EnvGetKey, VReg>()
-                if envSafe then
-                    for kv in outerEnv do
-                        let (EnvGetKey args) = kv.Key
-                        let keyOk = args |> List.forall (function LitKey _ -> true | VregKey id -> not (groupBinders.ContainsKey id))
-                        if keyOk && not (groupBinders.ContainsKey kv.Value.Id) then
-                            invEnv.[kv.Key] <- kv.Value
-                for h in hoisted do
-                    if h.IsStrLen then invStr.[h.StrKey] <- h.Binder
-                    else invEnv.[h.EnvKey] <- h.Binder
+                for kv in outerEnv do
+                    let (EnvGetKey args) = kv.Key
+                    let keyOk = args |> List.forall (function LitKey _ -> true | VregKey id -> not (groupBinders.ContainsKey id))
+                    if keyOk && not (groupBinders.ContainsKey kv.Value.Id) && slotUnchanged writes kv.Key then
+                        invEnv.[kv.Key] <- kv.Value
+                for h in hoisted do cacheHoist invStr invEnv h
 
-                // Entry block (when it has empty params) may also see outer non-loop facts.
-                let entryStr = Dictionary<AtomKey, VReg>(outerStr)
-                let entryEnv = Dictionary<EnvGetKey, VReg>(outerEnv)
-                for h in hoisted do
-                    if h.IsStrLen then entryStr.[h.StrKey] <- h.Binder
-                    else entryEnv.[h.EnvKey] <- h.Binder
-
+                // An entry reached by a backedge must not reuse pre-loop reads.
                 pushChildren e blocks.Length hoisted
                 work.Push(LicmRestore(outerStr, outerEnv))
                 let revBlocks = List.rev blocks
                 let lastIdx = blocks.Length - 1
                 revBlocks
                 |> List.iteri (fun revIdx (_, pars, body) ->
-                    let isEntry = revIdx = lastIdx && List.isEmpty pars
+                    let isEntry = not isLoop && revIdx = lastIdx && List.isEmpty pars
                     work.Push(LicmVisit body)
                     if isEntry then
-                        work.Push(LicmRestore(entryStr, entryEnv))
+                        work.Push(LicmRestore(outerStr, outerEnv))
                     else
                         work.Push(LicmRestore(invStr, invEnv)))
 
             | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
                 results.Add e
 
-    results.[0], { emptyStats with PrimitiveCseReuses = cseReuses }
+    results.[0], { emptyStats with PrimitiveCseReuses = cseReuses; PrimitiveBindingsRemoved = removedSets }
 
 // ============================================================================
 // Pass 3: unbox a counted Smi induction variable

@@ -2590,6 +2590,9 @@ let private testJsFoldArithAndCmpConstants () =
         && check JsSub (jsMkSmi 10) (jsMkSmi 3) (jsMkSmi 7)
         && check JsMul (jsMkSmi -3) (jsMkSmi 4) (jsMkSmi -12)
         && check JsMul (jsMkSmi 0) (jsMkSmi 0) (jsMkSmi 0)
+        && check JsDiv (jsMkSmi -42) (jsMkSmi 6) (jsMkSmi -7)
+        && check JsMod (jsMkSmi -13) (jsMkSmi 5) (jsMkSmi -3)
+        && check JsMod (jsMkSmi 12) (jsMkSmi -3) (jsMkSmi 0)
         && check JsAdd Tag.True (jsMkSmi 4) (jsMkSmi 5)
         && check JsAdd Tag.Null (jsMkSmi 4) (jsMkSmi 4)
         && checkUnfolded JsAdd Tag.Undefined (jsMkSmi 5)
@@ -2607,10 +2610,50 @@ let private testJsFoldArithAndCmpConstants () =
         && checkUnfolded JsMul (jsMkSmi -1) (jsMkSmi 0)
         && checkUnfolded JsMul (jsMkSmi 0) (jsMkSmi -1)
         && checkUnfolded JsMul Tag.False (jsMkSmi -1)
+        && checkUnfolded JsDiv (jsMkSmi 0) (jsMkSmi -3)
+        && checkUnfolded JsDiv (jsMkSmi 7) (jsMkSmi 2)
+        && checkUnfolded JsDiv (jsMkSmi 1) Tag.False
+        && checkUnfolded JsDiv (jsMkSmi -268435456) (jsMkSmi -1)
+        && checkUnfolded JsMod (jsMkSmi -12) (jsMkSmi 3)
+        && checkUnfolded JsMod (jsMkSmi 1) (jsMkSmi 0)
         && checkUnfolded JsAdd (jsMkSmi 268435455) (jsMkSmi 1)
         && checkUnfolded JsSub (jsMkSmi -268435456) (jsMkSmi 1)
         && checkUnfolded JsMul (jsMkSmi 16384) (jsMkSmi 16384)
-    expect "JS LowIR fold folds constant JsAdd/Sub/Mul/Rel/StrictEq/StrictNe and guards -0 and Smi overflow" ok
+    expect "JS LowIR folds exact arithmetic and comparisons, guarding -0, fractions and Smi overflow" ok
+
+let private testJsFoldArithmeticIdentities () =
+    let smi n = Lit(jsMkSmi n)
+    let x = Vreg (rv 1)
+    let masked mask body =
+        LetPrim(rv 1, javaScriptLowBuiltin "js_bitand", [Vreg (rv 0); smi mask], body)
+    let binary op a b = LetPrim(rv 2, LowJsOp op, [a; b], Return(Vreg (rv 2)))
+    let fold e = runJsFold e |> fst
+    let identity op a b =
+        match fold (masked 255 (binary op a b)) with
+        | LetPrim(_, p, _, LetAtom(v, src, Return(Vreg r))) ->
+            primopBuiltinName p = Some "js_bitand" && v = r && src = x
+        | _ -> false
+    let neg n = fold (LetPrim(rv 2, LowJsOp JsNeg, [smi n], Return(Vreg (rv 2))))
+    let unproven op a b =
+        let body = binary op a b
+        fold body = body && fold (masked -1 body) = masked -1 body
+    let mutableLoop =
+        LetAtom(rv 1, smi 5,
+            MultiLabel [
+                "head", [], LetPrim(rv 2, LowJsOp JsAdd, [x; smi 0],
+                                LetAtom(rv 1, Vreg (rv 0), CaseTaggedBool(Vreg (rv 3), Goto "head", Return(Vreg (rv 2)))))
+            ])
+    expect "JS LowIR keeps coercing masks, folds proven Smi identities and rejects unknown, mutable and signed-zero cases"
+        (identity JsAdd x (smi 0) && identity JsAdd (smi 0) x
+         && identity JsSub x (smi 0) && identity JsMul (smi 1) x && identity JsDiv x (smi 1)
+         && jsReturnsConst (jsMkSmi 0) (fold (masked 255 (binary JsSub x x)))
+         && jsReturnsConst (jsMkSmi -7) (neg 7)
+         && countPrim (LowJsOp JsNeg) (neg 0) = 1
+         && countPrim (LowJsOp JsNeg) (neg -268435456) = 1
+         && unproven JsAdd x (smi 0) && unproven JsSub x x
+         && unproven JsMul (smi 1) x && unproven JsDiv x (smi 1)
+         && countPrim (LowJsOp JsMul) (fold (masked 255 (binary JsMul x (smi 0)))) = 1
+         && countPrim (LowJsOp JsAdd) (fold mutableLoop) = 1)
 
 let private testJsFoldKnownSmiBitwiseAndStrictEqSelf () =
     // Known Smi via LetAtom literal: bitor(x, 0), bitand(x, -1), to_numeric(x), to_number_runtime(x) all fold.
@@ -2802,6 +2845,85 @@ let private testJsLicmEnvSlotGetSafetyAndHoist () =
          && countPrim envGet disabledOut = 2 && disabledStats.PrimitiveCseReuses = 0L
          && List.isEmpty (verifyKinds "jsLicmEnv" [rv 0] fwdOut)
          && List.isEmpty (verifyKinds "jsLicmEnvLoop" [rv 0] pureLoopOut))
+
+let private testJsLicmDisjointEnvWrites () =
+    let get, set = javaScriptLowBuiltin "baseline_env_slot_get", javaScriptLowBuiltin "baseline_env_slot_set"
+    let read id body = LetPrim(rv id, get, [Lit 0L; Lit 1L; Lit 2L], body)
+    let write fn slot body = LetPrim(rv 4, set, [fn; Lit 1L; slot; Vreg (rv 0)], body)
+    let forward fn slot =
+        let e = read 1 (write fn slot (read 2 (Return(Vreg (rv 2)))))
+        runJsLicm e |> fst |> countPrim get
+    let loop fn slot =
+        MultiLabel [
+            "entry", [], Goto "head"
+            "head", [], read 1 (CaseTaggedBool(Vreg (rv 0), write fn slot (Goto "head"), Return(Vreg (rv 1))))
+        ]
+    let hoisted = runJsLicm (loop (Lit 0L) (Lit 3L)) |> fst
+    let blocked fn slot =
+        let e = loop fn slot
+        fst (runJsLicm e) = e && forward fn slot = 2
+    let reentry =
+        read 1 (MultiLabel [
+            "head", [], read 2 (CaseTaggedBool(Vreg (rv 0), write (Lit 0L) (Lit 2L) (Goto "head"), Return(Vreg (rv 2))))
+        ])
+    expect "JS LowIR keeps disjoint captured reads across writes but rejects aliasing, dynamic slots and entry backedges"
+        ((match hoisted with
+          | LetPrim(v, p, _, MultiLabel _) -> v = rv 1 && p = get
+          | _ -> false)
+         && countPrim set hoisted = 1 && forward (Lit 0L) (Lit 3L) = 1
+         && List.isEmpty (verifyKinds "env-write-loop" [rv 0] hoisted)
+         && blocked (Lit 0L) (Lit 2L) && blocked (Lit 0L) (Vreg (ri 6))
+         && blocked (Vreg (rv 5)) (Lit 3L)
+         && countPrim get (fst (runJsLicm reentry)) = 2)
+
+let private testJsLicmMandatoryHeapLoad () =
+    let ptr = Vreg (rv 0)
+    let load p body = LetHeapLoad(rv 2, W32, p, 4L, body)
+    let back = GotoArgs("head", [Vreg (rv 1)])
+    let tail = CaseTaggedBool(Vreg (rv 1), back, Return(Vreg (rv 2)))
+    let loop body = MultiLabel ["start", [], GotoArgs("head", [ptr]); "head", [rv 1], body]
+    let moved = runJsLicm (loop (load ptr tail)) |> fst
+    let kept body =
+        let e = loop body
+        fst (runJsLicm e) = e
+    expect "JS LowIR hoists a mandatory invariant heap field, never a guarded, varying, aliased or collecting read"
+        (moved = load ptr (loop tail)
+         && List.isEmpty (verifyKinds "heap-field-loop" [rv 0] moved)
+         && kept (CaseTaggedBool(Vreg (rv 1), load ptr back, Return(ptr)))
+         && kept (load (Vreg (rv 1)) tail)
+         && kept (load ptr (HeapStore(W32, Vreg (rv 1), 4L, ptr, tail)))
+         && kept (load ptr (LetJsNewArray(rv 3, [], tail)))
+         && kept (load ptr (Call(rv 3, "effect", [], tail)))
+         && kept (load ptr (LetPrim(ri 3, LowOp(IDiv W64), [Lit 1L; Vreg (ri 4)], tail))))
+
+let private testJsDeadStores () =
+    let ptr, value = Vreg (rv 0), Vreg (rv 1)
+    let first rest = HeapStore(W32, ptr, 4L, value, rest)
+    let last p w offset = HeapStore(w, p, offset, Lit Tag.Null, Return(value))
+    let overwrite = last ptr W32 4L
+    let pure body = LetPrim(ri 3, LowOp(IAdd W64), [Lit 1L; Lit 2L], body)
+    let opt e = fst (runJsLicm e)
+    let kept body = opt (first body) = first body
+    let set = javaScriptLowBuiltin "baseline_env_slot_set"
+    let write id slot src rest = LetPrim(rv id, set, [Lit 0L; Lit 1L; slot; src], rest)
+    let one rest = write 4 (Lit 2L) value rest
+    let two = write 5 (Lit 2L) (Lit Tag.Null) (Return(Vreg (rv 4)))
+    let read = LetPrim(rv 6, javaScriptLowBuiltin "baseline_env_slot_get", [Lit 0L; Lit 1L; Lit 2L], two)
+    let different = write 5 (Lit 3L) (Lit Tag.Null) (Return(Vreg (rv 4)))
+    let folded = opt (one two)
+    expect "JS LowIR drops exact overwrites, retaining the last barrier, live setter result and observable intermediate writes"
+        (opt (first (pure overwrite)) = pure overwrite
+         && kept (last ptr W16 4L) && kept (last ptr W32 8L)
+         && kept (last (Vreg (rv 7)) W32 4L)
+         && kept (LetAtom(rv 0, value, overwrite))
+         && kept (LetHeapLoad(rv 3, W32, Vreg (rv 7), 4L, overwrite))
+         && kept (LetAllocPtr(VReg.stated 3 ValueKind.RawAddr, overwrite))
+         && kept (LetPrim(ri 3, LowOp(IRem W64), [Lit 1L; Vreg (ri 4)], overwrite))
+         && kept (PushCatch("catch", overwrite))
+         && kept (JsCall(rv 3, "effect", ptr, [], overwrite))
+         && folded = LetAtom(rv 4, value, two)
+         && List.isEmpty (verifyKinds "live-set-result" [rv 1] folded)
+         && opt (one read) = one read && opt (one different) = one different)
 
 let private runJsIv expr =
     let pass = Js.JavaScriptBackend.LowIRPasses.afterCse |> List.find (fun p -> p.Name = "js-iv")
@@ -3072,10 +3194,14 @@ let runAll () =
       testInternalClosureCallDevirtualizesToDirectCallUnderGcVerify
       testLowIRClosureCallIndirectDevirtualizesInlinesAndForwardsCapturesUnderGcVerify
       testJsFoldArithAndCmpConstants
+      testJsFoldArithmeticIdentities
       testJsFoldKnownSmiBitwiseAndStrictEqSelf
       testJsFoldCaseTaggedBoolAndOptOut
       testJsLicmStringLengthCseAndHoist
       testJsLicmEnvSlotGetSafetyAndHoist
+      testJsLicmDisjointEnvWrites
+      testJsLicmMandatoryHeapLoad
+      testJsDeadStores
       testJsCounterUnboxing
       testJsBackedgeCounter
       testJsCounterFallbacks

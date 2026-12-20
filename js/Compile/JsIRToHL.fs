@@ -2208,21 +2208,9 @@ let private validateTierLoopCore (materializeChildren: bool) (maxNodes: int) (al
         if paramSet.Count <> List.length paramList then Error "duplicate entry parameter"
         else
         let allowEnvCapture = not (Map.isEmpty localEnvs) || not (Map.isEmpty parentEnvs)
-        let childEnvBindings =
-            if allowEnvCapture then
-                (parentEnvs, localEnvs)
-                ||> Map.fold (fun acc name (slot, isConst) -> Map.add name (0, slot, isConst) acc)
-            else
-                Map.empty
-        let invalidChild =
-            Traversal.collectChildFunctions fn.Body
-            |> List.tryPick (fun child ->
-                match validateChildFunction materializeChildren allowedGlobals allowEnvCapture Set.empty childEnvBindings child with
-                | Ok () -> None
-                | Error reason -> Some reason)
-        match invalidChild with
-        | Some reason -> Error reason
-        | None ->
+        // Only the residual body is lowered. checkTierBody validates its children
+        // (including any repeated outer iteration). Closures created in the prefix
+        // are already B4 values; do not parse their deferred bodies for OSR.
         let siteOpt =
             match loop with
             | SLoop(site, _, _, _, _, _) -> Some site
@@ -2423,9 +2411,8 @@ let isTierCallWorthProbing (maxNodes: int) (callThreshold: int) (fn: FuncDef) : 
             false
         else true
 
-/// Zero-allocation bounded pre-filter for BaselineV4 backedge OSR probes in
-/// production async mode before calling `canExtractTierLoopTail`, allocating a
-/// PendingTierSite/tier-site cell, flushing the stack cache, or emitting a probe.
+/// Bound the work of lowering the entire continuation, but judge the hot
+/// iteration itself before cold statements can dilute its operation density.
 let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int) (fn: FuncDef) : bool =
     if fn.Kind <> Ordinary then false
     else
@@ -2439,9 +2426,15 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
         let mutable slowOpCount = 0
         let mutable abort = false
         let mutable foundLoop = false
+        let mutable childNodes = 0
+        let dominated () =
+            requireProfitable &&
+                ((callCount >= 2 && callCount * 8 >= visited)
+                 || (allocCount >= 2 && allocCount * 10 >= visited)
+                 || (slowOpCount >= 2 && slowOpCount * 10 >= visited))
         let bump () =
             visited <- visited + 1
-            if effectiveMaxNodes > 0 && visited > effectiveMaxNodes then abort <- true
+            if effectiveMaxNodes > 0 && visited + childNodes > effectiveMaxNodes then abort <- true
             not abort
         let bumpScan () =
             if maxScanSteps > 0 then
@@ -2465,23 +2458,23 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                     match realmIntrinsicIndex intrinsic with
                     | ValueSome _ -> abort <- true
                     | ValueNone -> ()
-                | EFunction child ->
-                    if child.Kind <> Ordinary then abort <- true
+                | EFunction child -> visitChild child
                 | EObject props ->
                     if requireProfitable then allocCount <- allocCount + 1
-                    for k, v in props do
-                        if not abort then
-                            visitKey k
-                            if not abort then visitExpr v
+                    let mutable rest = props
+                    while not abort && not rest.IsEmpty do
+                        let k, v = rest.Head
+                        visitKey k
+                        if not abort then visitExpr v
+                        rest <- rest.Tail
                 | EArray items | ESequence items ->
                     match e with
-                    | EArray (_ :: _) when requireProfitable -> allocCount <- allocCount + 1
+                    | EArray _ when requireProfitable -> allocCount <- allocCount + 1
                     | _ -> ()
-                    for item in items do if not abort then visitExpr item
+                    visitExprs items
                 | EBuiltinCall(name, args) ->
                     if not (Set.contains name safeTierBuiltinNames) then abort <- true
-                    else
-                        for arg in args do if not abort then visitExpr arg
+                    else visitExprs args
                 | ERead(EIntrinsic Js.Lang.Ast.DirectEval, Computed(ELiteral(LNumber n)), false) ->
                     if not (Set.contains n safeRealmIntrinsicIndices) then abort <- true
                 | ERead(_, _, true) -> abort <- true
@@ -2497,24 +2490,19 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                     if not abort then visitKey k
                     if not abort then visitExpr v
                 | RealmIntrinsicCall Js.Lang.Ast.TdzError args
-                | RealmIntrinsicCall Js.Lang.Ast.MakeArguments args ->
-                    for arg in args do if not abort then visitExpr arg
+                | RealmIntrinsicCall Js.Lang.Ast.MakeArguments args -> visitExprs args
                 | ECall(_, _, _, _, true) -> abort <- true
                 | ECall(t, r, args, kind, false) ->
                     if requireProfitable then
                         callCount <- callCount + 1
                         if kind = CallKind.Construct then allocCount <- allocCount + 1
-                    match t, r, kind with
-                    | ERead(b, _, _), Some recv, CallKind.Method when obj.ReferenceEquals(b, recv) ->
-                        visitExpr t
-                        if not abort then
-                            for arg in args do if not abort then visitExpr arg
-                    | _ ->
-                        visitExpr t
-                        if not abort then
-                            match r with Some recv -> visitExpr recv | None -> ()
-                        if not abort then
-                            for arg in args do if not abort then visitExpr arg
+                    visitExpr t
+                    if not abort then
+                        match t, r, kind with
+                        | ERead(b, _, _), Some recv, CallKind.Method when obj.ReferenceEquals(b, recv) -> ()
+                        | _, Some recv, _ -> visitExpr recv
+                        | _ -> ()
+                    visitExprs args
                 | EAwait _ | EYield _ | EYieldStar _ -> abort <- true
                 | EUnary(_, v) -> visitExpr v
                 | EAssign(EVar _, v) -> visitExpr v
@@ -2526,22 +2514,45 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                     visitExpr c
                     if not abort then visitExpr t
                     if not abort then visitExpr f
+        and visitExprs items =
+            match items with
+            | item :: rest when not abort ->
+                visitExpr item
+                visitExprs rest
+            | _ -> ()
+        and visitChild (child: FuncDef) =
+            if child.Kind <> Ordinary then abort <- true
+            elif requireProfitable then
+                // HL compiles nested closures eagerly. Charge their code to the
+                // budget, not to the operation mix of the enclosing iteration.
+                let start, calls, allocs, slowOps = visited, callCount, allocCount, slowOpCount
+                visitStmts child.Body
+                childNodes <- childNodes + visited - start
+                visited <- start
+                callCount <- calls
+                allocCount <- allocs + 1
+                slowOpCount <- slowOps
         and visitStmt s =
             if bump () then
                 match s with
                 | SExpr e | SThrow e -> visitExpr e
                 | SReturn v -> match v with Some value -> visitExpr value | None -> ()
+                | SDeferredBody(_, body) when requireProfitable ->
+                    // Free-variable counts do not bound the work of parsing and
+                    // compiling a lazy body. Never force one to size an OSR probe.
+                    if body.IsValueCreated then visitStmts body.Value
+                    else abort <- true
                 | SDeferredBody(refs, _) ->
                     visited <- visited + refs.Length
                     if effectiveMaxNodes > 0 && visited > effectiveMaxNodes then abort <- true
                 | SBlock ss | SLabel(_, ss) -> visitStmts ss
                 | SWith _ | SExportNamed _ | SExportDefault _ -> abort <- true
                 | SVarDecl ds ->
-                    for d in ds do
-                        if bump () then
-                            match d.Value with Some v -> visitExpr v | None -> ()
-                | SFunctionDecl(_, child) ->
-                    if child.Kind <> Ordinary then abort <- true
+                    let mutable rest = ds
+                    while not rest.IsEmpty && bump () do
+                        match rest.Head.Value with Some v -> visitExpr v | None -> ()
+                        rest <- rest.Tail
+                | SFunctionDecl(_, child) -> visitChild child
                 | SIf(c, t, f) ->
                     visitExpr c
                     if not abort then visitStmts t
@@ -2558,10 +2569,12 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                         match f with Some finallyBody -> visitStmts finallyBody | None -> ()
                 | SSwitch(e, cases) ->
                     visitExpr e
-                    for c in cases do
-                        if not abort then
-                            match c.Test with Some test -> visitExpr test | None -> ()
+                    let mutable rest = cases
+                    while not abort && not rest.IsEmpty do
+                        let c = rest.Head
+                        match c.Test with Some test -> visitExpr test | None -> ()
                         if not abort then visitStmts c.Body
+                        rest <- rest.Tail
                 | SLoop(_, _, i, c, step, ss) ->
                     match i with Some initial -> visitStmt initial | None -> ()
                     if not abort then
@@ -2571,8 +2584,11 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                     if not abort then visitStmts ss
                 | SBreak _ | SContinue _ -> ()
         and visitStmts ss =
-            for s in ss do
-                if not abort then visitStmt s
+            match ss with
+            | s :: rest when not abort ->
+                visitStmt s
+                visitStmts rest
+            | _ -> ()
         // Mirror the resumable paths and count only the loop and its continuation.
         let rec scanTail ss =
             match ss with
@@ -2585,6 +2601,7 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                     if not abort then
                         match step with Some st -> visitExpr st | None -> ()
                     if not abort then visitStmts body
+                    if dominated () then abort <- true
                     if not abort then visitStmts rest
             | SLoop(s, _, _, _, _, _) :: _ when s = siteId ->
                 abort <- true
@@ -2637,11 +2654,7 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
             | _ :: rest ->
                 scanTail rest
         scanTail fn.Body
-        if not foundLoop || abort then false
-        elif requireProfitable && callCount >= 2 && callCount * 8 >= visited then false
-        elif requireProfitable && allocCount >= 2 && allocCount * 10 >= visited then false
-        elif requireProfitable && slowOpCount >= 2 && slowOpCount * 10 >= visited then false
-        else true
+        foundLoop && not abort && not (dominated ())
 
 let checkTierFunctionPreEligibilityForThresholdWithEnvs (maxNodes: int) (callThreshold: int) (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : Result<unit, string> =
     match validateTierFunctionCore false maxNodes (callThreshold >= 100) allowedGlobals localEnvs parentEnvs fn with

@@ -6940,17 +6940,22 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
             (fun a ->
                 let loop = a.NewLabel()
                 let none = a.NewLabel()
+                let found = a.NewLabel()
                 let out = a.NewLabel()
                 a.Bind loop
                 a.Branch(CCmp(GeU, W64, p, Rg pend), none)
                 a.Ld32(v, Mem.at p 0)
                 a.AddI(p, 4L)
+                // refTest only does arithmetic. Check the bitmap before returning a
+                // candidate, not on every slot (and never shift the all-roots mask).
+                refTest a loop
+                a.Branch(CCmp(Eq, W64, Reg.R12, Imm(-1L)), found)
                 a.Lea(Reg.R1, Mem.at p -4)
                 a.SubR(Reg.R1, Reg.R13)
                 a.ShrI(Reg.R1, 2)
                 a.Alu(Shr, Reg.R1, Reg.R12, Rg Reg.R1)       // bit i (mod 64) of the mask
                 a.Branch(CTest(true, W64, Reg.R1, Imm 1L), loop)
-                refTest a loop
+                a.Bind found
                 a.Lea(v, Mem.at p -4)
                 a.Jump(out)
                 a.Bind none
@@ -6963,13 +6968,26 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
         [ p; pend; hb; c0Lo; c0Hi; c1Lo; c1Hi ]
         (fun a ->
             let loop = a.NewLabel()
+            let hit = a.NewLabel()
             let out = a.NewLabel()
+            // Test compressed offsets directly: unsigned (v - start) < length.
+            // Only the first nursery can start at heapBase; exclude null there.
+            // The empty old range of a minor collection has length zero.
+            a.SkipIf(CCmp(Ne, W64, c0Lo, Rg hb), fun () -> a.AddI(c0Lo, 1L))
+            for lo, hi in [ c0Lo, c0Hi; c1Lo, c1Hi ] do
+                a.SubR(hi, lo)
+                a.SubR(lo, hb)
             a.Bind loop
             a.Branch(CCmp(GeU, W64, p, Rg pend), out)
             a.Ld32(v, Mem.at p 0)
             a.AddI(p, 4L)
-            refTest a loop
-            a.Ld8(Reg.R1, Mem.at v 0)
+            a.Branch(CTest(false, W64, v, Imm 7L), loop)
+            a.Alu(Sub, Reg.R1, v, Rg c0Lo)
+            a.Branch(CCmp(LtU, W64, Reg.R1, Rg c0Hi), hit)
+            a.Alu(Sub, Reg.R1, v, Rg c1Lo)
+            a.Branch(CCmp(GeU, W64, Reg.R1, Rg c1Hi), loop)
+            a.Bind hit
+            a.Ld8(Reg.R1, Mem.idx hb v 1 0)
             a.Jump(loop)
             a.Bind out
             a.Zero v)

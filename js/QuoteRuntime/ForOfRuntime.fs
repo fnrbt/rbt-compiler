@@ -71,7 +71,7 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
             not (isUndefinedOrNull value)
 
         and isFunction (value: JsHeap.Value) =
-            JsHeap.kind value = JsHeap.ValueKind.function_
+            (%JsHeap.isCallableQuotation) value
 
         and isArray (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.array
@@ -888,7 +888,76 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.throwValue (JsHeap.call1 rangeErrorCtor (JsHeap.undefined()) (JsHeap.stringLiteral "Invalid iterator limit"))
                 else indexValue (Float.toInt bits)
 
+        and stringify (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            JsHeap.toString value
+
+        let stringifyFn = JsHeap.functionValue stringify (JsHeap.nameLiteral "iteratorStringify")
         let convertLimitFn = JsHeap.functionValue convertLimit (JsHeap.nameLiteral "iteratorLimit")
+
+        // Conversion errors close the iterator; failures retrieving or invoking
+        // next do not. Convert each element before requesting the next one.
+        let rec joinString (iterator: JsHeap.Value) (value: JsHeap.Value) =
+            if isString value then value
+            else
+                let text = JsHeap.call1Protected stringifyFn (JsHeap.undefined()) value
+                if JsHeap.hasException() then
+                    let error = JsHeap.takeException()
+                    closeAbruptly iterator
+                    JsHeap.throwValue error
+                else text
+
+        and iteratorJoin (iterator: JsHeap.Value) (separator: JsHeap.Value) =
+            requireIterator iterator
+            let sep = if separator = JsHeap.undefined() then JsHeap.stringLiteral "," else joinString iterator separator
+            let record = directRecord iterator
+            let parts = JsHeap.newArray 0L
+            let mutable value = stepRecord record
+            while value <> doneSentinel () do
+                let text = if usable value then joinString iterator value else JsHeap.stringLiteral ""
+                JsHeap.arrayPush parts text |> ignore
+                value <- stepRecord record
+            JsHeap.arrayJoinFast parts sep
+
+        // Unlike drop, includes accepts only an integral Number or +Infinity,
+        // never coerces skippedElements, and validates it before looking up next.
+        and skipCount (iterator: JsHeap.Value) (skip: JsHeap.Value) =
+            if skip = JsHeap.undefined() then 0L
+            elif JsHeap.isSmi skip && JsHeap.intValue skip >= 0L then JsHeap.intValue skip
+            else
+                let numeric = JsHeap.kind skip = JsHeap.ValueKind.number
+                let bits = if numeric then JsHeap.float64Bits skip else 0L
+                let magnitude = bits &&& 9223372036854775807L
+                let infinity = 9218868437227405312L
+                let large = (magnitude >>> 52) >= 1076L
+                if not numeric || magnitude > infinity
+                   || (not large && Float.fromInt (Float.toInt magnitude) <> magnitude) then
+                    closeAbruptly iterator
+                    JsHeap.throwValue (typeError (JsHeap.stringLiteral "Expected integral skip count")) |> ignore
+                    0L
+                elif bits = infinity then -1L
+                elif large || (bits < 0L && magnitude <> 0L) then
+                    closeAbruptly iterator
+                    JsHeap.throwValue (JsHeap.call1 rangeErrorCtor (JsHeap.undefined()) (JsHeap.stringLiteral "Invalid skip count")) |> ignore
+                    0L
+                else Float.toInt magnitude
+
+        and iteratorIncludes (iterator: JsHeap.Value) (search: JsHeap.Value) (skip: JsHeap.Value) =
+            requireIterator iterator
+            let mutable remaining = skipCount iterator skip
+            let record = directRecord iterator
+            let mutable found = false
+            let mutable running = true
+            while running do
+                let value = stepRecord record
+                if value = doneSentinel () then running <- false
+                elif remaining > 0L then remaining <- remaining - 1L
+                elif remaining = 0L && (JsHeap.strictEquals value search = JsHeap.bool true
+                                      || JsHeap.sameValue value search = JsHeap.bool true) then
+                    closeRecord record true |> ignore
+                    found <- true
+                    running <- false
+            JsHeap.bool found
+
         let rec limitHelper (iterator: JsHeap.Value) (op: int64) (limit: JsHeap.Value) =
             requireIterator iterator
             let count =
@@ -930,6 +999,8 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.defineMethod (JsHeap.nameLiteral "find") iteratorFind
         |> JsObjectDef.defineMethod (JsHeap.nameLiteral "flatMap") iteratorFlatMap
         |> JsObjectDef.defineMethod (JsHeap.nameLiteral "forEach") iteratorForEach
+        |> JsObjectDef.defineMethod (JsHeap.nameLiteral "includes") iteratorIncludes
+        |> JsObjectDef.defineMethod (JsHeap.nameLiteral "join") iteratorJoin
         |> JsObjectDef.defineMethod (JsHeap.nameLiteral "map") iteratorMap
         |> JsObjectDef.defineMethod (JsHeap.nameLiteral "reduce") iteratorReduce
         |> JsObjectDef.defineMethod (JsHeap.nameLiteral "some") iteratorSome

@@ -87,6 +87,11 @@ let stringAllocate (_length: int64) : Value = failwith "QuoteLang marker"
 let stringCharCodeAt (_value: Value) (_index: int64) : int64 = failwith "QuoteLang marker"
 let stringSlice (_value: Value) (_start: int64) (_length: int64) : Value = failwith "QuoteLang marker"
 let stringFromCodeUnit (_codeUnit: int64) : Value = failwith "QuoteLang marker"
+/// Check UTF-16 (boolean result), or replace unpaired surrogates (string result).
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let str_well_formed (_source: Value) (_repair: Value) : Value = failwith "QuoteLang marker"
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let method_str_codePointAt (_source: Value) (_index: Value) : Value = failwith "QuoteLang marker"
 /// `count` code units of `fill` repeated and cut off, in one allocation (builtin `str_repeat_fill`).
 /// `fill` must not be empty and `count` must be a valid string length.
 let stringRepeatFill (_fill: Value) (_count: int64) : Value = failwith "QuoteLang marker"
@@ -769,6 +774,16 @@ module HiddenSlot =
 
 let hiddenGet (_obj: Value) (_slotId: int64) : Value = failwith "QuoteLang marker"
 let hiddenSet (_obj: Value) (_slotId: int64) (_value: Value) : Value = failwith "QuoteLang marker"
+
+/// A Proxy inherits [[Call]] recursively. Classify only; invocation must use
+/// the original receiver and callable so every apply trap still runs.
+let isCallableQuotation = <@ fun (value: Value) ->
+    let mutable target = value
+    let mutable tag = kind target
+    while tag = ValueKind.object do
+        target <- proxyTarget target
+        tag <- kind target
+    tag = ValueKind.function_ @>
 
 /// Construction with an already allocated receiver (super, element upgrade, etc.)
 /// uses the same private entry as js_construct_apply. Ordinary functions have only

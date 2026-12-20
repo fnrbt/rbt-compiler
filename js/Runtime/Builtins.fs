@@ -4949,8 +4949,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         walkSize <- dynMapSize
                     elif tag = fsharpAggregateTag && magic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic then
                         walkFrom <- scanPtr + fsharpAggregateDataOff
-                        walkCount <- if slotCount > 0L then slotCount - 1L else 0L
                         let rootMask = (int64 (load32i (scanPtr + fsharpAggregateMetaOff))) &&& 0xFFFFFFFFL
+                        walkCount <- if rootMask <> 0L && slotCount > 0L then slotCount - 1L else 0L
                         walkMask <- if rootMask = 0xFFFFFFFFL then -1L else rootMask
                     elif hdr = slotsBlockHeader then
                         walkFrom <- scanPtr + blockDataOff

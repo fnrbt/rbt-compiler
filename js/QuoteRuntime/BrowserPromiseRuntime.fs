@@ -59,9 +59,12 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
             JsHeap.throwValue error
 
+        let isFunction (value: JsHeap.Value) =
+            (%JsHeap.isCallableQuotation) value
+
         let getThen (target: JsHeap.Value) =
             let thenFn = JsHeap.getInvokingAccessors target (JsHeap.nameLiteral "then")
-            if JsHeap.kind thenFn = JsHeap.ValueKind.function_ then thenFn
+            if isFunction thenFn then thenFn
             else typeError (JsHeap.stringLiteral "then is not a function")
 
         let finallySpecies (receiver: JsHeap.Value) (intrinsic: JsHeap.Value) =
@@ -85,9 +88,6 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
 
         and usable (value: JsHeap.Value) =
             not (isUndefinedOrNull value)
-
-        and isFunction (value: JsHeap.Value) =
-            JsHeap.kind value = JsHeap.ValueKind.function_
 
         and publish (name: JsHeap.Name) (value: JsHeap.Value) =
             let globalObj = JsHeap.globalThis()
@@ -159,17 +159,16 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         /// not handled since (its handled slot holds 2: HTML's "outstanding rejected promises
         /// weak set") gets a rejectionhandled event in a later turn.
         and markPromiseHandled (promise: JsHeap.Value) =
-            if isPromise promise then
-                let outstanding = JsHeap.hiddenGet promise JsHeap.HiddenSlot.promiseHandled = JsHeap.int 2L
-                JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseHandled (JsHeap.bool true) |> ignore
-                if outstanding then
-                    let pending = JsHeap.newArray 1L
-                    JsHeap.arraySet pending 0L promise |> ignore
-                    let fire (_thisArg: JsHeap.Value) =
-                        let handled = JsHeap.arrayGetIndex pending 0L
-                        dispatchRejectionEvent (JsHeap.stringLiteral "rejectionhandled") handled (valueOf handled) |> ignore
-                        JsHeap.undefined()
-                    HostTimer.enqueueMicrotask (JsHeap.functionValue fire (JsHeap.nameLiteral "Promise.rejectionhandled")) |> ignore
+            let outstanding = JsHeap.hiddenGet promise JsHeap.HiddenSlot.promiseHandled = JsHeap.int 2L
+            JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseHandled (JsHeap.bool true) |> ignore
+            if outstanding then
+                let pending = JsHeap.newArray 1L
+                JsHeap.arraySet pending 0L promise |> ignore
+                let fire (_thisArg: JsHeap.Value) =
+                    let handled = JsHeap.arrayGetIndex pending 0L
+                    dispatchRejectionEvent (JsHeap.stringLiteral "rejectionhandled") handled (valueOf handled) |> ignore
+                    JsHeap.undefined()
+                HostTimer.enqueueMicrotask (JsHeap.functionValue fire (JsHeap.nameLiteral "Promise.rejectionhandled")) |> ignore
             JsHeap.undefined()
 
         and promiseHandled (promise: JsHeap.Value) =
@@ -862,16 +861,19 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
 
         /// PerformPromiseThen with an intrinsic result promise, without consulting @@species.
         and chainReactions (thisArg: JsHeap.Value) (onFulfilled: JsHeap.Value) (onRejected: JsHeap.Value) =
-            let child = makePromise 0L (JsHeap.undefined())
-            let reaction = makeReaction ReactionKind.plain onFulfilled onRejected child
+            // Unlike [[Call]], the promise brand does not pass through a proxy.
             let state = stateOf thisArg
-            if state = 0L || state = 1L || state = 2L then
+            if state < 0L then
+                typeError (JsHeap.stringLiteral "Promise.prototype.then called on incompatible receiver")
+            else
+                let child = makePromise 0L (JsHeap.undefined())
+                let reaction = makeReaction ReactionKind.plain onFulfilled onRejected child
                 markPromiseHandled thisArg |> ignore
-            if state = 0L then
-                JsHeap.arrayPush (handlersOf thisArg) reaction |> ignore
-            elif state = 1L || state = 2L then
-                queueReaction reaction state (valueOf thisArg) |> ignore
-            child
+                if state = 0L then
+                    JsHeap.arrayPush (handlersOf thisArg) reaction |> ignore
+                else
+                    queueReaction reaction state (valueOf thisArg) |> ignore
+                child
 
         /// SpeciesConstructor(promise, %Promise%) for `then`: when `promise.constructor[@@species]`
         /// names another constructor, the promise `then` returns is built by it, with an
@@ -895,7 +897,8 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.call2 construct (JsHeap.undefined()) species args
 
         and promiseCatch (thisArg: JsHeap.Value) (onRejected: JsHeap.Value) =
-            promiseThen thisArg (JsHeap.undefined()) onRejected
+            // catch is generic: invoke the receiver's then, including a proxy's wrapper.
+            JsHeap.call2 (getThen thisArg) thisArg (JsHeap.undefined()) onRejected
 
         and constructCapability (constructor: JsHeap.Value) (slots: JsHeap.Value) =
             JsHeap.arraySet slots ControllerSlot.resolve (JsHeap.undefined()) |> ignore

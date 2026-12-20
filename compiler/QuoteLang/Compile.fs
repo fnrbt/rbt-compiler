@@ -4737,7 +4737,11 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
 
     // Str.finish: int64 → int64 (read len from uniform header, align(4+len*2), bump alloc, return offset)
     | Call(None, mi, [sExpr]) when mi.Name = "finish" && mi.DeclaringType.Name = "Str" ->
-        let! (sImp, _, env') = child env sExpr
+        // Evaluate once: Str.create reads the allocation pointer that finish
+        // advances. Re-evaluating it for the result returns the next free slot.
+        let! (source, _, env') = child env sExpr
+        let ptr = freshIdent "__str_finish" |> Ident.withKind ValueKind.RawAddr
+        let sImp = HL.Var ptr
         // len = load32(s) >>> 8; total = 4 + len*2; aligned = (total+7) & ~7; allocPtrSet(s+aligned); s - heapBase
         let len = jsStringLengthFromHeaderExpr (headerWordLoad sImp)
         let byteLen = HL.Op(IShl W64, [len; HL.Lit (HL.LInt 1L)])
@@ -4746,7 +4750,7 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         // (AllocPtrSet ignores the end of a string in old space.)
         let bump = runtimeBuiltin "AllocPtrSet" [HL.Op(IAdd W64, [sImp; aligned])]
         let offset = heapRefOfAddress sImp
-        return (HL.Seq(bump, offset), TInt64, env')
+        return (HL.Let([ptr], source, HL.Seq(bump, offset)), TInt64, env')
 
     // Str.copy: dst dstOff src srcOff len → unit (W16 copy loop, 2-byte stride)
     | Call(None, mi, [dstExpr; dstOffExpr; srcExpr; srcOffExpr; lenExpr])

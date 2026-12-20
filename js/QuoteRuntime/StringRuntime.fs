@@ -54,11 +54,21 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let kind = JsHeap.kind value
             kind <> JsHeap.ValueKind.undefined && kind <> JsHeap.ValueKind.null_
 
+        // Float.toInt maps NaN and both infinities to Int64.MinValue. Saturate
+        // beyond all valid lengths, preserving the sign for clamped positions.
+        and integerBits (nan: int64) (bits: int64) =
+            let magnitude = bits &&& 9223372036854775807L
+            if magnitude > 9218868437227405312L then nan
+            elif (magnitude >>> 52) >= 1076L then
+                if bits < 0L then -9007199254740992L else 9007199254740992L
+            else Float.toInt bits
+
+        and integerPosition (nan: int64) (value: JsHeap.Value) =
+            if JsHeap.isSmi value then JsHeap.intValue value
+            else integerBits nan (JsHeap.float64Bits value)
+
         and toIntegerOr (fallback: int64) (value: JsHeap.Value) =
-            if isUndefined value then
-                fallback
-            else
-                Float.toInt (JsHeap.float64Bits value)
+            if isUndefined value then fallback else integerPosition 0L value
 
         and clamp (lo: int64) (hi: int64) (value: int64) =
             let mutable result = value
@@ -118,14 +128,25 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             else
                 JsHeap.int (JsHeap.stringCharCodeAt str index)
 
+        and requireString (value: JsHeap.Value) =
+            if not (usable value) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "String method called on null or undefined"))
+            else stringOf value
+
+        and stringIsWellFormed (thisArg: JsHeap.Value) =
+            JsHeap.str_well_formed (requireString thisArg) (JsHeap.bool false)
+
+        and stringToWellFormed (thisArg: JsHeap.Value) =
+            JsHeap.str_well_formed (requireString thisArg) (JsHeap.bool true)
+
         and stringCodePointAt (thisArg: JsHeap.Value) (indexArg: JsHeap.Value) =
-            let str = stringOf thisArg
+            let str = requireString thisArg
             let len = JsHeap.stringLength str
             let index = toIntegerOr 0L indexArg
             if index < 0L || index >= len then
                 JsHeap.undefined()
             else
-                JsHeap.int (JsHeap.stringCharCodeAt str index)
+                JsHeap.method_str_codePointAt str (JsHeap.int index)
 
         and stringSubstring (thisArg: JsHeap.Value) (startArg: JsHeap.Value) (endArg: JsHeap.Value) =
             let str = stringOf thisArg
@@ -177,7 +198,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let needle = stringOf searchArg
             let len = JsHeap.stringLength str
             let needleLen = JsHeap.stringLength needle
-            let fromIndex = clamp 0L len (toIntegerOr len fromArg)
+            // lastIndexOf alone treats NaN (including undefined) as +Infinity.
+            let fromIndex = clamp 0L len (integerPosition len fromArg)
             let mutable result = -1L
             if needleLen = 0L then
                 result <- fromIndex
@@ -302,10 +324,14 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and stringRepeat (thisArg: JsHeap.Value) (countArg: JsHeap.Value) =
             let str = stringOf thisArg
-            let count = toIntegerOr 0L countArg
-            let repeatCount = if count > 0L then count else 0L
+            // Infinity is invalid even for an empty string; a large finite
+            // count is not. Keep the original bits without coercing twice.
+            let bits = JsHeap.float64Bits countArg
+            let repeatCount = integerBits 0L bits
             let len = JsHeap.stringLength str
-            if repeatCount = 0L || len = 0L then
+            if repeatCount < 0L || bits = 9218868437227405312L then
+                throwInvalidStringLength ()
+            elif repeatCount = 0L || len = 0L then
                 emptyString()
             elif repeatCount > maxStringLength () / len then
                 throwInvalidStringLength ()
@@ -632,6 +658,14 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.nameLiteral "String.prototype.codePointAt")
                     stringCodePointAt
                 |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "isWellFormed")
+                    (JsHeap.nameLiteral "String.prototype.isWellFormed")
+                    stringIsWellFormed
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "toWellFormed")
+                    (JsHeap.nameLiteral "String.prototype.toWellFormed")
+                    stringToWellFormed
+                |> JsObjectDef.defineNamedMethod
                     (JsHeap.nameLiteral "substring")
                     (JsHeap.nameLiteral "String.prototype.substring")
                     stringSubstring
@@ -785,7 +819,7 @@ let regExpMethodsQuotation : Expr<JsHeap.Value> =
             value = JsHeap.undefined() || value = JsHeap.null_()
 
         and callable (value: JsHeap.Value) =
-            JsHeap.kind value = JsHeap.ValueKind.function_
+            (%JsHeap.isCallableQuotation) value
 
         and isRegex (value: JsHeap.Value) =
             JsHeap.isRegex value = JsHeap.bool true

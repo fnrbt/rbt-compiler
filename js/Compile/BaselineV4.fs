@@ -526,6 +526,8 @@ type private ThreadedEmitter = {
     Parameters: string list
     /// Canonical frame slot order, in JsIR declaration order (never name-sorted).
     SnapshotLocals: string list
+    /// Code offset and frame arguments shared by all OSR transfers in this body.
+    mutable BackedgeTransfer: (int * string list) option
     RestFrameReadNames: Set<string>
     PlainArgumentsNames: Set<string>
     /// Some for a suspendable function (a generator): its frame can be saved into an
@@ -3144,6 +3146,60 @@ let private emitDynMapReadAccessorGuard
     accessorSlowPatches.Add(buf.Branch(C.notZero Reg.R11))
     buf.PatchHere(noFlagsPatch)
 
+/// Test whether the receiver's dynamic map could shadow the named read. The
+/// first empty bucket ends objDynMapGet's linear probe, even on a nonempty map.
+/// An occupied bucket proves nothing (collisions and equal, non-identical keys).
+/// R8 = receiver address, R9 = named IC; clobbers only R1, R10 and R11.
+let private emitNamedDynMapCheck (buf: B4Asm) (absent: ResizeArray<Site>) (uncertain: ResizeArray<Site>) =
+    buf.Load32(Reg.R11, Reg.R8, int Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef)
+    absent.Add(buf.Branch(C.isZero Reg.R11))
+    uncertain.Add(buf.Branch(C.testINZ Reg.R11 7))
+    buf.AddR(Reg.R11, heapBase)
+    buf.Load8(Reg.R10, Reg.R11, 0)
+    uncertain.Add(buf.Branch(C.cmpI Ne Reg.R10 (int Js.QuoteLang.TypedPtr.Offsets.DynMapTag)))
+    buf.Load32(Reg.R10, Reg.R11, int (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsDynMapHeader>("Reserved0")))
+    absent.Add(buf.Branch(C.cmpI Eq Reg.R10 1)) // live count = Smi 0
+    buf.Load32(Reg.R10, Reg.R11, int Js.QuoteLang.TypedPtr.Offsets.DynMapBuckets)
+    uncertain.Add(buf.Branch(C.isZero Reg.R10))
+    uncertain.Add(buf.Branch(C.testINZ Reg.R10 7))
+    buf.AddR(Reg.R10, heapBase)
+    buf.Load8(Reg.R1, Reg.R10, 0)
+    uncertain.Add(buf.Branch(C.cmpI Ne Reg.R1 heapTagArray))
+    buf.Load32(Reg.R11, Reg.R11, int Js.QuoteLang.TypedPtr.Offsets.DynMapCapacitySmi)
+    buf.Shr(Reg.R11, 3)
+    buf.Sub(Reg.R11, 1)
+    buf.Load(Reg.R1, Reg.R9, Js.Runtime.Context.ICDataPropHashOffset)
+    buf.AndR(Reg.R1, Reg.R11)
+    buf.LoadX(W32, false, Reg.R1, Reg.R10, Reg.R1, 8, int Js.QuoteLang.TypedPtr.Offsets.ArrayData)
+    absent.Add(buf.Branch(C.isZero Reg.R1))
+
+/// Don't pay for two dynamic lookups on the way to a prototype. Only try
+/// the narrow own-data helper when the map could actually contain the name.
+/// On a miss, restore the receiver from its published value-stack slot.
+let private emitColdNamedDynMapProbe (buf: B4Asm) consumedBytes (emitHit: unit -> unit) =
+    let slow = ResizeArray<Site>()
+    emitNamedDynMapCheck buf slow slow
+    buf.AdjustSp(-16)
+    buf.Store(Reg.SP, 0, Reg.R9)
+    buf.Store(Reg.SP, 8, Reg.R0)
+    buf.Store(heapBase, currentNameSymbolDisp, Reg.R0)
+    buf.Mov(Reg.R6, Reg.R9)
+    buf.Store(heapBase, allocPtrDisp, allocPtr)
+    emitPushValueStackRootFrame buf consumedBytes
+    emitCallWithStackArgs buf [ Reg.R7; Reg.R6 ] (fun () -> emitRawCall buf "ic_try_get_own_dynmap")
+    buf.Mov32(Reg.R0, Reg.R0)
+    emitPopRootDescriptor buf
+    buf.Load(allocPtr, heapBase, allocPtrDisp)
+    buf.Load(Reg.R9, Reg.SP, 0)
+    buf.Load(Reg.R11, Reg.SP, 8)
+    buf.AdjustSp(16)
+    let miss = buf.Branch(C.cmpI Eq Reg.R0 7)
+    emitHit ()
+    buf.PatchHere(miss)
+    buf.Mov(Reg.R0, Reg.R11)
+    buf.Load(Reg.R7, evalSp, consumedBytes - 8)
+    slow
+
 /// Self-contained 4-slot inherited/negative/accessor PolyIC hit after `entry`'s
 /// ShapeId[0..31] matched and `(ProtoValidity &&& InheritedEntryFlag) <> 0`.
 /// R2 holds `Entry[entry].ProtoValidity`; R0 (`symbol_idx`), R7 (`obj`), R8 (`objAbs`),
@@ -3159,9 +3215,6 @@ let private emitSelfContainedInheritedHit
     (icMissPatches: ResizeArray<Site>)
     (inheritedAccessorJumpPatches: ResizeArray<Site>)
     (emitDataTail: unit -> unit) =
-    let objDynMapRefDisp = int32 Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef
-    let dynMapTag = int32 Js.QuoteLang.TypedPtr.Offsets.DynMapTag
-    let dynMapLiveCountSmiDisp = int32 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsDynMapHeader>("Reserved0"))
     let entryMissPatches = ResizeArray<Site>()
 
     // 1. Verify receiver [[Prototype]] against ShapeId[32..63] (`entry + 4`).
@@ -3173,19 +3226,11 @@ let private emitSelfContainedInheritedHit
     buf.Load32(Reg.R1, Reg.R1, 4)
     entryMissPatches.Add(buf.Branch(C.cmpR32 Ne Reg.R1 Reg.R11))
 
-    // 2. Empty-DynMap Witness: ObjDynMapRef == 0 OR (DynMapTag && Reserved0 == 1 (Smi 0)).
-    buf.Load32(Reg.R11, Reg.R8, objDynMapRefDisp)
-    let jeNoDynMapPatch = buf.Branch(C.isZero Reg.R11)
-    buf.Mov(Reg.R10, Reg.R11)
-    buf.And(Reg.R10, 7)
-    entryMissPatches.Add(buf.Branch(C.notZero Reg.R10))
-    buf.AddR(Reg.R11, heapBase)
-    buf.Load32(Reg.R10, Reg.R11, 0)
-    buf.And(Reg.R10, 0xFF)
-    entryMissPatches.Add(buf.Branch(C.cmpI Ne Reg.R10 dynMapTag))
-    buf.Load32(Reg.R10, Reg.R11, dynMapLiveCountSmiDisp)
-    entryMissPatches.Add(buf.Branch(C.cmpI Ne Reg.R10 1))
-    buf.PatchHere(jeNoDynMapPatch)
+    // 2. No own dynamic property can shadow this entry.
+    let absent = ResizeArray<Site>()
+    emitNamedDynMapCheck buf absent entryMissPatches
+    entryMissPatches.Add(buf.Jump())
+    buf.PatchAllHere(absent)
 
     // 3. Validity cell check: validityCellBase[guard & InheritedCellMask] != 0.
     buf.Mov(Reg.R1, Reg.R2)
@@ -3443,8 +3488,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
         buf.Load32(Reg.R2, Reg.R9, (entryByteOffset entry))
         buf.Load32(Reg.R11, Reg.R8, 8)
         buf.AddR(Reg.R11, heapBase)
-        buf.Sub(Reg.R2, 4)
-        buf.LoadX(W32, false, Reg.R11, Reg.R11, Reg.R2, 1, 0)
+        buf.LoadX(W32, false, Reg.R11, Reg.R11, Reg.R2, 1, -4)
         icMissPatches.Add(buf.Branch(C.cmpI Eq Reg.R11 7))
         buf.Store(evalSp, 0, Reg.R11)
         buf.Add(evalSp, 8)
@@ -3562,24 +3606,20 @@ let private compileNamedReadICWord (jit: JitCompiler) =
             buf.Load32(Reg.R1, Reg.R8, 4)
             buf.JumpTo(continueSearchPos)
         | None ->
-            for patch in dynMissPatches do
-                icMissPatches.Add patch
+            buf.PatchAllHere(dynMissPatches)
+            buf.Load32(Reg.R0, heapBase, currentNameSymbolDisp)
+            icMissPatches.Add(buf.Jump())
 
     let emitEntryHit entry =
         buf.Load32(Reg.R2, Reg.R9, (entryProtoOffset entry))
-        let jeOwnShapePatch = buf.Branch(C.isZero Reg.R2)
+        let guarded = buf.Branch(C.notZero Reg.R2)
+        emitOwnShapeEntryHit entry
+        buf.PatchHere(guarded)
+        let jInheritedPatch = buf.Branch(C.testINZ32 Reg.R2 inheritedEntryFlag)
         let jeDynMapPatch = buf.Branch(C.cmpI Eq Reg.R2 ownDynMapICGuardId)
-        icMissPatches.Add(buf.Branch(C.cmpI Eq Reg.R2 computedOwnShapeICGuardId))
-        // An own accessor: call the getter the shape slot holds.
-        let jneNotOwnAccessorPatch = buf.Branch(C.cmpI Ne Reg.R2 ownAccessorICGuardId)
+        icMissPatches.Add(buf.Branch(C.cmpI Ne Reg.R2 ownAccessorICGuardId))
         buf.Store(heapBase, currentNameSymbolDisp, Reg.R0)
         ownAccessorJumpPatches.Add(emitOwnAccessorEntryLoad buf (entryByteOffset entry) icMissPatches)
-        buf.PatchHere(jneNotOwnAccessorPatch)
-        let jInheritedPatch = buf.Branch(C.testINZ32 Reg.R2 inheritedEntryFlag)
-        icMissPatches.Add(buf.Jump())
-        let ownShapePos = buf.Position
-        buf.PatchTo(jeOwnShapePatch, ownShapePos)
-        emitOwnShapeEntryHit entry
         let dynMapPos = buf.Position
         buf.PatchTo(jeDynMapPatch, dynMapPos)
         patchDynMapShapeMiss entry dynMapPos
@@ -3672,46 +3712,12 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Load(allocPtr, heapBase, allocPtrDisp)
     let functionSlowDoneJump = buf.Jump()
 
-    // --- Ordinary object cold own-dyn-map probe. A large share of YouTube's
-    // first-run named IC slow paths resolve to own dynamic-map properties. Try
-    // that narrow case before the full semantic path scans shape/prototypes.
-    let ownDynProbePos = buf.Position
-    for patch in icMissPatches do
-        buf.PatchTo(patch, ownDynProbePos)
-
-    let ownDynProbeMissPatches = ResizeArray<Site>()
-    buf.Load32(Reg.R11, Reg.R8, objDynMapRefDisp)
-    ownDynProbeMissPatches.Add(buf.Branch(C.isZero Reg.R11))
-    buf.And(Reg.R11, 7)
-    ownDynProbeMissPatches.Add(buf.Branch(C.notZero Reg.R11))
-
-    // Preserve the receiver, IC slot, and symbol index across the helper so a
-    // miss can continue into ic_slow_get exactly as before. Use a 32-byte save
-    // area to keep the call-frame alignment unchanged.
-    buf.AdjustSp(-32)
-    buf.Store(Reg.SP, 0, Reg.R9)
-    buf.Store(Reg.SP, 8, Reg.R0)
-    buf.Store(Reg.SP, 16, Reg.R7)
-    buf.Store(heapBase, currentNameSymbolDisp, Reg.R0)
-    buf.Mov(Reg.R6, Reg.R9)
-    buf.Store(heapBase, allocPtrDisp, allocPtr)
-    emitPushValueStackRootFrame buf 8
-    emitCallWithStackArgs buf [ Reg.R7; Reg.R6 ] (fun () -> emitRawCall buf "ic_try_get_own_dynmap")
-    buf.Mov32(Reg.R0, Reg.R0)
-    emitPopRootDescriptor buf
-    buf.Load(allocPtr, heapBase, allocPtrDisp)
-    let jeOwnDynProbeMissPatch = buf.Branch(C.cmpI Eq Reg.R0 0x7)
-    buf.AdjustSp(32)
-    buf.Store(evalSp, 0, Reg.R0)
-    buf.Add(evalSp, 8)
-    buf.Return()
-
-    let ownDynProbeRestorePos = buf.Position
-    buf.PatchTo(jeOwnDynProbeMissPatch, ownDynProbeRestorePos)
-    buf.Load(Reg.R9, Reg.SP, 0)
-    buf.Load(Reg.R0, Reg.SP, 8)
-    buf.Load(Reg.R7, Reg.SP, 16)
-    buf.AdjustSp(32)
+    buf.PatchAllHere(icMissPatches)
+    let ownDynProbeMissPatches =
+        emitColdNamedDynMapProbe buf 8 (fun () ->
+            buf.Store(evalSp, 0, Reg.R0)
+            buf.Add(evalSp, 8)
+            buf.Return())
 
     // --- Full semantic slow path: shape mismatch / invalid validity cell.
     // Call ic_slow_get(obj, propHash, ic_slot_addr).  The builtin updates
@@ -3924,8 +3930,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
         buf.Load32(Reg.R2, Reg.R9, (entryByteOffset entry))
         buf.Load32(Reg.R11, Reg.R8, 8)
         buf.AddR(Reg.R11, heapBase)
-        buf.Sub(Reg.R2, 4)
-        buf.LoadX(W32, false, Reg.R11, Reg.R11, Reg.R2, 1, 0)
+        buf.LoadX(W32, false, Reg.R11, Reg.R11, Reg.R2, 1, -4)
         icMissPatches.Add(buf.Branch(C.cmpI Eq Reg.R11 7))
         buf.Mov(Reg.R0, Reg.R11)
         emitResultWithReceiver ()
@@ -4036,24 +4041,20 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
             buf.Load32(Reg.R1, Reg.R8, 4)
             buf.JumpTo(continueSearchPos)
         | None ->
-            for patch in dynMissPatches do
-                icMissPatches.Add patch
+            buf.PatchAllHere(dynMissPatches)
+            buf.Load32(Reg.R0, heapBase, currentNameSymbolDisp)
+            icMissPatches.Add(buf.Jump())
 
     let emitEntryHit entry =
         buf.Load32(Reg.R2, Reg.R9, (entryProtoOffset entry))
-        let jeOwnShapePatch = buf.Branch(C.isZero Reg.R2)
+        let guarded = buf.Branch(C.notZero Reg.R2)
+        emitOwnShapeEntryHit entry
+        buf.PatchHere(guarded)
+        let jInheritedPatch = buf.Branch(C.testINZ32 Reg.R2 inheritedEntryFlag)
         let jeDynMapPatch = buf.Branch(C.cmpI Eq Reg.R2 ownDynMapICGuardId)
-        icMissPatches.Add(buf.Branch(C.cmpI Eq Reg.R2 computedOwnShapeICGuardId))
-        // An own accessor: call the getter the shape slot holds.
-        let jneNotOwnAccessorPatch = buf.Branch(C.cmpI Ne Reg.R2 ownAccessorICGuardId)
+        icMissPatches.Add(buf.Branch(C.cmpI Ne Reg.R2 ownAccessorICGuardId))
         buf.Store(heapBase, currentNameSymbolDisp, Reg.R0)
         ownAccessorJumpPatches.Add(emitOwnAccessorEntryLoad buf (entryByteOffset entry) icMissPatches)
-        buf.PatchHere(jneNotOwnAccessorPatch)
-        let jInheritedPatch = buf.Branch(C.testINZ32 Reg.R2 inheritedEntryFlag)
-        icMissPatches.Add(buf.Jump())
-        let ownShapePos = buf.Position
-        buf.PatchTo(jeOwnShapePatch, ownShapePos)
-        emitOwnShapeEntryHit entry
         let dynMapPos = buf.Position
         buf.PatchTo(jeDynMapPatch, dynMapPos)
         patchDynMapShapeMiss entry dynMapPos
@@ -4143,45 +4144,8 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Load(allocPtr, heapBase, allocPtrDisp)
     let functionSlowDoneJump = buf.Jump()
 
-    // --- Ordinary object cold own-dyn-map probe. Method reads (`o.m()`) use a
-    // receiver-preserving result shape, but the lookup can take the same narrow
-    // own dynamic-map fast probe as plain named reads before the full semantic
-    // IC slow path.
-    let ownDynProbePos = buf.Position
-    for patch in icMissPatches do
-        buf.PatchTo(patch, ownDynProbePos)
-
-    let ownDynProbeMissPatches = ResizeArray<Site>()
-    buf.Load32(Reg.R11, Reg.R8, objDynMapRefDisp)
-    ownDynProbeMissPatches.Add(buf.Branch(C.isZero Reg.R11))
-    buf.And(Reg.R11, 7)
-    ownDynProbeMissPatches.Add(buf.Branch(C.notZero Reg.R11))
-
-    // Preserve the receiver, IC slot, and symbol index across the helper so a
-    // miss can continue into ic_slow_get exactly as before. The receiver remains
-    // live on the value stack for method reads, so the root frame consumes 0.
-    buf.AdjustSp(-32)
-    buf.Store(Reg.SP, 0, Reg.R9)
-    buf.Store(Reg.SP, 8, Reg.R0)
-    buf.Store(Reg.SP, 16, Reg.R7)
-    buf.Store(heapBase, currentNameSymbolDisp, Reg.R0)
-    buf.Mov(Reg.R6, Reg.R9)
-    buf.Store(heapBase, allocPtrDisp, allocPtr)
-    emitPushValueStackRootFrame buf 0
-    emitCallWithStackArgs buf [ Reg.R7; Reg.R6 ] (fun () -> emitRawCall buf "ic_try_get_own_dynmap")
-    buf.Mov32(Reg.R0, Reg.R0)
-    emitPopRootDescriptor buf
-    buf.Load(allocPtr, heapBase, allocPtrDisp)
-    let jeOwnDynProbeMissPatch = buf.Branch(C.cmpI Eq Reg.R0 0x7)
-    buf.AdjustSp(32)
-    emitResultWithReceiver ()
-
-    let ownDynProbeRestorePos = buf.Position
-    buf.PatchTo(jeOwnDynProbeMissPatch, ownDynProbeRestorePos)
-    buf.Load(Reg.R9, Reg.SP, 0)
-    buf.Load(Reg.R0, Reg.SP, 8)
-    buf.Load(Reg.R7, Reg.SP, 16)
-    buf.AdjustSp(32)
+    buf.PatchAllHere(icMissPatches)
+    let ownDynProbeMissPatches = emitColdNamedDynMapProbe buf 0 emitResultWithReceiver
 
     // --- Ordinary object slow path: call ic_slow_get to look up + populate IC. ---
     let accessorSlowPos = buf.Position
@@ -6165,15 +6129,13 @@ let private compileArrayFromStackWord (jit: JitCompiler) =
     buf.Return()
     writePerfMappedBuffer jit "b4_compileArrayFromStackWord" buf
 
-/// Probe up to 4 entries of a 72-byte PolyIC slot keyed by 64-bit `keyReg` (with
-/// `(keyReg & 7) == 1`). On hit at entry k, loads the 32-bit cached value at
-/// `[icSlotReg + 16 + k*16]` into `valueReg` and jumps to the returned hit sites.
-/// Preserves `icSlotReg` and `keyReg`; clobbers `scratchReg` (which may alias `valueReg`).
-let private emitPolyKeyProbe4 (buf: B4Asm) (icSlotReg: Reg) (keyReg: Reg) (valueReg: Reg) (scratchReg: Reg) : Site list =
+/// Probe the remaining entries of a 4-way PolyIC keyed by 64-bit `keyReg`.
+/// On hit, load the cached value and jump to a returned site.
+let private emitPolyKeyProbe4 (buf: B4Asm) firstEntry (icSlotReg: Reg) (keyReg: Reg) (valueReg: Reg) : Site list =
     let hitPatches = ResizeArray<Site>()
-    for entry = 0 to 3 do
-        buf.Load(scratchReg, icSlotReg, int32 icSlotShapeIdOffset + entry * icSlotEntrySize)
-        let jne = buf.Branch(C.cmpR Ne keyReg scratchReg)
+    for entry = firstEntry to 3 do
+        let key = Mem.at icSlotReg (icSlotShapeIdOffset + entry * icSlotEntrySize)
+        let jne = buf.Branch(CCmpMem(Ne, W64, keyReg, key))
         buf.Load32(valueReg, icSlotReg, int32 icSlotByteOffsetOffset + entry * icSlotEntrySize)
         hitPatches.Add(buf.Jump())
         buf.PatchHere(jne)
@@ -6234,7 +6196,6 @@ let private compileCallFromStackWord (jit: JitCompiler) hasReceiver =
     // into the incoming JS argument area; even a collecting lazy entry sees
     // the normal frame.
     emitPushValueStackRootFrame buf 0
-    buf.Mov(Reg.R9, evalSp)          // end of source arguments
     buf.Mov(Reg.R0, Reg.R7)
     buf.Shl(Reg.R0, 3)
     buf.SubR(evalSp, Reg.R0)
@@ -6246,29 +6207,19 @@ let private compileCallFromStackWord (jit: JitCompiler) hasReceiver =
     buf.Store(heapBase, allocPtrDisp, allocPtr)
 
     // Fast 4-entry polymorphic Call-Site IC + direct JS-closure dispatch.
-    // Preserves R7 (count), R9 (srcEnd), R1 (this), R2 (icSlotAddr) until fast dispatch;
+    // Preserves R7 (count), R1 (this), R2 (icSlotAddr) until fast dispatch;
     // bails to rootedStackCallEntry for non-callables, Proxies, or invalid targets.
     let slowPatches = ResizeArray<Site>()
     slowPatches.Add(buf.Branch(C.testINZ Reg.R10 7))
     slowPatches.Add(buf.Branch(C.isZero Reg.R10))
-    buf.Mov(Reg.R6, Reg.R10)
-    buf.AddR(Reg.R6, heapBase)
     buf.Load(Reg.R11, heapBase, oldGenEndDisp)
+    let checkClosure = buf.Position
+    buf.LeaX(Reg.R6, heapBase, Reg.R10, 1, 0)
     slowPatches.Add(buf.Branch(C.cmpR LtU Reg.R6 heapBase))
     buf.Lea(Reg.R0, Reg.R6, 8)
     slowPatches.Add(buf.Branch(C.cmpR GtU Reg.R0 Reg.R11))
     buf.Load8(Reg.R0, Reg.R6, 0)
-    let notFwd = buf.Branch(C.cmpI Ne Reg.R0 7)
-    buf.Load32(Reg.R10, Reg.R6, 4)
-    slowPatches.Add(buf.Branch(C.isZero Reg.R10))
-    buf.Mov(Reg.R6, Reg.R10)
-    buf.AddR(Reg.R6, heapBase)
-    slowPatches.Add(buf.Branch(C.cmpR LtU Reg.R6 heapBase))
-    buf.Lea(Reg.R0, Reg.R6, 8)
-    slowPatches.Add(buf.Branch(C.cmpR GtU Reg.R0 Reg.R11))
-    buf.Load8(Reg.R0, Reg.R6, 0)
-    buf.PatchHere(notFwd)
-    slowPatches.Add(buf.Branch(C.cmpI Ne Reg.R0 3)) // require HeapTag.Function (excludes Proxy/non-callable)
+    let notFunction = buf.Branch(C.cmpI Ne Reg.R0 heapTagFunction)
 
     buf.Load32(Reg.R8, Reg.R6, 4)    // funcIdxSmi
     buf.Mov(Reg.R0, Reg.R8)
@@ -6278,7 +6229,55 @@ let private compileCallFromStackWord (jit: JitCompiler) hasReceiver =
     // Check per-site 4-entry Call PolyIC:
     //   [icSlot + 8 + k*16]  = cachedFuncIdxSmi ((key & 7) == 1)
     //   [icSlot + 16 + k*16] = cachedEnvFlag
-    let hitPatches = emitPolyKeyProbe4 buf Reg.R2 Reg.R8 Reg.R15 Reg.R11
+    // Keep the common first hit contiguous. Only the environment flag is
+    // cached: lazy compilation and tier changes can replace the entry point.
+    let poly = buf.Branch(CCmpMem(Ne, W64, Reg.R8, Mem.at Reg.R2 icSlotShapeIdOffset))
+    buf.Load32(Reg.R15, Reg.R2, icSlotByteOffsetOffset)
+    let lookupCode () =
+        // funcIdxSmi = table byte offset + 1.
+        buf.MovImm(Reg.R6, int64 (uint64 (Js.Runtime.FuncTable.baseAddress())))
+        buf.LoadX(W64, false, Reg.R6, Reg.R6, Reg.R8, 1, -1)
+        slowPatches.Add(buf.Branch(C.cmpI LeU Reg.R6 4096))
+    let cacheHit = buf.Position
+    lookupCode ()
+
+    // [SP] this, [SP+8] argCount, [SP+16] [closure], args...
+    let dispatch = buf.Position
+    buf.LeaX(Reg.R11, Reg.R7, Reg.R15, 1, 0)
+    buf.Mov(Reg.R0, Reg.R11)
+    buf.Shl(Reg.R0, 3)
+    buf.Add(Reg.R0, 31) // 16-byte header, rounded up to 16
+    buf.And(Reg.R0, -16)
+    buf.Alu(Sub, W64, Reg.SP, Reg.SP, Rg Reg.R0)
+    buf.Store(Reg.SP, 0, Reg.R1)
+    buf.Store(Reg.SP, 8, Reg.R11)
+    buf.Lea(Reg.R8, Reg.SP, 16)
+    let noEnv = buf.Branch(C.isZero Reg.R15)
+    buf.Store(Reg.R8, 0, Reg.R10)
+    buf.Add(Reg.R8, 8)
+    buf.PatchHere(noEnv)
+    let copyDone = buf.Branch(C.isZero Reg.R7)
+    let copyLoop = buf.Position
+    buf.Sub(Reg.R7, 1)
+    buf.LoadX(W32, true, Reg.R0, evalSp, Reg.R7, 8, fixedSlots * 8)
+    buf.StoreX(W64, Reg.R8, Reg.R7, 8, 0, Reg.R0)
+    buf.BranchTo(C.notZero Reg.R7, copyLoop)
+    buf.PatchHere(copyDone)
+    buf.CallReg(Reg.R6)
+    buf.Mov32(Reg.R0, Reg.R0)
+    buf.Asm.Emit(buf.Masm.Lea(Reg.R11, Mem.at Reg.FP -(16 + rootDescriptorBytes)))
+    buf.Mov(Reg.SP, Reg.R11)
+    let jmpDone = buf.Jump()
+
+    buf.PatchHere(notFunction)
+    slowPatches.Add(buf.Branch(C.cmpI Ne Reg.R0 7))
+    buf.Load32(Reg.R10, Reg.R6, 4)
+    slowPatches.Add(buf.Branch(C.isZero Reg.R10))
+    slowPatches.Add(buf.Branch(C.testINZ Reg.R10 7))
+    buf.JumpTo(checkClosure)
+
+    buf.PatchHere(poly)
+    buf.PatchAllTo(emitPolyKeyProbe4 buf 1 Reg.R2 Reg.R8 Reg.R15, cacheHit)
 
     // IC miss: decode closure envFlag, look up FuncTable, then populate 4-entry PolyIC.
     buf.MovImm(Reg.R15, 1L)
@@ -6308,56 +6307,13 @@ let private compileCallFromStackWord (jit: JitCompiler) hasReceiver =
     buf.PatchAllHere([noCallMeta; tooSmall])
     decodeMeta 8
     buf.PatchAllHere(decodedPatches)
-    buf.Mov(Reg.R11, Reg.R8)
-    buf.And(Reg.R11, -8)
-    buf.MovImm(Reg.R6, int64 (uint64 (Js.Runtime.FuncTable.baseAddress())))
-    buf.LoadX(W64, false, Reg.R6, Reg.R6, Reg.R11, 1, 0)
-    slowPatches.Add(buf.Branch(C.cmpI LeU Reg.R6 4096))
+    lookupCode ()
     emitPolyKeyPopulate4 buf Reg.R2 Reg.R8 Reg.R15 Reg.R0 Reg.R11
-    let jmpHaveCode = buf.Jump()
-
-    buf.PatchAllHere(hitPatches)
-    buf.Mov(Reg.R11, Reg.R8)
-    buf.And(Reg.R11, -8)
-    buf.MovImm(Reg.R6, int64 (uint64 (Js.Runtime.FuncTable.baseAddress())))
-    buf.LoadX(W64, false, Reg.R6, Reg.R6, Reg.R11, 1, 0)
-    slowPatches.Add(buf.Branch(C.cmpI LeU Reg.R6 4096))
-
-    // Fast JsCall dispatch: [SP] this, [SP+8] argCount, [SP+16] [closure], args...
-    buf.PatchHere(jmpHaveCode)
-    buf.Mov(Reg.R0, Reg.R7)
-    buf.AddR(Reg.R0, Reg.R15)
-    buf.Add(Reg.R0, 2)
-    buf.Shl(Reg.R0, 3)
-    buf.Add(Reg.R0, 15)
-    buf.And(Reg.R0, -16)
-    buf.Alu(Sub, W64, Reg.SP, Reg.SP, Rg Reg.R0)
-    buf.Store(Reg.SP, 0, Reg.R1)
-    buf.Mov(Reg.R0, Reg.R7)
-    buf.AddR(Reg.R0, Reg.R15)
-    buf.Store(Reg.SP, 8, Reg.R0)
-    buf.Lea(Reg.R8, Reg.SP, 16)
-    let noEnv = buf.Branch(C.isZero Reg.R15)
-    buf.Store(Reg.R8, 0, Reg.R10)
-    buf.Add(Reg.R8, 8)
-    buf.PatchHere(noEnv)
-    buf.Mov(Reg.R10, Reg.R7)
-    let copyLoop = buf.Position
-    let copyDone = buf.Branch(C.isZero Reg.R10)
-    buf.Sub(Reg.R10, 1)
-    buf.Sub(Reg.R9, 8)
-    buf.Load32s(Reg.R0, Reg.R9, 0)
-    buf.StoreX(W64, Reg.R8, Reg.R10, 8, 0, Reg.R0)
-    buf.JumpTo(copyLoop)
-    buf.PatchHere(copyDone)
-    buf.CallReg(Reg.R6)
-    buf.Mov32(Reg.R0, Reg.R0)
-    buf.Asm.Emit(buf.Masm.Lea(Reg.R11, Mem.at Reg.FP -(16 + rootDescriptorBytes)))
-    buf.Mov(Reg.SP, Reg.R11)
-    let jmpDone = buf.Jump()
+    buf.JumpTo(dispatch)
 
     // Slow fallback: non-callables, Proxies, invalid targets.
     buf.PatchAllHere(slowPatches)
+    buf.Load(Reg.R9, Reg.SP, 24) // published end of source arguments
     buf.Load(Reg.R10, evalSp, 0)
     emitRawCall buf rootedStackCallEntry
 
@@ -6491,7 +6447,7 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     buf.Shl(Reg.R0, 32)
     buf.Mov32(Reg.R11, Reg.R8)
     buf.OrR(Reg.R0, Reg.R11)
-    let hitPatches = emitPolyKeyProbe4 buf Reg.R2 Reg.R0 Reg.R11 Reg.R11
+    let hitPatches = emitPolyKeyProbe4 buf 0 Reg.R2 Reg.R0 Reg.R11
 
     // IC miss: fast-handle FuncProtoCompanionShape or scan block 0 of companion shape for "prototype".
     let notDefaultCompShape = buf.Branch(C.cmpI Ne Reg.R1 (int Js.Object.Shape.registry.FuncProtoCompanionShape.Id))
@@ -9389,9 +9345,7 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
             if fn.Kind <> Ordinary then Some "suspendable function"
             elif not (Set.isEmpty emitter.RestFrameReadNames) then Some "rest-frame-read frame"
             elif isFastAsync then
-                // Zero-allocation bounded pre-filter: skips oversized, call/alloc-dominated,
-                // or unreachable/unsupported loops before calling canExtractTierLoopTail,
-                // allocating a PendingTierSite/tier-site cell, or flushing the stack cache.
+                // Reject before allocating a site, extracting the tail or spilling the cache.
                 if not (Js.Compile.JsIRToHL.isTierLoopWorthProbing maxNodes options.BackedgeThreshold siteId fn) then
                     Some "loop prefilter skipped"
                 else None
@@ -9406,11 +9360,12 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
             let maxNodes = if isFastAsync then maxNodes else hotTierMaxNodes ()
             let hasEnv = emitter.Layout.NeedsEnv
             let names =
-                if hasEnv then
+                match emitter.BackedgeTransfer with
+                | Some (_, names) -> names
+                | None when hasEnv ->
                     emitter.SnapshotLocals
                     |> List.filter (fun name -> match bindingRef emitter name with StackLocal -> true | _ -> false)
-                else
-                    emitter.SnapshotLocals
+                | None -> emitter.SnapshotLocals
             let mutable preparedOpt : (Set<string> * Map<string, int * bool> * Map<string, int * int * bool>) option = None
             let siteOpt =
                 if isFastAsync then
@@ -9421,9 +9376,7 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
                     let constLocals = emitter.Layout.ConstLocals
                     let parentEnvsList = emitter.Layout.ParentEnvs
                     let preCheck () =
-                        if not (Js.Compile.JsIRToHL.canExtractTierLoopTail siteId fn.Body) then
-                            Error "no resumable loop continuation"
-                        else
+                        // The eligibility check extracts the same tail with the real env map.
                         match envsForParts needsEnv envSlots constLocals parentEnvsList bindings with
                         | Error why -> Error why
                         | Ok (localEnvs, parentEnvs) ->
@@ -9451,14 +9404,13 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
                         None
                     | Ok (localEnvs, parentEnvs) ->
                         let allowedGlobals = allowedGlobalsForLayout emitter.Layout
-                        if Js.Compile.JsIRToHL.isTierLoopPreEligibleWithEnvs maxNodes allowedGlobals localEnvs parentEnvs fn loop names then
+                        match Js.Compile.JsIRToHL.checkTierLoopPreEligibilityWithEnvs maxNodes allowedGlobals localEnvs parentEnvs fn loop names with
+                        | Ok () ->
                             Some (registerTierSite options.BackedgeThreshold fn.FuncId ftIdx (Some siteId) ignore options.Trace (fun () -> Ok allowedGlobals)
                                     (fun heapBase witness checkGen -> options.PrepareLoop heapBase fn loop names allowedGlobals localEnvs parentEnvs witness checkGen) ignore)
-                        else
+                        | Error why ->
                             if options.Trace then
-                                match Js.Compile.JsIRToHL.checkTierLoopPreEligibilityWithEnvs maxNodes allowedGlobals localEnvs parentEnvs fn loop names with
-                                | Error why -> eprintfn "[tier-skip] backedge FuncId=%d siteId=%d: %s" fn.FuncId siteId why
-                                | Ok () -> ()
+                                eprintfn "[tier-skip] backedge FuncId=%d siteId=%d: %s" fn.FuncId siteId why
                             None
             match siteOpt with
             | None -> ()
@@ -9515,39 +9467,42 @@ let private emitBackedgeProbe (emitter: ThreadedEmitter) siteId loop =
                     // these superseded handlers. Skip paths retain the originals.
                     let baselineDepth = buf.Depth
                     emitPopActiveExceptionHandlersInline emitter
-                    // JS-call entry: receiver, count (including the closure), closure,
-                    // then the canonical stack locals (plus live b4Env when NeedsEnv).
-                    // No JS heap allocation or safepoint occurs while building this area.
-                    // Past the call, the baseline activation needs only its native return
-                    // metadata; the optimized frame owns and traces the live JS values.
-                    // Slot k = k-th word from SP: this, count, closure, locals[, b4Env].
-                    let extraEnv = if hasEnv then 1 else 0
-                    let argCount = names.Length + extraEnv
-                    let pushed = argCount + 3
-                    let area = buf.CallPadFor pushed + Abi.pushSize pushed
-                    buf.AdjustSp(-area)
-                    buf.Load32(Reg.R1, Reg.FP, thisFrameDisp)
-                    buf.Sext32(Reg.R1, Reg.R1)
-                    buf.Store(Reg.SP, 0, Reg.R1)
-                    buf.MovImm(Reg.R1, int64 ((uint64 (argCount + 1))))
-                    buf.Store(Reg.SP, 8, Reg.R1)
-                    buf.Load32(Reg.R1, Reg.FP, 32)
-                    buf.Store(Reg.SP, 16, Reg.R1)
-                    names |> List.iteri (fun i name ->
-                        buf.Load32(Reg.R1, Reg.FP, (localRootDisp emitter name))
+                    // After the site-specific unwind, all edges have the same frame
+                    // and argument order. Only the continuation in R0 differs.
+                    match emitter.BackedgeTransfer with
+                    | Some (pos, _) -> buf.JumpTo pos
+                    | None ->
+                        emitter.BackedgeTransfer <- Some (buf.Position, names)
+                        // No safepoint while building this area. The optimized frame
+                        // takes ownership of the live JS values at the call.
+                        // Slot order: this, count, closure, locals[, b4Env].
+                        let extraEnv = if hasEnv then 1 else 0
+                        let argCount = names.Length + extraEnv
+                        let pushed = argCount + 3
+                        let area = buf.CallPadFor pushed + Abi.pushSize pushed
+                        buf.AdjustSp(-area)
+                        buf.Load32(Reg.R1, Reg.FP, thisFrameDisp)
                         buf.Sext32(Reg.R1, Reg.R1)
-                        buf.Store(Reg.SP, 24 + 8 * i, Reg.R1))
-                    if hasEnv then
-                        buf.Load32(Reg.R1, Reg.FP, envFrameDisp)
-                        buf.Sext32(Reg.R1, Reg.R1)
-                        buf.Store(Reg.SP, 24 + 8 * names.Length, Reg.R1)
-                    buf.Store(heapBase, allocPtrDisp, allocPtr)
-                    buf.CallReg(Reg.R0)
-                    buf.AdjustSp(area)
-                    buf.Mov32(Reg.R0, Reg.R0)
-                    emitReturnRaxWithEpilogue emitter
+                        buf.Store(Reg.SP, 0, Reg.R1)
+                        buf.MovImm(Reg.R1, int64 (argCount + 1))
+                        buf.Store(Reg.SP, 8, Reg.R1)
+                        buf.Load32(Reg.R1, Reg.FP, 32)
+                        buf.Store(Reg.SP, 16, Reg.R1)
+                        names |> List.iteri (fun i name ->
+                            buf.Load32(Reg.R1, Reg.FP, (localRootDisp emitter name))
+                            buf.Sext32(Reg.R1, Reg.R1)
+                            buf.Store(Reg.SP, 24 + 8 * i, Reg.R1))
+                        if hasEnv then
+                            buf.Load32(Reg.R1, Reg.FP, envFrameDisp)
+                            buf.Sext32(Reg.R1, Reg.R1)
+                            buf.Store(Reg.SP, 24 + 8 * names.Length, Reg.R1)
+                        buf.Store(heapBase, allocPtrDisp, allocPtr)
+                        buf.CallReg(Reg.R0)
+                        buf.AdjustSp(area)
+                        buf.Mov32(Reg.R0, Reg.R0)
+                        emitReturnRaxWithEpilogue emitter
                     buf.Depth <- baselineDepth
-                    buf.PatchAllHere(Seq.toList skipPatches)
+                    buf.PatchAllHere(skipPatches)
     | _ -> ()
 
 // ---------------------------------------------------------------------------
@@ -10220,6 +10175,7 @@ and private compileFunctionBodyIntoSlot
         GlobalLexicals = Set.empty
         Parameters = fn.Parameters
         SnapshotLocals = declarationOrderedLocalNames layout fn.SelfBinding fn.Parameters fn.RestParameter fn.Body
+        BackedgeTransfer = None
         RestFrameReadNames = restFrameReadNames
         PlainArgumentsNames = plainArgumentsNames
         Suspend = suspend
@@ -11847,6 +11803,7 @@ let private compileProgramWithOptionsLocked
         GlobalLexicals = globalLexicalDecls |> Seq.map fst |> Set.ofSeq
         Parameters = []
         SnapshotLocals = declarationOrderedLocalNames layout None [] None program.Body
+        BackedgeTransfer = None
         RestFrameReadNames = Set.empty
         PlainArgumentsNames = Set.empty
         Suspend = None

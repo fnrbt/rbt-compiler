@@ -350,7 +350,7 @@ let specGapsQuotation : Expr<JsHeap.Value> =
             else listFromArrayLikeWithLen argumentsList (arrayLikeLength argumentsList)
 
         and applyTo (target: JsHeap.Value) (thisArgument: JsHeap.Value) (argumentsList: JsHeap.Value) allowEmpty =
-            if JsHeap.kind target <> JsHeap.ValueKind.function_ then
+            if not ((%JsHeap.isCallableQuotation) target) then
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "Function.prototype.apply was called on a value that is not a function"))
             elif allowEmpty && not (usable argumentsList) then
                 JsHeap.call0 target thisArgument
