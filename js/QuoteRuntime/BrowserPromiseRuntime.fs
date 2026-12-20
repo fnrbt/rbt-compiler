@@ -7,6 +7,7 @@ module Js.QuoteLang.BrowserPromiseRuntime
 
 open Microsoft.FSharp.Quotations
 module HostTimer = Js.QuoteLang.HostTimer
+module JsArgs = Js.QuoteLang.JsArgs
 module JsClass = Js.QuoteLang.JsClass
 module JsHeap = Js.QuoteLang.JsHeap
 module JsObjectDef = Js.QuoteLang.JsObjectDef
@@ -31,6 +32,7 @@ module private ReactionKind =
     let plain = 0L
     let await = 1L
     let thenable = 2L
+    let capability = 3L
 
 module private Combinator =
     let all = 0L
@@ -50,14 +52,18 @@ module private ControllerSlot =
 let promiseGlobalsQuotation : Expr<JsHeap.Value> =
     <@
         let globalObj = JsHeap.globalThis()
-        let speciesKey = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "Symbol")) (JsHeap.nameLiteral "species")
+        let speciesSymbol = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "Symbol")) (JsHeap.nameLiteral "species")
+        let speciesKey = JsHeap.symbolKey speciesSymbol
+        let aggregatePrototype = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "AggregateError")) (JsHeap.nameLiteral "prototype")
         let reflectConstruct = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "Reflect")) (JsHeap.nameLiteral "construct")
         let moduleTag = JsHeap.symbolKey (JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "Symbol")) (JsHeap.nameLiteral "toStringTag"))
 
-        let typeError (message: JsHeap.Value) =
+        let newTypeError (message: JsHeap.Value) =
             let error = JsHeap.newObjectWithPrototype (JsHeap.runtimeContextGet Layout.ContextSlot.typeErrorPrototype)
-            JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
-            JsHeap.throwValue error
+            (%ErrorRuntime.initErrorQuotation) error (JsHeap.stringLiteral "TypeError") message
+
+        let typeError (message: JsHeap.Value) =
+            JsHeap.throwValue (newTypeError message)
 
         let isFunction (value: JsHeap.Value) =
             (%JsHeap.isCallableQuotation) value
@@ -67,17 +73,21 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             if isFunction thenFn then thenFn
             else typeError (JsHeap.stringLiteral "then is not a function")
 
-        let finallySpecies (receiver: JsHeap.Value) (intrinsic: JsHeap.Value) =
+        let isObjectLike (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.function_ || kind = JsHeap.ValueKind.array
+            || (kind = JsHeap.ValueKind.other && JsHeap.isRegex value = JsHeap.bool true)
+
+        let speciesConstructor (receiver: JsHeap.Value) (intrinsic: JsHeap.Value) =
             let constructor = JsHeap.getInvokingAccessors receiver (JsHeap.nameLiteral "constructor")
-            let kind = JsHeap.kind constructor
-            if kind = JsHeap.ValueKind.undefined then intrinsic
-            elif kind <> JsHeap.ValueKind.object && kind <> JsHeap.ValueKind.function_ && kind <> JsHeap.ValueKind.array then
+            if constructor = JsHeap.undefined() then intrinsic
+            elif not (isObjectLike constructor) then
                 typeError (JsHeap.stringLiteral "Promise constructor is not an object")
             else
                 let species = JsHeap.getByStringInvokingAccessors constructor speciesKey
                 let speciesKind = JsHeap.kind species
                 if speciesKind = JsHeap.ValueKind.undefined || speciesKind = JsHeap.ValueKind.null_ then intrinsic
-                elif speciesKind = JsHeap.ValueKind.function_ then species
+                elif JsHeap.isConstructor species then species
                 else typeError (JsHeap.stringLiteral "Promise species is not a constructor")
 
         let unhandledDrainCell = JsHeap.newArray 1L
@@ -88,12 +98,6 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
 
         and usable (value: JsHeap.Value) =
             not (isUndefinedOrNull value)
-
-        and publish (name: JsHeap.Name) (value: JsHeap.Value) =
-            let globalObj = JsHeap.globalThis()
-            JsHeap.setGlobal name value |> ignore
-            JsHeap.defineOwnData globalObj name value |> ignore
-            value
 
         and reactionQueue () =
             let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseReactionQueue
@@ -213,7 +217,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         and dispatchRejectionEvent (eventType: JsHeap.Value) (promise: JsHeap.Value) (reason: JsHeap.Value) =
             let globalObj = JsHeap.globalThis()
             let dispatch = JsHeap.get globalObj (JsHeap.nameLiteral "dispatchEvent")
-            if JsHeap.kind dispatch = JsHeap.ValueKind.function_ then
+            if isFunction dispatch then
                 let event = makeRejectionEvent eventType false promise reason
                 let result = JsHeap.call1Protected dispatch globalObj event
                 if JsHeap.hasException() then
@@ -221,6 +225,14 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     true
                 else result <> JsHeap.bool false
             else true
+
+        and reportUncaught (reason: JsHeap.Value) (prefix: JsHeap.Value) =
+            let operations = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.domState
+            if JsHeap.kind operations = JsHeap.ValueKind.object then
+                let note = JsHeap.get operations (JsHeap.nameLiteral "noteUncaught")
+                if isFunction note then
+                    JsHeap.call3Protected note operations reason (JsHeap.undefined()) prefix |> ignore
+                    if JsHeap.hasException() then JsHeap.takeException() |> ignore
 
         /// HTML "notify about rejected promises", for one promise of the list: unhandledrejection
         /// (cancelable); not canceled, the reason is reported like an uncaught exception (on the
@@ -232,18 +244,12 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 let globalObj = JsHeap.globalThis()
                 let dispatch = JsHeap.get globalObj (JsHeap.nameLiteral "dispatchEvent")
                 let mutable notCanceled = true
-                if JsHeap.kind dispatch = JsHeap.ValueKind.function_ then
+                if isFunction dispatch then
                     let event = makeRejectionEvent (JsHeap.stringLiteral "unhandledrejection") true promise reason
                     let result = JsHeap.call1Protected dispatch globalObj event
                     if JsHeap.hasException() then JsHeap.takeException() |> ignore
                     elif result = JsHeap.bool false then notCanceled <- false
-                if notCanceled then
-                    let operations = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.domState
-                    if JsHeap.kind operations = JsHeap.ValueKind.object then
-                        let note = JsHeap.get operations (JsHeap.nameLiteral "noteUncaught")
-                        if isFunction note then
-                            JsHeap.call3Protected note operations reason (JsHeap.undefined()) (JsHeap.stringLiteral "(in promise) ") |> ignore
-                            if JsHeap.hasException() then JsHeap.takeException() |> ignore
+                if notCanceled then reportUncaught reason (JsHeap.stringLiteral "(in promise) ")
                 if not (promiseHandled promise) then
                     JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseHandled (JsHeap.int 2L) |> ignore
             JsHeap.undefined()
@@ -308,13 +314,12 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 scheduleReactionDrain() |> ignore
             JsHeap.undefined()
 
-        /// A queue entry whose `kind` is not `plain` is an engine job (stage S4), not a
-        /// `then` reaction: the continuation of an `await`, or the job that calls a
-        /// thenable's `then`. They take their turn in the same FIFO queue.
+        /// Native and custom-capability reactions share the FIFO queue with
+        /// engine jobs (await continuations and thenable assimilation).
         and runReaction (reaction: JsHeap.Value) =
             let kind = JsHeap.intValue (JsHeap.arrayGetIndex reaction ReactionSlot.kind)
-            if kind = ReactionKind.plain then
-                runPlainReaction reaction
+            if kind = ReactionKind.plain || kind = ReactionKind.capability then
+                runPlainReaction reaction (kind = ReactionKind.capability)
             else
                 runEngineJob reaction kind
 
@@ -340,32 +345,10 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 let target = JsHeap.arrayGetIndex reaction ReactionSlot.slotA
                 let thenable = JsHeap.arrayGetIndex reaction ReactionSlot.slotB
                 let thenFn = JsHeap.arrayGetIndex reaction ReactionSlot.slotC
-                let flag = JsHeap.newArray 1L
-                JsHeap.arraySet flag 0L (JsHeap.bool false) |> ignore
-                let resolveCallback (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
-                    if JsHeap.arrayGetIndex flag 0L = JsHeap.bool false then
-                        JsHeap.arraySet flag 0L (JsHeap.bool true) |> ignore
-                        resolvePromiseSpec target value |> ignore
-                    JsHeap.undefined()
-                let rejectCallback (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
-                    if JsHeap.arrayGetIndex flag 0L = JsHeap.bool false then
-                        JsHeap.arraySet flag 0L (JsHeap.bool true) |> ignore
-                        rejectPromise target reason |> ignore
-                    JsHeap.undefined()
-                JsHeap.call2Protected
-                    thenFn
-                    thenable
-                    (JsHeap.functionValue resolveCallback (JsHeap.nameLiteral "Promise.thenableJob.resolve"))
-                    (JsHeap.functionValue rejectCallback (JsHeap.nameLiteral "Promise.thenableJob.reject"))
-                |> ignore
-                if JsHeap.hasException() then
-                    let reason = JsHeap.takeException()
-                    if JsHeap.arrayGetIndex flag 0L = JsHeap.bool false then
-                        JsHeap.arraySet flag 0L (JsHeap.bool true) |> ignore
-                        rejectPromise target reason |> ignore
+                resolvingFunctions target thenFn thenable (JsHeap.undefined()) |> ignore
             JsHeap.undefined()
 
-        and runPlainReaction (reaction: JsHeap.Value) =
+        and runPlainReaction (reaction: JsHeap.Value) (custom: bool) =
             let state = JsHeap.intValue (JsHeap.arrayGetIndex reaction ReactionSlot.state)
             let value = JsHeap.arrayGetIndex reaction ReactionSlot.value
             let child = JsHeap.arrayGetIndex reaction ReactionSlot.slotC
@@ -374,14 +357,20 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.arrayGetIndex reaction ReactionSlot.slotA
                 else
                     JsHeap.arrayGetIndex reaction ReactionSlot.slotB
+            let mutable reject = state = 2L
+            let mutable result = value
             if isFunction handler then
                 let mapped = JsHeap.call1Protected handler (JsHeap.undefined()) value
-                if JsHeap.hasException() then
-                    rejectPromise child (JsHeap.takeException()) |> ignore
-                else
-                    resolvePromise child mapped |> ignore
-            else
-                settlePromise child state value |> ignore
+                reject <- JsHeap.hasException()
+                result <- if reject then JsHeap.takeException() else mapped
+            if custom then
+                let slot = if reject then ControllerSlot.reject else ControllerSlot.resolve
+                // A custom capability can itself throw. This ends only its job,
+                // not the batch of unrelated reactions sharing the drain.
+                JsHeap.call1Protected (JsHeap.arrayGetIndex child slot) (JsHeap.undefined()) result |> ignore
+                if JsHeap.hasException() then reportUncaught (JsHeap.takeException()) (JsHeap.stringLiteral "")
+            elif reject then rejectPromise child result |> ignore
+            else resolvePromise child result |> ignore
             JsHeap.undefined()
 
         and drainPromiseReactions (_thisArg: JsHeap.Value) =
@@ -414,7 +403,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseState (JsHeap.int state) |> ignore
                 JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseValue value |> ignore
                 drainHandlers promise |> ignore
-                if state = 2L then
+                if state = 2L && not (promiseHandled promise) then
                     scheduleUnhandledRejection promise |> ignore
             promise
 
@@ -434,10 +423,6 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         and thenReader (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
             JsHeap.getInvokingAccessors value (JsHeap.nameLiteral "then")
 
-        and isObjectLike (value: JsHeap.Value) =
-            let kind = JsHeap.kind value
-            kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.function_ || kind = JsHeap.ValueKind.array
-
         /// The spec's promise resolve function for any value, engine promises
         /// included: an object with a callable `then` is adopted by a job that calls
         /// that `then` (one turn later), anything else fulfills.
@@ -447,14 +432,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             elif not (isObjectLike value) then
                 settlePromise promise 1L value
             elif value = promise then
-                let error =
-                    JsHeap.newObjectWithPrototype (JsHeap.runtimeContextGet Layout.ContextSlot.typeErrorPrototype)
-                JsHeap.defineOwnData
-                    error
-                    (JsHeap.nameLiteral "message")
-                    (JsHeap.stringLiteral "Chaining cycle detected for promise")
-                |> ignore
-                settlePromise promise 2L error
+                settlePromise promise 2L (newTypeError (JsHeap.stringLiteral "Chaining cycle detected for promise"))
             else
                 // Reading `then` may run a getter; a getter that throws rejects the promise
                 // (the read is a protected call of `thenReader`, held in the intrinsics array).
@@ -531,12 +509,13 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.value
 
         and makeAnyError (errors: JsHeap.Value) =
-            JsObjectDef.defineDefault<PromiseSettledResultBrand> [
-                JsObjectDef.data (JsHeap.nameLiteral "name") (JsHeap.stringLiteral "AggregateError")
-                JsObjectDef.data (JsHeap.nameLiteral "message") (JsHeap.stringLiteral "All promises were rejected")
-                JsObjectDef.data (JsHeap.nameLiteral "errors") errors
-            ]
-            |> JsObjectDef.value
+            // The private list is already in input order. Do not consult the
+            // global binding or run the page's array iterator a second time.
+            let error = JsHeap.newObjectWithPrototype aggregatePrototype
+            (%ErrorRuntime.initErrorQuotation) error (JsHeap.stringLiteral "AggregateError")
+                (JsHeap.stringLiteral "All promises were rejected") |> ignore
+            JsHeap.defineOwnDataWithFlags error (JsHeap.stringLiteral "errors") errors 5L |> ignore
+            error
 
         and forAwaitResult (_thisArg: JsHeap.Value) (result: JsHeap.Value) =
             if isObjectLike result then result
@@ -547,6 +526,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             let kind = JsHeap.kind value
             if isUndefinedOrNull value || value = JsHeap.bool false then false
             elif kind = JsHeap.ValueKind.string then JsHeap.stringLength value <> 0L
+            elif kind = JsHeap.ValueKind.bigint then JsHeap.strictEquals value (JsHeap.bi_from_i64 0L) = JsHeap.bool false
             elif kind = JsHeap.ValueKind.number then
                 let bits = JsHeap.float64Bits value &&& 9223372036854775807L
                 bits <> 0L && bits <= 9218868437227405312L
@@ -802,9 +782,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 if isObjectLike receiver then JsHeap.hiddenGet receiver Layout.hiddenAsyncActivation
                 else JsHeap.undefined()
             if JsHeap.kind act <> JsHeap.ValueKind.array then
-                let error = JsHeap.newObjectWithPrototype (JsHeap.runtimeContextGet Layout.ContextSlot.typeErrorPrototype)
-                JsHeap.defineOwnData error (JsHeap.nameLiteral "message") (JsHeap.stringLiteral "Receiver is not an async generator") |> ignore
-                rejectPromise promise error
+                rejectPromise promise (newTypeError (JsHeap.stringLiteral "Receiver is not an async generator"))
             else
                 let queue = asyncGeneratorQueue act
                 let request = JsHeap.newArray AsyncGen.requestSlots
@@ -857,50 +835,41 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             fn
 
         and promiseThen (thisArg: JsHeap.Value) (onFulfilled: JsHeap.Value) (onRejected: JsHeap.Value) =
-            speciesDerived thisArg (chainReactions thisArg onFulfilled onRejected)
+            // Species lookup and capability construction can throw. The
+            // original promise is not handled until both have succeeded.
+            if not (isPromise thisArg) then
+                typeError (JsHeap.stringLiteral "Promise.prototype.then called on incompatible receiver")
+            else
+                let intrinsic = JsHeap.runtimeContextGet Layout.ContextSlot.promiseConstructor
+                let constructor = speciesConstructor thisArg intrinsic
+                if constructor = intrinsic then chainReactions thisArg onFulfilled onRejected
+                else
+                    let slots = JsHeap.newArray 2L
+                    let result = constructCapability constructor slots
+                    subscribeReaction thisArg (makeReaction ReactionKind.capability onFulfilled onRejected slots)
+                    result
 
         /// PerformPromiseThen with an intrinsic result promise, without consulting @@species.
         and chainReactions (thisArg: JsHeap.Value) (onFulfilled: JsHeap.Value) (onRejected: JsHeap.Value) =
-            // Unlike [[Call]], the promise brand does not pass through a proxy.
-            let state = stateOf thisArg
-            if state < 0L then
-                typeError (JsHeap.stringLiteral "Promise.prototype.then called on incompatible receiver")
-            else
-                let child = makePromise 0L (JsHeap.undefined())
-                let reaction = makeReaction ReactionKind.plain onFulfilled onRejected child
-                markPromiseHandled thisArg |> ignore
-                if state = 0L then
-                    JsHeap.arrayPush (handlersOf thisArg) reaction |> ignore
-                else
-                    queueReaction reaction state (valueOf thisArg) |> ignore
-                child
+            let child = makePromise 0L (JsHeap.undefined())
+            subscribeReaction thisArg (makeReaction ReactionKind.plain onFulfilled onRejected child)
+            child
 
-        /// SpeciesConstructor(promise, %Promise%) for `then`: when `promise.constructor[@@species]`
-        /// names another constructor, the promise `then` returns is built by it, with an
-        /// executor that subscribes its resolving functions to the native derived promise.
-        and speciesDerived (promise: JsHeap.Value) (child: JsHeap.Value) =
-            let ctor = JsHeap.get promise (JsHeap.nameLiteral "constructor")
-            if ctor = JsHeap.runtimeContextGet Layout.ContextSlot.promiseConstructor || not (isObjectLike ctor) then
-                child
+        and subscribeReaction (promise: JsHeap.Value) (reaction: JsHeap.Value) =
+            markPromiseHandled promise |> ignore
+            let state = stateOf promise
+            if state = 0L then
+                JsHeap.arrayPush (handlersOf promise) reaction |> ignore
             else
-                let speciesKey = JsHeap.get (JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Symbol")) (JsHeap.nameLiteral "species")
-                let species = JsHeap.getByValue ctor speciesKey
-                if not (isFunction species) || species = JsHeap.runtimeContextGet Layout.ContextSlot.promiseConstructor then
-                    child
-                else
-                    let executor (_thisArg: JsHeap.Value) (resolve: JsHeap.Value) (reject: JsHeap.Value) =
-                        subscribeMemberThen child resolve reject |> ignore
-                        JsHeap.undefined()
-                    let construct = JsHeap.get (JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Reflect")) (JsHeap.nameLiteral "construct")
-                    let args = JsHeap.newArray 0L
-                    JsHeap.arrayPush args (JsHeap.functionValue executor (JsHeap.nameLiteral "Promise.speciesExecutor")) |> ignore
-                    JsHeap.call2 construct (JsHeap.undefined()) species args
+                queueReaction reaction state (valueOf promise) |> ignore
 
         and promiseCatch (thisArg: JsHeap.Value) (onRejected: JsHeap.Value) =
             // catch is generic: invoke the receiver's then, including a proxy's wrapper.
             JsHeap.call2 (getThen thisArg) thisArg (JsHeap.undefined()) onRejected
 
         and constructCapability (constructor: JsHeap.Value) (slots: JsHeap.Value) =
+            if not (JsHeap.isConstructor constructor) then
+                typeError (JsHeap.stringLiteral "Promise capability requires a constructor") |> ignore
             JsHeap.arraySet slots ControllerSlot.resolve (JsHeap.undefined()) |> ignore
             JsHeap.arraySet slots ControllerSlot.reject (JsHeap.undefined()) |> ignore
             let executor (_thisArg: JsHeap.Value) (resolve: JsHeap.Value) (reject: JsHeap.Value) =
@@ -912,7 +881,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.arraySet slots ControllerSlot.reject reject |> ignore
                     JsHeap.undefined()
             let args = JsHeap.newArray 0L
-            JsHeap.arrayPush args (JsHeap.functionValue executor (JsHeap.nameLiteral "Promise.capabilityExecutor")) |> ignore
+            JsHeap.arrayPush args (JsHeap.functionValue executor (JsHeap.nameLiteral "")) |> ignore
             let promise = JsHeap.call2 reflectConstruct (JsHeap.undefined()) constructor args
             if isFunction (JsHeap.arrayGetIndex slots ControllerSlot.resolve)
                && isFunction (JsHeap.arrayGetIndex slots ControllerSlot.reject) then promise
@@ -935,13 +904,13 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             let cleanup = resolveWithConstructor constructor (JsHeap.call0 onFinally (JsHeap.undefined()))
             let restore (_thisArg: JsHeap.Value) =
                 if rejected = JsHeap.bool true then JsHeap.throwValue value else value
-            JsHeap.call1 (getThen cleanup) cleanup (JsHeap.functionValue restore (JsHeap.nameLiteral "Promise.finallyRestore"))
+            JsHeap.call1 (getThen cleanup) cleanup (JsHeap.functionValue restore (JsHeap.nameLiteral ""))
 
         and promiseFinally (thisArg: JsHeap.Value) (onFinally: JsHeap.Value) =
             if not (isObjectLike thisArg) then
                 typeError (JsHeap.stringLiteral "Promise.prototype.finally called on non-object")
             else
-                let constructor = finallySpecies thisArg (JsHeap.runtimeContextGet Layout.ContextSlot.promiseConstructor)
+                let constructor = speciesConstructor thisArg (JsHeap.runtimeContextGet Layout.ContextSlot.promiseConstructor)
                 if isFunction onFinally then
                     let fulfilled (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
                         finallyContinuation constructor onFinally value (JsHeap.bool false)
@@ -950,47 +919,61 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.call2
                         (getThen thisArg)
                         thisArg
-                        (JsHeap.functionValue fulfilled (JsHeap.nameLiteral "Promise.finallyFulfilled"))
-                        (JsHeap.functionValue rejected (JsHeap.nameLiteral "Promise.finallyRejected"))
+                        (JsHeap.functionValue fulfilled (JsHeap.nameLiteral ""))
+                        (JsHeap.functionValue rejected (JsHeap.nameLiteral ""))
                 else
                     JsHeap.call2 (getThen thisArg) thisArg onFinally onFinally
 
-        and promiseCtor (thisArg: JsHeap.Value) (executor: JsHeap.Value) =
-            let promise = thisArg
-            initPromise promise 0L (JsHeap.undefined()) |> ignore
-            if isFunction executor then
-                let resolveCallback (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        /// A resolve/reject pair shares one AlreadyResolved cell. Taking the
+        /// lock precedes even reading `then`: its getter can re-enter either
+        /// function, and adoption can leave the promise pending for many turns.
+        and resolvingFunctions (promise: JsHeap.Value) (executor: JsHeap.Value) (receiver: JsHeap.Value) (slots: JsHeap.Value) =
+            let mutable called = JsHeap.bool false
+            let resolveCallback (_this: JsHeap.Value) (value: JsHeap.Value) =
+                if called = JsHeap.bool false then
+                    called <- JsHeap.bool true
                     resolvePromise promise value |> ignore
-                    JsHeap.undefined()
-                let rejectCallback (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
+                JsHeap.undefined()
+            let rejectCallback (_this: JsHeap.Value) (reason: JsHeap.Value) =
+                if called = JsHeap.bool false then
+                    called <- JsHeap.bool true
                     rejectPromise promise reason |> ignore
-                    JsHeap.undefined()
-                JsHeap.call2Protected
-                    executor
-                    (JsHeap.undefined())
-                    (JsHeap.functionValue resolveCallback (JsHeap.nameLiteral "Promise.resolveCallback"))
-                    (JsHeap.functionValue rejectCallback (JsHeap.nameLiteral "Promise.rejectCallback"))
-                |> ignore
+                JsHeap.undefined()
+            let resolve = JsHeap.functionValue resolveCallback (JsHeap.nameLiteral "")
+            let reject = JsHeap.functionValue rejectCallback (JsHeap.nameLiteral "")
+            if slots = JsHeap.undefined() then
+                JsHeap.call2Protected executor receiver resolve reject |> ignore
                 if JsHeap.hasException() then
-                    rejectPromise promise (JsHeap.takeException()) |> ignore
+                    let reason = JsHeap.takeException()
+                    if called = JsHeap.bool false then
+                        called <- JsHeap.bool true
+                        rejectPromise promise reason |> ignore
+            else
+                JsHeap.arraySet slots ControllerSlot.resolve resolve |> ignore
+                JsHeap.arraySet slots ControllerSlot.reject reject |> ignore
             promise
 
-        and promiseWithResolvers (_thisArg: JsHeap.Value) =
-            let promise = makePromise 0L (JsHeap.undefined())
-            let resolveCallback (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
-                resolvePromise promise value |> ignore
-                JsHeap.undefined()
-            let rejectCallback (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
-                rejectPromise promise reason |> ignore
-                JsHeap.undefined()
+        and promiseCall (_this: JsHeap.Value) (_executor: JsHeap.Value) =
+            typeError (JsHeap.stringLiteral "Promise constructor requires 'new'")
+
+        and promiseCtor (thisArg: JsHeap.Value) (executor: JsHeap.Value) =
+            if not (isFunction executor) then typeError (JsHeap.stringLiteral "Promise executor is not callable")
+            else
+                initPromise thisArg 0L (JsHeap.undefined()) |> ignore
+                resolvingFunctions thisArg executor (JsHeap.undefined()) (JsHeap.undefined())
+
+        and newCapability (constructor: JsHeap.Value) (slots: JsHeap.Value) =
+            if constructor = JsHeap.runtimeContextGet Layout.ContextSlot.promiseConstructor then
+                resolvingFunctions (makePromise 0L (JsHeap.undefined())) (JsHeap.undefined()) (JsHeap.undefined()) slots
+            else constructCapability constructor slots
+
+        and promiseWithResolvers (constructor: JsHeap.Value) =
+            let slots = JsHeap.newArray 2L
+            let promise = newCapability constructor slots
             JsObjectDef.defineDefault<PromiseCapabilityBrand> [
                 JsObjectDef.data (JsHeap.nameLiteral "promise") promise
-                JsObjectDef.data
-                    (JsHeap.nameLiteral "resolve")
-                    (JsHeap.functionValue resolveCallback (JsHeap.nameLiteral "Promise.withResolvers.resolve"))
-                JsObjectDef.data
-                    (JsHeap.nameLiteral "reject")
-                    (JsHeap.functionValue rejectCallback (JsHeap.nameLiteral "Promise.withResolvers.reject"))
+                JsObjectDef.data (JsHeap.nameLiteral "resolve") (JsHeap.arrayGetIndex slots ControllerSlot.resolve)
+                JsObjectDef.data (JsHeap.nameLiteral "reject") (JsHeap.arrayGetIndex slots ControllerSlot.reject)
             ]
             |> JsObjectDef.value
 
@@ -1000,10 +983,36 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 makePromise 1L value
             else resolveWithConstructor constructor value
 
-        and promiseReject (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
-            let promise = makePromise 0L (JsHeap.undefined())
-            rejectPromise promise reason |> ignore
-            promise
+        and rejectWithConstructor (constructor: JsHeap.Value) (reason: JsHeap.Value) =
+            if constructor = JsHeap.runtimeContextGet Layout.ContextSlot.promiseConstructor then
+                rejectPromise (makePromise 0L (JsHeap.undefined())) reason
+            else
+                let slots = JsHeap.newArray 2L
+                let promise = constructCapability constructor slots
+                JsHeap.call1 (JsHeap.arrayGetIndex slots ControllerSlot.reject) (JsHeap.undefined()) reason |> ignore
+                promise
+
+        and promiseReject (constructor: JsHeap.Value) (reason: JsHeap.Value) =
+            rejectWithConstructor constructor reason
+
+        and promiseTry (constructor: JsHeap.Value) (callback: JsHeap.Value) =
+            if not (isObjectLike constructor) then typeError (JsHeap.stringLiteral "Promise.try requires an object")
+            elif not (isFunction callback) then
+                rejectWithConstructor constructor (newTypeError (JsHeap.stringLiteral "Promise.try callback is not callable"))
+            else
+                let args = JsArgs.current()
+                let count = JsArgs.count args
+                let result =
+                    if count <= 1L then JsHeap.call0Protected callback (JsHeap.undefined())
+                    else
+                        let list = JsHeap.newArray (count - 1L)
+                        let mutable i = 1L
+                        while i < count do
+                            JsHeap.arraySet list (i - 1L) (JsArgs.at args i) |> ignore
+                            i <- i + 1L
+                        JsHeap.callProtected callback (JsHeap.undefined()) list
+                if JsHeap.hasException() then rejectWithConstructor constructor (JsHeap.takeException())
+                else resolveWithConstructor constructor result
 
         and importSpecifierString (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
             JsHeap.toString value
@@ -1020,9 +1029,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
                 let load = JsHeap.arrayGetIndex intrinsics JsHeap.IteratorIntrinsic.loadModule
                 if not (isFunction load) then
-                    let error = JsHeap.newObjectWithPrototype (JsHeap.runtimeContextGet Layout.ContextSlot.typeErrorPrototype)
-                    JsHeap.defineOwnData error (JsHeap.nameLiteral "message") (JsHeap.stringLiteral "No module loader is installed") |> ignore
-                    rejectPromise promise error |> ignore
+                    rejectPromise promise (newTypeError (JsHeap.stringLiteral "No module loader is installed")) |> ignore
                 else
                     let run (_receiver: JsHeap.Value) =
                         let result = JsHeap.call2Protected load (JsHeap.undefined()) text sourceId
@@ -1082,16 +1089,21 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
 
         /// The initial count includes the iterator itself: synchronous callbacks
         /// from a custom resolve must not finish the list before iteration ends.
-        and completeMember (controller: JsHeap.Value) =
+        and completeMember (controller: JsHeap.Value) (iteratorDone: bool) =
             let remaining = JsHeap.intValue (JsHeap.arrayGetIndex controller ControllerSlot.remaining) - 1L
             JsHeap.arraySet controller ControllerSlot.remaining (JsHeap.int remaining) |> ignore
-            if remaining = 0L then
+            if remaining <> 0L then JsHeap.undefined()
+            else
                 let values = JsHeap.arrayGetIndex controller ControllerSlot.values
                 if JsHeap.arrayGetIndex controller ControllerSlot.kind = JsHeap.int Combinator.any then
-                    JsHeap.call1 (JsHeap.arrayGetIndex controller ControllerSlot.reject) (JsHeap.undefined()) (makeAnyError values) |> ignore
+                    let error = makeAnyError values
+                    // At iterator exhaustion IfAbruptRejectPromise calls reject
+                    // outside the protected operation. A throwing reject must
+                    // propagate unchanged, not be called again with its own error.
+                    if iteratorDone then JsHeap.throwValue error
+                    else JsHeap.call1 (JsHeap.arrayGetIndex controller ControllerSlot.reject) (JsHeap.undefined()) error
                 else
-                    JsHeap.call1 (JsHeap.arrayGetIndex controller ControllerSlot.resolve) (JsHeap.undefined()) values |> ignore
-            JsHeap.undefined()
+                    JsHeap.call1 (JsHeap.arrayGetIndex controller ControllerSlot.resolve) (JsHeap.undefined()) values
 
         and recordMember (controller: JsHeap.Value) (index: JsHeap.Value) (value: JsHeap.Value) (fulfilled: bool) =
             let item =
@@ -1099,7 +1111,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 elif fulfilled then makeSettledResult (JsHeap.stringLiteral "fulfilled") (JsHeap.nameLiteral "value") value
                 else makeSettledResult (JsHeap.stringLiteral "rejected") (JsHeap.nameLiteral "reason") value
             JsHeap.arraySet (JsHeap.arrayGetIndex controller ControllerSlot.values) (JsHeap.intValue index) item |> ignore
-            completeMember controller
+            completeMember controller false
 
         and subscribeMember (controller: JsHeap.Value) (target: JsHeap.Value) =
             let resolve = JsHeap.arrayGetIndex controller ControllerSlot.resolve
@@ -1129,10 +1141,10 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                         recordMember controller slot reason false
                 let onFulfilled =
                     if kind = Combinator.any then resolve
-                    else JsHeap.functionValue fulfilled (JsHeap.nameLiteral "Promise.fulfillElement")
+                    else JsHeap.functionValue fulfilled (JsHeap.nameLiteral "")
                 let onRejected =
                     if kind = Combinator.all then reject
-                    else JsHeap.functionValue rejected (JsHeap.nameLiteral "Promise.rejectElement")
+                    else JsHeap.functionValue rejected (JsHeap.nameLiteral "")
                 subscribeMemberThen target onFulfilled onRejected
 
         and performCombinator (constructor: JsHeap.Value) (controller: JsHeap.Value) (iterable: JsHeap.Value) =
@@ -1158,30 +1170,12 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                             subscribeMember controller target |> ignore
                             JsHeap.arraySet controller ControllerSlot.activeIterator (JsHeap.undefined()) |> ignore
                     if JsHeap.arrayGetIndex controller ControllerSlot.kind <> JsHeap.int Combinator.race then
-                        completeMember controller |> ignore
+                        completeMember controller true |> ignore
                     JsHeap.undefined()
 
         and promiseCombinator (constructor: JsHeap.Value) (iterable: JsHeap.Value) (kind: int64) =
             let controller = JsHeap.newArray ControllerSlot.count
-            let result =
-                if constructor = JsHeap.runtimeContextGet Layout.ContextSlot.promiseConstructor then
-                    let promise = makePromise 0L (JsHeap.undefined())
-                    // Lock on the first call even if adopting a still-pending thenable.
-                    let mutable called = JsHeap.bool false
-                    let resolve (_this: JsHeap.Value) (value: JsHeap.Value) =
-                        if called = JsHeap.bool false then
-                            called <- JsHeap.bool true
-                            resolvePromise promise value |> ignore
-                        JsHeap.undefined()
-                    let reject (_this: JsHeap.Value) (reason: JsHeap.Value) =
-                        if called = JsHeap.bool false then
-                            called <- JsHeap.bool true
-                            rejectPromise promise reason |> ignore
-                        JsHeap.undefined()
-                    JsHeap.arraySet controller ControllerSlot.resolve (JsHeap.functionValue resolve (JsHeap.nameLiteral "Promise.combinatorResolve")) |> ignore
-                    JsHeap.arraySet controller ControllerSlot.reject (JsHeap.functionValue reject (JsHeap.nameLiteral "Promise.combinatorReject")) |> ignore
-                    promise
-                else constructCapability constructor controller
+            let result = newCapability constructor controller
             JsHeap.arraySet controller ControllerSlot.kind (JsHeap.int kind) |> ignore
             JsHeap.arraySet controller ControllerSlot.activeIterator (JsHeap.undefined()) |> ignore
             if kind <> Combinator.race then
@@ -1210,12 +1204,14 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         and promiseAny (constructor: JsHeap.Value) (iterable: JsHeap.Value) =
             promiseCombinator constructor iterable Combinator.any
 
+        and promiseSpecies (receiver: JsHeap.Value) = receiver
+
         let objectCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Object")
         let objectProtoCandidate = JsHeap.get objectCtor (JsHeap.nameLiteral "prototype")
         let objectPrototype = if usable objectProtoCandidate then objectProtoCandidate else JsHeap.null_()
 
         let promiseClass =
-            JsClass.defineClass<PromiseBrand, _> (JsHeap.nameLiteral "Promise") promiseCtor objectPrototype
+            JsClass.defineClass<PromiseBrand, _> (JsHeap.nameLiteral "Promise") promiseCall objectPrototype
             |> JsClass.defineNamedStaticMethod
                 (JsHeap.nameLiteral "resolve")
                 (JsHeap.nameLiteral "Promise.resolve")
@@ -1241,6 +1237,10 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "Promise.any")
                 promiseAny
             |> JsClass.defineNamedStaticMethod
+                (JsHeap.nameLiteral "try")
+                (JsHeap.nameLiteral "Promise.try")
+                promiseTry
+            |> JsClass.defineNamedStaticMethod
                 (JsHeap.nameLiteral "withResolvers")
                 (JsHeap.nameLiteral "Promise.withResolvers")
                 promiseWithResolvers
@@ -1261,6 +1261,17 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "Promise.finally")
                 promiseFinally
             |> JsClass.prototypeValue
+
+        let promiseConstructor = JsClass.classConstructor promiseClass
+        JsHeap.hiddenSet promiseConstructor JsHeap.HiddenSlot.constructImplementation
+            (JsHeap.functionValue promiseCtor (JsHeap.nameLiteral "Promise")) |> ignore
+        JsHeap.hiddenSet promiseConstructor JsHeap.HiddenSlot.constructDefaultPrototype promisePrototype |> ignore
+        JsHeap.setOwnPropertyFlagsByValue promiseConstructor (JsHeap.stringLiteral "prototype") 0L |> ignore
+        let speciesDescriptor = JsHeap.newObject()
+        JsHeap.defineOwnData speciesDescriptor (JsHeap.nameLiteral "get")
+            (JsHeap.functionValue promiseSpecies (JsHeap.nameLiteral "get [Symbol.species]")) |> ignore
+        JsHeap.defineOwnData speciesDescriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool true) |> ignore
+        JsHeap.defineProperty promiseConstructor speciesSymbol speciesDescriptor |> ignore
 
         JsObjectDef.ofValue<PromiseBrand> promisePrototype
         |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "Promise") false false true
@@ -1313,7 +1324,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.asyncGeneratorInitFunction
                 (JsHeap.functionValue asyncGeneratorInitFunction (JsHeap.nameLiteral "asyncGeneratorInitFunction")) |> ignore
         JsHeap.runtimeContextSet Layout.ContextSlot.promisePrototype promisePrototype |> ignore
-        JsHeap.runtimeContextSet Layout.ContextSlot.promiseConstructor (JsClass.classConstructor promiseClass) |> ignore
+        JsHeap.runtimeContextSet Layout.ContextSlot.promiseConstructor promiseConstructor |> ignore
         JsHeap.runtimeContextSet
             Layout.ContextSlot.promiseNew
             (JsHeap.functionValue promiseNewIntrinsic (JsHeap.nameLiteral "promiseNew")) |> ignore
@@ -1325,7 +1336,9 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue promiseAwaitIntrinsic (JsHeap.nameLiteral "promiseAwait")) |> ignore
         JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseReactionDrain (reactionDrainCallback()) |> ignore
         unhandledDrainCallback() |> ignore
-        publish (JsHeap.nameLiteral "Promise") (JsClass.classConstructor promiseClass)
+        JsHeap.defineOwnDataWithFlags globalObj (JsHeap.stringLiteral "Promise") promiseConstructor 5L |> ignore
+        JsHeap.setGlobal (JsHeap.nameLiteral "Promise") promiseConstructor |> ignore
+        promiseConstructor
     @>
 
 let promiseDeferTimerReactionsQuotation : Expr<JsHeap.Value> =

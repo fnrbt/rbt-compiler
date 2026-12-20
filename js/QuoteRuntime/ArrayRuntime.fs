@@ -15,6 +15,17 @@ type ArrayPrototypeBrand = ArrayPrototypeBrand
 type ArrayConstructorBrand = ArrayConstructorBrand
 type ArrayIteratorPrototypeBrand = ArrayIteratorPrototypeBrand
 
+/// CreateDataPropertyOrThrow for a constructor-provided result. The target may
+/// already have a descriptor, inherit a setter, or be a proxy. Keep inherited
+/// descriptor fields out of the definition even if Object.prototype changed.
+let internal createDataPropertyOrThrowQuotation = <@ fun (target: JsHeap.Value) (key: JsHeap.Value) (value: JsHeap.Value) ->
+    let descriptor = JsHeap.newObjectWithPrototype (JsHeap.null_())
+    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "value") value |> ignore
+    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "writable") (JsHeap.bool true) |> ignore
+    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "enumerable") (JsHeap.bool true) |> ignore
+    JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool true) |> ignore
+    JsHeap.defineProperty target key descriptor |> ignore @>
+
 let prototypeMethodsQuotation : Expr<JsHeap.Value> =
     <@
         let reflect = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Reflect")
@@ -98,20 +109,14 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             JsHeap.toString (indexNumber index)
 
         and itemAt (arrayLike: JsHeap.Value) (index: int64) =
-            if isArray arrayLike then
-                if JsHeap.arrayHasIndex arrayLike index then
-                    JsHeap.arrayGetIndex arrayLike index
-                else
-                    JsHeap.getFromPrototypeByString (JsHeap.prototypeOf arrayLike) arrayLike (indexKey index)
+            if isArray arrayLike && JsHeap.arrayHasIndex arrayLike index then
+                JsHeap.arrayGetIndex arrayLike index
             else
+                // A hole may still have an own descriptor on the companion.
                 JsHeap.getByStringInvokingAccessors arrayLike (indexKey index)
 
         and hasItem (arrayLike: JsHeap.Value) (index: int64) =
-            if isArray arrayLike then
-                if JsHeap.arrayHasIndex arrayLike index then true
-                else
-                    let prototype = JsHeap.prototypeOf arrayLike
-                    usable prototype && JsHeap.hasByValue prototype (indexKey index) = JsHeap.bool true
+            if isArray arrayLike && JsHeap.arrayHasIndex arrayLike index then true
             elif isString arrayLike then
                 index >= 0L && index < JsHeap.stringLength arrayLike
             else
@@ -128,8 +133,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             else setArrayLike arrayLike (indexKey index) value
 
         and setLength (arrayLike: JsHeap.Value) (length: int64) =
-            if isArray arrayLike then JsHeap.set arrayLike (JsHeap.nameLiteral "length") (JsHeap.int length) |> ignore
-            else setArrayLike arrayLike (JsHeap.stringLiteral "length") (JsHeap.int length)
+            if isArray arrayLike then JsHeap.set arrayLike (JsHeap.nameLiteral "length") (indexNumber length) |> ignore
+            else setArrayLike arrayLike (JsHeap.stringLiteral "length") (indexNumber length)
 
         and deleteItem (arrayLike: JsHeap.Value) (index: int64) =
             if isArray arrayLike then JsHeap.arraySetHole arrayLike index |> ignore
@@ -159,10 +164,6 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and arrayShift (obj: JsHeap.Value) =
             if isArray obj then JsHeap.call0 denseShift obj else removeEnd obj true
-
-        and appendHole (array: JsHeap.Value) =
-            let len = JsHeap.arrayLength array
-            JsHeap.arraySetHole array len |> ignore
 
         and publishValue (globalObj: JsHeap.Value) (name: JsHeap.Name) (value: JsHeap.Value) =
             JsHeap.defineOwnData globalObj name value |> ignore
@@ -205,20 +206,6 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 index <- length
             index
 
-        and appendConcatArrayOrValue (result: JsHeap.Value) (value: JsHeap.Value) =
-            if isArraySpec value then
-                let len = lengthOf value
-                let mutable i = 0L
-                while i < len do
-                    if hasItem value i then
-                        JsHeap.arrayPush result (itemAt value i) |> ignore
-                    else
-                        appendHole result
-                    i <- i + 1L
-            else
-                JsHeap.arrayPush result value |> ignore
-            result
-
         and copyConcatSourceDenseOrSparse (dst: JsHeap.Value) (dstOff: int64) (src: JsHeap.Value) =
             let len = JsHeap.arrayLength src
             let copied = JsHeap.arrayCopyDenseRange dst dstOff src
@@ -228,21 +215,6 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     if hasItem src j then
                         JsHeap.arraySet dst (dstOff + j) (itemAt src j) |> ignore
                     j <- j + 1L
-
-        and appendFlatMappedOrValue (result: JsHeap.Value) (value: JsHeap.Value) =
-            if isArraySpec value then
-                let len = lengthOf value
-                let valIsArr = isArray value
-                let mutable i = 0L
-                while i < len do
-                    if valIsArr && JsHeap.arrayHasIndex value i then
-                        JsHeap.arrayPush result (JsHeap.arrayGetIndex value i) |> ignore
-                    elif hasItem value i then
-                        JsHeap.arrayPush result (itemAt value i) |> ignore
-                    i <- i + 1L
-            else
-                JsHeap.arrayPush result value |> ignore
-            result
 
         and arrayLengthArg (value: JsHeap.Value) =
             let bits = JsHeap.float64Bits value
@@ -366,31 +338,33 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             JsHeap.undefined()
 
-        /// ArraySpeciesCreate(original, length) when `original` is an array whose
-        /// constructor might not be Array (a subclass instance, a changed prototype or
-        /// `constructor`): the array the species constructor made, else undefined (the
-        /// caller makes a plain array). A plain array answers after a few loads.
+        /// Only undefined means the caller should allocate a fresh array. A custom
+        /// constructor can return any object, including an existing array or proxy.
         and speciesTarget (original: JsHeap.Value) (length: int64) =
             if not (isArraySpec original) || JsHeap.arrayConcatPristineFast original then
                 JsHeap.undefined()
             else
                 let create = intrinsic JsHeap.IteratorIntrinsic.arraySpeciesCreate
                 if JsHeap.kind create = JsHeap.ValueKind.function_ then
-                    let created = JsHeap.call2 create (JsHeap.undefined()) original (JsHeap.int length)
-                    if isArray created then created else JsHeap.undefined()
+                    JsHeap.call2 create (JsHeap.undefined()) original (indexNumber length)
                 else
                     JsHeap.undefined()
 
-        /// The species array with no elements yet, or a new plain one.
-        and speciesEmpty (original: JsHeap.Value) =
-            let created = speciesTarget original 0L
-            if isArray created then created else JsHeap.newArray 0L
+        and createResultItem (target: JsHeap.Value) (index: int64) (value: JsHeap.Value) =
+            (%createDataPropertyOrThrowQuotation) target (indexKey index) value
+
+        /// Filter and FlattenIntoArray count emitted items from zero, independently
+        /// of the result's length. Only a fresh plain array can use its push cursor.
+        and appendResult (target: JsHeap.Value) (custom: bool) (index: int64) (value: JsHeap.Value) =
+            if custom then createResultItem target index value
+            else JsHeap.arrayPush target value |> ignore
+            index + 1L
 
         and arrayMap (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let len = lengthOf thisArg
             requireCallback callback
             let created = speciesTarget thisArg len
-            let resultIsPlain = not (isArray created)
+            let resultIsPlain = created = JsHeap.undefined()
             let result = if resultIsPlain then newArrayWithLength len else created
             let thisIsArr = isArray thisArg
             let mutable i = 0L
@@ -398,78 +372,88 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 if thisIsArr && JsHeap.arrayHasIndex thisArg i then
                     let mapped = callback3 callback callbackThis (JsHeap.arrayGetIndex thisArg i) i thisArg
                     if resultIsPlain then JsHeap.arraySet result i mapped |> ignore
-                    else setItem result i mapped
+                    else createResultItem result i mapped
                 elif hasItem thisArg i then
                     let mapped = callback3 callback callbackThis (itemAt thisArg i) i thisArg
                     if resultIsPlain then JsHeap.arraySet result i mapped |> ignore
-                    else setItem result i mapped
+                    else createResultItem result i mapped
                 i <- i + 1L
             result
 
         and arrayFilter (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let len = lengthOf thisArg
             requireCallback callback
-            let result = speciesEmpty thisArg
+            let created = speciesTarget thisArg 0L
+            let custom = created <> JsHeap.undefined()
+            let result = if custom then created else JsHeap.newArray 0L
             let thisIsArr = isArray thisArg
+            let mutable next = 0L
             let mutable i = 0L
             while i < len do
                 if thisIsArr && JsHeap.arrayHasIndex thisArg i then
                     let value = JsHeap.arrayGetIndex thisArg i
                     if truthy (callback3 callback callbackThis value i thisArg) then
-                        JsHeap.arrayPush result value |> ignore
+                        next <- appendResult result custom next value
                 elif hasItem thisArg i then
                     let value = itemAt thisArg i
                     if truthy (callback3 callback callbackThis value i thisArg) then
-                        JsHeap.arrayPush result value |> ignore
+                        next <- appendResult result custom next value
                 i <- i + 1L
             result
+
+        and appendFlat (result: JsHeap.Value) (custom: bool) (start: int64) (value: JsHeap.Value) (depth: int64) =
+            if depth > 0L && isArraySpec value then
+                let len = lengthOf value
+                let valIsArr = isArray value
+                let mutable next = start
+                let mutable i = 0L
+                while i < len do
+                    if valIsArr && JsHeap.arrayHasIndex value i then
+                        next <- appendFlat result custom next (JsHeap.arrayGetIndex value i) (depth - 1L)
+                    elif hasItem value i then
+                        next <- appendFlat result custom next (itemAt value i) (depth - 1L)
+                    i <- i + 1L
+                next
+            else
+                appendResult result custom start value
 
         and arrayFlatMap (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let len = lengthOf thisArg
             requireCallback callback
-            let result = speciesEmpty thisArg
+            let created = speciesTarget thisArg 0L
+            let custom = created <> JsHeap.undefined()
+            let result = if custom then created else JsHeap.newArray 0L
             let thisIsArr = isArray thisArg
+            let mutable next = 0L
             let mutable i = 0L
             while i < len do
                 if thisIsArr && JsHeap.arrayHasIndex thisArg i then
                     let mapped = callback3 callback callbackThis (JsHeap.arrayGetIndex thisArg i) i thisArg
-                    appendFlatMappedOrValue result mapped |> ignore
+                    next <- appendFlat result custom next mapped 1L
                 elif hasItem thisArg i then
                     let mapped = callback3 callback callbackThis (itemAt thisArg i) i thisArg
-                    appendFlatMappedOrValue result mapped |> ignore
+                    next <- appendFlat result custom next mapped 1L
                 i <- i + 1L
             result
 
-        and appendFlat (result: JsHeap.Value) (value: JsHeap.Value) (depth: int64) =
-            if depth > 0L && isArraySpec value then
-                let len = lengthOf value
-                let valIsArr = isArray value
-                let mutable i = 0L
-                while i < len do
-                    if valIsArr && JsHeap.arrayHasIndex value i then
-                        appendFlat result (JsHeap.arrayGetIndex value i) (depth - 1L) |> ignore
-                    elif hasItem value i then
-                        appendFlat result (itemAt value i) (depth - 1L) |> ignore
-                    i <- i + 1L
-            else
-                JsHeap.arrayPush result value |> ignore
-            result
-
         and arrayFlat (thisArg: JsHeap.Value) (depthArg: JsHeap.Value) =
+            let len = lengthOf thisArg
             let depth =
                 if depthArg = JsHeap.undefined() then
                     1L
                 else
                     intOrZero depthArg
-            let len = lengthOf thisArg
-            let result = speciesEmpty thisArg
+            let created = speciesTarget thisArg 0L
+            let custom = created <> JsHeap.undefined()
+            let result = if custom then created else JsHeap.newArray 0L
             let thisIsArr = isArray thisArg
+            let mutable next = 0L
             let mutable i = 0L
             while i < len do
                 if thisIsArr && JsHeap.arrayHasIndex thisArg i then
-                    appendFlat result (JsHeap.arrayGetIndex thisArg i) depth |> ignore
+                    next <- appendFlat result custom next (JsHeap.arrayGetIndex thisArg i) depth
                 elif hasItem thisArg i then
-                    appendFlat result (itemAt thisArg i) depth |> ignore
+                    next <- appendFlat result custom next (itemAt thisArg i) depth
                 i <- i + 1L
             result
 
@@ -706,40 +690,39 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             thisArg
 
+        /// Both slice and splice copy present indices to the species result, then
+        /// Set its length. Missing source indices do not touch the corresponding key.
+        and copySpeciesRange (source: JsHeap.Value) (start: int64) (count: int64) =
+            let created = speciesTarget source count
+            if created <> JsHeap.undefined() then
+                let mutable n = 0L
+                while n < count do
+                    if hasItem source (start + n) then
+                        createResultItem created n (itemAt source (start + n))
+                    n <- n + 1L
+                setLength created count
+                created
+            else
+                let result = newArrayWithLength count
+                let sourceIsArray = isArray source
+                let mutable n = 0L
+                if sourceIsArray && start = 0L && count = JsHeap.arrayLength source then
+                    n <- JsHeap.arrayCopyDenseRange result 0L source
+                while n < count do
+                    let i = start + n
+                    if sourceIsArray && JsHeap.arrayHasIndex source i then
+                        JsHeap.arraySet result n (JsHeap.arrayGetIndex source i) |> ignore
+                    elif hasItem source i then
+                        JsHeap.arraySet result n (itemAt source i) |> ignore
+                    n <- n + 1L
+                result
+
         and arraySlice (thisArg: JsHeap.Value) (startArg: JsHeap.Value) (endArg: JsHeap.Value) =
             let len = lengthOf thisArg
             let startIndex = clampIndex len 0L startArg
             let endIndex = clampIndex len len endArg
-            let sliceLen = if endIndex > startIndex then endIndex - startIndex else 0L
-            let created = speciesTarget thisArg sliceLen
-            let thisIsArr = isArray thisArg
-            if isArray created then
-                // A species array: elements by index (holes stay absent), then the length.
-                let mutable n = 0L
-                let mutable i = startIndex
-                while i < endIndex do
-                    if thisIsArr && JsHeap.arrayHasIndex thisArg i then
-                        setItem created n (JsHeap.arrayGetIndex thisArg i)
-                    elif hasItem thisArg i then
-                        setItem created n (itemAt thisArg i)
-                    i <- i + 1L
-                    n <- n + 1L
-                setLength created n
-                created
-            elif sliceLen = 0L then
-                JsHeap.newArray 0L
-            else
-                let result = newArrayWithLength sliceLen
-                let mutable i = startIndex
-                if thisIsArr && startIndex = 0L && endIndex = JsHeap.arrayLength thisArg then
-                    i <- JsHeap.arrayCopyDenseRange result 0L thisArg
-                while i < endIndex do
-                    if thisIsArr && JsHeap.arrayHasIndex thisArg i then
-                        JsHeap.arraySet result (i - startIndex) (JsHeap.arrayGetIndex thisArg i) |> ignore
-                    elif hasItem thisArg i then
-                        JsHeap.arraySet result (i - startIndex) (itemAt thisArg i) |> ignore
-                    i <- i + 1L
-                result
+            let count = if endIndex > startIndex then endIndex - startIndex else 0L
+            copySpeciesRange thisArg startIndex count
 
         and arrayReverse (thisArg: JsHeap.Value) =
             let len = lengthOf thisArg
@@ -799,27 +782,15 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let insertCount =
                 if argc > 2L then argc - 2L
                 else 0L
+            if len - deleteCount + insertCount > 9007199254740991L then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Array.prototype.splice exceeds the maximum length")) |> ignore
+            let removed = copySpeciesRange thisArg start deleteCount
             if insertCount > deleteCount && JsHeap.obj_integrity_level thisArg >= 1L then
                 JsHeap.throwValue (integrityError 1L) |> ignore
             if deleteCount > insertCount && JsHeap.obj_integrity_level thisArg >= 2L then
                 JsHeap.throwValue (integrityError 2L) |> ignore
             if (deleteCount > 0L || insertCount > 0L) && JsHeap.obj_integrity_level thisArg >= 3L then
                 JsHeap.throwValue (integrityError 3L) |> ignore
-            let created = speciesTarget thisArg deleteCount
-            let speciesResult = isArray created
-            let removed = if speciesResult then created else JsHeap.newArray 0L
-            let mutable ri = 0L
-            while ri < deleteCount do
-                if hasItem thisArg (start + ri) then
-                    if speciesResult then
-                        setItem removed ri (itemAt thisArg (start + ri))
-                    else
-                        JsHeap.arrayPush removed (itemAt thisArg (start + ri)) |> ignore
-                elif not speciesResult then
-                    appendHole removed
-                ri <- ri + 1L
-            if speciesResult then
-                setLength removed deleteCount
             if insertCount < deleteCount then
                 let mutable i = start + deleteCount
                 while i < len do
@@ -866,7 +837,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 let kind = JsHeap.kind arg
                 if kind = JsHeap.ValueKind.array then
                     if not (JsHeap.arrayConcatPristineFast arg) then plain <- false
-                elif kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.function_ then
+                elif kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.function_
+                     || (kind = JsHeap.ValueKind.other && JsHeap.isRegex arg = JsHeap.bool true) then
                     plain <- false
                 p <- p + 1L
             let generic =
@@ -1196,7 +1168,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             copy
 
         let globalObj = JsHeap.globalThis()
-        let arrayCtor = JsHeap.functionValue arrayConstructor (JsHeap.nameLiteral "Array")
+        let arrayCtor = JsHeap.constructorValue arrayConstructor (JsHeap.nameLiteral "Array")
         let arrayProtoValue = arrayPrototype
         if usable arrayProtoValue then
             JsObjectDef.ofValue<ArrayConstructorBrand> arrayCtor

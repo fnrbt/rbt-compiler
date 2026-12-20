@@ -3059,6 +3059,45 @@ let private testJsBackedgeCounter () =
     finally
         Marshal.FreeHGlobal(cell)
 
+let private testJsInvariantCounterLimit () =
+    let smi n = Lit(jsMkSmi n)
+    let limit = Vreg (rv 4)
+    let cell = Marshal.AllocHGlobal(16)
+    try
+        let run loop cases =
+            let lowered =
+                LetLoad(rv 0, W64, Lit(int64 cell), LetLoad(rv 4, W64, Lit(int64 cell + 8L), loop))
+                |> runJsIv
+            let code, _ =
+                Js.Compile.Compile.compileLowProgramForTesting (Js.Program.ensureJitInitialized())
+                    { Functions = []; Main = lowered }
+            List.isEmpty (verifyKinds "js-iv-limit" [] lowered)
+            && countPrim (LowOp(IAdd W64)) lowered = 1
+            && (cases |> List.forall (fun (start: int64, bound: int64, expected: int64) ->
+                Marshal.WriteInt64(cell, start)
+                Marshal.WriteInt64(cell, 8, bound)
+                let actual = Js.Compile.Compile.runWithHeapNamed "js-iv-limit" code
+                uint32 actual = uint32 expected))
+        let up = jsCounter (Vreg (rv 0)) JsLt limit JsAdd (smi 1)
+        let down =
+            MultiLabel [
+                "entry", [], GotoArgs("loop", [smi 2])
+                "loop", [rv 1],
+                    LetPrim(rv 2, LowJsOp JsLt, [limit; Vreg (rv 1)],
+                        CaseTaggedBool(Vreg (rv 2),
+                            LetPrim(rv 3, LowJsOp JsSub, [Vreg (rv 1); smi 1], GotoArgs("loop", [Vreg (rv 3)])),
+                            Return(Vreg (rv 1))))
+            ]
+        expect "JS counter guards both OSR inputs, signed limits, mirrored comparisons and coercing fallback"
+            (run up [jsMkSmi -5, int64 (uint32 (jsMkSmi -2)), jsMkSmi -2
+                     jsMkSmi 268435453, jsMkSmi 268435455, jsMkSmi 268435455
+                     jsMkSmi -1, Tag.True, jsMkSmi 1
+                     Tag.Undefined, jsMkSmi 3, Tag.Undefined
+                     jsMkSmi 3, Tag.Undefined, jsMkSmi 3]
+             && run down [0L, jsMkSmi -3, jsMkSmi -3; 0L, Tag.False, jsMkSmi 0])
+    finally
+        Marshal.FreeHGlobal(cell)
+
 let private testJsCounterFallbacks () =
     let smi n = Lit(jsMkSmi n)
     let unchanged e = runJsIv e = e
@@ -3070,6 +3109,13 @@ let private testJsCounterFallbacks () =
     let step = LetPrim(rv 3, LowJsOp JsAdd, [Vreg (rv 1); smi 1], GotoArgs("loop", [Vreg (rv 3)]))
     let exit = Return(Vreg (rv 1))
     let bypass = GotoArgs("loop", [Vreg (rv 0)])
+    let rebound =
+        MultiLabel [
+            "entry", [], GotoArgs("loop", [smi 0])
+            "loop", [rv 1],
+                LetPrim(rv 2, LowJsOp JsLt, [Vreg (rv 1); Vreg (rv 0)],
+                    CaseTaggedBool(Vreg (rv 2), LetAtom(rv 0, Lit Tag.Undefined, step), exit))
+        ]
     expect "JS LowIR preserves overflow, possible -0, coercions, alternate inputs, live predicates and rebindings"
         (unchanged (jsCounter (smi 268435454) JsLe (smi 268435455) JsAdd (smi 1))
          && unchanged (jsCounter (smi 268435454) JsLt (smi 268435455) JsAdd (smi 2))
@@ -3078,7 +3124,10 @@ let private testJsCounterFallbacks () =
          && unchanged (jsCounter (Vreg (rv 0)) JsLe (smi 268435455) JsAdd (smi 1))
          && unchanged (jsCounter (Vreg (rv 0)) JsGt (smi -268435456) JsSub (smi 2))
          && unchanged (jsCounter (Vreg (ri 0)) JsLt (smi 8) JsAdd (smi 1))
-         && unchanged (jsCounter (smi 0) JsLt (Vreg (rv 0)) JsAdd (smi 1))
+         && unchanged (jsCounter (smi 0) JsLe (Vreg (rv 0)) JsAdd (smi 1))
+         && unchanged (jsCounter (smi 0) JsLt (Vreg (rv 0)) JsAdd (smi 2))
+         && unchanged (jsCounter (smi 0) JsLt (Vreg (ri 0)) JsAdd (smi 1))
+         && unchanged rebound
          && unchanged (jsCounter (smi 0) JsLt (smi 8) JsAdd (Lit Tag.True))
          && unchanged (jsCounter (smi 0) JsLt (smi 8) JsSub (smi 1))
          && unchanged (loop step bypass)
@@ -3203,6 +3252,7 @@ let runAll () =
       testJsLicmMandatoryHeapLoad
       testJsDeadStores
       testJsCounterUnboxing
+      testJsInvariantCounterLimit
       testJsBackedgeCounter
       testJsCounterFallbacks
       testJsPackLowIRPassesWired ]

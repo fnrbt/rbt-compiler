@@ -104,7 +104,7 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
         and speciesGetter (thisArg: JsHeap.Value) = thisArg
 
         and requireConstructor (ctor: JsHeap.Value) =
-            if JsHeap.kind ctor <> JsHeap.ValueKind.function_ then
+            if not (JsHeap.isConstructor ctor) then
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "TypedArray.from / of: this is not a constructor"))
             else ctor
 
@@ -541,7 +541,7 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
 
         if JsHeap.kind uint8Ctor = JsHeap.ValueKind.function_ && JsHeap.kind originalReflectConstruct = JsHeap.ValueKind.function_ then
             // %TypedArray% and its prototype.
-            let typedArrayCtor = JsHeap.functionValue typedArrayAbstract (JsHeap.nameLiteral "TypedArray")
+            let typedArrayCtor = JsHeap.constructorValue typedArrayAbstract (JsHeap.nameLiteral "TypedArray")
             let typedArrayProto = JsHeap.newObjectWithPrototype objectProto
             defineConstant typedArrayCtor (JsHeap.nameLiteral "prototype") (JsHeap.stringLiteral "prototype") typedArrayProto
             defineMethod typedArrayProto (JsHeap.nameLiteral "constructor") (JsHeap.stringLiteral "constructor") typedArrayCtor

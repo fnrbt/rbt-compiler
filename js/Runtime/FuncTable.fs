@@ -174,6 +174,13 @@ let metaSloppyOrdinary = 0x20000
 /// runtime's closure layout) is a page function exactly when its slot has this bit
 /// (runtime functions' slots stay zero).
 let metaPresent = 0x40000
+/// [[Construct]] is independent of an own prototype: generators have one too.
+let metaConstructor = 0x100000
+
+/// Runtime functions have no page metadata. Reserve the high payload bit of their
+/// negative call-metadata Smi (offset 16) for [[Construct]]. It survives snapshots
+/// with the closure, independently of both the environment bit and the length.
+let runtimeConstructorBit = 0x8000000L
 
 let setMeta (idx: int) (formalLength: int) (sourceId: int) (startChar: int) (endChar: int) =
     if idx >= 0 && idx < metaCapacity then

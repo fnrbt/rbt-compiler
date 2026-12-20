@@ -224,11 +224,13 @@ let private getSetConstructImplementationThunk (jit: Js.Asm.Jit.JitCompiler) =
             <@
                 let target = Js.QuoteLang.JsHeap.runtimeScratchRoot0()
                 let implementation = Js.QuoteLang.JsHeap.runtimeScratchRoot1()
-                Js.QuoteLang.JsHeap.hiddenSet
-                    target
-                    Js.QuoteLang.JsHeap.HiddenSlot.constructImplementation
-                    implementation
-                |> ignore
+                Js.QuoteLang.JsHeap.setConstructor target true |> ignore
+                if implementation <> Js.QuoteLang.JsHeap.undefined() then
+                    Js.QuoteLang.JsHeap.hiddenSet
+                        target
+                        Js.QuoteLang.JsHeap.HiddenSlot.constructImplementation
+                        implementation
+                    |> ignore
                 Js.QuoteLang.JsHeap.undefined()
             @>
         let thunk = compileObjectDefThunk jit "objectdef-set-construct-implementation" quotation
@@ -772,6 +774,7 @@ let private realizePrototypeDef (jit: Js.Asm.Jit.JitCompiler) (protoDef: Js.Runt
 let private realizeClassDef (jit: Js.Asm.Jit.JitCompiler) (classDef: Js.Runtime.JsEntityDef.ClassDef) =
     let instanceProtoBits = realizePrototypeDef jit classDef.InstancePrototype
     let ctorBits = realizeValueDef jit classDef.Constructor
+    setConstructImplementation ctorBits (int64 jsUndefined)
     setPrototypeBits ctorBits (classDef.ConstructorPrototype())
     defineProperty ctorBits { Name = "prototype"; Value = instanceProtoBits; Flags = PropertyFlags.frozen }
     defineProperty instanceProtoBits { Name = "constructor"; Value = ctorBits; Flags = PropertyFlags.method_ }
@@ -1937,6 +1940,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
 
     publishGlobal "regexCompileNative" (defineBuiltinFunctionValue2 jit "regex_compile")
     let regexpCtor = defineBuiltinFunctionValue2 jit "regex_compile"
+    setConstructImplementation regexpCtor (int64 jsUndefined)
     linkConstructorAndPrototype regexpCtor regexpProto
     publishGlobal "RegExp" regexpCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-regexp-ctor"

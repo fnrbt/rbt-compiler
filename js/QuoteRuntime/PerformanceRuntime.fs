@@ -90,7 +90,7 @@ let performanceGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.functionValue timeOriginGetter (JsHeap.nameLiteral "get timeOrigin")) true true
             |> JsObjectDef.value
 
-        let performanceCtor = JsHeap.functionValue performanceConstructor (JsHeap.nameLiteral "Performance")
+        let performanceCtor = JsHeap.constructorValue performanceConstructor (JsHeap.nameLiteral "Performance")
         JsHeap.defineOwnData performanceCtor (JsHeap.nameLiteral "prototype") performanceProto |> ignore
         JsHeap.defineOwnData performanceProto (JsHeap.nameLiteral "constructor") performanceCtor |> ignore
         publishValue (JsHeap.globalThis()) (JsHeap.nameLiteral "Performance") performanceCtor |> ignore

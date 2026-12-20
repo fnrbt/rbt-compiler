@@ -275,6 +275,7 @@ let functionMeta (fn: FuncDef) : int64[] =
     let ownPropertyBits =
         (if fn.Kind = FuncKind.Generator || fn.Kind = FuncKind.AsyncGenerator || ordinary then 0 else Js.Runtime.FuncTable.metaNoPrototype)
         ||| (if ordinary && not fn.IsStrict then Js.Runtime.FuncTable.metaSloppyOrdinary else 0)
+        ||| (if ordinary then Js.Runtime.FuncTable.metaConstructor else 0)
     [| int64 (fn.FormalLength ||| ownPropertyBits ||| Js.Runtime.FuncTable.metaPresent); int64 fn.SourceId; int64 fn.SourceStart; int64 fn.SourceEnd |]
 
 /// Record `meta` (functionMeta) for FuncTable slot `funcIdx`.

@@ -56,12 +56,23 @@ let bi_float_bits (_value: Value) : int64 = failwith "QuoteLang marker"
 /// array whose elements are frozen (Object.preventExtensions / seal / freeze).
 [<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
 let obj_integrity_level (_value: Value) : int64 = failwith "QuoteLang marker"
+/// Tagged property flags, or Smi -1 for a missing own property. No Proxy traps.
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let obj_get_prop_flags (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let js_typed_array_length (_view: Value) : Value = failwith "QuoteLang marker"
 [<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
 let bi_truncate (_value: Value) (_width: int64) (_signed: bool) : Value = failwith "QuoteLang marker"
 
 let nameLiteral (_name: string) : Name = failwith "QuoteLang marker"
 let stringLiteral (_value: string) : Value = failwith "QuoteLang marker"
 let functionValue ([<Js.QuoteLang.QuoteLang.JsCallable>] _function: 'fn) (_name: Name) : Value = failwith "QuoteLang marker"
+/// A runtime closure has [[Call]] only unless declared as a constructor.
+let constructorValue ([<Js.QuoteLang.QuoteLang.JsCallable>] _function: 'fn) (_name: Name) : Value = failwith "QuoteLang marker"
+/// Runtime installers linking an existing closure to an interface or callable class.
+let setConstructor (_function: Value) (_enabled: bool) : Value = failwith "QuoteLang marker"
+/// IsConstructor follows bound functions and proxies without observable property reads.
+let isConstructor (_value: Value) : bool = failwith "QuoteLang marker"
 let toString (_value: Value) : Value = failwith "QuoteLang marker"
 /// The property key string of a symbol: "@@N" for a well-known symbol immediate,
 /// "@@s<id>" for a heap symbol (builtin `symbol_to_key`); a string is passed through.
@@ -697,6 +708,8 @@ module HiddenSlot =
     let finalizationRegistryCells = 228L
     /// Active `new.target` during `js_construct_apply` on a newly constructed `this` object.
     let constructNewTarget = 229L
+    /// Intrinsic fallback when a constructor's newTarget.prototype is not an object.
+    let constructDefaultPrototype = 230L
     let responseBodyChain = 115L
     let arrayBufferHostChain = 116L
     let arrayBufferHostOffset = 117L

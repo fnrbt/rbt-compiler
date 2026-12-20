@@ -67,8 +67,8 @@ let functionGlobalsQuotation : Expr<JsHeap.Value> =
 
         let globalObj = JsHeap.globalThis()
         let oldFunctionCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Function")
-        let functionFn = JsHeap.functionValue functionConstructor (JsHeap.nameLiteral "Function")
-        let asyncFunctionCtor = JsHeap.functionValue asyncFunctionConstructor (JsHeap.nameLiteral "AsyncFunction")
+        let functionFn = JsHeap.constructorValue functionConstructor (JsHeap.nameLiteral "Function")
+        let asyncFunctionCtor = JsHeap.constructorValue asyncFunctionConstructor (JsHeap.nameLiteral "AsyncFunction")
 
         if usable oldFunctionCtor then
             let functionProto = JsHeap.get oldFunctionCtor (JsHeap.nameLiteral "prototype")

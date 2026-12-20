@@ -8,6 +8,7 @@ module Js.QuoteLang.ErrorRuntime
 open Microsoft.FSharp.Quotations
 module JsClass = Js.QuoteLang.JsClass
 module JsHeap = Js.QuoteLang.JsHeap
+module Layout = Js.QuoteLang.CoroutineLayout
 
 type ErrorBrand = ErrorBrand
 type TypeErrorBrand = TypeErrorBrand
@@ -16,6 +17,22 @@ type SyntaxErrorBrand = SyntaxErrorBrand
 type ReferenceErrorBrand = ReferenceErrorBrand
 type URIErrorBrand = URIErrorBrand
 type EvalErrorBrand = EvalErrorBrand
+
+/// The constructor and engine-created errors share [[ErrorData]] and the
+/// same non-enumerable properties. Coercing the message can invoke page code;
+/// use its result for the stack too, without a second conversion.
+let internal initErrorQuotation = <@ fun (target: JsHeap.Value) (name: JsHeap.Value) (message: JsHeap.Value) ->
+    JsHeap.hiddenSet target JsHeap.HiddenSlot.errorData (JsHeap.int 1L) |> ignore
+    let text = if message = JsHeap.undefined() then JsHeap.stringLiteral "" else JsHeap.toString message
+    if message <> JsHeap.undefined() then
+        JsHeap.defineOwnDataWithFlags target (JsHeap.stringLiteral "message") text 5L |> ignore
+    let heading =
+        if JsHeap.stringLength name = 0L then text
+        elif JsHeap.stringLength text = 0L then name
+        else JsHeap.concat (JsHeap.concat name (JsHeap.stringLiteral ": ")) text
+    let stack = JsHeap.concat heading (JsHeap.captureStackFrames())
+    JsHeap.defineOwnDataWithFlags target (JsHeap.stringLiteral "stack") stack 5L |> ignore
+    target @>
 
 let errorGlobalsQuotation : Expr<JsHeap.Value> =
     <@
@@ -29,6 +46,7 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
         and isObjectLike (value: JsHeap.Value) =
             let kind = JsHeap.kind value
             kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.array || kind = JsHeap.ValueKind.function_
+            || (kind = JsHeap.ValueKind.other && JsHeap.isRegex value = JsHeap.bool true)
 
         and define (obj: JsHeap.Value) (name: JsHeap.Name) (value: JsHeap.Value) =
             JsHeap.set obj name value |> ignore
@@ -51,37 +69,8 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
             let proto = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
             if usable proto then proto else fallback
 
-        and messageText (message: JsHeap.Value) =
-            if message = JsHeap.undefined() then
-                JsHeap.stringLiteral ""
-            else
-                JsHeap.toString message
-
-        and errorStackText (nameText: JsHeap.Value) (message: JsHeap.Value) =
-            let message = messageText message
-            if JsHeap.stringLength nameText = 0L then
-                message
-            elif JsHeap.stringLength message = 0L then
-                nameText
-            else
-                JsHeap.concat (JsHeap.concat nameText (JsHeap.stringLiteral ": ")) message
-
-        /// A non-enumerable own data property (writable, configurable: flags 5).
-        and defineHidden (obj: JsHeap.Value) (name: JsHeap.Name) (key: JsHeap.Value) (value: JsHeap.Value) =
-            define obj name value |> ignore
-            JsHeap.setOwnPropertyFlagsByValue obj key 5L |> ignore
-            value
-
-        /// The own properties an Error constructor gives the object: `message` (unless the
-        /// message is undefined) and `stack`, neither enumerable. `name` is inherited from
-        /// the prototype (nameThePrototype).
         and initError (target: JsHeap.Value) (nameText: JsHeap.Value) (message: JsHeap.Value) =
-            JsHeap.hiddenSet target JsHeap.HiddenSlot.errorData (JsHeap.int 1L) |> ignore
-            if message <> JsHeap.undefined() then
-                defineHidden target (JsHeap.nameLiteral "message") (JsHeap.stringLiteral "message") (messageText message) |> ignore
-            let stack = JsHeap.concat (errorStackText nameText message) (JsHeap.captureStackFrames())
-            defineHidden target (JsHeap.nameLiteral "stack") (JsHeap.stringLiteral "stack") stack |> ignore
-            target
+            (%initErrorQuotation) target nameText message
 
         // The prebuilt ReferenceError the baseline tier throws for a missing global: it stores
         // the name in missingGlobalName before each throw, and message / stack read it, so the
@@ -139,6 +128,10 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 JsHeap.concat (JsHeap.concat nameText (JsHeap.stringLiteral ": ")) message
 
+        and isError (_this: JsHeap.Value) (value: JsHeap.Value) =
+            // The brand is neither inherited nor forwarded by a proxy.
+            JsHeap.bool (JsHeap.hiddenGet value JsHeap.HiddenSlot.errorData = JsHeap.int 1L)
+
         and errorConstructor (thisArg: JsHeap.Value) (message: JsHeap.Value) =
             constructError thisArg (JsHeap.nameLiteral "Error") (JsHeap.stringLiteral "Error") (objectPrototype()) message
 
@@ -172,6 +165,10 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "Error")
                 errorConstructor
                 (objectPrototype())
+            |> JsClass.defineNamedStaticMethod
+                (JsHeap.nameLiteral "isError")
+                (JsHeap.nameLiteral "Error.isError")
+                isError
 
         let errorPrototype =
             errorClass
@@ -183,6 +180,33 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsClass.prototypeValue
 
         publish (JsHeap.nameLiteral "Error") (JsClass.classConstructor errorClass) |> ignore
+
+        let aggregatePrototype = JsHeap.newObjectWithPrototype errorPrototype
+        let initAggregate (target: JsHeap.Value) (errors: JsHeap.Value) (message: JsHeap.Value) (options: JsHeap.Value) =
+            initError target (JsHeap.stringLiteral "AggregateError") message |> ignore
+            if isObjectLike options && JsHeap.hasByValue options (JsHeap.stringLiteral "cause") = JsHeap.bool true then
+                let cause = JsHeap.getInvokingAccessors options (JsHeap.nameLiteral "cause")
+                JsHeap.defineOwnDataWithFlags target (JsHeap.stringLiteral "cause") cause 5L |> ignore
+            // IterableToList, not Array.from: no array-like fallback. Read the
+            // intrinsic at call time since the iteration runtime installs later.
+            let append = JsHeap.runtimeContextGet Layout.ContextSlot.spreadAppend
+            let values = JsHeap.call2 append (JsHeap.undefined()) (JsHeap.newArray 0L) errors
+            JsHeap.defineOwnDataWithFlags target (JsHeap.stringLiteral "errors") values 5L |> ignore
+            target
+        let aggregateCall (_this: JsHeap.Value) (errors: JsHeap.Value) (message: JsHeap.Value) (options: JsHeap.Value) =
+            initAggregate (JsHeap.newObjectWithPrototype aggregatePrototype) errors message options
+        let aggregateConstruct (target: JsHeap.Value) (errors: JsHeap.Value) (message: JsHeap.Value) (options: JsHeap.Value) =
+            initAggregate target errors message options
+        let aggregate = JsHeap.constructorValue aggregateCall (JsHeap.nameLiteral "AggregateError")
+        JsHeap.hiddenSet aggregate JsHeap.HiddenSlot.constructImplementation
+            (JsHeap.functionValue aggregateConstruct (JsHeap.nameLiteral "AggregateError")) |> ignore
+        JsHeap.hiddenSet aggregate JsHeap.HiddenSlot.constructDefaultPrototype aggregatePrototype |> ignore
+        JsHeap.setPrototype aggregate (JsClass.classConstructor errorClass) |> ignore
+        JsHeap.defineOwnDataWithFlags aggregate (JsHeap.stringLiteral "prototype") aggregatePrototype 0L |> ignore
+        JsHeap.defineOwnDataWithFlags aggregatePrototype (JsHeap.stringLiteral "constructor") aggregate 5L |> ignore
+        nameThePrototype aggregatePrototype (JsHeap.stringLiteral "AggregateError") |> ignore
+        JsHeap.defineOwnDataWithFlags (JsHeap.globalThis()) (JsHeap.stringLiteral "AggregateError") aggregate 5L |> ignore
+        JsHeap.setGlobal (JsHeap.nameLiteral "AggregateError") aggregate |> ignore
 
         let typeErrorClass =
             JsClass.defineNamedClass<TypeErrorBrand, _>

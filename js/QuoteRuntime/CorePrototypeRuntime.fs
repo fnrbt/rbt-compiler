@@ -160,33 +160,62 @@ let corePrototypeMethodsQuotation : Expr<JsHeap.Value> =
                 thisArg
             else result
 
+        // EnumerableOwnProperties: snapshot the string names, not their attributes.
+        // A trap or getter may remove, hide or expose a later property.
+        and enumerableProperties (obj: JsHeap.Value) (keysOnly: bool) (pairs: bool) =
+            let proxy = not (isUndefinedOrNull (JsHeap.proxyTarget obj))
+            if isUndefinedOrNull obj then
+                let error = JsHeap.newObjectWithPrototype (JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype)
+                JsHeap.defineOwnData error (JsHeap.nameLiteral "message") (JsHeap.stringLiteral "Cannot convert undefined or null to object") |> ignore
+                JsHeap.throwValue error
+            elif keysOnly && not proxy then
+                JsHeap.ownEnumerableStringKeys obj
+            else
+                let plain = JsHeap.kind obj = JsHeap.ValueKind.string || JsHeap.objectAssignSourcePlainFast obj
+                let keys = if plain then JsHeap.ownEnumerableStringKeys obj else JsHeap.ownStringKeys obj
+                // Integer-indexed views expose their elements before the ordinary keys.
+                let indexed =
+                    if not plain && not proxy && JsHeap.kind obj = JsHeap.ValueKind.object
+                       && JsHeap.kind (JsHeap.hiddenGet obj JsHeap.HiddenSlot.typedArrayBuffer) = JsHeap.ValueKind.object then
+                        JsHeap.intValue (JsHeap.js_typed_array_length obj)
+                    else 0L
+                let len = indexed + JsHeap.arrayLength keys
+                let result = if plain then keys else JsHeap.newArray 0L
+                let mutable i = 0L
+                while i < len do
+                    let key =
+                        if i < indexed then JsHeap.toString (JsHeap.int i)
+                        else JsHeap.arrayGetIndex keys (i - indexed)
+                    let enumerable =
+                        if plain || i < indexed then true
+                        elif proxy then objectPropertyIsEnumerable obj key = JsHeap.bool true
+                        else
+                            let flags = JsHeap.intValue (JsHeap.obj_get_prop_flags obj key)
+                            flags >= 0L && (flags &&& 2L) <> 0L
+                    if enumerable then
+                        let item =
+                            if keysOnly then key
+                            else
+                                let value = JsHeap.getByStringInvokingAccessors obj key
+                                if pairs then
+                                    let pair = JsHeap.newArray 2L
+                                    JsHeap.arraySet pair 0L key |> ignore
+                                    JsHeap.arraySet pair 1L value |> ignore
+                                    pair
+                                else value
+                        if plain then JsHeap.arraySet result i item |> ignore
+                        else JsHeap.arrayPush result item |> ignore
+                    i <- i + 1L
+                result
+
         and objectKeys (_thisArg: JsHeap.Value) (obj: JsHeap.Value) =
-            JsHeap.ownEnumerableStringKeys obj
+            enumerableProperties obj true false
 
         and objectValues (_thisArg: JsHeap.Value) (obj: JsHeap.Value) =
-            let keys = JsHeap.ownEnumerableStringKeys obj
-            let len = JsHeap.arrayLength keys
-            let values = JsHeap.newArray 0L
-            let mutable i = 0L
-            while i < len do
-                let key = JsHeap.arrayGetIndex keys i
-                JsHeap.arrayPush values (JsHeap.getOwnValueByKey obj key) |> ignore
-                i <- i + 1L
-            values
+            enumerableProperties obj false false
 
         and objectEntries (_thisArg: JsHeap.Value) (obj: JsHeap.Value) =
-            let keys = JsHeap.ownEnumerableStringKeys obj
-            let len = JsHeap.arrayLength keys
-            let entries = JsHeap.newArray 0L
-            let mutable i = 0L
-            while i < len do
-                let key = JsHeap.arrayGetIndex keys i
-                let pair = JsHeap.newArray 0L
-                JsHeap.arrayPush pair key |> ignore
-                JsHeap.arrayPush pair (JsHeap.getOwnValueByKey obj key) |> ignore
-                JsHeap.arrayPush entries pair |> ignore
-                i <- i + 1L
-            entries
+            enumerableProperties obj false true
 
         let globalObj = JsHeap.globalThis()
         let objectCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Object")
@@ -236,7 +265,7 @@ let corePrototypeMethodsQuotation : Expr<JsHeap.Value> =
         let nativeBooleanCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Boolean")
         let booleanProto = JsHeap.get nativeBooleanCtor (JsHeap.nameLiteral "prototype")
         if not (isUndefinedOrNull booleanProto) then
-            let booleanCtor = JsHeap.functionValue booleanConstructor (JsHeap.nameLiteral "Boolean")
+            let booleanCtor = JsHeap.constructorValue booleanConstructor (JsHeap.nameLiteral "Boolean")
             JsObjectDef.ofValue<CorePrototypeBrand> booleanCtor
             |> JsObjectDef.defineProperty (JsHeap.nameLiteral "prototype") booleanProto false false false
             |> JsObjectDef.value

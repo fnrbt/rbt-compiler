@@ -44,7 +44,6 @@ let private javaScriptRuntimeBuiltinNames = [
       "js_bitor"
       "js_bitxor"
       "js_boolean_constructor"
-      "js_construct_apply"
       "js_dataview_constructor"
       "js_dataview_get_float32"
       "js_dataview_get_float64"
@@ -87,9 +86,7 @@ let private javaScriptRuntimeBuiltinNames = [
       "js_private_get"
       "js_private_set"
       "js_object_constructor"
-      "js_object_create"
       "js_object_create_static_native"
-      "js_object_define_properties"
       "js_object_define_properties_static"
       "js_object_define_property"
       "js_object_freeze"
@@ -286,6 +283,7 @@ let pack : Backend.LanguagePack =
               "js_throw_buffer_type_error", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
               "js_throw_integrity_error", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
               "obj_integrity_level", bigIntBuiltin [0] BuiltinMetadata.ResultIsNonRoot
+              "js_typed_array_length", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
               // Strict-mode assignment (Builtins obj_set_strict_reason and the strict write paths).
               "obj_set_strict_reason", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsNonRoot
               "js_strict_set_check", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
@@ -295,6 +293,9 @@ let pack : Backend.LanguagePack =
               "obj_set_by_val_strict", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
               "obj_set_inherited", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsNonRoot
               "fn_meta_live", bigIntBuiltin [0;2] BuiltinMetadata.ResultIsRoot
+              "fn_set_constructor", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              "fn_is_constructor", bigIntBuiltin [0] BuiltinMetadata.ResultIsNonRoot
+              "js_construct_apply", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
               "js_throw_invalid_string_length", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
               "js_throw_out_of_memory", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
               "js_throw_stack_overflow", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics

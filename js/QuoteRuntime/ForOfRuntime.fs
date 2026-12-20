@@ -37,6 +37,8 @@ module private Helper =
     let wrapper = 50L
     [<Literal>]
     let helper = 51L
+    [<Literal>]
+    let freshHelper = 52L
 
     [<Literal>]
     let map = 1L
@@ -48,6 +50,12 @@ module private Helper =
     let take = 4L
     [<Literal>]
     let drop = 5L
+    [<Literal>]
+    let chunks = 6L
+    [<Literal>]
+    let windows = 7L
+    [<Literal>]
+    let partialWindows = 8L
 
     // The traced cells of a suspended helper.
     [<Literal>]
@@ -60,6 +68,16 @@ module private Helper =
     let inner = 3L
     [<Literal>]
     let operation = 4L
+
+module private Composite =
+    [<Literal>]
+    let concat = 10L
+    [<Literal>]
+    let shortest = 11L
+    [<Literal>]
+    let longest = 12L
+    [<Literal>]
+    let strict = 13L
 
 let forOfGlobalsQuotation : Expr<JsHeap.Value> =
     <@
@@ -162,9 +180,14 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
         /// GetMethod(value, @@iterator): the method, undefined when there is none,
         /// TypeError when the property holds something that cannot be called.
         and iteratorMethodOf (value: JsHeap.Value) =
-            let iteratorFn = JsHeap.getInvokingAccessors value (JsHeap.nameLiteral "@@1")
+            // A proxy's get trap must receive the symbol, not its storage name.
+            let iteratorFn = JsHeap.getByStringInvokingAccessors value (JsHeap.wellKnownSymbol 1L)
             if isFunction iteratorFn || isUndefinedOrNull iteratorFn then iteratorFn
             else throwNotIterable ()
+
+        and requireIteratorMethod (value: JsHeap.Value) =
+            let method = iteratorMethodOf value
+            if usable method then method else throwNotIterable ()
 
         /// The done sentinel: an object compared by identity, never dereferenced.
         and doneSentinel () =
@@ -556,29 +579,40 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
                             index <- index + 1L
                 result
 
-        /// Object.fromEntries(iterable): every entry must be an object; its "0" and
-        /// "1" become a data property of the result. The iterator is closed when an
-        /// entry is not an object.
-        and objectFromEntries (_thisArg: JsHeap.Value) (iterable: JsHeap.Value) =
-            let result = JsHeap.newObject()
-            let opened = forofOpen (JsHeap.undefined()) iterable
-            let mutable index = 0L
-            let mutable running = true
-            while running do
-                let entry = forofNext (JsHeap.undefined()) opened (JsHeap.int index)
-                if entry = doneSentinel () then
-                    running <- false
-                elif not (isObjectLike entry) then
-                    forofClose (JsHeap.undefined()) opened (JsHeap.bool true) |> ignore
-                    JsHeap.throwValue (typeError (JsHeap.stringLiteral "Iterator value is not an entry object")) |> ignore
-                else
-                    let key = itemAt entry 0L
-                    let value = itemAt entry 1L
-                    JsHeap.setByValue result key value |> ignore
-                    index <- index + 1L
-            result
+        // AddEntriesFromIterable reads both fields before ToPropertyKey. Only
+        // failures processing the entry close the iterator, never a failed step.
+        and addEntry (result: JsHeap.Value) (entry: JsHeap.Value) =
+            if not (isObjectLike entry) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Iterator value is not an entry object"))
+            else
+                let key = JsHeap.getByStringInvokingAccessors entry (JsHeap.stringLiteral "0")
+                let value = JsHeap.getByStringInvokingAccessors entry (JsHeap.stringLiteral "1")
+                let primitive = JsHeap.coerce_toPrimitive key 2L
+                let name =
+                    if JsHeap.kind primitive = JsHeap.ValueKind.other then JsHeap.symbolKey primitive
+                    else JsHeap.toString primitive
+                JsHeap.defineOwnDataByValue result name value
 
-        // Iterator.from and flatMap accept an iterator without @@iterator. Only
+        and objectFromEntries (_thisArg: JsHeap.Value) (iterable: JsHeap.Value) =
+            if isUndefinedOrNull iterable then throwNullishNotIterable iterable
+            else
+                // Even a built-in array iterator may acquire a `return` during a getter.
+                let opened = openRecord iterable (requireIteratorMethod iterable)
+                let result = JsHeap.newObject()
+                let adder = JsHeap.functionValue addEntry (JsHeap.nameLiteral "addEntry")
+                let mutable running = true
+                while running do
+                    let entry = stepRecord opened
+                    if entry = doneSentinel () then running <- false
+                    else
+                        JsHeap.call1Protected adder result entry |> ignore
+                        if JsHeap.hasException() then
+                            let error = JsHeap.takeException()
+                            closeRecord opened false |> ignore
+                            JsHeap.throwValue error |> ignore
+                result
+
+        // Iterator.from, flatMap and zip accept an iterator without @@iterator. Only
         // Iterator.from also accepts a string primitive.
         and flattenable (value: JsHeap.Value) (allowStrings: bool) =
             if not (isObjectLike value || (allowStrings && isString value)) then
@@ -623,20 +657,206 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
                 stepRecordThroughNext record false
             else stepRecord record
 
-        // Resume one suspended helper under a protected call. A failing step
-        // leaves its record done. An error after a successful outer step (the
-        // mapper, or any operation on a flatMap inner) must close the outer.
+        // The argument starts as the size. After the first full window it is
+        // a private ring of the overlapping elements; counter indexes its head.
+        // Never retain a yielded array: the caller is free to mutate it.
+        and groupStep (state: JsHeap.Value) (op: int64) (outer: JsHeap.Value) (argument: JsHeap.Value) =
+            // A partial group already observed exhaustion on the previous call.
+            let first =
+                if JsHeap.hiddenGet outer Layout.hiddenIterDone = JsHeap.bool true then doneSentinel ()
+                else stepRecord outer
+            if first = doneSentinel () then doneSentinel ()
+            elif isArray argument then
+                let len = JsHeap.arrayLength argument
+                let head = JsHeap.intValue (JsHeap.arrayGetIndex state Helper.counter)
+                let result = JsHeap.newArray (len + 1L)
+                let mutable i = 0L
+                while i < len do
+                    let pos = head + i
+                    let index = if pos < len then pos else pos - len
+                    JsHeap.arraySet result i (JsHeap.arrayGetIndex argument index) |> ignore
+                    i <- i + 1L
+                JsHeap.arraySet result len first |> ignore
+                JsHeap.arraySet argument head first |> ignore
+                JsHeap.arraySet state Helper.counter (JsHeap.int (if head + 1L = len then 0L else head + 1L)) |> ignore
+                result
+            else
+                // A valid size can be 2^32-1 even for a very short source.
+                let size = indexOf argument
+                let result = JsHeap.newArray 1L
+                JsHeap.arraySet result 0L first |> ignore
+                let mutable count = 1L
+                let mutable exhausted = false
+                while count < size && not exhausted do
+                    let value = stepRecord outer
+                    if value = doneSentinel () then exhausted <- true
+                    else
+                        JsHeap.arrayPush result value |> ignore
+                        count <- count + 1L
+                if exhausted && op = Helper.windows then doneSentinel ()
+                else
+                    if not exhausted && op <> Helper.chunks && size > 1L then
+                        let ring = JsHeap.newArray (size - 1L)
+                        let mutable i = 1L
+                        while i < size do
+                            JsHeap.arraySet ring (i - 1L) (JsHeap.arrayGetIndex result i) |> ignore
+                            i <- i + 1L
+                        JsHeap.arraySet state Helper.argument ring |> ignore
+                    result
+
+        // Concat caches every @@iterator method at construction, but opens
+        // only one iterator at a time. Discard each pair as it is consumed.
+        and concatStep (state: JsHeap.Value) (active: JsHeap.Value) (pairs: JsHeap.Value) =
+            let mutable value = if usable active then stepRecord active else doneSentinel ()
+            if value = doneSentinel () then
+                let mutable i = JsHeap.intValue (JsHeap.arrayGetIndex state Helper.counter)
+                let count = JsHeap.arrayLength pairs
+                while value = doneSentinel () && i < count do
+                    let record = openRecord (JsHeap.arrayGetIndex pairs i) (JsHeap.arrayGetIndex pairs (i + 1L))
+                    JsHeap.arraySet pairs i (JsHeap.undefined()) |> ignore
+                    JsHeap.arraySet pairs (i + 1L) (JsHeap.undefined()) |> ignore
+                    i <- i + 2L
+                    value <- stepRecord record
+                    if value <> doneSentinel () then
+                        JsHeap.arraySet state Helper.outer record |> ignore
+                        JsHeap.arraySet state Helper.counter (JsHeap.int i) |> ignore
+            value
+
+        and isZip (op: int64) =
+            op >= Composite.shortest && op <= Composite.strict
+
+        // IteratorCloseAll in reverse order. If a normal close throws, the
+        // protected resume closes the remaining records with that exception
+        // pending. closeRecord marks a record done before invoking `return`.
+        and closeZip (records: JsHeap.Value) (normal: bool) =
+            let mutable i = JsHeap.arrayLength records
+            while i > 0L do
+                i <- i - 1L
+                let record = JsHeap.arrayGetIndex records i
+                if usable record then closeRecord record normal |> ignore
+
+        // During setup `counter` holds the input record (zip) or the source
+        // object (zipKeyed). `argument` is the private snapshot of own keys
+        // for zipKeyed, compacted in place; undefined selects array results.
+        and prepareZip (state: JsHeap.Value) =
+            let source = JsHeap.arrayGetIndex state Helper.counter
+            let records = JsHeap.arrayGetIndex state Helper.outer
+            let keys = JsHeap.arrayGetIndex state Helper.argument
+            let padding = JsHeap.arrayGetIndex state Helper.inner
+            if usable keys then
+                let length = JsHeap.arrayLength keys
+                let mutable i = 0L
+                let mutable kept = 0L
+                while i < length do
+                    let key = JsHeap.arrayGetIndex keys i
+                    let desc = JsHeap.getOwnPropertyDescriptor source key
+                    if usable desc && JsHeap.get desc (JsHeap.nameLiteral "enumerable") = JsHeap.bool true then
+                        let value = JsHeap.getByStringInvokingAccessors source key
+                        if value <> JsHeap.undefined() then
+                            JsHeap.arrayPush records (directRecord (flattenable value false)) |> ignore
+                            if kept <> i then JsHeap.arraySet keys kept key |> ignore
+                            kept <- kept + 1L
+                    if kept <= i then JsHeap.arraySet keys i (JsHeap.undefined()) |> ignore
+                    i <- i + 1L
+            else
+                let mutable value = stepRecord source
+                while value <> doneSentinel () do
+                    JsHeap.arrayPush records (directRecord (flattenable value false)) |> ignore
+                    value <- stepRecord source
+            JsHeap.arraySet state Helper.counter (JsHeap.undefined()) |> ignore
+
+            // Padding is read eagerly, but only after all inputs are open.
+            // Even zero inputs require opening and closing an iterable pad.
+            let count = JsHeap.arrayLength records
+            let pads = if usable padding then JsHeap.newArray count else JsHeap.undefined()
+            if usable keys then
+                let mutable i = 0L
+                while i < count do
+                    let key = JsHeap.arrayGetIndex keys i
+                    if usable padding then
+                        JsHeap.arraySet pads i (JsHeap.getByStringInvokingAccessors padding key) |> ignore
+                    // Only the result object's data-property stores use the
+                    // internal string key. All observable Gets use the symbol.
+                    if not (isString key) then JsHeap.arraySet keys i (JsHeap.symbolKey key) |> ignore
+                    i <- i + 1L
+            elif usable padding then
+                let iter = openRecord padding (requireIteratorMethod padding)
+                let mutable i = 0L
+                let mutable more = true
+                while i < count do
+                    let value = if more then stepRecord iter else doneSentinel ()
+                    if value = doneSentinel () then more <- false
+                    JsHeap.arraySet pads i (if more then value else JsHeap.undefined()) |> ignore
+                    i <- i + 1L
+                if more then closeRecord iter true |> ignore
+            JsHeap.arraySet state Helper.inner pads |> ignore
+            JsHeap.undefined()
+
+        and putZipValue (row: JsHeap.Value) (keys: JsHeap.Value) (pads: JsHeap.Value) (i: int64) (value: JsHeap.Value) =
+            let item =
+                if value <> doneSentinel () then value
+                elif usable pads then JsHeap.arrayGetIndex pads i
+                else JsHeap.undefined()
+            if usable keys then JsHeap.defineOwnDataByValue row (JsHeap.arrayGetIndex keys i) item |> ignore
+            else JsHeap.arraySet row i item |> ignore
+
+        and zipStep (state: JsHeap.Value) (op: int64) (records: JsHeap.Value) (keys: JsHeap.Value) =
+            let count = JsHeap.arrayLength records
+            let pads = JsHeap.arrayGetIndex state Helper.inner
+            let mutable row = doneSentinel ()
+            let mutable i = 0L
+            while i < count do
+                let record = JsHeap.arrayGetIndex records i
+                let value = if usable record then stepRecord record else doneSentinel ()
+                if value = doneSentinel () && op <> Composite.longest then
+                    if op = Composite.shortest then closeZip records true
+                    else
+                        // Strict: if the first input ended, check only `done`
+                        // on each remaining result, stopping at the first mismatch.
+                        let mutable mismatch = i <> 0L
+                        let mutable k = 1L
+                        while not mismatch && k < count do
+                            mismatch <- skipOne (JsHeap.arrayGetIndex records k) <> doneSentinel ()
+                            k <- k + 1L
+                        if mismatch then
+                            JsHeap.throwValue (typeError (JsHeap.stringLiteral "Iterator lengths differ")) |> ignore
+                    row <- doneSentinel ()
+                    i <- count
+                else
+                    if value = doneSentinel () then
+                        if usable record then JsHeap.arraySet records i (JsHeap.undefined()) |> ignore
+                    elif row = doneSentinel () then
+                        // No row for an empty zip or an all-padding round.
+                        row <- if usable keys then JsHeap.newObjectWithPrototype (JsHeap.null_()) else JsHeap.newArray count
+                        let mutable j = 0L
+                        while j < i do
+                            putZipValue row keys pads j (doneSentinel ())
+                            j <- j + 1L
+                    if row <> doneSentinel () then putZipValue row keys pads i value
+                    i <- i + 1L
+            row
+
+        and closeHelperState (state: JsHeap.Value) (normal: bool) =
+            let op = JsHeap.intValue (JsHeap.arrayGetIndex state Helper.operation)
+            let outer = JsHeap.arrayGetIndex state Helper.outer
+            if isZip op then closeZip outer normal
+            else
+                if op = Helper.flatMap then
+                    let inner = JsHeap.arrayGetIndex state Helper.inner
+                    if usable inner then closeRecord inner normal |> ignore
+                if usable outer then closeRecord outer normal |> ignore
+
         and helperClose (state: JsHeap.Value) =
-            let inner = JsHeap.arrayGetIndex state Helper.inner
-            if usable inner then closeRecord inner true |> ignore
-            closeRecord (JsHeap.arrayGetIndex state Helper.outer) true |> ignore
+            closeHelperState state true
             doneSentinel ()
 
         and helperStep (state: JsHeap.Value) =
             let op = JsHeap.intValue (JsHeap.arrayGetIndex state Helper.operation)
             let outer = JsHeap.arrayGetIndex state Helper.outer
             let argument = JsHeap.arrayGetIndex state Helper.argument
-            if op = Helper.take then
+            if op = Helper.chunks || op = Helper.windows || op = Helper.partialWindows then
+                groupStep state op outer argument
+            elif op = Helper.take then
                 let remaining = indexOf argument
                 if remaining = 0L then
                     closeRecord outer true |> ignore
@@ -645,6 +865,8 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
                     if remaining > 0L then
                         JsHeap.arraySet state Helper.argument (indexValue (remaining - 1L)) |> ignore
                     stepRecord outer
+            elif op = Composite.concat then concatStep state outer argument
+            elif isZip op then zipStep state op outer argument
             elif op = Helper.drop then
                 let mutable remaining = indexOf argument
                 let mutable exhausted = false
@@ -762,10 +984,73 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
         let iteratorPrototype = JsHeap.arrayGetIndex intrinsics JsHeap.IteratorIntrinsic.iteratorPrototype
         let helperPrototype = JsHeap.newObjectWithPrototype iteratorPrototype
         let wrapperPrototype = JsHeap.newObjectWithPrototype iteratorPrototype
-        let iteratorCtor = JsHeap.functionValue iteratorConstructor (JsHeap.nameLiteral "Iterator")
+        let iteratorCtor = JsHeap.constructorValue iteratorConstructor (JsHeap.nameLiteral "Iterator")
         let rangeErrorCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "RangeError")
         let resumeFn = JsHeap.functionValue helperStep (JsHeap.nameLiteral "iteratorHelperStep")
         let closeFn = JsHeap.functionValue helperClose (JsHeap.nameLiteral "iteratorHelperClose")
+        let prepareZipFn = JsHeap.functionValue prepareZip (JsHeap.nameLiteral "iteratorPrepareZip")
+        let ownKeysFn = JsHeap.get (JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Reflect")) (JsHeap.nameLiteral "ownKeys")
+
+        let mapCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Map")
+        let mapProto = JsHeap.get mapCtor (JsHeap.nameLiteral "prototype")
+        let mapGet = JsHeap.get mapProto (JsHeap.nameLiteral "get")
+        let mapSet = JsHeap.get mapProto (JsHeap.nameLiteral "set")
+        let construct = JsHeap.get (JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Reflect")) (JsHeap.nameLiteral "construct")
+
+        // Both the callback and ToPropertyKey can throw. Keep them inside the
+        // close boundary, but let next/done/value failures escape directly.
+        let rec addGrouped (result: JsHeap.Value) (callback: JsHeap.Value) (value: JsHeap.Value)
+                           (index: JsHeap.Value) (asMap: JsHeap.Value) =
+            let raw = JsHeap.call2 callback (JsHeap.undefined()) value index
+            let key =
+                if asMap = JsHeap.bool true then raw
+                else
+                    let primitive = JsHeap.coerce_toPrimitive raw 2L
+                    if JsHeap.kind primitive = JsHeap.ValueKind.other then JsHeap.symbolKey primitive
+                    else JsHeap.toString primitive
+            let existing =
+                if asMap = JsHeap.bool true then JsHeap.call1 mapGet result key
+                else JsHeap.getByValue result key
+            if isArray existing then JsHeap.arrayPush existing value |> ignore
+            else
+                let group = JsHeap.newArray 0L
+                JsHeap.arrayPush group value |> ignore
+                if asMap = JsHeap.bool true then JsHeap.call2 mapSet result key group |> ignore
+                else JsHeap.defineOwnDataByValue result key group |> ignore
+            JsHeap.undefined()
+
+        let groupAdder = JsHeap.functionValue addGrouped (JsHeap.nameLiteral "addGrouped")
+        let rec groupBy (items: JsHeap.Value) (callback: JsHeap.Value) (asMap: bool) =
+            if isUndefinedOrNull items then throwNullishNotIterable items
+            elif not (isFunction callback) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "groupBy callback is not callable"))
+            else
+                let record = openRecord items (requireIteratorMethod items)
+                let result =
+                    if asMap then JsHeap.call2 construct (JsHeap.undefined()) mapCtor (JsHeap.newArray 0L)
+                    else JsHeap.newObjectWithPrototype (JsHeap.null_())
+                let mutable index = 0L
+                let mutable running = true
+                while running do
+                    if index >= 9007199254740991L then
+                        closeRecord record false |> ignore
+                        JsHeap.throwValue (typeError (JsHeap.stringLiteral "Too many items to group")) |> ignore
+                    let value = stepRecord record
+                    if value = doneSentinel () then running <- false
+                    else
+                        JsHeap.call4Protected groupAdder result callback value (indexValue index) (JsHeap.bool asMap) |> ignore
+                        if JsHeap.hasException() then
+                            let error = JsHeap.takeException()
+                            closeRecord record false |> ignore
+                            JsHeap.throwValue error |> ignore
+                        index <- index + 1L
+                result
+
+        and objectGroupBy (_receiver: JsHeap.Value) (items: JsHeap.Value) (callback: JsHeap.Value) =
+            groupBy items callback false
+
+        and mapGroupBy (_receiver: JsHeap.Value) (items: JsHeap.Value) (callback: JsHeap.Value) =
+            groupBy items callback true
 
         let rec constructIterator (thisArg: JsHeap.Value) =
             if JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.constructNewTarget = iteratorCtor then
@@ -824,42 +1109,108 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
         // `iteratorSource` is the suspended state, true while executing, and
         // undefined forever after completion. No page value can forge the brand.
         and resumeHelper (helper: JsHeap.Value) (returning: bool) =
-            if builtinIteratorKind helper <> Helper.helper then incompatibleReceiver ()
+            let kind = builtinIteratorKind helper
+            if kind <> Helper.helper && kind <> Helper.freshHelper then incompatibleReceiver ()
             else
                 let state = JsHeap.hiddenGet helper JsHeap.HiddenSlot.iteratorSource
                 if state = JsHeap.bool true then
                     JsHeap.throwValue (typeError (JsHeap.stringLiteral "Iterator helper is already running"))
                 elif isUndefinedOrNull state then iteratorResult (doneSentinel ())
                 else
-                    JsHeap.hiddenSet helper JsHeap.HiddenSlot.iteratorSource (JsHeap.bool true) |> ignore
+                    // A return before the first yield completes the helper
+                    // *before* closing. At a yield, close runs while executing.
+                    let closingStart = returning && kind = Helper.freshHelper
+                    JsHeap.hiddenSet helper JsHeap.HiddenSlot.iteratorSource
+                        (if closingStart then JsHeap.undefined() else JsHeap.bool true) |> ignore
                     // The state is the receiver. No arguments array per step.
                     let fn = if returning then closeFn else resumeFn
                     let result = JsHeap.callProtected fn state (JsHeap.undefined())
                     if JsHeap.hasException() then
                         let error = JsHeap.takeException()
-                        closeRecord (JsHeap.arrayGetIndex state Helper.outer) false |> ignore
+                        closeHelperState state false
                         JsHeap.hiddenSet helper JsHeap.HiddenSlot.iteratorSource (JsHeap.undefined()) |> ignore
                         JsHeap.throwValue error
                     else
                         let saved = if result = doneSentinel () then JsHeap.undefined() else state
+                        if kind = Helper.freshHelper && result <> doneSentinel () then
+                            JsHeap.hiddenSet helper JsHeap.HiddenSlot.iteratorKind (JsHeap.int Helper.helper) |> ignore
                         JsHeap.hiddenSet helper JsHeap.HiddenSlot.iteratorSource saved |> ignore
                         iteratorResult result
 
         and helperNext (thisArg: JsHeap.Value) = resumeHelper thisArg false
         and helperReturn (thisArg: JsHeap.Value) = resumeHelper thisArg true
 
-        and newHelper (iterator: JsHeap.Value) (op: int64) (argument: JsHeap.Value) =
-            let record = directRecord iterator
+        and helperState (op: int64) (outer: JsHeap.Value) (argument: JsHeap.Value) (counter: JsHeap.Value) (inner: JsHeap.Value) =
             let state = JsHeap.newArray 5L
             JsHeap.arraySet state Helper.operation (JsHeap.int op) |> ignore
-            JsHeap.arraySet state Helper.outer record |> ignore
+            JsHeap.arraySet state Helper.outer outer |> ignore
             JsHeap.arraySet state Helper.argument argument |> ignore
-            JsHeap.arraySet state Helper.counter (JsHeap.int 0L) |> ignore
-            JsHeap.arraySet state Helper.inner (JsHeap.undefined()) |> ignore
+            JsHeap.arraySet state Helper.counter counter |> ignore
+            JsHeap.arraySet state Helper.inner inner |> ignore
+            state
+
+        and suspendHelper (state: JsHeap.Value) =
             let helper = JsHeap.newObjectWithPrototype helperPrototype
-            JsHeap.hiddenSet helper JsHeap.HiddenSlot.iteratorKind (JsHeap.int Helper.helper) |> ignore
+            JsHeap.hiddenSet helper JsHeap.HiddenSlot.iteratorKind (JsHeap.int Helper.freshHelper) |> ignore
             JsHeap.hiddenSet helper JsHeap.HiddenSlot.iteratorSource state |> ignore
             helper
+
+        and newHelper (iterator: JsHeap.Value) (op: int64) (argument: JsHeap.Value) =
+            suspendHelper (helperState op (directRecord iterator) argument (JsHeap.int 0L) (JsHeap.undefined()))
+
+        and iteratorConcat (_thisArg: JsHeap.Value) =
+            let args = JsArgs.current()
+            let count = JsArgs.count args
+            let pairs = JsHeap.newArray (count * 2L)
+            let mutable i = 0L
+            while i < count do
+                let item = JsArgs.at args i
+                if not (isObjectLike item) then throwNotIterable () |> ignore
+                let method = requireIteratorMethod item
+                JsHeap.arraySet pairs (i * 2L) item |> ignore
+                JsHeap.arraySet pairs (i * 2L + 1L) method |> ignore
+                i <- i + 1L
+            suspendHelper (helperState Composite.concat (JsHeap.undefined()) pairs (JsHeap.int 0L) (JsHeap.undefined()))
+
+        and zipHelper (iterables: JsHeap.Value) (options: JsHeap.Value) (keyed: bool) =
+            if not (isObjectLike iterables) then throwNotIterable () |> ignore
+            if options <> JsHeap.undefined() && not (isObjectLike options) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Iterator options must be an object")) |> ignore
+            let mode =
+                if options = JsHeap.undefined() then JsHeap.undefined()
+                else JsHeap.getInvokingAccessors options (JsHeap.nameLiteral "mode")
+            let op =
+                if mode = JsHeap.undefined() || JsHeap.strictEquals mode (JsHeap.stringLiteral "shortest") = JsHeap.bool true then Composite.shortest
+                elif JsHeap.strictEquals mode (JsHeap.stringLiteral "longest") = JsHeap.bool true then Composite.longest
+                elif JsHeap.strictEquals mode (JsHeap.stringLiteral "strict") = JsHeap.bool true then Composite.strict
+                else
+                    JsHeap.throwValue (typeError (JsHeap.stringLiteral "Invalid zip mode")) |> ignore
+                    0L
+            let padding =
+                if op = Composite.longest then JsHeap.getInvokingAccessors options (JsHeap.nameLiteral "padding")
+                else JsHeap.undefined()
+            if padding <> JsHeap.undefined() && not (isObjectLike padding) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Iterator padding must be an object")) |> ignore
+
+            let keys = if keyed then JsHeap.call1 ownKeysFn (JsHeap.undefined()) iterables else JsHeap.undefined()
+            let source = if keyed then iterables else openRecord iterables (requireIteratorMethod iterables)
+            let records = JsHeap.newArray 0L
+            let state = helperState op records keys source padding
+            JsHeap.callProtected prepareZipFn state (JsHeap.undefined()) |> ignore
+            if JsHeap.hasException() then
+                let error = JsHeap.takeException()
+                closeZip records false
+                // A failed input step already marked its record done; a
+                // failing GetIteratorFlattenable leaves the input open.
+                if not keyed then closeRecord source false |> ignore
+                JsHeap.throwValue error
+            else suspendHelper state
+
+        and iteratorZip (_thisArg: JsHeap.Value) (iterables: JsHeap.Value) (options: JsHeap.Value) =
+            zipHelper iterables options false
+
+        and iteratorZipKeyed (_thisArg: JsHeap.Value) (iterables: JsHeap.Value) (options: JsHeap.Value) =
+            zipHelper iterables options true
 
         and iteratorMap (thisArg: JsHeap.Value) (callback: JsHeap.Value) =
             requireCallback thisArg callback
@@ -872,6 +1223,38 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
         and iteratorFlatMap (thisArg: JsHeap.Value) (callback: JsHeap.Value) =
             requireCallback thisArg callback
             newHelper thisArg Helper.flatMap callback
+
+        and rejectGroupArgument (iterator: JsHeap.Value) (error: JsHeap.Value) =
+            closeAbruptly iterator
+            JsHeap.throwValue error
+
+        // No coercion. Even out of range, a fractional Number is a TypeError,
+        // whereas every finite Number of magnitude >= 2^52 is integral.
+        and requireGroupSize (iterator: JsHeap.Value) (size: JsHeap.Value) =
+            requireIterator iterator
+            if not (JsHeap.isSmi size && JsHeap.intValue size > 0L) then
+                let numeric = JsHeap.kind size = JsHeap.ValueKind.number
+                let bits = if numeric then JsHeap.float64Bits size else 0L
+                let magnitude = bits &&& 9223372036854775807L
+                if not numeric || magnitude >= 9218868437227405312L
+                   || ((magnitude >>> 52) < 1075L && Float.fromInt (Float.toInt magnitude) <> magnitude) then
+                    rejectGroupArgument iterator (typeError (JsHeap.stringLiteral "Expected integral group size")) |> ignore
+                elif bits <= 0L || bits > Float.fromInt 4294967295L then
+                    rejectGroupArgument iterator
+                        (JsHeap.call1 rangeErrorCtor (JsHeap.undefined()) (JsHeap.stringLiteral "Invalid group size")) |> ignore
+
+        and iteratorChunks (thisArg: JsHeap.Value) (size: JsHeap.Value) =
+            requireGroupSize thisArg size
+            newHelper thisArg Helper.chunks size
+
+        and iteratorWindows (thisArg: JsHeap.Value) (size: JsHeap.Value) (undersized: JsHeap.Value) =
+            requireGroupSize thisArg size
+            if undersized = JsHeap.undefined() || JsHeap.strictEquals undersized (JsHeap.stringLiteral "only-full") = JsHeap.bool true then
+                newHelper thisArg Helper.windows size
+            elif JsHeap.strictEquals undersized (JsHeap.stringLiteral "allow-partial") = JsHeap.bool true then
+                newHelper thisArg Helper.partialWindows size
+            else
+                rejectGroupArgument thisArg (typeError (JsHeap.stringLiteral "Invalid undersized window option"))
 
         // ToNumber after ToPrimitive(number), then truncate toward zero. A
         // negative Smi is the internal sentinel for an unbounded limit.
@@ -993,6 +1376,7 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "@@3")
             (JsHeap.functionValue iteratorTagGetter (JsHeap.nameLiteral "get [Symbol.toStringTag]"))
             (JsHeap.functionValue iteratorTagSetter (JsHeap.nameLiteral "set [Symbol.toStringTag]")) false true
+        |> JsObjectDef.defineMethod (JsHeap.nameLiteral "chunks") iteratorChunks
         |> JsObjectDef.defineMethod (JsHeap.nameLiteral "drop") iteratorDrop
         |> JsObjectDef.defineMethod (JsHeap.nameLiteral "every") iteratorEvery
         |> JsObjectDef.defineMethod (JsHeap.nameLiteral "filter") iteratorFilter
@@ -1006,12 +1390,16 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.defineMethod (JsHeap.nameLiteral "some") iteratorSome
         |> JsObjectDef.defineMethod (JsHeap.nameLiteral "take") iteratorTake
         |> JsObjectDef.defineMethod (JsHeap.nameLiteral "toArray") iteratorToArray
+        |> JsObjectDef.defineMethod (JsHeap.nameLiteral "windows") iteratorWindows
         |> ignore
         JsHeap.hiddenSet iteratorCtor JsHeap.HiddenSlot.constructImplementation
             (JsHeap.functionValue constructIterator (JsHeap.nameLiteral "Iterator")) |> ignore
         JsObjectDef.ofValue<IteratorBrand> iteratorCtor
         |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "prototype") iteratorPrototype
+        |> JsObjectDef.defineMethod (JsHeap.nameLiteral "concat") iteratorConcat
         |> JsObjectDef.defineMethod (JsHeap.nameLiteral "from") iteratorFrom
+        |> JsObjectDef.defineMethod (JsHeap.nameLiteral "zip") iteratorZip
+        |> JsObjectDef.defineMethod (JsHeap.nameLiteral "zipKeyed") iteratorZipKeyed
         |> ignore
         JsHeap.defineOwnDataWithFlags (JsHeap.globalThis()) (JsHeap.stringLiteral "Iterator") iteratorCtor 5L |> ignore
         JsHeap.setGlobal (JsHeap.nameLiteral "Iterator") iteratorCtor |> ignore
@@ -1027,6 +1415,10 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
         if JsHeap.kind (JsHeap.runtimeContextGet Layout.ContextSlot.forofDone) <> JsHeap.ValueKind.object then
             JsHeap.runtimeContextSet Layout.ContextSlot.forofDone (JsHeap.newObject()) |> ignore
         let objectCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Object")
+        JsHeap.defineOwnDataWithFlags objectCtor (JsHeap.stringLiteral "groupBy")
+            (JsHeap.functionValue objectGroupBy (JsHeap.nameLiteral "Object.groupBy")) 5L |> ignore
+        JsHeap.defineOwnDataWithFlags mapCtor (JsHeap.stringLiteral "groupBy")
+            (JsHeap.functionValue mapGroupBy (JsHeap.nameLiteral "Map.groupBy")) 5L |> ignore
         if isFunction objectCtor then
             let fromEntriesFn = JsHeap.functionValue objectFromEntries (JsHeap.nameLiteral "fromEntries")
             JsHeap.defineOwnData objectCtor (JsHeap.nameLiteral "fromEntries") fromEntriesFn |> ignore

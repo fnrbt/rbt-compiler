@@ -614,7 +614,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     |> ignore
                     thisArg
                 else text
-            let stringCtor = JsHeap.functionValue stringConstructor (JsHeap.nameLiteral "String")
+            let stringCtor = JsHeap.constructorValue stringConstructor (JsHeap.nameLiteral "String")
             JsObjectDef.ofValue<StringConstructorBrand> stringCtor
             |> JsObjectDef.defineProperty (JsHeap.nameLiteral "prototype") stringProto false false false
             |> ignore

@@ -298,7 +298,7 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
         let managedRegExpCtor = JsHeap.get globalObj (JsHeap.nameLiteral "RegExp")
         let regExpProto = JsHeap.get managedRegExpCtor (JsHeap.nameLiteral "prototype")
         if not (isUndefinedOrNull regExpProto) then
-            let regExpCtor = JsHeap.functionValue regExpConstructor (JsHeap.nameLiteral "RegExp")
+            let regExpCtor = JsHeap.constructorValue regExpConstructor (JsHeap.nameLiteral "RegExp")
             JsObjectDef.ofValue<RegExpConstructorBrand> regExpCtor
             |> JsObjectDef.defineProperty
                 (JsHeap.nameLiteral "prototype")

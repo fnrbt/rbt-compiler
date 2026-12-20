@@ -3800,6 +3800,26 @@ let private b77OsrPrefilterAndDefaultPolicy _depth =
     expect "b77 pure compute loop allowed at b=8000"
         (Tier.isTierLoopWorthProbing 2500 8000 4 computeLoop)
 
+    let dispatch body =
+        fn 7709 ["xs"; "n"; "cb"] [
+            SLoop(6, For, None, Some(EBinary(Js.Lang.Ast.Lt, EVar "i", EVar "n")),
+                  Some(EAssign(EVar "i", EBinary(Js.Lang.Ast.Add, EVar "i", num 1))), body)
+        ]
+    let forward = SExpr(call (EVar "cb") [ERead(EVar "xs", Computed(EVar "i"), false)])
+    let onlyDispatch = dispatch [forward]
+    expect "a counted callback loop is still dispatch-only"
+        (not (Tier.isTierLoopWorthProbing 2500 8000 6 onlyDispatch)
+         && Tier.isTierLoopWorthProbing 2500 1 6 onlyDispatch)
+    let callback = fn 7710 ["v"] [SReturn(Some(EBinary(Js.Lang.Ast.Mul, EVar "v", num 2)))]
+    expect "arithmetic in a nested callback is not loop work"
+        (not (Tier.isTierLoopWorthProbing 2500 8000 6 (dispatch [SExpr(call (EVar "cb") [EFunction callback])])))
+    let accumulate = SExpr(EAssign(EVar "s", EBinary(Js.Lang.Ast.Add, EVar "s", EVar "i")))
+    expect "mixed compute and dispatch retains its numeric opportunity"
+        (Tier.isTierLoopWorthProbing 2500 8000 6 (dispatch [accumulate; forward]))
+    let coldCalls = { computeLoop with Body = computeLoop.Body @ List.replicate 6 (SExpr(call (EVar "done") [])) }
+    expect "cold dispatch after a compute loop only counts towards code size"
+        (Tier.isTierLoopWorthProbing 2500 8000 4 coldCalls)
+
     let hugeLoop =
         fn 7705 ["n"] [
             SLoop(5, While, None, Some(EBinary(Js.Lang.Ast.Lt, EVar "i", EVar "n")), None,
@@ -3845,6 +3865,24 @@ s"""
             expect (sprintf "b77 default JS_HOT_TIER=1 should not call-tier loop-free functions, got:\n%s" trace)
                 (not (trace.Contains("[tier-enter] call ", StringComparison.Ordinal)))
             expectNumber "b77 default JS_HOT_TIER=1 result" 1200 r)
+
+        // With trace enabled, a hot callback-only loop must not consume the
+        // function's one OSR slot before the following numeric loop.
+        let actual, trace =
+            runTieredPageScript "tier-production-dispatch"
+                [ "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","1"; "JS_HOT_CALL","0"; "JS_HOT_BACKEDGE","100"
+                  "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0" ] """
+function visit(n, f) {
+  var total = 0;
+  for (var i = 0; i < n; i++) f(i);
+  for (var j = 0; j < n; j++) total += j;
+  return total;
+}
+var count = 0;
+visit(105, function () { count++; }) + count"""
+        expectNumber "dispatch before numeric loop" 5565 actual
+        expect "trace must identify the same profitable edge as untraced OSR"
+            (trace.Contains("[tier-enter] backedge FuncId=1 siteId=2 ", StringComparison.Ordinal))
 
         // Only the second edge is taken. It must unwind its own handler before
         // using the first edge's transfer code, including the captured total.
@@ -3911,6 +3949,56 @@ caught * 1000 + gets * 100 + methods * 10 + traps"""
             let entry = Engine.compilePageScript jit js
             let result = Engine.runWithHeapNamedWithoutCheckpoint "b82-named-callback-dispatch" entry
             expectNumber "b82 getter effects and callback arguments" 42541 result)
+    finally
+        Js.Program.resetForNavigation()
+
+let private b83NamedGetterDispatch _depth =
+    let jit = Js.Program.ensureJitInitialized()
+    try
+        environment [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","0"; "JS_BASELINE_V4_DEFER_BODIES","0"
+                      "JS_GC_STRESS","1"; "JS_GC_VERIFY","1" ] (fun () ->
+            let run label expected source =
+                let entry = Engine.compilePageScript jit source
+                expectNumber label expected (Engine.runWithHeapNamedWithoutCheckpoint label entry)
+            // Independent calls through a local callback must not consume an
+            // arena slot each. Keep the global/property overhead out of the bound.
+            let calls = String.replicate 64 "x = cb(x);"
+            let before = Js.Compile.IcSlots.getICSlotCount()
+            run "b83 callback sites" 64
+                ("(function(cb){var x = 0;" + calls + "return x;})(function(n){return n+1;})")
+            let slots = Js.Compile.IcSlots.getICSlotCount() - before
+            expect (sprintf "b83 local calls used %d IC slots" slots) (slots < 64L)
+            run "b83 named getter dispatch" 42 """
+var calls = 0, traps = 0, obj;
+function makeGetter(k) {
+  return function() {
+    if (this !== obj || arguments.length !== 0) throw 1;
+    ++calls;
+    var saved = { v: this.x + k };
+    return function(y) { return this.x + saved.v + y; };
+  };
+}
+var proto = {};
+Object.defineProperty(proto, "m", {get: makeGetter(3), configurable: true});
+obj = Object.create(proto);
+obj.x = 10;
+function use(o, arg) { return o.m(arg()); }
+function inc() { return ++obj.x; }
+if (use(obj, inc) !== 35 || use(obj, inc) !== 38) throw 2;
+var wrapped = new Proxy(makeGetter(1), {apply: function(f, self, a) {
+  if (self !== obj || a.length !== 0) throw 3;
+  ++traps; return f.call(self);
+}});
+Object.defineProperty(obj, "m", {get: wrapped, configurable: true});
+if (use(obj, inc) !== 39 || calls !== 3 || traps !== 1) throw 4;
+function read(o) { return o.v; }
+Object.defineProperty(obj, "v", {get: function(){ throw 17; }, configurable: true});
+try { read(obj); throw 5; } catch (e) { if (e !== 17) throw e; }
+Object.defineProperty(obj, "v", {get: undefined, set: function(x){}, configurable: true});
+if (read(obj) !== undefined) throw 6;
+Object.defineProperty(obj, "v", {get: function(){ return this.x; }});
+function apply(fn, a) { return fn(a); }
+read(obj) + apply(Math.abs, -12) + apply(function(x){return x + 1;}, 16)""")
     finally
         Js.Program.resetForNavigation()
 
@@ -4426,6 +4514,7 @@ let cases : (string * (int -> unit)) list =
       "js-b76-collapsed-ops-and-backedge-disarm", b76CollapsedOpsAndBackedgeDisarm
       "js-b77-osr-prefilter-and-default-policy", b77OsrPrefilterAndDefaultPolicy
       "js-b82-named-callback-dispatch", b82NamedCallbackDispatch
+      "js-b83-named-getter-dispatch", b83NamedGetterDispatch
       "js-b81-tier2-read-ic", b81Tier2ReadIc
       "js-b78-tier2-bitwise-fast", b78BitwiseFastPath
       "js-b81-backedge-continuations", b81BackedgeContinuations

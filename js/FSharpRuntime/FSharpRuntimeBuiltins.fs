@@ -2116,12 +2116,24 @@ let private defineAll () =
 
         // The first position at or after `from` where a separator starts, -1 when there is none.
         let fsharp_dotnet_split_next (str: Val) (seps: Val) (mode: int64) (from: int64) =
-            let len = Str.length (Str.open_ str)
+            let s = Str.open_ str
+            let len = Str.length s
             let mutable i = from
             let mutable found = -1L
-            while found < 0L && i < len do
-                if fsharp_dotnet_split_sep_at str seps mode i > 0L then found <- i
-                i <- i + 1L
+            if mode < 0L then
+                while found < 0L && i < len do
+                    let c = Str.get s i
+                    if c < 63L && (mode &&& (1L <<< int32 c)) <> 0L then found <- i
+                    i <- i + 1L
+            elif mode = 0L && Str.length (Str.open_ seps) = 1L then
+                let sep = Str.get (Str.open_ seps) 0L
+                while found < 0L && i < len do
+                    if Str.get s i = sep then found <- i
+                    i <- i + 1L
+            else
+                while found < 0L && i < len do
+                    if fsharp_dotnet_split_sep_at str seps mode i > 0L then found <- i
+                    i <- i + 1L
             found
 
         // One pass over the separators with `count` >= 2 and at least one separator present.
@@ -2142,7 +2154,7 @@ let private defineAll () =
                             let piece = Str.sub (Str.open_ str) curr (q - curr)
                             Arr.set (Arr.open_ out) entries piece
                         entries <- entries + 1L
-                        curr <- q + fsharp_dotnet_split_sep_at str seps mode q
+                        curr <- q + (if mode = 0L || mode = 1L then fsharp_dotnet_split_sep_at str seps mode q else 1L)
                 if int32 out <> 0 then
                     let piece = Str.sub (Str.open_ str) curr (len - curr)
                     Arr.set (Arr.open_ out) entries piece
@@ -2165,7 +2177,7 @@ let private defineAll () =
                                 let piece = Str.sub (Str.open_ str) a (b - a)
                                 Arr.set (Arr.open_ out) entries piece
                             entries <- entries + 1L
-                        curr <- q + fsharp_dotnet_split_sep_at str seps mode q
+                        curr <- q + (if mode = 0L || mode = 1L then fsharp_dotnet_split_sep_at str seps mode q else 1L)
                         if entries = count - 1L then
                             // The next entry is the last: skip the empty ones before it.
                             if removeEmpty <> 0L then
@@ -2180,7 +2192,7 @@ let private defineAll () =
                                             a2 <- fsharp_dotnet_trim_bound str a2 b2 0L
                                             b2 <- fsharp_dotnet_trim_bound str a2 b2 1L
                                         if b2 > a2 then skipping <- 0L
-                                        else curr <- q2 + fsharp_dotnet_split_sep_at str seps mode q2
+                                        else curr <- q2 + (if mode = 0L || mode = 1L then fsharp_dotnet_split_sep_at str seps mode q2 else 1L)
                             go <- 0L
                 let mutable a = curr
                 let mutable b = len
@@ -2213,7 +2225,21 @@ let private defineAll () =
                     if ((int64 (load32i (a + blockLengthOff))) &&& 0xFFFFFFFFL) <= 0L then mode <- 3L
             elif mode = 2L then
                 if int32 seps = 0 then mode <- 3L
-                elif Str.length (Str.open_ seps) = 0L then mode <- 3L
+                else
+                    let sp = Str.open_ seps
+                    let n = Str.length sp
+                    if n = 0L then mode <- 3L
+                    elif count > 1L && len > 0L then
+                        // Encode small code-unit sets once for both passes. The sign bit
+                        // distinguishes the mask from a mode, so '?' (63) must fall back.
+                        let mutable mask = -9223372036854775807L - 1L
+                        let mutable i = 0L
+                        while i < n && mask <> 0L do
+                            let c = Str.get sp i
+                            if c < 63L then mask <- mask ||| (1L <<< int32 c)
+                            else mask <- 0L
+                            i <- i + 1L
+                        if mask <> 0L then mode <- mask
             if cnt <= 1L || len = 0L then single <- 1L
             elif mode = 0L && int32 seps = 0 then
                 cnt <- 1L

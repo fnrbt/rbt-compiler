@@ -448,7 +448,7 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
         publishValue globalObj (JsHeap.nameLiteral "isNaN") globalIsNaNFn |> ignore
         publishValue globalObj (JsHeap.nameLiteral "isFinite") globalIsFiniteFn |> ignore
 
-        let numberCtor = JsHeap.functionValue numberConstructor (JsHeap.nameLiteral "Number")
+        let numberCtor = JsHeap.constructorValue numberConstructor (JsHeap.nameLiteral "Number")
         if not (isUndefinedOrNull numberProto) then
             JsObjectDef.ofValue<NumberConstructorBrand> numberCtor
             |> JsObjectDef.defineProperty

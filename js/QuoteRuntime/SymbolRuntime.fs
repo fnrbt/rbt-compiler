@@ -194,6 +194,11 @@ let symbolGlobalsQuotation : Expr<JsHeap.Value> =
             let index = registryIndexOf symbol
             if index >= 0L then JsHeap.arrayGetIndex (registryArray JsHeap.RuntimeContextSlot.symbolForKeys) index else JsHeap.undefined()
 
+        and disposeIterator (receiver: JsHeap.Value) =
+            let finish = JsHeap.getInvokingAccessors receiver (JsHeap.nameLiteral "return")
+            if usable finish then JsHeap.call0 finish receiver |> ignore
+            JsHeap.undefined()
+
         let iterator = JsHeap.wellKnownSymbol 1L
         let toPrimitive = JsHeap.wellKnownSymbol 2L
         let toStringTag = JsHeap.wellKnownSymbol 3L
@@ -235,12 +240,22 @@ let symbolGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "Symbol.keyFor")
                 symbolKeyFor
 
-        let symbolCtor = JsClass.classConstructor symbolClass
+        // Symbol has a prototype and static methods, but only [[Call]].
+        let symbolCtor = JsHeap.setConstructor (JsClass.classConstructor symbolClass) false
         JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.symbolCoercionThrower
             (JsHeap.functionValue symbolCoercionThrower (JsHeap.nameLiteral "symbolCoercionThrower")) |> ignore
         JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.symbolDescriptiveString
             (JsHeap.functionValue symbolToString (JsHeap.nameLiteral "Symbol.prototype.toString")) |> ignore
         // The well-known symbols are constants of Symbol: not writable, enumerable or configurable.
+        // Promise captures the key at installation, before SpecGapsRuntime.
+        if JsHeap.kind intrinsics = JsHeap.ValueKind.array then
+            let species = createSymbolWithDescription (JsHeap.stringLiteral "Symbol.species")
+            JsHeap.defineOwnDataWithFlags symbolCtor (JsHeap.stringLiteral "species") species 0L |> ignore
+            let dispose = createSymbolWithDescription (JsHeap.stringLiteral "Symbol.dispose")
+            JsHeap.defineOwnDataWithFlags symbolCtor (JsHeap.stringLiteral "dispose") dispose 0L |> ignore
+            let prototype = JsHeap.arrayGetIndex intrinsics JsHeap.IteratorIntrinsic.iteratorPrototype
+            let method = JsHeap.functionValue disposeIterator (JsHeap.nameLiteral "[Symbol.dispose]")
+            JsHeap.defineOwnDataWithFlags prototype (JsHeap.symbolKey dispose) method 5L |> ignore
         JsHeap.setOwnPropertyFlagsByValue symbolCtor (JsHeap.stringLiteral "iterator") 0L |> ignore
         JsHeap.setOwnPropertyFlagsByValue symbolCtor (JsHeap.stringLiteral "asyncIterator") 0L |> ignore
         JsHeap.setOwnPropertyFlagsByValue symbolCtor (JsHeap.stringLiteral "toPrimitive") 0L |> ignore

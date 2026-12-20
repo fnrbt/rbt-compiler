@@ -418,20 +418,19 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                 result
 
         and reflectConstruct (_thisArg: JsHeap.Value) (target: JsHeap.Value) (argumentsList: JsHeap.Value) (newTarget: JsHeap.Value) =
-            if JsHeap.kind target <> JsHeap.ValueKind.function_ then
+            // Both checks precede CreateListFromArrayLike, including its length getter.
+            let supplied = JsArgs.count (JsArgs.current()) > 2L
+            if not (JsHeap.isConstructor target) then
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "Reflect.construct: target is not a constructor"))
+            elif supplied && not (JsHeap.isConstructor newTarget) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Reflect.construct: newTarget is not a constructor"))
             elif not (isObjectLike argumentsList) then
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "CreateListFromArrayLike called on non-object"))
-            elif JsArgs.count (JsArgs.current()) > 2L then
-                if JsHeap.kind newTarget <> JsHeap.ValueKind.function_ then
-                    JsHeap.throwValue (typeError (JsHeap.stringLiteral "Reflect.construct: newTarget is not a constructor"))
-                else
-                    JsHeap.call3 originalReflectConstruct (JsHeap.undefined()) target (listFromArrayLike argumentsList) newTarget
             else
-                JsHeap.call2 originalReflectConstruct (JsHeap.undefined()) target (listFromArrayLike argumentsList)
+                JsHeap.call3 originalReflectConstruct (JsHeap.undefined()) target (listFromArrayLike argumentsList) newTarget
 
         if isObjectLike symbolCtor then
-            let species = ensureSymbol symbolCtor (JsHeap.nameLiteral "species") (JsHeap.stringLiteral "species") (JsHeap.stringLiteral "Symbol.species")
+            let species = JsHeap.get symbolCtor (JsHeap.nameLiteral "species")
             ensureSymbol symbolCtor (JsHeap.nameLiteral "match") (JsHeap.stringLiteral "match") (JsHeap.stringLiteral "Symbol.match") |> ignore
             ensureSymbol symbolCtor (JsHeap.nameLiteral "replace") (JsHeap.stringLiteral "replace") (JsHeap.stringLiteral "Symbol.replace") |> ignore
             ensureSymbol symbolCtor (JsHeap.nameLiteral "search") (JsHeap.stringLiteral "search") (JsHeap.stringLiteral "Symbol.search") |> ignore
@@ -455,7 +454,6 @@ let specGapsQuotation : Expr<JsHeap.Value> =
             defineGetterByValue arrayCtor species speciesFn
             defineGetterByValue (JsHeap.get globalObj (JsHeap.nameLiteral "Map")) species speciesFn
             defineGetterByValue (JsHeap.get globalObj (JsHeap.nameLiteral "Set")) species speciesFn
-            defineGetterByValue (JsHeap.get globalObj (JsHeap.nameLiteral "Promise")) species speciesFn
             defineGetterByValue (JsHeap.get globalObj (JsHeap.nameLiteral "RegExp")) species speciesFn
             defineGetterByValue (JsHeap.get globalObj (JsHeap.nameLiteral "ArrayBuffer")) species speciesFn
 
@@ -514,8 +512,6 @@ let specGapsQuotation : Expr<JsHeap.Value> =
         // ====================================================================
         let stringProto = JsHeap.get stringCtor (JsHeap.nameLiteral "prototype")
         let functionProto = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "Function")) (JsHeap.nameLiteral "prototype")
-        let promiseCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Promise")
-        let mapCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Map")
         let numberCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Number")
         let regExpCtor = JsHeap.get globalObj (JsHeap.nameLiteral "RegExp")
         let matchSymbol = JsHeap.get symbolCtor (JsHeap.nameLiteral "match")
@@ -528,9 +524,6 @@ let specGapsQuotation : Expr<JsHeap.Value> =
             JsHeap.get (JsHeap.get objectCtor (JsHeap.nameLiteral "prototype")) (JsHeap.nameLiteral "propertyIsEnumerable")
         let originalReflectSet =
             if isObjectLike reflectObj then JsHeap.get reflectObj (JsHeap.nameLiteral "set") else JsHeap.undefined()
-        let mapProto = if isObjectLike mapCtor then JsHeap.get mapCtor (JsHeap.nameLiteral "prototype") else JsHeap.undefined()
-        let originalMapGet = if isObjectLike mapProto then JsHeap.get mapProto (JsHeap.nameLiteral "get") else JsHeap.undefined()
-        let originalMapSet = if isObjectLike mapProto then JsHeap.get mapProto (JsHeap.nameLiteral "set") else JsHeap.undefined()
 
         let numberPrototype = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "Number")) (JsHeap.nameLiteral "prototype")
         let booleanPrototype = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "Boolean")) (JsHeap.nameLiteral "prototype")
@@ -553,22 +546,29 @@ let specGapsQuotation : Expr<JsHeap.Value> =
             else true
 
         /// `new C(length)` through Reflect.construct.
-        and constructWithLength (ctor: JsHeap.Value) (length: int64) =
-            let args = JsHeap.newArray 0L
-            JsHeap.arrayPush args (JsHeap.int length) |> ignore
+        and constructWithLength (ctor: JsHeap.Value) (length: JsHeap.Value) =
+            let args = JsHeap.newArray 1L
+            JsHeap.arraySet args 0L length |> ignore
             JsHeap.call2 originalReflectConstruct (JsHeap.undefined()) ctor args
+
+        and createResultItem (target: JsHeap.Value) (index: int64) (value: JsHeap.Value) =
+            (%Js.QuoteLang.ArrayRuntime.createDataPropertyOrThrowQuotation) target (JsHeap.toString (indexNumber index)) value
+
+        and setResultLength (target: JsHeap.Value) (length: int64) =
+            if JsHeap.call3 originalReflectSet (JsHeap.undefined()) target (JsHeap.stringLiteral "length") (indexNumber length) <> JsHeap.bool true then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot set result length")) |> ignore
 
         /// Array.of: generic in `this` (a constructor other than Array builds the result).
         and arrayOf (thisArg: JsHeap.Value) (_first: JsHeap.Value) =
             let args = JsArgs.current()
             let count = JsArgs.count args
-            if JsHeap.kind thisArg = JsHeap.ValueKind.function_ && thisArg <> arrayCtor then
-                let result = constructWithLength thisArg count
+            if thisArg <> arrayCtor && JsHeap.isConstructor thisArg then
+                let result = constructWithLength thisArg (JsHeap.int count)
                 let mutable i = 0L
                 while i < count do
-                    JsHeap.setByValue result (JsHeap.int i) (JsArgs.at args i) |> ignore
+                    createResultItem result i (JsArgs.at args i)
                     i <- i + 1L
-                JsHeap.set result (JsHeap.nameLiteral "length") (JsHeap.int count) |> ignore
+                setResultLength result count
                 result
             else
                 let result = JsHeap.newArray 0L
@@ -581,8 +581,9 @@ let specGapsQuotation : Expr<JsHeap.Value> =
         // ---- Array.prototype.concat: @@isConcatSpreadable and @@species ----
 
         and isConcatSpreadable (value: JsHeap.Value) =
-            if isObjectLike value then
-                let spreadable = JsHeap.getByValue value spreadableSymbol
+            if isObjectLike value || JsHeap.isRegex value = JsHeap.bool true then
+                // Proxy traps observe the Symbol itself, not its internal storage key.
+                let spreadable = JsHeap.getByStringInvokingAccessors value spreadableSymbol
                 if isUndefined spreadable then isArrayValue value else truthyValue spreadable
             else
                 false
@@ -601,19 +602,6 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                 let getter = JsHeap.get descriptor (JsHeap.nameLiteral "get")
                 if JsHeap.kind getter = JsHeap.ValueKind.function_ then JsHeap.call0 getter obj
                 else JsHeap.get descriptor (JsHeap.nameLiteral "value")
-
-        /// ArraySpeciesCreate(original, 0).
-        and concatTarget (original: JsHeap.Value) =
-            if isArrayValue original then
-                let ctor = JsHeap.getInvokingAccessors original (JsHeap.nameLiteral "constructor")
-                if ctor = arrayCtor || not (isObjectLike ctor) then
-                    JsHeap.newArray 0L
-                else
-                    let species = getWithAccessors ctor speciesSymbol
-                    if JsHeap.kind species = JsHeap.ValueKind.function_ && species <> arrayCtor then constructWithLength species 0L
-                    else JsHeap.newArray 0L
-            else
-                JsHeap.newArray 0L
 
         /// Concat spreads a proxy of an array too; only storage operations require ordinaryArray.
         and isArrayValue (value: JsHeap.Value) =
@@ -646,21 +634,30 @@ let specGapsQuotation : Expr<JsHeap.Value> =
         and throwTypeErrorIntrinsic (_thisArg: JsHeap.Value) =
             JsHeap.throwValue (typeError (JsHeap.stringLiteral "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"))
 
-        and concatAppend (target: JsHeap.Value) (next: int64) (item: JsHeap.Value) =
-            if isConcatSpreadable item then
-                let len = lengthOf item
+        and concatItem (target: JsHeap.Value) (custom: bool) (index: int64) (value: JsHeap.Value) =
+            if custom then createResultItem target index value
+            else JsHeap.arraySet target index value |> ignore
+
+        and concatAppend (target: JsHeap.Value) (custom: bool) (next: int64) (item: JsHeap.Value) =
+            let spread = isConcatSpreadable item
+            let len = if spread then lengthOf item else 1L
+            if next + len > 9007199254740991L then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Array.prototype.concat exceeds the maximum length")) |> ignore
+            if spread then
                 let mutable k = 0L
                 while k < len do
-                    if hasIndex item k then
-                        JsHeap.setByValue target (JsHeap.int (next + k)) (JsHeap.getByValue item (JsHeap.int k)) |> ignore
+                    if JsHeap.kind item = JsHeap.ValueKind.array && JsHeap.arrayHasIndex item k then
+                        concatItem target custom (next + k) (JsHeap.arrayGetIndex item k)
+                    else
+                        let key = JsHeap.toString (indexNumber k)
+                        if JsHeap.hasByValue item key = JsHeap.bool true then
+                            concatItem target custom (next + k) (JsHeap.getByStringInvokingAccessors item key)
                     k <- k + 1L
-                next + len
             else
-                JsHeap.setByValue target (JsHeap.int next) item |> ignore
-                next + 1L
+                concatItem target custom next item
+            next + len
 
-        /// ArraySpeciesCreate(original, length) for an array `original` (ArrayRuntime asks
-        /// only when it cannot tell that the result is a plain array): the array the
+        /// ArraySpeciesCreate(original, length) for an array `original`: the object the
         /// species constructor made, or undefined when it is %Array% or absent.
         and arraySpeciesCreate (_thisArg: JsHeap.Value) (original: JsHeap.Value) (lengthArg: JsHeap.Value) =
             let ctor0 = JsHeap.getInvokingAccessors original (JsHeap.nameLiteral "constructor")
@@ -670,9 +667,9 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                     if JsHeap.kind species = JsHeap.ValueKind.null_ then JsHeap.undefined() else species
                 else ctor0
             if isUndefined ctor || ctor = arrayCtor then JsHeap.undefined()
-            elif JsHeap.kind ctor <> JsHeap.ValueKind.function_ then
+            elif not (JsHeap.isConstructor ctor) then
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "object.constructor[Symbol.species] is not a constructor"))
-            else constructWithLength ctor (JsHeap.intValue lengthArg)
+            else constructWithLength ctor lengthArg
 
         /// Array.from with a `this` that is a constructor other than Array (a subclass):
         /// the elements as Array.from collects them, stored into `new C()`.
@@ -681,14 +678,14 @@ let specGapsQuotation : Expr<JsHeap.Value> =
             let mapper = JsArgs.at args 1L
             let mapThis = JsArgs.at args 2L
             let plain = JsHeap.call3 originalArrayFrom arrayCtor items mapper mapThis
-            if JsHeap.kind thisArg = JsHeap.ValueKind.function_ && thisArg <> arrayCtor then
+            if thisArg <> arrayCtor && JsHeap.isConstructor thisArg then
                 let result = JsHeap.call2 originalReflectConstruct (JsHeap.undefined()) thisArg (JsHeap.newArray 0L)
                 let len = JsHeap.arrayLength plain
                 let mutable i = 0L
                 while i < len do
-                    JsHeap.setByValue result (JsHeap.int i) (JsHeap.arrayGetIndex plain i) |> ignore
+                    createResultItem result i (JsHeap.arrayGetIndex plain i)
                     i <- i + 1L
-                JsHeap.set result (JsHeap.nameLiteral "length") (JsHeap.int len) |> ignore
+                setResultLength result len
                 result
             else
                 plain
@@ -698,16 +695,20 @@ let specGapsQuotation : Expr<JsHeap.Value> =
         and arrayConcat (thisArg: JsHeap.Value) (_first: JsHeap.Value) =
             let args = JsArgs.current()
             let count = JsArgs.count args
-            let source = requireObjectCoercible thisArg
-            let target = concatTarget source
-            let mutable next = concatAppend target 0L source
+            let source = toObject (JsHeap.undefined()) (requireObjectCoercible thisArg)
+            let created =
+                if isArrayValue source then arraySpeciesCreate (JsHeap.undefined()) source (JsHeap.int 0L)
+                else JsHeap.undefined()
+            let custom = not (isUndefined created)
+            let target = if custom then created else JsHeap.newArray 0L
+            let mutable next = concatAppend target custom 0L source
             let mutable j = 0L
             while j < count do
-                next <- concatAppend target next (JsArgs.at args j)
+                next <- concatAppend target custom next (JsArgs.at args j)
                 j <- j + 1L
-            // Trailing holes of the last operand, and a target that is not an array.
-            if JsHeap.kind target <> JsHeap.ValueKind.array || JsHeap.arrayLength target <> next then
-                JsHeap.set target (JsHeap.nameLiteral "length") (JsHeap.int next) |> ignore
+            // Set is observable on a custom result even when length already matches.
+            if custom || JsHeap.arrayLength target <> next then
+                setResultLength target next
             target
 
         // ---- Object.assign: symbol keys, and enumerability checked when a key is copied ----
@@ -1006,72 +1007,6 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                         current <- JsHeap.prototypeOf current
                     JsHeap.bool (current = prototype)
 
-        // ---- Object.groupBy / Map.groupBy ----
-
-        and groupItems (items: JsHeap.Value) (callback: JsHeap.Value) =
-            if JsHeap.kind callback <> JsHeap.ValueKind.function_ then
-                JsHeap.throwValue (typeError (JsHeap.stringLiteral "callback is not a function"))
-            elif JsHeap.kind items = JsHeap.ValueKind.array then
-                items
-            else
-                JsHeap.call1 originalArrayFrom arrayCtor (requireObjectCoercible items)
-
-        and objectGroupBy (_thisArg: JsHeap.Value) (items: JsHeap.Value) (callback: JsHeap.Value) =
-            let list = groupItems items callback
-            let result = JsHeap.newObjectWithPrototype (JsHeap.null_())
-            let len = JsHeap.arrayLength list
-            let mutable i = 0L
-            while i < len do
-                let value = JsHeap.arrayGetIndex list i
-                let rawKey = JsHeap.call2 callback (JsHeap.undefined()) value (JsHeap.int i)
-                let rawKind = JsHeap.kind rawKey
-                // A string or a symbol is a property key as it is.
-                let key = if rawKind = JsHeap.ValueKind.string || rawKind = JsHeap.ValueKind.other then rawKey else JsHeap.toString rawKey
-                let existing = JsHeap.getByValue result key
-                if JsHeap.kind existing = JsHeap.ValueKind.array then
-                    JsHeap.arrayPush existing value |> ignore
-                else
-                    let group = JsHeap.newArray 0L
-                    JsHeap.arrayPush group value |> ignore
-                    JsHeap.setByValue result key group |> ignore
-                i <- i + 1L
-            result
-
-        and mapGroupBy (_thisArg: JsHeap.Value) (items: JsHeap.Value) (callback: JsHeap.Value) =
-            let list = groupItems items callback
-            let result = JsHeap.call2 originalReflectConstruct (JsHeap.undefined()) mapCtor (JsHeap.newArray 0L)
-            let len = JsHeap.arrayLength list
-            let mutable i = 0L
-            while i < len do
-                let value = JsHeap.arrayGetIndex list i
-                let key = JsHeap.call2 callback (JsHeap.undefined()) value (JsHeap.int i)
-                let existing = JsHeap.call1 originalMapGet result key
-                if JsHeap.kind existing = JsHeap.ValueKind.array then
-                    JsHeap.arrayPush existing value |> ignore
-                else
-                    let group = JsHeap.newArray 0L
-                    JsHeap.arrayPush group value |> ignore
-                    JsHeap.call2 originalMapSet result key group |> ignore
-                i <- i + 1L
-            result
-
-        // ---- Promise.try ----
-
-        and promiseTry (thisArg: JsHeap.Value) (callback: JsHeap.Value) =
-            let args = JsArgs.current()
-            let count = JsArgs.count args
-            let ctor = if JsHeap.kind thisArg = JsHeap.ValueKind.function_ then thisArg else promiseCtor
-            let list = JsHeap.newArray 0L
-            let mutable i = 1L
-            while i < count do
-                JsHeap.arrayPush list (JsArgs.at args i) |> ignore
-                i <- i + 1L
-            let result = JsHeap.callProtected callback (JsHeap.undefined()) list
-            if JsHeap.hasException() then
-                JsHeap.call1 (JsHeap.get ctor (JsHeap.nameLiteral "reject")) ctor (JsHeap.takeException())
-            else
-                JsHeap.call1 (JsHeap.get ctor (JsHeap.nameLiteral "resolve")) ctor result
-
         // ---- RegExp.escape ----
 
         and hexDigitUnit (value: int64) =
@@ -1136,9 +1071,6 @@ let specGapsQuotation : Expr<JsHeap.Value> =
             if JsHeap.kind originalArrayFrom = JsHeap.ValueKind.function_ then
                 defineMethodByValue arrayCtor (JsHeap.nameLiteral "from") (JsHeap.stringLiteral "from")
                     (JsHeap.functionValue arrayFrom (JsHeap.nameLiteral "from"))
-            if isObjectLike mapProto then
-                defineMethodByValue mapCtor (JsHeap.nameLiteral "groupBy") (JsHeap.stringLiteral "groupBy")
-                    (JsHeap.functionValue mapGroupBy (JsHeap.nameLiteral "groupBy"))
             // Array.prototype.concat stays the native (ArrayRuntime); what its fast test
             // declines comes here. The symbols and the Array constructor it and the
             // string search methods compare against are published the same way.
@@ -1178,8 +1110,6 @@ let specGapsQuotation : Expr<JsHeap.Value> =
         if JsHeap.kind originalAssign = JsHeap.ValueKind.function_ then
             defineMethodByValue objectCtor (JsHeap.nameLiteral "assign") (JsHeap.stringLiteral "assign")
                 (JsHeap.functionValue objectAssign (JsHeap.nameLiteral "assign"))
-        defineMethodByValue objectCtor (JsHeap.nameLiteral "groupBy") (JsHeap.stringLiteral "groupBy")
-            (JsHeap.functionValue objectGroupBy (JsHeap.nameLiteral "groupBy"))
         if JsHeap.kind originalReflectSet = JsHeap.ValueKind.function_ then
             defineMethodByValue reflectObj (JsHeap.nameLiteral "set") (JsHeap.stringLiteral "set")
                 (JsHeap.functionValue reflectSet (JsHeap.nameLiteral "set"))
@@ -1194,9 +1124,6 @@ let specGapsQuotation : Expr<JsHeap.Value> =
             JsHeap.setOwnPropertyFlagsByValue functionProto (JsHeap.stringLiteral "@@4") 0L |> ignore
         defineMethodByValue arrayProto (JsHeap.nameLiteral "push") (JsHeap.stringLiteral "push")
             (JsHeap.functionValue arrayPush (JsHeap.nameLiteral "push"))
-        if isObjectLike promiseCtor then
-            defineMethodByValue promiseCtor (JsHeap.nameLiteral "try") (JsHeap.stringLiteral "try")
-                (JsHeap.functionValue promiseTry (JsHeap.nameLiteral "try"))
         if isObjectLike regExpCtor then
             defineMethodByValue regExpCtor (JsHeap.nameLiteral "escape") (JsHeap.stringLiteral "escape")
                 (JsHeap.functionValue regExpEscape (JsHeap.nameLiteral "escape"))

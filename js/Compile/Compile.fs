@@ -3669,6 +3669,10 @@ let private dynamicFunctionProgram (scopeCount: int) : Js.Lang.Ast.Program =
 /// `engine_error_frames` those described when a pre-built error was last thrown;
 /// `script_source_url` sets the URL errors of the next page script name.
 let private engineTypeErrorCallback =
+    let stackHash = Js.Runtime.Builtins.hashPropertyName "stack"
+    let headerBytes = nativeint (Marshal.SizeOf<ShapeHeader>())
+    let descriptorBytes = nativeint (Marshal.SizeOf<PropDescriptor>())
+    let slotOffset = int (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
     Js.Runtime.FuncTable.EngineTypeErrorCallback(fun low isNull ->
         let heap = Js.Runtime.Heap.get()
         heap.SyncWithJitAllocPtr(readCtx (int ContextOffsets.AllocPtr))
@@ -3763,32 +3767,26 @@ let private engineTypeErrorCallback =
                                     markSpan newDynPtr 24
                                     markSpan newBucketsPtr bucketsBytes
                     if not stackUpdated then
-                        let stackHash = Js.Runtime.Builtins.hashPropertyName "stack"
+                        // A flagged own data property can live in the template's shape.
+                        // ShapeBlock's field loads are QuoteLang markers, not managed reads.
                         let shapeTableAddr = readCtx64 (int ContextOffsets.ShapeTableBase)
-                        if shapeTableAddr <> 0L then
-                            let firstBlock = ShapeTable(shapeTableAddr).Block(int64 (uint32 shapeId >>> 8))
-                            let totalProps = firstBlock.PropCount
-                            let mutable curBlock = firstBlock
-                            let mutable slotInBlock = 0
-                            let mutable idx = 0
-                            let mutable found = false
-                            while idx < totalProps && not found do
-                                let p = curBlock.Prop(slotInBlock)
-                                if p.NameHash = stackHash then
-                                    let si = p.SlotIndex &&& 0xFFFF
-                                    if si >= 0 && si < cap then
-                                        Marshal.WriteInt32(propsPtr + 4n + nativeint (si * 4), stackVal.Bits)
-                                    found <- true
-                                else
-                                    idx <- idx + 1
-                                    slotInBlock <- slotInBlock + 1
-                                    if idx < totalProps && slotInBlock >= MaxPropsPerBlock then
-                                        match curBlock.NextBlock with
-                                        | Some nb ->
-                                            curBlock <- nb
-                                            slotInBlock <- 0
-                                        | None ->
-                                            idx <- totalProps
+                        let firstBlock = ShapeTable(shapeTableAddr).Block(int64 (uint32 shapeId >>> 8)).RawNative
+                        let mutable remaining = if shapeTableAddr = 0L then 0 else Marshal.ReadInt32(firstBlock)
+                        let mutable desc = firstBlock + headerBytes
+                        let mutable slotInBlock = 0
+                        while remaining > 0 && not stackUpdated do
+                            if slotInBlock = MaxPropsPerBlock then
+                                // The reserved descriptor links to the next block.
+                                desc <- nativeint (Marshal.ReadInt64(desc)) + headerBytes
+                                slotInBlock <- 0
+                            if Marshal.ReadInt64(desc) = stackHash then
+                                let slot = Marshal.ReadInt32(desc, slotOffset) &&& 0xFFFF
+                                if slot < cap then
+                                    Marshal.WriteInt32(propsPtr + 4n + nativeint (slot * 4), stackVal.Bits)
+                                    stackUpdated <- true
+                            desc <- desc + descriptorBytes
+                            slotInBlock <- slotInBlock + 1
+                            remaining <- remaining - 1
                     Marshal.WriteInt32(objPtr, hdr0)
                     Marshal.WriteInt32(objPtr + 4n, shapeId)
                     Marshal.WriteInt32(objPtr + 8n, Js.Value.Tagged.heapOffsetOfAbsolute propsPtr)
@@ -7233,6 +7231,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createICTrySetOwnDynMapBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createICPopulateOwnDynMapKeyBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createICTrySetOwnDynMapKeyBuiltin ctxAddr) 4 |> ignore
+    let objGetPropFlagsAddr = compileSingleBuiltin jit (createObjGetPropFlagsBuiltin ctxAddr) 2
     compileSingleBuiltin jit (createObjSetByValBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createReflectSetPrototypeOfBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createReflectIsExtensibleBuiltin()) 1 |> ignore
@@ -7303,24 +7302,16 @@ let initializeIC (jit: JitCompiler) =
         for b in createObjOwnKeysBuiltins ctxAddr do
             yield (b, List.length b.Parameters)
     ]
-    let objGetPropFlagsAddr = compileSingleBuiltin jit (createObjGetPropFlagsBuiltin ctxAddr) 2
     // The raw [[GetPrototypeOf]]: the Proxy-following one replaces it below.
     compileSingleBuiltin jit (createObjSetInheritedBuiltin ctxAddr (Js.Runtime.BuiltinRegistry.getAddress "js_object_get_prototype_static")) 3 |> ignore
     compileSingleBuiltin jit (createFnMetaLiveBuiltin (Js.Runtime.BuiltinRegistry.getAddress "fn_meta")) 3 |> ignore
     compileSingleBuiltin jit (createObjSetStrictReasonBuiltin ctxAddr (Js.Runtime.BuiltinRegistry.getAddress "js_object_get_prototype_static")) 2 |> ignore
     compileSingleBuiltin jit (createReflectDeletePropertyBuiltin()) 2 |> ignore
-    let descriptorBuiltins =
-        createJsObjectDescriptorBuiltins ctxAddr objGetByNameAddr objSetPropAddr objSetPropFlagsAddr objGetPropFlagsAddr
-    compileBatchBuiltins jit [
-        for b in descriptorBuiltins do
-            yield (b, List.length b.Parameters)
-    ]
+    // The storage operations. Object.create and Object.defineProperties join the
+    // coercion group below, after the accessors and proxy operations are available.
     compileSingleBuiltin jit (createJsObjectDefinePropertyBuiltin ctxAddr objGetByNameAddr objSetPropFlagsAddr objGetPropFlagsAddr) 4 |> ignore
     compileSingleBuiltin jit (createJsObjectGetOwnPropertyDescriptorBuiltin ctxAddr) 3 |> ignore
-    let definePropertyAddr = Js.Runtime.BuiltinRegistry.getAddress "js_object_define_property"
-    compileSingleBuiltin jit (createJsObjectDefinePropertiesStaticBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createReflectDefinePropertyBuiltin()) 3 |> ignore
-    compileSingleBuiltin jit (createJsObjectCreateStaticBuiltin ctxAddr) 2 |> ignore
     let methodArrIndexOfAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_indexOf"
     let methodArrIndexOfFromAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_indexOf_from"
     compileSingleBuiltin jit (createJsArrayIndexOfBuiltin methodArrIndexOfAddr methodArrIndexOfFromAddr) 3 |> ignore
@@ -7347,11 +7338,6 @@ let initializeIC (jit: JitCompiler) =
         for b in createProxyPropertyDefaultBuiltins fnApplyAddr invokeAccessorGetterAddr Js.Runtime.BuiltinRegistry.getAddress do
             yield (b, List.length b.Parameters)
     ]
-    compileBatchBuiltins jit [
-        for b in createProxyOwnKeysBuiltins fnApplyAddr invokeAccessorGetterAddr Js.Runtime.BuiltinRegistry.getAddress do
-            yield (b, List.length b.Parameters)
-    ]
-    compileSingleBuiltin jit (createJsObjectGetOwnPropertySymbolsBuiltin ()) 1 |> ignore
     let proxyGetTargetAddr = Js.Runtime.BuiltinRegistry.getAddress "proxy_get_target"
     let proxyGetHandlerAddr = Js.Runtime.BuiltinRegistry.getAddress "proxy_get_handler"
     compileBatchBuiltins jit [
@@ -7359,6 +7345,12 @@ let initializeIC (jit: JitCompiler) =
             yield (b, List.length b.Parameters)
     ]
     Js.Runtime.FuncTable.patch proxyBaselineNamedGetSlot (Js.Runtime.BuiltinRegistry.getAddress "baseline_named_get")
+    // Reading an ownKeys trap may itself invoke a handler Proxy's get trap.
+    compileBatchBuiltins jit [
+        for b in createProxyOwnKeysBuiltins fnApplyAddr (Js.Runtime.BuiltinRegistry.getAddress "baseline_named_get") Js.Runtime.BuiltinRegistry.getAddress do
+            yield (b, List.length b.Parameters)
+    ]
+    compileSingleBuiltin jit (createJsObjectGetOwnPropertySymbolsBuiltin ()) 1 |> ignore
     // The value-reading enumeration builtins run getters, so they are compiled once the
     // accessor trampoline exists. They read their keys through obj_keys_enum.
     compileSingleBuiltin jit (createJsObjectOwnValueByKeyBuiltin ctxAddr invokeAccessorGetterAddr (Js.Runtime.BuiltinRegistry.getAddress "js_get_by_val")) 2 |> ignore
@@ -7369,7 +7361,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createProxyConstructorCallBuiltin fnApplyAddr) 2 |> ignore
     compileSingleBuiltin jit (createProxyConstructorBuiltin (Js.Runtime.BuiltinRegistry.getAddress "proxy_create") fnApplyAddr) 2 |> ignore
     compileSingleBuiltin jit (createJsObjectConstructorBuiltin fnApplyAddr) 1 |> ignore
-    compileSingleBuiltin jit (createJsConstructApplyBuiltin fnApplyAddr (Js.Runtime.BuiltinRegistry.getAddress "baseline_named_get") (Js.Runtime.BuiltinRegistry.getAddress "hidden_slot_get") (Js.Runtime.BuiltinRegistry.getAddress "hidden_slot_set")) 3 |> ignore
+    compileSingleBuiltin jit (createJsConstructApplyBuiltin fnApplyAddr (Js.Runtime.BuiltinRegistry.getAddress "baseline_named_get") (Js.Runtime.BuiltinRegistry.getAddress "hidden_slot_get") (Js.Runtime.BuiltinRegistry.getAddress "hidden_slot_set") (Js.Runtime.BuiltinRegistry.getAddress "fn_is_constructor")) 3 |> ignore
     compileSingleBuiltin jit (createReflectConstructBuiltin()) 3 |> ignore
     let jsGetByValAddr = Js.Runtime.BuiltinRegistry.getAddress "js_get_by_val"
     let jsConstructApplyAddr = Js.Runtime.BuiltinRegistry.getAddress "js_construct_apply"

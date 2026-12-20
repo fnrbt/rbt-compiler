@@ -12,6 +12,22 @@ module JsHeap = Js.QuoteLang.JsHeap
 module JsObjectDef = Js.QuoteLang.JsObjectDef
 module Layout = Js.QuoteLang.CoroutineLayout
 
+module private SetOp =
+    [<Literal>]
+    let union = 0L
+    [<Literal>]
+    let intersection = 1L
+    [<Literal>]
+    let difference = 2L
+    [<Literal>]
+    let symmetricDifference = 3L
+    [<Literal>]
+    let isSubsetOf = 4L
+    [<Literal>]
+    let isSupersetOf = 5L
+    [<Literal>]
+    let isDisjointFrom = 6L
+
 type MapIteratorPrototypeBrand = MapIteratorPrototypeBrand
 type SetIteratorPrototypeBrand = SetIteratorPrototypeBrand
 type MapBrand = MapBrand
@@ -115,7 +131,10 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
 
         and publish (name: JsHeap.Name) (value: JsHeap.Value) =
             let globalObj = ensureGlobalAliases()
-            JsHeap.defineOwnData globalObj name value |> ignore
+            JsObjectDef.ofValue<JsHeap.Value> globalObj
+            |> JsObjectDef.defineProperty name value true false true
+            |> ignore
+            JsHeap.setOwnPropertyFlagsByValue value (JsHeap.stringLiteral "prototype") 0L |> ignore
             JsHeap.setGlobal name value |> ignore
             value
 
@@ -148,11 +167,11 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.arraySet pair 1L right |> ignore
             pair
 
-        and pairEntryKey (entry: JsHeap.Value) =
-            if isArray entry then JsHeap.arrayGetIndex entry 0L else JsHeap.getByValue entry (JsHeap.int 0L)
-
-        and pairEntryValue (entry: JsHeap.Value) =
-            if isArray entry then JsHeap.arrayGetIndex entry 1L else JsHeap.getByValue entry (JsHeap.int 1L)
+        // Both reads and the call must share the iterator's abrupt-completion boundary.
+        and addEntry (target: JsHeap.Value) (adder: JsHeap.Value) (entry: JsHeap.Value) =
+            let key = JsHeap.getByStringInvokingAccessors entry (JsHeap.stringLiteral "0")
+            let value = JsHeap.getByStringInvokingAccessors entry (JsHeap.stringLiteral "1")
+            JsHeap.call2 adder target key value
 
         and iteratorIdentity (thisArg: JsHeap.Value) =
             thisArg
@@ -219,7 +238,8 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
 
         and collKeysOf (coll: JsHeap.Value) (keysSlot: int64) =
             let keys = JsHeap.hiddenGet coll keysSlot
-            if isArray keys then keys else JsHeap.newArray 0L
+            if isArray keys then keys
+            else JsHeap.throwValue (typeError (JsHeap.stringLiteral "Incompatible collection receiver"))
 
         and collTombstones (coll: JsHeap.Value) =
             let count = JsHeap.hiddenGet coll JsHeap.HiddenSlot.collectionTombstones
@@ -603,7 +623,7 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             (originalAdder: JsHeap.Value)
             (which: int64)
             =
-            if not (isFunction adder) then
+            if not ((%JsHeap.isCallableQuotation) adder) then
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "adder is not a function"))
             else
                 let opened =
@@ -611,8 +631,10 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                         (JsHeap.runtimeContextGet Layout.ContextSlot.forofOpen)
                         (JsHeap.undefined())
                         iterable
-                let direct = adder = originalAdder
+                // Weak adders can reject a key. Use the protected path to close the iterator.
+                let direct = which <= 2L && adder = originalAdder
                 let pairs = which = 1L || which = 3L
+                let mutable addEntryFn = JsHeap.undefined()
                 let mutable index = 0L
                 let mutable running = true
                 while running do
@@ -638,20 +660,20 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                             (JsHeap.bool true)
                         |> ignore
                         JsHeap.throwValue (typeError (JsHeap.stringLiteral "Iterator value is not an entry object")) |> ignore
-                    elif direct then
-                        if which = 1L then
-                            mapSet target (pairEntryKey item) (pairEntryValue item) |> ignore
-                        elif which = 2L then
-                            setAdd target item |> ignore
-                        elif which = 3L then
-                            weakMapSet target (pairEntryKey item) (pairEntryValue item) |> ignore
-                        else
-                            weakSetAdd target item |> ignore
+                    elif direct && not pairs then
+                        setAdd target item |> ignore
                     else
-                        if pairs then
-                            JsHeap.call2Protected adder target (pairEntryKey item) (pairEntryValue item) |> ignore
-                        else
+                        if not pairs then
                             JsHeap.call1Protected adder target item |> ignore
+                        elif isArray item && JsHeap.arrayHasIndex item 0L && JsHeap.arrayHasIndex item 1L then
+                            let key = JsHeap.arrayGetIndex item 0L
+                            let value = JsHeap.arrayGetIndex item 1L
+                            if direct then mapSet target key value |> ignore
+                            else JsHeap.call2Protected adder target key value |> ignore
+                        else
+                            if not (usable addEntryFn) then
+                                addEntryFn <- JsHeap.functionValue addEntry (JsHeap.nameLiteral "addEntry")
+                            JsHeap.call2Protected addEntryFn target adder item |> ignore
                         if JsHeap.hasException() then
                             let error = JsHeap.takeException()
                             JsHeap.call2
@@ -663,6 +685,23 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                             JsHeap.throwValue error |> ignore
                     index <- index + 1L
                 target
+
+        and mapCall (_receiver: JsHeap.Value) =
+            JsHeap.throwValue (typeError (JsHeap.stringLiteral "Constructor Map requires 'new'"))
+
+        and setCall (_receiver: JsHeap.Value) =
+            JsHeap.throwValue (typeError (JsHeap.stringLiteral "Constructor Set requires 'new'"))
+
+        and weakMapCall (_receiver: JsHeap.Value) =
+            JsHeap.throwValue (typeError (JsHeap.stringLiteral "Constructor WeakMap requires 'new'"))
+
+        and weakSetCall (_receiver: JsHeap.Value) =
+            JsHeap.throwValue (typeError (JsHeap.stringLiteral "Constructor WeakSet requires 'new'"))
+
+        and installCollectionConstructor (ctor: JsHeap.Value) (impl: JsHeap.Value) =
+            let proto = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
+            JsHeap.hiddenSet ctor JsHeap.HiddenSlot.constructImplementation impl |> ignore
+            JsHeap.hiddenSet ctor JsHeap.HiddenSlot.constructDefaultPrototype proto |> ignore
 
         // ---- Map ---------------------------------------------------------------
 
@@ -693,6 +732,39 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 JsHeap.undefined()
 
+        and getOrInsert (target: JsHeap.Value) (rawKey: JsHeap.Value) (arg: JsHeap.Value) (weak: bool) (computed: bool) =
+            let keysSlot = if weak then JsHeap.HiddenSlot.weakMapKeys else JsHeap.HiddenSlot.mapKeys
+            if not (isObjectLike target && isArray (JsHeap.hiddenGet target keysSlot)) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Incompatible map receiver"))
+            elif computed && not ((%JsHeap.isCallableQuotation) arg) then
+                throwNotCallable ()
+            elif weak && not (canBeHeldWeakly rawKey) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Invalid value used as weak map key"))
+            else
+                let key = if weak then rawKey else normalizedZeroKey rawKey
+                let index = if weak then weakMapFindIndex target key else mapFindIndex target key
+                if index >= 0L then
+                    let valuesSlot = if weak then JsHeap.HiddenSlot.weakMapValues else JsHeap.HiddenSlot.mapValues
+                    JsHeap.arrayGetIndex (JsHeap.hiddenGet target valuesSlot) index
+                else
+                    let value = if computed then JsHeap.call1 arg (JsHeap.undefined()) key else arg
+                    // The callback can insert this key or replace the table. Re-probe on write.
+                    if weak then weakMapSet target key value |> ignore
+                    else mapSet target key value |> ignore
+                    value
+
+        and mapGetOrInsert (target: JsHeap.Value) (key: JsHeap.Value) (value: JsHeap.Value) =
+            getOrInsert target key value false false
+
+        and mapGetOrInsertComputed (target: JsHeap.Value) (key: JsHeap.Value) (callback: JsHeap.Value) =
+            getOrInsert target key callback false true
+
+        and weakMapGetOrInsert (target: JsHeap.Value) (key: JsHeap.Value) (value: JsHeap.Value) =
+            getOrInsert target key value true false
+
+        and weakMapGetOrInsertComputed (target: JsHeap.Value) (key: JsHeap.Value) (callback: JsHeap.Value) =
+            getOrInsert target key callback true true
+
         and mapHas (thisArg: JsHeap.Value) (key: JsHeap.Value) =
             JsHeap.bool (mapFindIndex thisArg key >= 0L)
 
@@ -706,7 +778,7 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.HiddenSlot.mapObjectIndex
                     key)
 
-        and mapClear (thisArg: JsHeap.Value) =
+        and mapReset (thisArg: JsHeap.Value) =
             collReset
                 thisArg
                 JsHeap.HiddenSlot.mapKeys
@@ -714,11 +786,15 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.HiddenSlot.mapStringIndex
                 JsHeap.HiddenSlot.mapObjectIndex
 
+        and mapClear (thisArg: JsHeap.Value) =
+            collKeysOf thisArg JsHeap.HiddenSlot.mapKeys |> ignore
+            mapReset thisArg
+
         and mapSizeGetter (thisArg: JsHeap.Value) =
             JsHeap.int (collSize thisArg JsHeap.HiddenSlot.mapKeys)
 
         and mapCtor (thisArg: JsHeap.Value) (init: JsHeap.Value) =
-            mapClear thisArg |> ignore
+            mapReset thisArg |> ignore
             if usable init then
                 fillFromIterable
                     thisArg
@@ -730,7 +806,8 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             thisArg
 
         and mapForEach (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
-            if not (isFunction callback) then
+            collKeysOf thisArg JsHeap.HiddenSlot.mapKeys |> ignore
+            if not ((%JsHeap.isCallableQuotation) callback) then
                 throwNotCallable ()
             else
                 let cursor = collCursor thisArg (JsHeap.null_()) 13L
@@ -750,6 +827,7 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.undefined()
 
         and mapIterator (thisArg: JsHeap.Value) (iterationKind: int64) =
+            collKeysOf thisArg JsHeap.HiddenSlot.mapKeys |> ignore
             collCursor
                 thisArg
                 (intrinsic JsHeap.IteratorIntrinsic.mapIteratorPrototype)
@@ -830,7 +908,7 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.HiddenSlot.setObjectIndex
                     value)
 
-        and setClear (thisArg: JsHeap.Value) =
+        and setReset (thisArg: JsHeap.Value) =
             collReset
                 thisArg
                 JsHeap.HiddenSlot.setItems
@@ -838,11 +916,15 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.HiddenSlot.setStringIndex
                 JsHeap.HiddenSlot.setObjectIndex
 
+        and setClear (thisArg: JsHeap.Value) =
+            collKeysOf thisArg JsHeap.HiddenSlot.setItems |> ignore
+            setReset thisArg
+
         and setSizeGetter (thisArg: JsHeap.Value) =
             JsHeap.int (collSize thisArg JsHeap.HiddenSlot.setItems)
 
         and setCtor (thisArg: JsHeap.Value) (init: JsHeap.Value) =
-            setClear thisArg |> ignore
+            setReset thisArg |> ignore
             if usable init then
                 fillFromIterable
                     thisArg
@@ -854,7 +936,8 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             thisArg
 
         and setForEach (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
-            if not (isFunction callback) then
+            collKeysOf thisArg JsHeap.HiddenSlot.setItems |> ignore
+            if not ((%JsHeap.isCallableQuotation) callback) then
                 throwNotCallable ()
             else
                 let cursor = collCursor thisArg (JsHeap.null_()) 22L
@@ -869,6 +952,7 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.undefined()
 
         and setIterator (thisArg: JsHeap.Value) (iterationKind: int64) =
+            collKeysOf thisArg JsHeap.HiddenSlot.setItems |> ignore
             collCursor
                 thisArg
                 (intrinsic JsHeap.IteratorIntrinsic.setIteratorPrototype)
@@ -905,15 +989,13 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             setIteratorAdvance thisArg (cursorKind thisArg)
 
         and weakCollectionKeysOf (target: JsHeap.Value) (keysSlot: int64) =
-            let keys = JsHeap.hiddenGet target keysSlot
-            if usable keys then keys else JsHeap.newArray 0L
+            JsHeap.hiddenGet target keysSlot
 
         and weakMapKeysOf (map: JsHeap.Value) =
             weakCollectionKeysOf map JsHeap.HiddenSlot.weakMapKeys
 
         and weakMapValuesOf (map: JsHeap.Value) =
-            let values = JsHeap.hiddenGet map JsHeap.HiddenSlot.weakMapValues
-            if usable values then values else JsHeap.newArray 0L
+            JsHeap.hiddenGet map JsHeap.HiddenSlot.weakMapValues
 
         and weakCollectionObjectIndexThreshold () =
             8L
@@ -995,10 +1077,16 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             found
 
         and weakCollectionFindIndex (target: JsHeap.Value) (keysSlot: int64) (indexSlot: int64) (key: JsHeap.Value) =
-            if not (isObjectLike key) then
+            // Validate the receiver even when the key would be an immediate miss.
+            let keys = if isObjectLike target then weakCollectionKeysOf target keysSlot else JsHeap.undefined()
+            if not (isArray keys) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Incompatible weak collection receiver")) |> ignore
+            // Symbols have no object identity slot and never enter the object index.
+            if isSymbol key then
+                weakCollectionFindIndexLinear keys key
+            elif not (isObjectLike key) then
                 -1L
             else
-                let keys = weakCollectionKeysOf target keysSlot
                 if JsHeap.arrayLength keys >= weakCollectionObjectIndexThreshold() then
                     findWeakCollectionObjectIndex target keysSlot indexSlot key keys
                 else
@@ -1016,13 +1104,15 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             weakCollectionFindIndex target JsHeap.HiddenSlot.weakMapKeys JsHeap.HiddenSlot.weakMapObjectIndex key
 
         and weakMapSet (thisArg: JsHeap.Value) (key: JsHeap.Value) (value: JsHeap.Value) =
-            if isObjectLike key then
-                let keys = weakMapKeysOf thisArg
-                let values = weakMapValuesOf thisArg
+            if not (canBeHeldWeakly key) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Invalid value used as weak map key")) |> ignore
+            else
                 let index = weakMapFindIndex thisArg key
+                let values = weakMapValuesOf thisArg
                 if index >= 0L then
                     JsHeap.arraySet values index value |> ignore
                 else
+                    let keys = weakMapKeysOf thisArg
                     JsHeap.arrayPush keys key |> ignore
                     JsHeap.arrayPush values value |> ignore
                     setWeakCollectionObjectIndex
@@ -1081,7 +1171,9 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             weakCollectionFindIndex target JsHeap.HiddenSlot.weakSetItems JsHeap.HiddenSlot.setObjectIndex value
 
         and weakSetAdd (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            if isObjectLike value && weakSetFindIndex thisArg value < 0L then
+            if not (canBeHeldWeakly value) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Invalid value used in weak set")) |> ignore
+            elif weakSetFindIndex thisArg value < 0L then
                 let items = weakSetItemsOf thisArg
                 JsHeap.arrayPush items value |> ignore
                 setWeakCollectionObjectIndex
@@ -1196,13 +1288,17 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             JsClass.defineNamedClass<MapBrand, _>
                 (JsHeap.nameLiteral "Map")
                 (JsHeap.nameLiteral "Map")
-                mapCtor
+                mapCall
                 (objectPrototypeValue())
+        installCollectionConstructor (JsClass.classConstructor mapClass)
+            (JsHeap.functionValue mapCtor (JsHeap.nameLiteral "Map"))
 
         mapClass
         |> JsClass.classPrototype
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "set") (JsHeap.nameLiteral "Map.prototype.set") mapSet
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "get") (JsHeap.nameLiteral "Map.prototype.get") mapGet
+        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "getOrInsert") (JsHeap.nameLiteral "Map.prototype.getOrInsert") mapGetOrInsert
+        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "getOrInsertComputed") (JsHeap.nameLiteral "Map.prototype.getOrInsertComputed") mapGetOrInsertComputed
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "has") (JsHeap.nameLiteral "Map.prototype.has") mapHas
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "Map.prototype.delete") mapDelete
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "clear") (JsHeap.nameLiteral "Map.prototype.clear") mapClear
@@ -1250,8 +1346,10 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             JsClass.defineNamedClass<SetBrand, _>
                 (JsHeap.nameLiteral "Set")
                 (JsHeap.nameLiteral "Set")
-                setCtor
+                setCall
                 (objectPrototypeValue())
+        installCollectionConstructor (JsClass.classConstructor setClass)
+            (JsHeap.functionValue setCtor (JsHeap.nameLiteral "Set"))
 
         setClass
         |> JsClass.classPrototype
@@ -1266,8 +1364,118 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
 
         // `values`, `keys` and @@iterator are one function object.
         let setProto = JsClass.prototypeValue (JsClass.classPrototype setClass)
+        let rangeErrorCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "RangeError")
+
+        // GetSetRecord observes size, has and keys once, in that order, even for
+        // operations that can answer immediately from the sizes.
+        let rec setLikeSize (other: JsHeap.Value) =
+            if not (isObjectLike other) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Expected a set-like object")) |> ignore
+            let size = JsHeap.coerce_toPrimitive (JsHeap.getInvokingAccessors other (JsHeap.nameLiteral "size")) 1L
+            if JsHeap.kind size = JsHeap.ValueKind.bigint || JsHeap.kind size = JsHeap.ValueKind.other then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Invalid set size")) |> ignore
+            let bits = JsHeap.float64Bits size
+            let magnitude = bits &&& 9223372036854775807L
+            if magnitude > 9218868437227405312L then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Set size is NaN")) |> ignore
+            if bits < 0L && magnitude >= 4607182418800017408L then
+                JsHeap.throwValue (JsHeap.call1 rangeErrorCtor (JsHeap.undefined()) (JsHeap.stringLiteral "Negative set size")) |> ignore
+            if magnitude >>> 52 >= 1076L then 9007199254740992L else Float.toInt bits
+
+        and copySetData (source: JsHeap.Value) (target: JsHeap.Value) =
+            let items = collKeysOf source JsHeap.HiddenSlot.setItems
+            let len = JsHeap.arrayLength items
+            let mutable i = 0L
+            while i < len do
+                let key = JsHeap.arrayGetIndex items i
+                if key <> tombstone () then setAdd target key |> ignore
+                i <- i + 1L
+
+        and closeSetKeys (iterator: JsHeap.Value) =
+            let finish = JsHeap.getInvokingAccessors iterator (JsHeap.nameLiteral "return")
+            if usable finish then
+                let result = JsHeap.call0 finish iterator
+                if not (isObjectLike result) then
+                    JsHeap.throwValue (typeError (JsHeap.stringLiteral "Iterator return result is not an object")) |> ignore
+
+        and composeSet (source: JsHeap.Value) (other: JsHeap.Value) (op: int64) =
+            collKeysOf source JsHeap.HiddenSlot.setItems |> ignore
+            let size = setLikeSize other
+            let has = JsHeap.getInvokingAccessors other (JsHeap.nameLiteral "has")
+            if not ((%JsHeap.isCallableQuotation) has) then throwNotCallable () |> ignore
+            let keys = JsHeap.getInvokingAccessors other (JsHeap.nameLiteral "keys")
+            if not ((%JsHeap.isCallableQuotation) keys) then throwNotCallable () |> ignore
+            let ownSize = collSize source JsHeap.HiddenSlot.setItems
+            if (op = SetOp.isSubsetOf && ownSize > size) || (op = SetOp.isSupersetOf && ownSize < size) then
+                JsHeap.bool false
+            else
+                let predicate = op = SetOp.isSubsetOf || op = SetOp.isSupersetOf || op = SetOp.isDisjointFrom
+                let result = if predicate then JsHeap.undefined() else JsHeap.newObjectWithPrototype setProto
+                if not predicate then
+                    setReset result |> ignore
+                    if op <> SetOp.intersection then copySetData source result
+                let mutable answer = true
+                let mutable running = true
+                if op = SetOp.isSubsetOf || (ownSize <= size && (op = SetOp.isDisjointFrom || op = SetOp.intersection || op = SetOp.difference)) then
+                    // Difference walks its snapshot. The others follow live updates
+                    // to the receiver, including clear and delete/reinsert in has().
+                    let baseSet = if op = SetOp.difference then result else source
+                    let cursor = collCursor baseSet (JsHeap.null_()) 22L
+                    while running do
+                        let key = setIteratorAdvance cursor 22L
+                        if key = tombstone () then running <- false
+                        else
+                            let present = truthy (JsHeap.call1 has other key)
+                            if predicate then
+                                answer <- if op = SetOp.isSubsetOf then present else not present
+                                running <- answer
+                            elif present then
+                                if op = SetOp.difference then setDelete result key |> ignore
+                                else setAdd result key |> ignore
+                else
+                    let iterator = JsHeap.call0 keys other
+                    if not (isObjectLike iterator) then
+                        JsHeap.throwValue (typeError (JsHeap.stringLiteral "keys must return an iterator")) |> ignore
+                    let next = JsHeap.getInvokingAccessors iterator (JsHeap.nameLiteral "next")
+                    while running do
+                        let step = JsHeap.call0 next iterator
+                        if not (isObjectLike step) then
+                            JsHeap.throwValue (typeError (JsHeap.stringLiteral "Iterator result is not an object")) |> ignore
+                        if truthy (JsHeap.getInvokingAccessors step (JsHeap.nameLiteral "done")) then running <- false
+                        else
+                            let key = JsHeap.getInvokingAccessors step (JsHeap.nameLiteral "value")
+                            if op = SetOp.union then setAdd result key |> ignore
+                            elif op = SetOp.difference then setDelete result key |> ignore
+                            else
+                                let present = setHas source key = JsHeap.bool true
+                                if predicate then
+                                    answer <- if op = SetOp.isSupersetOf then present else not present
+                                    if not answer then
+                                        closeSetKeys iterator
+                                        running <- false
+                                elif op = SetOp.symmetricDifference then
+                                    if present then setDelete result key |> ignore
+                                    else setAdd result key |> ignore
+                                elif present then setAdd result key |> ignore
+                if predicate then JsHeap.bool answer else result
+
+        and union (receiver: JsHeap.Value) (other: JsHeap.Value) = composeSet receiver other SetOp.union
+        and intersection (receiver: JsHeap.Value) (other: JsHeap.Value) = composeSet receiver other SetOp.intersection
+        and difference (receiver: JsHeap.Value) (other: JsHeap.Value) = composeSet receiver other SetOp.difference
+        and symmetricDifference (receiver: JsHeap.Value) (other: JsHeap.Value) = composeSet receiver other SetOp.symmetricDifference
+        and isSubsetOf (receiver: JsHeap.Value) (other: JsHeap.Value) = composeSet receiver other SetOp.isSubsetOf
+        and isSupersetOf (receiver: JsHeap.Value) (other: JsHeap.Value) = composeSet receiver other SetOp.isSupersetOf
+        and isDisjointFrom (receiver: JsHeap.Value) (other: JsHeap.Value) = composeSet receiver other SetOp.isDisjointFrom
+
         let setValuesFn = JsHeap.functionValue setValues (JsHeap.nameLiteral "values")
         JsObjectDef.ofValue<SetBrand> setProto
+        |> JsObjectDef.defineMethod (JsHeap.nameLiteral "union") union
+        |> JsObjectDef.defineMethod (JsHeap.nameLiteral "intersection") intersection
+        |> JsObjectDef.defineMethod (JsHeap.nameLiteral "difference") difference
+        |> JsObjectDef.defineMethod (JsHeap.nameLiteral "symmetricDifference") symmetricDifference
+        |> JsObjectDef.defineMethod (JsHeap.nameLiteral "isSubsetOf") isSubsetOf
+        |> JsObjectDef.defineMethod (JsHeap.nameLiteral "isSupersetOf") isSupersetOf
+        |> JsObjectDef.defineMethod (JsHeap.nameLiteral "isDisjointFrom") isDisjointFrom
         |> JsObjectDef.defineProperty (JsHeap.nameLiteral "values") setValuesFn true false true
         |> JsObjectDef.defineProperty (JsHeap.nameLiteral "keys") setValuesFn true false true
         |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@1") setValuesFn true false true
@@ -1302,16 +1510,22 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             JsClass.defineNamedClass<WeakMapBrand, _>
                 (JsHeap.nameLiteral "WeakMap")
                 (JsHeap.nameLiteral "WeakMap")
-                weakMapCtor
+                weakMapCall
                 (objectPrototypeValue())
+        installCollectionConstructor (JsClass.classConstructor weakMapClass)
+            (JsHeap.functionValue weakMapCtor (JsHeap.nameLiteral "WeakMap"))
 
         weakMapClass
         |> JsClass.classPrototype
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "set") (JsHeap.nameLiteral "WeakMap.prototype.set") weakMapSet
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "get") (JsHeap.nameLiteral "WeakMap.prototype.get") weakMapGet
+        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "getOrInsert") (JsHeap.nameLiteral "WeakMap.prototype.getOrInsert") weakMapGetOrInsert
+        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "getOrInsertComputed") (JsHeap.nameLiteral "WeakMap.prototype.getOrInsertComputed") weakMapGetOrInsertComputed
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "has") (JsHeap.nameLiteral "WeakMap.prototype.has") weakMapHas
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "WeakMap.prototype.delete") weakMapDelete
         |> JsClass.prototypeValue
+        |> JsObjectDef.ofValue<WeakMapBrand>
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "WeakMap") false false true
         |> ignore
         JsHeap.arraySet
             intrinsics
@@ -1323,8 +1537,10 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             JsClass.defineNamedClass<WeakSetBrand, _>
                 (JsHeap.nameLiteral "WeakSet")
                 (JsHeap.nameLiteral "WeakSet")
-                weakSetCtor
+                weakSetCall
                 (objectPrototypeValue())
+        installCollectionConstructor (JsClass.classConstructor weakSetClass)
+            (JsHeap.functionValue weakSetCtor (JsHeap.nameLiteral "WeakSet"))
 
         weakSetClass
         |> JsClass.classPrototype
@@ -1332,6 +1548,8 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "has") (JsHeap.nameLiteral "WeakSet.prototype.has") weakSetHas
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "WeakSet.prototype.delete") weakSetDelete
         |> JsClass.prototypeValue
+        |> JsObjectDef.ofValue<WeakSetBrand>
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "WeakSet") false false true
         |> ignore
         JsHeap.arraySet
             intrinsics

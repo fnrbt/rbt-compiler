@@ -6222,17 +6222,20 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
             let! loweredSrc = lower env src
             return HL.Let([ viewId ], loweredView, HL.Let([ srcId ], loweredSrc,
                 dwUntagInt (sharedAbiValue "browser_view_copy_from_bytes" [ HL.Var viewId; HL.Var srcId ])))
-        | ("export" | "export0" | "export1" | "export2" | "export3" | "export4" | "export5" | "export6"), [ name; arity; callback ] ->
-            let builtin = if mfv.CompiledName = "export" then "fsharp_js_export" else "fsharp_js_" + mfv.CompiledName
+        | ("export" | "exportConstructor" | "export0" | "export1" | "export2" | "export3" | "export4" | "export5" | "export6"), [ name; arity; callback ] ->
+            let constructor = mfv.CompiledName = "exportConstructor"
+            let builtin = if constructor then "fsharp_js_export" else "fsharp_js_" + mfv.CompiledName
             let! loweredName = lower env name
             let! loweredArity = intBits arity
             let! loweredCallback = lower env callback
             let nameId, arityId, callbackId = freshIdent "js_export_name", freshIdent "js_export_arity", freshIdent "js_export_callback"
             let n = HL.Var arityId
-            let invalid = HL.Op(IOr W64, [ rawLt n (intLit 0L); HL.Op(ICmp(W64, Gt), [ n; intLit 134217726L ]) ])
+            // The runtime closure payload reserves one bit each for environment and [[Construct]].
+            let invalid = HL.Op(IOr W64, [ rawLt n (intLit 0L); HL.Op(ICmp(W64, Gt), [ n; intLit 67108863L ]) ])
+            let exported = fsharpBuiltin builtin [ HL.Var nameId; dwTaggedInt n; HL.Var callbackId ]
+            let result = if constructor then jsValue "fn_set_constructor" [ exported; intLit 1L ] else exported
             return HL.Let([ nameId ], loweredName, HL.Let([ arityId ], loweredArity, HL.Let([ callbackId ], loweredCallback,
-                HL.IfRawBool(invalid, jsValue "js_throw_range_error" [],
-                    fsharpBuiltin builtin [ HL.Var nameId; dwTaggedInt n; HL.Var callbackId ]))))
+                HL.IfRawBool(invalid, jsValue "js_throw_range_error" [], result))))
         | _ -> return unsupported (sprintf "JsInterop.%s with %d argument(s)" mfv.CompiledName args.Length) e
     }
 

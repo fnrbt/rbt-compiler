@@ -159,7 +159,7 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             if JsHeap.kind parent = JsHeap.ValueKind.null_ then
                 JsHeap.setPrototype prototype (JsHeap.null_()) |> ignore
                 JsHeap.undefined()
-            elif isPrimitive parent then
+            elif not (JsHeap.isConstructor parent) then
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "Class extends value is not a constructor or null"))
             else
                 let parentPrototype = JsHeap.getInvokingAccessors parent (JsHeap.nameLiteral "prototype")
@@ -394,6 +394,8 @@ let langIntrinsicsQuotation : Expr<JsHeap.Value> =
             JsHeap.throwValue (typeError (JsHeap.stringLiteral "Class constructor cannot be invoked without 'new'"))
 
         and superConstructor (_thisArg: JsHeap.Value) (parent: JsHeap.Value) =
+            if not (JsHeap.isConstructor parent) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Super constructor is not a constructor")) |> ignore
             // As in js_construct_apply, construction passes through a transparent
             // proxy to the target, never through the proxy's ordinary call path.
             let mutable target = parent

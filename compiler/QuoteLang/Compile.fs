@@ -807,7 +807,7 @@ let private isJsHeapValueExpr (expr: Expr) =
 
 let private isExplicitFunctionValueExpr expr =
     match expr with
-    | Call(None, mi, [_; _]) when isModuleCall "JsHeap" mi && mi.Name = "functionValue" -> true
+    | Call(None, mi, [_; _]) when isModuleCall "JsHeap" mi && (mi.Name = "functionValue" || mi.Name = "constructorValue") -> true
     | _ -> false
 
 /// The JS-visible `name` of a runtime function, from the label its author wrote
@@ -2786,14 +2786,26 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
                 HL.Seq(HL.Store(W64, slotAddr, valueRef), valueRef))
         return (bindExpr "__runtime_context_slot_id" slotImp body, TInt64, env'')
 
-    | Call(None, mi, [functionExpr; nameExpr]) when isModuleCall "JsHeap" mi && mi.Name = "functionValue" ->
+    | Call(None, mi, [functionExpr; nameExpr]) when isModuleCall "JsHeap" mi && (mi.Name = "functionValue" || mi.Name = "constructorValue") ->
         match view functionExpr, tryNameLiteralExpr (view nameExpr) with
         | Var _, Some jsName ->
-            preseedFunctionNameFromDirectExpr "JsHeap.functionValue" (view functionExpr) jsName
+            preseedFunctionNameFromDirectExpr ("JsHeap." + mi.Name) (view functionExpr) jsName
             let! (functionImp, _, env') = child env functionExpr
-            return (functionImp, TInt64, env')
+            let value =
+                if mi.Name = "constructorValue" then jsBuiltin "fn_set_constructor" [functionImp; intLit 1L]
+                else functionImp
+            return (value, TInt64, env')
         | _ ->
-            return failwith "JsHeap.functionValue requires a local function value and compile-time JsHeap.nameLiteral"
+            return failwithf "JsHeap.%s requires a local function value and compile-time JsHeap.nameLiteral" mi.Name
+
+    | Call(None, mi, [fnExpr; enabledExpr]) when isModuleCall "JsHeap" mi && mi.Name = "setConstructor" ->
+        let! (fnImp, _, env') = child env fnExpr
+        let! (enabledImp, _, env'') = child env' enabledExpr
+        return (jsBuiltin "fn_set_constructor" [fnImp; enabledImp], TInt64, env'')
+
+    | Call(None, mi, [fnExpr]) when isModuleCall "JsHeap" mi && mi.Name = "isConstructor" ->
+        let! (fnImp, _, env') = child env fnExpr
+        return (jsBuiltin "fn_is_constructor" [fnImp], TInt64, env')
 
     | Call(None, mi, [fnExpr; thisExpr; argsArrayExpr]) when isModuleCall "JsHeap" mi && mi.Name = "call" ->
         let! (fnImp, _, env') = child env fnExpr
@@ -4003,7 +4015,8 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
             let defineProtoConstructor = defineMethodPropertyExpr prototypeRef (jsStringLiteralExpr "constructor") constructorRef
             HL.Let([prototype], jsBuiltin "obj_create" [basePrototypeImp],
                 HL.Seq(defineCtorPrototype, HL.Seq(defineProtoConstructor, newClassRecordExpr constructorRef prototypeRef)))
-        return (bindExpr "__js_ctor" constructorImp body, TInt64, env'')
+        let ctor = statedJsValue (jsBuiltin "fn_set_constructor" [constructorImp; intLit 1L])
+        return (bindExpr "__js_ctor" ctor body, TInt64, env'')
 
     | Call(None, mi, [nameExpr; functionNameExpr; constructorExpr; basePrototypeExpr])
         when isModuleCall "JsClass" mi && mi.Name = "defineNamedClass" ->
@@ -4017,7 +4030,8 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
             let defineProtoConstructor = defineMethodPropertyExpr prototypeRef (jsStringLiteralExpr "constructor") constructorRef
             HL.Let([prototype], jsBuiltin "obj_create" [basePrototypeImp],
                 HL.Seq(defineCtorPrototype, HL.Seq(defineProtoConstructor, newClassRecordExpr constructorRef prototypeRef)))
-        return (bindExpr "__js_ctor" constructorImp body, TInt64, env'')
+        let ctor = statedJsValue (jsBuiltin "fn_set_constructor" [constructorImp; intLit 1L])
+        return (bindExpr "__js_ctor" ctor body, TInt64, env'')
 
     | Call(None, mi, [classExpr]) when isModuleCall "JsClass" mi && mi.Name = "classConstructor" ->
         let! (classImp, _, env') = child env classExpr
@@ -5180,7 +5194,6 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
     | Call(None, mi, [aExpr]) when mi.Name = "finish" && mi.DeclaringType.Name = "Arr" ->
         let! (aImp, _, env') = child env aExpr
         let aVar = Ident.gen "__arrfin_a"
-        let curVar = Ident.gen "__arrfin_cur"
         let aRef = HL.Var aVar
         let sentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
         let smallLen16 = HL.Op(IAnd W64, [HL.Op(IShrU W64, [headerWordLoad aRef; HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)])
@@ -5202,11 +5215,10 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let total = HL.IfRawBool(isLarge, largeTotal, smallTotal)
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
         let newEnd = HL.Op(IAdd W64, [aRef; aligned])
-        // (AllocPtrSet ignores the end of an array in old space.)
-        let bump = HL.Let([curVar], runtimeBuiltin "AllocPtr" [],
-            HL.IfRawBool(HL.Op(ICmp(W64, Gt), [newEnd; HL.Var curVar]),
-                runtimeBuiltin "AllocPtrSet" [newEnd],
-                HL.Lit(HL.LInt 0L)))
+        // AllocPtrSet already ignores backward moves and old-space addresses.
+        // Reading AllocPtr here would introduce a safepoint while a relocated
+        // array still shares its predecessor's companion and capacity.
+        let bump = runtimeBuiltin "AllocPtrSet" [newEnd]
         let offset = heapRefOfAddress aRef
         return (HL.Let([aVar], aImp, HL.Seq(bump, offset)), TInt64, env')
 

@@ -2427,9 +2427,14 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
         let mutable abort = false
         let mutable foundLoop = false
         let mutable childNodes = 0
+        let mutable computes = false
         let dominated () =
+            // A loop that just forwards indexed values to a callback still
+            // pays for the same calls in HL. Receiver, argument and postfix
+            // temporaries inflate its node count without adding numeric work.
             requireProfitable &&
-                ((callCount >= 2 && callCount * 8 >= visited)
+                ((not computes && (callCount > 0 || allocCount > 0 || slowOpCount > 0))
+                 || (callCount >= 2 && callCount * 8 >= visited)
                  || (allocCount >= 2 && allocCount * 10 >= visited)
                  || (slowOpCount >= 2 && slowOpCount * 10 >= visited))
         let bump () =
@@ -2507,7 +2512,13 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                 | EUnary(_, v) -> visitExpr v
                 | EAssign(EVar _, v) -> visitExpr v
                 | EAssign _ -> abort <- true
-                | EBinary(_, a, b) ->
+                | EBinary(op, a, b) ->
+                    if requireProfitable && not computes then
+                        match op with
+                        | Js.Lang.Ast.Add | Js.Lang.Ast.Sub | Js.Lang.Ast.Mul | Js.Lang.Ast.Div | Js.Lang.Ast.Mod
+                        | Js.Lang.Ast.BitAnd | Js.Lang.Ast.BitOr | Js.Lang.Ast.BitXor
+                        | Js.Lang.Ast.Shl | Js.Lang.Ast.Shr | Js.Lang.Ast.UShr -> computes <- true
+                        | _ -> ()
                     visitExpr a
                     if not abort then visitExpr b
                 | EConditional(c, t, f) ->
@@ -2525,13 +2536,14 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
             elif requireProfitable then
                 // HL compiles nested closures eagerly. Charge their code to the
                 // budget, not to the operation mix of the enclosing iteration.
-                let start, calls, allocs, slowOps = visited, callCount, allocCount, slowOpCount
+                let start, calls, allocs, slowOps, outerComputes = visited, callCount, allocCount, slowOpCount, computes
                 visitStmts child.Body
                 childNodes <- childNodes + visited - start
                 visited <- start
                 callCount <- calls
                 allocCount <- allocs + 1
                 slowOpCount <- slowOps
+                computes <- outerComputes
         and visitStmt s =
             if bump () then
                 match s with
@@ -2600,6 +2612,8 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                     match cond with Some c -> visitExpr c | None -> ()
                     if not abort then
                         match step with Some st -> visitExpr st | None -> ()
+                    // Counting to the next callback is not work in the body.
+                    computes <- false
                     if not abort then visitStmts body
                     if dominated () then abort <- true
                     if not abort then visitStmts rest
@@ -2654,7 +2668,9 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
             | _ :: rest ->
                 scanTail rest
         scanTail fn.Body
-        foundLoop && not abort && not (dominated ())
+        // The continuation still consumes the node budget, but cold calls
+        // after the loop run once, not on every taken backedge.
+        foundLoop && not abort
 
 let checkTierFunctionPreEligibilityForThresholdWithEnvs (maxNodes: int) (callThreshold: int) (allowedGlobals: Set<string>) (localEnvs: Map<string, int * bool>) (parentEnvs: Map<string, int * int * bool>) (fn: FuncDef) : Result<unit, string> =
     match validateTierFunctionCore false maxNodes (callThreshold >= 100) allowedGlobals localEnvs parentEnvs fn with
