@@ -5008,9 +5008,6 @@ and private lowerNewObject env (e: FSharpExpr) (ctor: FSharpMemberOrFunctionOrVa
         try ctor.DeclaringEntity
         with _ -> None
     if env.TopFunctions.ContainsKey(topKey ctor) then
-        if not ctor.IsImplicitConstructor then
-            unsupported (sprintf "explicit constructor of '%s'" (declaring |> Option.map entityName |> Option.defaultValue "?")) e |> Lowering.result
-        else
         let ty = instantiate env e.Type
         let ent, fields, slotRoots, scanned = recordLayoutOf e ty
         let zeroSlots =
@@ -6850,6 +6847,12 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
                             let id = specializationIdent env e mfv typeArgs
                             let ps, _ = env.TopFunctions[topKey mfv]
                             let! callArgs = corpusCallArgs env e mfv (List.concat ps) (Option.toList objOpt @ args)
+                            let callArgs =
+                                if mfv.IsConstructor then
+                                    match env.This with
+                                    | Some thisId -> HL.Var thisId :: callArgs
+                                    | None -> failwithf "typed-lower: constructor chain call to '%s' outside a constructor body" mfv.FullName
+                                else callArgs
                             let callArgs =
                                 match heapEntryHidden.TryGetValue(topKey mfv) with
                                 | true, idx -> callArgs @ (idx |> List.map (hiddenSlotArg mfv (List.concat ps) (Option.toList objOpt @ args)))
@@ -9148,7 +9151,52 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args:
         | "System.String", "IsNullOrWhiteSpace", [ s ] ->
             Some { Expr = lowerStringIsNullOrWhiteSpaceValue { s with Shape = StringValue }; Shape = int32Shape }
         | _ -> None
-    Lowering.map evaluate (Lowering.mapList (valueOf env) (args |> List.filter (isUnitExpr >> not)))
+    match entity, name, args with
+    | "System.Collections.Generic.CollectionExtensions", "AddRange", [ targetExpr; sourceExpr ] ->
+        let unwrappedSource =
+            match stripWrappers sourceExpr with
+            | Call(None, op, _, _, [ inner ])
+                when op.CompiledName = "op_Implicit"
+                     && (match op.DeclaringEntity with
+                         | Some ent -> (try ent.FullName with _ -> "") = "System.ReadOnlySpan`1"
+                         | None -> false) ->
+                inner
+            | _ -> sourceExpr
+        lowering {
+            let! target = valueOf env targetExpr
+            let! source = immediateSequenceValue env unwrappedSource
+            return
+                match target.Shape with
+                | ResizeArrayValue elemShape -> tryLowerResizeArrayAddRangeValue elemShape target source
+                | _ -> None
+        }
+    | "Microsoft.FSharp.Core.CompilerServices.RuntimeHelpers", "EnumerateWhile", [ guardExpr; bodySeqExpr ] ->
+        lowering {
+            let! guardVal = applierOf env guardExpr int32Shape [ { Expr = unitLit; Shape = int32Shape } ]
+            let! chunkVal = immediateSequenceValue env bodySeqExpr
+            let elemShape =
+                match shapeOf env bodySeqExpr with
+                | ListValue s | ArrayValue s | ResizeArrayValue s -> s
+                | _ ->
+                    match chunkVal.Shape with
+                    | ListValue s | ArrayValue s | ResizeArrayValue s -> s
+                    | _ -> UnknownValue
+            let accId = freshIdent "enum_while_acc"
+            let accExpr = { Expr = HL.Var accId; Shape = ResizeArrayValue elemShape }
+            match tryLowerResizeArrayAddRangeValue elemShape accExpr chunkVal with
+            | Some appendChunk ->
+                let loopExpr =
+                    HL.Let(
+                        [ accId ],
+                        fsharpResizeArrayNew (),
+                        HL.Seq(
+                            fsharpBoolWhile guardVal.Expr appendChunk.Expr,
+                            lowerArrayToListValue accExpr))
+                return Some { Expr = loopExpr; Shape = ListValue elemShape }
+            | None -> return None
+        }
+    | _ ->
+        Lowering.map evaluate (Lowering.mapList (valueOf env) (args |> List.filter (isUnitExpr >> not)))
 
 /// `parameterTypes`: the resolved method's parameter types (typeDefinitionName), which tell its
 /// overloads apart.
@@ -9328,6 +9376,8 @@ and private tryLowerTypedInstanceMethodDirect env (receiver: LoweredExpr) (name:
         Some(lowerResizeArrayInsertValue elemShape receiver index value)
     | "AddRange", (ResizeArrayValue elemShape), [ source ] ->
         tryLowerResizeArrayAddRangeValue elemShape receiver source
+    | "GetRange", (ResizeArrayValue elemShape), [ index; count ] ->
+        Some(lowerResizeArrayGetRangeValue elemShape receiver index count)
     | "ToArray", MemoryStreamValue, [] ->
         let bytes = IntValue(W8, Unsigned)
         Some { Expr = lowerArrayCopyValue { receiver with Shape = ResizeArrayValue bytes }; Shape = ArrayValue bytes }
@@ -9937,6 +9987,19 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     let tops = ResizeArray<FSharpMemberOrFunctionOrValue * FSharpMemberOrFunctionOrValue list list * FSharpExpr>()
     let initOrder = ResizeArray<int * ModuleInitItem>()
     let fileOfTop = Dictionary<TopKey, int>(HashIdentity.Structural)
+    let isClassLocalLet (mfv: FSharpMemberOrFunctionOrValue) (ps: FSharpMemberOrFunctionOrValue list list) =
+        mfv.IsCompilerGenerated
+        && not mfv.IsConstructor
+        && not mfv.IsTypeFunction
+        && not mfv.IsPropertyGetterMethod
+        && not mfv.IsPropertySetterMethod
+        && not (ps |> List.collect id |> List.isEmpty)
+        && (match mfv.DeclaringEntity with
+            | Some ent -> ent.IsFSharp && ent.IsClass && not ent.IsFSharpRecord && not ent.IsFSharpUnion
+            | None -> false)
+        && (match mfv.CompiledName with
+            | "Equals" | "GetHashCode" | "CompareTo" | "ToString" -> false
+            | _ -> true)
     let collect (fileIndex: int) (d: FSharpImplementationFileDeclaration) =
         match d with
         | FSharpImplementationFileDeclaration.Entity _ -> ()
@@ -9945,6 +10008,9 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
                 tops.Add(mfv, ps, body)
                 fileOfTop[topKey mfv] <- fileIndex
                 initOrder.Add(fileIndex, InitValue mfv)
+            elif isClassLocalLet mfv ps then
+                tops.Add(mfv, ps, body)
+                fileOfTop[topKey mfv] <- fileIndex
         | FSharpImplementationFileDeclaration.InitAction e -> initOrder.Add(fileIndex, InitDo e)
 
     results.AssemblyContents.ImplementationFiles
@@ -10401,10 +10467,8 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         env.TypeInst <- spec.Inst
         // Curried groups are flattened; the `unit` parameter is kept (call sites are lined up
         // with the declaration by `corpusCallArgs`).
-        let paramIds =
-            spec.Params
-            |> List.collect id
-            |> List.map (bindSourceValue env)
+        let flatParams = spec.Params |> List.collect id
+        let paramIds = flatParams |> List.map (bindSourceValue env)
         // A constructor body runs against the object `lowerNewObject` allocated, which it
         // receives as an extra leading parameter and sees as FCS's `ThisValue`.
         let paramIds =
@@ -10413,7 +10477,10 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
                 env.This <- Some thisId
                 thisId :: paramIds
             else
-                env.This <- None
+                env.This <-
+                    match flatParams, paramIds with
+                    | p :: _, id :: _ when p.IsConstructorThisValue -> Some id
+                    | _ -> None
                 paramIds
         // HIDDEN SLOT-SET ARGUMENTS: one extra parameter per heap-entry parameter, last.
         let paramIds =
@@ -10426,7 +10493,6 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
                     h))
             | _ -> paramIds
         env.KnownTypes.Clear()
-        let flatParams = spec.Params |> List.collect id
         for (i, t) in spec.KnownParams do env.KnownTypes[flatParams[i]] <- t
         noAllocActive <- isNoAllocMember spec.Mfv
         if noAllocActive then noAllocNames.Add spec.Ident.Name |> ignore

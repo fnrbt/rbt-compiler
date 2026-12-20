@@ -2176,6 +2176,42 @@ and lowerResizeArrayInsertValue elemShape (receiver: LoweredExpr) (index: Lowere
         Shape = int32Shape
     }
 
+and lowerResizeArrayGetRangeValue elemShape (receiver: LoweredExpr) (index: LoweredExpr) (count: LoweredExpr) =
+    let receiverId = freshIdent "resize_array_get_range_receiver"
+    let indexId = freshIdent "resize_array_get_range_index"
+    let countId = freshIdent "resize_array_get_range_count"
+    let resultId = freshIdent "resize_array_get_range_result"
+    let iId = freshIdent "resize_array_get_range_i"
+    let i = HL.Var iId
+    let loopBody =
+        HL.Seq(
+            fsharpResizeArrayPush
+                (HL.Var resultId)
+                (fsharpResizeArrayGetRaw (HL.Var receiverId) (HL.Op(IAdd W64, [HL.Var indexId; i]))),
+            HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L])))
+    {
+        Expr =
+            HL.Let(
+                [receiverId],
+                receiver.Expr,
+                HL.Let(
+                    [indexId],
+                    coerceIntExpr W64 index.Expr index.Shape,
+                    HL.Let(
+                        [countId],
+                        coerceIntExpr W64 count.Expr count.Shape,
+                        HL.Let(
+                            [resultId],
+                            fsharpResizeArrayNew (),
+                            HL.Let(
+                                [iId],
+                                intLit 0L,
+                                HL.Seq(
+                                    HL.rawBoolWhileLoop (HL.Op(ICmp(W64, Lt), [i; HL.Var countId])) loopBody,
+                                    HL.Var resultId))))))
+        Shape = ResizeArrayValue elemShape
+    }
+
 and lowerArrayConcatValue (source: LoweredExpr) =
     let outerShape = ArrayValue(arrayElementShape source.Shape)
     let innerShape = arrayElementShape outerShape
