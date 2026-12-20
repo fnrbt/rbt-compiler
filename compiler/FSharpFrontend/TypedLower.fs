@@ -6304,11 +6304,10 @@ and private bindSourceValue (env: Env) (v: FSharpMemberOrFunctionOrValue) : Iden
 and private shapeOf (env: Env) (e: FSharpExpr) =
     if isSeqOfNonListCollection env e then shapeOfIn env e.Type else
     let inner = stripWrappers e
-    // FCS can label the synthetic inner nodes of `slot a b` with the type of
-    // the NEXT ARGUMENT: both `Call(slot, [])` and `Application(slot, [a])`
-    // may say "float * float" rather than a function. Lowering reads a module
-    // slot, so start with its declared type, dropping one arrow per supplied
-    // argument. Keep the Application stages separate: a unary closure can run
+    // FCS can label the synthetic inner nodes of `f x a b` with the type of
+    // the NEXT ARGUMENT, not the function returned by `f x`. Recover the
+    // declared result of the Call, dropping one arrow for each argument of
+    // the subsequent Applications. Keep stages separate: a unary closure can run
     // effects before producing the next one. Logical arrows are not arities.
     let remainingFunction applied (source: FSharpType) =
         let mutable ty = (instantiate env source).StripAbbreviations()
@@ -6335,6 +6334,17 @@ and private shapeOf (env: Env) (e: FSharpExpr) =
             v.DeclaringEntity |> Option.bind (fun ent -> SymbolKeys.tryFind ent.FullName v.CompiledName)
             = Some SymbolKeys.GetArray ->
             remainingFunction applied elem
+        | Call(_, m, ownerArgs, methodArgs, _) when env.TopFunctions.ContainsKey(topKey m) ->
+            // The Call already consumed the declared parameter groups. Its
+            // result can itself be a multi-argument closure, e.g. a partial
+            // application selected by a match in the function body.
+            let declared = m.ReturnParameter.Type
+            let result =
+                if m.GenericParameters.Count = 0 then declared
+                else
+                    let args = (ownerArgs @ methodArgs) |> List.map (instantiate env)
+                    declared.Instantiate(List.zip (List.ofSeq m.GenericParameters) args)
+            remainingFunction applied result
         | _ -> ValueNone
     match storedFunctionType 0 inner with
     | ValueSome ty -> shapeOfFSharpType ty

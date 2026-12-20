@@ -151,6 +151,25 @@ let private cases : (string * string list * string list * int64 * int64) list =
         "        | :? System.ArgumentException -> 3"
         "    if removed = \"cc\" then fails null * 10 + fails \"\" else x" ],
       42L, 23L
+      "a match returns a six-argument partial for a three-argument call",
+      [],
+      [ "type Parent = { Pixels: int64 }"
+        "type State = { Parent: Parent option; Width: int }"
+        "type Frame = { mutable Pixel: int }"
+        "let blit (target: int64) stride bx0 by0 bx1 by1 x y (frame: Frame) ="
+        "    frame.Pixel <- int target + stride + bx0 + by0 + bx1 + by1 + x + y"
+        "let layer state bx0 by0 bx1 by1 ="
+        "    match state.Parent with"
+        "    | Some p -> blit p.Pixels (state.Width * 4) bx0 by0 bx1 by1"
+        "    | None -> blit 7L 16 bx0 by0 bx1 by1"
+        "let draw state x y frame = layer state 1 2 3 4 x y frame"
+        "let main (x: int) ="
+        "    let frame = { Pixel = 0 }"
+        "    draw { Parent = Some { Pixels = 6L }; Width = x } 5 6 frame"
+        "    let a = frame.Pixel"
+        "    draw { Parent = None; Width = 3 } 7 8 frame"
+        "    a * 100 + frame.Pixel" ],
+      4L, 4348L
       "function array: saturated and staged calls preserve physical arity",
       [],
       [ "let invoke (fs: (int64 -> int -> int)[]) i = fs.[i] 5L 3"
