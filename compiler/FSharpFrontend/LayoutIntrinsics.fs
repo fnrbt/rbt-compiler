@@ -450,6 +450,29 @@ let isListShape =
     | ListValue _ -> true
     | _ -> false
 
+let isSpanLikeShape =
+    function
+    | SpanValue _
+    | ReadOnlySpanValue _
+    | MemoryValue _
+    | ReadOnlyMemoryValue _ -> true
+    | _ -> false
+
+/// Managed, moving-GC-safe backing triple for Span/ReadOnlySpan/Memory/ReadOnlyMemory:
+/// slot 0 = backing array (GC root), slot 1 = offset (raw i32), slot 2 = length (raw i32).
+/// No interior pointers are stored, so a compacting/moving GC relocates the array cleanly.
+let spanTripleNew (arrayExpr: HL.Expr) (offsetExpr: HL.Expr) (lengthExpr: HL.Expr) : HL.Expr =
+    LayoutEmit.fsharpRecordNewNamed "__FSharpSpan" [ arrayExpr; offsetExpr; lengthExpr ] [ true; false; false ]
+
+let spanTripleArray (elemShape: ValueShape) (tripleExpr: HL.Expr) : HL.Expr =
+    LayoutEmit.compactRecordFieldGet (ArrayValue elemShape) false tripleExpr 0L
+
+let spanTripleOffset (tripleExpr: HL.Expr) : HL.Expr =
+    LayoutEmit.compactRecordFieldGet (IntValue(W32, Signed)) false tripleExpr 1L
+
+let spanTripleLength (tripleExpr: HL.Expr) : HL.Expr =
+    LayoutEmit.compactRecordFieldGet (IntValue(W32, Signed)) false tripleExpr 2L
+
 let isFSharpLengthLikePropertyShape =
     function
     | ListValue _
@@ -461,6 +484,10 @@ let isFSharpLengthLikePropertyShape =
     | ResourceStreamValue
     | ArrayValue _
     | ArrayBackedListValue _
+    | SpanValue _
+    | ReadOnlySpanValue _
+    | MemoryValue _
+    | ReadOnlyMemoryValue _
     | ResizeArrayValue _
     | StringBuilderValue
     | DictionaryValue _
@@ -490,6 +517,10 @@ let arrayElementShape =
     function
     | ArrayValue shape
     | Array2DValue shape
+    | SpanValue shape
+    | ReadOnlySpanValue shape
+    | MemoryValue shape
+    | ReadOnlyMemoryValue shape
     | JsArrayValue shape
     | ResizeArrayValue shape
     | HashSetValue shape
@@ -834,6 +865,10 @@ let private planMerge branch left right =
     | LazyValue a, LazyValue b -> MergeOne(a, b, LazyValue)
     | ArrayValue a, ArrayValue b -> MergeOne(a, b, ArrayValue)
     | Array2DValue a, Array2DValue b -> MergeOne(a, b, Array2DValue)
+    | SpanValue a, SpanValue b -> MergeOne(a, b, SpanValue)
+    | ReadOnlySpanValue a, ReadOnlySpanValue b -> MergeOne(a, b, ReadOnlySpanValue)
+    | MemoryValue a, MemoryValue b -> MergeOne(a, b, MemoryValue)
+    | ReadOnlyMemoryValue a, ReadOnlyMemoryValue b -> MergeOne(a, b, ReadOnlyMemoryValue)
     | JsArrayValue a, JsArrayValue b -> MergeOne(a, b, JsArrayValue)
     | ResizeArrayValue a, ResizeArrayValue b -> MergeOne(a, b, ResizeArrayValue)
     | HashSetValue a, HashSetValue b -> MergeOne(a, b, HashSetValue)
@@ -2650,6 +2685,10 @@ and lowerLengthValue (value: LoweredExpr) =
     | JsArrayValue _
     | ArrayBackedListValue _
     | ResizeArrayValue _ -> arrayLengthForShape value.Shape value.Expr
+    | SpanValue _
+    | ReadOnlySpanValue _
+    | MemoryValue _
+    | ReadOnlyMemoryValue _ -> spanTripleLength value.Expr
     // A builder is a list of parts: its length is that of its text, not the number of parts.
     | StringBuilderValue -> call "fsharp_string_builder_length" [value.Expr]
     | DictionaryValue _
@@ -2684,6 +2723,10 @@ and lowerIsEmptyValue (value: LoweredExpr) =
     | JsArrayValue _
     | ArrayBackedListValue _
     | ResizeArrayValue _ -> HL.Op(ICmp(W64, Eq), [arrayLengthForShape value.Shape value.Expr; intLit 0L])
+    | SpanValue _
+    | ReadOnlySpanValue _
+    | MemoryValue _
+    | ReadOnlyMemoryValue _ -> HL.Op(ICmp(W64, Eq), [spanTripleLength value.Expr; intLit 0L])
     | DictionaryValue _
     | HashSetValue _
     | StackValue _ -> HL.Op(ICmp(W64, Eq), [arrayLengthForShape value.Shape value.Expr; intLit 0L])

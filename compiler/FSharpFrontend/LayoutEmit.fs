@@ -240,6 +240,10 @@ let shapeIsGcRoot =
     | TupleValue _
     | ArrayValue _
     | Array2DValue _
+    | SpanValue _
+    | ReadOnlySpanValue _
+    | MemoryValue _
+    | ReadOnlyMemoryValue _
     | JsArrayValue _
     | ResizeArrayValue _
     | DictionaryValue _

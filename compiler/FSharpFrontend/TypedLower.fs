@@ -165,7 +165,13 @@ let private planShape (raw: FSharpType) =
         with _ -> ent.CompiledName
     let fullName = measureAnnotatedPrimitive fullName |> Option.defaultValue fullName
 
-    if ent.IsArrayType then
+    if ent.IsByRef then
+        if ty.GenericArguments.Count = 1 then
+            ShapeChildren([ ty.GenericArguments[0] ], function
+                | [ inner ] when isSpanLikeShape inner -> inner
+                | _ -> UnknownValue)
+        else KnownShape UnknownValue
+    elif ent.IsArrayType then
         match ent.ArrayRank with
         | 1 -> unary ArrayValue
         | 2 -> unary Array2DValue
@@ -211,6 +217,10 @@ let private planShape (raw: FSharpType) =
             | _ -> DictionaryValue(UnknownValue, UnknownValue))
     | "System.Collections.Generic.HashSet`1" -> unary HashSetValue
     | "System.Collections.Generic.Stack`1" -> unary StackValue
+    | "System.Span`1" -> unary SpanValue
+    | "System.ReadOnlySpan`1" -> unary ReadOnlySpanValue
+    | "System.Memory`1" -> unary MemoryValue
+    | "System.ReadOnlyMemory`1" -> unary ReadOnlyMemoryValue
     // A bare `seq<'T>` / IEnumerable (after StripAbbreviations `seq` IS IEnumerable`1) is
     // represented as a CONS LIST, because the Seq module's transforming emitters (Seq.map, mapi,
     // filter, choose, ...) all build cons lists, and op_Range / the list-comprehension desugaring
@@ -462,6 +472,10 @@ type private Env =
       /// only materialised if f is genuinely used as a VALUE somewhere.
       Lambdas: Dictionary<FSharpMemberOrFunctionOrValue, FSharpExpr * Ident.Ident>
       LambdaUsedAsValue: HashSet<FSharpMemberOrFunctionOrValue>
+      /// Moving-GC-safe deferred Span.Item targets: maps a compiler-generated `byref<'T>`
+      /// returned by `Span<'T>.get_Item(index)` to the managed `(spanTripleId, spanShape, indexId, indexShape)`.
+      /// No interior pointer is ever stored.
+      SpanItemRefs: Dictionary<FSharpMemberOrFunctionOrValue, Ident.Ident * ValueShape * Ident.Ident * ValueShape>
       /// The FLATTENED arity of every local function already materialised in `Vars` (`let rec`
       /// groups). A curried chain becomes ONE n-ary HL function, so applying it to fewer arguments
       /// than this is not a call - see `tryPartialApplicationOfMaterialisedFunction`.
@@ -885,10 +899,18 @@ let rec private tryStructRecordDefault (ty: FSharpType) shape =
             Some(fsharpRecordNewNamed (entityName ent) elems slotRoots, needsFresh)
     | _ -> None
 
+let private spanEmptyValue () : HL.Expr =
+    spanTripleNew dwJsNullLit (intLit 0L) (intLit 0L)
+
+let private isNullManagedRef (x: HL.Expr) : HL.Expr =
+    HL.Op(IOr W64, [ HL.Op(ICmp(W64, Eq), [ x; dwJsNullLit ]); HL.Op(ICmp(W64, Eq), [ x; intLit 0L ]) ])
+
 let private zeroValueForType ty shape =
     match tryStructRecordDefault ty shape with
     | Some(value, _) -> value
-    | None -> zeroValueForShape shape
+    | None ->
+        if isSpanLikeShape shape then spanEmptyValue ()
+        else zeroValueForShape shape
 
 /// The fields of one union case with their slots (slot 0 is the tag), and the root flags of the
 /// field slots in slot order.
@@ -1037,6 +1059,443 @@ let private stringCharChecked (source: HL.Expr) (index: HL.Expr) : HL.Expr =
                 outOfRange,
                 throwExn IndexOutOfRangeChain (stringLit "Index was outside the bounds of the array."),
                 lowerStringCharCodeAtValue s i)))
+
+// ---------------------------------------------------------------------------
+// SPAN / MEMORY / ARRAYPOOL / ARRAYBUFFERWRITER (moving-GC-safe triples).
+//
+// Span<'T>, ReadOnlySpan<'T>, Memory<'T>, and ReadOnlyMemory<'T> are ALL
+// represented as an immutable 3-slot managed record:
+//   slot 0: backing array (GC root, mask bit 0 = 1)
+//   slot 1: offset (raw i32, mask bit 1 = 0)
+//   slot 2: length (raw i32, mask bit 2 = 0)
+// No interior pointers exist anywhere, so a compacting/moving GC relocates the
+// backing array cleanly. Slicing allocates a new triple sharing the backing
+// array. String-backed ReadOnlySpan<char>/ReadOnlyMemory<char> copy the slice
+// into a fresh char[] so every operation uses one uniform representation.
+// ---------------------------------------------------------------------------
+
+let private lowerSpanFromArray (elemShape: ValueShape) (arr: LoweredExpr) : HL.Expr =
+    let arrId = freshIdent "span_arr"
+    let a = HL.Var arrId
+    HL.Let(
+        [ arrId ],
+        arr.Expr,
+        HL.IfRawBool(
+            isNullManagedRef a,
+            spanEmptyValue (),
+            spanTripleNew a (intLit 0L) (arrayLengthForShape (ArrayValue elemShape) a)))
+
+let private lowerSpanFromArrayRange (elemShape: ValueShape) (arr: LoweredExpr) (startVal: LoweredExpr) (lenVal: LoweredExpr) : HL.Expr =
+    let arrId = freshIdent "span_arr"
+    let startId = freshIdent "span_start"
+    let lenId = freshIdent "span_len"
+    let totalId = freshIdent "span_total"
+    let a, s, l, total = HL.Var arrId, HL.Var startId, HL.Var lenId, HL.Var totalId
+    let badRange =
+        HL.Op(IOr W64, [
+            HL.Op(ICmp(W64, Lt), [ s; intLit 0L ])
+            HL.Op(IOr W64, [
+                HL.Op(ICmp(W64, Lt), [ l; intLit 0L ])
+                HL.Op(IOr W64, [
+                    HL.Op(ICmp(W64, Gt), [ s; total ])
+                    HL.Op(ICmp(W64, Gt), [ l; HL.Op(ISub W64, [ total; s ]) ])
+                ])
+            ])
+        ])
+    HL.Let(
+        [ arrId ],
+        arr.Expr,
+        HL.Let(
+            [ startId ],
+            coerceIntExpr W64 startVal.Expr startVal.Shape,
+            HL.Let(
+                [ lenId ],
+                coerceIntExpr W64 lenVal.Expr lenVal.Shape,
+                HL.IfRawBool(
+                    isNullManagedRef a,
+                    HL.IfRawBool(
+                        HL.Op(IOr W64, [ HL.Op(ICmp(W64, Ne), [ s; intLit 0L ]); HL.Op(ICmp(W64, Ne), [ l; intLit 0L ]) ]),
+                        throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                        spanEmptyValue ()),
+                    HL.Let(
+                        [ totalId ],
+                        arrayLengthForShape (ArrayValue elemShape) a,
+                        HL.IfRawBool(
+                            badRange,
+                            throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                            spanTripleNew a s l))))))
+
+let private lowerSpanFromArrayStart (elemShape: ValueShape) (arr: LoweredExpr) (startVal: LoweredExpr) : HL.Expr =
+    let arrId = freshIdent "span_arr"
+    let startId = freshIdent "span_start"
+    let totalId = freshIdent "span_total"
+    let a, s, total = HL.Var arrId, HL.Var startId, HL.Var totalId
+    let badRange =
+        HL.Op(IOr W64, [
+            HL.Op(ICmp(W64, Lt), [ s; intLit 0L ])
+            HL.Op(ICmp(W64, Gt), [ s; total ])
+        ])
+    HL.Let(
+        [ arrId ],
+        arr.Expr,
+        HL.Let(
+            [ startId ],
+            coerceIntExpr W64 startVal.Expr startVal.Shape,
+            HL.IfRawBool(
+                isNullManagedRef a,
+                HL.IfRawBool(
+                    HL.Op(ICmp(W64, Ne), [ s; intLit 0L ]),
+                    throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                    spanEmptyValue ()),
+                HL.Let(
+                    [ totalId ],
+                    arrayLengthForShape (ArrayValue elemShape) a,
+                    HL.IfRawBool(
+                        badRange,
+                        throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                        spanTripleNew a s (HL.Op(ISub W64, [ total; s ])))))))
+
+let private lowerSpanFromStringRange (str: LoweredExpr) (startOpt: LoweredExpr option) (lenOpt: LoweredExpr option) : HL.Expr =
+    let strId = freshIdent "span_str"
+    let totalId = freshIdent "span_str_total"
+    let startId = freshIdent "span_str_start"
+    let lenId = freshIdent "span_str_len"
+    let bufId = freshIdent "span_str_buf"
+    let iId = freshIdent "span_str_i"
+    let text, total, s, l, buf, i =
+        HL.Var strId, HL.Var totalId, HL.Var startId, HL.Var lenId, HL.Var bufId, HL.Var iId
+    let startExpr =
+        match startOpt with
+        | Some v -> coerceIntExpr W64 v.Expr v.Shape
+        | None -> intLit 0L
+    let lenExpr =
+        match lenOpt with
+        | Some v -> coerceIntExpr W64 v.Expr v.Shape
+        | None -> HL.Op(ISub W64, [ total; s ])
+    let badRange =
+        HL.Op(IOr W64, [
+            HL.Op(ICmp(W64, Lt), [ s; intLit 0L ])
+            HL.Op(IOr W64, [
+                HL.Op(ICmp(W64, Lt), [ l; intLit 0L ])
+                HL.Op(IOr W64, [
+                    HL.Op(ICmp(W64, Gt), [ s; total ])
+                    HL.Op(ICmp(W64, Gt), [ l; HL.Op(ISub W64, [ total; s ]) ])
+                ])
+            ])
+        ])
+    let copyLoop =
+        HL.Let(
+            [ bufId ],
+            fsharpFixedArrayAlloc CharValue l,
+            HL.Let(
+                [ iId ],
+                intLit 0L,
+                HL.Seq(
+                    HL.rawBoolWhileLoop
+                        (HL.Op(ICmp(W64, Lt), [ i; l ]))
+                        (HL.Seq(
+                            fsharpArraySetRawForShape CharValue buf i (lowerStringCharCodeAtValue text (HL.Op(IAdd W64, [ s; i ]))),
+                            HL.Set(iId, HL.Op(IAdd W64, [ i; intLit 1L ])))),
+                    spanTripleNew buf (intLit 0L) l)))
+    let nullCheck =
+        match startOpt, lenOpt with
+        | None, None -> spanEmptyValue ()
+        | _ ->
+            let nonZeroStart =
+                match startOpt with
+                | Some _ -> HL.Op(ICmp(W64, Ne), [ s; intLit 0L ])
+                | None -> intLit 0L
+            let nonZeroLen =
+                match lenOpt with
+                | Some _ -> HL.Op(ICmp(W64, Ne), [ l; intLit 0L ])
+                | None -> intLit 0L
+            HL.IfRawBool(
+                HL.Op(IOr W64, [ nonZeroStart; nonZeroLen ]),
+                throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                spanEmptyValue ())
+    HL.Let(
+        [ strId ],
+        str.Expr,
+        HL.IfRawBool(
+            isNullManagedRef text,
+            (match startOpt, lenOpt with
+             | None, None -> spanEmptyValue ()
+             | _ ->
+                 HL.Let(
+                     [ startId ],
+                     startExpr,
+                     HL.Let(
+                         [ lenId ],
+                         (match lenOpt with Some v -> coerceIntExpr W64 v.Expr v.Shape | None -> intLit 0L),
+                         nullCheck))),
+            HL.Let(
+                [ totalId ],
+                lowerLengthValue { Expr = text; Shape = StringValue },
+                HL.Let(
+                    [ startId ],
+                    startExpr,
+                    HL.Let(
+                        [ lenId ],
+                        lenExpr,
+                        HL.IfRawBool(
+                            badRange,
+                            throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                            HL.IfRawBool(
+                                HL.Op(ICmp(W64, Eq), [ l; intLit 0L ]),
+                                spanEmptyValue (),
+                                copyLoop)))))))
+
+let private lowerSpanGet (span: LoweredExpr) (indexVal: LoweredExpr) : HL.Expr =
+    let elemShape = arrayElementShape span.Shape
+    let spanId = freshIdent "span_get"
+    let indexId = freshIdent "span_get_i"
+    let s, i = HL.Var spanId, HL.Var indexId
+    let outOfRange =
+        HL.Op(ICmp(W64, Ge), [ HL.Op(IAnd W64, [ i; intLit 0xFFFFFFFFL ]); spanTripleLength s ])
+    HL.Let(
+        [ spanId ],
+        span.Expr,
+        HL.Let(
+            [ indexId ],
+            coerceIntExpr W64 indexVal.Expr indexVal.Shape,
+            HL.IfRawBool(
+                outOfRange,
+                throwExn IndexOutOfRangeChain (stringLit "Index was outside the bounds of the array."),
+                arrayGetForShape (ArrayValue elemShape) (spanTripleArray elemShape s) (HL.Op(IAdd W64, [ spanTripleOffset s; i ])))))
+
+let private lowerSpanSet (span: LoweredExpr) (indexVal: LoweredExpr) (value: LoweredExpr) : HL.Expr =
+    let elemShape = arrayElementShape span.Shape
+    let spanId = freshIdent "span_set"
+    let indexId = freshIdent "span_set_i"
+    let valId = freshIdent "span_set_v"
+    let s, i = HL.Var spanId, HL.Var indexId
+    let outOfRange =
+        HL.Op(ICmp(W64, Ge), [ HL.Op(IAnd W64, [ i; intLit 0xFFFFFFFFL ]); spanTripleLength s ])
+    HL.Let(
+        [ spanId ],
+        span.Expr,
+        HL.Let(
+            [ indexId ],
+            coerceIntExpr W64 indexVal.Expr indexVal.Shape,
+            HL.Let(
+                [ valId ],
+                value.Expr,
+                HL.IfRawBool(
+                    outOfRange,
+                    throwExn IndexOutOfRangeChain (stringLit "Index was outside the bounds of the array."),
+                    HL.Seq(
+                        arraySetForShape
+                            (ArrayValue elemShape)
+                            (spanTripleArray elemShape s)
+                            (HL.Op(IAdd W64, [ spanTripleOffset s; i ]))
+                            { value with Expr = HL.Var valId },
+                        intLit 0L)))))
+
+let private lowerSpanSlice (span: LoweredExpr) (startVal: LoweredExpr) (lenOpt: LoweredExpr option) : HL.Expr =
+    let elemShape = arrayElementShape span.Shape
+    let spanId = freshIdent "span_slice"
+    let startId = freshIdent "span_slice_start"
+    let lenId = freshIdent "span_slice_len"
+    let newLenId = freshIdent "span_slice_newlen"
+    let s, st, l, nl = HL.Var spanId, HL.Var startId, HL.Var lenId, HL.Var newLenId
+    match lenOpt with
+    | None ->
+        let bad =
+            HL.Op(IOr W64, [
+                HL.Op(ICmp(W64, Lt), [ st; intLit 0L ])
+                HL.Op(ICmp(W64, Gt), [ st; l ])
+            ])
+        HL.Let(
+            [ spanId ],
+            span.Expr,
+            HL.Let(
+                [ startId ],
+                coerceIntExpr W64 startVal.Expr startVal.Shape,
+                HL.Let(
+                    [ lenId ],
+                    spanTripleLength s,
+                    HL.IfRawBool(
+                        bad,
+                        throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                        spanTripleNew (spanTripleArray elemShape s) (HL.Op(IAdd W64, [ spanTripleOffset s; st ])) (HL.Op(ISub W64, [ l; st ]))))))
+    | Some lenVal ->
+        let bad =
+            HL.Op(IOr W64, [
+                HL.Op(ICmp(W64, Lt), [ st; intLit 0L ])
+                HL.Op(IOr W64, [
+                    HL.Op(ICmp(W64, Lt), [ nl; intLit 0L ])
+                    HL.Op(IOr W64, [
+                        HL.Op(ICmp(W64, Gt), [ st; l ])
+                        HL.Op(ICmp(W64, Gt), [ nl; HL.Op(ISub W64, [ l; st ]) ])
+                    ])
+                ])
+            ])
+        HL.Let(
+            [ spanId ],
+            span.Expr,
+            HL.Let(
+                [ startId ],
+                coerceIntExpr W64 startVal.Expr startVal.Shape,
+                HL.Let(
+                    [ newLenId ],
+                    coerceIntExpr W64 lenVal.Expr lenVal.Shape,
+                    HL.Let(
+                        [ lenId ],
+                        spanTripleLength s,
+                        HL.IfRawBool(
+                            bad,
+                            throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                            spanTripleNew (spanTripleArray elemShape s) (HL.Op(IAdd W64, [ spanTripleOffset s; st ])) nl)))))
+
+let private lowerSpanCopyTo (src: LoweredExpr) (dst: LoweredExpr) : HL.Expr =
+    let elemShape = arrayElementShape src.Shape
+    let srcId = freshIdent "span_copy_src"
+    let dstId = freshIdent "span_copy_dst"
+    let srcLenId = freshIdent "span_copy_srclen"
+    let s, d, n = HL.Var srcId, HL.Var dstId, HL.Var srcLenId
+    let arrShape = ArrayValue elemShape
+    HL.Let(
+        [ srcId ],
+        src.Expr,
+        HL.Let(
+            [ dstId ],
+            dst.Expr,
+            HL.Let(
+                [ srcLenId ],
+                spanTripleLength s,
+                HL.IfRawBool(
+                    HL.Op(ICmp(W64, Gt), [ n; spanTripleLength d ]),
+                    throwExn ArgumentExceptionChain (stringLit "Destination is too short."),
+                    HL.IfRawBool(
+                        HL.Op(ICmp(W64, Eq), [ n; intLit 0L ]),
+                        intLit 0L,
+                        HL.Seq(
+                            lowerArrayBlitValue
+                                { Expr = spanTripleArray elemShape s; Shape = arrShape }
+                                (spanTripleOffset s)
+                                { Expr = spanTripleArray elemShape d; Shape = arrShape }
+                                (spanTripleOffset d)
+                                n,
+                            intLit 0L))))))
+
+let private lowerSpanToArray (src: LoweredExpr) : HL.Expr =
+    let elemShape = arrayElementShape src.Shape
+    let srcId = freshIdent "span_toarray_src"
+    let arrId = freshIdent "span_toarray_arr"
+    let offId = freshIdent "span_toarray_off"
+    let lenId = freshIdent "span_toarray_len"
+    let dstId = freshIdent "span_toarray_dst"
+    let iId = freshIdent "span_toarray_i"
+    let s, a, off, n, dst, i =
+        HL.Var srcId, HL.Var arrId, HL.Var offId, HL.Var lenId, HL.Var dstId, HL.Var iId
+    let copyLoop =
+        HL.Let(
+            [ iId ],
+            intLit 0L,
+            HL.Seq(
+                HL.rawBoolWhileLoop
+                    (HL.Op(ICmp(W64, Lt), [ i; n ]))
+                    (HL.Seq(
+                        fsharpArraySetRawForShape elemShape dst i (arrayGetForShape (ArrayValue elemShape) a (HL.Op(IAdd W64, [ off; i ]))),
+                        HL.Set(iId, HL.Op(IAdd W64, [ i; intLit 1L ])))),
+                dst))
+    HL.Let(
+        [ srcId ],
+        src.Expr,
+        HL.Let(
+            [ lenId ],
+            spanTripleLength s,
+            HL.Let(
+                [ dstId ],
+                fsharpFixedArrayAlloc elemShape n,
+                HL.IfRawBool(
+                    HL.Op(ICmp(W64, Eq), [ n; intLit 0L ]),
+                    dst,
+                    HL.Let(
+                        [ arrId ],
+                        spanTripleArray elemShape s,
+                        HL.Let([ offId ], spanTripleOffset s, copyLoop))))))
+
+let private abwShapes (elemShape: ValueShape) =
+    [ ArrayValue elemShape; IntValue(W32, Signed) ]
+
+let private abwNew (elemShape: ValueShape) (capacity: HL.Expr) : HL.Expr =
+    let bufId = freshIdent "abw_buf"
+    HL.Let(
+        [ bufId ],
+        fsharpFixedArrayAlloc elemShape capacity,
+        cellNew "__FSharpArrayBufferWriter" (abwShapes elemShape) [ HL.Var bufId; intLit 0L ])
+
+let private abwEnsureAndGetSpan (elemShape: ValueShape) (writer: LoweredExpr) (sizeHintOpt: LoweredExpr option) : HL.Expr =
+    let wId = freshIdent "abw_w"
+    let hintId = freshIdent "abw_hint"
+    let needId = freshIdent "abw_need"
+    let bufId = freshIdent "abw_curbuf"
+    let writtenId = freshIdent "abw_written"
+    let capId = freshIdent "abw_cap"
+    let newCapId = freshIdent "abw_newcap"
+    let newBufId = freshIdent "abw_newbuf"
+    let w, hint, need, buf, written, cap, newCap, newBuf =
+        HL.Var wId, HL.Var hintId, HL.Var needId, HL.Var bufId, HL.Var writtenId, HL.Var capId, HL.Var newCapId, HL.Var newBufId
+    let shapes = abwShapes elemShape
+    let arrShape = ArrayValue elemShape
+    let grow =
+        HL.Let(
+            [ newCapId ],
+            HL.Op(IAdd W64, [ cap; HL.IfRawBool(HL.Op(ICmp(W64, Gt), [ cap; need ]), cap, need) ]),
+            HL.Let(
+                [ newBufId ],
+                fsharpFixedArrayAlloc elemShape newCap,
+                HL.Seq(
+                    HL.IfRawBool(
+                        HL.Op(ICmp(W64, Gt), [ written; intLit 0L ]),
+                        lowerArrayBlitValue { Expr = buf; Shape = arrShape } (intLit 0L) { Expr = newBuf; Shape = arrShape } (intLit 0L) written,
+                        intLit 0L),
+                    HL.Seq(
+                        cellSet shapes 0 w newBuf,
+                        spanTripleNew newBuf written (HL.Op(ISub W64, [ newCap; written ]))))))
+    let body =
+        HL.Let(
+            [ needId ],
+            HL.IfRawBool(HL.Op(ICmp(W64, Le), [ hint; intLit 0L ]), intLit 1L, hint),
+            HL.Let(
+                [ bufId ],
+                cellGet shapes 0 w,
+                HL.Let(
+                    [ writtenId ],
+                    cellGet shapes 1 w,
+                    HL.Let(
+                        [ capId ],
+                        arrayLengthForShape arrShape buf,
+                        HL.IfRawBool(
+                            HL.Op(ICmp(W64, Gt), [ need; HL.Op(ISub W64, [ cap; written ]) ]),
+                            grow,
+                            spanTripleNew buf written (HL.Op(ISub W64, [ cap; written ])))))))
+    HL.Let(
+        [ wId ],
+        writer.Expr,
+        match sizeHintOpt with
+        | None -> HL.Let([ hintId ], intLit 0L, body)
+        | Some h ->
+            HL.Let(
+                [ hintId ],
+                coerceIntExpr W64 h.Expr h.Shape,
+                HL.IfRawBool(
+                    HL.Op(ICmp(W64, Lt), [ hint; intLit 0L ]),
+                    throwExn ArgumentExceptionChain (stringLit "Size hint must be non-negative."),
+                    body)))
+
+let private lowerArrayClear (elemShape: ValueShape) (arrExpr: HL.Expr) (countExpr: HL.Expr) : HL.Expr =
+    let iId = freshIdent "arr_clear_i"
+    let i = HL.Var iId
+    HL.Let(
+        [ iId ],
+        intLit 0L,
+        HL.rawBoolWhileLoop
+            (HL.Op(ICmp(W64, Lt), [ i; countExpr ]))
+            (HL.Seq(
+                fsharpArraySetRawForShape elemShape arrExpr i (zeroValueForShape elemShape),
+                HL.Set(iId, HL.Op(IAdd W64, [ i; intLit 1L ])))))
 
 // ---------------------------------------------------------------------------
 // CAPTURES. A closure environment, a ClosureConvert box and the variable behind a module-level
@@ -3835,6 +4294,17 @@ let private isRefCellType (ty: FSharpType) =
     && ty.HasTypeDefinition
     && (try ty.TypeDefinition.FullName = "Microsoft.FSharp.Core.FSharpRef`1" with _ -> false)
 
+let private isByRefType (ty: FSharpType) =
+    let ty = ty.StripAbbreviations()
+    (not ty.IsGenericParameter)
+    && ty.HasTypeDefinition
+    && (try
+            ty.TypeDefinition.IsByRef
+            || (let n = ty.TypeDefinition.FullName
+                n = "Microsoft.FSharp.Core.byref`1" || n = "Microsoft.FSharp.Core.byref`2"
+                || n = "Microsoft.FSharp.Core.inref`1" || n = "Microsoft.FSharp.Core.outref`1")
+        with _ -> false)
+
 let private isExceptionType (ty: FSharpType) =
     let ty = ty.StripAbbreviations()
     (not ty.IsGenericParameter) && ty.HasTypeDefinition && isExceptionEntity ty.TypeDefinition
@@ -4471,6 +4941,10 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
         return cellGet [ shapeOfIn env v.FullType ] 0 (HL.Var env.Vars[v])
 
     | Value v ->
+        match env.SpanItemRefs.TryGetValue v with
+        | true, (spanId, spanShape, idxId, idxShape) ->
+            return lowerSpanGet { Expr = HL.Var spanId; Shape = spanShape } { Expr = HL.Var idxId; Shape = idxShape }
+        | _ ->
         match env.Vars.TryGetValue v with
         | true, id -> return HL.Var id
         | _ ->
@@ -4492,18 +4966,72 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
                     else
                         return unsupported (sprintf "unbound value '%s'" v.FullName) e
 
-    // For `{ s with Field = ... }` on a struct record FCS binds the source
-    // address once, then projects the other fields from that temporary. A record
-    // is already a heap reference; bind that reference with its actual GC kind.
+    // For `{ s with Field = ... }` on a struct record (or accessing a Span/Memory struct),
+    // FCS binds the source address once, then projects fields/members from that temporary.
+    // Records and span triples are managed heap references; bind that reference directly.
     // Do not erase arbitrary byref parameters or out arguments.
     | Let((v, AddressOf source, _), body) when v.IsCompilerGenerated
-            && (let t = (instantiate env source.Type).StripAbbreviations()
-                t.HasTypeDefinition && t.TypeDefinition.IsFSharpRecord && t.TypeDefinition.IsValueType) ->
+            && ((let t = (instantiate env source.Type).StripAbbreviations()
+                 t.HasTypeDefinition && t.TypeDefinition.IsFSharpRecord && t.TypeDefinition.IsValueType)
+                || isSpanLikeShape (shapeOf env source)) ->
         let! bound = lower env source
         let id = freshOfShape v.CompiledName (shapeOf env source)
         env.Vars[v] <- id
         let! result = lower env body
         return HL.Let([ id ], bound, result)
+
+    | Let((v, bind, _), body)
+        when isByRefType v.FullType
+             && (let rec isSpanGetItem x =
+                     match stripWrappers x with
+                     | Call(Some recv, mfv, _, _, [ _ ]) ->
+                         (mfv.CompiledName = "get_Item" || mfv.CompiledName = "Item")
+                         && isSpanLikeShape (shapeOf env (peelAddress recv))
+                     | Let((_, _, _), inner) -> isSpanGetItem inner
+                     | _ -> false
+                 isSpanGetItem bind) ->
+        let rec lowerSpanGetItemPrefix x =
+            lowering {
+                match stripWrappers x with
+                | Let((tmp, rhs, _), inner) ->
+                    let rhsExpr =
+                        match stripWrappers rhs with
+                        | AddressOf src when isSpanLikeShape (shapeOf env (peelAddress src)) -> peelAddress src
+                        | _ -> rhs
+                    let! loweredRhs = lower env rhsExpr
+                    let tmpId = bindSourceValue env tmp
+                    let! spanId, spanShape, idxId, idxShape, wrap = lowerSpanGetItemPrefix inner
+                    return spanId, spanShape, idxId, idxShape, (fun innerExpr -> HL.Let([ tmpId ], loweredRhs, wrap innerExpr))
+                | Call(Some recv, _, _, _, [ index ]) ->
+                    let spanExpr = peelAddress recv
+                    let! span = valueOf env spanExpr
+                    let! idxVal = valueOf env index
+                    let spanId = freshOfShape "span_ref" span.Shape
+                    let idxId = freshOfShape "span_ref_idx" idxVal.Shape
+                    return spanId, span.Shape, idxId, idxVal.Shape,
+                           (fun innerExpr -> HL.Let([ spanId ], span.Expr, HL.Let([ idxId ], idxVal.Expr, innerExpr)))
+                | _ -> return failwith "unreachable"
+            }
+        let! spanId, spanShape, idxId, idxShape, wrap = lowerSpanGetItemPrefix bind
+        env.SpanItemRefs[v] <- (spanId, spanShape, idxId, idxShape)
+        let! loweredBody = lower env body
+        env.SpanItemRefs.Remove v |> ignore
+        return wrap loweredBody
+
+    | AddressSet(target, value) ->
+        match stripWrappers target with
+        | Value tv when env.SpanItemRefs.ContainsKey tv ->
+            let spanId, spanShape, idxId, idxShape = env.SpanItemRefs[tv]
+            let! elemVal = valueOf env value
+            return lowerSpanSet { Expr = HL.Var spanId; Shape = spanShape } { Expr = HL.Var idxId; Shape = idxShape } elemVal
+        | Call(Some recv, mfv, _, _, [ index ])
+            when (mfv.CompiledName = "get_Item" || mfv.CompiledName = "Item")
+                 && (match shapeOf env (peelAddress recv) with SpanValue _ -> true | _ -> false) ->
+            let! span = valueOf env (peelAddress recv)
+            let! idxVal = valueOf env index
+            let! elemVal = valueOf env value
+            return lowerSpanSet span idxVal elemVal
+        | _ -> return unsupported "AddressSet" e
 
     | Let((v, bind, _), body) when v.GenericParameters.Count > 0 && (match stripWrappers bind with Lambda _ -> true | _ -> false) ->
         return! lowerLocalGroup env [ v, bind ] body
@@ -5055,6 +5583,37 @@ and private lowerNewObject env (e: FSharpExpr) (ctor: FSharpMemberOrFunctionOrVa
     else
     match shapeOfIn env e.Type with
     | ClassValue("System.Diagnostics.Stopwatch", _) -> stopwatchNew false |> Lowering.result
+    | ClassValue("System.Buffers.ArrayBufferWriter`1", [ elemShape ]) ->
+        let realArgs = args |> List.filter (isUnitExpr >> not)
+        match realArgs with
+        | [] -> abwNew elemShape (intLit 256L) |> Lowering.result
+        | [ capExpr ] ->
+            valueOf env capExpr
+            |> Lowering.map (fun cap ->
+                let capId = freshIdent "abw_cap"
+                HL.Let(
+                    [ capId ],
+                    coerceIntExpr W64 cap.Expr cap.Shape,
+                    HL.IfRawBool(
+                        HL.Op(ICmp(W64, Le), [ HL.Var capId; intLit 0L ]),
+                        throwExn ArgumentExceptionChain (stringLit "Initial capacity must be positive."),
+                        abwNew elemShape (HL.Var capId))))
+        | _ -> unsupported (sprintf "ArrayBufferWriter constructor with %d argument(s)" realArgs.Length) e |> Lowering.result
+    | shape when isSpanLikeShape shape ->
+        let elemShape = arrayElementShape shape
+        let realArgs = args |> List.filter (isUnitExpr >> not)
+        match realArgs with
+        | [] -> spanEmptyValue () |> Lowering.result
+        | [ arrExpr ] ->
+            valueOf env arrExpr |> Lowering.map (fun arr -> lowerSpanFromArray elemShape arr)
+        | [ arrExpr; startExpr; lenExpr ] ->
+            lowering {
+                let! arr = valueOf env arrExpr
+                let! startVal = valueOf env startExpr
+                let! lenVal = valueOf env lenExpr
+                return lowerSpanFromArrayRange elemShape arr startVal lenVal
+            }
+        | _ -> unsupported (sprintf "Span/Memory constructor with %d argument(s)" realArgs.Length) e |> Lowering.result
     | ClassValue("System.Collections.Generic.SortedSet`1", [ elem ]) when (args |> List.filter (isUnitExpr >> not)).IsEmpty ->
         cellNew "__FSharpSortedSet" [ TypedSetValue elem ] [ listNilValue ] |> Lowering.result
     // Decompression (DeflateStream / BrotliStream / ...) is a runtime capability this pipeline
@@ -7039,7 +7598,7 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
                                         match numeric with
                                         | Some lowered -> return lowered.Expr
                                         | None ->
-                                            let! staticResult = tryLowerTypedStaticMethod env entity name args
+                                            let! staticResult = tryLowerTypedStaticMethod env entity name (shapeOfIn env e.Type) args
                                             match staticResult with
                                             | Some lowered -> return lowered.Expr
                                             | None -> return unsupported (sprintf "static call to '%s.%s' (no symbol-table entry)" entity name) e
@@ -9053,7 +9612,56 @@ and private tryLowerByrefOutParamCall env (objOpt: FSharpExpr option) (name: str
 
 /// Static BCL methods that reuse existing shared emitters. `String.Join(sep, values)` is exactly
 /// `String.concat`, so it routes to the same emitter.
-and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args: FSharpExpr list) : Lowering<LoweredExpr option> =
+and private tryLowerTypedStaticMethod env (entity: string) (name: string) (resultShape: ValueShape) (args: FSharpExpr list) : Lowering<LoweredExpr option> =
+    let lowerSpanIndexOf (span: LoweredExpr) (needle: LoweredExpr) : HL.Expr =
+        let elemShape = arrayElementShape span.Shape
+        let spanId = freshIdent "span_idx_src"
+        let arrId = freshIdent "span_idx_arr"
+        let offId = freshIdent "span_idx_off"
+        let lenId = freshIdent "span_idx_len"
+        let needleId = freshIdent "span_idx_needle"
+        let iId = freshIdent "span_idx_i"
+        let foundId = freshIdent "span_idx_found"
+        let s, a, off, n, nv, i, found =
+            HL.Var spanId, HL.Var arrId, HL.Var offId, HL.Var lenId, HL.Var needleId, HL.Var iId, HL.Var foundId
+        let elemExpr = arrayGetForShape (ArrayValue elemShape) a (HL.Op(IAdd W64, [ off; i ]))
+        let isMatch =
+            if isFSharpByteArrayElementShape elemShape then
+                HL.Op(ICmp(W64, Eq), [ HL.Op(IAnd W64, [ elemExpr; intLit 0xFFL ]); HL.Op(IAnd W64, [ nv; intLit 0xFFL ]) ])
+            else
+                eqExpr { Expr = elemExpr; Shape = elemShape } { needle with Expr = nv }
+        HL.Let(
+            [ spanId ],
+            span.Expr,
+            HL.Let(
+                [ lenId ],
+                spanTripleLength s,
+                HL.Let(
+                    [ foundId ],
+                    intLit -1L,
+                    HL.IfRawBool(
+                        HL.Op(ICmp(W64, Eq), [ n; intLit 0L ]),
+                        found,
+                        HL.Let(
+                            [ arrId ],
+                            spanTripleArray elemShape s,
+                            HL.Let(
+                                [ offId ],
+                                spanTripleOffset s,
+                                HL.Let(
+                                    [ needleId ],
+                                    (if isFSharpByteArrayElementShape elemShape then byteArrayElementExpr needle else needle.Expr),
+                                    HL.Let(
+                                        [ iId ],
+                                        intLit 0L,
+                                        HL.Seq(
+                                            HL.rawBoolWhileLoop
+                                                (HL.Op(IAnd W64, [ HL.Op(ICmp(W64, Lt), [ i; n ]); HL.Op(ICmp(W64, Lt), [ found; intLit 0L ]) ]))
+                                                (HL.IfRawBool(
+                                                    isMatch,
+                                                    HL.Set(foundId, i),
+                                                    HL.Set(iId, HL.Op(IAdd W64, [ i; intLit 1L ])))),
+                                            found)))))))))
     // NOTE: System.Text.RegularExpressions.Regex.* is deliberately NOT routed here. It would lower
     // to JAVASCRIPT-domain builtins (regex_compile, regex_match_all), which the layout-entry
     // semantic validator rejects (DisallowedSemanticDomain/javascript). Anything
@@ -9061,6 +9669,53 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args:
     // this harness at all; it fails loudly instead of miscompiling.
     let evaluate loweredArgs =
         match entity, name, loweredArgs with
+        | ("System.Span`1" | "System.ReadOnlySpan`1" | "System.Memory`1" | "System.ReadOnlyMemory`1"), "get_Empty", [] ->
+            Some { Expr = spanEmptyValue (); Shape = resultShape }
+        | ("System.Span`1" | "System.ReadOnlySpan`1" | "System.Memory`1" | "System.ReadOnlyMemory`1"), "op_Implicit", [ src ] ->
+            match src.Shape, resultShape with
+            | ArrayValue elemShape, dst when isSpanLikeShape dst ->
+                Some { Expr = lowerSpanFromArray elemShape src; Shape = dst }
+            | SpanValue _, ReadOnlySpanValue _ ->
+                Some { Expr = src.Expr; Shape = resultShape }
+            | MemoryValue _, ReadOnlyMemoryValue _ ->
+                Some { Expr = src.Expr; Shape = resultShape }
+            | StringValue, (ReadOnlySpanValue CharValue | ReadOnlyMemoryValue CharValue) ->
+                Some { Expr = lowerSpanFromStringRange src None None; Shape = resultShape }
+            | _ -> None
+        | "System.MemoryExtensions", "AsSpan", [ src ] ->
+            match src.Shape with
+            | ArrayValue elemShape -> Some { Expr = lowerSpanFromArray elemShape src; Shape = SpanValue elemShape }
+            | StringValue -> Some { Expr = lowerSpanFromStringRange src None None; Shape = ReadOnlySpanValue CharValue }
+            | _ -> None
+        | "System.MemoryExtensions", "AsSpan", [ src; startVal ] ->
+            match src.Shape with
+            | ArrayValue elemShape -> Some { Expr = lowerSpanFromArrayStart elemShape src startVal; Shape = SpanValue elemShape }
+            | StringValue -> Some { Expr = lowerSpanFromStringRange src (Some startVal) None; Shape = ReadOnlySpanValue CharValue }
+            | _ -> None
+        | "System.MemoryExtensions", "AsSpan", [ src; startVal; lenVal ] ->
+            match src.Shape with
+            | ArrayValue elemShape -> Some { Expr = lowerSpanFromArrayRange elemShape src startVal lenVal; Shape = SpanValue elemShape }
+            | StringValue -> Some { Expr = lowerSpanFromStringRange src (Some startVal) (Some lenVal); Shape = ReadOnlySpanValue CharValue }
+            | _ -> None
+        | "System.MemoryExtensions", "AsMemory", [ src ] ->
+            match src.Shape with
+            | ArrayValue elemShape -> Some { Expr = lowerSpanFromArray elemShape src; Shape = MemoryValue elemShape }
+            | StringValue -> Some { Expr = lowerSpanFromStringRange src None None; Shape = ReadOnlyMemoryValue CharValue }
+            | _ -> None
+        | "System.MemoryExtensions", "AsMemory", [ src; startVal ] ->
+            match src.Shape with
+            | ArrayValue elemShape -> Some { Expr = lowerSpanFromArrayStart elemShape src startVal; Shape = MemoryValue elemShape }
+            | StringValue -> Some { Expr = lowerSpanFromStringRange src (Some startVal) None; Shape = ReadOnlyMemoryValue CharValue }
+            | _ -> None
+        | "System.MemoryExtensions", "AsMemory", [ src; startVal; lenVal ] ->
+            match src.Shape with
+            | ArrayValue elemShape -> Some { Expr = lowerSpanFromArrayRange elemShape src startVal lenVal; Shape = MemoryValue elemShape }
+            | StringValue -> Some { Expr = lowerSpanFromStringRange src (Some startVal) (Some lenVal); Shape = ReadOnlyMemoryValue CharValue }
+            | _ -> None
+        | "System.MemoryExtensions", "IndexOf", [ span; needle ] when (match span.Shape with SpanValue _ | ReadOnlySpanValue _ -> true | _ -> false) ->
+            Some { Expr = lowerSpanIndexOf span needle; Shape = int32Shape }
+        | "System.Buffers.ArrayPool`1", "get_Shared", [] ->
+            Some { Expr = dwJsNullLit; Shape = resultShape }
         | "System.BitConverter", "DoubleToInt64Bits", [ value ] ->
             Some { Expr = rawFloat64BitsExprForShape value.Shape value.Expr; Shape = IntValue(W64, Signed) }
         | "System.BitConverter", "Int64BitsToDouble", [ value ] ->
@@ -9241,6 +9896,144 @@ and private tryLowerTypedInstanceMethodDirect env (receiver: LoweredExpr) (name:
         | CharValue -> charOrString v
         | _ -> fsharpStringOfValue v
     match name, receiver.Shape, args with
+    // --- Span / ReadOnlySpan / Memory / ReadOnlyMemory ------------------------------------------
+    | ("get_Length" | "Length"), shape, [] when isSpanLikeShape shape ->
+        Some { Expr = spanTripleLength receiver.Expr; Shape = int32Shape }
+    | ("get_IsEmpty" | "IsEmpty"), shape, [] when isSpanLikeShape shape ->
+        Some { Expr = HL.Op(ICmp(W64, Eq), [ spanTripleLength receiver.Expr; intLit 0L ]); Shape = int32Shape }
+    | ("get_Span" | "Span"), MemoryValue elemShape, [] ->
+        Some { Expr = receiver.Expr; Shape = SpanValue elemShape }
+    | ("get_Span" | "Span"), ReadOnlyMemoryValue elemShape, [] ->
+        Some { Expr = receiver.Expr; Shape = ReadOnlySpanValue elemShape }
+    | ("get_Item" | "Item"), (SpanValue elemShape | ReadOnlySpanValue elemShape), [ index ] ->
+        Some { Expr = lowerSpanGet receiver index; Shape = elemShape }
+    | "set_Item", SpanValue _, [ index; value ] ->
+        Some { Expr = lowerSpanSet receiver index value; Shape = int32Shape }
+    | "Slice", shape, [ startVal ] when isSpanLikeShape shape ->
+        Some { Expr = lowerSpanSlice receiver startVal None; Shape = shape }
+    | "Slice", shape, [ startVal; lenVal ] when isSpanLikeShape shape ->
+        Some { Expr = lowerSpanSlice receiver startVal (Some lenVal); Shape = shape }
+    | "CopyTo", shape, [ dest ] when isSpanLikeShape shape && isSpanLikeShape dest.Shape ->
+        Some { Expr = lowerSpanCopyTo receiver dest; Shape = int32Shape }
+    | "ToArray", shape, [] when isSpanLikeShape shape ->
+        Some { Expr = lowerSpanToArray receiver; Shape = ArrayValue (arrayElementShape shape) }
+    // --- ArrayPool<T> ---------------------------------------------------------------------------
+    | "Rent", ClassValue("System.Buffers.ArrayPool`1", [ elemShape ]), [ minLen ] ->
+        let lenId = freshIdent "pool_rent_len"
+        let n = HL.Var lenId
+        Some {
+            Expr =
+                HL.Let(
+                    [ lenId ],
+                    coerceIntExpr W64 minLen.Expr minLen.Shape,
+                    HL.IfRawBool(
+                        HL.Op(ICmp(W64, Lt), [ n; intLit 0L ]),
+                        throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                        fsharpFixedArrayAlloc elemShape n))
+            Shape = ArrayValue elemShape }
+    | "Return", ClassValue("System.Buffers.ArrayPool`1", [ _ ]), [ arr ] ->
+        Some { Expr = HL.Seq(receiver.Expr, HL.Seq(arr.Expr, unitLit)); Shape = int32Shape }
+    | "Return", ClassValue("System.Buffers.ArrayPool`1", [ elemShape ]), [ arr; clearFlag ] ->
+        let arrId = freshIdent "pool_ret_arr"
+        let clearId = freshIdent "pool_ret_clear"
+        let a, c = HL.Var arrId, HL.Var clearId
+        Some {
+            Expr =
+                HL.Seq(
+                    receiver.Expr,
+                    HL.Let(
+                        [ arrId ],
+                        arr.Expr,
+                        HL.Let(
+                            [ clearId ],
+                            coerceIntExpr W64 clearFlag.Expr clearFlag.Shape,
+                            HL.Seq(
+                                HL.IfRawBool(
+                                    HL.Op(IAnd W64, [ rawNonZero c; HL.Op(ICmp(W64, Eq), [ isNullManagedRef a; intLit 0L ]) ]),
+                                    lowerArrayClear elemShape a (arrayLengthForShape (ArrayValue elemShape) a),
+                                    intLit 0L),
+                                unitLit))))
+            Shape = int32Shape }
+    // --- ArrayBufferWriter<T> -------------------------------------------------------------------
+    | _, ClassValue("System.Buffers.ArrayBufferWriter`1", [ elemShape ]), _ ->
+        let shapes = abwShapes elemShape
+        let arrShape = ArrayValue elemShape
+        match name, args with
+        | ("get_WrittenCount" | "WrittenCount"), [] ->
+            Some { Expr = cellGet shapes 1 receiver.Expr; Shape = int32Shape }
+        | ("get_Capacity" | "Capacity"), [] ->
+            Some { Expr = arrayLengthForShape arrShape (cellGet shapes 0 receiver.Expr); Shape = int32Shape }
+        | ("get_FreeCapacity" | "FreeCapacity"), [] ->
+            let wId = freshIdent "abw_free_w"
+            let w = HL.Var wId
+            Some {
+                Expr = HL.Let([ wId ], receiver.Expr, HL.Op(ISub W64, [ arrayLengthForShape arrShape (cellGet shapes 0 w); cellGet shapes 1 w ]))
+                Shape = int32Shape }
+        | ("get_WrittenSpan" | "WrittenSpan"), [] ->
+            let wId = freshIdent "abw_ws_w"
+            let w = HL.Var wId
+            Some {
+                Expr = HL.Let([ wId ], receiver.Expr, spanTripleNew (cellGet shapes 0 w) (intLit 0L) (cellGet shapes 1 w))
+                Shape = ReadOnlySpanValue elemShape }
+        | ("get_WrittenMemory" | "WrittenMemory"), [] ->
+            let wId = freshIdent "abw_wm_w"
+            let w = HL.Var wId
+            Some {
+                Expr = HL.Let([ wId ], receiver.Expr, spanTripleNew (cellGet shapes 0 w) (intLit 0L) (cellGet shapes 1 w))
+                Shape = ReadOnlyMemoryValue elemShape }
+        | "GetSpan", [] ->
+            Some { Expr = abwEnsureAndGetSpan elemShape receiver None; Shape = SpanValue elemShape }
+        | "GetSpan", [ sizeHint ] ->
+            Some { Expr = abwEnsureAndGetSpan elemShape receiver (Some sizeHint); Shape = SpanValue elemShape }
+        | "GetMemory", [] ->
+            Some { Expr = abwEnsureAndGetSpan elemShape receiver None; Shape = MemoryValue elemShape }
+        | "GetMemory", [ sizeHint ] ->
+            Some { Expr = abwEnsureAndGetSpan elemShape receiver (Some sizeHint); Shape = MemoryValue elemShape }
+        | "Advance", [ count ] ->
+            let wId = freshIdent "abw_adv_w"
+            let cId = freshIdent "abw_adv_c"
+            let curId = freshIdent "abw_adv_cur"
+            let capId = freshIdent "abw_adv_cap"
+            let w, c, cur, cap = HL.Var wId, HL.Var cId, HL.Var curId, HL.Var capId
+            let bad =
+                HL.Op(IOr W64, [
+                    HL.Op(ICmp(W64, Lt), [ c; intLit 0L ])
+                    HL.Op(ICmp(W64, Gt), [ c; HL.Op(ISub W64, [ cap; cur ]) ])
+                ])
+            Some {
+                Expr =
+                    HL.Let(
+                        [ wId ],
+                        receiver.Expr,
+                        HL.Let(
+                            [ cId ],
+                            coerceIntExpr W64 count.Expr count.Shape,
+                            HL.Let(
+                                [ curId ],
+                                cellGet shapes 1 w,
+                                HL.Let(
+                                    [ capId ],
+                                    arrayLengthForShape arrShape (cellGet shapes 0 w),
+                                    HL.IfRawBool(
+                                        bad,
+                                        throwExn InvalidOperationExceptionChain (stringLit "Cannot advance past the end of the buffer."),
+                                        HL.Seq(cellSet shapes 1 w (HL.Op(IAdd W64, [ cur; c ])), unitLit))))))
+                Shape = int32Shape }
+        | "Clear", [] ->
+            let wId = freshIdent "abw_clr_w"
+            let w = HL.Var wId
+            Some {
+                Expr =
+                    HL.Let(
+                        [ wId ],
+                        receiver.Expr,
+                        HL.Seq(
+                            lowerArrayClear elemShape (cellGet shapes 0 w) (cellGet shapes 1 w),
+                            HL.Seq(cellSet shapes 1 w (intLit 0L), unitLit)))
+                Shape = int32Shape }
+        | "ResetWrittenCount", [] ->
+            Some { Expr = HL.Seq(cellSet shapes 1 receiver.Expr (intLit 0L), unitLit); Shape = int32Shape }
+        | _ -> None
     // --- embedded resources ---------------------------------------------------------------------
     // The one resource this runtime carries is the Unicode character database; its stream is a
     // one-slot cell holding the read position. Any other name is "not found", i.e. null.
@@ -9864,6 +10657,7 @@ let private newEntryEnv () : Env =
       TypeInst = []
       Lambdas = Dictionary<_, _>(symbolIdentity)
       LambdaUsedAsValue = HashSet<_>(symbolIdentity)
+      SpanItemRefs = Dictionary<_, _>(symbolIdentity)
       Arities = Dictionary<_, _>(symbolIdentity)
       Targets = []
       This = None
