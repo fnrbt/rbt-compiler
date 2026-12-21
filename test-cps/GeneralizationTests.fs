@@ -287,6 +287,13 @@ let private testAotEmissionAndLinking (arch: Target.Arch) =
         let serialized = serializeGcTable aotMod.GcTable
         let roundTripped = deserializeGcTable serialized
         let allSps = aotMod.GcTable |> Array.collect (fun g -> g.Safepoints)
+        // The wrapper calls a symbolic builtin without a JIT address. Its
+        // caller must still have a return-PC map in addition to the allocation.
+        let entry = aotMod.GcTable |> Array.find (fun f -> f.Name = "<main>")
+        failures <- failures + expect (sprintf "AOT %s symbolic call propagates GC effects to caller" tag)
+            (entry.Safepoints.Length >= 2 &&
+             entry.Safepoints |> Array.forall (fun sp ->
+                 sp.CodeOffset >= entry.CodeOffset && sp.CodeOffset < entry.CodeOffset + entry.CodeSize))
         let lookupOk =
             allSps.Length >= 2
             && (allSps |> Array.forall (fun sp ->
@@ -308,10 +315,12 @@ let private testAotEmissionAndLinking (arch: Target.Arch) =
             { Arch = arch
               Text = modAText
               Rodata = [||]
+              Data = [||]
               Symbols =
-                [| { Name = "entry_main"; Section = ".text"; Offset = 0; Size = modACode.Length; IsExported = true }
-                   { Name = "unused_a"; Section = ".text"; Offset = deadAOff; Size = modADead.Length; IsExported = false } |]
+                [| { Name = "entry_main"; Section = ".text"; Offset = 0; Size = modACode.Length; IsExported = true; Align = 0 }
+                   { Name = "unused_a"; Section = ".text"; Offset = deadAOff; Size = modADead.Length; IsExported = false; Align = 0 } |]
               Relocations = Array.ofList modARelocs
+              DataRelocations = [||]
               GcTable = [||] }
         let modBCode, _, _, _, _ =
             emitWithRelocations backend (lowerToCfg "mod_b_helper" Map.empty (seqList [ Instr(Masm.movImm Machine.W64 Reg.R0 42L); Ret ]))
@@ -319,14 +328,53 @@ let private testAotEmissionAndLinking (arch: Target.Arch) =
             { Arch = arch
               Text = modBCode
               Rodata = [||]
-              Symbols = [| { Name = "mod_b_helper"; Section = ".text"; Offset = 0; Size = modBCode.Length; IsExported = false } |]
+              Data = [||]
+              Symbols = [| { Name = "mod_b_helper"; Section = ".text"; Offset = 0; Size = modBCode.Length; IsExported = false; Align = 0 } |]
               Relocations = [||]
+              DataRelocations = [||]
               GcTable = [||] }
         let linked = linkStatic [ modA; modB ] [ "entry_main" ]
         let linkedSyms = linked.Symbols |> Array.map (fun s -> s.Name) |> Set.ofArray
         let linkedRelocSyms = linked.Relocations |> Array.map (fun r -> r.Symbol) |> Array.toList
         failures <- failures + expect (sprintf "AOT %s linkStatic prunes unused_a, resolves mod_b_helper, keeps external_import" tag)
-            (linkedSyms = Set.ofList [ "entry_main"; "mod_b_helper" ] && linkedRelocSyms = [ "external_import" ]))
+            (linkedSyms = Set.ofList [ "entry_main"; "mod_b_helper" ] && linkedRelocSyms = [ "external_import" ])
+
+        // .data with absolute DataRelocations: a two-slot function table keeps the
+        // functions it names; an unreferenced data symbol is dropped; slots rebase.
+        let modD : AotModule =
+            { emptyModule arch with
+                Data = Array.zeroCreate 24
+                Symbols =
+                  [| { Name = "dead_global"; Section = ".data"; Offset = 0; Size = 8; IsExported = false; Align = 0 }
+                     { Name = "__rbt_functable"; Section = ".data"; Offset = 8; Size = 16; IsExported = true; Align = 0 } |]
+                DataRelocations =
+                  [| { Section = ".data"; Offset = 8; Symbol = "unused_a"; Addend = 0L }
+                     { Section = ".data"; Offset = 16; Symbol = "mod_b_helper"; Addend = 0L } |] }
+        let linkedD = linkStatic [ modA; modB; modD ] [ "entry_main"; "__rbt_functable" ]
+        let linkedDSyms = linkedD.Symbols |> Array.map (fun s -> s.Name) |> Set.ofArray
+        let tableSym = linkedD.Symbols |> Array.tryFind (fun s -> s.Name = "__rbt_functable")
+        let slots = linkedD.DataRelocations |> Array.map (fun r -> r.Offset, r.Symbol) |> Array.sort
+        failures <- failures + expect (sprintf "AOT %s linkStatic keeps .data table + its targets, drops dead_global, rebases slots" tag)
+            (linkedDSyms = Set.ofList [ "entry_main"; "mod_b_helper"; "unused_a"; "__rbt_functable" ]
+             && linkedD.Data.Length = 16
+             && (match tableSym with Some t -> t.Offset = 0 && t.Section = ".data" | None -> false)
+             && slots = [| (0, "unused_a"); (8, "mod_b_helper") |])
+
+        // RBTAOTM1 module file: write -> read -> write is byte-identical and keeps
+        // every field (sections, symbols, text + data relocations, GC table).
+        let fileMod = { aotMod with Rodata = [| 1uy; 2uy; 3uy |]; Data = linkedD.Data; DataRelocations = linkedD.DataRelocations }
+        let bytes1 = writeModule fileMod
+        let back = readModule bytes1
+        let bytes2 = writeModule back
+        failures <- failures + expect (sprintf "AOT %s RBTAOTM1 writeModule/readModule round trip" tag)
+            (bytes1 = bytes2
+             && back.Arch = fileMod.Arch && back.Text = fileMod.Text && back.Rodata = fileMod.Rodata
+             && back.Data = fileMod.Data && back.Symbols = fileMod.Symbols
+             && back.Relocations = fileMod.Relocations && back.DataRelocations = fileMod.DataRelocations
+             && back.GcTable.Length = fileMod.GcTable.Length
+             && (Array.forall2 (fun (a: FuncGcTableEntry) (b: FuncGcTableEntry) ->
+                    a.Name = b.Name && a.CodeOffset = b.CodeOffset && a.Safepoints.Length = b.Safepoints.Length)
+                    (fileMod.GcTable |> Array.sortBy (fun g -> g.CodeOffset)) back.GcTable)))
     failures
 
 // ============================================================================

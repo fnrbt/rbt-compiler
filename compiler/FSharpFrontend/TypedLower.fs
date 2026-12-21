@@ -82,6 +82,9 @@ let private intShapeOf (fullName: string) =
 let private floatShape () =
     RawFloat64Value
 
+/// FSharp.Core's unit-of-measure forms of the primitives: see RawOverlay.measureAnnotatedPrimitive.
+let private measureAnnotatedPrimitive (fullName: string) = RawOverlay.measureAnnotatedPrimitive fullName
+
 /// A float literal: its raw bits.
 let private floatLit (value: float) =
     rawFloat64BitsLit value
@@ -160,8 +163,15 @@ let private planShape (raw: FSharpType) =
     let fullName =
         try ent.FullName
         with _ -> ent.CompiledName
+    let fullName = measureAnnotatedPrimitive fullName |> Option.defaultValue fullName
 
-    if ent.IsArrayType then
+    if ent.IsByRef then
+        if ty.GenericArguments.Count = 1 then
+            ShapeChildren([ ty.GenericArguments[0] ], function
+                | [ inner ] when isSpanLikeShape inner -> inner
+                | _ -> UnknownValue)
+        else KnownShape UnknownValue
+    elif ent.IsArrayType then
         match ent.ArrayRank with
         | 1 -> unary ArrayValue
         | 2 -> unary Array2DValue
@@ -207,6 +217,10 @@ let private planShape (raw: FSharpType) =
             | _ -> DictionaryValue(UnknownValue, UnknownValue))
     | "System.Collections.Generic.HashSet`1" -> unary HashSetValue
     | "System.Collections.Generic.Stack`1" -> unary StackValue
+    | "System.Span`1" -> unary SpanValue
+    | "System.ReadOnlySpan`1" -> unary ReadOnlySpanValue
+    | "System.Memory`1" -> unary MemoryValue
+    | "System.ReadOnlyMemory`1" -> unary ReadOnlyMemoryValue
     // A bare `seq<'T>` / IEnumerable (after StripAbbreviations `seq` IS IEnumerable`1) is
     // represented as a CONS LIST, because the Seq module's transforming emitters (Seq.map, mapi,
     // filter, choose, ...) all build cons lists, and op_Range / the list-comprehension desugaring
@@ -236,6 +250,8 @@ let private planShape (raw: FSharpType) =
     | _ ->
 
     if ent.IsEnum then KnownShape(EnumValue fullName)
+    // A raw overlay record is its address (RawOverlay.fs), never a heap value.
+    elif RawOverlay.isOverlayEntity ent then KnownShape RawOverlay.overlayShape
     elif ent.IsFSharpRecord then
         args (function
             | [] -> RecordValue fullName |> rememberNominal ty
@@ -282,9 +298,55 @@ let shapeOfFSharpType (ty: FSharpType) : ValueShape =
 // the NAME, exactly as the legacy front-end does it (Program.fs:4065 freshIdent).
 let mutable private freshCounter = 0
 
+// ---------------------------------------------------------------------------
+// [<NoAlloc>] functions
+// ---------------------------------------------------------------------------
+// A function marked with an attribute named here (simple name, any namespace) must not allocate
+// or reach a safepoint. The front end only records WHICH functions are marked; the check is the
+// backend's (IrVerify.noAllocationPass over LowIR, run by the AOT front door). The record holds
+// the HighLang names of the marked specializations and of every function created while lowering
+// one (its lambdas, local functions and lowering helpers), so a closure defined inside a NoAlloc
+// function is checked as part of it.
+
+/// Attribute names that mark a function NoAlloc.
+let mutable noAllocAttributeNames : Set<string> = Set.ofList [ "NoAllocAttribute" ]
+
+let private noAllocNames = HashSet<string>()
+let mutable private noAllocActive = false
+
+/// Attribute names that mark a function-typed PARAMETER NoAllocArg: what is passed there runs
+/// where it must not allocate (an ISR handler, a raw entry). The argument at each call site must
+/// be a lambda, which is then lowered as NoAlloc (`noAllocFunctions`, checked by the AOT front
+/// door like a marked function, callees included), or a `[<NoAlloc>]` function. A function that
+/// passes its own parameter on to one makes that parameter one too. Anything else is an error.
+let mutable noAllocArgAttributeNames : Set<string> = Set.ofList [ "NoAllocArgAttribute" ]
+/// The lambdas passed to NoAllocArg parameters in the last `buildEntryMain` (range keys).
+let private noAllocLambdas = HashSet<string>()
+let private noAllocRangeKey (r: FSharp.Compiler.Text.range) =
+    sprintf "%s|%d|%d|%d|%d" r.FileName r.StartLine r.StartColumn r.EndLine r.EndColumn
+
+/// Is `mfv` marked NoAlloc?
+let isNoAllocMember (mfv: FSharpMemberOrFunctionOrValue) =
+    try
+        mfv.Attributes
+        |> Seq.exists (fun a -> noAllocAttributeNames.Contains a.AttributeType.CompiledName)
+    with _ -> false
+
+/// The HighLang function names of the last `buildEntryMain` that are NoAlloc (see above).
+let noAllocFunctions () : Set<string> = Set.ofSeq noAllocNames
+
+/// Is a LowIR function label one of `noAllocFunctions`? Labels are HighLang names, possibly with
+/// the "$<n>" suffix that uniquification adds.
+let isNoAllocLabel (label: string) : bool =
+    noAllocNames.Contains label
+    || (let i = label.LastIndexOf '$'
+        i > 0 && label.Substring(i + 1) |> Seq.forall Char.IsDigit && noAllocNames.Contains(label.Substring(0, i)))
+
 let private freshIdent (prefix: string) : Ident.Ident =
     freshCounter <- freshCounter + 1
-    Js.IR.Ident.src (sprintf "__typed_%s_%d" prefix freshCounter)
+    let name = sprintf "__typed_%s_%d" prefix freshCounter
+    if noAllocActive then noAllocNames.Add name |> ignore
+    Js.IR.Ident.src name
 
 /// A fresh identifier for a binder of `shape`: a parameter, a variable, or a function definition's
 /// name (then `shape` is what calls of the function return). It states the kind of a value of the
@@ -360,8 +422,24 @@ type private Specialization =
       KnownParams: (int * FSharpType) list
       Ident: Ident.Ident }
 
+/// One closed interface slot. Its target set grows as lowering discovers concrete
+/// constructor instantiations; implementing a method can itself reach more constructors.
+type private InterfaceCall =
+    { Method: FSharpMemberOrFunctionOrValue
+      Interface: string
+      ParamTypes: string list
+      Args: Ident.Ident list
+      Name: Ident.Ident
+      Targets: ResizeArray<int64 * HL.Expr>
+      mutable Visited: int }
+
 type private Env =
     { Vars: Dictionary<FSharpMemberOrFunctionOrValue, Ident.Ident>
+      /// Values already supplied to a compiler-generated partial application.
+      Snapshots: (FSharpMemberOrFunctionOrValue * Ident.Ident) list
+      /// Lexically scoped factories. Each owns its specialization queue, so
+      /// emitted closures still capture the environment at the definition.
+      LocalGenerics: (FSharpMemberOrFunctionOrValue * (FSharpType list -> Ident.Ident * int * ValueShape)) list
       /// Top-level corpus VALUES (no parameters). A value cannot be generic (the F# value
       /// restriction), so it needs no specialization. A reference to one arrives as a
       /// zero-argument Call (`voidTags` is `Call(None, voidTags, [], [], [])`, not a Value), and
@@ -376,6 +454,9 @@ type private Env =
       Specializations: Dictionary<TopKey * string, Specialization>
       /// The ones still to be lowered.
       Pending: Queue<Specialization>
+      ClassTags: Dictionary<string, int64>
+      TaggedClasses: ResizeArray<FSharpType>
+      InterfaceCalls: Dictionary<TopKey * string, InterfaceCall>
       /// THE CURRENT INSTANTIATION. Every type read off the checker is instantiated through this
       /// before its shape is taken; that is what turns a generic body's `UnknownValue`s into
       /// exact shapes.
@@ -391,6 +472,10 @@ type private Env =
       /// only materialised if f is genuinely used as a VALUE somewhere.
       Lambdas: Dictionary<FSharpMemberOrFunctionOrValue, FSharpExpr * Ident.Ident>
       LambdaUsedAsValue: HashSet<FSharpMemberOrFunctionOrValue>
+      /// Moving-GC-safe deferred Span.Item targets: maps a compiler-generated `byref<'T>`
+      /// returned by `Span<'T>.get_Item(index)` to the managed `(spanTripleId, spanShape, indexId, indexShape)`.
+      /// No interior pointer is ever stored.
+      SpanItemRefs: Dictionary<FSharpMemberOrFunctionOrValue, Ident.Ident * ValueShape * Ident.Ident * ValueShape>
       /// The FLATTENED arity of every local function already materialised in `Vars` (`let rec`
       /// groups). A curried chain becomes ONE n-ary HL function, so applying it to fewer arguments
       /// than this is not a call - see `tryPartialApplicationOfMaterialisedFunction`.
@@ -401,6 +486,9 @@ type private Env =
       /// The object under construction, inside a class CONSTRUCTOR body (FCS's `ThisValue` node).
       /// An instance MEMBER does not use this: its `this` is an ordinary first parameter.
       mutable This: Ident.Ident option
+      /// The local recursive-self cell of `type T(...) as self`, when FCS
+      /// keeps it in a let instead of storing it in an instance field.
+      ThisCell: Ident.Ident option
       /// The exception bound by each enclosing `try .. with` handler, innermost first. `reraise ()`
       /// (and the rethrow FCS synthesises for an incomplete handler match) throws the head again.
       mutable Handlers: Ident.Ident list
@@ -452,7 +540,8 @@ let private typeVariablesOf (ty: FSharpType) : FSharpGenericParameter list =
     while pending.Count <> 0 do
         let node = pending.Pop().StripAbbreviations()
         if node.IsGenericParameter then result.Add node.GenericParameter
-        else
+        // A concrete measure expression has no GenericArguments in FCS.
+        elif node.HasTypeDefinition || node.IsFunctionType || node.IsTupleType || node.IsStructTupleType || node.IsAnonRecordType then
             let args = node.GenericArguments
             for i = args.Count - 1 downto 0 do pending.Push args[i]
     List.ofSeq result
@@ -533,10 +622,7 @@ let private lowerResultCase (caseName: string) (tag: int64) (valueShape: ValueSh
 let private rawEq left right = HL.Op(ICmp(W64, Eq), [ left; right ])
 let private rawNe left right = HL.Op(ICmp(W64, Ne), [ left; right ])
 
-/// The default/zero value for a shape: 0 for scalars, raw/boxed 0.0 for floats, and the tagged
-/// JS null (dwJsNullLit, NOT 0) for references - because `isNull` compares against exactly that.
-/// Shared by `Unchecked.defaultof<'T>` (OpDefaultOf) and FCS's `DefaultValue` node, which stands
-/// for both `Unchecked.defaultof` and the default initialisation of an out-parameter / mutable.
+/// The default for a scalar or reference: raw zero, boxed 0.0, or the tagged null that `isNull` tests.
 let private zeroValueForShape (shape: ValueShape) : HL.Expr =
     match shape with
     | IntValue _
@@ -744,6 +830,16 @@ let private sharedRecordStore (ty: FSharpType) (field: FSharpField) shape receiv
         HL.Let([ storedId ], scannedFieldStoredValue shape shape value,
             sharedRecordSlotSet (HL.Var recordId) (sharedRecordFieldIndex layout field) (HL.Var storedId)))
 
+let private sourceInterface (ty: FSharpType) =
+    ty.HasTypeDefinition && ty.TypeDefinition.IsInterface && ty.TypeDefinition.IsFSharp
+
+/// Like a union tag, a class tag occupies slot zero. It is a tagged small integer so
+/// that even a wide record whose every slot is scanned can hold it. Upcasts remain
+/// representation-preserving, including for reference identity and mutable fields.
+let private needsClassTag (ent: FSharpEntity) =
+    ent.IsClass && not ent.IsFSharpRecord && not ent.IsFSharpUnion
+    && (ent.DeclaredInterfaces |> Seq.exists sourceInterface)
+
 /// The instance fields of a record / class type with their slots and per-slot GC flags.
 /// This is computed per monomorphisation, because field shapes can differ by type arguments.
 let private recordLayoutOfType (ty: FSharpType) =
@@ -753,7 +849,7 @@ let private recordLayoutOfType (ty: FSharpType) =
         |> Seq.filter (fun f -> not f.IsStatic)
         |> Seq.map (fun f -> f, shapeOfFSharpType (instantiatedFieldType ty f.FieldType))
         |> List.ofSeq
-    let withSlots, slotRoots, scanned = aggregateSlotOrder 0 fields
+    let withSlots, slotRoots, scanned = aggregateSlotOrder (if needsClassTag ent then 1 else 0) fields
     ent, withSlots, slotRoots, scanned
 
 /// Read the record / class / union-case field that starts at `slot`. `scanned` is the
@@ -773,6 +869,48 @@ let private recordFieldStoreSlots (scanned: bool) (fieldShape: ValueShape) (valu
     if scanned then [ scannedFieldStoredValue fieldShape valueShape value ]
     elif compactRecordFieldIsTwoSlot fieldShape then inlineFloat64StoreSlots (twoSlotFieldBits fieldShape valueShape value)
     else [ compactRecordFieldStoredValue fieldShape valueShape value ]
+
+/// An ordinary struct record is a heap record, so a zero slot cannot stand for its default.
+let rec private tryStructRecordDefault (ty: FSharpType) shape =
+    match shape with
+    | RecordValue _
+    | GenericRecordValue _ ->
+        let ty = ty.StripAbbreviations()
+        if not ty.TypeDefinition.IsValueType || isSharedJsObjectRecord ty then None
+        else
+            let ent, fields, slotRoots, scanned = recordLayoutOfType ty
+            let mutable needsFresh = false
+            let elems =
+                fields
+                |> List.sortBy (fun (slot, _, _) -> slot)
+                |> List.collect (fun (_, field, fieldShape) ->
+                    needsFresh <- needsFresh || field.IsMutable
+                    let fieldTy = instantiatedFieldType ty field.FieldType
+                    let value =
+                        match tryStructRecordDefault fieldTy fieldShape with
+                        | Some(nested, nestedNeedsFresh) ->
+                            needsFresh <- needsFresh || nestedNeedsFresh
+                            nested
+                        | None ->
+                            match fieldShape with
+                            | OptionValue _ | ValueOptionValue _ -> lowerOptionNone ()
+                            | _ -> zeroValueForShape fieldShape
+                    recordFieldStoreSlots scanned fieldShape fieldShape value)
+            Some(fsharpRecordNewNamed (entityName ent) elems slotRoots, needsFresh)
+    | _ -> None
+
+let private spanEmptyValue () : HL.Expr =
+    spanTripleNew dwJsNullLit (intLit 0L) (intLit 0L)
+
+let private isNullManagedRef (x: HL.Expr) : HL.Expr =
+    HL.Op(IOr W64, [ HL.Op(ICmp(W64, Eq), [ x; dwJsNullLit ]); HL.Op(ICmp(W64, Eq), [ x; intLit 0L ]) ])
+
+let private zeroValueForType ty shape =
+    match tryStructRecordDefault ty shape with
+    | Some(value, _) -> value
+    | None ->
+        if isSpanLikeShape shape then spanEmptyValue ()
+        else zeroValueForShape shape
 
 /// The fields of one union case with their slots (slot 0 is the tag), and the root flags of the
 /// field slots in slot order.
@@ -923,6 +1061,443 @@ let private stringCharChecked (source: HL.Expr) (index: HL.Expr) : HL.Expr =
                 lowerStringCharCodeAtValue s i)))
 
 // ---------------------------------------------------------------------------
+// SPAN / MEMORY / ARRAYPOOL / ARRAYBUFFERWRITER (moving-GC-safe triples).
+//
+// Span<'T>, ReadOnlySpan<'T>, Memory<'T>, and ReadOnlyMemory<'T> are ALL
+// represented as an immutable 3-slot managed record:
+//   slot 0: backing array (GC root, mask bit 0 = 1)
+//   slot 1: offset (raw i32, mask bit 1 = 0)
+//   slot 2: length (raw i32, mask bit 2 = 0)
+// No interior pointers exist anywhere, so a compacting/moving GC relocates the
+// backing array cleanly. Slicing allocates a new triple sharing the backing
+// array. String-backed ReadOnlySpan<char>/ReadOnlyMemory<char> copy the slice
+// into a fresh char[] so every operation uses one uniform representation.
+// ---------------------------------------------------------------------------
+
+let private lowerSpanFromArray (elemShape: ValueShape) (arr: LoweredExpr) : HL.Expr =
+    let arrId = freshIdent "span_arr"
+    let a = HL.Var arrId
+    HL.Let(
+        [ arrId ],
+        arr.Expr,
+        HL.IfRawBool(
+            isNullManagedRef a,
+            spanEmptyValue (),
+            spanTripleNew a (intLit 0L) (arrayLengthForShape (ArrayValue elemShape) a)))
+
+let private lowerSpanFromArrayRange (elemShape: ValueShape) (arr: LoweredExpr) (startVal: LoweredExpr) (lenVal: LoweredExpr) : HL.Expr =
+    let arrId = freshIdent "span_arr"
+    let startId = freshIdent "span_start"
+    let lenId = freshIdent "span_len"
+    let totalId = freshIdent "span_total"
+    let a, s, l, total = HL.Var arrId, HL.Var startId, HL.Var lenId, HL.Var totalId
+    let badRange =
+        HL.Op(IOr W64, [
+            HL.Op(ICmp(W64, Lt), [ s; intLit 0L ])
+            HL.Op(IOr W64, [
+                HL.Op(ICmp(W64, Lt), [ l; intLit 0L ])
+                HL.Op(IOr W64, [
+                    HL.Op(ICmp(W64, Gt), [ s; total ])
+                    HL.Op(ICmp(W64, Gt), [ l; HL.Op(ISub W64, [ total; s ]) ])
+                ])
+            ])
+        ])
+    HL.Let(
+        [ arrId ],
+        arr.Expr,
+        HL.Let(
+            [ startId ],
+            coerceIntExpr W64 startVal.Expr startVal.Shape,
+            HL.Let(
+                [ lenId ],
+                coerceIntExpr W64 lenVal.Expr lenVal.Shape,
+                HL.IfRawBool(
+                    isNullManagedRef a,
+                    HL.IfRawBool(
+                        HL.Op(IOr W64, [ HL.Op(ICmp(W64, Ne), [ s; intLit 0L ]); HL.Op(ICmp(W64, Ne), [ l; intLit 0L ]) ]),
+                        throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                        spanEmptyValue ()),
+                    HL.Let(
+                        [ totalId ],
+                        arrayLengthForShape (ArrayValue elemShape) a,
+                        HL.IfRawBool(
+                            badRange,
+                            throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                            spanTripleNew a s l))))))
+
+let private lowerSpanFromArrayStart (elemShape: ValueShape) (arr: LoweredExpr) (startVal: LoweredExpr) : HL.Expr =
+    let arrId = freshIdent "span_arr"
+    let startId = freshIdent "span_start"
+    let totalId = freshIdent "span_total"
+    let a, s, total = HL.Var arrId, HL.Var startId, HL.Var totalId
+    let badRange =
+        HL.Op(IOr W64, [
+            HL.Op(ICmp(W64, Lt), [ s; intLit 0L ])
+            HL.Op(ICmp(W64, Gt), [ s; total ])
+        ])
+    HL.Let(
+        [ arrId ],
+        arr.Expr,
+        HL.Let(
+            [ startId ],
+            coerceIntExpr W64 startVal.Expr startVal.Shape,
+            HL.IfRawBool(
+                isNullManagedRef a,
+                HL.IfRawBool(
+                    HL.Op(ICmp(W64, Ne), [ s; intLit 0L ]),
+                    throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                    spanEmptyValue ()),
+                HL.Let(
+                    [ totalId ],
+                    arrayLengthForShape (ArrayValue elemShape) a,
+                    HL.IfRawBool(
+                        badRange,
+                        throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                        spanTripleNew a s (HL.Op(ISub W64, [ total; s ])))))))
+
+let private lowerSpanFromStringRange (str: LoweredExpr) (startOpt: LoweredExpr option) (lenOpt: LoweredExpr option) : HL.Expr =
+    let strId = freshIdent "span_str"
+    let totalId = freshIdent "span_str_total"
+    let startId = freshIdent "span_str_start"
+    let lenId = freshIdent "span_str_len"
+    let bufId = freshIdent "span_str_buf"
+    let iId = freshIdent "span_str_i"
+    let text, total, s, l, buf, i =
+        HL.Var strId, HL.Var totalId, HL.Var startId, HL.Var lenId, HL.Var bufId, HL.Var iId
+    let startExpr =
+        match startOpt with
+        | Some v -> coerceIntExpr W64 v.Expr v.Shape
+        | None -> intLit 0L
+    let lenExpr =
+        match lenOpt with
+        | Some v -> coerceIntExpr W64 v.Expr v.Shape
+        | None -> HL.Op(ISub W64, [ total; s ])
+    let badRange =
+        HL.Op(IOr W64, [
+            HL.Op(ICmp(W64, Lt), [ s; intLit 0L ])
+            HL.Op(IOr W64, [
+                HL.Op(ICmp(W64, Lt), [ l; intLit 0L ])
+                HL.Op(IOr W64, [
+                    HL.Op(ICmp(W64, Gt), [ s; total ])
+                    HL.Op(ICmp(W64, Gt), [ l; HL.Op(ISub W64, [ total; s ]) ])
+                ])
+            ])
+        ])
+    let copyLoop =
+        HL.Let(
+            [ bufId ],
+            fsharpFixedArrayAlloc CharValue l,
+            HL.Let(
+                [ iId ],
+                intLit 0L,
+                HL.Seq(
+                    HL.rawBoolWhileLoop
+                        (HL.Op(ICmp(W64, Lt), [ i; l ]))
+                        (HL.Seq(
+                            fsharpArraySetRawForShape CharValue buf i (lowerStringCharCodeAtValue text (HL.Op(IAdd W64, [ s; i ]))),
+                            HL.Set(iId, HL.Op(IAdd W64, [ i; intLit 1L ])))),
+                    spanTripleNew buf (intLit 0L) l)))
+    let nullCheck =
+        match startOpt, lenOpt with
+        | None, None -> spanEmptyValue ()
+        | _ ->
+            let nonZeroStart =
+                match startOpt with
+                | Some _ -> HL.Op(ICmp(W64, Ne), [ s; intLit 0L ])
+                | None -> intLit 0L
+            let nonZeroLen =
+                match lenOpt with
+                | Some _ -> HL.Op(ICmp(W64, Ne), [ l; intLit 0L ])
+                | None -> intLit 0L
+            HL.IfRawBool(
+                HL.Op(IOr W64, [ nonZeroStart; nonZeroLen ]),
+                throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                spanEmptyValue ())
+    HL.Let(
+        [ strId ],
+        str.Expr,
+        HL.IfRawBool(
+            isNullManagedRef text,
+            (match startOpt, lenOpt with
+             | None, None -> spanEmptyValue ()
+             | _ ->
+                 HL.Let(
+                     [ startId ],
+                     startExpr,
+                     HL.Let(
+                         [ lenId ],
+                         (match lenOpt with Some v -> coerceIntExpr W64 v.Expr v.Shape | None -> intLit 0L),
+                         nullCheck))),
+            HL.Let(
+                [ totalId ],
+                lowerLengthValue { Expr = text; Shape = StringValue },
+                HL.Let(
+                    [ startId ],
+                    startExpr,
+                    HL.Let(
+                        [ lenId ],
+                        lenExpr,
+                        HL.IfRawBool(
+                            badRange,
+                            throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                            HL.IfRawBool(
+                                HL.Op(ICmp(W64, Eq), [ l; intLit 0L ]),
+                                spanEmptyValue (),
+                                copyLoop)))))))
+
+let private lowerSpanGet (span: LoweredExpr) (indexVal: LoweredExpr) : HL.Expr =
+    let elemShape = arrayElementShape span.Shape
+    let spanId = freshIdent "span_get"
+    let indexId = freshIdent "span_get_i"
+    let s, i = HL.Var spanId, HL.Var indexId
+    let outOfRange =
+        HL.Op(ICmp(W64, Ge), [ HL.Op(IAnd W64, [ i; intLit 0xFFFFFFFFL ]); spanTripleLength s ])
+    HL.Let(
+        [ spanId ],
+        span.Expr,
+        HL.Let(
+            [ indexId ],
+            coerceIntExpr W64 indexVal.Expr indexVal.Shape,
+            HL.IfRawBool(
+                outOfRange,
+                throwExn IndexOutOfRangeChain (stringLit "Index was outside the bounds of the array."),
+                arrayGetForShape (ArrayValue elemShape) (spanTripleArray elemShape s) (HL.Op(IAdd W64, [ spanTripleOffset s; i ])))))
+
+let private lowerSpanSet (span: LoweredExpr) (indexVal: LoweredExpr) (value: LoweredExpr) : HL.Expr =
+    let elemShape = arrayElementShape span.Shape
+    let spanId = freshIdent "span_set"
+    let indexId = freshIdent "span_set_i"
+    let valId = freshIdent "span_set_v"
+    let s, i = HL.Var spanId, HL.Var indexId
+    let outOfRange =
+        HL.Op(ICmp(W64, Ge), [ HL.Op(IAnd W64, [ i; intLit 0xFFFFFFFFL ]); spanTripleLength s ])
+    HL.Let(
+        [ spanId ],
+        span.Expr,
+        HL.Let(
+            [ indexId ],
+            coerceIntExpr W64 indexVal.Expr indexVal.Shape,
+            HL.Let(
+                [ valId ],
+                value.Expr,
+                HL.IfRawBool(
+                    outOfRange,
+                    throwExn IndexOutOfRangeChain (stringLit "Index was outside the bounds of the array."),
+                    HL.Seq(
+                        arraySetForShape
+                            (ArrayValue elemShape)
+                            (spanTripleArray elemShape s)
+                            (HL.Op(IAdd W64, [ spanTripleOffset s; i ]))
+                            { value with Expr = HL.Var valId },
+                        intLit 0L)))))
+
+let private lowerSpanSlice (span: LoweredExpr) (startVal: LoweredExpr) (lenOpt: LoweredExpr option) : HL.Expr =
+    let elemShape = arrayElementShape span.Shape
+    let spanId = freshIdent "span_slice"
+    let startId = freshIdent "span_slice_start"
+    let lenId = freshIdent "span_slice_len"
+    let newLenId = freshIdent "span_slice_newlen"
+    let s, st, l, nl = HL.Var spanId, HL.Var startId, HL.Var lenId, HL.Var newLenId
+    match lenOpt with
+    | None ->
+        let bad =
+            HL.Op(IOr W64, [
+                HL.Op(ICmp(W64, Lt), [ st; intLit 0L ])
+                HL.Op(ICmp(W64, Gt), [ st; l ])
+            ])
+        HL.Let(
+            [ spanId ],
+            span.Expr,
+            HL.Let(
+                [ startId ],
+                coerceIntExpr W64 startVal.Expr startVal.Shape,
+                HL.Let(
+                    [ lenId ],
+                    spanTripleLength s,
+                    HL.IfRawBool(
+                        bad,
+                        throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                        spanTripleNew (spanTripleArray elemShape s) (HL.Op(IAdd W64, [ spanTripleOffset s; st ])) (HL.Op(ISub W64, [ l; st ]))))))
+    | Some lenVal ->
+        let bad =
+            HL.Op(IOr W64, [
+                HL.Op(ICmp(W64, Lt), [ st; intLit 0L ])
+                HL.Op(IOr W64, [
+                    HL.Op(ICmp(W64, Lt), [ nl; intLit 0L ])
+                    HL.Op(IOr W64, [
+                        HL.Op(ICmp(W64, Gt), [ st; l ])
+                        HL.Op(ICmp(W64, Gt), [ nl; HL.Op(ISub W64, [ l; st ]) ])
+                    ])
+                ])
+            ])
+        HL.Let(
+            [ spanId ],
+            span.Expr,
+            HL.Let(
+                [ startId ],
+                coerceIntExpr W64 startVal.Expr startVal.Shape,
+                HL.Let(
+                    [ newLenId ],
+                    coerceIntExpr W64 lenVal.Expr lenVal.Shape,
+                    HL.Let(
+                        [ lenId ],
+                        spanTripleLength s,
+                        HL.IfRawBool(
+                            bad,
+                            throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                            spanTripleNew (spanTripleArray elemShape s) (HL.Op(IAdd W64, [ spanTripleOffset s; st ])) nl)))))
+
+let private lowerSpanCopyTo (src: LoweredExpr) (dst: LoweredExpr) : HL.Expr =
+    let elemShape = arrayElementShape src.Shape
+    let srcId = freshIdent "span_copy_src"
+    let dstId = freshIdent "span_copy_dst"
+    let srcLenId = freshIdent "span_copy_srclen"
+    let s, d, n = HL.Var srcId, HL.Var dstId, HL.Var srcLenId
+    let arrShape = ArrayValue elemShape
+    HL.Let(
+        [ srcId ],
+        src.Expr,
+        HL.Let(
+            [ dstId ],
+            dst.Expr,
+            HL.Let(
+                [ srcLenId ],
+                spanTripleLength s,
+                HL.IfRawBool(
+                    HL.Op(ICmp(W64, Gt), [ n; spanTripleLength d ]),
+                    throwExn ArgumentExceptionChain (stringLit "Destination is too short."),
+                    HL.IfRawBool(
+                        HL.Op(ICmp(W64, Eq), [ n; intLit 0L ]),
+                        intLit 0L,
+                        HL.Seq(
+                            lowerArrayBlitValue
+                                { Expr = spanTripleArray elemShape s; Shape = arrShape }
+                                (spanTripleOffset s)
+                                { Expr = spanTripleArray elemShape d; Shape = arrShape }
+                                (spanTripleOffset d)
+                                n,
+                            intLit 0L))))))
+
+let private lowerSpanToArray (src: LoweredExpr) : HL.Expr =
+    let elemShape = arrayElementShape src.Shape
+    let srcId = freshIdent "span_toarray_src"
+    let arrId = freshIdent "span_toarray_arr"
+    let offId = freshIdent "span_toarray_off"
+    let lenId = freshIdent "span_toarray_len"
+    let dstId = freshIdent "span_toarray_dst"
+    let iId = freshIdent "span_toarray_i"
+    let s, a, off, n, dst, i =
+        HL.Var srcId, HL.Var arrId, HL.Var offId, HL.Var lenId, HL.Var dstId, HL.Var iId
+    let copyLoop =
+        HL.Let(
+            [ iId ],
+            intLit 0L,
+            HL.Seq(
+                HL.rawBoolWhileLoop
+                    (HL.Op(ICmp(W64, Lt), [ i; n ]))
+                    (HL.Seq(
+                        fsharpArraySetRawForShape elemShape dst i (arrayGetForShape (ArrayValue elemShape) a (HL.Op(IAdd W64, [ off; i ]))),
+                        HL.Set(iId, HL.Op(IAdd W64, [ i; intLit 1L ])))),
+                dst))
+    HL.Let(
+        [ srcId ],
+        src.Expr,
+        HL.Let(
+            [ lenId ],
+            spanTripleLength s,
+            HL.Let(
+                [ dstId ],
+                fsharpFixedArrayAlloc elemShape n,
+                HL.IfRawBool(
+                    HL.Op(ICmp(W64, Eq), [ n; intLit 0L ]),
+                    dst,
+                    HL.Let(
+                        [ arrId ],
+                        spanTripleArray elemShape s,
+                        HL.Let([ offId ], spanTripleOffset s, copyLoop))))))
+
+let private abwShapes (elemShape: ValueShape) =
+    [ ArrayValue elemShape; IntValue(W32, Signed) ]
+
+let private abwNew (elemShape: ValueShape) (capacity: HL.Expr) : HL.Expr =
+    let bufId = freshIdent "abw_buf"
+    HL.Let(
+        [ bufId ],
+        fsharpFixedArrayAlloc elemShape capacity,
+        cellNew "__FSharpArrayBufferWriter" (abwShapes elemShape) [ HL.Var bufId; intLit 0L ])
+
+let private abwEnsureAndGetSpan (elemShape: ValueShape) (writer: LoweredExpr) (sizeHintOpt: LoweredExpr option) : HL.Expr =
+    let wId = freshIdent "abw_w"
+    let hintId = freshIdent "abw_hint"
+    let needId = freshIdent "abw_need"
+    let bufId = freshIdent "abw_curbuf"
+    let writtenId = freshIdent "abw_written"
+    let capId = freshIdent "abw_cap"
+    let newCapId = freshIdent "abw_newcap"
+    let newBufId = freshIdent "abw_newbuf"
+    let w, hint, need, buf, written, cap, newCap, newBuf =
+        HL.Var wId, HL.Var hintId, HL.Var needId, HL.Var bufId, HL.Var writtenId, HL.Var capId, HL.Var newCapId, HL.Var newBufId
+    let shapes = abwShapes elemShape
+    let arrShape = ArrayValue elemShape
+    let grow =
+        HL.Let(
+            [ newCapId ],
+            HL.Op(IAdd W64, [ cap; HL.IfRawBool(HL.Op(ICmp(W64, Gt), [ cap; need ]), cap, need) ]),
+            HL.Let(
+                [ newBufId ],
+                fsharpFixedArrayAlloc elemShape newCap,
+                HL.Seq(
+                    HL.IfRawBool(
+                        HL.Op(ICmp(W64, Gt), [ written; intLit 0L ]),
+                        lowerArrayBlitValue { Expr = buf; Shape = arrShape } (intLit 0L) { Expr = newBuf; Shape = arrShape } (intLit 0L) written,
+                        intLit 0L),
+                    HL.Seq(
+                        cellSet shapes 0 w newBuf,
+                        spanTripleNew newBuf written (HL.Op(ISub W64, [ newCap; written ]))))))
+    let body =
+        HL.Let(
+            [ needId ],
+            HL.IfRawBool(HL.Op(ICmp(W64, Le), [ hint; intLit 0L ]), intLit 1L, hint),
+            HL.Let(
+                [ bufId ],
+                cellGet shapes 0 w,
+                HL.Let(
+                    [ writtenId ],
+                    cellGet shapes 1 w,
+                    HL.Let(
+                        [ capId ],
+                        arrayLengthForShape arrShape buf,
+                        HL.IfRawBool(
+                            HL.Op(ICmp(W64, Gt), [ need; HL.Op(ISub W64, [ cap; written ]) ]),
+                            grow,
+                            spanTripleNew buf written (HL.Op(ISub W64, [ cap; written ])))))))
+    HL.Let(
+        [ wId ],
+        writer.Expr,
+        match sizeHintOpt with
+        | None -> HL.Let([ hintId ], intLit 0L, body)
+        | Some h ->
+            HL.Let(
+                [ hintId ],
+                coerceIntExpr W64 h.Expr h.Shape,
+                HL.IfRawBool(
+                    HL.Op(ICmp(W64, Lt), [ hint; intLit 0L ]),
+                    throwExn ArgumentExceptionChain (stringLit "Size hint must be non-negative."),
+                    body)))
+
+let private lowerArrayClear (elemShape: ValueShape) (arrExpr: HL.Expr) (countExpr: HL.Expr) : HL.Expr =
+    let iId = freshIdent "arr_clear_i"
+    let i = HL.Var iId
+    HL.Let(
+        [ iId ],
+        intLit 0L,
+        HL.rawBoolWhileLoop
+            (HL.Op(ICmp(W64, Lt), [ i; countExpr ]))
+            (HL.Seq(
+                fsharpArraySetRawForShape elemShape arrExpr i (zeroValueForShape elemShape),
+                HL.Set(iId, HL.Op(IAdd W64, [ i; intLit 1L ])))))
+
+// ---------------------------------------------------------------------------
 // CAPTURES. A closure environment, a ClosureConvert box and the variable behind a module-level
 // value (which the functions that read it capture) are all slots the collector SCANS, and they
 // are 32 bits wide. A raw scalar must not go there as it is: an int64 or an f64 would lose its
@@ -1035,6 +1610,88 @@ let mutable private structural = newStructuralState ()
 /// no slot of the module record, a read is the literal (see MODULE-LEVEL VALUES). Keyed by the
 /// negative pseudo-slot `TopValues` gives them.
 let private topConstantBodies = Dictionary<int, FSharpExpr>()
+
+/// STATIC SCALAR GLOBALS (option, off by default; the AOT front door turns it on). Module-level
+/// integer scalars (mutable, or immutable with a computed initialiser) live in one static,
+/// non-moving data area instead of one-field cells in the module record: 8 bytes each, at
+/// `<staticsSymbol> + 8*i`, addressed absolutely (`Intrinsic.SymbolAddress`). The area is not
+/// part of any heap: it is shared by every heap and CPU that runs the code, and no collector or
+/// heap copy sees it. A value whose initialiser is an integer literal starts with that value
+/// (`StaticsLayout.Initial`); any other is written by its initialiser. Floats and references keep
+/// their module-record slots.
+let mutable staticScalarGlobals = false
+/// Link-time symbol of the static scalar area.
+let mutable staticsSymbol = "__rbt_statics"
+
+/// One static scalar: its binding, its byte offset in the area, and its initial value.
+type StaticScalar = { Name: string; Offset: int; Initial: int64 }
+
+/// The static scalar area of the last `buildEntryMain` (empty when the option is off).
+type StaticsLayout =
+    { Slots: StaticScalar list }
+    member this.Size = 8 * this.Slots.Length
+    /// The area's initial bytes (little-endian 64-bit words).
+    member this.Bytes =
+        let b = Array.zeroCreate<byte> this.Size
+        for slot in this.Slots do
+            BitConverter.GetBytes(slot.Initial).CopyTo(b, slot.Offset)
+        b
+
+let mutable private lastStatics : StaticsLayout = { Slots = [] }
+
+/// HEAP-ENTRY ROOTS (option, off by default). A heap-entry root is a closure that starts running
+/// on another heap (a spawned process, another CPU): it is passed to a HEAP-ENTRY PARAMETER, a
+/// function-typed parameter carrying `[<HeapEntry>]` (any attribute of that name) or any
+/// function-typed parameter of a function named in `heapEntryFunctions`. A function that passes
+/// its own parameter on to a heap-entry parameter makes that parameter one too, so only the
+/// innermost API needs marking. For each root (each call site whose argument is not such a
+/// pass-through), the module values the closure can reach - through the functions it calls,
+/// transitively - are computed. Such a heap cannot see another heap's objects, so a reached
+/// module-level heap value that is MUTABLE (`let mutable` of a non-scalar, an array, a record
+/// with a mutable field) is an error unless the binding carries `[<PerProc>]` (each heap gets its
+/// own copy) or `[<Immutable>]` (filled by its initialiser, never written after). Each root's
+/// module-record slot set (`HeapEntryRoot.Slots`) is what the runtime copies into the new heap.
+let mutable heapEntryFunctions : Set<string> = Set.empty
+/// Short type names (`CompiledName`) of the attributes the analysis recognises; settable, so a
+/// host can use its own (the fsc OS declares these in `RcAttrs`).
+let mutable heapEntryAttributeNames : Set<string> = Set.ofList [ "HeapEntryAttribute" ]
+let mutable perProcAttributeNames : Set<string> = Set.ofList [ "PerProcAttribute" ]
+let mutable immutableAttributeNames : Set<string> = Set.ofList [ "ImmutableAttribute" ]
+/// "off" (default), "report" (record roots and violations), or "error" (a violation fails).
+let mutable heapEntryCheck = "off"
+
+/// One heap-entry root of the last `buildEntryMain`: where it is, the module-record slots it
+/// reaches, and the violations (mutable module heap values reached without an attribute).
+type HeapEntryRoot = { Site: string; Owner: string; Slots: int list; Violations: string list }
+
+let mutable private lastRoots : HeapEntryRoot list = []
+
+/// Store the module record in the context root `EmbedderModuleRoot` when it is built, in the
+/// non-persistent mode too (off by default; the AOT front door turns it on: the runtime's
+/// `rt_copy_graph` reads the record from there).
+let mutable publishModuleRecord = false
+
+/// Symbol of root i's slot set (the AOT front door emits it).
+let mutable slotSetSymbol : int -> string = sprintf "__rbt_slots$%d"
+/// HIDDEN SLOT-SET ARGUMENTS. Every heap-entry parameter of a function gets a hidden extra
+/// parameter after the declared ones: the address of the slot set of the root passed to it. A
+/// root call site passes `slotSetSymbol i`; a pass-through call forwards its own hidden value;
+/// `[<CompilerIntrinsic("heap_entry_slots")>] f` reads it inside the API (0 = copy everything).
+let private heapEntryHidden = Dictionary<TopKey, int list>(HashIdentity.Structural)
+let private rootSiteIndex = Dictionary<string, int>()
+let private hiddenOfParam = Dictionary<FSharpMemberOrFunctionOrValue, Ident.Ident>(HashIdentity.Structural)
+let private siteKey (callee: FSharpMemberOrFunctionOrValue) (i: int) (a: FSharpExpr) =
+    let r = a.Range
+    sprintf "%s|%d|%d|%d|%d|%s|%d" r.FileName r.StartLine r.StartColumn r.EndLine r.EndColumn callee.FullName i
+let lastHeapEntryRoots () = lastRoots
+let lastStaticsLayout () = lastStatics
+
+/// `TopValues` slots at or above this are static scalars: (slot - base) is the index in the area.
+let private staticSlotBase = 1 <<< 30
+let private isStaticSlot (slot: int) = slot >= staticSlotBase
+
+let private staticAddress (slot: int) : HL.Expr =
+    HL.Op(IAdd W64, [ HL.Intrinsic(SymbolAddress staticsSymbol, []); HL.Lit(HL.LInt(int64 (8 * (slot - staticSlotBase)))) ])
 
 /// Is this the shape of a raw scalar (no reference, no tag)?
 let private isRawScalarShape (shape: ValueShape) = isRawIntegerShape shape || shape = RawFloat64Value
@@ -2164,7 +2821,7 @@ let private withStructuralHooks (f: unit -> 'T) : 'T =
 /// approximation (the Kelvin sign IS 'k' there) and the known divergence.
 let private ignoreCaseFold (mode: int64) (e: HL.Expr) : HL.Expr =
     if mode = 5L then call "fsharp_string_ordinal_ignore_case_fold" [ e ]
-    else StringOps.caseConversion StringOps.FSharpStringToLower e
+    else invariantStringCase StringOps.FSharpStringToLower e
 
 let private hashCombine (acc: HL.Expr) (item: HL.Expr) : HL.Expr =
     // acc * 33 ^ item, kept non-negative in 31 bits. `acc` is used twice, so a compound one is
@@ -3585,7 +4242,8 @@ let private typeDefinitionName (ty: FSharpType) : string =
             let args = t.GenericArguments
             if args.Count = 1 then t <- args[0].StripAbbreviations() else scanning <- false
         else
-            name <- (try t.TypeDefinition.FullName with _ -> "")
+            let n = (try t.TypeDefinition.FullName with _ -> "")
+            name <- measureAnnotatedPrimitive n |> Option.defaultValue n
             scanning <- false
     if depth = 0 then name else name + String.replicate depth "[]"
 
@@ -3636,6 +4294,17 @@ let private isRefCellType (ty: FSharpType) =
     && ty.HasTypeDefinition
     && (try ty.TypeDefinition.FullName = "Microsoft.FSharp.Core.FSharpRef`1" with _ -> false)
 
+let private isByRefType (ty: FSharpType) =
+    let ty = ty.StripAbbreviations()
+    (not ty.IsGenericParameter)
+    && ty.HasTypeDefinition
+    && (try
+            ty.TypeDefinition.IsByRef
+            || (let n = ty.TypeDefinition.FullName
+                n = "Microsoft.FSharp.Core.byref`1" || n = "Microsoft.FSharp.Core.byref`2"
+                || n = "Microsoft.FSharp.Core.inref`1" || n = "Microsoft.FSharp.Core.outref`1")
+        with _ -> false)
+
 let private isExceptionType (ty: FSharpType) =
     let ty = ty.StripAbbreviations()
     (not ty.IsGenericParameter) && ty.HasTypeDefinition && isExceptionEntity ty.TypeDefinition
@@ -3680,6 +4349,42 @@ let private tryUnicodeUcdBuiltin (mfv: FSharpMemberOrFunctionOrValue) : string o
             Some("fsharp_ucd_" + snake)
         | _ -> None
     with _ -> None
+
+/// INTRINSIC STUBS. A function or member that carries an attribute named here, with one string
+/// constructor argument (`[<CompilerIntrinsic("name")>]`), is not compiled: a call to it becomes
+/// the builtin of that name, which an installed language pack must provide (its BuiltinFacts give
+/// the semantic domain; usually an inline builtin). The stub's body is never lowered. Matched by
+/// the attribute's simple compiled name, so the attribute class may live in any namespace.
+let mutable intrinsicAttributeNames : Set<string> = Set.ofList [ "CompilerIntrinsicAttribute" ]
+
+/// The builtin name of an intrinsic stub, if `mfv` is one.
+let tryIntrinsicBuiltin (mfv: FSharpMemberOrFunctionOrValue) : string option =
+    try
+        mfv.Attributes
+        |> Seq.tryPick (fun a ->
+            let name = try a.AttributeType.CompiledName with _ -> ""
+            if intrinsicAttributeNames.Contains name then
+                match List.ofSeq a.ConstructorArguments with
+                | [ (_, (:? string as builtin)) ] when builtin <> "" -> Some builtin
+                | _ -> None
+            else None)
+    with _ -> None
+
+/// The overlay constructor (`structAt<'T> addr`): an intrinsic stub named in
+/// `RawOverlay.constructorIntrinsics`. Lowered by the front end itself (to its address), so it
+/// needs no language pack.
+let private isOverlayConstructor (mfv: FSharpMemberOrFunctionOrValue) =
+    match tryIntrinsicBuiltin mfv with
+    | Some name -> RawOverlay.constructorIntrinsics.Contains name
+    | None -> false
+
+/// `overlaySizeOf<'T> ()`: an intrinsic stub named in `RawOverlay.sizeIntrinsics`. Lowered by the
+/// front end itself to the constant size of the overlay record 'T (under the current
+/// specialization's instantiation), so it needs no language pack.
+let private isOverlaySizeOf (mfv: FSharpMemberOrFunctionOrValue) =
+    match tryIntrinsicBuiltin mfv with
+    | Some name -> RawOverlay.sizeIntrinsics.Contains name
+    | None -> false
 
 let private isFailWithFormat (mfv: FSharpMemberOrFunctionOrValue) =
     try
@@ -3915,12 +4620,54 @@ let private usesValue (v: FSharpMemberOrFunctionOrValue) (e: FSharpExpr) =
 /// An integer operation at the width and sign of `shape`. The 8- and 16-bit types are computed
 /// at 32 bits and narrowed afterwards: locals hold them canonical (sign- or zero-extended), and
 /// `100y + 100y` has to wrap to -56y, which a wider add does not do by itself.
-let private intBinaryForShape (shape: ValueShape) (op: Ops.FSharpIntBinaryOp) (left: HL.Expr) (right: HL.Expr) : HL.Expr =
+let rec private intBinaryForShape (shape: ValueShape) (op: Ops.FSharpIntBinaryOp) (left: HL.Expr) (right: HL.Expr) : HL.Expr =
+    match op, shape with
+    | (Ops.IntDiv | Ops.IntRem), IntValue(width, sign) -> intDivRemChecked width sign op left right
+    | _ -> intBinaryRaw shape op left right
+
+and private intBinaryRaw (shape: ValueShape) (op: Ops.FSharpIntBinaryOp) (left: HL.Expr) (right: HL.Expr) : HL.Expr =
     match shape with
     | IntValue((W8 | W16), sign) ->
         convertIntegerRawToShape shape (Ops.op(Ops.FSharpIntBinary(W32, (sign = Unsigned), op), [ left; right ]))
     | IntValue(width, sign) -> Ops.op(Ops.FSharpIntBinary(width, (sign = Unsigned), op), [ left; right ])
     | other -> failwithf "typed-lower: integer operation on a value of shape %A" other
+
+// ---------------------------------------------------------------------------
+// INTEGER DIVISION. .NET's `x / y` and `x % y` on integers throw DivideByZeroException when y = 0,
+// and OverflowException for MIN / -1 and MIN % -1 at int32 and int64 (the 8- and 16-bit types
+// are computed at 32 bits, where -128 / -1 fits). The machine-level IDiv/IRem keep the
+// JS/wasm semantics (0 for a zero divisor, MIN / -1 wraps); this front end adds the tests, so
+// the choice is per front end. A literal divisor other than 0 and -1 needs no test. Under the
+// AOT kernel an exception nobody catches reaches the entry's uncaught-throw path.
+// ---------------------------------------------------------------------------
+and private intDivRemChecked (width: Width) (sign: IntSign) (op: Ops.FSharpIntBinaryOp) (left: HL.Expr) (right: HL.Expr) : HL.Expr =
+    let shape = IntValue(width, sign)
+    let raw l r = intBinaryRaw shape op l r
+    let overflowPossible = sign = Signed && (width = W32 || width = W64)
+    match right with
+    | HL.Lit(HL.LInt d) when d <> 0L && (d <> -1L || not overflowPossible) -> raw left right
+    | _ ->
+        let leftId = freshIdent "div_left"
+        let rightId = freshIdent "div_right"
+        let l, r = HL.Var leftId, HL.Var rightId
+        let cmpWidth = if width = W64 then W64 else W32
+        let divByZero =
+            throwExn "|System.DivideByZeroException|System.ArithmeticException|System.SystemException|System.Exception|"
+                (stringLit "Attempted to divide by zero.")
+        let overflow =
+            throwExn "|System.OverflowException|System.ArithmeticException|System.SystemException|System.Exception|"
+                (stringLit "Arithmetic operation resulted in an overflow.")
+        let minValue = if width = W64 then Int64.MinValue else int64 Int32.MinValue
+        let body =
+            if overflowPossible then
+                HL.IfRawBool(
+                    HL.Op(ICmp(cmpWidth, Eq), [ r; intLit -1L ]),
+                    HL.IfRawBool(HL.Op(ICmp(cmpWidth, Eq), [ l; intLit minValue ]), overflow, raw l r),
+                    raw l r)
+            else raw l r
+        HL.Let([ leftId ], left,
+            HL.Let([ rightId ], right,
+                HL.IfRawBool(HL.Op(ICmp(cmpWidth, Eq), [ r; intLit 0L ]), divByZero, body)))
 
 // ---------------------------------------------------------------------------
 // Expression lowering
@@ -4129,6 +4876,37 @@ let private composedApplier split leaf root : Applier =
             return value
         | _ -> return! leaf root expected args }
 
+// FCS eta-expands `show i` into `fun generated -> show i generated`. Unlike
+// a source lambda, the generated chain and its call share the application
+// range. A mutable argument is read NOW, even when the closure runs later.
+let private suppliedMutables (lambda: FSharpExpr) =
+    let rec peel e =
+        match stripDebugPoints e with
+        | Lambda(p, body) when p.IsCompilerGenerated && body.Range = lambda.Range -> peel body
+        | Call(_, _, _, _, args) | Application(_, _, args) ->
+            args |> List.choose (fun arg ->
+                match stripWrappers arg with
+                | Value v when v.IsMutable -> Some(v, arg)
+                | _ -> None)
+        | _ -> []
+    peel lambda
+
+// FCS can split the type application from the value application, in
+// particular for a recursive call to a generalized local.
+let private (|LocalInstance|_|) (env: Env) (e: FSharpExpr) =
+    if env.LocalGenerics.IsEmpty then None else
+    let rec resolve f types =
+        match stripWrappers f with
+        | Application(inner, ts, []) when types = [] -> resolve inner ts
+        | Value v ->
+            env.LocalGenerics |> List.tryPick (fun (source, specialize) ->
+                if source = v then Some(specialize (List.map (instantiate env) types)) else None)
+        | _ -> None
+    match e with
+    | Application(f, ts, args) -> resolve f ts |> Option.map (fun instance -> instance, args)
+    | Value _ -> resolve e [] |> Option.map (fun instance -> instance, [])
+    | _ -> None
+
 let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = lowering {
     let e = stripDebugPoints expr
     match e with
@@ -4146,10 +4924,27 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
 
     | Const(value, ty) -> return lowerConst env value ty e
 
+    | LocalInstance env ((id, arity, shape), args) ->
+        match args with
+        | [] -> return HL.Var id
+        | _ when args.Length = arity ->
+            let! values = Lowering.mapList (lower env) args
+            return HL.PlainClosureCall(HL.Var id, values)
+        | _ ->
+            let! values = Lowering.mapList (valueOf env) args
+            return applyUnknownFunctionValue env { Expr = HL.Var id; Shape = shape } values
+
+    | Value v when not env.Snapshots.IsEmpty && env.Snapshots |> List.exists (fun (source, _) -> source = v) ->
+        return HL.Var(snd (List.find (fun (source, _) -> source = v) env.Snapshots))
+
     | Value v when env.Cells.Contains v && env.Vars.ContainsKey v ->
         return cellGet [ shapeOfIn env v.FullType ] 0 (HL.Var env.Vars[v])
 
     | Value v ->
+        match env.SpanItemRefs.TryGetValue v with
+        | true, (spanId, spanShape, idxId, idxShape) ->
+            return lowerSpanGet { Expr = HL.Var spanId; Shape = spanShape } { Expr = HL.Var idxId; Shape = idxShape }
+        | _ ->
         match env.Vars.TryGetValue v with
         | true, id -> return HL.Var id
         | _ ->
@@ -4171,11 +4966,81 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
                     else
                         return unsupported (sprintf "unbound value '%s'" v.FullName) e
 
+    // For `{ s with Field = ... }` on a struct record (or accessing a Span/Memory struct),
+    // FCS binds the source address once, then projects fields/members from that temporary.
+    // Records and span triples are managed heap references; bind that reference directly.
+    // Do not erase arbitrary byref parameters or out arguments.
+    | Let((v, AddressOf source, _), body) when v.IsCompilerGenerated
+            && ((let t = (instantiate env source.Type).StripAbbreviations()
+                 t.HasTypeDefinition && t.TypeDefinition.IsFSharpRecord && t.TypeDefinition.IsValueType)
+                || isSpanLikeShape (shapeOf env source)) ->
+        let! bound = lower env source
+        let id = freshOfShape v.CompiledName (shapeOf env source)
+        env.Vars[v] <- id
+        let! result = lower env body
+        return HL.Let([ id ], bound, result)
+
+    | Let((v, bind, _), body)
+        when isByRefType v.FullType
+             && (let rec isSpanGetItem x =
+                     match stripWrappers x with
+                     | Call(Some recv, mfv, _, _, [ _ ]) ->
+                         (mfv.CompiledName = "get_Item" || mfv.CompiledName = "Item")
+                         && isSpanLikeShape (shapeOf env (peelAddress recv))
+                     | Let((_, _, _), inner) -> isSpanGetItem inner
+                     | _ -> false
+                 isSpanGetItem bind) ->
+        let rec lowerSpanGetItemPrefix x =
+            lowering {
+                match stripWrappers x with
+                | Let((tmp, rhs, _), inner) ->
+                    let rhsExpr =
+                        match stripWrappers rhs with
+                        | AddressOf src when isSpanLikeShape (shapeOf env (peelAddress src)) -> peelAddress src
+                        | _ -> rhs
+                    let! loweredRhs = lower env rhsExpr
+                    let tmpId = bindSourceValue env tmp
+                    let! spanId, spanShape, idxId, idxShape, wrap = lowerSpanGetItemPrefix inner
+                    return spanId, spanShape, idxId, idxShape, (fun innerExpr -> HL.Let([ tmpId ], loweredRhs, wrap innerExpr))
+                | Call(Some recv, _, _, _, [ index ]) ->
+                    let spanExpr = peelAddress recv
+                    let! span = valueOf env spanExpr
+                    let! idxVal = valueOf env index
+                    let spanId = freshOfShape "span_ref" span.Shape
+                    let idxId = freshOfShape "span_ref_idx" idxVal.Shape
+                    return spanId, span.Shape, idxId, idxVal.Shape,
+                           (fun innerExpr -> HL.Let([ spanId ], span.Expr, HL.Let([ idxId ], idxVal.Expr, innerExpr)))
+                | _ -> return failwith "unreachable"
+            }
+        let! spanId, spanShape, idxId, idxShape, wrap = lowerSpanGetItemPrefix bind
+        env.SpanItemRefs[v] <- (spanId, spanShape, idxId, idxShape)
+        let! loweredBody = lower env body
+        env.SpanItemRefs.Remove v |> ignore
+        return wrap loweredBody
+
+    | AddressSet(target, value) ->
+        match stripWrappers target with
+        | Value tv when env.SpanItemRefs.ContainsKey tv ->
+            let spanId, spanShape, idxId, idxShape = env.SpanItemRefs[tv]
+            let! elemVal = valueOf env value
+            return lowerSpanSet { Expr = HL.Var spanId; Shape = spanShape } { Expr = HL.Var idxId; Shape = idxShape } elemVal
+        | Call(Some recv, mfv, _, _, [ index ])
+            when (mfv.CompiledName = "get_Item" || mfv.CompiledName = "Item")
+                 && (match shapeOf env (peelAddress recv) with SpanValue _ -> true | _ -> false) ->
+            let! span = valueOf env (peelAddress recv)
+            let! idxVal = valueOf env index
+            let! elemVal = valueOf env value
+            return lowerSpanSet span idxVal elemVal
+        | _ -> return unsupported "AddressSet" e
+
+    | Let((v, bind, _), body) when v.GenericParameters.Count > 0 && (match stripWrappers bind with Lambda _ -> true | _ -> false) ->
+        return! lowerLocalGroup env [ v, bind ] body
+
     // A let-bound LAMBDA is remembered, not emitted (see Env.Lambdas). It is inlined at every
     // higher-order intrinsic site, and a binding is only materialised if the body uses it as a
     // value - in which case it must be a LetRec, because writing a closure into the boxed var
     // that a plain Let would produce trips ClosureConvert's "stale write of boxed var".
-    | Let((v, bind, _), body) when (match stripWrappers bind with Lambda _ -> true | _ -> false) ->
+    | Let((v, bind, _), body) when (match stripWrappers bind with Lambda _ as l -> (suppliedMutables l).IsEmpty | _ -> false) ->
         let lambda = stripWrappers bind
         let id = freshIdent v.CompiledName
         env.Lambdas[v] <- (lambda, id)
@@ -4222,7 +5087,10 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
     | Let((v, bind, _), body) ->
         let! bound = lower env bind
         let id = bindSourceValue env v
-        let! body = lower env body
+        let inner =
+            if v.IsConstructorThisValue && isRefCellType v.FullType then { env with ThisCell = Some id }
+            else env
+        let! body = lower inner body
         return HL.Let([ id ], bound, body)
 
     | Sequential(a, b) ->
@@ -4241,11 +5109,29 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
         // Var (Program.fs lowerLambda), not as a bare HL.Lambda. Match that exactly.
         // The whole curried chain becomes ONE n-ary HL function, so its arity lines up with
         // the (fully applied) call sites. Partial application is not lowered in T3.
-        match! peelLambdas env e with
-        | None -> return unsupported "lambda" e
+        // A lambda passed to a NoAllocArg parameter is lowered as NoAlloc (its function and
+        // the functions nested in it).
+        let saved = noAllocActive
+        if noAllocLambdas.Count <> 0 && noAllocLambdas.Contains(noAllocRangeKey e.Range) then noAllocActive <- true
+        let! snapshots =
+            suppliedMutables e |> Lowering.mapList (fun (v, arg) -> lowering {
+                let! value = valueOf env arg
+                let id = freshOfShape "supplied" value.Shape
+                env.CaptureShapes[id] <- value.Shape
+                return (v, id), value.Expr
+            })
+        let inner =
+            if snapshots.IsEmpty then env
+            else { env with Snapshots = (List.map fst snapshots) @ env.Snapshots }
+        match! peelLambdas inner e with
+        | None ->
+            noAllocActive <- saved
+            return unsupported "lambda" e
         | Some(paramIds, body, resultShape) ->
             let fnId = freshIdent "lambda"
-            return materialiseClosure env fnId paramIds resultShape body (HL.Var fnId)
+            noAllocActive <- saved
+            let closure = materialiseClosure env fnId paramIds resultShape body (HL.Var fnId)
+            return List.foldBack (fun ((_, id), value) acc -> HL.Let([ id ], value, acc)) snapshots closure
 
     | Application(f, _, args) ->
         // FCS models an instance PROPERTY access as a Call to the getter wrapped in an
@@ -4255,10 +5141,11 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
         // BOOL - which is not an error, it is a wrong answer (optionIsNoneBench came out 3864
         // instead of 12543, and `.Value`/`.IsSome`/every other property went the same way).
         //
-        // The idiom is recognised by the SYMBOL - `mfv` is a property getter - not by the shape:
-        // the Call node's own type here is `unit`, which is exactly as useless as it sounds.
+        // A function-valued property, however, is a real call: `node.Run ()`
+        // invokes the callback obtained from the getter, not just the getter.
         match stripDebugPoints f, args with
-        | Call(_, mfv, _, _, _), [ unitArg ] when isPropertyGetter mfv && isUnitExpr unitArg -> return! lower env f
+        | Call(_, mfv, _, _, _), [ unitArg ] when isPropertyGetter mfv && isUnitExpr unitArg
+                && (match shapeOf env f with FunctionValue _ -> false | _ -> true) -> return! lower env f
         // The printf family applied to its format arguments: `failwithf "format %d" a b`,
         // `sprintf "x%s" v`, `printfn "..." a`. See `printfHead` for the two shapes FCS uses.
         // `failwithf "format %d" a b`: the formatted message, thrown (see PRINTF). A conversion
@@ -4331,6 +5218,9 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
             // A module-level `let mutable` lives in TopValues (reads already resolve there); the
             // write is the same Set against the same ident.
             match env.TopValues.TryGetValue(topKey v) with
+            | true, slot when isStaticSlot slot ->
+                let! lowered = lower env value
+                return HL.Seq(HL.Store(W64, staticAddress slot, lowered), unitLit)
             | true, slot ->
                 let shape = shapeOfIn env v.FullType
                 if isRawScalarShape shape then
@@ -4364,6 +5254,30 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
     | Coerce(_, inner) -> return! lower env inner
     | TypeLambda(_, body) -> return! lower env body
 
+    | Call(None, mfv, typeArgs1, typeArgs2, _) when isOverlaySizeOf mfv ->
+        // `overlaySizeOf<'T> ()`: a compile-time constant; 'T must be an overlay record.
+        match List.tryLast (typeArgs1 @ typeArgs2) |> Option.map (instantiate env) with
+        | Some t when RawOverlay.isOverlayType t ->
+            return intLit (int64 (RawOverlay.sizeOf (t.StripAbbreviations().TypeDefinition)))
+        | Some t ->
+            return unsupported (sprintf "overlaySizeOf<%s>: the type argument is not a [<RawOverlay>] record" (t.Format FSharpDisplayContext.Empty)) e
+        | None -> return unsupported "overlaySizeOf without a type argument" e
+    | Call(None, mfv, _, _, [ address ]) when isOverlayConstructor mfv ->
+        // `structAt<'T> address`: the overlay IS its address (see RawOverlay.fs).
+        let! v = valueOf env address
+        return coerceIntExpr W64 v.Expr v.Shape
+    // A literal-only sprintf and the head of a stored formatter (`let p =
+    // sprintf "%d:%d"`) are standalone Calls, not Applications.
+    | Call(None, mfv, _, _, [ format ]) when isSprintf mfv ->
+        let shapes, result = flattenCurriedFunctionShape (shapeOf env e)
+        let ids = shapes |> List.map (freshOfShape "format_arg")
+        let values = List.map2 (fun id shape -> { Expr = HL.Var id; Shape = shape }) ids shapes
+        match formatLiteralOf format |> Option.bind (fun text -> formatPrintf true text values) with
+        | Some formatted when ids.IsEmpty -> return formatted
+        | Some formatted ->
+            let fn = freshIdent "formatter"
+            return materialiseClosure env fn ids result formatted (HL.Var fn)
+        | None -> return unsupported "sprintf without matching arguments" e
     | Call(objOpt, mfv, _, _, args) -> return! lowerCall env e (objOpt |> Option.map peelAddress) mfv args
     | CallWithWitnesses(objOpt, mfv, _, _, _, args) ->
         // The witness args are dropped: |Call| sees the same node without them, and for a
@@ -4433,6 +5347,9 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
                 (List.replicate elems.Length (aggregateSlotIsGcRoot elemShape))
 
     // --- binding / control flow ----------------------------------------------------------
+
+    | LetRec(bindings, body) when bindings |> List.exists (fun (v, _, _) -> v.GenericParameters.Count > 0) ->
+        return! lowerLocalGroup env (bindings |> List.map (fun (v, rhs, _) -> v, rhs)) body
 
     | LetRec(bindings, body) ->
         // Bind every name FIRST so the group can be mutually recursive, then lower the bodies.
@@ -4522,8 +5439,9 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
             return List.foldBack2 (fun id arg acc -> HL.Let([ id ], arg, acc)) ids loweredArgs body
 
     // `Unchecked.defaultof<'T>` and the default initialisation FCS emits for a mutable/out-param.
-    // FCS lowers `Unchecked.defaultof` to this node directly (not a Call), so it lands here.
-    | DefaultValue ty -> return zeroValueForShape (shapeOfIn env ty)
+    | DefaultValue ty ->
+        let ty = instantiate env ty
+        return zeroValueForType ty (shapeOfFSharpType ty)
 
     // An object constructor: a corpus class (allocate, then run its constructor body), an
     // exception (its message), or one of the BCL collections this pipeline models.
@@ -4550,6 +5468,13 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
 
     // `this` inside a class CONSTRUCTOR body. (Inside an instance member `this` is an ordinary
     // parameter and arrives as a Value.)
+    // FCS also emits ThisValue<T ref> for the local `as self` binding,
+    // including inside callbacks. Its contents <- this initializes the cell;
+    // writing to the instance instead corrupts its first slot (possibly a tag).
+    | ThisValue ty when isRefCellType ty ->
+        match env.ThisCell with
+        | Some id -> return HL.Var id
+        | None -> return unsupported "unbound recursive constructor self reference" e
     | ThisValue _ ->
         match env.This with
         | Some id -> return HL.Var id
@@ -4603,7 +5528,7 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
 // new object as `this`. Instance members are corpus functions whose first parameter is `this`.
 //
 // Not modelled, and refused loudly: inheritance from anything but System.Object, explicit
-// (non-primary) constructors, virtual dispatch (an abstract slot has no body to call).
+// (non-primary) constructors, virtual class members.
 // ---------------------------------------------------------------------------
 
 and private lowerNewObject env (e: FSharpExpr) (ctor: FSharpMemberOrFunctionOrValue) (typeArgs: FSharpType list) (args: FSharpExpr list) : Lowering<HL.Expr> =
@@ -4611,9 +5536,6 @@ and private lowerNewObject env (e: FSharpExpr) (ctor: FSharpMemberOrFunctionOrVa
         try ctor.DeclaringEntity
         with _ -> None
     if env.TopFunctions.ContainsKey(topKey ctor) then
-        if not ctor.IsImplicitConstructor then
-            unsupported (sprintf "explicit constructor of '%s'" (declaring |> Option.map entityName |> Option.defaultValue "?")) e |> Lowering.result
-        else
         let ty = instantiate env e.Type
         let ent, fields, slotRoots, scanned = recordLayoutOf e ty
         let zeroSlots =
@@ -4622,7 +5544,19 @@ and private lowerNewObject env (e: FSharpExpr) (ctor: FSharpMemberOrFunctionOrVa
             |> List.collect (fun (_, _, s) -> recordFieldStoreSlots scanned s s (zeroValueForShape s))
         // A class that captures nothing still needs an identity: one non-root slot.
         let zeroSlots, slotRoots =
-            if zeroSlots.IsEmpty then [ intLit 0L ], [ false ] else zeroSlots, slotRoots
+            if needsClassTag ent then
+                let key = typeKey ty
+                let tag =
+                    match env.ClassTags.TryGetValue key with
+                    | true, tag -> tag
+                    | _ ->
+                        let tag = smi (int64 (env.TaggedClasses.Count + 1))
+                        env.TaggedClasses.Add ty
+                        env.ClassTags.Add(key, tag)
+                        tag
+                intLit tag :: zeroSlots, true :: slotRoots
+            elif zeroSlots.IsEmpty then [ intLit 0L ], [ false ]
+            else zeroSlots, slotRoots
         let ctorId = specializationIdent env e ctor typeArgs
         let ps, _ = env.TopFunctions[topKey ctor]
         let objId = freshIdent "obj"
@@ -4649,6 +5583,37 @@ and private lowerNewObject env (e: FSharpExpr) (ctor: FSharpMemberOrFunctionOrVa
     else
     match shapeOfIn env e.Type with
     | ClassValue("System.Diagnostics.Stopwatch", _) -> stopwatchNew false |> Lowering.result
+    | ClassValue("System.Buffers.ArrayBufferWriter`1", [ elemShape ]) ->
+        let realArgs = args |> List.filter (isUnitExpr >> not)
+        match realArgs with
+        | [] -> abwNew elemShape (intLit 256L) |> Lowering.result
+        | [ capExpr ] ->
+            valueOf env capExpr
+            |> Lowering.map (fun cap ->
+                let capId = freshIdent "abw_cap"
+                HL.Let(
+                    [ capId ],
+                    coerceIntExpr W64 cap.Expr cap.Shape,
+                    HL.IfRawBool(
+                        HL.Op(ICmp(W64, Le), [ HL.Var capId; intLit 0L ]),
+                        throwExn ArgumentExceptionChain (stringLit "Initial capacity must be positive."),
+                        abwNew elemShape (HL.Var capId))))
+        | _ -> unsupported (sprintf "ArrayBufferWriter constructor with %d argument(s)" realArgs.Length) e |> Lowering.result
+    | shape when isSpanLikeShape shape ->
+        let elemShape = arrayElementShape shape
+        let realArgs = args |> List.filter (isUnitExpr >> not)
+        match realArgs with
+        | [] -> spanEmptyValue () |> Lowering.result
+        | [ arrExpr ] ->
+            valueOf env arrExpr |> Lowering.map (fun arr -> lowerSpanFromArray elemShape arr)
+        | [ arrExpr; startExpr; lenExpr ] ->
+            lowering {
+                let! arr = valueOf env arrExpr
+                let! startVal = valueOf env startExpr
+                let! lenVal = valueOf env lenExpr
+                return lowerSpanFromArrayRange elemShape arr startVal lenVal
+            }
+        | _ -> unsupported (sprintf "Span/Memory constructor with %d argument(s)" realArgs.Length) e |> Lowering.result
     | ClassValue("System.Collections.Generic.SortedSet`1", [ elem ]) when (args |> List.filter (isUnitExpr >> not)).IsEmpty ->
         cellNew "__FSharpSortedSet" [ TypedSetValue elem ] [ listNilValue ] |> Lowering.result
     // Decompression (DeflateStream / BrotliStream / ...) is a runtime capability this pipeline
@@ -4807,6 +5772,26 @@ and private corpusCallArgs env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
                 remaining <- remaining.Tail
                 lower env arg)
 
+/// The hidden slot-set argument for heap-entry parameter `index` of `callee` (see HIDDEN SLOT-SET
+/// ARGUMENTS): forwarded from the caller's own heap-entry parameter, the root's slot set, or 0.
+and private hiddenSlotArg (callee: FSharpMemberOrFunctionOrValue) (declared: FSharpMemberOrFunctionOrValue list) (args: FSharpExpr list) (index: int) : HL.Expr =
+    let aligned =
+        if declared.Length = args.Length then List.tryItem index args
+        else
+            // unit parameters may have no argument (see corpusCallArgs)
+            let realArgs = args |> List.filter (isUnitExpr >> not)
+            let pos = declared |> List.take (min index declared.Length) |> List.filter (fun p -> not (isUnitType p.FullType)) |> List.length
+            List.tryItem pos realArgs
+    match aligned with
+    | Some a ->
+        match stripWrappers a with
+        | Value p when hiddenOfParam.ContainsKey p -> HL.Var hiddenOfParam[p]
+        | _ ->
+            match rootSiteIndex.TryGetValue(siteKey callee index a) with
+            | true, i -> HL.Intrinsic(SymbolAddress(slotSetSymbol i), [])
+            | _ -> HL.Lit(HL.LInt 0L)
+    | None -> HL.Lit(HL.LInt 0L)
+
 /// Lower a recognised `for loopVar in source do body`. The source's EXACT shape decides the
 /// iteration - cons-walk for a list, indexed load for an array/ResizeArray, char scan for a
 /// string - reusing the same SHARED emitters the legacy `lowerForEach` uses, so the two
@@ -4923,6 +5908,49 @@ and private peelLambdas (env: Env) (expr: FSharpExpr) : Lowering<(Ident.Ident li
         | Lambda _ -> peel false [] [] expr
         | _ -> Lowering.result None
     | _ -> Lowering.result None
+
+// Lower the continuation first to discover concrete uses. Reserve names before
+// lowering bodies: recursion reuses the same name and a call to a sibling may
+// enqueue another specialization. Erasing these parameters instead would give
+// int list heads a GC root bit and compare generic strings by pointer.
+and private lowerLocalGroup (env: Env) (bindings: (FSharpMemberOrFunctionOrValue * FSharpExpr) list) body = lowering {
+    let pending = Queue<_>()
+    let templates =
+        bindings |> List.map (fun (v, rhs) ->
+            let parameters = List.ofSeq v.GenericParameters
+            let arity = curriedArity rhs
+            let cache = Dictionary<string list, Ident.Ident * int * ValueShape>(HashIdentity.Structural)
+            let specialize (types: FSharpType list) =
+                if types.Length <> parameters.Length || types |> List.exists (typeVariablesOf >> List.isEmpty >> not) then
+                    failwithf "typed-lower: cannot specialize local '%s' at %O" v.CompiledName rhs.Range
+                let key = List.map typeKey types
+                match cache.TryGetValue key with
+                | true, instance -> instance
+                | _ ->
+                    let inst = List.zip parameters types @ env.TypeInst
+                    let id = freshIdent v.CompiledName
+                    let shape = shapeOfIn { env with TypeInst = inst } v.FullType
+                    let instance = id, arity, shape
+                    cache.Add(key, instance)
+                    pending.Enqueue((id, rhs, inst))
+                    instance
+            v, specialize)
+    let scope = { env with LocalGenerics = templates @ env.LocalGenerics }
+    let! continuation = lower scope body
+    let mutable defs = []
+    while pending.Count > 0 do
+        let id, rhs, inst = pending.Dequeue()
+        match! peelLambdas { scope with TypeInst = inst } rhs with
+        | Some(args, code, result) -> defs <- (returning result id, args, code) :: defs
+        | None -> failwithf "typed-lower: local generic is not a function at %O" rhs.Range
+    if defs.IsEmpty then return continuation
+    else
+        let ids = defs |> List.map (fun (id, _, _) -> id)
+        let bodies = defs |> List.map (fun (_, args, code) -> args, code)
+        let wrap, lowered = closureCaptures scope ids bodies false
+        let functions = List.map2 (fun (id, args, _) code -> id, HL.Params.plain args, None, code) defs lowered
+        return wrap (HL.LetRec(functions, continuation))
+}
 
 /// The arity of a curried lambda chain, counted exactly the way `peelLambdas` flattens it.
 and private curriedArity (expr: FSharpExpr) =
@@ -5235,6 +6263,7 @@ and private moduleSlotSet (env: Env) (slot: int) (value: HL.Expr) : HL.Expr =
 and private topValueRead (env: Env) (v: FSharpMemberOrFunctionOrValue) (slot: int) : Lowering<HL.Expr> =
     if slot < 0 then lower env topConstantBodies[slot] else
     let shape = shapeOfIn env v.FullType
+    if isStaticSlot slot then Lowering.result (HL.Load(W64, LoadKind.stated (shapeValueKind shape), staticAddress slot)) else
     Lowering.result (if isRawScalarShape shape then cellGetWith v.IsMutable [ shape ] 0 (moduleSlotGet env slot)
                      else moduleSlotGet env slot)
 
@@ -5268,6 +6297,33 @@ and private tryDocumentWorldNative (mfv: FSharpMemberOrFunctionOrValue) : string
         | "loadDocumentState" | "storeDocumentState" as name -> Some name
         | _ -> None
     | _ -> None
+
+/// A call of an intrinsic stub (see `tryIntrinsicBuiltin`). The stub's declared F# types are the
+/// contract: each argument is passed as the 64-bit value of its declared type (a 32-bit `int` is
+/// sign-extended, a `uint32` zero-extended: a 32-bit value's register may hold anything above bit
+/// 31, and a builtin that adds an `int` offset to an address uses all 64 bits), unit arguments are
+/// dropped, and the builtin's raw 64-bit result is
+/// brought into the representation of the declared result type (a 32-bit `int` result is
+/// sign-extended from its low 32 bits, a `byte` one masked, ...). A unit result is discarded.
+and private lowerIntrinsicCall env (e: FSharpExpr) (builtin: string) (args: FSharpExpr list) : Lowering<HL.Expr> =
+    lowering {
+        let domain = BuiltinMetadata.semanticDomain builtin
+        if domain = SemanticDomains.UnknownSemantics then
+            failwithf "typed-lower: intrinsic '%s' at %s(%d,%d): no installed language pack provides this builtin"
+                builtin e.Range.FileName e.Range.StartLine e.Range.StartColumn
+        let! values =
+            args
+            |> List.filter (fun a -> not (isUnitExpr a))
+            |> Lowering.mapList (valueOf env)
+        let call = HL.semanticBuiltin domain builtin (values |> List.map (fun v -> coerceIntExpr W64 v.Expr v.Shape))
+        if isUnitType e.Type then
+            return HL.Seq(call, unitLit)
+        else
+            match shapeOfIn env e.Type with
+            | IntValue _ as shape -> return convertIntegerRawToShape shape call
+            | CharValue -> return convertIntegerRawToShape (IntValue(W16, Unsigned)) call
+            | _ -> return call
+    }
 
 and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: FSharpExpr list) : Lowering<HL.Expr> =
     let int64Of a = valueOf env a |> Lowering.map (fun v -> coerceIntExpr W64 v.Expr v.Shape)
@@ -5404,7 +6460,9 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
     }
 
 and private lowerNewRecord env (e: FSharpExpr) (ty: FSharpType) (args: FSharpExpr list) = lowering {
-    if isSharedJsObjectRecord ty then
+    if RawOverlay.isOverlayType ty then
+        return unsupported "a raw overlay record is not constructed: it is a view of memory obtained from an address (the struct_at intrinsic)" e
+    elif isSharedJsObjectRecord ty then
         let fields = ty.TypeDefinition.FSharpFields |> Seq.filter (fun f -> not f.IsStatic) |> List.ofSeq
         if fields.Length <> args.Length then
             return unsupported (sprintf "shared record has %d fields but %d args" fields.Length args.Length) e
@@ -5519,6 +6577,11 @@ and private lowerNewFSharpException env (e: FSharpExpr) (ty: FSharpType) (args: 
 and private lowerFieldGet env (e: FSharpExpr) (objOpt: FSharpExpr option) (ty: FSharpType) (field: FSharpField) = lowering {
     match objOpt with
     | None -> return unsupported (sprintf "static field get '%s'" field.Name) e
+    | Some target when RawOverlay.isOverlayType ty ->
+        let shape = shapeOfFSharpType (instantiatedFieldType ty field.FieldType)
+        let layout = RawOverlay.layoutOf (ty.StripAbbreviations().TypeDefinition)
+        let! address = lower env target
+        return RawOverlay.load shape address layout[field.Name]
     | Some target when isSharedJsObjectRecord ty ->
         let shape = shapeOfFSharpType (instantiatedFieldType ty field.FieldType)
         let! target = lower env target
@@ -5545,6 +6608,12 @@ and private lowerFieldGet env (e: FSharpExpr) (objOpt: FSharpExpr option) (ty: F
 and private lowerFieldSet env (e: FSharpExpr) (objOpt: FSharpExpr option) (ty: FSharpType) (field: FSharpField) (value: FSharpExpr) = lowering {
     match objOpt with
     | None -> return unsupported (sprintf "static field set '%s'" field.Name) e
+    | Some target when RawOverlay.isOverlayType ty ->
+        let shape = shapeOfFSharpType (instantiatedFieldType ty field.FieldType)
+        let layout = RawOverlay.layoutOf (ty.StripAbbreviations().TypeDefinition)
+        let! address = lower env target
+        let! value = lower env value
+        return HL.Seq(RawOverlay.store shape address layout[field.Name] value, unitLit)
     | Some target when isSharedJsObjectRecord ty ->
         let shape = shapeOfFSharpType (instantiatedFieldType ty field.FieldType)
         let! target = lower env target
@@ -5804,24 +6873,49 @@ and private bindSourceValue (env: Env) (v: FSharpMemberOrFunctionOrValue) : Iden
 and private shapeOf (env: Env) (e: FSharpExpr) =
     if isSeqOfNonListCollection env e then shapeOfIn env e.Type else
     let inner = stripWrappers e
-    // FCS can label the synthetic inner nodes of `slot a b` with the type of
-    // the NEXT ARGUMENT: both `Call(slot, [])` and `Application(slot, [a])`
-    // may say "float * float" rather than a function. Lowering reads a module
-    // slot, so start with its declared type, dropping one arrow per supplied
-    // argument. Keep the Application stages separate: a unary closure can run
+    // FCS can label the synthetic inner nodes of `f x a b` with the type of
+    // the NEXT ARGUMENT, not the function returned by `f x`. Recover the
+    // declared result of the Call, dropping one arrow for each argument of
+    // the subsequent Applications. Keep stages separate: a unary closure can run
     // effects before producing the next one. Logical arrows are not arities.
-    let rec moduleFunctionType applied expr =
+    let remainingFunction applied (source: FSharpType) =
+        let mutable ty = (instantiate env source).StripAbbreviations()
+        let mutable remaining = applied
+        while remaining > 0 && ty.IsFunctionType do
+            ty <- ty.GenericArguments[1].StripAbbreviations()
+            remaining <- remaining - 1
+        if ty.IsFunctionType then ValueSome ty else ValueNone
+    let rec storedFunctionType applied expr =
         match expr with
-        | Application(fn, _, args) -> moduleFunctionType (applied + args.Length) (stripWrappers fn)
+        | Application(fn, _, args) -> storedFunctionType (applied + args.Length) (stripWrappers fn)
         | Call(None, v, _, _, []) when env.TopValues.ContainsKey(topKey v) ->
-            let mutable ty = (instantiate env v.FullType).StripAbbreviations()
-            let mutable remaining = applied
-            while remaining > 0 && ty.IsFunctionType do
-                ty <- ty.GenericArguments[1].StripAbbreviations()
-                remaining <- remaining - 1
-            if ty.IsFunctionType then ValueSome ty else ValueNone
+            remainingFunction applied v.FullType
+        | Call(receiver, getter, _, _, _) when isPropertyGetter getter ->
+            let declared = getter.ReturnParameter.Type
+            let result =
+                match receiver with
+                | Some obj -> instantiatedFieldType (instantiate env obj.Type) declared
+                | None -> declared
+            remainingFunction applied result
+        // The same synthetic types occur for callbacks.[i] a b. GetArray's
+        // element type survives even when the inner Call reports the type of a.
+        | Call(None, v, _, [elem], [_; _]) when
+            v.DeclaringEntity |> Option.bind (fun ent -> SymbolKeys.tryFind ent.FullName v.CompiledName)
+            = Some SymbolKeys.GetArray ->
+            remainingFunction applied elem
+        | Call(_, m, ownerArgs, methodArgs, _) when env.TopFunctions.ContainsKey(topKey m) ->
+            // The Call already consumed the declared parameter groups. Its
+            // result can itself be a multi-argument closure, e.g. a partial
+            // application selected by a match in the function body.
+            let declared = m.ReturnParameter.Type
+            let result =
+                if m.GenericParameters.Count = 0 then declared
+                else
+                    let args = (ownerArgs @ methodArgs) |> List.map (instantiate env)
+                    declared.Instantiate(List.zip (List.ofSeq m.GenericParameters) args)
+            remainingFunction applied result
         | _ -> ValueNone
-    match moduleFunctionType 0 inner with
+    match storedFunctionType 0 inner with
     | ValueSome ty -> shapeOfFSharpType ty
     | ValueNone -> shapeOfIn env inner.Type
 
@@ -5996,7 +7090,7 @@ and private specializationIdentKnown env (e: FSharpExpr) (mfv: FSharpMemberOrFun
     | _ ->
         let suffix =
             if key = "" then ""
-            else sprintf "__%08X" (uint32 (key.GetHashCode()))
+            else sprintf "__%08X" (uint32 (SymbolName.fnv1a64 key))
         // FullName does not identify a binding: a property's getter and setter share it, and so
         // do the overloads of a method. Two specializations with one identifier are ONE function
         // to HighLang (the later definition wins, silently), so the name is made unique here.
@@ -6249,6 +7343,29 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
         match byrefResult with
         | Some lowered -> return lowered.Expr
         | None ->
+          match tryIntrinsicBuiltin mfv with
+          | Some "heap_entry_slots" ->
+                match args |> List.map stripWrappers with
+                | [ Value p ] when hiddenOfParam.ContainsKey p -> return HL.Var hiddenOfParam[p]
+                | _ ->
+                    return failwithf "typed-lower: %s(%d): heap_entry_slots takes a heap-entry parameter of the enclosing function"
+                        e.Range.FileName e.Range.StartLine
+          // `str_char_unchecked s i`: the UTF-16 code unit at i, WITHOUT the bounds check (and
+          // so without its IndexOutOfRangeException path, which allocates): i < s.Length is
+          // the caller's duty. Lowered here, so every back end has it and [<NoAlloc>] accepts it.
+          | Some "str_char_unchecked" ->
+                match args with
+                | [ str; index ] ->
+                    let! s = valueOf env str
+                    let! i = valueOf env index
+                    let code = lowerStringCharCodeAtValue s.Expr (coerceIntExpr W64 i.Expr i.Shape)
+                    let resultShape = shapeOfIn env e.Type
+                    return convertScalar CharValue (fun () -> resultShape) code
+                | _ ->
+                    return failwithf "typed-lower: %s(%d): str_char_unchecked takes (string, int)"
+                        e.Range.FileName e.Range.StartLine
+          | Some builtin -> return! lowerIntrinsicCall env e builtin (Option.toList objOpt @ args)
+          | None ->
             match tryUnicodeUcdBuiltin mfv with
             | Some builtin ->
                 let! codePoints =
@@ -6265,6 +7382,8 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
                             HL.Op(ICmp(W64, Lt), [ HL.Var resultId; intLit 0L ]),
                             lowerOptionNone (),
                             lowerOptionSome elemShape (HL.Var resultId)))
+                | (IntValue _ | EnumValue _), [ cp ] when builtin = "fsharp_ucd_general_category" ->
+                    return generalCategoryExpr cp
                 | (IntValue _ | EnumValue _ | ArrayValue(IntValue(W32, Signed))), [ _ ] ->
                     return call builtin codePoints
                 | shape, _ ->
@@ -6290,6 +7409,16 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
                             let id = specializationIdent env e mfv typeArgs
                             let ps, _ = env.TopFunctions[topKey mfv]
                             let! callArgs = corpusCallArgs env e mfv (List.concat ps) (Option.toList objOpt @ args)
+                            let callArgs =
+                                if mfv.IsConstructor then
+                                    match env.This with
+                                    | Some thisId -> HL.Var thisId :: callArgs
+                                    | None -> failwithf "typed-lower: constructor chain call to '%s' outside a constructor body" mfv.FullName
+                                else callArgs
+                            let callArgs =
+                                match heapEntryHidden.TryGetValue(topKey mfv) with
+                                | true, idx -> callArgs @ (idx |> List.map (hiddenSlotArg mfv (List.concat ps) (Option.toList objOpt @ args)))
+                                | _ -> callArgs
                             return HL.PlainClosureCall(HL.Var id, callArgs)
                         | _ ->
                             let entity =
@@ -6334,10 +7463,11 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
                                         return intBinaryForShape value.Shape intBinaryOps[name] value.Expr (coerceIntExpr W64 count.Expr count.Shape)
                                     | _ -> return unsupported (sprintf "shift of a value of shape %A" value.Shape) e
                                 | _ -> return unsupported "shift expects two arguments" e
-                            elif isCoreOperators && intBinaryOps.ContainsKey name && allSameWidthInts then
+                            elif isCoreOperators && intBinaryOps.ContainsKey name && (allSameWidthInts || (allIntish && argShape = CharValue)) then
                                 let! operands = Lowering.mapList (lower env) args
+                                let widthShape = if argShape = CharValue then IntValue(W16, Unsigned) else argShape
                                 match operands with
-                                | [ left; right ] -> return intBinaryForShape argShape intBinaryOps[name] left right
+                                | [ left; right ] -> return intBinaryForShape widthShape intBinaryOps[name] left right
                                 | _ -> return unsupported (sprintf "operator '%s' expects two arguments" name) e
                             elif isCoreOperators && name = "op_LogicalNot" then
                                 let! operands = Lowering.mapList (valueOf env) args
@@ -6391,6 +7521,38 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
                                     return conformToResultShape (shapeOfIn env e.Type) lowered
                                 | None ->
                                     match objOpt with
+                                    | Some receiverExpr when entity = "System.Collections.Generic.EqualityComparer`1" && name = "Equals" ->
+                                        match stripDebugPoints receiverExpr, args with
+                                        | Call(None, getter, _, _, []), [ a; b ] when getter.CompiledName = "get_Default"
+                                            && (getter.DeclaringEntity |> Option.exists (fun ent -> entityName ent = entity)) ->
+                                            let shape = shapeOf env a
+                                            let left, right = freshOfShape "left" shape, freshOfShape "right" shape
+                                            let! x = lower env a
+                                            let! y = lower env b
+                                            let eq =
+                                                match shape with
+                                                | ArrayValue _ -> rawSame (HL.Var left) (HL.Var right)
+                                                | _ -> tableKeyEq shape (HL.Var left) (HL.Var right)
+                                            return HL.Let([ left ], x, HL.Let([ right ], y, eq))
+                                        | _ -> return unsupported "non-default equality comparer" e
+                                    | Some receiverExpr when mfv.DeclaringEntity |> Option.exists (fun ent -> ent.IsInterface && ent.IsFSharp) ->
+                                        let ty = instantiate env receiverExpr.Type
+                                        let key = typeKey ty
+                                        let realArgs = args |> List.filter (isUnitExpr >> not)
+                                        let slot =
+                                            match env.InterfaceCalls.TryGetValue((topKey mfv, key)) with
+                                            | true, slot -> slot
+                                            | _ ->
+                                                let slot =
+                                                    { Method = mfv; Interface = key
+                                                      ParamTypes = realArgs |> List.map (fun a -> typeKey (instantiate env a.Type))
+                                                      Args = (receiverExpr :: realArgs) |> List.map (fun a -> freshOfShape "arg" (shapeOf env a))
+                                                      Name = freshOfShape ("dispatch_" + name) (shapeOf env e)
+                                                      Targets = ResizeArray(); Visited = 0 }
+                                                env.InterfaceCalls.Add((topKey mfv, key), slot)
+                                                slot
+                                        let! values = Lowering.mapList (lower env) (receiverExpr :: realArgs)
+                                        return HL.PlainClosureCall(HL.Var slot.Name, values)
                                     | Some receiverExpr when name = "get_Value" && (match shapeOf env receiverExpr with LazyValue _ -> true | _ -> false) ->
                                         let! receiver = valueOf env receiverExpr
                                         return (lowerLazyForce receiver).Expr
@@ -6439,7 +7601,7 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
                                         match numeric with
                                         | Some lowered -> return lowered.Expr
                                         | None ->
-                                            let! staticResult = tryLowerTypedStaticMethod env entity name args
+                                            let! staticResult = tryLowerTypedStaticMethod env entity name (shapeOfIn env e.Type) args
                                             match staticResult with
                                             | Some lowered -> return lowered.Expr
                                             | None -> return unsupported (sprintf "static call to '%s.%s' (no symbol-table entry)" entity name) e
@@ -6541,11 +7703,8 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
             if isObj && isRawScalarShape resultShape then
                 { Expr = cellGetWith false [ resultShape ] 0 v.Expr; Shape = resultShape }
             else { v with Shape = resultShape })
-    // `Unchecked.defaultof<'T>`: the zero of the RESULT type's shape. Same table as the legacy
-    // fsharpDefaultValueForShape: 0 for scalars, raw/boxed 0.0 for floats, and the tagged JS null
-    // (dwJsNullLit, NOT 0) for references - because `isNull` below compares against exactly that.
     | SymbolKeys.OpDefaultOf, [] ->
-        pure { Expr = zeroValueForShape resultShape; Shape = resultShape }
+        pure { Expr = zeroValueForType (instantiate env e.Type) resultShape; Shape = resultShape }
     // `isNull x`: compare against the tagged JS null, exactly as the legacy FSharpCoreIsNull does.
     | SymbolKeys.OpIsNull, [ x ] ->
         one x (fun v -> { Expr = HL.Op(ICmp(W64, Eq), [ v.Expr; dwJsNullLit ]); Shape = int32Shape })
@@ -7318,9 +8477,24 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.ListSingleton, [ item ] ->
         one item (fun v -> { Expr = listConsWithHeadShape v.Expr listNilValue v.Shape; Shape = ListValue v.Shape })
     | SymbolKeys.ArrayZeroCreate, [ length ] ->
-        one length (fun n ->
-            let elem = arrayElementShape resultShape
-            lowerArrayCreateValue elem n { Expr = intLit 0L; Shape = elem })
+        lowering {
+            let! n = valueOf env length
+            let elemShape = arrayElementShape resultShape
+            let elemTy = (instantiate env e.Type).StripAbbreviations().GenericArguments[0]
+            match tryStructRecordDefault elemTy elemShape with
+            | None ->
+                return lowerArrayCreateValue elemShape n { Expr = intLit 0L; Shape = elemShape }
+            | Some(value, true) ->
+                // A field update to one element must not change any other element's default.
+                return! lowerArrayInitValue (fun _ _ -> pure { Expr = value; Shape = elemShape }) elemShape n
+            | Some(value, false) ->
+                // Immutable defaults can share one record. Don't allocate it for an empty array.
+                let lenId = freshIdent "array_zero_create_len"
+                let len = HL.Var lenId
+                let fill = HL.IfRawBool(HL.Op(ICmp(W32, Gt), [ len; intLit 0L ]), value, dwJsNullLit)
+                let result = lowerArrayCreateValue elemShape { n with Expr = len } { Expr = fill; Shape = elemShape }
+                return { result with Expr = HL.Let([ lenId ], n.Expr, result.Expr) }
+        }
     | SymbolKeys.ArraySub, [ source; start; count ] ->
         lowering {
             let! src = valueOf env source
@@ -8441,7 +9615,56 @@ and private tryLowerByrefOutParamCall env (objOpt: FSharpExpr option) (name: str
 
 /// Static BCL methods that reuse existing shared emitters. `String.Join(sep, values)` is exactly
 /// `String.concat`, so it routes to the same emitter.
-and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args: FSharpExpr list) : Lowering<LoweredExpr option> =
+and private tryLowerTypedStaticMethod env (entity: string) (name: string) (resultShape: ValueShape) (args: FSharpExpr list) : Lowering<LoweredExpr option> =
+    let lowerSpanIndexOf (span: LoweredExpr) (needle: LoweredExpr) : HL.Expr =
+        let elemShape = arrayElementShape span.Shape
+        let spanId = freshIdent "span_idx_src"
+        let arrId = freshIdent "span_idx_arr"
+        let offId = freshIdent "span_idx_off"
+        let lenId = freshIdent "span_idx_len"
+        let needleId = freshIdent "span_idx_needle"
+        let iId = freshIdent "span_idx_i"
+        let foundId = freshIdent "span_idx_found"
+        let s, a, off, n, nv, i, found =
+            HL.Var spanId, HL.Var arrId, HL.Var offId, HL.Var lenId, HL.Var needleId, HL.Var iId, HL.Var foundId
+        let elemExpr = arrayGetForShape (ArrayValue elemShape) a (HL.Op(IAdd W64, [ off; i ]))
+        let isMatch =
+            if isFSharpByteArrayElementShape elemShape then
+                HL.Op(ICmp(W64, Eq), [ HL.Op(IAnd W64, [ elemExpr; intLit 0xFFL ]); HL.Op(IAnd W64, [ nv; intLit 0xFFL ]) ])
+            else
+                eqExpr { Expr = elemExpr; Shape = elemShape } { needle with Expr = nv }
+        HL.Let(
+            [ spanId ],
+            span.Expr,
+            HL.Let(
+                [ lenId ],
+                spanTripleLength s,
+                HL.Let(
+                    [ foundId ],
+                    intLit -1L,
+                    HL.IfRawBool(
+                        HL.Op(ICmp(W64, Eq), [ n; intLit 0L ]),
+                        found,
+                        HL.Let(
+                            [ arrId ],
+                            spanTripleArray elemShape s,
+                            HL.Let(
+                                [ offId ],
+                                spanTripleOffset s,
+                                HL.Let(
+                                    [ needleId ],
+                                    (if isFSharpByteArrayElementShape elemShape then byteArrayElementExpr needle else needle.Expr),
+                                    HL.Let(
+                                        [ iId ],
+                                        intLit 0L,
+                                        HL.Seq(
+                                            HL.rawBoolWhileLoop
+                                                (HL.Op(IAnd W64, [ HL.Op(ICmp(W64, Lt), [ i; n ]); HL.Op(ICmp(W64, Lt), [ found; intLit 0L ]) ]))
+                                                (HL.IfRawBool(
+                                                    isMatch,
+                                                    HL.Set(foundId, i),
+                                                    HL.Set(iId, HL.Op(IAdd W64, [ i; intLit 1L ])))),
+                                            found)))))))))
     // NOTE: System.Text.RegularExpressions.Regex.* is deliberately NOT routed here. It would lower
     // to JAVASCRIPT-domain builtins (regex_compile, regex_match_all), which the layout-entry
     // semantic validator rejects (DisallowedSemanticDomain/javascript). Anything
@@ -8449,6 +9672,53 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args:
     // this harness at all; it fails loudly instead of miscompiling.
     let evaluate loweredArgs =
         match entity, name, loweredArgs with
+        | ("System.Span`1" | "System.ReadOnlySpan`1" | "System.Memory`1" | "System.ReadOnlyMemory`1"), "get_Empty", [] ->
+            Some { Expr = spanEmptyValue (); Shape = resultShape }
+        | ("System.Span`1" | "System.ReadOnlySpan`1" | "System.Memory`1" | "System.ReadOnlyMemory`1"), "op_Implicit", [ src ] ->
+            match src.Shape, resultShape with
+            | ArrayValue elemShape, dst when isSpanLikeShape dst ->
+                Some { Expr = lowerSpanFromArray elemShape src; Shape = dst }
+            | SpanValue _, ReadOnlySpanValue _ ->
+                Some { Expr = src.Expr; Shape = resultShape }
+            | MemoryValue _, ReadOnlyMemoryValue _ ->
+                Some { Expr = src.Expr; Shape = resultShape }
+            | StringValue, (ReadOnlySpanValue CharValue | ReadOnlyMemoryValue CharValue) ->
+                Some { Expr = lowerSpanFromStringRange src None None; Shape = resultShape }
+            | _ -> None
+        | "System.MemoryExtensions", "AsSpan", [ src ] ->
+            match src.Shape with
+            | ArrayValue elemShape -> Some { Expr = lowerSpanFromArray elemShape src; Shape = SpanValue elemShape }
+            | StringValue -> Some { Expr = lowerSpanFromStringRange src None None; Shape = ReadOnlySpanValue CharValue }
+            | _ -> None
+        | "System.MemoryExtensions", "AsSpan", [ src; startVal ] ->
+            match src.Shape with
+            | ArrayValue elemShape -> Some { Expr = lowerSpanFromArrayStart elemShape src startVal; Shape = SpanValue elemShape }
+            | StringValue -> Some { Expr = lowerSpanFromStringRange src (Some startVal) None; Shape = ReadOnlySpanValue CharValue }
+            | _ -> None
+        | "System.MemoryExtensions", "AsSpan", [ src; startVal; lenVal ] ->
+            match src.Shape with
+            | ArrayValue elemShape -> Some { Expr = lowerSpanFromArrayRange elemShape src startVal lenVal; Shape = SpanValue elemShape }
+            | StringValue -> Some { Expr = lowerSpanFromStringRange src (Some startVal) (Some lenVal); Shape = ReadOnlySpanValue CharValue }
+            | _ -> None
+        | "System.MemoryExtensions", "AsMemory", [ src ] ->
+            match src.Shape with
+            | ArrayValue elemShape -> Some { Expr = lowerSpanFromArray elemShape src; Shape = MemoryValue elemShape }
+            | StringValue -> Some { Expr = lowerSpanFromStringRange src None None; Shape = ReadOnlyMemoryValue CharValue }
+            | _ -> None
+        | "System.MemoryExtensions", "AsMemory", [ src; startVal ] ->
+            match src.Shape with
+            | ArrayValue elemShape -> Some { Expr = lowerSpanFromArrayStart elemShape src startVal; Shape = MemoryValue elemShape }
+            | StringValue -> Some { Expr = lowerSpanFromStringRange src (Some startVal) None; Shape = ReadOnlyMemoryValue CharValue }
+            | _ -> None
+        | "System.MemoryExtensions", "AsMemory", [ src; startVal; lenVal ] ->
+            match src.Shape with
+            | ArrayValue elemShape -> Some { Expr = lowerSpanFromArrayRange elemShape src startVal lenVal; Shape = MemoryValue elemShape }
+            | StringValue -> Some { Expr = lowerSpanFromStringRange src (Some startVal) (Some lenVal); Shape = ReadOnlyMemoryValue CharValue }
+            | _ -> None
+        | "System.MemoryExtensions", "IndexOf", [ span; needle ] when (match span.Shape with SpanValue _ | ReadOnlySpanValue _ -> true | _ -> false) ->
+            Some { Expr = lowerSpanIndexOf span needle; Shape = int32Shape }
+        | "System.Buffers.ArrayPool`1", "get_Shared", [] ->
+            Some { Expr = dwJsNullLit; Shape = resultShape }
         | "System.BitConverter", "DoubleToInt64Bits", [ value ] ->
             Some { Expr = rawFloat64BitsExprForShape value.Shape value.Expr; Shape = IntValue(W64, Signed) }
         | "System.BitConverter", "Int64BitsToDouble", [ value ] ->
@@ -8539,7 +9809,52 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args:
         | "System.String", "IsNullOrWhiteSpace", [ s ] ->
             Some { Expr = lowerStringIsNullOrWhiteSpaceValue { s with Shape = StringValue }; Shape = int32Shape }
         | _ -> None
-    Lowering.map evaluate (Lowering.mapList (valueOf env) (args |> List.filter (isUnitExpr >> not)))
+    match entity, name, args with
+    | "System.Collections.Generic.CollectionExtensions", "AddRange", [ targetExpr; sourceExpr ] ->
+        let unwrappedSource =
+            match stripWrappers sourceExpr with
+            | Call(None, op, _, _, [ inner ])
+                when op.CompiledName = "op_Implicit"
+                     && (match op.DeclaringEntity with
+                         | Some ent -> (try ent.FullName with _ -> "") = "System.ReadOnlySpan`1"
+                         | None -> false) ->
+                inner
+            | _ -> sourceExpr
+        lowering {
+            let! target = valueOf env targetExpr
+            let! source = immediateSequenceValue env unwrappedSource
+            return
+                match target.Shape with
+                | ResizeArrayValue elemShape -> tryLowerResizeArrayAddRangeValue elemShape target source
+                | _ -> None
+        }
+    | "Microsoft.FSharp.Core.CompilerServices.RuntimeHelpers", "EnumerateWhile", [ guardExpr; bodySeqExpr ] ->
+        lowering {
+            let! guardVal = applierOf env guardExpr int32Shape [ { Expr = unitLit; Shape = int32Shape } ]
+            let! chunkVal = immediateSequenceValue env bodySeqExpr
+            let elemShape =
+                match shapeOf env bodySeqExpr with
+                | ListValue s | ArrayValue s | ResizeArrayValue s -> s
+                | _ ->
+                    match chunkVal.Shape with
+                    | ListValue s | ArrayValue s | ResizeArrayValue s -> s
+                    | _ -> UnknownValue
+            let accId = freshIdent "enum_while_acc"
+            let accExpr = { Expr = HL.Var accId; Shape = ResizeArrayValue elemShape }
+            match tryLowerResizeArrayAddRangeValue elemShape accExpr chunkVal with
+            | Some appendChunk ->
+                let loopExpr =
+                    HL.Let(
+                        [ accId ],
+                        fsharpResizeArrayNew (),
+                        HL.Seq(
+                            fsharpBoolWhile guardVal.Expr appendChunk.Expr,
+                            lowerArrayToListValue accExpr))
+                return Some { Expr = loopExpr; Shape = ListValue elemShape }
+            | None -> return None
+        }
+    | _ ->
+        Lowering.map evaluate (Lowering.mapList (valueOf env) (args |> List.filter (isUnitExpr >> not)))
 
 /// `parameterTypes`: the resolved method's parameter types (typeDefinitionName), which tell its
 /// overloads apart.
@@ -8584,6 +9899,144 @@ and private tryLowerTypedInstanceMethodDirect env (receiver: LoweredExpr) (name:
         | CharValue -> charOrString v
         | _ -> fsharpStringOfValue v
     match name, receiver.Shape, args with
+    // --- Span / ReadOnlySpan / Memory / ReadOnlyMemory ------------------------------------------
+    | ("get_Length" | "Length"), shape, [] when isSpanLikeShape shape ->
+        Some { Expr = spanTripleLength receiver.Expr; Shape = int32Shape }
+    | ("get_IsEmpty" | "IsEmpty"), shape, [] when isSpanLikeShape shape ->
+        Some { Expr = HL.Op(ICmp(W64, Eq), [ spanTripleLength receiver.Expr; intLit 0L ]); Shape = int32Shape }
+    | ("get_Span" | "Span"), MemoryValue elemShape, [] ->
+        Some { Expr = receiver.Expr; Shape = SpanValue elemShape }
+    | ("get_Span" | "Span"), ReadOnlyMemoryValue elemShape, [] ->
+        Some { Expr = receiver.Expr; Shape = ReadOnlySpanValue elemShape }
+    | ("get_Item" | "Item"), (SpanValue elemShape | ReadOnlySpanValue elemShape), [ index ] ->
+        Some { Expr = lowerSpanGet receiver index; Shape = elemShape }
+    | "set_Item", SpanValue _, [ index; value ] ->
+        Some { Expr = lowerSpanSet receiver index value; Shape = int32Shape }
+    | "Slice", shape, [ startVal ] when isSpanLikeShape shape ->
+        Some { Expr = lowerSpanSlice receiver startVal None; Shape = shape }
+    | "Slice", shape, [ startVal; lenVal ] when isSpanLikeShape shape ->
+        Some { Expr = lowerSpanSlice receiver startVal (Some lenVal); Shape = shape }
+    | "CopyTo", shape, [ dest ] when isSpanLikeShape shape && isSpanLikeShape dest.Shape ->
+        Some { Expr = lowerSpanCopyTo receiver dest; Shape = int32Shape }
+    | "ToArray", shape, [] when isSpanLikeShape shape ->
+        Some { Expr = lowerSpanToArray receiver; Shape = ArrayValue (arrayElementShape shape) }
+    // --- ArrayPool<T> ---------------------------------------------------------------------------
+    | "Rent", ClassValue("System.Buffers.ArrayPool`1", [ elemShape ]), [ minLen ] ->
+        let lenId = freshIdent "pool_rent_len"
+        let n = HL.Var lenId
+        Some {
+            Expr =
+                HL.Let(
+                    [ lenId ],
+                    coerceIntExpr W64 minLen.Expr minLen.Shape,
+                    HL.IfRawBool(
+                        HL.Op(ICmp(W64, Lt), [ n; intLit 0L ]),
+                        throwExn ArgumentOutOfRangeChain (stringLit "Specified argument was out of the range of valid values."),
+                        fsharpFixedArrayAlloc elemShape n))
+            Shape = ArrayValue elemShape }
+    | "Return", ClassValue("System.Buffers.ArrayPool`1", [ _ ]), [ arr ] ->
+        Some { Expr = HL.Seq(receiver.Expr, HL.Seq(arr.Expr, unitLit)); Shape = int32Shape }
+    | "Return", ClassValue("System.Buffers.ArrayPool`1", [ elemShape ]), [ arr; clearFlag ] ->
+        let arrId = freshIdent "pool_ret_arr"
+        let clearId = freshIdent "pool_ret_clear"
+        let a, c = HL.Var arrId, HL.Var clearId
+        Some {
+            Expr =
+                HL.Seq(
+                    receiver.Expr,
+                    HL.Let(
+                        [ arrId ],
+                        arr.Expr,
+                        HL.Let(
+                            [ clearId ],
+                            coerceIntExpr W64 clearFlag.Expr clearFlag.Shape,
+                            HL.Seq(
+                                HL.IfRawBool(
+                                    HL.Op(IAnd W64, [ rawNonZero c; HL.Op(ICmp(W64, Eq), [ isNullManagedRef a; intLit 0L ]) ]),
+                                    lowerArrayClear elemShape a (arrayLengthForShape (ArrayValue elemShape) a),
+                                    intLit 0L),
+                                unitLit))))
+            Shape = int32Shape }
+    // --- ArrayBufferWriter<T> -------------------------------------------------------------------
+    | _, ClassValue("System.Buffers.ArrayBufferWriter`1", [ elemShape ]), _ ->
+        let shapes = abwShapes elemShape
+        let arrShape = ArrayValue elemShape
+        match name, args with
+        | ("get_WrittenCount" | "WrittenCount"), [] ->
+            Some { Expr = cellGet shapes 1 receiver.Expr; Shape = int32Shape }
+        | ("get_Capacity" | "Capacity"), [] ->
+            Some { Expr = arrayLengthForShape arrShape (cellGet shapes 0 receiver.Expr); Shape = int32Shape }
+        | ("get_FreeCapacity" | "FreeCapacity"), [] ->
+            let wId = freshIdent "abw_free_w"
+            let w = HL.Var wId
+            Some {
+                Expr = HL.Let([ wId ], receiver.Expr, HL.Op(ISub W64, [ arrayLengthForShape arrShape (cellGet shapes 0 w); cellGet shapes 1 w ]))
+                Shape = int32Shape }
+        | ("get_WrittenSpan" | "WrittenSpan"), [] ->
+            let wId = freshIdent "abw_ws_w"
+            let w = HL.Var wId
+            Some {
+                Expr = HL.Let([ wId ], receiver.Expr, spanTripleNew (cellGet shapes 0 w) (intLit 0L) (cellGet shapes 1 w))
+                Shape = ReadOnlySpanValue elemShape }
+        | ("get_WrittenMemory" | "WrittenMemory"), [] ->
+            let wId = freshIdent "abw_wm_w"
+            let w = HL.Var wId
+            Some {
+                Expr = HL.Let([ wId ], receiver.Expr, spanTripleNew (cellGet shapes 0 w) (intLit 0L) (cellGet shapes 1 w))
+                Shape = ReadOnlyMemoryValue elemShape }
+        | "GetSpan", [] ->
+            Some { Expr = abwEnsureAndGetSpan elemShape receiver None; Shape = SpanValue elemShape }
+        | "GetSpan", [ sizeHint ] ->
+            Some { Expr = abwEnsureAndGetSpan elemShape receiver (Some sizeHint); Shape = SpanValue elemShape }
+        | "GetMemory", [] ->
+            Some { Expr = abwEnsureAndGetSpan elemShape receiver None; Shape = MemoryValue elemShape }
+        | "GetMemory", [ sizeHint ] ->
+            Some { Expr = abwEnsureAndGetSpan elemShape receiver (Some sizeHint); Shape = MemoryValue elemShape }
+        | "Advance", [ count ] ->
+            let wId = freshIdent "abw_adv_w"
+            let cId = freshIdent "abw_adv_c"
+            let curId = freshIdent "abw_adv_cur"
+            let capId = freshIdent "abw_adv_cap"
+            let w, c, cur, cap = HL.Var wId, HL.Var cId, HL.Var curId, HL.Var capId
+            let bad =
+                HL.Op(IOr W64, [
+                    HL.Op(ICmp(W64, Lt), [ c; intLit 0L ])
+                    HL.Op(ICmp(W64, Gt), [ c; HL.Op(ISub W64, [ cap; cur ]) ])
+                ])
+            Some {
+                Expr =
+                    HL.Let(
+                        [ wId ],
+                        receiver.Expr,
+                        HL.Let(
+                            [ cId ],
+                            coerceIntExpr W64 count.Expr count.Shape,
+                            HL.Let(
+                                [ curId ],
+                                cellGet shapes 1 w,
+                                HL.Let(
+                                    [ capId ],
+                                    arrayLengthForShape arrShape (cellGet shapes 0 w),
+                                    HL.IfRawBool(
+                                        bad,
+                                        throwExn InvalidOperationExceptionChain (stringLit "Cannot advance past the end of the buffer."),
+                                        HL.Seq(cellSet shapes 1 w (HL.Op(IAdd W64, [ cur; c ])), unitLit))))))
+                Shape = int32Shape }
+        | "Clear", [] ->
+            let wId = freshIdent "abw_clr_w"
+            let w = HL.Var wId
+            Some {
+                Expr =
+                    HL.Let(
+                        [ wId ],
+                        receiver.Expr,
+                        HL.Seq(
+                            lowerArrayClear elemShape (cellGet shapes 0 w) (cellGet shapes 1 w),
+                            HL.Seq(cellSet shapes 1 w (intLit 0L), unitLit)))
+                Shape = int32Shape }
+        | "ResetWrittenCount", [] ->
+            Some { Expr = HL.Seq(cellSet shapes 1 receiver.Expr (intLit 0L), unitLit); Shape = int32Shape }
+        | _ -> None
     // --- embedded resources ---------------------------------------------------------------------
     // The one resource this runtime carries is the Unicode character database; its stream is a
     // one-slot cell holding the read position. Any other name is "not found", i.e. null.
@@ -8719,6 +10172,8 @@ and private tryLowerTypedInstanceMethodDirect env (receiver: LoweredExpr) (name:
         Some(lowerResizeArrayInsertValue elemShape receiver index value)
     | "AddRange", (ResizeArrayValue elemShape), [ source ] ->
         tryLowerResizeArrayAddRangeValue elemShape receiver source
+    | "GetRange", (ResizeArrayValue elemShape), [ index; count ] ->
+        Some(lowerResizeArrayGetRangeValue elemShape receiver index count)
     | "ToArray", MemoryStreamValue, [] ->
         let bytes = IntValue(W8, Unsigned)
         Some { Expr = lowerArrayCopyValue { receiver with Shape = ResizeArrayValue bytes }; Shape = ArrayValue bytes }
@@ -8919,9 +10374,9 @@ and private tryLowerTypedInstanceMethodDirect env (receiver: LoweredExpr) (name:
         Some { Expr = call "fsharp_string_substring" [ receiver.Expr; dwTaggedInt start.Expr; dwTaggedInt endIndex ]; Shape = StringValue }
     | "ToCharArray", StringValue, [] -> Some { Expr = lowerStringToArrayValue receiver; Shape = ArrayValue CharValue }
     | ("ToLower" | "ToLowerInvariant"), StringValue, [] ->
-        Some { Expr = StringOps.caseConversion StringOps.FSharpStringToLower receiver.Expr; Shape = StringValue }
+        Some { Expr = invariantStringCase StringOps.FSharpStringToLower receiver.Expr; Shape = StringValue }
     | ("ToUpper" | "ToUpperInvariant"), StringValue, [] ->
-        Some { Expr = StringOps.caseConversion StringOps.FSharpStringToUpper receiver.Expr; Shape = StringValue }
+        Some { Expr = invariantStringCase StringOps.FSharpStringToUpper receiver.Expr; Shape = StringValue }
     | "Trim", StringValue, [] -> Some { Expr = call "fsharp_string_trim" [ receiver.Expr ]; Shape = StringValue }
     | "TrimStart", StringValue, [] -> Some { Expr = call "fsharp_string_trim_start" [ receiver.Expr ]; Shape = StringValue }
     | "TrimEnd", StringValue, [] -> Some { Expr = call "fsharp_string_trim_end" [ receiver.Expr ]; Shape = StringValue }
@@ -8931,6 +10386,24 @@ and private tryLowerTypedInstanceMethodDirect env (receiver: LoweredExpr) (name:
         Some { Expr = call "fsharp_string_ends_with" [ receiver.Expr; charOrString suffix ]; Shape = int32Shape }
     | "Contains", StringValue, [ needle ] ->
         Some { Expr = jsBoolToRaw (call "fsharp_string_contains" [ receiver.Expr; charOrString needle ]); Shape = int32Shape }
+    | "Replace", StringValue, [ search; replacement ] when search.Shape = StringValue ->
+        // Evaluate both arguments before reporting an invalid oldValue. A null
+        // newValue means removal, not a string the runtime can open.
+        let sId, aId, bId = freshIdent "replace_s", freshIdent "replace_old", freshIdent "replace_new"
+        let a, b = HL.Var aId, HL.Var bId
+        let nullArg = "|System.ArgumentNullException|System.ArgumentException|System.SystemException|System.Exception|"
+        let replace =
+            call "fsharp_string_replace" [ HL.Var sId; a; HL.IfRawBool(rawEq b dwJsNullLit, stringLit "", b) ]
+        let body =
+            HL.IfRawBool(
+                rawEq a dwJsNullLit,
+                throwExn nullArg (stringLit "Value cannot be null. (Parameter 'oldValue')"),
+                HL.IfRawBool(
+                    rawEq (fsharpStringLengthValue a) (intLit 0L),
+                    throwExn ArgumentChain (stringLit "The value cannot be an empty string. (Parameter 'oldValue')"),
+                    replace))
+        Some { Expr = HL.Let([ sId ], receiver.Expr, HL.Let([ aId ], search.Expr, HL.Let([ bId ], replacement.Expr, body)))
+               Shape = StringValue }
     | "Replace", StringValue, [ search; replacement ] ->
         Some { Expr = call "fsharp_string_replace" [ receiver.Expr; charOrString search; charOrString replacement ]; Shape = StringValue }
     | "IndexOf", StringValue, [ needle ] ->
@@ -9122,17 +10595,25 @@ and private tryLowerTypedNumericTryParse env (e: FSharpExpr) (name: string) (arg
 // ---------------------------------------------------------------------------
 
 /// Every top-level binding referenced (as a value or as a call target) anywhere under `expr`.
-let private referencedTops (tops: HashSet<TopKey>) (expr: FSharpExpr) =
+let private referencedTops (implementations: Dictionary<string * string, ResizeArray<TopKey>>) (tops: HashSet<TopKey>) (expr: FSharpExpr) =
     let found = HashSet<TopKey>()
     let note (mfv: FSharpMemberOrFunctionOrValue) =
         let key = topKey mfv
         if tops.Contains key then found.Add key |> ignore
+        elif implementations.Count <> 0 && mfv.IsDispatchSlot then
+            match mfv.DeclaringEntity with
+            | Some ent when ent.IsInterface ->
+                match implementations.TryGetValue((entityName ent, mfv.CompiledName)) with
+                | true, keys -> found.UnionWith keys
+                | _ -> ()
+            | _ -> ()
     let noteExpr (e: FSharpExpr) =
         match e with
         | Value v -> note v
         // A write keeps the value too: a `do` (or a function) may be all that assigns it, and the
         // assignment needs its slot even where nothing reachable reads it.
         | ValueSet(v, _) -> note v
+        | NewObject(ctor, _, _) -> note ctor
         | Call(_, mfv, _, _, _) -> note mfv
         | CallWithWitnesses(_, mfv, _, _, _, _) -> note mfv
         | _ -> ()
@@ -9165,18 +10646,25 @@ let private initialiserIsPure (e: FSharpExpr) : bool =
 
 let private newEntryEnv () : Env =
     { Vars = Dictionary<_, _>(symbolIdentity)
+      Snapshots = []
+      LocalGenerics = []
       TopValues = Dictionary<_, _>(HashIdentity.Structural)
       // The module record: a heap record (built here or kept in the world).
       Globals = freshIdent "module_values" |> Ident.withKind ValueKind.Value
       TopFunctions = Dictionary<_, _>(HashIdentity.Structural)
       Specializations = Dictionary<_, _>(HashIdentity.Structural)
       Pending = Queue<_>()
+      ClassTags = Dictionary()
+      TaggedClasses = ResizeArray()
+      InterfaceCalls = Dictionary(HashIdentity.Structural)
       TypeInst = []
       Lambdas = Dictionary<_, _>(symbolIdentity)
       LambdaUsedAsValue = HashSet<_>(symbolIdentity)
+      SpanItemRefs = Dictionary<_, _>(symbolIdentity)
       Arities = Dictionary<_, _>(symbolIdentity)
       Targets = []
       This = None
+      ThisCell = None
       Handlers = []
       SpecNames = HashSet<string>()
       CaptureShapes = Dictionary<_, _>()
@@ -9196,11 +10684,65 @@ let checkComposedApplier (depth: int) first second =
     if value.Shape <> int32Shape then failwith "composed applier changed its result type"
     value.Expr
 
+/// Close over just the instantiated classes and called slots. A class that implements
+/// the interface but is never constructed must not bring in unreachable method bodies.
+let private expandInterfaceCalls (env: Env) (methods: Dictionary<string, ResizeArray<FSharpMemberOrFunctionOrValue>>) =
+    for slot in env.InterfaceCalls.Values do
+        while slot.Visited < env.TaggedClasses.Count do
+            let ty = env.TaggedClasses[slot.Visited]
+            slot.Visited <- slot.Visited + 1
+            let implements (m: FSharpMemberOrFunctionOrValue) =
+                m.IsOverrideOrExplicitInterfaceImplementation
+                && (m.ImplementedAbstractSignatures |> Seq.exists (fun s ->
+                    s.Name = slot.Method.CompiledName
+                    && typeKey (instantiatedFieldType ty s.DeclaringType) = slot.Interface))
+            // Take symbols from implementation declarations, not the entity's
+            // signature: only the former include the enclosing generic parameters.
+            let candidates =
+                match methods.TryGetValue(entityName ty.TypeDefinition) with
+                | true, ms -> Seq.filter implements ms
+                | _ -> Seq.empty
+            let before = slot.Targets.Count
+            for m in candidates do
+                let ps, body = env.TopFunctions[topKey m]
+                let flat = List.concat ps
+                let typeArgs = List.ofSeq ty.GenericArguments
+                let inst = List.zip (List.ofSeq m.GenericParameters) typeArgs
+                let parameters =
+                    flat.Tail |> List.filter (fun p -> not (isUnitType p.FullType))
+                    |> List.map (fun p -> typeKey (p.FullType.Instantiate inst))
+                if parameters = slot.ParamTypes then
+                    let target = specializationIdent env body m typeArgs
+                    let mutable remaining = slot.Args
+                    let values =
+                        flat |> List.map (fun p ->
+                            if isUnitType p.FullType then unitLit
+                            else
+                                let arg = remaining.Head
+                                remaining <- remaining.Tail
+                                HL.Var arg)
+                    slot.Targets.Add(smi (int64 slot.Visited), HL.PlainClosureCall(HL.Var target, values))
+            if slot.Targets.Count = before && (ty.AllInterfaces |> Seq.exists (fun t -> typeKey t = slot.Interface)) then
+                failwithf "typed-lower: unable to resolve '%s' on '%s'" slot.Method.FullName (typeKey ty)
+
+let private interfaceDispatch (slot: InterfaceCall) =
+    let tag = compactRecordFieldGet UnknownValue false (HL.Var slot.Args.Head) 0L
+    let invalid = throwExn NotSupportedChain (stringLit "Invalid interface receiver")
+    let body =
+        (List.ofSeq slot.Targets, invalid)
+        ||> List.foldBack (fun (key, invoke) next -> HL.IfRawBool(rawEq tag (intLit key), invoke, next))
+    slot.Name, HL.Params.plain slot.Args, None, body
+
 let private buildEntryMainCore (persistentModule: bool) (entryName: string) (args: HL.Expr list) : HL.Expr =
     let results = TypedFrontend.parseAndCheckFSharpMany (getSourcePaths ())
     setSharedRecordTypes results
     // Entry-local shape metadata and generated functions are owned by buildEntryMain.
     let env = newEntryEnv ()
+    noAllocNames.Clear()
+    // [<NoAlloc>] functions stay out of line, so the check sees each body as its own function.
+    HighLangOptimize.keepOutOfLine <- fun id -> noAllocNames.Contains id.Name
+    noAllocActive <- false
+    noAllocLambdas.Clear()
     // USER-DEFINED EQUALITY: the type's own Equals / GetHashCode, called as corpus members. In the
     // Equals call the argument is known to be of the type itself (KNOWN ARGUMENT TYPES), which is
     // how its `match other with :? T as o` is decided.
@@ -9242,6 +10784,19 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     let tops = ResizeArray<FSharpMemberOrFunctionOrValue * FSharpMemberOrFunctionOrValue list list * FSharpExpr>()
     let initOrder = ResizeArray<int * ModuleInitItem>()
     let fileOfTop = Dictionary<TopKey, int>(HashIdentity.Structural)
+    let isClassLocalLet (mfv: FSharpMemberOrFunctionOrValue) (ps: FSharpMemberOrFunctionOrValue list list) =
+        mfv.IsCompilerGenerated
+        && not mfv.IsConstructor
+        && not mfv.IsTypeFunction
+        && not mfv.IsPropertyGetterMethod
+        && not mfv.IsPropertySetterMethod
+        && not (ps |> List.collect id |> List.isEmpty)
+        && (match mfv.DeclaringEntity with
+            | Some ent -> ent.IsFSharp && ent.IsClass && not ent.IsFSharpRecord && not ent.IsFSharpUnion
+            | None -> false)
+        && (match mfv.CompiledName with
+            | "Equals" | "GetHashCode" | "CompareTo" | "ToString" -> false
+            | _ -> true)
     let collect (fileIndex: int) (d: FSharpImplementationFileDeclaration) =
         match d with
         | FSharpImplementationFileDeclaration.Entity _ -> ()
@@ -9250,6 +10805,9 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
                 tops.Add(mfv, ps, body)
                 fileOfTop[topKey mfv] <- fileIndex
                 initOrder.Add(fileIndex, InitValue mfv)
+            elif isClassLocalLet mfv ps then
+                tops.Add(mfv, ps, body)
+                fileOfTop[topKey mfv] <- fileIndex
         | FSharpImplementationFileDeclaration.InitAction e -> initOrder.Add(fileIndex, InitDo e)
 
     results.AssemblyContents.ImplementationFiles
@@ -9283,12 +10841,30 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     let topSymbols = HashSet<TopKey>()
     for (mfv, _, _) in tops do topSymbols.Add(topKey mfv) |> ignore
 
+    // Interface calls name an abstract symbol, not their concrete implementations.
+    // Account for the latter's module globals and heap-entry roots as well.
+    let implementations = Dictionary<string * string, ResizeArray<TopKey>>()
+    let methods = Dictionary<string, ResizeArray<FSharpMemberOrFunctionOrValue>>()
+    for (mfv, _, _) in functionBindings do
+        if mfv.IsOverrideOrExplicitInterfaceImplementation then
+            let owner = entityName mfv.DeclaringEntity.Value
+            match methods.TryGetValue owner with
+            | true, ms -> ms.Add mfv
+            | _ -> methods.Add(owner, ResizeArray([ mfv ]))
+            for s in mfv.ImplementedAbstractSignatures do
+                if sourceInterface s.DeclaringType then
+                    let key = entityName s.DeclaringType.TypeDefinition, s.Name
+                    match implementations.TryGetValue key with
+                    | true, keys -> keys.Add(topKey mfv)
+                    | _ -> implementations.Add(key, ResizeArray([ topKey mfv ]))
+    let referencedTops = referencedTops implementations
+
     let deps = Dictionary<TopKey, HashSet<TopKey>>()
     for (mfv, _, body) in tops do
         // A function that is lowered as a runtime builtin has no body as far as this
         // compilation is concerned, so nothing it mentions is kept alive by it.
         deps[topKey mfv] <-
-            if (tryUnicodeUcdBuiltin mfv).IsSome then HashSet<TopKey>()
+            if (tryUnicodeUcdBuiltin mfv).IsSome || (tryIntrinsicBuiltin mfv).IsSome then HashSet<TopKey>()
             else referencedTops topSymbols body
 
     let live = HashSet<TopKey>()
@@ -9398,7 +10974,263 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     |> List.iteri (fun i (mfv, _, body) ->
         env.TopValues[topKey mfv] <- -1 - i
         topConstantBodies[-1 - i] <- body)
+    // STATIC SCALAR GLOBALS: integer scalars go to the static area instead of the record.
+    let staticValues, liveValues =
+        if staticScalarGlobals then
+            liveValues |> List.partition (fun (mfv, _, _) -> isRawIntegerShape (shapeOfFSharpType mfv.FullType))
+        else [], liveValues
+    let staticInitial (body: FSharpExpr) =
+        match stripWrappers body with
+        | Const(value, ty) when not (isNull value) && isRawIntegerShape (shapeOfFSharpType ty) ->
+            (match value with
+             | :? int64 as x -> Some x | :? int32 as x -> Some(int64 x) | :? int16 as x -> Some(int64 x)
+             | :? sbyte as x -> Some(int64 x) | :? byte as x -> Some(int64 x) | :? uint16 as x -> Some(int64 x)
+             | :? uint32 as x -> Some(int64 x) | :? uint64 as x -> Some(int64 x) | :? bool as x -> Some(if x then 1L else 0L)
+             | :? char as x -> Some(int64 x) | :? nativeint as x -> Some(int64 x) | _ -> None)
+        | _ -> None
+    lastStatics <-
+        { Slots =
+            staticValues
+            |> List.mapi (fun i (mfv, _, body) ->
+                env.TopValues[topKey mfv] <- staticSlotBase + i
+                { Name = mfv.FullName; Offset = 8 * i; Initial = defaultArg (staticInitial body) 0L }) }
+    let staticWithLiteral =
+        HashSet<TopKey>(staticValues |> Seq.filter (fun (_, _, body) -> (staticInitial body).IsSome) |> Seq.map (fun (mfv, _, _) -> topKey mfv), HashIdentity.Structural)
     liveValues |> List.iteri (fun i (mfv, _, _) -> env.TopValues[topKey mfv] <- i)
+
+    // NOALLOC ARGUMENTS (see `noAllocArgAttributeNames`).
+    do
+        let attrNamed (names: Set<string>) (attrs: seq<FSharpAttribute>) =
+            attrs |> Seq.exists (fun a -> names.Contains(try a.AttributeType.CompiledName with _ -> ""))
+        let isFnType (t: FSharpType) = try t.StripAbbreviations().IsFunctionType with _ -> false
+        let paramsOf (ps: FSharpMemberOrFunctionOrValue list list) = ps |> List.collect id
+        let argParams = Dictionary<TopKey, HashSet<int>>(HashIdentity.Structural)
+        let mark (k: TopKey) (i: int) =
+            if not (argParams.ContainsKey k) then argParams[k] <- HashSet<int>()
+            argParams[k].Add i
+        for (mfv, ps, _) in functionBindings do
+            let groups = try mfv.CurriedParameterGroups |> Seq.collect id |> Array.ofSeq with _ -> [||]
+            paramsOf ps |> List.iteri (fun i p ->
+                if isFnType p.FullType && i < groups.Length && attrNamed noAllocArgAttributeNames groups[i].Attributes then
+                    mark (topKey mfv) i |> ignore)
+        if argParams.Count <> 0 then
+            let argCalls (body: FSharpExpr) =
+                let found = ResizeArray<FSharpMemberOrFunctionOrValue * int * FSharpExpr>()
+                tryPickExpr id (fun e ->
+                    match e with
+                    | Call(_, m, _, _, args) ->
+                        match argParams.TryGetValue(topKey m) with
+                        | true, idx -> args |> List.iteri (fun i a -> if idx.Contains i then found.Add(m, i, a))
+                        | _ -> ()
+                        None
+                    | _ -> None) body |> ignore
+                found
+            // pass-through: a function handing its own parameter on to a NoAllocArg parameter
+            let mutable grew = true
+            while grew do
+                grew <- false
+                for (mfv, ps, body) in functionBindings do
+                    let pars = paramsOf ps
+                    for (_, _, a) in argCalls body do
+                        match stripWrappers a with
+                        | Value v ->
+                            match pars |> List.tryFindIndex (fun p -> p = v) with
+                            | Some i -> if mark (topKey mfv) i then grew <- true
+                            | None -> ()
+                        | _ -> ()
+            let errors = ResizeArray<string>()
+            let check (owner: string) (ownerParams: FSharpMemberOrFunctionOrValue list) (body: FSharpExpr) =
+                for (callee, i, a) in argCalls body do
+                    match stripWrappers a with
+                    | Value v when ownerParams |> List.contains v -> ()
+                    | Lambda _ as l -> noAllocLambdas.Add(noAllocRangeKey l.Range) |> ignore
+                    | Value v when isNoAllocMember v -> ()
+                    | _ ->
+                        let r = a.Range
+                        errors.Add(
+                            sprintf "  %s(%d): argument %d of %s (in %s) is a [<NoAllocArg>] parameter: pass a lambda or a [<NoAlloc>] function"
+                                (IO.Path.GetFileName r.FileName) r.StartLine (i + 1) callee.DisplayName owner)
+            for (mfv, ps, body) in tops do check mfv.DisplayName (paramsOf ps) body
+            for (_, item) in initOrder do
+                match item with
+                | InitDo e -> check "a module do" [] e
+                | _ -> ()
+            if errors.Count <> 0 then
+                failwithf "typed-lower: %d [<NoAllocArg>] violation(s):\n%s" errors.Count (String.concat "\n" errors)
+
+    // HEAP-ENTRY ROOTS (see `heapEntryCheck`).
+    if heapEntryCheck <> "off" then
+        let attrNamed (names: Set<string>) (attrs: seq<FSharpAttribute>) =
+            attrs |> Seq.exists (fun a -> names.Contains(try a.AttributeType.CompiledName with _ -> ""))
+        let isFnType (t: FSharpType) = try t.StripAbbreviations().IsFunctionType with _ -> false
+        let paramsOf (mfv: FSharpMemberOrFunctionOrValue, ps: FSharpMemberOrFunctionOrValue list list, _) = ps |> List.collect id
+        // heap-entry parameter indices (flattened curried parameters) per function
+        let entryParams = Dictionary<TopKey, HashSet<int>>(HashIdentity.Structural)
+        let mark (k: TopKey) (i: int) =
+            if not (entryParams.ContainsKey k) then entryParams[k] <- HashSet<int>()
+            entryParams[k].Add i
+        for ((mfv, _, _) as b) in functionBindings do
+            let named = heapEntryFunctions.Contains mfv.DisplayName || heapEntryFunctions.Contains mfv.CompiledName
+            let groups = try mfv.CurriedParameterGroups |> Seq.collect id |> Array.ofSeq with _ -> [||]
+            paramsOf b |> List.iteri (fun i p ->
+                let attributed = i < groups.Length && attrNamed heapEntryAttributeNames groups[i].Attributes
+                if isFnType p.FullType && (named || attributed) then mark (topKey mfv) i |> ignore)
+        // the calls in `body` that pass something to a heap-entry parameter
+        let entryCalls (body: FSharpExpr) =
+            let found = ResizeArray<FSharpMemberOrFunctionOrValue * int * FSharpExpr>()
+            tryPickExpr id (fun e ->
+                match e with
+                | Call(_, m, _, _, args) ->
+                    match entryParams.TryGetValue(topKey m) with
+                    | true, idx -> args |> List.iteri (fun i a -> if idx.Contains i then found.Add(m, i, a))
+                    | _ -> ()
+                    None
+                | _ -> None) body |> ignore
+            found
+        // pass-through: a function handing its own parameter to a heap-entry parameter
+        let mutable grew = true
+        while grew do
+            grew <- false
+            for ((mfv, _, body) as b) in functionBindings do
+                let ps = paramsOf b
+                for (_, _, a) in entryCalls body do
+                    match stripWrappers a with
+                    | Value v ->
+                        match ps |> List.tryFindIndex (fun p -> p = v) with
+                        | Some i -> if mark (topKey mfv) i then grew <- true
+                        | None -> ()
+                    | _ -> ()
+        let isParam (owner: FSharpMemberOrFunctionOrValue list) (a: FSharpExpr) =
+            match stripWrappers a with
+            | Value v -> owner |> List.contains v
+            | _ -> false
+        // what a root runs: the tops its expression names, closed over function bodies and
+        // values that may carry closures (functions, tuples, records, unions, classes, interfaces)
+        let rec typeContainsFn (visiting: HashSet<string>) (t: FSharpType) : bool =
+            let t = try t.StripAbbreviations() with _ -> t
+            if isFnType t then true
+            elif t.IsTupleType || t.IsAnonRecordType then
+                t.GenericArguments |> Seq.exists (typeContainsFn visiting)
+            elif t.HasTypeDefinition then
+                let ent = t.TypeDefinition
+                let name = try ent.FullName with _ -> ""
+                if visiting.Contains name then false
+                elif t.GenericArguments |> Seq.exists (typeContainsFn visiting) then true
+                elif ent.IsInterface then true
+                elif ent.IsFSharpRecord then
+                    visiting.Add name |> ignore
+                    ent.FSharpFields |> Seq.exists (fun f -> typeContainsFn visiting f.FieldType)
+                elif ent.IsFSharpUnion then
+                    visiting.Add name |> ignore
+                    ent.UnionCases |> Seq.exists (fun uc -> uc.Fields |> Seq.exists (fun f -> typeContainsFn visiting f.FieldType))
+                elif ent.IsClass && ent.IsFSharp then
+                    visiting.Add name |> ignore
+                    ent.FSharpFields |> Seq.exists (fun f -> typeContainsFn visiting f.FieldType)
+                else false
+            else false
+        let reachFrom (start: seq<TopKey>) =
+            let seen = HashSet<TopKey>(HashIdentity.Structural)
+            let work = Stack<TopKey>(start)
+            while work.Count <> 0 do
+                let k = work.Pop()
+                if seen.Add k then
+                    let follow =
+                        env.TopFunctions.ContainsKey k
+                        || (match valueByKey.TryGetValue k with
+                            | true, (v, _, _) -> typeContainsFn (HashSet<string>()) v.FullType
+                            | _ -> false)
+                    if follow then
+                        match deps.TryGetValue k with
+                        | true, ds -> for d in ds do work.Push d
+                        | _ -> ()
+            seen
+        let isMutableHeapValue (mfv: FSharpMemberOrFunctionOrValue) =
+            let t = mfv.FullType.StripAbbreviations()
+            let shape = shapeOfFSharpType mfv.FullType
+            if isRawScalarShape shape || isFnType t && not mfv.IsMutable then false
+            elif mfv.IsMutable then true
+            elif t.HasTypeDefinition then
+                let e = t.TypeDefinition
+                e.IsArrayType
+                || (e.IsFSharpRecord && (e.FSharpFields |> Seq.exists (fun f -> f.IsMutable)))
+                || (try e.FullName.StartsWith "System.Collections.Generic." with _ -> false)
+            else false
+        let roots = ResizeArray<HeapEntryRoot>()
+        let fileNames = results.AssemblyContents.ImplementationFiles |> Seq.map (fun f -> f.FileName) |> Array.ofSeq
+        // The local bindings of a body (`let f () = ...`, `let rec`), so a root that names a local
+        // closure reaches what the closure's definition reaches.
+        let localBindings (body: FSharpExpr) =
+            let binds = Dictionary<FSharpMemberOrFunctionOrValue, FSharpExpr>(HashIdentity.Structural)
+            tryPickExpr id (fun e ->
+                match e with
+                | Let((v, bind, _), _) -> binds[v] <- bind; None
+                | LetRec(bs, _) -> (for (v, bind, _) in bs do binds[v] <- bind); None
+                | _ -> None) body |> ignore
+            binds
+        // The tops an expression names, through the local bindings it names, transitively.
+        let rootTops (binds: Dictionary<FSharpMemberOrFunctionOrValue, FSharpExpr>) (a: FSharpExpr) =
+            let tops = HashSet<TopKey>(HashIdentity.Structural)
+            let seenLocals = HashSet<FSharpMemberOrFunctionOrValue>(HashIdentity.Structural)
+            let work = Stack<FSharpExpr>([ a ])
+            while work.Count <> 0 do
+                let e = work.Pop()
+                for k in referencedTops topSymbols e do tops.Add k |> ignore
+                tryPickExpr id (fun n ->
+                    match n with
+                    | Value v | ValueSet(v, _) ->
+                        match binds.TryGetValue v with
+                        | true, bind when seenLocals.Add v -> work.Push bind
+                        | _ -> ()
+                        None
+                    | _ -> None) e |> ignore
+            tops
+        let scan (ownerName: string) (ownerParams: FSharpMemberOrFunctionOrValue list) (body: FSharpExpr) =
+            let binds = lazy (localBindings body)
+            for (callee, argIndex, a) in entryCalls body do
+                if not (isParam ownerParams a) then
+                    let reach = reachFrom (rootTops binds.Value a)
+                    let r = a.Range
+                    let site = sprintf "%s:%d (%s, argument of %s)" (IO.Path.GetFileName r.FileName) r.StartLine ownerName callee.DisplayName
+                    let reachedValues = reach |> Seq.filter valueByKey.ContainsKey |> Seq.map (fun k -> valueByKey[k]) |> List.ofSeq
+                    let violations =
+                        reachedValues
+                        |> List.filter (fun (v, _, _) ->
+                            isMutableHeapValue v && not (attrNamed perProcAttributeNames v.Attributes) && not (attrNamed immutableAttributeNames v.Attributes))
+                        |> List.map (fun (v, _, _) ->
+                            let d = v.DeclarationLocation
+                            sprintf "%s (%s:%d)" v.FullName (IO.Path.GetFileName d.FileName) d.StartLine)
+                    let slots =
+                        reachedValues
+                        |> List.choose (fun (v, _, _) ->
+                            match env.TopValues.TryGetValue(topKey v) with
+                            | true, slot when slot >= 0 && not (isStaticSlot slot) -> Some slot
+                            | _ -> None)
+                        |> List.sort
+                    rootSiteIndex[siteKey callee argIndex a] <- roots.Count
+                    roots.Add { Site = site; Owner = ownerName; Slots = slots; Violations = violations }
+        for ((mfv, _, body) as b) in tops do scan mfv.DisplayName (paramsOf b) body
+        for (fileIndex, item) in initOrder do
+            match item with
+            | InitDo e -> scan (sprintf "do in %s" (IO.Path.GetFileName fileNames[fileIndex])) [] e
+            | _ -> ()
+        lastRoots <- List.ofSeq roots
+        for KeyValue(k, idx) in entryParams do heapEntryHidden[k] <- List.sort (List.ofSeq idx)
+        // A heap-entry API takes hidden arguments, so it can only be called, never passed as a value.
+        for (mfv, _, body) in tops do
+            tryPickExpr id (fun e ->
+                match e with
+                | Value v when entryParams.ContainsKey(topKey v) ->
+                    failwithf "typed-lower: %s(%d): heap-entry function %s is used as a value; only direct calls can pass its hidden slot-set argument"
+                        e.Range.FileName e.Range.StartLine v.DisplayName
+                | _ -> None) body |> ignore
+        if heapEntryCheck = "error" then
+            let bad = roots |> Seq.filter (fun r -> not r.Violations.IsEmpty) |> List.ofSeq
+            if not bad.IsEmpty then
+                let lines =
+                    bad |> List.collect (fun r ->
+                        r.Violations |> List.map (fun v ->
+                            sprintf "  heap-entry root %s reaches mutable module value %s: mark it [<PerProc>] or [<Immutable>], or keep it in raw memory" r.Site v))
+                failwithf "typed-lower: %d heap-entry root violation(s):\n%s" lines.Length (String.concat "\n" (List.truncate 50 lines))
 
     // The values are lowered under the empty instantiation (they are monomorphic by
     // construction). Lowering them may reach generic functions, which queues specializations.
@@ -9424,6 +11256,13 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         initOrder
         |> Seq.choose (fun (fileIndex, item) ->
             match item with
+            // A static scalar with a literal initialiser starts with it in the area; any other
+            // static scalar is written by its initialiser, in file order.
+            | InitValue mfv when env.TopValues.ContainsKey(topKey mfv) && isStaticSlot env.TopValues[topKey mfv] ->
+                if staticWithLiteral.Contains(topKey mfv) then None
+                else
+                    let (_, _, body) = valueByKey[topKey mfv]
+                    Some(HL.Seq(HL.Store(W64, staticAddress env.TopValues[topKey mfv], lowerWithCells body), unitLit))
             | InitValue mfv when storedValues.Contains(topKey mfv) ->
                 let (_, _, body) = valueByKey[topKey mfv]
                 let shape = shapeOfIn env mfv.FullType
@@ -9447,10 +11286,8 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         env.TypeInst <- spec.Inst
         // Curried groups are flattened; the `unit` parameter is kept (call sites are lined up
         // with the declaration by `corpusCallArgs`).
-        let paramIds =
-            spec.Params
-            |> List.collect id
-            |> List.map (bindSourceValue env)
+        let flatParams = spec.Params |> List.collect id
+        let paramIds = flatParams |> List.map (bindSourceValue env)
         // A constructor body runs against the object `lowerNewObject` allocated, which it
         // receives as an extra leading parameter and sees as FCS's `ThisValue`.
         let paramIds =
@@ -9459,15 +11296,35 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
                 env.This <- Some thisId
                 thisId :: paramIds
             else
-                env.This <- None
+                env.This <-
+                    match flatParams, paramIds with
+                    | p :: _, id :: _ when p.IsConstructorThisValue -> Some id
+                    | _ -> None
                 paramIds
+        // HIDDEN SLOT-SET ARGUMENTS: one extra parameter per heap-entry parameter, last.
+        let paramIds =
+            match heapEntryHidden.TryGetValue(topKey spec.Mfv) with
+            | true, idx ->
+                let flat = spec.Params |> List.collect id
+                paramIds @ (idx |> List.map (fun i ->
+                    let h = freshIdent "heap_entry_slots" |> Ident.withKind ValueKind.Int
+                    hiddenOfParam[flat[i]] <- h
+                    h))
+            | _ -> paramIds
         env.KnownTypes.Clear()
-        let flatParams = spec.Params |> List.collect id
         for (i, t) in spec.KnownParams do env.KnownTypes[flatParams[i]] <- t
-        let body = lowerWithCells spec.Body
+        noAllocActive <- isNoAllocMember spec.Mfv
+        if noAllocActive then noAllocNames.Add spec.Ident.Name |> ignore
+        let body =
+            try lowerWithCells spec.Body
+            finally noAllocActive <- false
         env.This <- None
         env.KnownTypes.Clear()
         loweredFns.Add(spec, (returning (shapeOfIn env spec.Body.Type) spec.Ident, HL.Params.plain paramIds, None, body))
+        if env.Pending.Count = 0 then
+            env.TypeInst <- []
+            expandInterfaceCalls env methods
+    for slot in env.InterfaceCalls.Values do structural.Defs.Add(interfaceDispatch slot)
     env.TypeInst <- []
 
     if gaps.Count > 0 then
@@ -9495,6 +11352,9 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         | Some fnId ->
             let tableSlot = slotCount
             slotCount <- slotCount + 1
+            // This compiler-generated module value has no source symbol for
+            // heap-entry reachability. A copied graph can contain identity keys.
+            lastRoots <- lastRoots |> List.map (fun root -> { root with Slots = root.Slots @ [ tableSlot ] })
             let objId, cellId = freshOfShape "physical_hash_obj" UnknownValue, freshIdent "physical_hash_cell"
             let lookup = HL.Let([ cellId ], moduleSlotGet env tableSlot, physicalHashBody (HL.Var cellId) objId)
             structural.Defs.Add(fnId, HL.Params.plain [ objId ], None, lookup)
@@ -9506,10 +11366,18 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     // slot nothing reads the record, and it is not built.
     if slotCount = 0 && not persistentModule then HL.LetRec(fns, initialiseThen entryCall) else
     if not persistentModule then
+        // `publishModuleRecord`: the record goes to the context root as soon as it exists, so
+        // the runtime finds it (rt_copy_graph's moduleRec 0) and the collector traces it.
+        let body = HL.LetRec(fns, tableInit (initialiseThen entryCall))
+        let body =
+            if publishModuleRecord then
+                let rootSlot = HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit Js.IR.RuntimeContextLayout.EmbedderModuleRoot ])
+                HL.Seq(HL.Store(W64, rootSlot, HL.Var env.Globals), body)
+            else body
         HL.Let(
             [ env.Globals ],
             fsharpRecordNewNamed "__FSharpModule" (List.replicate slotCount (intLit 0L)) (List.replicate slotCount true),
-            HL.LetRec(fns, tableInit (initialiseThen entryCall)))
+            body)
     else
     // PERSISTENT MODULE STATE. As in .NET, where a module's values live for the process, the
     // module record lives for the WORLD: it is kept in a context root (`EmbedderModuleRoot`, traced
@@ -9602,6 +11470,11 @@ and buildEntryMainWith (persistentModule: bool) (entryName: string) (args: HL.Ex
     jsInteropUsed <- false
     nominalTypes.Clear()
     topConstantBodies.Clear()
+    lastStatics <- { Slots = [] }
+    lastRoots <- []
+    heapEntryHidden.Clear()
+    rootSiteIndex.Clear()
+    hiddenOfParam.Clear()
     gaps.Clear()
     structural <- newStructuralState ()
     customEqualityCall <- equalityOutsideLowering

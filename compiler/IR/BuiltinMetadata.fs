@@ -427,6 +427,12 @@ let private javaScriptBuiltinRootArgs =
     let table = Collections.Generic.Dictionary<string, BuiltinRootArgs>(StringComparer.Ordinal)
     let entries =
         List.concat [
+            // The pre-built RangeError throwers (TypedPtr.PrebuiltRangeError: no arguments, no
+            // return) QuoteLang's Str.create / Str.sub call on a bad length. The JS pack states their
+            // facts; classified here as well for a host without it (a native runtime, where
+            // LowCodeGen calls the heap-exhausted handler instead).
+            at [] [ "js_throw_range_error"; "js_throw_dataview_range_error"; "js_throw_invalid_string_length"
+                    "js_throw_out_of_memory"; "js_throw_stack_overflow" ]
             // String methods
             at [] [ "str_alloc_uninitialized" ]
             at [0] [
@@ -692,6 +698,7 @@ let resultRootKind (name: string) =
     // heap references.
     | "AllocPtr"
     | "AllocBytes"
+    | "HeapExhausted"
     | "HeapBase"
     | "CtxPtr"
     | "CodeAddr"
@@ -768,6 +775,7 @@ let semanticDomain (name: string) =
     | "AllocPtr"
     | "AllocBytes"
     | "AllocPtrSet"
+    | "HeapExhausted"
     | "heap_slots_alloc"
     | "heap_bytes_alloc"
     | "HeapBase"

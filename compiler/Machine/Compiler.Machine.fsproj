@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Machine intrinsics LanguagePack for the shared backend (see ../Backend.fs): raw memory
+       access, port I/O and x86-64 CPU instructions as inline builtins, for freestanding code.
+       A separate assembly: the JS engine does not reference it. -->
+
+  <PropertyGroup>
+    <PackageId>Rbt.Compiler.Machine</PackageId>
+    <Description>Machine-intrinsics LanguagePack (raw memory, port I/O, x86-64 CPU instructions) for the Rbt compiler backend.</Description>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="MachineIntrinsics.fs" />
+    <Compile Include="MachinePack.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Compiler.fsproj" />
+  </ItemGroup>
+
+</Project>

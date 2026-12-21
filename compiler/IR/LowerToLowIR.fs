@@ -65,6 +65,10 @@ module ClosureLayout =
 
 /// FuncTable callbacks (set by js/Compile before lowering)
 let mutable funcTableBaseAddr: int64 = 0L
+/// When set, closure calls address the function table through this link-time symbol
+/// (`Intrinsic.SymbolAddress`) instead of the absolute `funcTableBaseAddr`: relocatable
+/// (AOT) code, where the table's address is only known when the image is linked.
+let mutable funcTableSymbol: string option = None
 let mutable funcTableRegister: (int64 -> int) = fun _ -> 0
 let mutable funcTablePatch: (int -> int64 -> unit) = fun _ _ -> ()
 /// The front-end's hook for a function definition whose identifier states metadata words
@@ -446,6 +450,18 @@ let fresh (ctx: LowerCtx) (make: int -> Low.VReg) : Low.VReg =
     make (freshNumber ctx)
 
 /// The kind of a copy of `atom`: its source's (a literal: a stated integer).
+
+/// `entryAddrReg := table base + idxReg` (idxReg = funcIdx * 8), then `body`. The table base
+/// is `funcTableBaseAddr` as an immediate, or the address of `funcTableSymbol` when set.
+let funcTableEntryAddr (ctx: LowerCtx) (entryAddrReg: Low.VReg) (idxReg: Low.VReg) (body: Low.Expr) : Low.Expr =
+    match funcTableSymbol with
+    | None ->
+        Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBaseAddr; Low.Vreg idxReg], body)
+    | Some sym ->
+        let baseReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+        Low.LetPrim(baseReg, Low.LowIntrinsic(SymbolAddress sym), [],
+            Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Vreg baseReg; Low.Vreg idxReg], body))
+
 let copyOf (atom: Low.Atom) : int -> Low.VReg =
     match atom with
     | Low.Vreg source -> fun id -> Low.VReg.like id source
@@ -1055,7 +1071,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let idxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
                     let entryAddrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                     let funcPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
-                    let funcTableBase = funcTableBaseAddr
+                    let tableEntry = funcTableEntryAddr ctx
                     let thisArg, restArgs =
                         match argAtoms with
                         | h :: t -> h, t
@@ -1063,7 +1079,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     frames.Add(fun b ->
                         Low.LetHeapLoad(fIdxReg, W32, closureAtom, ClosureLayout.FuncIdxOffset,
                             Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
-                                Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
+                                tableEntry entryAddrReg idxReg (
                                     Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
                                         Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, thisArg, closureAtom :: restArgs, b))))))
                     clearLinearPrimCse cse
@@ -1119,13 +1135,13 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         let idxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
                         let entryAddrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                         let funcPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
-                        let funcTableBase = funcTableBaseAddr
+                        let tableEntry = funcTableEntryAddr ctx
                         let callBody b =
                             Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, b)
                         frames.Add(fun b ->
                             Low.LetHeapLoad(fIdxReg, W32, closureAtom, ClosureLayout.FuncIdxOffset,
                                 Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
-                                    Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
+                                    tableEntry entryAddrReg idxReg (
                                         Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
                                             callBody b)))))
                     clearLinearPrimCse cse
@@ -1274,13 +1290,13 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         let idxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
                         let entryAddrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                         let funcPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
-                        let funcTableBase = funcTableBaseAddr
+                        let tableEntry = funcTableEntryAddr ctx
                         let callBody =
                             Low.CallIndirect(resultReg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, Low.Return(Low.Vreg resultReg))
                         let low =
                             Low.LetHeapLoad(fIdxReg, W32, closureAtom, ClosureLayout.FuncIdxOffset,
                                 Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
-                                    Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
+                                    tableEntry entryAddrReg idxReg (
                                         Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
                                             callBody))))
                         deliver itemCont (applyFrames low frames)
@@ -1358,6 +1374,7 @@ let mutable preseedIndices: (string * int) list = []
 
 let resetProcessLocalStateForTesting () =
     funcTableBaseAddr <- 0L
+    funcTableSymbol <- None
     funcTableRegister <- fun _ -> 0
     funcTablePatch <- fun _ _ -> ()
     funcTableSetMeta <- fun _ _ -> ()

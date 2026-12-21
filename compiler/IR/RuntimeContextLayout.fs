@@ -5,6 +5,11 @@ open Js.IR.Types
 [<Literal>]
 let ContextSize = 1568
 
+/// The end of the allocation region (absolute address): AllocPtr stays below it. The JS runtime
+/// keeps a nursery reserve past it (Context.nurseryReserveBytes); a native runtime need not.
+[<Literal>]
+let AllocEnd = 8L
+
 [<Literal>]
 let MicrotaskQueueHead = 120L
 

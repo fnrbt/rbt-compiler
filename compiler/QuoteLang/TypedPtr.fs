@@ -659,6 +659,10 @@ module PrebuiltRangeError =
     let throwerNames =
         [| "js_throw_range_error"; "js_throw_dataview_range_error"
            "js_throw_invalid_string_length"; "js_throw_out_of_memory"; "js_throw_stack_overflow" |]
+    /// The heap-exhausted handler's reason code for a call of one of these throwers in code for a
+    /// host that does not define it (a native runtime without the JS engine); aux is the error's
+    /// index above. (1-4 are the collector's, 5 NativeBuiltins.InvalidBlockSizeReason.)
+    let UndefinedThrowerReason = 6L
     /// What an AllocBytes with no second operand throws when the heap has no room.
     let AllocBytesDefault = OutOfMemory
     /// The longest string: its length is the 24 bits above the tag byte of the header.
@@ -812,6 +816,26 @@ module JsString =
     let inline length (hdr: Ptr<JsStringHeader>) : int32 =
         let packed = (hdr .*-> fun h -> h.Packed) |> deref
         int32 (packed >>> 8)
+
+/// Heap string objects as bytes, for a loader that places them itself (an AOT image's literal
+/// area, copied into each heap at a fixed offset). The layout is JsString's: a header word
+/// `tag 1 | length << 8` (length in UTF-16 code units, at most PrebuiltRangeError.MaxStringLength),
+/// then the code units, padded to 8 bytes. There is no reference and no address inside, so the
+/// object is valid at any 8-aligned heap offset.
+module StringObject =
+    /// The heap tag of a string (the header's low byte).
+    let Tag = 1L
+    /// The size in bytes of the object holding `codeUnits` UTF-16 code units (8-aligned).
+    let sizeOf (codeUnits: int) = (4 + codeUnits * 2 + 7) &&& ~~~7
+    /// The object holding `s`, `sizeOf s.Length` bytes, 8-aligned.
+    let encode (s: string) : byte[] =
+        if int64 s.Length > 16777215L then
+            invalidArg "s" (sprintf "a string of %d code units does not fit the 24-bit length field" s.Length)
+        let bytes = Array.zeroCreate<byte> (sizeOf s.Length)
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(System.Span<byte>(bytes, 0, 4), uint32 (Tag ||| (int64 s.Length <<< 8)))
+        for i = 0 to s.Length - 1 do
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(System.Span<byte>(bytes, 4 + 2 * i, 2), uint16 s.[i])
+        bytes
 
 /// JS Number accessors: [tag:4][bits:8]
 module JsNumber =

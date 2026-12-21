@@ -423,8 +423,10 @@ let private blockPlacement (func: CFunc) : BlockOrder =
                 order.Add(idx)
 
                 succs.Clear()
+                // A call or address reference must not place another function
+                // inside the caller: symbol ranges and GC maps are contiguous.
                 for tgt in func.Blocks.[idx].BlockRefs do
-                    succs.Add(tgt)
+                    if not (func.PlacementRoots.Contains tgt) then succs.Add(tgt)
                 succs.Reverse()
 
                 match func.Blocks.[idx].Term with

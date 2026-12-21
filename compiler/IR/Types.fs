@@ -64,6 +64,8 @@ type Intrinsic =
     | IPopcnt of Width   // population count
     | IRotl of Width     // rotate left
     | IRotr of Width     // rotate right
+    // Linking
+    | SymbolAddress of string  // absolute address of a link-time symbol (AOT: relocation; JIT: resolved by the host)
 
 /// JS semantics operations (call runtime, may specialize later)
 /// This is a closed set - uniform "op + args" pattern

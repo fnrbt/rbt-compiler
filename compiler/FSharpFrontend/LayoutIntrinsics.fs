@@ -450,6 +450,29 @@ let isListShape =
     | ListValue _ -> true
     | _ -> false
 
+let isSpanLikeShape =
+    function
+    | SpanValue _
+    | ReadOnlySpanValue _
+    | MemoryValue _
+    | ReadOnlyMemoryValue _ -> true
+    | _ -> false
+
+/// Managed, moving-GC-safe backing triple for Span/ReadOnlySpan/Memory/ReadOnlyMemory:
+/// slot 0 = backing array (GC root), slot 1 = offset (raw i32), slot 2 = length (raw i32).
+/// No interior pointers are stored, so a compacting/moving GC relocates the array cleanly.
+let spanTripleNew (arrayExpr: HL.Expr) (offsetExpr: HL.Expr) (lengthExpr: HL.Expr) : HL.Expr =
+    LayoutEmit.fsharpRecordNewNamed "__FSharpSpan" [ arrayExpr; offsetExpr; lengthExpr ] [ true; false; false ]
+
+let spanTripleArray (elemShape: ValueShape) (tripleExpr: HL.Expr) : HL.Expr =
+    LayoutEmit.compactRecordFieldGet (ArrayValue elemShape) false tripleExpr 0L
+
+let spanTripleOffset (tripleExpr: HL.Expr) : HL.Expr =
+    LayoutEmit.compactRecordFieldGet (IntValue(W32, Signed)) false tripleExpr 1L
+
+let spanTripleLength (tripleExpr: HL.Expr) : HL.Expr =
+    LayoutEmit.compactRecordFieldGet (IntValue(W32, Signed)) false tripleExpr 2L
+
 let isFSharpLengthLikePropertyShape =
     function
     | ListValue _
@@ -461,6 +484,10 @@ let isFSharpLengthLikePropertyShape =
     | ResourceStreamValue
     | ArrayValue _
     | ArrayBackedListValue _
+    | SpanValue _
+    | ReadOnlySpanValue _
+    | MemoryValue _
+    | ReadOnlyMemoryValue _
     | ResizeArrayValue _
     | StringBuilderValue
     | DictionaryValue _
@@ -490,6 +517,10 @@ let arrayElementShape =
     function
     | ArrayValue shape
     | Array2DValue shape
+    | SpanValue shape
+    | ReadOnlySpanValue shape
+    | MemoryValue shape
+    | ReadOnlyMemoryValue shape
     | JsArrayValue shape
     | ResizeArrayValue shape
     | HashSetValue shape
@@ -631,6 +662,59 @@ let private charPredicateCategoryMask =
     | FSharpCharIsHighSurrogate
     | FSharpCharIsLowSurrogate -> 0L
 
+// A native image has no mapped UCD resource. Pool the runs of the requested
+// property in a permanent literal: pairs of 32-bit words (start, value).
+// The literal pool deduplicates call sites; unused tables are never generated.
+let private unicodeRuns property =
+    let data = Text.StringBuilder()
+    let append (n: int) = data.Append(char (n &&& 65535)).Append(char (n >>> 16)) |> ignore
+    let mutable last = -1
+    for cp = 0 to 0x10FFFF do
+        let value = property cp
+        if value <> last then
+            append cp
+            append value
+            last <- value
+    stringLit (data.ToString())
+
+let private categoryRuns =
+    lazy (unicodeRuns (fun cp ->
+        // UCD orders punctuation/symbols before separators/control, unlike .NET.
+        let category =
+            if cp >= 0xD800 && cp <= 0xDFFF then Globalization.UnicodeCategory.Surrogate
+            else Text.Rune.GetUnicodeCategory(Text.Rune cp)
+        match int category with
+        | n when n >= 11 && n <= 17 -> n + 11
+        | n when n >= 18 && n <= 28 -> n - 7
+        | n -> n))
+
+let private caseRuns (convert: Text.Rune -> Text.Rune) =
+    lazy (unicodeRuns (fun cp ->
+        let mapped = if cp >= 0xD800 && cp <= 0xDFFF then cp else (convert (Text.Rune cp)).Value
+        0x110000 + mapped - cp))
+
+let private upperRuns = caseRuns Text.Rune.ToUpperInvariant
+let private lowerRuns = caseRuns Text.Rune.ToLowerInvariant
+
+let private nativeUnicode () = Js.Runtime.NativeBuiltins.isDefined "fsharp_native_unicode_lookup"
+
+let generalCategoryExpr code =
+    if nativeUnicode () then call "fsharp_native_unicode_lookup" [ categoryRuns.Value; code ]
+    else call "fsharp_ucd_general_category" [ code ]
+
+let invariantStringCase op value =
+    if nativeUnicode () then
+        let table = if op = StringOps.FSharpStringToUpper then upperRuns else lowerRuns
+        call "fsharp_native_string_case" [ value; table.Value ]
+    else StringOps.caseConversion op value
+
+let private invariantCharCase upper code =
+    if nativeUnicode () then
+        let table = if upper then upperRuns else lowerRuns
+        let delta = call "fsharp_native_unicode_lookup" [ table.Value; code ]
+        HL.Op(IAdd W64, [ code; HL.Op(ISub W64, [ delta; intLit 0x110000L ]) ])
+    else call (if upper then "fsharp_char_to_upper_dotnet" else "fsharp_char_to_lower_dotnet") [ code ]
+
 /// Char.IsUpper & co, as .NET answers them for every char: an inline rule below U+0080 where the
 /// rule is short, the general category (`fsharp_ucd_general_category`) above it.
 let lowerResolvedFSharpCharPredicateValue operation (value: LoweredExpr) =
@@ -639,7 +723,7 @@ let lowerResolvedFSharpCharPredicateValue operation (value: LoweredExpr) =
     let charEq expected = HL.Op(ICmp(W64, Eq), [code; intLit expected])
     let anyOf (parts: HL.Expr list) = parts |> List.reduce (fun a b -> HL.Op(IOr W64, [a; b]))
     let inCategories () =
-        let category = call "fsharp_ucd_general_category" [code]
+        let category = generalCategoryExpr code
         HL.Op(ICmp(W64, Ne), [HL.Op(IAnd W64, [HL.Op(IShl W64, [intLit 1L; category]); intLit (charPredicateCategoryMask operation)]); intLit 0L])
     let asciiOrCategory (ascii: HL.Expr) =
         HL.IfRawBool(HL.Op(ICmp(W64, Lt), [code; intLit 0x80L]), ascii, inCategories ())
@@ -781,6 +865,10 @@ let private planMerge branch left right =
     | LazyValue a, LazyValue b -> MergeOne(a, b, LazyValue)
     | ArrayValue a, ArrayValue b -> MergeOne(a, b, ArrayValue)
     | Array2DValue a, Array2DValue b -> MergeOne(a, b, Array2DValue)
+    | SpanValue a, SpanValue b -> MergeOne(a, b, SpanValue)
+    | ReadOnlySpanValue a, ReadOnlySpanValue b -> MergeOne(a, b, ReadOnlySpanValue)
+    | MemoryValue a, MemoryValue b -> MergeOne(a, b, MemoryValue)
+    | ReadOnlyMemoryValue a, ReadOnlyMemoryValue b -> MergeOne(a, b, ReadOnlyMemoryValue)
     | JsArrayValue a, JsArrayValue b -> MergeOne(a, b, JsArrayValue)
     | ResizeArrayValue a, ResizeArrayValue b -> MergeOne(a, b, ResizeArrayValue)
     | HashSetValue a, HashSetValue b -> MergeOne(a, b, HashSetValue)
@@ -2123,6 +2211,42 @@ and lowerResizeArrayInsertValue elemShape (receiver: LoweredExpr) (index: Lowere
         Shape = int32Shape
     }
 
+and lowerResizeArrayGetRangeValue elemShape (receiver: LoweredExpr) (index: LoweredExpr) (count: LoweredExpr) =
+    let receiverId = freshIdent "resize_array_get_range_receiver"
+    let indexId = freshIdent "resize_array_get_range_index"
+    let countId = freshIdent "resize_array_get_range_count"
+    let resultId = freshIdent "resize_array_get_range_result"
+    let iId = freshIdent "resize_array_get_range_i"
+    let i = HL.Var iId
+    let loopBody =
+        HL.Seq(
+            fsharpResizeArrayPush
+                (HL.Var resultId)
+                (fsharpResizeArrayGetRaw (HL.Var receiverId) (HL.Op(IAdd W64, [HL.Var indexId; i]))),
+            HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L])))
+    {
+        Expr =
+            HL.Let(
+                [receiverId],
+                receiver.Expr,
+                HL.Let(
+                    [indexId],
+                    coerceIntExpr W64 index.Expr index.Shape,
+                    HL.Let(
+                        [countId],
+                        coerceIntExpr W64 count.Expr count.Shape,
+                        HL.Let(
+                            [resultId],
+                            fsharpResizeArrayNew (),
+                            HL.Let(
+                                [iId],
+                                intLit 0L,
+                                HL.Seq(
+                                    HL.rawBoolWhileLoop (HL.Op(ICmp(W64, Lt), [i; HL.Var countId])) loopBody,
+                                    HL.Var resultId))))))
+        Shape = ResizeArrayValue elemShape
+    }
+
 and lowerArrayConcatValue (source: LoweredExpr) =
     let outerShape = ArrayValue(arrayElementShape source.Shape)
     let innerShape = arrayElementShape outerShape
@@ -2561,6 +2685,10 @@ and lowerLengthValue (value: LoweredExpr) =
     | JsArrayValue _
     | ArrayBackedListValue _
     | ResizeArrayValue _ -> arrayLengthForShape value.Shape value.Expr
+    | SpanValue _
+    | ReadOnlySpanValue _
+    | MemoryValue _
+    | ReadOnlyMemoryValue _ -> spanTripleLength value.Expr
     // A builder is a list of parts: its length is that of its text, not the number of parts.
     | StringBuilderValue -> call "fsharp_string_builder_length" [value.Expr]
     | DictionaryValue _
@@ -2595,6 +2723,10 @@ and lowerIsEmptyValue (value: LoweredExpr) =
     | JsArrayValue _
     | ArrayBackedListValue _
     | ResizeArrayValue _ -> HL.Op(ICmp(W64, Eq), [arrayLengthForShape value.Shape value.Expr; intLit 0L])
+    | SpanValue _
+    | ReadOnlySpanValue _
+    | MemoryValue _
+    | ReadOnlyMemoryValue _ -> HL.Op(ICmp(W64, Eq), [spanTripleLength value.Expr; intLit 0L])
     | DictionaryValue _
     | HashSetValue _
     | StackValue _ -> HL.Op(ICmp(W64, Eq), [arrayLengthForShape value.Shape value.Expr; intLit 0L])
@@ -5551,11 +5683,11 @@ let lowerResolvedFSharpCharCaseConversionValue operation (value: LoweredExpr) : 
             HL.IfRawBool(
                 belowAscii,
                 HL.IfRawBool(asciiRange 97L 122L, HL.Op(ISub W64, [raw; intLit 32L]), raw),
-                call "fsharp_char_to_upper_dotnet" [ raw ])
+                invariantCharCase true raw)
         | FSharpCharToLower
         | FSharpCharToLowerInvariant ->
             HL.IfRawBool(
                 belowAscii,
                 HL.IfRawBool(asciiRange 65L 90L, HL.Op(IAdd W64, [raw; intLit 32L]), raw),
-                call "fsharp_char_to_lower_dotnet" [ raw ])
+                invariantCharCase false raw)
     { Expr = HL.Let([ rawId ], coerceIntExpr W64 value.Expr value.Shape, expr); Shape = CharValue }

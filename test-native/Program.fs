@@ -1,0 +1,49 @@
+/// JS-free test runner: the test-cps groups that need only the compiler core and the F# pack.
+module TestNative.Program
+
+let private guard (name: string) (run: unit -> int) =
+    try run ()
+    with ex ->
+        printfn "  FAIL: %s crashed: %s" name (ex.ToString())
+        1
+
+[<EntryPoint>]
+let main _ =
+    // test-cps installs the F# pack through Js.Runtime.FSharpRuntimeBuiltins.install (js/); the
+    // groups linked here need only the pack itself.
+    Js.IR.Backend.install Js.FSharpBackend.Pack.pack
+    // The F# runtime builtins without the JS runtime (arrays, ...): NativeBuiltins packs.
+    Js.FSharpBackend.NativeRuntime.register ()
+    Js.IR.Backend.install Js.NativeHostBackend.Pack.pack
+    let groups =
+        [ "CfgAssemblyTests", TestCps.CfgAssemblyTests.runAll
+          "CpsEmitTests", TestCps.CpsEmitTests.runAll
+          "StructuredAsmTests", TestCps.StructuredAsmTests.runAll
+          "CpsOptimizeTests", TestCps.CpsOptimizeTests.runAll
+          "LinearCpsOptimizeTests", TestCps.LinearCpsOptimizeTests.runAll
+          "SsaDeadPhiTests", TestCps.SsaDeadPhiTests.runAll
+          "ClosureConvertRawFloatTests", TestCps.ClosureConvertRawFloatTests.runAll
+          "MasmTests", TestCps.MasmTests.runAll
+          "Arm64EncodingTests", TestCps.Arm64EncodingTests.runAll
+          "GeneralizationTests", TestCps.GeneralizationTests.runAll
+          "FrontendNativeTests", TestNative.FrontendNativeTests.runAll
+          "IntrinsicStubTests", TestNative.IntrinsicStubTests.runAll
+          "NoAllocMarkTests", TestNative.NoAllocMarkTests.runAll
+          "MachineIntrinsicsTests", TestNative.MachineIntrinsicsTests.runAll
+          "RawOverlayTests", TestNative.RawOverlayTests.runAll
+          "AotFrontDoorTests", TestNative.AotFrontDoorTests.runAll
+          "CryptoPackTests", TestNative.CryptoPackTests.runAll
+          "FrontendLanguageTests", TestNative.FrontendLanguageTests.runAll
+          "StaticScalarGlobalsTests", TestNative.StaticScalarGlobalsTests.runAll
+          "HeapEntryRootsTests", TestNative.HeapEntryRootsTests.runAll
+          "SpanMemoryTests", TestNative.SpanMemoryTests.runAll
+          "NativeBuiltinsTests", TestNative.NativeBuiltinsTests.runAll
+          "NativeHostTests", TestNative.NativeHostTests.runAll
+          "OsPreludeProbeTests", TestNative.OsPreludeProbeTests.runAll ]
+    let failed = groups |> List.filter (fun (name, run) -> guard name run <> 0) |> List.map fst
+    if failed.IsEmpty then
+        printfn "test-native: ALL %d GROUPS PASSED" groups.Length
+        0
+    else
+        printfn "test-native: FAILED groups: %s" (String.concat ", " failed)
+        1

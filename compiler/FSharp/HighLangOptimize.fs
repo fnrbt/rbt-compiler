@@ -304,8 +304,14 @@ let private isSimpleInlineArg =
     | HL.Lit _ | HL.Var _ -> true
     | _ -> false
 
+/// Functions a front end needs to stay out of line (default: none). The F# front end keeps its
+/// [<NoAlloc>] functions here: their bodies are checked as functions of their own (IrVerify
+/// noAllocationPass by label), and an inlined copy would move the body into an unchecked caller.
+let mutable keepOutOfLine : Ident.Ident -> bool = fun _ -> false
+
 let private inlineCandidate maxNodes (name: Ident.Ident) (ps: Ident.Ident list) (rest: Ident.Ident option) (body: HL.Expr) =
-    rest.IsNone
+    not (keepOutOfLine name)
+    && rest.IsNone
     && fitsNodeBudget maxNodes body
     && not (hasHeavyControl body)
     && Set.isEmpty (Set.intersect (modifiedVars body) (Set.ofList ps))

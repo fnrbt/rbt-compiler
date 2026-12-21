@@ -1,0 +1,412 @@
+/// AOT front door: typed F# sources -> one relocatable `AotModule`, without the JS runtime.
+///
+/// The program is the front end's entry program (`TypedLower.buildEntryMain`): module
+/// initialisers in file order, then the entry call. Its entry-convention wrapper is the
+/// exported symbol `<main>` (argument 0 = the runtime context).
+///
+/// Closure calls address the function table through the link-time symbol
+/// `FunctionTableSymbol` (`LowerToLowIR.funcTableSymbol`). This module emits that table into
+/// the module's `.data`: slot i is an absolute relocation to the function lowering assigned
+/// index i, and every such function is kept even when only the table reaches it.
+module Js.Native.AotFrontDoor
+
+open Js.IR
+open Js.IR.Types
+open Js.IR.CompileTarget
+open Js.Asm
+open Js.Asm.AotObject
+
+module HL = Js.IR.HighLang
+module TL = Rbt.Compiler.FSharpFrontend.TypedLower
+
+/// Data symbol of the static scalar area (module-level integer scalars) in modules this front
+/// door emits: 8 bytes per scalar, initialised in `.data`, never moved, never traced or copied.
+[<Literal>]
+let StaticsSymbol = "__rbt_statics"
+
+/// Symbol of heap-entry root `i`'s slot set in .rodata: `u64 wordCount; u64 bits[wordCount]`,
+/// bit j (word j/64, bit j%64) set = module-record field j is copied into the new heap.
+let SlotSetSymbol (i: int) = sprintf "__rbt_slots$%d" i
+
+/// Data symbol of the function table in modules this front door emits.
+[<Literal>]
+let FunctionTableSymbol = "__rbt_functable"
+
+/// Entry-convention wrapper exported by every module this front door emits.
+[<Literal>]
+let EntrySymbol = "<main>"
+
+/// Conditional-compilation symbol every compilation through this front door defines (`#if RBT`), so a
+/// source can tell an rbt build from another compiler's, whatever else it defines.
+[<Literal>]
+let CompilerDefine = "RBT"
+
+/// `.rodata` symbol of the heap-literal blob: the program's string literals as heap objects, which the
+/// runtime copies to `LiteralAreaOffset` in each heap before the program runs.
+[<Literal>]
+let HeapLiteralsSymbol = "__rbt_heap_literals"
+
+/// `.rodata` symbol of the blob's size in bytes (int64 LE).
+[<Literal>]
+let HeapLiteralsSizeSymbol = "__rbt_heap_literals_size"
+
+/// Encodes a string literal as the heap object the runtime's string operations read (8-byte multiple,
+/// no references inside): the heap string layout (`TypedPtr.StringObject.encode`). None makes a string
+/// literal a compile error.
+let mutable stringLiteralEncoder: (string -> byte[]) option = Some Js.QuoteLang.TypedPtr.StringObject.encode
+
+/// String literals of one compilation, pooled by content. A literal's value is the heap offset of its
+/// object: `areaOffset` + its 8-aligned position in the blob.
+type LiteralPool(areaOffset: int64, encode: string -> byte[]) =
+    do if areaOffset <= 0L || areaOffset % 8L <> 0L then
+        invalidArg "areaOffset" "the literal area offset must be positive and 8-aligned"
+    let index = System.Collections.Generic.Dictionary<string, int64>()
+    let blob = ResizeArray<byte>()
+    member _.Intern(s: string) : int64 =
+        match index.TryGetValue s with
+        | true, v -> v
+        | _ ->
+            let pos = blob.Count
+            blob.AddRange(encode s)
+            while blob.Count % 8 <> 0 do blob.Add 0uy
+            let v = areaOffset + int64 pos
+            index[s] <- v
+            v
+    member _.Count = index.Count
+    member _.Bytes = blob.ToArray()
+
+type Options =
+    { /// F# source files, in compilation order.
+      Sources: string list
+      /// Unqualified name of the top-level function called after the module initialisers.
+      Entry: string
+      /// Literal integer arguments for the entry call.
+      EntryArgs: int64 list
+      /// Conditional-compilation symbols (`#if X`), passed to the front end as `--define:X`.
+      Defines: string list
+      /// GC trampoline and heap-exhausted symbols the generated code calls (defined by the runtime).
+      GcTrampolineSymbol: string
+      HeapExhaustedSymbol: string
+      /// Heap offset where the runtime places the heap-literal blob (positive, 8-aligned).
+      LiteralAreaOffset: int64
+      /// Functions whose function-typed parameters are heap-entry parameters, besides parameters
+      /// marked `[<HeapEntry>]` (TypedLower HEAP-ENTRY ROOTS).
+      HeapEntryFunctions: string list
+      /// "error": a heap-entry root reaching a mutable module-level heap value without
+      /// `[<PerProc>]`/`[<Immutable>]` fails the compile; "report" (default until the OS marks its
+      /// roots, RC.md 9.3 S2): roots and violations are only
+      /// returned (`Lowered.Roots`); "off".
+      HeapEntryCheck: string }
+
+let defaultOptions sources entry =
+    { Sources = sources
+      Entry = entry
+      EntryArgs = []
+      Defines = []
+      GcTrampolineSymbol = "rt_gc"
+      HeapExhaustedSymbol = "rt_oom"
+      LiteralAreaOffset = 8L
+      HeapEntryFunctions = []
+      HeapEntryCheck = "report" }
+
+/// A lowered program: LowIR, the function table (function name per index) and the heap-literal blob.
+type Lowered =
+    { Program: LowIR.Program
+      Table: string[]
+      Literals: byte[]
+      /// The static scalar area (`StaticsSymbol`): module-level integer scalars, shared by every
+      /// heap and CPU, outside every GC (TypedLower STATIC SCALAR GLOBALS).
+      Statics: TL.StaticsLayout
+      /// The heap-entry roots and their module-record slot sets (`SlotSetSymbol i` in .rodata).
+      Roots: TL.HeapEntryRoot list }
+
+/// Install the language packs a freestanding F# program needs (idempotent).
+let installPacks () =
+    Backend.install Js.FSharpBackend.Pack.pack
+    Backend.install Js.MachineBackend.Pack.pack
+    Backend.install Js.CryptoBackend.Pack.pack
+    Backend.install Js.NativeHostBackend.Pack.pack
+    Js.FSharpBackend.NativeRuntime.register ()
+    Js.Runtime.NativeBuiltins.install Js.NativeHostBackend.Runtime.pack
+
+/// Lower with a link-time function table: indices are handed out by counting, the table base is
+/// `FunctionTableSymbol`. Restores LowerToLowIR's hooks afterwards. Returns the lowered program and
+/// the table (function name per index).
+let private lowerWithSymbolicTable (lower: unit -> LowIR.Program) : LowIR.Program * string[] =
+    let savedBase = LowerToLowIR.funcTableBaseAddr
+    let savedRegister = LowerToLowIR.funcTableRegister
+    let savedPatch = LowerToLowIR.funcTablePatch
+    let savedSymbol = LowerToLowIR.funcTableSymbol
+    let mutable next = 0
+    LowerToLowIR.funcTableBaseAddr <- 0L
+    LowerToLowIR.funcTableRegister <- fun _ -> (let i = next in next <- next + 1; i)
+    LowerToLowIR.funcTablePatch <- fun _ _ -> ()
+    LowerToLowIR.funcTableSymbol <- Some FunctionTableSymbol
+    try
+        let low = lower ()
+        let table = Array.create next ""
+        for KeyValue(name, idx) in LowerToLowIR.getLinearityFuncTableIndices () do
+            if idx >= 0 && idx < next then table.[idx] <- name
+        low, table
+    finally
+        LowerToLowIR.funcTableBaseAddr <- savedBase
+        LowerToLowIR.funcTableRegister <- savedRegister
+        LowerToLowIR.funcTablePatch <- savedPatch
+        LowerToLowIR.funcTableSymbol <- savedSymbol
+
+/// Append the function table to `m` as `.data` symbol `FunctionTableSymbol` (exported, 8 bytes per
+/// slot, each an absolute relocation to its function; an unassigned slot stays 0).
+let appendFunctionTable (m: AotModule) (table: string[]) : AotModule =
+    let defined = m.Symbols |> Array.map (fun s -> s.Name) |> Set.ofArray
+    for name in table do
+        if name <> "" && not (defined.Contains name) then
+            failwithf "AotFrontDoor: function table entry '%s' has no code in the module" name
+    let baseOff = (m.Data.Length + 7) &&& ~~~7
+    let data = Array.append (Array.append m.Data (Array.zeroCreate (baseOff - m.Data.Length))) (Array.zeroCreate (8 * table.Length))
+    let sym =
+        { Name = FunctionTableSymbol
+          Section = ".data"
+          Offset = baseOff
+          Size = 8 * table.Length
+          IsExported = true
+          Align = 0 }
+    let relocs =
+        table
+        |> Array.mapi (fun i name ->
+            if name = "" then None
+            else Some { Section = ".data"; Offset = baseOff + 8 * i; Symbol = name; Addend = 0L })
+        |> Array.choose id
+    { m with
+        Data = data
+        Symbols = Array.append m.Symbols [| sym |]
+        DataRelocations = Array.append m.DataRelocations relocs }
+
+/// Lower with string literals pooled into `pool` (both lowering hooks); restores the hooks afterwards.
+/// A float literal is an error: freestanding programs have no permanent number area.
+let private lowerWithLiteralPool (pool: Lazy<LiteralPool>) (lower: unit -> 'a) : 'a =
+    let savedLow = LowerToLowIR.allocPermanentString
+    let savedCps = CpsEmit.allocPermanentString
+    let savedNum = CpsEmit.allocPermanentNumber
+    let intern (s: string) = pool.Force().Intern s
+    LowerToLowIR.allocPermanentString <- intern
+    CpsEmit.allocPermanentString <- intern
+    CpsEmit.allocPermanentNumber <- fun f ->
+        failwithf "AOT front door: float literal %g needs a permanent number, which freestanding programs do not have" f
+    try lower ()
+    finally
+        LowerToLowIR.allocPermanentString <- savedLow
+        CpsEmit.allocPermanentString <- savedCps
+        CpsEmit.allocPermanentNumber <- savedNum
+
+/// The safepoint effects the AOT program's builtins have. A runtime builtin (an installed
+/// NativeBuiltins pack's; what a call links to) has the effect of its definition (`define` may
+/// safepoint, `defineNoGc` does not). Otherwise an installed language pack's inline builtin: it
+/// allocates (Allocates) or it does not reach a safepoint, since code generation calls out only to
+/// the runtime builtin of the same name, covered by the first rule. Unknown names have none.
+let builtinEffects () : BuiltinRegistry =
+    let packEffects = Js.Runtime.NativeBuiltins.effectsOf (Js.Runtime.NativeBuiltins.installedPacks ())
+    { TryGetAddress = fun _ -> None
+      TryGetEffect = fun name ->
+        match Map.tryFind name packEffects with
+        | Some effect -> Some effect
+        | None ->
+            match LowCodeGen.tryPackInlineBuiltin name with
+            | Some entry when entry.Allocates -> Some BuiltinCallEffect.MaySafepoint
+            | Some _ -> Some BuiltinCallEffect.NoSafepoint
+            | None -> None }
+
+/// `[<NoAlloc>]` (TypedLower.isNoAllocLabel): every marked function, and everything it calls, must
+/// not allocate, reach a safepoint or call what the check cannot see (an indirect or unknown call).
+/// Fails with the call chain of each violation.
+let verifyNoAlloc (low: LowIR.Program) : unit =
+    if not (TL.noAllocFunctions ()).IsEmpty then
+        let pass = IrVerify.noAllocationPass "no-alloc" (builtinEffects ()) TL.isNoAllocLabel false
+        match IrVerify.verifyProgram [ pass ] low with
+        | [] -> ()
+        | diags ->
+            let lines =
+                diags |> List.map (fun d -> sprintf "  %s: %s (via %s)" d.Function d.Message (String.concat " -> " d.CallChain))
+            failwithf "[<NoAlloc>] violated:\n%s" (String.concat "\n" lines)
+
+/// Front end -> HighLang -> CPS -> LowIR, with the symbolic function table and the literal pool.
+let lowerSources (opts: Options) : Lowered =
+    installPacks ()
+    TL.setSourcePaths opts.Sources
+    let savedDefines = Rbt.Compiler.FSharpFrontend.TypedFrontend.defines
+    let savedStatics, savedStaticsSymbol = TL.staticScalarGlobals, TL.staticsSymbol
+    Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- CompilerDefine :: opts.Defines
+    TL.staticScalarGlobals <- true
+    TL.staticsSymbol <- StaticsSymbol
+    let savedEntryFns, savedEntryCheck = TL.heapEntryFunctions, TL.heapEntryCheck
+    TL.heapEntryFunctions <- Set.ofList opts.HeapEntryFunctions
+    TL.heapEntryCheck <- opts.HeapEntryCheck
+    let savedPublish = TL.publishModuleRecord
+    TL.publishModuleRecord <- true
+    let main =
+        try TL.buildEntryMain opts.Entry (opts.EntryArgs |> List.map (fun n -> HL.Lit(HL.LInt n)))
+        finally
+            Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- savedDefines
+            TL.staticScalarGlobals <- savedStatics
+            TL.staticsSymbol <- savedStaticsSymbol
+            TL.heapEntryFunctions <- savedEntryFns
+            TL.heapEntryCheck <- savedEntryCheck
+            TL.publishModuleRecord <- savedPublish
+    let statics = TL.lastStaticsLayout ()
+    let roots = TL.lastHeapEntryRoots ()
+    let pool =
+        lazy
+            (match stringLiteralEncoder with
+             | Some encode -> LiteralPool(opts.LiteralAreaOffset, encode)
+             | None -> failwith "AOT front door: a string literal needs the F# runtime's string encoder (AotFrontDoor.stringLiteralEncoder is not set)")
+    let low, table =
+        lowerWithLiteralPool pool (fun () ->
+            lowerWithSymbolicTable (fun () ->
+                let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
+                let cps = Pipeline.compile m
+                LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false))
+    verifyNoAlloc low
+    { Program = low
+      Table = table
+      Literals = if pool.IsValueCreated then pool.Value.Bytes else [||]
+      Statics = statics
+      Roots = roots }
+
+/// Append the heap-literal blob and its size to `.rodata` (both symbols, even when the blob is empty,
+/// so the runtime links the same way for every program).
+let appendHeapLiterals (m: AotModule) (blob: byte[]) : AotModule =
+    let align8 n = (n + 7) &&& ~~~7
+    let sizeOff = align8 m.Rodata.Length
+    let blobOff = sizeOff + 8
+    let rodata = Array.zeroCreate<byte> (blobOff + blob.Length)
+    Array.blit m.Rodata 0 rodata 0 m.Rodata.Length
+    System.BitConverter.GetBytes(int64 blob.Length).CopyTo(rodata, sizeOff)
+    Array.blit blob 0 rodata blobOff blob.Length
+    let sym name off size =
+        { Name = name; Section = ".rodata"; Offset = off; Size = size; IsExported = true; Align = 8 }
+    { m with
+        Rodata = rodata
+        Symbols = Array.append m.Symbols [| sym HeapLiteralsSizeSymbol sizeOff 8; sym HeapLiteralsSymbol blobOff blob.Length |] }
+
+/// Append the static scalar area to `.data` as exported symbol `StaticsSymbol` (8-aligned, its
+/// initial values; at least 8 bytes so the symbol always exists).
+let appendStatics (m: AotModule) (statics: TL.StaticsLayout) : AotModule =
+    let baseOff = (m.Data.Length + 7) &&& ~~~7
+    let bytes = if statics.Size = 0 then Array.zeroCreate 8 else statics.Bytes
+    let data = Array.zeroCreate<byte> (baseOff + bytes.Length)
+    Array.blit m.Data 0 data 0 m.Data.Length
+    Array.blit bytes 0 data baseOff bytes.Length
+    { m with
+        Data = data
+        Symbols = Array.append m.Symbols [| { Name = StaticsSymbol; Section = ".data"; Offset = baseOff; Size = bytes.Length; IsExported = true; Align = 8 } |] }
+
+/// Append each heap-entry root's slot set to `.rodata` as `SlotSetSymbol i` (8-aligned).
+let appendSlotSets (m: AotModule) (roots: TL.HeapEntryRoot list) : AotModule =
+    let blob = ResizeArray<byte>(m.Rodata)
+    let symbols = ResizeArray<_>()
+    roots |> List.iteri (fun i r ->
+        while blob.Count % 8 <> 0 do blob.Add 0uy
+        let words = if r.Slots.IsEmpty then 0 else List.max r.Slots / 64 + 1
+        let bits = Array.zeroCreate<uint64> words
+        for s in r.Slots do bits[s / 64] <- bits[s / 64] ||| (1UL <<< (s % 64))
+        let off = blob.Count
+        blob.AddRange(System.BitConverter.GetBytes(uint64 words))
+        for w in bits do blob.AddRange(System.BitConverter.GetBytes w)
+        symbols.Add { Name = SlotSetSymbol i; Section = ".rodata"; Offset = off; Size = 8 * (words + 1); IsExported = true; Align = 8 })
+    { m with Rodata = blob.ToArray(); Symbols = Array.append m.Symbols (symbols.ToArray()) }
+
+/// AOT code generation options for `opts` (symbolic link, runtime symbols, unreachable code dropped).
+let aotOptions (opts: Options) : LowCodeGen.AotCompileOptions =
+    { Target = { Arch = Target.current; Gc = GcPolicy.semispaceCheney; Link = AotSymbolic }
+      ExportedSymbols = Set.empty
+      ExternalBuiltinSymbols = Map.empty
+      GcTrampolineSymbol = Some opts.GcTrampolineSymbol
+      HeapExhaustedSymbol = Some opts.HeapExhaustedSymbol
+      OldAllocSymbol = None
+      DropUnreachableFunctions = true }
+
+/// Compile a lowered program (from `lowerSources`) to an AotModule with the function table in `.data`
+/// and the heap literals in `.rodata`.
+let compileLowered (opts: Options) (lowered: Lowered) : AotModule =
+    let low, table = lowered.Program, lowered.Table
+    let exported = Set.ofArray table |> Set.remove "" |> Set.add EntrySymbol
+    let aotOpts = { aotOptions opts with ExportedSymbols = exported }
+    let m = LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty low false aotOpts
+    appendSlotSets (appendStatics (appendHeapLiterals (appendFunctionTable m table) lowered.Literals) lowered.Statics) lowered.Roots
+
+/// Sources -> AotModule.
+let compile (opts: Options) : AotModule =
+    compileLowered opts (lowerSources opts)
+
+/// Symbols the module references but does not define (what the linker or runtime must supply).
+let undefinedSymbols (m: AotModule) : string list =
+    let defined = m.Symbols |> Array.map (fun s -> s.Name) |> Set.ofArray
+    Seq.append (m.Relocations |> Seq.map (fun r -> r.Symbol)) (m.DataRelocations |> Seq.map (fun r -> r.Symbol))
+    |> Seq.filter (fun s -> not (defined.Contains s))
+    |> Seq.distinct
+    |> Seq.sort
+    |> List.ofSeq
+
+/// The crypto routines `m` calls (its undefined `crypto_*` symbols, with their helpers) as a module
+/// of their own, to be linked next to `m`; None when `m` calls none.
+let cryptoRoutinesFor (m: AotModule) : AotModule option =
+    match undefinedSymbols m |> List.filter (fun s -> s.StartsWith "crypto_") with
+    | [] -> None
+    | roots -> Some (Js.CryptoBackend.Pack.routinesModule roots)
+
+/// The runtime builtins `mods` call (their undefined symbols an installed runtime pack defines:
+/// the F# runtime, and the native-host runtime with the collector), with their callees, as one module
+/// to be linked next to them; None when they call none.
+let runtimeBuiltinsForAll (opts: Options) (mods: AotModule list) : AotModule option =
+    installPacks ()
+    let defined = mods |> Seq.collect (fun m -> m.Symbols) |> Seq.map (fun s -> s.Name) |> Set.ofSeq
+    match mods |> List.collect undefinedSymbols |> List.distinct
+                |> List.filter (fun s -> not (defined.Contains s) && Js.Runtime.NativeBuiltins.isDefined s) with
+    | [] -> None
+    | roots -> Some (Js.Runtime.NativeBuiltins.compileAotRoots (Set.ofList roots) "fsharp-runtime" (aotOptions opts))
+
+/// `runtimeBuiltinsForAll` of one module.
+let runtimeBuiltinsFor (opts: Options) (m: AotModule) : AotModule option =
+    runtimeBuiltinsForAll opts [ m ]
+
+/// The native-host runtime stubs for a kernel image (rt_kernel_start, rt_closure_entry, rt_proc_entry,
+/// rt_gc glue calling the collector `rt_gc_collect`, rt_oom), as a module of their own. The collector
+/// and the rest of the native-host runtime come from `runtimeBuiltinsForAll` over [program; stubs].
+let kernelRuntime () : AotModule =
+    Js.NativeHostBackend.Stubs.runtimeModule Js.NativeHostBackend.Stubs.KernelWindow.standard (Some "rt_gc_collect")
+
+
+/// Compile the sources and run the entry natively in this process (JIT; `rbtc --run`), for tests
+/// that execute the same F# source under rbt and another compiler. The entry's arguments are
+/// `extraArgs` (e.g. a host buffer address) followed by `opts.EntryArgs`. The native JIT
+/// supplies F# runtime builtins and a 1 MiB semispace (override with RBTC_RUN_HEAP_MB),
+/// not the kernel runtime.
+/// Returns the entry's result.
+let runNative (opts: Options) (extraArgs: int64 list) : int64 =
+    installPacks ()
+    TL.setSourcePaths opts.Sources
+    let savedDefines = Rbt.Compiler.FSharpFrontend.TypedFrontend.defines
+    Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- CompilerDefine :: opts.Defines
+    let main =
+        try TL.buildEntryMain opts.Entry ((extraArgs @ opts.EntryArgs) |> List.map (fun n -> HL.Lit(HL.LInt n)))
+        finally Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- savedDefines
+    use table = new Js.Runtime.NativeFuncTable.NativeFuncTable(4096)
+    let pool = lazy (LiteralPool(8L, Js.QuoteLang.TypedPtr.StringObject.encode))
+    let low =
+        lowerWithLiteralPool pool (fun () ->
+            Js.Runtime.NativeFuncTable.withLoweringHooks table (fun () ->
+                let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
+                let cps = Pipeline.compile m
+                LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false))
+    let runtimeBuiltins jit registry = Js.Runtime.NativeBuiltins.compileJit (Js.Asm.Backend.current ()) jit registry
+    let literals = pool.Value.Bytes
+    let semispace =
+        match System.Environment.GetEnvironmentVariable "RBTC_RUN_HEAP_MB" with
+        | null | "" -> 1 <<< 20
+        | value ->
+            match System.Int32.TryParse value with
+            | true, mb when mb > 0 && mb <= 1023 && int64 mb * (2L <<< 20) + int64 literals.Length + 8192L <= int64 System.Int32.MaxValue ->
+                mb <<< 20
+            | _ -> invalidArg "RBTC_RUN_HEAP_MB" "Expected a positive semispace size in MiB fitting the native heap window"
+    let result, _, _ =
+        Js.Runtime.SemispaceRuntime.compileAndRunNativeWithLiterals semispace true None BuiltinRegistry.empty runtimeBuiltins literals table low
+    result

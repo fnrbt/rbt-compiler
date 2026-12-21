@@ -878,6 +878,15 @@ let throwWithUnwindCountPtr = throwWithUnwindCountBuf
 let getThrowWithUnwindCount () = Marshal.ReadInt64(throwWithUnwindCountBuf)
 let getThrowWithUnwindTookAbort () = Marshal.ReadInt64(throwWithUnwindCountBuf + 40n)
 
+/// Trap code of an exception no catch frame takes, in AOT code.
+[<Literal>]
+let UncaughtExceptionTrap = 0x52
+
+/// An AOT throw that finds no catch frame. There is no host activation to return the exception
+/// to (a JIT entry's epilogue): the exception value is already in Context.ExceptionValue, and
+/// the CPU traps, so a kernel reports it rather than running on with a made-up value.
+let private aotUncaughtThrow () : S = Instr(Js.Asm.Masm.trap UncaughtExceptionTrap)
+
 let private smiLit (n: int) : Atom =
     Lit (int64 ((n <<< 3) ||| 1))
 
@@ -1472,6 +1481,11 @@ let private gcBitmapFrameHeaderWords = 6
 let private gcArgsAreaFrameWords = 4
 let private gcArgsAreaFrameBytes = 32
 
+/// JIT-mode resolution of `Intrinsic.SymbolAddress` names (AOT code gets relocations instead).
+let mutable private jitSymbolResolver : string -> int64 option = fun _ -> None
+let setJitSymbolResolver (resolver: string -> int64 option) = jitSymbolResolver <- resolver
+let getJitSymbolResolver () = jitSymbolResolver
+
 let private hasGcTrampoline () =
     gcTrampolineAddr <> 0L
     || (CodegenThread.AotState |> Option.exists (fun a -> a.Options.GcTrampolineSymbol.IsSome))
@@ -1493,6 +1507,15 @@ let private emitHeapExhaustedCall () =
     match CodegenThread.AotState |> Option.bind (fun a -> a.Options.HeapExhaustedSymbol) with
     | Some sym -> CallExternalSym sym
     | None -> CallAddr heapExhaustedAddr
+
+/// A pre-built RangeError thrower the host does not define: not registered (JIT), or not mapped
+/// to an external symbol (AOT), where a heap-exhausted handler stands in for it.
+let private isUndefinedPrebuiltThrower (builtins: BuiltinRegistry) (name: string) =
+    Array.contains name Js.QuoteLang.TypedPtr.PrebuiltRangeError.throwerNames
+    && hasHeapExhausted ()
+    && (match CodegenThread.AotState with
+        | Some aot -> not (aot.Options.ExternalBuiltinSymbols.ContainsKey name)
+        | None -> not (BuiltinRegistry.isRegistered builtins name))
 
 let private emitOldAllocCall () =
     match CodegenThread.AotState |> Option.bind (fun a -> a.Options.OldAllocSymbol) with
@@ -4188,6 +4211,8 @@ type private CoalescedAllocGroup = {
 }
 
 let private isPureCoalesceIntrinsic = function
+    // AOT emits a relocation, JIT resolves the address at compile time.
+    | SymbolAddress _
     | FloatSqrt | FloatFromInt | FloatAdd | FloatSub | FloatMul | FloatDiv
     | FloatToInt | FloatCmp | FloatCeil | FloatFloor | FloatTrunc | FloatNearest
     | FloatMin | FloatMax
@@ -4325,8 +4350,11 @@ let computeAllocSafepointRoots (expr: Expr) : VReg array array =
 let computeAllocSafepointRootsForTesting (expr: Expr) : VReg array array =
     computeAllocSafepointRoots expr
 
+// Match genRegisteredBuiltinCall: AOT links external symbols without a JIT
+// address. Their effects still matter for live roots and transitive callers.
 let private registeredBuiltinMaySafepoint (builtins: BuiltinRegistry) name =
-    BuiltinRegistry.isRegistered builtins name
+    (BuiltinRegistry.isRegistered builtins name
+     || (CodegenThread.AotState.IsSome && not (isHeapRecordConstructorName name)))
     && not (match tryPackInlineBuiltin name with Some entry -> entry.NeverSafepoints | None -> false)
     && BuiltinRegistry.maySafepoint builtins name
 
@@ -4347,6 +4375,7 @@ let private lowBuiltinIsInlineOnlyCodegen name args =
     | "AllocPtrSet", [_]
     | "AllocBytes", [_]
     | "AllocBytes", [_; Lit _]
+    | "HeapExhausted", [_; _]
     | "HeapBase", []
     | "CtxPtr", []
     | "CodeAddr", [Lit _]
@@ -6380,6 +6409,16 @@ let rec private genPrimopWithCallerSaved
     | LowIntrinsic(MemBarrier), [] ->
         Instr(Masm.fence ())
 
+    // Address of a link-time symbol. AOT: a fixed 64-bit immediate with an Abs64 relocation;
+    // JIT: the host resolves the name (`setJitSymbolResolver`).
+    | LowIntrinsic(SymbolAddress sym), [] ->
+        match CodegenThread.AotState with
+        | Some _ -> MovSymAddr(Reg.R0, sym)
+        | None ->
+            match jitSymbolResolver sym with
+            | Some addr -> Instr(Mc.movImm Reg.R0 addr)
+            | None -> failwithf "SymbolAddress: symbol '%s' has no address outside AOT compilation (no JIT resolver knows it)" sym
+
     // Float intrinsics — inline SSE (no call needed)
     | LowIntrinsic(FloatSqrt), [bits] ->
         seqList [
@@ -6998,6 +7037,26 @@ let rec private genPrimopWithCallerSaved
     // A captured JIT code address as a value (QuoteLang codeAddress): an address
     // site, so the snapshot loader relocates it with the code.
     | LowBuiltin("CodeAddr"), [Lit addr] -> MovAddrSlot(Reg.R0, addr)
+
+    // The heap-exhausted handler, called explicitly (QuoteLang heapExhausted): reason and aux
+    // in the first two argument registers and, like the allocation paths' call, pushed as two
+    // words. It does not return; without a handler the code traps.
+    | LowBuiltin("HeapExhausted"), [reason; aux] ->
+        if hasHeapExhausted () then
+            seqList [
+                loadAtomTo ctx reason Reg.R1
+                loadAtomTo ctx aux Reg.R2
+                Instr(Mc.push [Reg.R1])
+                Instr(Mc.push [Reg.R2])
+                Instr(Mc.pop [Js.Asm.Abi.arg 1])
+                Instr(Mc.pop [Js.Asm.Abi.arg 0])
+                Instr(Mc.alignSp ())
+                Instr(pushWords [ Rg (Js.Asm.Abi.arg 0); Rg (Js.Asm.Abi.arg 1) ])
+                emitHeapExhaustedCall ()
+                Instr(Masm.trap 0)
+            ]
+        else
+            Instr(Masm.trap 0)
 
     // Heap base address (R14 register)
     | LowBuiltin("HeapBase"), [] ->
@@ -7901,7 +7960,9 @@ let rec private genPrimopWithCallerSaved
               EmitPrimop = genPrimopWithCallerSaved ctx builtins callerSavedRegs }
         match pack.Emit emitArgs with
         | Some code -> code
-        | None when BuiltinRegistry.isRegistered builtins name ->
+        | None when BuiltinRegistry.isRegistered builtins name || CodegenThread.AotState.IsSome ->
+            // In AOT code, as for any other builtin: a call of the external symbol (a runtime
+            // module such as NativeBuiltins.compileAot provides it).
             genRegisteredBuiltinCall ctx builtins callerSavedRegs name args
         | None -> failwithf "Invalid primop: %A with %d args" primop (List.length args)
 
@@ -7936,6 +7997,19 @@ let rec private genPrimopWithCallerSaved
 
     // Pre-compiled builtins - look up address or symbolic external name and generate call.
     // Must save/restore caller-saved registers since builtins clobber them.
+    // A pre-built RangeError thrower (QuoteLang's Str.create / Str.sub on a bad length) in code
+    // for a host that does not define it -- a native runtime, JIT or AOT, without the JS engine:
+    // the heap-exhausted handler (UndefinedThrowerReason, aux = the error's index). Neither
+    // returns. A JS host registers the throwers, and its calls are unchanged.
+    | LowBuiltin(name), [] when isUndefinedPrebuiltThrower builtins name ->
+        let index = System.Array.IndexOf(Js.QuoteLang.TypedPtr.PrebuiltRangeError.throwerNames, name)
+        seqList [
+            Instr(Mc.alignSp ())
+            Instr(pushWords [ Imm Js.QuoteLang.TypedPtr.PrebuiltRangeError.UndefinedThrowerReason; Imm (int64 index) ])
+            emitHeapExhaustedCall ()
+            Instr(Masm.trap 0)
+        ]
+
     | LowBuiltin(name), _ when BuiltinRegistry.isRegistered builtins name || (CodegenThread.AotState.IsSome && not (isHeapRecordConstructorName name)) ->
         genRegisteredBuiltinCall ctx builtins callerSavedRegs name args
 
@@ -9447,18 +9521,38 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
             let twuCountAddr = uint64 (int64 throwWithUnwindCountPtr)
             let twuValueAddr = uint64 (int64 throwWithUnwindCountPtr + 8L)
             let twuSiteIdAddr = uint64 (int64 throwWithUnwindCountPtr + 24L)
+            let aot = CodegenThread.AotState.IsSome
+            // Diagnostic: increment counter, store value and siteId. JIT only: the counters sit
+            // at fixed addresses of this process, which AOT code must not embed.
+            let diagnostics =
+                if aot then Nil
+                else
+                    seqList [
+                        Instr(atomicIncQwordBytes twuCountAddr)
+                        Instr(Mc.push [Reg.R1; Reg.R2])
+                        Instr(Mc.movImmFixed Reg.R1 twuValueAddr)
+                        Instr(Mc.st64 Reg.R1 0 Reg.R0)  // store last exception value
+                        Instr(Mc.movImmFixed Reg.R1 twuSiteIdAddr)
+                        Instr(Mc.movImmFixed Reg.R2 (uint64 siteId))
+                        Instr(Mc.st64 Reg.R1 0 Reg.R2)  // store site ID
+                        Instr(Mc.pop [Reg.R1; Reg.R2]) ]
+            let abortPath =
+                if aot then aotUncaughtThrow ()
+                else
+                    seqList [
+                        // No catch frame in chain: abort current JS activation.
+                        // Preserve exception payload and jump directly to the main-entry epilogue
+                        // when one is active. Protected/runtime callback calls deliberately clear
+                        // EntryRBP; in that case return through the current function frame so the
+                        // caller can observe Context.ExceptionValue instead of dereferencing null.
+                        restoreEntryExnChain ctx
+                        loadContextField Reg.R7 Context.EntryRBP  // EntryRBP from context
+                        (Context.syncAllocPtr ())   // sync alloc ptr before escaping
+                        Br(Cond.CZero Reg.R7, "throw_abort_no_entry", "throw_abort_entry") ]
             acc.Add(LabelBlock [
                 ("throw_start", seqList [
                     loadAtom ctx value
-                    // Diagnostic: increment counter, store value and siteId
-                    Instr(atomicIncQwordBytes twuCountAddr)
-                    Instr(Mc.push [Reg.R1; Reg.R2])
-                    Instr(Mc.movImmFixed Reg.R1 twuValueAddr)
-                    Instr(Mc.st64 Reg.R1 0 Reg.R0)  // store last exception value
-                    Instr(Mc.movImmFixed Reg.R1 twuSiteIdAddr)
-                    Instr(Mc.movImmFixed Reg.R2 (uint64 siteId))
-                    Instr(Mc.st64 Reg.R1 0 Reg.R2)  // store site ID
-                    Instr(Mc.pop [Reg.R1; Reg.R2])
+                    diagnostics
                     // The exception value goes to the context now (R0 keeps it too):
                     // both paths below need it there, and nothing below clobbers R0.
                     storeContextField Context.ExceptionValue Reg.R0
@@ -9473,17 +9567,7 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
                     Instr(Mc.mov Reg.SP Reg.R2)
                     Instr(Mc.jumpReg Reg.R8)
                 ])
-                ("throw_abort", seqList [
-                    // No catch frame in chain: abort current JS activation.
-                    // Preserve exception payload and jump directly to the main-entry epilogue
-                    // when one is active. Protected/runtime callback calls deliberately clear
-                    // EntryRBP; in that case return through the current function frame so the
-                    // caller can observe Context.ExceptionValue instead of dereferencing null.
-                    restoreEntryExnChain ctx
-                    loadContextField Reg.R7 Context.EntryRBP  // EntryRBP from context
-                    (Context.syncAllocPtr ())   // sync alloc ptr before escaping
-                    Br(Cond.CZero Reg.R7, "throw_abort_no_entry", "throw_abort_entry")
-                ])
+                ("throw_abort", abortPath)
                 ("throw_abort_entry", seqList [
                     Frame.restoreManagedPreservedFrom Reg.R7
                     Instr(Mc.mov framePtr Reg.R7)
@@ -10033,6 +10117,8 @@ let rematerializeAddressesForTesting (builtins: BuiltinRegistry) (prog: Program)
 let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] =
     let directPrimBranch = directPrimBranchEnabled()
     let prog = LowIR.normalizeSemanticBuiltinProgram prog
+    // Self tail calls become jumps (a join block with GotoArgs), before the passes that read joins.
+    let prog = LowIR.selfTailCallsToLoops prog
     // Before join arguments become assignments: the address classification wants
     // join parameters as parameters.
     let prog = rematerializeAddressesAcrossSafepoints builtins (inferFunctionMaySafepoints builtins prog) prog
@@ -10414,6 +10500,10 @@ let private jitEmitIndirectCallBadTarget (cfg: JitCfg) (badLbl: int) (targetReg:
     jitTerm cfg badLbl (CJmp contLbl)
 
 let private jitEmitExecIntervalGuard (cfg: JitCfg) (entryBlock: int) (targetReg: Reg) (okLbl: int) (badLbl: int) =
+    // The guard reads the JIT's executable-interval table at fixed process addresses. AOT code
+    // has no such table (its code is linked; a closure's target comes from the function
+    // table), so it calls directly; embedding the JIT's addresses would fault at run time.
+    if CodegenThread.AotState.IsSome then jitTerm cfg entryBlock (CJmp okLbl) else
     let loopLbl = jitNewBlock cfg
     let checkEndLbl = jitNewBlock cfg
     let nextLbl = jitNewBlock cfg
@@ -10469,9 +10559,8 @@ let private jitEnsureGcTrampolineHelper (cfg: JitCfg) : int =
     match cfg.GcTrampolineHelper with
     | Some idx -> idx
     | None ->
-        let idx = jitNewBlock cfg
+        let idx = jitRootLabel cfg jitGcTrampolineHelperLabel
         cfg.GcTrampolineHelper <- Some idx
-        cfg.Labels.[jitGcTrampolineHelperLabel] <- idx
         // A frame of its own: the caller's bitmap root frame (pushed last before
         // the call) is then at FP+16 on every target, and leaving the frame
         // restores SP after the alignment.
@@ -11651,15 +11740,17 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     let twuCountAddr = uint64 (int64 throwWithUnwindCountPtr)
                     let twuValueAddr = uint64 (int64 throwWithUnwindCountPtr + 8L)
                     let twuSiteIdAddr = uint64 (int64 throwWithUnwindCountPtr + 24L)
+                    let aot = CodegenThread.AotState.IsSome
                     jitFlattenS cfg curBlock (loadAtom ctx value) |> ignore
-                    jitEmit cfg curBlock (CRaw (atomicIncQwordBytes twuCountAddr))
-                    jitEmit cfg curBlock (CRaw (Mc.push [Reg.R1; Reg.R2]))
-                    jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R1 twuValueAddr))
-                    jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R1 0 Reg.R0))
-                    jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R1 twuSiteIdAddr))
-                    jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R2 (uint64 siteId)))
-                    jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R1 0 Reg.R2))
-                    jitEmit cfg curBlock (CRaw (Mc.pop [Reg.R1; Reg.R2]))
+                    if not aot then
+                        jitEmit cfg curBlock (CRaw (atomicIncQwordBytes twuCountAddr))
+                        jitEmit cfg curBlock (CRaw (Mc.push [Reg.R1; Reg.R2]))
+                        jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R1 twuValueAddr))
+                        jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R1 0 Reg.R0))
+                        jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R1 twuSiteIdAddr))
+                        jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R2 (uint64 siteId)))
+                        jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R1 0 Reg.R2))
+                        jitEmit cfg curBlock (CRaw (Mc.pop [Reg.R1; Reg.R2]))
                     // The exception value goes to the context now (R0 keeps it too):
                     // both paths below need it there, and nothing below clobbers R0.
                     jitFlattenS cfg curBlock (storeContextField Context.ExceptionValue Reg.R0) |> ignore
@@ -11667,8 +11758,9 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     let twuChainAddr = uint64 (int64 throwWithUnwindCountPtr + 32L)
                     // R9 as the address temp: no throw target reads it (the unwind
                     // path below overwrites it; R9 is not preserved across calls).
-                    jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R9 twuChainAddr))
-                    jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R9 0 Reg.R2))
+                    if not aot then
+                        jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R9 twuChainAddr))
+                        jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R9 0 Reg.R2))
                     let abortBlock = jitNewBlock cfg
                     let unwindBlock = jitNewBlock cfg
                     jitTerm cfg curBlock (CJcc(Cond.CZero Reg.R2, abortBlock, unwindBlock))
@@ -11680,19 +11772,23 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     jitEmit cfg unwindBlock (CRaw (Mc.jumpReg Reg.R8))
                     jitTerm cfg unwindBlock CRet
                     let twuAbortAddr = uint64 (int64 throwWithUnwindCountPtr + 40L)
-                    jitEmit cfg abortBlock (CRaw (atomicIncQwordBytes twuAbortAddr))
-                    jitFlattenS cfg abortBlock (restoreEntryExnChain ctx) |> ignore
-                    jitFlattenS cfg abortBlock (loadContextField Reg.R7 Context.EntryRBP) |> ignore
-                    jitFlattenS cfg abortBlock ((Context.syncAllocPtr ())) |> ignore
-                    let abortEntryBlock = jitNewBlock cfg
-                    let abortNoEntryBlock = jitNewBlock cfg
-                    jitTerm cfg abortBlock (CJcc(Cond.CZero Reg.R7, abortNoEntryBlock, abortEntryBlock))
-                    jitFlattenS cfg abortEntryBlock (Frame.restoreManagedPreservedFrom Reg.R7) |> ignore
-                    jitEmit cfg abortEntryBlock (CRaw (Mc.mov framePtr Reg.R7))
-                    jitFlattenS cfg abortEntryBlock (Frame.leave ()) |> ignore
-                    jitTerm cfg abortEntryBlock CRet
-                    jitFlattenS cfg abortNoEntryBlock (Frame.leave ()) |> ignore
-                    jitTerm cfg abortNoEntryBlock CRet
+                    if aot then
+                        jitFlattenS cfg abortBlock (aotUncaughtThrow ()) |> ignore
+                        jitTerm cfg abortBlock CRet
+                    else
+                        jitEmit cfg abortBlock (CRaw (atomicIncQwordBytes twuAbortAddr))
+                        jitFlattenS cfg abortBlock (restoreEntryExnChain ctx) |> ignore
+                        jitFlattenS cfg abortBlock (loadContextField Reg.R7 Context.EntryRBP) |> ignore
+                        jitFlattenS cfg abortBlock ((Context.syncAllocPtr ())) |> ignore
+                        let abortEntryBlock = jitNewBlock cfg
+                        let abortNoEntryBlock = jitNewBlock cfg
+                        jitTerm cfg abortBlock (CJcc(Cond.CZero Reg.R7, abortNoEntryBlock, abortEntryBlock))
+                        jitFlattenS cfg abortEntryBlock (Frame.restoreManagedPreservedFrom Reg.R7) |> ignore
+                        jitEmit cfg abortEntryBlock (CRaw (Mc.mov framePtr Reg.R7))
+                        jitFlattenS cfg abortEntryBlock (Frame.leave ()) |> ignore
+                        jitTerm cfg abortEntryBlock CRet
+                        jitFlattenS cfg abortNoEntryBlock (Frame.leave ()) |> ignore
+                        jitTerm cfg abortNoEntryBlock CRet
                     deliver itemCont (jitNewBlock cfg)
                     iterating <- false
 
@@ -11746,6 +11842,8 @@ let private reportNativeFrame observer frameSize isMain =
 let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) frameObserver : CFunc =
     let directPrimBranch = directPrimBranchEnabled()
     let prog = LowIR.normalizeSemanticBuiltinProgram prog
+    // Self tail calls become jumps (a join block with GotoArgs), before the passes that read joins.
+    let prog = LowIR.selfTailCallsToLoops prog
     // Before join arguments become assignments: the address classification wants
     // join parameters as parameters.
     let prog = rematerializeAddressesAcrossSafepoints builtins (inferFunctionMaySafepoints builtins prog) prog
@@ -12081,10 +12179,8 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         if cfg.Blocks.[blockIdx].Insns.Count > 1 then
             compactBlockInstructions cfg.Blocks.[blockIdx]
 
-    // Build CFunc for emission. Placement roots stay limited to <main> and real
-    // function entries; LabelMap is diagnostic and may include scoped local
-    // labels/helper blocks so tests can inspect generated code shape without
-    // making those labels executable roots.
+    // Each function, including the shared GC trampoline, owns one contiguous
+    // code range. Diagnostic labels and local continuations are not roots.
     let placementRoots =
         cfg.RootLabels
         |> Seq.map (fun name -> cfg.Labels.[name])
@@ -12228,7 +12324,8 @@ let compileProgramToAotModule
                       Section = ".text"
                       Offset = startOff
                       Size = size
-                      IsExported = (name = "<main>" || options.ExportedSymbols.Contains name) }
+                      IsExported = (name = "<main>" || options.ExportedSymbols.Contains name)
+                      Align = 0 }
                 let frameSize =
                     match aotState.FuncFrameSizes.TryGetValue name with
                     | true, fs -> fs
@@ -12247,8 +12344,10 @@ let compileProgramToAotModule
             { Arch = target.Arch
               Text = code
               Rodata = [||]
+              Data = [||]
               Symbols = symbols
               Relocations = Array.ofList relocs
+              DataRelocations = [||]
               GcTable = gcEntries.ToArray() }
         finally
             CodegenThread.AotState <- saved)

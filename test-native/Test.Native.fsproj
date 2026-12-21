@@ -1,0 +1,57 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The JS-free part of the compiler test suite. It links the test-cps groups that need only the compiler core and
+    the F# language pack (no js/ project, no Rbt.Unicode.Core), plus the front-end-to-native tests, so the
+    backend and the native/AOT path can be tested on a machine without the browser runtime. test-cps remains the
+    full suite.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <TargetFramework>net10.0</TargetFramework>
+    <DefineConstants>$(DefineConstants);TEST_NATIVE</DefineConstants>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\test-cps\TestRegs.fs" Link="TestRegs.fs" />
+    <Compile Include="..\test-cps\StructuredAsmTests.fs" Link="StructuredAsmTests.fs" />
+    <Compile Include="..\test-cps\CpsOptimizeTests.fs" Link="CpsOptimizeTests.fs" />
+    <Compile Include="..\test-cps\LinearCpsOptimizeTests.fs" Link="LinearCpsOptimizeTests.fs" />
+    <Compile Include="..\test-cps\SsaDeadPhiTests.fs" Link="SsaDeadPhiTests.fs" />
+    <Compile Include="..\test-cps\CfgAssemblyTests.fs" Link="CfgAssemblyTests.fs" />
+    <Compile Include="..\test-cps\CpsEmitTests.fs" Link="CpsEmitTests.fs" />
+    <Compile Include="..\test-cps\ClosureConvertRawFloatTests.fs" Link="ClosureConvertRawFloatTests.fs" />
+    <Compile Include="..\test-cps\MasmTests.fs" Link="MasmTests.fs" />
+    <Compile Include="..\test-cps\Arm64EncodingTests.fs" Link="Arm64EncodingTests.fs" />
+    <Compile Include="..\test-cps\GeneralizationTests.fs" Link="GeneralizationTests.fs" />
+    <Compile Include="FrontendNativeTests.fs" />
+    <Compile Include="IntrinsicStubTests.fs" />
+    <Compile Include="NoAllocMarkTests.fs" />
+    <Compile Include="MachineIntrinsicsTests.fs" />
+    <Compile Include="RawOverlayTests.fs" />
+    <Compile Include="AotFrontDoorTests.fs" />
+    <Compile Include="CryptoPackTests.fs" />
+    <Compile Include="OsPreludeProbeTests.fs" />
+    <None Include="OsPrelude.fs.txt" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="FrontendLanguageTests.fs" />
+    <Compile Include="NativeBuiltinsTests.fs" />
+    <Compile Include="NativeHostTests.fs" />
+    <Compile Include="StaticScalarGlobalsTests.fs" />
+    <Compile Include="HeapEntryRootsTests.fs" />
+    <Compile Include="SpanMemoryTests.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\compiler\Compiler.fsproj" />
+    <ProjectReference Include="..\compiler\FSharp\Compiler.FSharp.fsproj" />
+    <ProjectReference Include="..\compiler\Machine\Compiler.Machine.fsproj" />
+    <ProjectReference Include="..\compiler\Crypto\Compiler.Crypto.fsproj" />
+    <ProjectReference Include="..\compiler\FSharpFrontend\Core\Compiler.FSharpFrontend.Core.fsproj" />
+    <ProjectReference Include="..\compiler\Native\Compiler.Native.fsproj" />
+    <ProjectReference Include="..\compiler\NativeHost\Compiler.NativeHost.fsproj" />
+  </ItemGroup>
+
+</Project>

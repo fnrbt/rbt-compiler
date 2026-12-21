@@ -471,10 +471,28 @@ let private jsStringHeaderExpr (len: HL.Expr) =
 let private arrayIntLoad (address: HL.Expr) =
     HL.Load(W32, LoadKind.stated ValueKind.Int, address)
 
+/// The start of a block of `bytes` bytes written at the allocation pointer and committed later
+/// (AllocPtrSet past its end). The allocation pointer is used when the block ends at or before
+/// the context's AllocEnd; otherwise `fallback` allocates it (an AllocBytes, which collects and
+/// then reports a heap with no room). The AllocPtr safepoint only guarantees the pointer is below
+/// AllocEnd, not that a block of more than 8 bytes fits: a runtime without the JS nursery reserve
+/// (Context.nurseryReserveBytes) has AllocEnd at the real end of its semispace, and a block past
+/// it was written over whatever follows.
+let private allocAtPtrExpr (bytes: HL.Expr) (fallback: HL.Expr) =
+    let p = freshIdent "__alloc_at_ptr"
+    let allocEnd =
+        HL.Load(W64, LoadKind.stated ValueKind.Int,
+                HL.Op(IAdd W64, [HL.runtimeBuiltin "CtxPtr" []; HL.Lit (HL.LInt Js.IR.RuntimeContextLayout.AllocEnd)]))
+    HL.Let([p], HL.runtimeBuiltin "AllocPtr" [],
+        HL.IfRawBool(
+            HL.Op(ICmp(W64, Le), [HL.Op(IAdd W64, [HL.Var p; bytes]); allocEnd]),
+            HL.Var p,
+            fallback))
+
 /// The block of a new string of `len` code units (Str.create, Str.sub). A short one is
-/// written at the allocation pointer, inside the nursery reserve (Context.nurseryReserveBytes,
-/// 64 KB); a long one is allocated with its size (AllocBytes: checked against the nursery,
-/// twice), so it cannot run past the semispace. A length the header cannot hold (24 bits:
+/// written at the allocation pointer when it fits below AllocEnd (allocAtPtrExpr) and allocated
+/// with its size otherwise; a long one is always allocated with its size (AllocBytes: checked
+/// against the nursery, twice), so neither can run past the semispace. A length the header cannot hold (24 bits:
 /// TypedPtr.PrebuiltRangeError.MaxStringLength) or a negative one throws RangeError "Invalid
 /// string length"; it used to wrap the length field silently (`s + s` past 2^24 code units). A
 /// block the heap has no room for throws the same error.
@@ -489,7 +507,9 @@ let private jsStringAllocExpr (len: HL.Expr) =
         HL.IfRawBool(
             HL.Op(ICmp(W64, Lt), [len; HL.Lit (HL.LInt 0L)]),
             HL.Seq(statedJsValue (HL.javaScriptBuiltin "js_throw_invalid_string_length" []), HL.Lit (HL.LInt 0L)),
-            HL.runtimeBuiltin "AllocPtr" []),
+            allocAtPtrExpr bytes
+                (HL.runtimeBuiltin "AllocBytes"
+                    [bytes; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.PrebuiltRangeError.InvalidStringLength)])),
         HL.IfRawBool(
             HL.Op(ICmp(W64, Gt), [len; HL.Lit (HL.LInt limits)]),
             HL.Seq(statedJsValue (HL.javaScriptBuiltin "js_throw_invalid_string_length" []), HL.Lit (HL.LInt 0L)),
@@ -505,6 +525,8 @@ let private heapRefOfAddress (addr: HL.Expr) =
     let r = freshIdent "__heap_ref" |> Ident.withKind ValueKind.Ref
     HL.Let([r], HL.Op(ISub W64, [addr; runtimeBuiltin "HeapBase" []]), HL.Var r)
 
+/// (Its 8-byte block needs no check against AllocEnd: AllocPtr is below AllocEnd, and both are
+/// 8-aligned.)
 let private stringFromCodeUnitExpr (code: HL.Expr) =
     let v = freshIdent "__js_string_char"
     let charRef = HL.Var v
@@ -538,7 +560,8 @@ let private jsRuntimeStringLiteralExpr (s: string) =
     let bump = runtimeBuiltin "AllocPtrSet" [HL.Op(IAdd W64, [stringRef; intLit (int64 alignedSize)])]
     let offset = heapRefOfAddress stringRef
     let body = (stores @ [bump; offset]) |> List.rev |> List.reduce (fun acc stmt -> HL.Seq(stmt, acc))
-    HL.Let([stringId], runtimeBuiltin "AllocPtr" [], body)
+    let size = intLit (int64 alignedSize)
+    HL.Let([stringId], allocAtPtrExpr size (runtimeBuiltin "AllocBytes" [size]), body)
 
 let private jsHeapAbsExpr (value: HL.Expr) =
     HL.Op(IAdd W64, [zext32To64 value; runtimeBuiltin "HeapBase" []])
@@ -1728,6 +1751,13 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         requireRawMemory mi.Name
         let! (bytesImp, _, env') = child env bytesExpr
         return (runtimeBuiltin "AllocBytes" [bytesImp], TInt64, env')
+
+    // heapExhausted(reason, aux) - call the runtime's heap-exhausted handler (does not return)
+    | Call(None, mi, [reasonExpr; auxExpr]) when mi.Name = "heapExhausted" && mi.DeclaringType.Name = "QuoteLang" ->
+        requireRawMemory mi.Name
+        let! (reasonImp, _, env') = child env reasonExpr
+        let! (auxImp, _, env'') = child env' auxExpr
+        return (runtimeBuiltin "HeapExhausted" [reasonImp; auxImp], TInt64, env'')
 
     // codeAddress(addr) - a captured JIT code address as a value: an address site
     | Call(None, mi, [addrExpr]) when mi.Name = "codeAddress" && mi.DeclaringType.Name = "QuoteLang" ->
@@ -4808,7 +4838,8 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let offset = heapRefOfAddress (HL.Var (Ident.gen v))
         let allStmts = stores @ [bump; offset]
         let seqAll = allStmts |> List.rev |> List.reduce (fun acc s -> HL.Seq(s, acc))
-        return (HL.Let([Ident.gen v], runtimeBuiltin "AllocPtr" [], seqAll), TInt64, env)
+        let size = HL.Lit (HL.LInt (int64 alignedSize))
+        return (HL.Let([Ident.gen v], allocAtPtrExpr size (runtimeBuiltin "AllocBytes" [size]), seqAll), TInt64, env)
 
     // Str.sub: int64 → int64 → int64 → int64 (create + W16 copy + finish in one)
     | Call(None, mi, [sExpr; startExpr; lenExpr])
@@ -5274,7 +5305,9 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let storeBits = HL.Store(W64, HL.Op(IAdd W64, [HL.Var (Ident.gen v); HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.NumberBits)]), bitsImp)
         let bump = runtimeBuiltin "AllocPtrSet" [HL.Op(IAdd W64, [HL.Var (Ident.gen v); HL.Lit (HL.LInt 16L)])]
         let offset = heapRefOfAddress (HL.Var (Ident.gen v))
-        return (HL.Let([Ident.gen v], runtimeBuiltin "AllocPtr" [],
+        // 16 bytes: AllocPtr is only known to be below AllocEnd (allocAtPtrExpr).
+        let size = HL.Lit (HL.LInt 16L)
+        return (HL.Let([Ident.gen v], allocAtPtrExpr size (runtimeBuiltin "AllocBytes" [size]),
                    HL.Seq(storeHeader, HL.Seq(storeBits, HL.Seq(bump, offset)))), TInt64, env')
 
     // Num.bits: int64 → int64 (load64 at offset 4)

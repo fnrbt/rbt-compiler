@@ -370,6 +370,15 @@ let private smiLit (n: int64) = (n <<< 3) ||| 1L
 let private runCpsJitWithGc label (program: CPS.CpsProgram) =
     let optimized =
         withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram program)
+#if TEST_NATIVE
+    use table = new Js.Runtime.NativeFuncTable.NativeFuncTable(1024)
+    let low =
+        Js.Runtime.NativeFuncTable.withLoweringHooks table (fun () ->
+            Js.IR.LowerToLowIR.lowerProgram optimized false false)
+    use heap = new Js.NativeHostBackend.NativeHeapHost.NativeHeap(1 <<< 20)
+    let result = Js.NativeHostBackend.NativeHeapHost.run heap table true low
+    optimized, low, result, heap.GcCount
+#else
     let low = Js.IR.LowerToLowIR.lowerProgram optimized true false
     let jit = Js.Program.ensureJitInitialized ()
     let func, _codeBytes = Js.Compile.Compile.compileLowProgramForTesting jit low
@@ -377,6 +386,7 @@ let private runCpsJitWithGc label (program: CPS.CpsProgram) =
     let result = Js.Compile.Compile.runWithHeapNamed ("cps-sroa-" + label) func
     let afterGc = Js.Runtime.Builtins.gcMinorCount ()
     optimized, low, result, afterGc - beforeGc
+#endif
 
 let private forceNextGcCps (body: CPS.CpsExpr) : CPS.CpsExpr =
     let ap = Js.IR.Ident.genStated "sroa_ap" ValueKind.RawAddr
@@ -393,7 +403,7 @@ let private forceNextGcCps (body: CPS.CpsExpr) : CPS.CpsExpr =
             CPS.CpsLetPrim(
                 endAddr,
                 CPS.CpsOp(IAdd W64),
-                [CPS.CpsVar ctx; CPS.CpsConst Js.Runtime.Context.ContextOffsets.AllocEnd],
+                [CPS.CpsVar ctx; CPS.CpsConst Js.IR.RuntimeContextLayout.AllocEnd],
                 CPS.CpsStore(W64, CPS.CpsVar endAddr, CPS.CpsVar ap, body))))
 
 let private testCrossBranchOptionSomeEliminated () =

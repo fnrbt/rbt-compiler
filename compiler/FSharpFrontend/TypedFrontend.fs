@@ -43,6 +43,10 @@ let private isReferenceOption (o: string) =
     o.StartsWith("-r:", StringComparison.Ordinal)
     || o.StartsWith("--reference:", StringComparison.Ordinal)
 
+/// Conditional-compilation symbols for the checked sources: each becomes `--define:X`, so `#if X`
+/// blocks are taken. Empty by default. Set before checking; part of the checked-project cache key.
+let mutable defines : string list = []
+
 /// Build project options from the same inputs the existing harness takes.
 ///
 /// Reference resolution has two modes, chosen by what is actually on the command line:
@@ -89,6 +93,8 @@ let private projectOptionsFor (checker: FSharpChecker) (paths: string list) =
                 Array.append flags refs
             else
                 Array.append opts.OtherOptions (Array.ofList (platformAssemblyReferences ()))
+        let otherOptions =
+            Array.append otherOptions (defines |> List.map (fun d -> "--define:" + d) |> Array.ofList)
         { opts with
             ProjectFileName = Path.Combine(projectDir, "TypedFrontend.fsproj")
             SourceFiles = Array.ofList paths
@@ -113,7 +119,7 @@ let rec parseAndCheckFSharpMany (paths: string list) =
     match checkedProjects with
     | None -> parseAndCheckFSharpManyUncached paths
     | Some cache ->
-        let key = String.concat "\n" paths
+        let key = String.concat "\n" (paths @ (defines |> List.map (fun d -> "--define:" + d)))
         match cache.TryGetValue key with
         | true, results -> results
         | _ ->

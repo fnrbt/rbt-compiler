@@ -1,0 +1,322 @@
+/// The native-host language pack: builtins for programs that run on a native heap
+/// (Js.Runtime.NativeHostLayout) with no JS runtime - an AOT image, a freestanding kernel and
+/// its processes, a test host. Installed next to a front end's pack (Backend.install).
+///
+/// Context access (R14 = heap base; the RuntimeContext is at R14 - ContextSize, the native host
+/// block below it, so a negative offset reaches a host field):
+///   ctx_self_addr ()        the RuntimeContext address
+///   ctx_read64 off          the 64-bit context word at `off`
+///   ctx_write64 off v       store it (off = AllocPtr also moves the allocation pointer)
+///   reload_alloc_ptr ()     reload the allocation pointer from the context
+///   gc_slot_bytes ()        bytes per heap slot (4: references are 32-bit offsets)
+///   obj_addr x              the absolute address of heap object `x` (moves at a collection)
+/// Calls:
+///   call_raw0 code / call_raw1 code a / call_raw2 code a b / call_raw3 code a b c
+///                           native-ABI call of machine code at `code` with the arguments in
+///                           the native argument registers (x64 SysV: RDI, RSI, RDX); the
+///                           result is the native return register. The callee keeps the native
+///                           callee-saved registers (so R12/R14/R15/R3/FP survive) and does not
+///                           touch the heap; the allocation pointer is synced before and
+///                           reloaded after.
+///   call_closure0 c / call_closure1 c a
+///                           call the closure at absolute address `c` (obj_addr of a closure of
+///                           this heap) with unit / with `a`, as F# code would.
+///   proc_entry_addr ()      the address of the runtime's fresh-stack entry stub (rt_proc_entry)
+/// Switching:
+///   process_switch save load ctx
+///                           save this stack's resume state into `save` ([0] SP, [8] FP, [16] R3),
+///                           load the state at `load`, make `ctx` (a RuntimeContext address) the
+///                           current heap (R14 := ctx + ContextSize, R12 := [ctx + AllocPtr])
+///                           and resume there. Returns 0 when something switches back to `save`.
+///                           A fresh stack is entered with [SP] = the code to run and
+///                           [SP + 8] = the R15 value; see `freshStackWords`.
+module Js.NativeHostBackend.Pack
+
+open Js.IR
+open Js.IR.LowCodeGen
+open Js.IR.LowIR
+open Js.IR.BuiltinMetadata
+open Js.IR.JitConvention
+open Js.Asm
+open Js.Asm.Machine
+open Js.Asm.StructuredAsm
+open Js.Asm.BackendInterface
+module Mc = Js.IR.HeapCodegen.Mc
+
+let private contextSize = Js.IR.RuntimeContextLayout.ContextSize
+
+let private labelCounter = ref 0
+let private freshLabel (prefix: string) =
+    sprintf "nh_%s_%d" prefix (System.Threading.Interlocked.Increment labelCounter)
+
+let private inl name (emit: InlineEmitArgs -> S) : InlineBuiltin =
+    { Name = name; IsPrefix = false
+      Emit = (fun a -> Some (emit a)); EmitEffectOnly = (fun a -> Some (emit a))
+      EmitBranch = (fun _ _ -> None); IsInlineOnly = (fun _ -> true)
+      ReturnsScalarBool = false; AsciiPredicate = None; StringLitPredicate = None
+      NeverSafepoints = true; Allocates = false; CallSafepoint = (fun _ _ -> Some false) }
+
+let private zeroResult = Instr(Mc.zero inlineResult)
+
+/// The registers the code around a primop needs kept (all allocatable ones when unknown).
+let private savedRegs (a: InlineEmitArgs) =
+    defaultArg a.CallerSavedRegs allocatableRegs
+
+/// R0 := address of context word `off` + `disp` (literal offsets fold into the displacement).
+let private ctxWordMem (a: InlineEmitArgs) (offAtom: Atom) : S * Mem =
+    match offAtom with
+    | Lit off -> Nil, Mem.at heapBase (int off - contextSize)
+    | _ ->
+        seqList [ loadAtomTo a.Ctx offAtom inlineScratch2
+                  Instr(Mc.add inlineScratch2 heapBase) ],
+        Mem.at inlineScratch2 (-contextSize)
+
+let private ctxRead64 (a: InlineEmitArgs) =
+    match a.Args with
+    | [ off ] ->
+        let addr, mem = ctxWordMem a off
+        seqList [ addr; Instr(Masm.load W64 false inlineResult mem) ]
+    | _ -> failwith "ctx_read64 takes one argument"
+
+let private ctxWrite64 (a: InlineEmitArgs) =
+    match a.Args with
+    | [ off; value ] ->
+        let addr, mem = ctxWordMem a off
+        let movesAllocPtr =
+            match off with
+            | Lit o -> int o = Context.AllocPtr
+            | _ -> false
+        seqList [
+            loadAtomTo a.Ctx value inlineScratch1
+            addr
+            Instr(Masm.store W64 mem inlineScratch1)
+            if movesAllocPtr then Instr(Mc.mov allocPtr inlineScratch1)
+            zeroResult ]
+    | _ -> failwith "ctx_write64 takes two arguments"
+
+let private objAddr (a: InlineEmitArgs) =
+    match a.Args with
+    | [ x ] ->
+        seqList [
+            loadAtomTo a.Ctx x inlineScratch1
+            // A reference is the low 32 bits, zero-extended.
+            Instr(Masm.mov W32 inlineResult inlineScratch1)
+            Instr(Mc.add inlineResult heapBase) ]
+    | _ -> failwith "obj_addr takes one argument"
+
+/// call_rawN code a0 .. a(N-1): a native-ABI call of machine code at `code` with up to three
+/// integer arguments; the result is the native return register.
+let private callRaw (a: InlineEmitArgs) =
+    let code, args =
+        match a.Args with
+        | code :: args when args.Length <= 3 -> code, args
+        | _ -> failwith "call_raw takes a code address and at most three arguments"
+    if args |> List.mapi (fun i _ -> Abi.arg i) |> List.contains inlineResult then
+        failwith "call_raw: the target's argument registers overlap the inline result register"
+    let saves = Reg.R3 :: savedRegs a
+    seqList [
+        yield Context.syncAllocPtr ()
+        yield Instr(Mc.push saves)
+        yield Instr(Mc.mov Reg.R3 Reg.SP)
+        yield Instr(Masm.alignSp ())
+        yield Instr(Masm.adjustSp -32)
+        // Stage everything on the stack first: loading one argument register may not clobber
+        // the home of another argument.
+        yield! args |> List.mapi (fun i x -> seqList [ loadAtomTo a.Ctx x inlineScratch1; Instr(Mc.st64 Reg.SP (8 * i) inlineScratch1) ])
+        yield loadAtomTo a.Ctx code inlineScratch1
+        yield Instr(Mc.st64 Reg.SP 24 inlineScratch1)
+        yield! args |> List.mapi (fun i _ -> Instr(Mc.ld64 (Abi.arg i) Reg.SP (8 * i)))
+        yield Instr(Mc.ld64 inlineResult Reg.SP 24)
+        yield Instr(Masm.callReg inlineResult)
+        yield Instr(Mc.mov Reg.SP Reg.R3)
+        yield Instr(Mc.mov inlineResult (Abi.ret ()))
+        yield Instr(Mc.pop saves)
+        yield Context.reloadAllocPtr () ]
+
+/// Offsets in a process_switch save area.
+module SaveArea =
+    let Sp = 0
+    let Fp = 8
+    let R3 = 16
+    let Size = 24
+
+/// The words at the top of a fresh stack for process_switch to enter it: the address of the
+/// first code to run, then the R15 value (popped by the resume path, and by an entry stub).
+let freshStackWords (entry: int64) (r15: int64) = [ entry; r15 ]
+
+let private processSwitch (a: InlineEmitArgs) =
+    match a.Args with
+    | [ save; load; ctx ] ->
+        let saves = savedRegs a
+        let switchLabel = freshLabel "pswitch"
+        let resumeLabel = freshLabel "presume"
+        // Scratch registers: R0 = new context, R1 = save area, R2 = load area.
+        LabelBlock [
+            (switchLabel, seqList [
+                loadAtomTo a.Ctx ctx Reg.R0
+                loadAtomTo a.Ctx save Reg.R1
+                loadAtomTo a.Ctx load Reg.R2
+                Context.syncAllocPtr ()
+                Instr(Mc.push saves)
+                Instr(Mc.push [ Reg.R15 ])
+                LeaLabel(Reg.R15, resumeLabel)
+                Instr(Mc.push [ Reg.R15 ])
+                Instr(Mc.st64 Reg.R1 SaveArea.Sp Reg.SP)
+                Instr(Mc.st64 Reg.R1 SaveArea.Fp Reg.FP)
+                Instr(Mc.st64 Reg.R1 SaveArea.R3 Reg.R3)
+                Instr(Mc.ld64 Reg.SP Reg.R2 SaveArea.Sp)
+                Instr(Mc.ld64 Reg.FP Reg.R2 SaveArea.Fp)
+                Instr(Mc.ld64 Reg.R3 Reg.R2 SaveArea.R3)
+                Instr(Masm.lea heapBase (Mem.at Reg.R0 contextSize))
+                Instr(Mc.ld64 allocPtr Reg.R0 Context.AllocPtr)
+                // Pops the resume address of the stack just loaded.
+                Ret ])
+            (resumeLabel, seqList [
+                Instr(Mc.pop [ Reg.R15 ])
+                Instr(Mc.pop saves)
+                zeroResult ]) ]
+    | _ -> failwith "process_switch takes three arguments"
+
+let private hostMem (field: int) = Mem.at heapBase (Js.Runtime.NativeHostLayout.NativeHost.fromHeapBase field)
+
+module Host = Js.Runtime.NativeHostLayout.NativeHost
+
+/// root_set idx v: strong root table slot `idx` := v (a tagged value word). The table is the
+/// host's; it must have more than `idx` slots (RootCount).
+let private rootSet (a: InlineEmitArgs) =
+    match a.Args with
+    | [ idx; v ] ->
+        seqList [
+            loadAtomTo a.Ctx idx inlineScratch1
+            loadAtomTo a.Ctx v inlineScratch2
+            Instr(Masm.load W64 false inlineResult (hostMem Host.RootBase))
+            Instr(Mc.st64x inlineResult inlineScratch1 8 0 inlineScratch2)
+            zeroResult ]
+    | _ -> failwith "root_set takes two arguments"
+
+/// root_get idx: the value in strong root table slot `idx`.
+let private rootGet (a: InlineEmitArgs) =
+    match a.Args with
+    | [ idx ] ->
+        seqList [
+            loadAtomTo a.Ctx idx inlineScratch1
+            Instr(Masm.load W64 false inlineResult (hostMem Host.RootBase))
+            Instr(Mc.ld64x inlineResult inlineResult inlineScratch1 8 0) ]
+    | _ -> failwith "root_get takes one argument"
+
+/// cleaner_add obj cookie: append (obj, cookie) to the cleaner table; 1, or 0 when the table
+/// (with the fired list sharing its capacity) is full.
+let private cleanerAdd (a: InlineEmitArgs) =
+    match a.Args with
+    | [ obj; cookie ] ->
+        let full = freshLabel "cl_full"
+        let add = freshLabel "cl_add"
+        let fin = freshLabel "cl_done"
+        LabelBlock [
+            (freshLabel "cl_check", seqList [
+                Instr(Masm.load W64 false inlineResult (hostMem Host.CleanerCount))
+                Instr(Masm.load W64 false inlineScratch1 (hostMem Host.FiredCount))
+                Instr(Mc.add inlineScratch1 inlineResult)
+                Instr(Masm.load W64 false inlineScratch2 (hostMem Host.CleanerCap))
+                Br(Cond.CLess(inlineScratch1, inlineScratch2), add, full) ])
+            (add, seqList [
+                // inlineScratch1 := entry address (base + count * 16)
+                Instr(Masm.load W64 false inlineScratch1 (hostMem Host.CleanerBase))
+                Instr(Mc.shlImm inlineResult 4)
+                Instr(Mc.add inlineScratch1 inlineResult)
+                loadAtomTo a.Ctx obj inlineResult
+                Instr(Masm.mov W32 inlineResult inlineResult)
+                Instr(Mc.st64 inlineScratch1 0 inlineResult)
+                loadAtomTo a.Ctx cookie inlineResult
+                Instr(Mc.st64 inlineScratch1 8 inlineResult)
+                Instr(Masm.load W64 false inlineResult (hostMem Host.CleanerCount))
+                Instr(Mc.addImm inlineResult 1)
+                Instr(Masm.store W64 (hostMem Host.CleanerCount) inlineResult)
+                Instr(Masm.movImm W64 inlineResult 1L)
+                Goto fin ])
+            (full, seqList [ zeroResult; Goto fin ])
+            (fin, Nil) ]
+    | _ -> failwith "cleaner_add takes two arguments"
+
+/// The address of a runtime stub: an absolute address registered in the JIT build, a symbol in
+/// an AOT one.
+let private stubAddr (name: string) (a: InlineEmitArgs) =
+    match a.Builtins.TryGetAddress name with
+    | Some addr -> MovAddrSlot(inlineResult, addr)
+    | None -> MovSymAddr(inlineResult, name)
+
+/// Bytes of a closure thunk (x64): mov rdx, rsi; mov rsi, rdi; mov rdi, record;
+/// mov rax, rt_closure_entry; jmp rax.
+let closureThunkSize = 28
+
+/// closure_thunk_write dst record: write a raw-callable thunk at `dst` (closureThunkSize bytes
+/// of executable memory) that enters rt_closure_entry with `record`. The thunk shifts the
+/// raw caller's arguments up one register, so a plain SysV caller passes arg1 in RDI and
+/// arg2 in RSI (rt_closure_entry takes the record in RDI and the arguments in RSI/RDX).
+let private closureThunkWrite (a: InlineEmitArgs) =
+    if Target.current <> Target.X64 then failwith "closure_thunk_write: x64 only"
+    match a.Args with
+    | [ dst; record ] ->
+        seqList [
+            loadAtomTo a.Ctx dst inlineScratch1
+            loadAtomTo a.Ctx record inlineScratch2
+            // 48 89 F2: mov rdx, rsi | 48 89 FE: mov rsi, rdi | 48 BF: mov rdi, imm64
+            Instr(Masm.movImm W64 inlineResult 0xBF48FE8948F28948L)
+            Instr(Mc.st64 inlineScratch1 0 inlineResult)
+            Instr(Mc.st64 inlineScratch1 8 inlineScratch2)
+            Instr(Masm.movImm W64 inlineResult 0xB848L)          // 48 B8: mov rax, imm64
+            Instr(Masm.store W16 (Mem.at inlineScratch1 16) inlineResult)
+            stubAddr "rt_closure_entry" a
+            Instr(Mc.st64 inlineScratch1 18 inlineResult)
+            Instr(Masm.movImm W64 inlineResult 0xE0FFL)          // FF E0: jmp rax
+            Instr(Masm.store W16 (Mem.at inlineScratch1 26) inlineResult)
+            zeroResult ]
+    | _ -> failwith "closure_thunk_write takes two arguments"
+
+let private builtins : InlineBuiltin list =
+    [ inl "ctx_self_addr" (fun _ -> Instr(Masm.lea inlineResult (Mem.at heapBase (-contextSize))))
+      inl "ctx_read64" ctxRead64
+      inl "ctx_write64" ctxWrite64
+      inl "reload_alloc_ptr" (fun _ -> seqList [ Context.reloadAllocPtr (); zeroResult ])
+      inl "gc_slot_bytes" (fun _ -> Instr(Masm.movImm W64 inlineResult 4L))
+      inl "obj_addr" objAddr
+      inl "call_raw0" callRaw
+      inl "call_raw1" callRaw
+      inl "call_raw2" callRaw
+      inl "call_raw3" callRaw
+      inl "process_switch" processSwitch
+      inl "proc_entry_addr" (stubAddr "rt_proc_entry")
+      inl "closure_entry_addr" (stubAddr "rt_closure_entry")
+      inl "closure_thunk_write" closureThunkWrite
+      inl "root_set" rootSet
+      inl "root_get" rootGet
+      inl "cleaner_add" cleanerAdd ]
+
+/// call_closure0 c / call_closure1 c a: a closure call through the reference at `c`.
+let private coreLowering (builtin: SemanticDomains.SemanticBuiltinRef) (args: Core.Expr list) : Core.Expr option =
+    let closureAt c = Core.ESemanticBuiltin(HighLang.semanticBuiltinRef Js.IR.SemanticDomains.RuntimeSemantics "heap_ref_from_abs_ptr", [ c ])
+    match builtin.Name, args with
+    | "call_closure0", [ c ] -> Some(Core.EPlainClosureCall(closureAt c, [ Core.ELit 0L ], ValueSome Js.IR.Types.ValueKind.Int))
+    | "call_closure1", [ c; x ] -> Some(Core.EPlainClosureCall(closureAt c, [ x ], ValueSome Js.IR.Types.ValueKind.Int))
+    | _ -> None
+
+let private facts name =
+    let rootArgs =
+        match name with
+        | "obj_addr" | "cleaner_add" | "rt_copy_graph" -> RootArgsAt [ 0 ]
+        | "root_set" -> RootArgsAt [ 1 ]
+        | _ -> RootArgsAt []
+    let result = if name = "root_get" then ResultIsRoot else ResultIsNonRoot
+    name, { packBuiltinFactsOf SemanticDomains.RuntimeSemantics with Result = result; RootArgs = rootArgs }
+
+let pack : Backend.LanguagePack =
+    { Backend.generic with
+        Name = "native-host"
+        SourceInputs = [ "compiler/NativeHost"; "compiler/Runtime/NativeHostLayout.fs" ]
+        BuiltinFacts =
+            [ for b in builtins -> facts b.Name ]
+            @ [ facts "call_closure0"; facts "call_closure1"
+                // Runtime builtins (NativeHostRuntime), called, not inline.
+                facts "rt_copy_graph"; facts "rt_heap_window_init"; facts "gc_collect"; facts "rt_gc_collect" ]
+        CoreLowering = coreLowering
+        InlineBuiltins = builtins }

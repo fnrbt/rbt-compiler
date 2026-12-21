@@ -141,6 +141,12 @@ let allocPtrSet (value: int64) : int64 = 0L
 /// unbounded size, which must not be written at allocPtr() unchecked.
 let allocBytes (bytes: int64) : int64 = 0L
 
+/// Call the runtime's heap-exhausted handler (the one the checked allocation calls when a
+/// block does not fit after a collection) with a reason code and an auxiliary word. It does not
+/// return; with no handler configured the code traps. For a runtime without a JS engine, whose
+/// allocators cannot throw the RangeError (HeapExhaustedReason).
+let heapExhausted (reason: int64) (aux: int64) : int64 = 0L
+
 /// The checked allocators of the backend's storage primitives (docs/HEAP-LAYOUTS.md,
 /// TypedPtr.Offsets): a zero-filled slots block of `count` traced 32-bit slots, and a
 /// zero-filled bytes block of `count` elements of `width` bytes (1, 2, 4 or 8). Both

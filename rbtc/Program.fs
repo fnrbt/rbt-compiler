@@ -1,0 +1,128 @@
+/// rbtc: compile freestanding F# sources to a relocatable module file (RBTAOTM1, `.rbo`).
+///
+///   rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--sources-from LIST] FILE...
+///   rbtc --run [--buffer BYTES] [--dump WORDS] [--entry NAME] [--arg N]... [--define SYM]... FILE...
+///
+/// --run executes the entry in this process with F# builtins but no kernel runtime
+/// and prints "result N". --buffer allocates BYTES of zeroed host
+/// memory and passes its address as the first argument; --dump prints its first WORDS int64 words
+/// afterwards, one "wI V" line each. For differential tests against a reference implementation.
+///
+/// Crypto routines the program calls go to OUT with extension ".crypto.rbo", the F# runtime builtins
+/// it calls to ".runtime.rbo" (companion modules, linked with OUT). --kernel also writes the
+/// native-host kernel runtime stubs (rt_kernel_start, rt_closure_entry, rt_gc glue, ...; standard
+/// boot heap window) to ".kernel.rbo".
+/// The module exports `<main>` (module initialisers in file order, then NAME args) and the
+/// function table `__rbt_functable`. Undefined symbols (runtime and builtins the linker must
+/// supply) are printed one per line after "undefined:". Exit code 0 on success, 1 on a compile
+/// error, 2 on bad usage.
+module Rbtc.Program
+
+open System
+open System.IO
+open Js.Native
+
+let private usage () =
+    eprintfn "usage: rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--sources-from LISTFILE] FILE..."
+    eprintfn "       rbtc --run [--buffer BYTES] [--dump WORDS] [--entry NAME] [--arg N]... [--define SYM]... FILE..."
+    2
+
+[<EntryPoint>]
+let main argv =
+    let mutable out = None
+    let mutable entry = "main"
+    let args = ResizeArray<int64>()
+    let files = ResizeArray<string>()
+    let defines = ResizeArray<string>()
+    let mutable bad = false
+    let mutable kernel = false
+    let mutable run = false
+    let mutable buffer = 0
+    let mutable dump = 0
+    let mutable i = 0
+    let next () =
+        i <- i + 1
+        if i < argv.Length then argv.[i] else (bad <- true; "")
+    while i < argv.Length do
+        match argv.[i] with
+        | "-o" -> out <- Some (next ())
+        | "--entry" -> entry <- next ()
+        | "--arg" ->
+            match Int64.TryParse(next ()) with
+            | true, n -> args.Add n
+            | _ -> bad <- true
+        | "--define" | "-d" -> defines.Add(next ())
+        | "--kernel" -> kernel <- true
+        | "--run" -> run <- true
+        | "--buffer" ->
+            match Int32.TryParse(next ()) with
+            | true, n when n >= 0 -> buffer <- n
+            | _ -> bad <- true
+        | "--dump" ->
+            match Int32.TryParse(next ()) with
+            | true, n when n >= 0 -> dump <- n
+            | _ -> bad <- true
+        | "--sources-from" ->
+            // One path per line; blank lines and lines starting with '#' are ignored.
+            let list = next ()
+            if not bad then
+                for line in File.ReadAllLines list do
+                    let t = line.Trim()
+                    if t <> "" && not (t.StartsWith "#") then files.Add t
+        | f when f.StartsWith "-" -> bad <- true
+        | f -> files.Add f
+        i <- i + 1
+    match out with
+    | _ when bad || files.Count = 0 -> usage ()
+    | _ when run && (kernel || dump * 8 > buffer) -> usage ()
+    | _ when run ->
+        let mem = if buffer > 0 then Runtime.InteropServices.NativeMemory.AllocZeroed(unativeint buffer) else NativeInterop.NativePtr.nullPtr<byte> |> NativeInterop.NativePtr.toVoidPtr
+        try
+            try
+                let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines }
+                let p = int64 (NativeInterop.NativePtr.toNativeInt (NativeInterop.NativePtr.ofVoidPtr<byte> mem))
+                let r = AotFrontDoor.runNative opts (if buffer > 0 then [ p ] else [])
+                printfn "result %d" r
+                for w in 0 .. dump - 1 do
+                    printfn "w%d %d" w (Runtime.InteropServices.Marshal.ReadInt64(nativeint p, w * 8))
+                0
+            with ex ->
+                eprintfn "rbtc: error: %s" ex.Message
+                1
+        finally
+            if buffer > 0 then Runtime.InteropServices.NativeMemory.Free mem
+    | None -> usage ()
+    | Some outPath ->
+        try
+            let sw = Diagnostics.Stopwatch.StartNew()
+            let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines }
+            let m = AotFrontDoor.compile opts
+            File.WriteAllBytes(outPath, Js.Asm.AotObject.writeModule m)
+            printfn "rbtc: %s: text=%d rodata=%d data=%d symbols=%d relocs=%d datarelocs=%d (%d ms)"
+                outPath m.Text.Length m.Rodata.Length m.Data.Length m.Symbols.Length m.Relocations.Length
+                m.DataRelocations.Length sw.ElapsedMilliseconds
+            // Companion modules, next to OUT: the crypto routines the program calls (".crypto.rbo") and
+            // the F# runtime builtins it calls (".runtime.rbo"). Each is written only when needed.
+            let companion (ext: string) (what: string) (mo: Js.Asm.AotObject.AotModule option) =
+                match mo with
+                | Some r ->
+                    let p = Path.ChangeExtension(outPath, ext)
+                    File.WriteAllBytes(p, Js.Asm.AotObject.writeModule r)
+                    printfn "rbtc: %s: %s text=%d symbols=%d" p what r.Text.Length r.Symbols.Length
+                    [ r ]
+                | None -> []
+            let stubs = if kernel then Some (AotFrontDoor.kernelRuntime ()) else None
+            let companions =
+                companion ".crypto.rbo" "crypto routines" (AotFrontDoor.cryptoRoutinesFor m)
+                @ companion ".kernel.rbo" "kernel runtime stubs" stubs
+                @ companion ".runtime.rbo" "runtime builtins" (AotFrontDoor.runtimeBuiltinsForAll opts (m :: Option.toList stubs))
+            let provided = (m :: companions) |> Seq.collect (fun r -> r.Symbols) |> Seq.map (fun s -> s.Name) |> Set.ofSeq
+            let undefined =
+                (m :: companions) |> List.collect AotFrontDoor.undefinedSymbols
+                |> List.filter (fun s -> not (provided.Contains s)) |> List.distinct |> List.sort
+            printfn "undefined:"
+            for s in undefined do printfn "  %s" s
+            0
+        with ex ->
+            eprintfn "rbtc: error: %s" ex.Message
+            1

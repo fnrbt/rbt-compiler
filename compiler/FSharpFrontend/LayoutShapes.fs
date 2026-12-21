@@ -28,6 +28,10 @@ type ValueShape =
     | TupleValue of ValueShape list
     | ArrayValue of ValueShape
     | Array2DValue of ValueShape
+    | SpanValue of ValueShape
+    | ReadOnlySpanValue of ValueShape
+    | MemoryValue of ValueShape
+    | ReadOnlyMemoryValue of ValueShape
     | JsArrayValue of ValueShape
     | ResizeArrayValue of ValueShape
     | DictionaryValue of ValueShape * ValueShape
@@ -61,6 +65,10 @@ let private shapeParts shape =
     | LazyValue x -> struct (LazyValue UnknownValue, [x])
     | ArrayValue x -> struct (ArrayValue UnknownValue, [x])
     | Array2DValue x -> struct (Array2DValue UnknownValue, [x])
+    | SpanValue x -> struct (SpanValue UnknownValue, [x])
+    | ReadOnlySpanValue x -> struct (ReadOnlySpanValue UnknownValue, [x])
+    | MemoryValue x -> struct (MemoryValue UnknownValue, [x])
+    | ReadOnlyMemoryValue x -> struct (ReadOnlyMemoryValue UnknownValue, [x])
     | JsArrayValue x -> struct (JsArrayValue UnknownValue, [x])
     | ResizeArrayValue x -> struct (ResizeArrayValue UnknownValue, [x])
     | HashSetValue x -> struct (HashSetValue UnknownValue, [x])

@@ -41,17 +41,25 @@ let inline private writeU32 (addr: int64) (v: uint32) =
 
 /// Portable, JS-free execution runtime backed by two equal-sized Cheney
 /// semispaces and the compiler's exact safepoint stack maps.
-type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool) =
+///
+/// `literals` (optional): a permanent literal area, copied to heap offset 8 (right after the null
+/// offset) before the semispaces, the layout an AOT image's `__rbt_heap_literals` blob has (its
+/// objects' values are `8 + position`; AotFrontDoor.LiteralPool with area offset 8). The collector
+/// copies only objects inside from-space, so literals never move; they must hold no references.
+type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool, ?literals: byte[]) =
     let spaceSize = max 4096 ((semispaceBytes + 4095) &&& ~~~4095)
     let poison = defaultArg poisonOldSpace false
-    let totalBytes = Context.size + spaceSize * 2
+    let literalBytes = defaultArg literals [||]
+    let literalAreaBytes = if literalBytes.Length = 0 then 0 else (8 + literalBytes.Length + 4095) &&& ~~~4095
+    // The native builtins read the collection epoch from the native host prefix.
+    let totalBytes = NativeHostLayout.NativeHost.Size + Context.size + literalAreaBytes + spaceSize * 2
     let rawMem = NativeMemory.AlignedAlloc(unativeint totalBytes, 4096un)
     let mutable disposed = false
 
-    let ctxAddr = int64 (NativePtr.toNativeInt (NativePtr.ofVoidPtr<byte> rawMem))
+    let ctxAddr = int64 (NativePtr.toNativeInt (NativePtr.ofVoidPtr<byte> rawMem)) + int64 NativeHostLayout.NativeHost.Size
     let heapBase = ctxAddr + int64 Context.size
-    let space0 = heapBase
-    let space1 = heapBase + int64 spaceSize
+    let space0 = heapBase + int64 literalAreaBytes
+    let space1 = space0 + int64 spaceSize
 
     let rootHandles = ResizeArray<int64>()
     let mutable collectionCount = 0
@@ -62,7 +70,10 @@ type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool) =
 
     let initContext () =
         NativeMemory.Clear(rawMem, unativeint totalBytes)
-        let firstAlloc = space0 + 8L // Reserve offset 0 for null.
+        if literalBytes.Length > 0 then
+            Marshal.Copy(literalBytes, 0, nativeint (heapBase + 8L), literalBytes.Length)
+        // Reserve offset 0 for null (inside the literal area when there is one).
+        let firstAlloc = if space0 = heapBase then space0 + 8L else space0
         writeCtx Context.AllocPtr firstAlloc
         writeCtx Context.AllocEnd (space0 + int64 spaceSize)
         writeCtx Context.HeapBase heapBase
@@ -207,6 +218,7 @@ type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool) =
             node <- prev
 
         // 4. Cheney breadth-first scan loop over copied objects in to-space.
+        let mutable weak = 0u
         while scan < free do
             let hdr = readU32 scan
             let size = objectSizeAt scan hdr
@@ -237,6 +249,11 @@ type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool) =
             elif tag = HeapTag.FSharpAggregate then
                 let fieldCount = (int (hdr >>> 16)) - 1
                 let mask = readU32 (scan + 4L)
+                if (hdr >>> 8) &&& 0xFFu = uint32 Js.QuoteLang.TypedPtr.Offsets.WeakRecordMagic then
+                    // The first field (key) and last field (collector link) are
+                    // excluded from the strong mask by heapRecordLayout.
+                    writeU32 (scan + 4L * int64 (hdr >>> 16)) weak
+                    weak <- uint32 (scan - heapBase)
                 for i = 0 to fieldCount - 1 do
                     if mask = 0xFFFFFFFFu || ((mask >>> i) &&& 1u) <> 0u then
                         rewriteSlot32 (scan + 8L + int64 (i * 4))
@@ -245,6 +262,18 @@ type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool) =
                 for i = 0 to cap - 1 do
                     rewriteSlot32 (scan + 8L + int64 (i * 4))
             scan <- scan + int64 size
+
+        // Update the identity table after all strong paths have been traced.
+        while weak <> 0u do
+            let entry = heapBase + int64 weak
+            let link = entry + 4L * int64 (readU32 entry >>> 16)
+            weak <- readU32 link
+            writeU32 link 0u
+            let key = readU32 (entry + 8L)
+            let a = heapBase + int64 key
+            if key <> 0u && key &&& 7u = 0u && a >= fromBase && a < fromEnd then
+                let forwarded = int64 (readU32 a &&& 0xFFu) = HeapTag.Forwarded
+                writeU32 (entry + 8L) (if forwarded then readU32 (a + 4L) else 0u)
 
         if poison then
             let span = Span<byte>(nativeint fromBase |> NativeInterop.NativePtr.ofNativeInt<byte> |> NativeInterop.NativePtr.toVoidPtr, int sSize)
@@ -255,6 +284,7 @@ type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool) =
         writeCtx Context.AllocPtr free
         writeCtx Context.AllocEnd toEnd
         collectionCount <- collectionCount + 1
+        writeCtx NativeHostLayout.NativeHost.GcCount (int64 collectionCount)
         liveBytesAfterLastGc <- free - toStart
         0L
 
@@ -312,6 +342,50 @@ type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool) =
                 if exhaustedPin.IsAllocated then exhaustedPin.Free()
                 NativeMemory.Free(rawMem)
 
+let private compileAndRunWith
+    (semispaceBytes: int)
+    (poisonOldSpace: bool)
+    (gcPolicy: GcPolicy option)
+    (builtins: BuiltinRegistry)
+    (jsCallConvention: bool)
+    (funcTable: Js.Runtime.NativeFuncTable.NativeFuncTable option)
+    (runtimeBuiltins: (Js.Asm.Jit.JitCompiler -> BuiltinRegistry -> BuiltinRegistry) option)
+    (literals: byte[])
+    (prog: Js.IR.LowIR.Program)
+    : int64 * int * int64 =
+    let policy = defaultArg gcPolicy GcPolicy.semispaceCheney
+    let target = { Arch = Js.Asm.Target.current; Gc = policy; Link = JitAbsolute }
+    use runtime = new SemispaceRuntime(semispaceBytes, poisonOldSpace, literals)
+    use jit = new Js.Asm.Jit.JitCompiler(1024 * 1024)
+    let savedGc = Js.IR.LowCodeGen.getGcTrampoline ()
+    let savedExhausted = Js.IR.LowCodeGen.getHeapExhaustedHandler ()
+    CompileTarget.withTarget target (fun () ->
+        try
+            Js.IR.LowCodeGen.setGcTrampoline runtime.GcTrampolineAddress
+            Js.IR.LowCodeGen.setHeapExhaustedHandler runtime.HeapExhaustedAddress
+            // Runtime builtins the program calls (e.g. NativeBuiltins.compileJit), compiled into
+            // the same region with the same trampoline and handler as the program.
+            let builtins =
+                match runtimeBuiltins with
+                | Some compile -> compile jit builtins
+                | None -> builtins
+            let code, sites, labels =
+                Js.IR.LowCodeGen.compileProgramToBytesWithSites
+                    (Js.Asm.Backend.current ())
+                    builtins
+                    prog
+                    jsCallConvention
+            let baseAddr = jit.WriteCodeWithSites(code, sites)
+            match funcTable with
+            | Some table -> Js.Runtime.NativeFuncTable.patchFromLabels table (int64 baseAddr) labels |> ignore
+            | None -> ()
+            let mainOffset = Map.find "<main>" labels
+            let result = runtime.RunEntry(baseAddr + nativeint mainOffset)
+            result, runtime.CollectionCount, runtime.LiveBytesAfterLastGc
+        finally
+            Js.IR.LowCodeGen.setGcTrampoline savedGc
+            Js.IR.LowCodeGen.setHeapExhaustedHandler savedExhausted)
+
 /// Compile and execute a `LowIR.Program` inside a fresh isolated `SemispaceRuntime`
 /// using `GcPolicy.semispaceCheney` (or an explicit `GcPolicy` override).
 let compileAndRun
@@ -321,26 +395,48 @@ let compileAndRun
     (builtins: BuiltinRegistry)
     (prog: Js.IR.LowIR.Program)
     : int64 * int * int64 =
-    let policy = defaultArg gcPolicy GcPolicy.semispaceCheney
-    let target = { Arch = Js.Asm.Target.current; Gc = policy; Link = JitAbsolute }
-    use runtime = new SemispaceRuntime(semispaceBytes, poisonOldSpace)
-    use jit = new Js.Asm.Jit.JitCompiler(1024 * 1024)
-    let savedGc = Js.IR.LowCodeGen.getGcTrampoline ()
-    let savedExhausted = Js.IR.LowCodeGen.getHeapExhaustedHandler ()
-    CompileTarget.withTarget target (fun () ->
-        try
-            Js.IR.LowCodeGen.setGcTrampoline runtime.GcTrampolineAddress
-            Js.IR.LowCodeGen.setHeapExhaustedHandler runtime.HeapExhaustedAddress
-            let code, sites, labels =
-                Js.IR.LowCodeGen.compileProgramToBytesWithSites
-                    (Js.Asm.Backend.current ())
-                    builtins
-                    prog
-                    true
-            let baseAddr = jit.WriteCodeWithSites(code, sites)
-            let mainOffset = Map.find "<main>" labels
-            let result = runtime.RunEntry(baseAddr + nativeint mainOffset)
-            result, runtime.CollectionCount, runtime.LiveBytesAfterLastGc
-        finally
-            Js.IR.LowCodeGen.setGcTrampoline savedGc
-            Js.IR.LowCodeGen.setHeapExhaustedHandler savedExhausted)
+    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins true None None [||] prog
+
+/// Compile and run a program from a front end (for example the typed F# front end) natively:
+/// functions use the direct native call ABI (`jsCallConvention = false`; the JS convention passes
+/// arguments through the JS engine's argument area, which this runtime does not have), and
+/// closure calls go through `funcTable`, which must have been installed while the program was
+/// lowered (`NativeFuncTable.withLoweringHooks`). Its slots are patched once the code is placed.
+let compileAndRunNative
+    (semispaceBytes: int)
+    (poisonOldSpace: bool)
+    (gcPolicy: GcPolicy option)
+    (builtins: BuiltinRegistry)
+    (funcTable: Js.Runtime.NativeFuncTable.NativeFuncTable)
+    (prog: Js.IR.LowIR.Program)
+    : int64 * int * int64 =
+    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins false (Some funcTable) None [||] prog
+
+/// `compileAndRunNative` for a program that calls runtime builtins compiled at run time:
+/// `runtimeBuiltins jit builtins` compiles them into the program's JIT region, under the same GC
+/// trampoline and heap-exhausted handler, and returns the registry the program is compiled
+/// against (for the JS-free runtime builtins: `NativeBuiltins.compileJit backend`).
+let compileAndRunNativeWith
+    (semispaceBytes: int)
+    (poisonOldSpace: bool)
+    (gcPolicy: GcPolicy option)
+    (builtins: BuiltinRegistry)
+    (runtimeBuiltins: Js.Asm.Jit.JitCompiler -> BuiltinRegistry -> BuiltinRegistry)
+    (funcTable: Js.Runtime.NativeFuncTable.NativeFuncTable)
+    (prog: Js.IR.LowIR.Program)
+    : int64 * int * int64 =
+    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins false (Some funcTable) (Some runtimeBuiltins) [||] prog
+
+/// `compileAndRunNativeWith` for a program lowered with string literals in a literal area at heap
+/// offset 8 (e.g. AotFrontDoor.LiteralPool(8L, ...)): `literals` is that area's bytes.
+let compileAndRunNativeWithLiterals
+    (semispaceBytes: int)
+    (poisonOldSpace: bool)
+    (gcPolicy: GcPolicy option)
+    (builtins: BuiltinRegistry)
+    (runtimeBuiltins: Js.Asm.Jit.JitCompiler -> BuiltinRegistry -> BuiltinRegistry)
+    (literals: byte[])
+    (funcTable: Js.Runtime.NativeFuncTable.NativeFuncTable)
+    (prog: Js.IR.LowIR.Program)
+    : int64 * int * int64 =
+    compileAndRunWith semispaceBytes poisonOldSpace gcPolicy builtins false (Some funcTable) (Some runtimeBuiltins) literals prog
