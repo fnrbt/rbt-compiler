@@ -23,6 +23,7 @@ PROJECTS = {
     "Rbt.Compiler.Js": "js/Js.fsproj",
     "Rbt.Compiler.FSharpRuntime": "js/FSharpRuntime/Js.FSharpRuntime.fsproj",
     "Rbt.Compiler.Wasm": "wasm/Wasm.fsproj",
+    "Rbt.Stdlib": "stdlib/Rbt.Stdlib.fsproj",
 }
 
 

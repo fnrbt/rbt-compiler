@@ -25,6 +25,7 @@ return {
                 "publish-js",
                 "publish-fsharp-runtime",
                 "publish-wasm",
+                "publish-stdlib",
             }
         end
         return {}
@@ -39,4 +40,5 @@ return {
     ["publish-js"] = nuget("Rbt.Compiler.Js"),
     ["publish-fsharp-runtime"] = nuget("Rbt.Compiler.FSharpRuntime"),
     ["publish-wasm"] = nuget("Rbt.Compiler.Wasm"),
+    ["publish-stdlib"] = nuget("Rbt.Stdlib"),
 }
