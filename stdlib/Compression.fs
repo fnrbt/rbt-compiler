@@ -3820,3 +3820,2478 @@ let decompressBrotli (maxOutputBytes: int) (data: byte[]) : Result<byte[], strin
             elif not (brAlignByte br true) then Error "brotli: non-zero trailing padding bits"
             elif br.Pos <> data.Length then Error "brotli: trailing data after stream"
             else Ok (outToArray out)
+
+// ---------------------------------------------------------------------------
+// Stateful Zero-Copy Streaming Decompressors
+// ---------------------------------------------------------------------------
+
+#if RBT
+type private InBuf = byte[]
+type private OutBufS = byte[]
+#else
+type private InBuf = System.ReadOnlySpan<byte>
+type private OutBufS = System.Span<byte>
+#endif
+
+/// Status returned by streaming decompressor `Decompress` calls.
+[<Struct>]
+type DecodeStatus =
+    | Done
+    | NeedMoreData
+    | DestinationTooSmall
+    | InvalidData
+
+type private StreamBits() =
+    member val Bits = 0UL with get, set
+    member val Count = 0 with get, set
+    member val InPos = 0 with get, set
+    member val InEnd = 0 with get, set
+
+let private sbReset (sb: StreamBits) =
+    sb.Bits <- 0UL
+    sb.Count <- 0
+    sb.InPos <- 0
+    sb.InEnd <- 0
+
+let private sbRefill (sb: StreamBits) (src: InBuf) =
+    let mutable b = sb.Bits
+    let mutable c = sb.Count
+    let mutable p = sb.InPos
+    let fin = sb.InEnd
+    while c <= 56 && p < fin do
+        b <- b ||| (uint64 src.[p] <<< c)
+        p <- p + 1
+        c <- c + 8
+    sb.Bits <- b
+    sb.Count <- c
+    sb.InPos <- p
+
+/// Read n bits (0..24); returns -1 if not enough bits available without consuming them.
+let private sbTryRead (sb: StreamBits) (src: InBuf) (n: int) : int =
+    if n = 0 then 0
+    else
+        if sb.Count < n then sbRefill sb src
+        if sb.Count < n then -1
+        else
+            let mask = (1UL <<< n) - 1UL
+            let v = int (sb.Bits &&& mask)
+            sb.Bits <- sb.Bits >>> n
+            sb.Count <- sb.Count - n
+            v
+
+/// Align to the next byte boundary while preserving any whole unread bytes in the buffer.
+/// Returns 1 on success, 0 if checkZero is true and dropped padding bits are non-zero.
+let private sbAlignByte (sb: StreamBits) (checkZero: bool) : int =
+    let drop = sb.Count &&& 7
+    if drop > 0 then
+        if checkZero && (sb.Bits &&& ((1UL <<< drop) - 1UL)) <> 0UL then 0
+        else
+            sb.Bits <- sb.Bits >>> drop
+            sb.Count <- sb.Count - drop
+            1
+    else 1
+
+/// Read one byte-aligned byte (drains buffered whole bytes first). Returns -1 if unavailable.
+let private sbReadAlignedByte (sb: StreamBits) (src: InBuf) : int =
+    if sb.Count >= 8 then
+        let b = int (sb.Bits &&& 0xFFUL)
+        sb.Bits <- sb.Bits >>> 8
+        sb.Count <- sb.Count - 8
+        b
+    elif sb.InPos < sb.InEnd then
+        let b = int src.[sb.InPos]
+        sb.InPos <- sb.InPos + 1
+        b
+    else -1
+
+/// Return any whole unread bytes pulled from the current input slice back to the caller.
+let private sbRewindWholeBytes (sb: StreamBits) (inStart: int) =
+    let extra = sb.Count / 8
+    if extra > 0 then
+        let avail = sb.InPos - inStart
+        let back = if extra <= avail then extra else avail
+        sb.InPos <- sb.InPos - back
+        sb.Count <- sb.Count - back * 8
+        if sb.Count = 0 then sb.Bits <- 0UL
+
+/// Decode one canonical Huffman symbol incrementally.
+/// Returns >= 0 on success, -1 on invalid code, -2 if more input is needed (state unchanged).
+let private sbDecodeSym (sb: StreamBits) (src: InBuf) (t: HuffTable) : int =
+    if t.IsEmpty then -1
+    elif t.RootBits = 0 then t.Table.[0] >>> 8
+    else
+        if sb.Count < 15 then sbRefill sb src
+        let rootBits = t.RootBits
+        let rootMask = (1UL <<< rootBits) - 1UL
+        let e = t.Table.[int (sb.Bits &&& rootMask)]
+        if e = -1 then
+            if sb.Count < rootBits then -2 else -1
+        elif e < 0 then
+            let v = ~~~e
+            let subOff = v >>> 5
+            let subBits = v &&& 31
+            let subMask = (1UL <<< subBits) - 1UL
+            let se = t.Table.[subOff + int ((sb.Bits >>> rootBits) &&& subMask)]
+            if se = -1 then
+                if sb.Count < rootBits + subBits then -2 else -1
+            elif se < 0 then -1
+            else
+                let len = se &&& 0xFF
+                if len > sb.Count then -2
+                else
+                    sb.Bits <- sb.Bits >>> len
+                    sb.Count <- sb.Count - len
+                    se >>> 8
+        else
+            let len = e &&& 0xFF
+            if len > sb.Count then -2
+            else
+                sb.Bits <- sb.Bits >>> len
+                sb.Count <- sb.Count - len
+                e >>> 8
+
+let private updateCrc32Buf (crc0: uint32) (data: OutBufS) (offset: int) (length: int) : uint32 =
+    let mutable c = crc0
+    let stop = offset + length
+    let mutable i = offset
+    while i < stop do
+        c <- crc32Table.[int ((c ^^^ uint32 data.[i]) &&& 0xFFu)] ^^^ (c >>> 8)
+        i <- i + 1
+    c
+
+let private emptyHuffTable : HuffTable =
+    { RootBits = 0; Table = [| -1 |]; IsEmpty = true }
+
+// ---------------------------------------------------------------------------
+// Incremental DEFLATE state machine (shared by Deflate/Zlib/Gzip decoders)
+// ---------------------------------------------------------------------------
+
+[<Literal>]
+let private DF_BLOCK_HDR = 0
+[<Literal>]
+let private DF_STORED_LEN = 1
+[<Literal>]
+let private DF_STORED_DATA = 2
+[<Literal>]
+let private DF_DYN_HDR = 3
+[<Literal>]
+let private DF_DYN_CL_LENS = 4
+[<Literal>]
+let private DF_DYN_LEN_SYM = 5
+[<Literal>]
+let private DF_DYN_LEN_EX = 6
+[<Literal>]
+let private DF_HUFF_LIT = 7
+[<Literal>]
+let private DF_HUFF_LEN_EX = 8
+[<Literal>]
+let private DF_HUFF_DIST = 9
+[<Literal>]
+let private DF_HUFF_DIST_EX = 10
+[<Literal>]
+let private DF_HUFF_COPY = 11
+[<Literal>]
+let private DF_DONE = 12
+[<Literal>]
+let private DF_ERR = 13
+
+type private DeflateState(maxOutputBytes: int) =
+    let winCap = if maxOutputBytes <= 0 then 1 elif maxOutputBytes < 32768 then maxOutputBytes else 32768
+    member val MaxOutputBytes = maxOutputBytes
+    member val Phase = (if maxOutputBytes < 0 then DF_ERR else DF_BLOCK_HDR) with get, set
+    member val LastError = (if maxOutputBytes < 0 then "inflate: negative maxOutputBytes" else "") with get, set
+    member val TotalOutput = 0 with get, set
+    member val IsFinal = false with get, set
+    member val Win = Array.zeroCreate<byte> winCap with get, set
+    member val WinPos = 0 with get, set
+    member val StoredRem = 0 with get, set
+    member val TmpVal = 0u with get, set
+    member val TmpCount = 0 with get, set
+    member val Hlit = 0 with get, set
+    member val Hdist = 0 with get, set
+    member val Hclen = 0 with get, set
+    member val ClLens = Array.zeroCreate<int> 19 with get, set
+    member val ClIdx = 0 with get, set
+    member val ClTable = emptyHuffTable with get, set
+    member val DynLens = Array.zeroCreate<int> 320 with get, set
+    member val DynIdx = 0 with get, set
+    member val RepSym = 0 with get, set
+    member val LitTable = emptyHuffTable with get, set
+    member val DistTable = emptyHuffTable with get, set
+    member val LenIdx = 0 with get, set
+    member val DistIdx = 0 with get, set
+    member val MatchLen = 0 with get, set
+    member val MatchDist = 0 with get, set
+
+let private dfReset (df: DeflateState) =
+    if df.MaxOutputBytes < 0 then
+        df.Phase <- DF_ERR
+        df.LastError <- "inflate: negative maxOutputBytes"
+    else
+        df.Phase <- DF_BLOCK_HDR
+        df.LastError <- ""
+    df.TotalOutput <- 0
+    df.IsFinal <- false
+    df.WinPos <- 0
+    df.StoredRem <- 0
+    df.TmpVal <- 0u
+    df.TmpCount <- 0
+    df.Hlit <- 0
+    df.Hdist <- 0
+    df.Hclen <- 0
+    df.ClIdx <- 0
+    df.ClTable <- emptyHuffTable
+    df.DynIdx <- 0
+    df.RepSym <- 0
+    df.LitTable <- emptyHuffTable
+    df.DistTable <- emptyHuffTable
+    df.LenIdx <- 0
+    df.DistIdx <- 0
+    df.MatchLen <- 0
+    df.MatchDist <- 0
+
+let private dfFail (df: DeflateState) (msg: string) : DecodeStatus =
+    df.Phase <- DF_ERR
+    df.LastError <- msg
+    InvalidData
+
+/// Run the incremental DEFLATE decoder. Returns `(status, newOutPos)`.
+let private dfStep (df: DeflateState) (sb: StreamBits) (src: InBuf) (dst: OutBufS) (outStart: int) (outEnd: int) : struct (DecodeStatus * int) =
+    let mutable outPos = outStart
+    let win = df.Win
+    let winLen = win.Length
+    let mutable winPos = df.WinPos
+    let mutable totalOut = df.TotalOutput
+    let maxOut = df.MaxOutputBytes
+    let mutable status = NeedMoreData
+    let mutable running = true
+
+    while running do
+        match df.Phase with
+        | DF_DONE ->
+            status <- Done
+            running <- false
+        | DF_ERR ->
+            status <- InvalidData
+            running <- false
+        | DF_BLOCK_HDR ->
+            let hdr = sbTryRead sb src 3
+            if hdr < 0 then
+                status <- NeedMoreData
+                running <- false
+            else
+                df.IsFinal <- (hdr &&& 1) <> 0
+                let bt = hdr >>> 1
+                if bt = 0 then
+                    ignore (sbAlignByte sb false)
+                    df.TmpVal <- 0u
+                    df.TmpCount <- 0
+                    df.Phase <- DF_STORED_LEN
+                elif bt = 1 then
+                    df.LitTable <- defFixedLit
+                    df.DistTable <- defFixedDist
+                    df.Phase <- DF_HUFF_LIT
+                elif bt = 2 then
+                    df.Phase <- DF_DYN_HDR
+                else
+                    status <- dfFail df "inflate: reserved block type"
+                    running <- false
+        | DF_STORED_LEN ->
+            while df.TmpCount < 4 && running do
+                let b = sbReadAlignedByte sb src
+                if b < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                else
+                    df.TmpVal <- df.TmpVal ||| (uint32 b <<< (df.TmpCount * 8))
+                    df.TmpCount <- df.TmpCount + 1
+            if running then
+                let len = int (df.TmpVal &&& 0xFFFFu)
+                let nlen = int ((df.TmpVal >>> 16) &&& 0xFFFFu)
+                if (len ^^^ nlen) <> 0xFFFF then
+                    status <- dfFail df "inflate: stored block length mismatch"
+                    running <- false
+                elif len > maxOut - totalOut then
+                    status <- dfFail df "inflate: output exceeds maxOutputBytes"
+                    running <- false
+                elif len = 0 then
+                    df.Phase <- if df.IsFinal then DF_DONE else DF_BLOCK_HDR
+                else
+                    df.StoredRem <- len
+                    df.Phase <- DF_STORED_DATA
+        | DF_STORED_DATA ->
+            let mutable rem = df.StoredRem
+            while rem > 0 && outPos < outEnd && running do
+                let b = sbReadAlignedByte sb src
+                if b < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                else
+                    let bb = byte b
+                    dst.[outPos] <- bb
+                    outPos <- outPos + 1
+                    win.[winPos] <- bb
+                    winPos <- winPos + 1
+                    if winPos = winLen then winPos <- 0
+                    totalOut <- totalOut + 1
+                    rem <- rem - 1
+            df.StoredRem <- rem
+            if running then
+                if rem = 0 then
+                    df.Phase <- if df.IsFinal then DF_DONE else DF_BLOCK_HDR
+                else
+                    status <- DestinationTooSmall
+                    running <- false
+        | DF_DYN_HDR ->
+            let hdr = sbTryRead sb src 14
+            if hdr < 0 then
+                status <- NeedMoreData
+                running <- false
+            else
+                let hlit = (hdr &&& 0x1F) + 257
+                let hdist = ((hdr >>> 5) &&& 0x1F) + 1
+                let hclen = ((hdr >>> 10) &&& 0x0F) + 4
+                if hlit > 286 || hdist > 30 then
+                    status <- dfFail df "inflate: invalid code counts"
+                    running <- false
+                else
+                    df.Hlit <- hlit
+                    df.Hdist <- hdist
+                    df.Hclen <- hclen
+                    for i = 0 to 18 do df.ClLens.[i] <- 0
+                    df.ClIdx <- 0
+                    df.Phase <- DF_DYN_CL_LENS
+        | DF_DYN_CL_LENS ->
+            let cl = df.ClLens
+            while df.ClIdx < df.Hclen && running do
+                let v = sbTryRead sb src 3
+                if v < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                else
+                    cl.[defClOrder.[df.ClIdx]] <- v
+                    df.ClIdx <- df.ClIdx + 1
+            if running then
+                match buildHuffTable cl 7 7 false with
+                | Error e ->
+                    status <- dfFail df e
+                    running <- false
+                | Ok t ->
+                    df.ClTable <- t
+                    df.DynIdx <- 0
+                    df.Phase <- DF_DYN_LEN_SYM
+        | DF_DYN_LEN_SYM ->
+            let total = df.Hlit + df.Hdist
+            let lens = df.DynLens
+            let clTable = df.ClTable
+            while df.DynIdx < total && df.Phase = DF_DYN_LEN_SYM && running do
+                let sym = sbDecodeSym sb src clTable
+                if sym = -2 then
+                    status <- NeedMoreData
+                    running <- false
+                elif sym < 0 then
+                    status <- dfFail df "inflate: invalid code length symbol"
+                    running <- false
+                elif sym < 16 then
+                    lens.[df.DynIdx] <- sym
+                    df.DynIdx <- df.DynIdx + 1
+                else
+                    df.RepSym <- sym
+                    df.Phase <- DF_DYN_LEN_EX
+            if running && df.Phase = DF_DYN_LEN_SYM then
+                if lens.[256] = 0 then
+                    status <- dfFail df "inflate: missing end-of-block symbol"
+                    running <- false
+                else
+                    match buildHuffTable (Array.sub lens 0 df.Hlit) 15 9 false with
+                    | Error e ->
+                        status <- dfFail df e
+                        running <- false
+                    | Ok litT ->
+                        match buildHuffTable (Array.sub lens df.Hlit df.Hdist) 15 9 false with
+                        | Error e ->
+                            status <- dfFail df e
+                            running <- false
+                        | Ok distT ->
+                            df.LitTable <- litT
+                            df.DistTable <- distT
+                            df.Phase <- DF_HUFF_LIT
+        | DF_DYN_LEN_EX ->
+            let sym = df.RepSym
+            let exBits = if sym = 16 then 2 elif sym = 17 then 3 else 7
+            let ex = sbTryRead sb src exBits
+            if ex < 0 then
+                status <- NeedMoreData
+                running <- false
+            elif sym = 16 && df.DynIdx = 0 then
+                status <- dfFail df "inflate: repeat with no previous code length"
+                running <- false
+            else
+                let prev = if sym = 16 then df.DynLens.[df.DynIdx - 1] else 0
+                let rep = (if sym = 18 then 11 else 3) + ex
+                let total = df.Hlit + df.Hdist
+                if df.DynIdx + rep > total then
+                    status <- dfFail df "inflate: code lengths overflow"
+                    running <- false
+                else
+                    let lens = df.DynLens
+                    let mutable i = df.DynIdx
+                    for _ = 1 to rep do
+                        lens.[i] <- prev
+                        i <- i + 1
+                    df.DynIdx <- i
+                    df.Phase <- DF_DYN_LEN_SYM
+        | DF_HUFF_LIT ->
+            let litT = df.LitTable
+            while df.Phase = DF_HUFF_LIT && running do
+                if outPos >= outEnd then
+                    let savedBits = sb.Bits
+                    let savedCount = sb.Count
+                    let savedInPos = sb.InPos
+                    let sym = sbDecodeSym sb src litT
+                    if sym = 256 then
+                        df.Phase <- if df.IsFinal then DF_DONE else DF_BLOCK_HDR
+                    elif sym = -2 then
+                        status <- NeedMoreData
+                        running <- false
+                    else
+                        sb.Bits <- savedBits
+                        sb.Count <- savedCount
+                        sb.InPos <- savedInPos
+                        status <- DestinationTooSmall
+                        running <- false
+                else
+                    let sym = sbDecodeSym sb src litT
+                    if sym = -2 then
+                        status <- NeedMoreData
+                        running <- false
+                    elif sym < 0 then
+                        status <- dfFail df "inflate: invalid literal/length code"
+                        running <- false
+                    elif sym < 256 then
+                        if totalOut >= maxOut then
+                            status <- dfFail df "inflate: output exceeds maxOutputBytes"
+                            running <- false
+                        else
+                            let bb = byte sym
+                            dst.[outPos] <- bb
+                            outPos <- outPos + 1
+                            win.[winPos] <- bb
+                            winPos <- winPos + 1
+                            if winPos = winLen then winPos <- 0
+                            totalOut <- totalOut + 1
+                    elif sym = 256 then
+                        df.Phase <- if df.IsFinal then DF_DONE else DF_BLOCK_HDR
+                    elif sym > 285 then
+                        status <- dfFail df "inflate: invalid length symbol"
+                        running <- false
+                    else
+                        let li = sym - 257
+                        df.LenIdx <- li
+                        if defLenExtra.[li] = 0 then
+                            df.MatchLen <- defLenBase.[li]
+                            df.Phase <- DF_HUFF_DIST
+                        else
+                            df.Phase <- DF_HUFF_LEN_EX
+        | DF_HUFF_LEN_EX ->
+            let li = df.LenIdx
+            let ex = sbTryRead sb src defLenExtra.[li]
+            if ex < 0 then
+                status <- NeedMoreData
+                running <- false
+            else
+                df.MatchLen <- defLenBase.[li] + ex
+                df.Phase <- DF_HUFF_DIST
+        | DF_HUFF_DIST ->
+            let dsym = sbDecodeSym sb src df.DistTable
+            if dsym = -2 then
+                status <- NeedMoreData
+                running <- false
+            elif dsym < 0 || dsym >= 30 then
+                status <- dfFail df "inflate: invalid distance code"
+                running <- false
+            else
+                df.DistIdx <- dsym
+                if defDistExtra.[dsym] = 0 then
+                    let dist = defDistBase.[dsym]
+                    let avail = if totalOut < winLen then totalOut else winLen
+                    if dist > avail then
+                        status <- dfFail df "inflate: distance too far back"
+                        running <- false
+                    elif df.MatchLen > maxOut - totalOut then
+                        status <- dfFail df "inflate: output exceeds maxOutputBytes"
+                        running <- false
+                    else
+                        df.MatchDist <- dist
+                        df.Phase <- DF_HUFF_COPY
+                else
+                    df.Phase <- DF_HUFF_DIST_EX
+        | DF_HUFF_DIST_EX ->
+            let di = df.DistIdx
+            let ex = sbTryRead sb src defDistExtra.[di]
+            if ex < 0 then
+                status <- NeedMoreData
+                running <- false
+            else
+                let dist = defDistBase.[di] + ex
+                let avail = if totalOut < winLen then totalOut else winLen
+                if dist > avail then
+                    status <- dfFail df "inflate: distance too far back"
+                    running <- false
+                elif df.MatchLen > maxOut - totalOut then
+                    status <- dfFail df "inflate: output exceeds maxOutputBytes"
+                    running <- false
+                else
+                    df.MatchDist <- dist
+                    df.Phase <- DF_HUFF_COPY
+        | DF_HUFF_COPY ->
+            let mutable mlen = df.MatchLen
+            let dist = df.MatchDist
+            while mlen > 0 && outPos < outEnd do
+                let mutable srcIdx = winPos - dist
+                if srcIdx < 0 then srcIdx <- srcIdx + winLen
+                let bb = win.[srcIdx]
+                dst.[outPos] <- bb
+                outPos <- outPos + 1
+                win.[winPos] <- bb
+                winPos <- winPos + 1
+                if winPos = winLen then winPos <- 0
+                totalOut <- totalOut + 1
+                mlen <- mlen - 1
+            df.MatchLen <- mlen
+            if mlen = 0 then
+                df.Phase <- DF_HUFF_LIT
+            else
+                status <- DestinationTooSmall
+                running <- false
+        | _ ->
+            status <- dfFail df "inflate: invalid decoder state"
+            running <- false
+
+    df.WinPos <- winPos
+    df.TotalOutput <- totalOut
+    struct (status, outPos)
+
+let private dfDecompressCore (df: DeflateState) (sb: StreamBits) (input: InBuf) (inStart: int) (inEnd: int) (output: OutBufS) (outStart: int) (outEnd: int) : struct (DecodeStatus * int * int) =
+    if df.Phase = DF_DONE then
+        struct (Done, 0, 0)
+    elif df.Phase = DF_ERR then
+        struct (InvalidData, 0, 0)
+    else
+        sb.InPos <- inStart
+        sb.InEnd <- inEnd
+        let struct (st, newOutPos) = dfStep df sb input output outStart outEnd
+        if st = Done then
+            ignore (sbAlignByte sb false)
+            sbRewindWholeBytes sb inStart
+        struct (st, sb.InPos - inStart, newOutPos - outStart)
+
+// ---------------------------------------------------------------------------
+// Public streaming decoder: DeflateDecoder
+// ---------------------------------------------------------------------------
+
+/// Stateful zero-copy streaming RFC 1951 DEFLATE decompressor.
+type DeflateDecoder(maxOutputBytes: int) =
+    let sb = StreamBits()
+    let df = DeflateState(maxOutputBytes)
+
+    member _.TotalOutput = df.TotalOutput
+    member _.IsDone = df.Phase = DF_DONE
+    member _.LastError = df.LastError
+
+    member _.Reset() =
+        sbReset sb
+        dfReset df
+
+#if !RBT
+    member _.Decompress(input: System.ReadOnlySpan<byte>, output: System.Span<byte>) : struct (DecodeStatus * int * int) =
+        dfDecompressCore df sb input 0 input.Length output 0 output.Length
+
+    member this.Decompress(input: byte[], inOff: int, inLen: int, output: byte[], outOff: int, outLen: int) : struct (DecodeStatus * int * int) =
+        if isNull input then
+            df.LastError <- "inflate: input is null"
+            struct (InvalidData, 0, 0)
+        elif isNull output then
+            df.LastError <- "inflate: output is null"
+            struct (InvalidData, 0, 0)
+        elif inOff < 0 || inLen < 0 || inOff > input.Length - inLen then
+            df.LastError <- "inflate: input range out of bounds"
+            struct (InvalidData, 0, 0)
+        elif outOff < 0 || outLen < 0 || outOff > output.Length - outLen then
+            df.LastError <- "inflate: output range out of bounds"
+            struct (InvalidData, 0, 0)
+        else
+            this.Decompress(System.ReadOnlySpan<byte>(input, inOff, inLen), System.Span<byte>(output, outOff, outLen))
+#else
+    member _.Decompress(input: byte[], inOff: int, inLen: int, output: byte[], outOff: int, outLen: int) : struct (DecodeStatus * int * int) =
+        if isNull input then
+            df.LastError <- "inflate: input is null"
+            struct (InvalidData, 0, 0)
+        elif isNull output then
+            df.LastError <- "inflate: output is null"
+            struct (InvalidData, 0, 0)
+        elif inOff < 0 || inLen < 0 || inOff > input.Length - inLen then
+            df.LastError <- "inflate: input range out of bounds"
+            struct (InvalidData, 0, 0)
+        elif outOff < 0 || outLen < 0 || outOff > output.Length - outLen then
+            df.LastError <- "inflate: output range out of bounds"
+            struct (InvalidData, 0, 0)
+        else
+            dfDecompressCore df sb input inOff (inOff + inLen) output outOff (outOff + outLen)
+#endif
+
+// ---------------------------------------------------------------------------
+// Incremental zlib state machine & public ZlibDecoder
+// ---------------------------------------------------------------------------
+
+[<Literal>]
+let private ZL_HEADER = 0
+[<Literal>]
+let private ZL_BODY = 1
+[<Literal>]
+let private ZL_TRAILER = 2
+[<Literal>]
+let private ZL_DONE = 3
+[<Literal>]
+let private ZL_ERR = 4
+
+type private ZlibState(maxOutputBytes: int) =
+    member val MaxOutputBytes = maxOutputBytes
+    member val Bits = StreamBits()
+    member val Deflate = DeflateState(maxOutputBytes)
+    member val Phase = (if maxOutputBytes < 0 then ZL_ERR else ZL_HEADER) with get, set
+    member val LastError = (if maxOutputBytes < 0 then "zlib: negative maxOutputBytes" else "") with get, set
+    member val HdrCount = 0 with get, set
+    member val HdrVal = 0 with get, set
+    member val TrCount = 0 with get, set
+    member val TrVal = 0u with get, set
+    member val AdlerS1 = 1u with get, set
+    member val AdlerS2 = 0u with get, set
+    member val AdlerRun = 0 with get, set
+
+let private zlReset (zs: ZlibState) =
+    sbReset zs.Bits
+    dfReset zs.Deflate
+    if zs.MaxOutputBytes < 0 then
+        zs.Phase <- ZL_ERR
+        zs.LastError <- "zlib: negative maxOutputBytes"
+    else
+        zs.Phase <- ZL_HEADER
+        zs.LastError <- ""
+    zs.HdrCount <- 0
+    zs.HdrVal <- 0
+    zs.TrCount <- 0
+    zs.TrVal <- 0u
+    zs.AdlerS1 <- 1u
+    zs.AdlerS2 <- 0u
+    zs.AdlerRun <- 0
+
+let private zlFail (zs: ZlibState) (msg: string) : DecodeStatus =
+    zs.Phase <- ZL_ERR
+    zs.LastError <- msg
+    InvalidData
+
+let private zlUpdateAdler (zs: ZlibState) (buf: OutBufS) (offset: int) (length: int) =
+    let mutable s1 = zs.AdlerS1
+    let mutable s2 = zs.AdlerS2
+    let mutable run = zs.AdlerRun
+    let stop = offset + length
+    let mutable i = offset
+    while i < stop do
+        s1 <- s1 + uint32 buf.[i]
+        s2 <- s2 + s1
+        run <- run + 1
+        if run = 5552 then
+            s1 <- s1 % 65521u
+            s2 <- s2 % 65521u
+            run <- 0
+        i <- i + 1
+    zs.AdlerS1 <- s1
+    zs.AdlerS2 <- s2
+    zs.AdlerRun <- run
+
+let private zlDecompressCore (zs: ZlibState) (input: InBuf) (inStart: int) (inEnd: int) (output: OutBufS) (outStart: int) (outEnd: int) : struct (DecodeStatus * int * int) =
+    if zs.Phase = ZL_DONE then
+        struct (Done, 0, 0)
+    elif zs.Phase = ZL_ERR then
+        struct (InvalidData, 0, 0)
+    else
+        let sb = zs.Bits
+        sb.InPos <- inStart
+        sb.InEnd <- inEnd
+        let mutable outPos = outStart
+        let mutable status = NeedMoreData
+        let mutable running = true
+        while running do
+            match zs.Phase with
+            | ZL_HEADER ->
+                while zs.HdrCount < 2 && running do
+                    let b = sbReadAlignedByte sb input
+                    if b < 0 then
+                        status <- NeedMoreData
+                        running <- false
+                    else
+                        zs.HdrVal <- (zs.HdrVal <<< 8) ||| b
+                        zs.HdrCount <- zs.HdrCount + 1
+                if running then
+                    let cmf = zs.HdrVal >>> 8
+                    let flg = zs.HdrVal &&& 0xFF
+                    if (cmf &&& 0x0F) <> 8 then
+                        status <- zlFail zs "zlib: unsupported compression method"
+                        running <- false
+                    elif (cmf >>> 4) > 7 then
+                        status <- zlFail zs "zlib: invalid window size"
+                        running <- false
+                    elif zs.HdrVal % 31 <> 0 then
+                        status <- zlFail zs "zlib: bad header checksum"
+                        running <- false
+                    elif (flg &&& 0x20) <> 0 then
+                        status <- zlFail zs "zlib: preset dictionary not supported"
+                        running <- false
+                    else
+                        zs.Phase <- ZL_BODY
+            | ZL_BODY ->
+                let prevOut = outPos
+                let struct (st, newOut) = dfStep zs.Deflate sb input output outPos outEnd
+                if newOut > prevOut then
+                    zlUpdateAdler zs output prevOut (newOut - prevOut)
+                outPos <- newOut
+                if st = Done then
+                    ignore (sbAlignByte sb false)
+                    zs.TrCount <- 0
+                    zs.TrVal <- 0u
+                    zs.Phase <- ZL_TRAILER
+                elif st = InvalidData then
+                    status <- zlFail zs zs.Deflate.LastError
+                    running <- false
+                else
+                    status <- st
+                    running <- false
+            | ZL_TRAILER ->
+                while zs.TrCount < 4 && running do
+                    let b = sbReadAlignedByte sb input
+                    if b < 0 then
+                        status <- NeedMoreData
+                        running <- false
+                    else
+                        zs.TrVal <- (zs.TrVal <<< 8) ||| uint32 b
+                        zs.TrCount <- zs.TrCount + 1
+                if running then
+                    let s1 = zs.AdlerS1 % 65521u
+                    let s2 = zs.AdlerS2 % 65521u
+                    let actual = (s2 <<< 16) ||| s1
+                    if zs.TrVal <> actual then
+                        status <- zlFail zs "zlib: Adler-32 checksum mismatch"
+                        running <- false
+                    else
+                        sbRewindWholeBytes sb inStart
+                        zs.Phase <- ZL_DONE
+                        status <- Done
+                        running <- false
+            | _ ->
+                status <- zlFail zs "zlib: invalid decoder state"
+                running <- false
+        struct (status, sb.InPos - inStart, outPos - outStart)
+
+/// Stateful zero-copy streaming RFC 1950 zlib decompressor.
+type ZlibDecoder(maxOutputBytes: int) =
+    let zs = ZlibState(maxOutputBytes)
+
+    member _.TotalOutput = zs.Deflate.TotalOutput
+    member _.IsDone = zs.Phase = ZL_DONE
+    member _.LastError = zs.LastError
+    member _.Reset() = zlReset zs
+
+#if !RBT
+    member _.Decompress(input: System.ReadOnlySpan<byte>, output: System.Span<byte>) : struct (DecodeStatus * int * int) =
+        zlDecompressCore zs input 0 input.Length output 0 output.Length
+
+    member this.Decompress(input: byte[], inOff: int, inLen: int, output: byte[], outOff: int, outLen: int) : struct (DecodeStatus * int * int) =
+        if isNull input then
+            zs.LastError <- "zlib: input is null"
+            struct (InvalidData, 0, 0)
+        elif isNull output then
+            zs.LastError <- "zlib: output is null"
+            struct (InvalidData, 0, 0)
+        elif inOff < 0 || inLen < 0 || inOff > input.Length - inLen then
+            zs.LastError <- "zlib: input range out of bounds"
+            struct (InvalidData, 0, 0)
+        elif outOff < 0 || outLen < 0 || outOff > output.Length - outLen then
+            zs.LastError <- "zlib: output range out of bounds"
+            struct (InvalidData, 0, 0)
+        else
+            this.Decompress(System.ReadOnlySpan<byte>(input, inOff, inLen), System.Span<byte>(output, outOff, outLen))
+#else
+    member _.Decompress(input: byte[], inOff: int, inLen: int, output: byte[], outOff: int, outLen: int) : struct (DecodeStatus * int * int) =
+        if isNull input then
+            zs.LastError <- "zlib: input is null"
+            struct (InvalidData, 0, 0)
+        elif isNull output then
+            zs.LastError <- "zlib: output is null"
+            struct (InvalidData, 0, 0)
+        elif inOff < 0 || inLen < 0 || inOff > input.Length - inLen then
+            zs.LastError <- "zlib: input range out of bounds"
+            struct (InvalidData, 0, 0)
+        elif outOff < 0 || outLen < 0 || outOff > output.Length - outLen then
+            zs.LastError <- "zlib: output range out of bounds"
+            struct (InvalidData, 0, 0)
+        else
+            zlDecompressCore zs input inOff (inOff + inLen) output outOff (outOff + outLen)
+#endif
+
+// ---------------------------------------------------------------------------
+// Incremental gzip state machine & public GzipDecoder
+// ---------------------------------------------------------------------------
+
+[<Literal>]
+let private GZ_FIXED_HDR = 0
+[<Literal>]
+let private GZ_FEXTRA_LEN = 1
+[<Literal>]
+let private GZ_FEXTRA_DATA = 2
+[<Literal>]
+let private GZ_FNAME = 3
+[<Literal>]
+let private GZ_FCOMMENT = 4
+[<Literal>]
+let private GZ_FHCRC = 5
+[<Literal>]
+let private GZ_BODY = 6
+[<Literal>]
+let private GZ_TRAILER = 7
+[<Literal>]
+let private GZ_DONE = 8
+[<Literal>]
+let private GZ_ERR = 9
+
+type private GzipState(maxOutputBytes: int) =
+    member val MaxOutputBytes = maxOutputBytes
+    member val Bits = StreamBits()
+    member val Deflate = DeflateState(maxOutputBytes)
+    member val Phase = (if maxOutputBytes < 0 then GZ_ERR else GZ_FIXED_HDR) with get, set
+    member val LastError = (if maxOutputBytes < 0 then "gzip: negative maxOutputBytes" else "") with get, set
+    member val Flg = 0 with get, set
+    member val HdrPos = 0 with get, set
+    member val TmpVal = 0u with get, set
+    member val TmpCount = 0 with get, set
+    member val Xlen = 0 with get, set
+    member val Hcrc = 0xFFFFFFFFu with get, set
+    member val Crc = 0xFFFFFFFFu with get, set
+    member val ExpectedCrc = 0u with get, set
+    member val ExpectedIsize = 0u with get, set
+
+let private gzReset (gs: GzipState) =
+    sbReset gs.Bits
+    dfReset gs.Deflate
+    if gs.MaxOutputBytes < 0 then
+        gs.Phase <- GZ_ERR
+        gs.LastError <- "gzip: negative maxOutputBytes"
+    else
+        gs.Phase <- GZ_FIXED_HDR
+        gs.LastError <- ""
+    gs.Flg <- 0
+    gs.HdrPos <- 0
+    gs.TmpVal <- 0u
+    gs.TmpCount <- 0
+    gs.Xlen <- 0
+    gs.Hcrc <- 0xFFFFFFFFu
+    gs.Crc <- 0xFFFFFFFFu
+    gs.ExpectedCrc <- 0u
+    gs.ExpectedIsize <- 0u
+
+let private gzFail (gs: GzipState) (msg: string) : DecodeStatus =
+    gs.Phase <- GZ_ERR
+    gs.LastError <- msg
+    InvalidData
+
+let private gzFeedHcrc (gs: GzipState) (b: int) =
+    let h = gs.Hcrc
+    gs.Hcrc <- crc32Table.[int ((h ^^^ uint32 b) &&& 0xFFu)] ^^^ (h >>> 8)
+
+let private gzNextAfter (gs: GzipState) (curFlag: int) =
+    let flg = gs.Flg
+    if curFlag < 0x04 && (flg &&& 0x04) <> 0 then
+        gs.TmpVal <- 0u
+        gs.TmpCount <- 0
+        gs.Phase <- GZ_FEXTRA_LEN
+    elif curFlag < 0x08 && (flg &&& 0x08) <> 0 then
+        gs.Phase <- GZ_FNAME
+    elif curFlag < 0x10 && (flg &&& 0x10) <> 0 then
+        gs.Phase <- GZ_FCOMMENT
+    elif curFlag < 0x20 && (flg &&& 0x02) <> 0 then
+        gs.TmpVal <- 0u
+        gs.TmpCount <- 0
+        gs.Phase <- GZ_FHCRC
+    else
+        gs.Phase <- GZ_BODY
+
+let private gzDecompressCore (gs: GzipState) (input: InBuf) (inStart: int) (inEnd: int) (output: OutBufS) (outStart: int) (outEnd: int) : struct (DecodeStatus * int * int) =
+    if gs.Phase = GZ_DONE then
+        struct (Done, 0, 0)
+    elif gs.Phase = GZ_ERR then
+        struct (InvalidData, 0, 0)
+    else
+        let sb = gs.Bits
+        sb.InPos <- inStart
+        sb.InEnd <- inEnd
+        let mutable outPos = outStart
+        let mutable status = NeedMoreData
+        let mutable running = true
+        while running do
+            match gs.Phase with
+            | GZ_FIXED_HDR ->
+                while gs.HdrPos < 10 && running do
+                    let b = sbReadAlignedByte sb input
+                    if b < 0 then
+                        status <- NeedMoreData
+                        running <- false
+                    else
+                        gzFeedHcrc gs b
+                        if gs.HdrPos = 0 && b <> 0x1F then
+                            status <- gzFail gs "gzip: bad magic bytes"
+                            running <- false
+                        elif gs.HdrPos = 1 && b <> 0x8B then
+                            status <- gzFail gs "gzip: bad magic bytes"
+                            running <- false
+                        elif gs.HdrPos = 2 && b <> 8 then
+                            status <- gzFail gs "gzip: unsupported compression method"
+                            running <- false
+                        elif gs.HdrPos = 3 then
+                            if (b &&& 0xE0) <> 0 then
+                                status <- gzFail gs "gzip: reserved flag bits set"
+                                running <- false
+                            else
+                                gs.Flg <- b
+                        gs.HdrPos <- gs.HdrPos + 1
+                if running then
+                    gzNextAfter gs 0
+            | GZ_FEXTRA_LEN ->
+                while gs.TmpCount < 2 && running do
+                    let b = sbReadAlignedByte sb input
+                    if b < 0 then
+                        status <- NeedMoreData
+                        running <- false
+                    else
+                        gzFeedHcrc gs b
+                        gs.TmpVal <- gs.TmpVal ||| (uint32 b <<< (gs.TmpCount * 8))
+                        gs.TmpCount <- gs.TmpCount + 1
+                if running then
+                    gs.Xlen <- int gs.TmpVal
+                    if gs.Xlen = 0 then gzNextAfter gs 0x04
+                    else gs.Phase <- GZ_FEXTRA_DATA
+            | GZ_FEXTRA_DATA ->
+                while gs.Xlen > 0 && running do
+                    let b = sbReadAlignedByte sb input
+                    if b < 0 then
+                        status <- NeedMoreData
+                        running <- false
+                    else
+                        gzFeedHcrc gs b
+                        gs.Xlen <- gs.Xlen - 1
+                if running then
+                    gzNextAfter gs 0x04
+            | GZ_FNAME ->
+                let b = sbReadAlignedByte sb input
+                if b < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                else
+                    gzFeedHcrc gs b
+                    if b = 0 then gzNextAfter gs 0x08
+            | GZ_FCOMMENT ->
+                let b = sbReadAlignedByte sb input
+                if b < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                else
+                    gzFeedHcrc gs b
+                    if b = 0 then gzNextAfter gs 0x10
+            | GZ_FHCRC ->
+                while gs.TmpCount < 2 && running do
+                    let b = sbReadAlignedByte sb input
+                    if b < 0 then
+                        status <- NeedMoreData
+                        running <- false
+                    else
+                        gs.TmpVal <- gs.TmpVal ||| (uint32 b <<< (gs.TmpCount * 8))
+                        gs.TmpCount <- gs.TmpCount + 1
+                if running then
+                    let actualHcrc = (gs.Hcrc ^^^ 0xFFFFFFFFu) &&& 0xFFFFu
+                    if gs.TmpVal <> actualHcrc then
+                        status <- gzFail gs "gzip: FHCRC mismatch"
+                        running <- false
+                    else
+                        gs.Phase <- GZ_BODY
+            | GZ_BODY ->
+                let prevOut = outPos
+                let struct (st, newOut) = dfStep gs.Deflate sb input output outPos outEnd
+                if newOut > prevOut then
+                    gs.Crc <- updateCrc32Buf gs.Crc output prevOut (newOut - prevOut)
+                outPos <- newOut
+                if st = Done then
+                    ignore (sbAlignByte sb false)
+                    gs.TmpCount <- 0
+                    gs.TmpVal <- 0u
+                    gs.Phase <- GZ_TRAILER
+                elif st = InvalidData then
+                    status <- gzFail gs gs.Deflate.LastError
+                    running <- false
+                else
+                    status <- st
+                    running <- false
+            | GZ_TRAILER ->
+                while gs.TmpCount < 8 && running do
+                    let b = sbReadAlignedByte sb input
+                    if b < 0 then
+                        status <- NeedMoreData
+                        running <- false
+                    else
+                        if gs.TmpCount < 4 then
+                            gs.TmpVal <- gs.TmpVal ||| (uint32 b <<< (gs.TmpCount * 8))
+                            if gs.TmpCount = 3 then
+                                gs.ExpectedCrc <- gs.TmpVal
+                                gs.TmpVal <- 0u
+                        else
+                            gs.TmpVal <- gs.TmpVal ||| (uint32 b <<< ((gs.TmpCount - 4) * 8))
+                            if gs.TmpCount = 7 then
+                                gs.ExpectedIsize <- gs.TmpVal
+                        gs.TmpCount <- gs.TmpCount + 1
+                if running then
+                    let actualCrc = gs.Crc ^^^ 0xFFFFFFFFu
+                    if gs.ExpectedCrc <> actualCrc then
+                        status <- gzFail gs "gzip: CRC-32 mismatch"
+                        running <- false
+                    elif gs.ExpectedIsize <> uint32 gs.Deflate.TotalOutput then
+                        status <- gzFail gs "gzip: ISIZE mismatch"
+                        running <- false
+                    else
+                        sbRewindWholeBytes sb inStart
+                        gs.Phase <- GZ_DONE
+                        status <- Done
+                        running <- false
+            | _ ->
+                status <- gzFail gs "gzip: invalid decoder state"
+                running <- false
+        struct (status, sb.InPos - inStart, outPos - outStart)
+
+/// Stateful zero-copy streaming RFC 1952 gzip decompressor.
+/// Decodes one gzip member and returns `Done` immediately after its CRC-32/ISIZE trailer
+/// without over-consuming bytes from any following concatenated member. For multi-member
+/// streams, call `Reset()` when `Done` and unread input remains.
+type GzipDecoder(maxOutputBytes: int) =
+    let gs = GzipState(maxOutputBytes)
+
+    member _.TotalOutput = gs.Deflate.TotalOutput
+    member _.IsDone = gs.Phase = GZ_DONE
+    member _.LastError = gs.LastError
+    member _.Reset() = gzReset gs
+
+#if !RBT
+    member _.Decompress(input: System.ReadOnlySpan<byte>, output: System.Span<byte>) : struct (DecodeStatus * int * int) =
+        gzDecompressCore gs input 0 input.Length output 0 output.Length
+
+    member this.Decompress(input: byte[], inOff: int, inLen: int, output: byte[], outOff: int, outLen: int) : struct (DecodeStatus * int * int) =
+        if isNull input then
+            gs.LastError <- "gzip: input is null"
+            struct (InvalidData, 0, 0)
+        elif isNull output then
+            gs.LastError <- "gzip: output is null"
+            struct (InvalidData, 0, 0)
+        elif inOff < 0 || inLen < 0 || inOff > input.Length - inLen then
+            gs.LastError <- "gzip: input range out of bounds"
+            struct (InvalidData, 0, 0)
+        elif outOff < 0 || outLen < 0 || outOff > output.Length - outLen then
+            gs.LastError <- "gzip: output range out of bounds"
+            struct (InvalidData, 0, 0)
+        else
+            this.Decompress(System.ReadOnlySpan<byte>(input, inOff, inLen), System.Span<byte>(output, outOff, outLen))
+#else
+    member _.Decompress(input: byte[], inOff: int, inLen: int, output: byte[], outOff: int, outLen: int) : struct (DecodeStatus * int * int) =
+        if isNull input then
+            gs.LastError <- "gzip: input is null"
+            struct (InvalidData, 0, 0)
+        elif isNull output then
+            gs.LastError <- "gzip: output is null"
+            struct (InvalidData, 0, 0)
+        elif inOff < 0 || inLen < 0 || inOff > input.Length - inLen then
+            gs.LastError <- "gzip: input range out of bounds"
+            struct (InvalidData, 0, 0)
+        elif outOff < 0 || outLen < 0 || outOff > output.Length - outLen then
+            gs.LastError <- "gzip: output range out of bounds"
+            struct (InvalidData, 0, 0)
+        else
+            gzDecompressCore gs input inOff (inOff + inLen) output outOff (outOff + outLen)
+#endif
+
+// ---------------------------------------------------------------------------
+// Incremental RFC 7932 Brotli Decoder (full static dictionary + transforms)
+// ---------------------------------------------------------------------------
+
+[<Literal>]
+let private VL_FLAG = 0
+[<Literal>]
+let private VL_N = 1
+[<Literal>]
+let private VL_EX = 2
+
+[<Literal>]
+let private PC_HSKIP = 0
+[<Literal>]
+let private PC_SIMPLE_NSYM = 1
+[<Literal>]
+let private PC_SIMPLE_SYM = 2
+[<Literal>]
+let private PC_SIMPLE_SEL = 3
+[<Literal>]
+let private PC_CPLX_CL = 4
+[<Literal>]
+let private PC_CPLX_SYM = 5
+[<Literal>]
+let private PC_CPLX_REP_EX = 6
+
+[<Literal>]
+let private CM_USE_RLE = 0
+[<Literal>]
+let private CM_RLE_MAX = 1
+[<Literal>]
+let private CM_TREE = 2
+[<Literal>]
+let private CM_ENTRY = 3
+[<Literal>]
+let private CM_RUN_EX = 4
+[<Literal>]
+let private CM_IMTF = 5
+
+[<Literal>]
+let private BR_WBITS = 0
+[<Literal>]
+let private BR_WBITS_N1 = 1
+[<Literal>]
+let private BR_WBITS_N2 = 2
+[<Literal>]
+let private BR_MB_ISLAST = 3
+[<Literal>]
+let private BR_MB_ISLASTEMPTY = 4
+[<Literal>]
+let private BR_MB_MNIBBLES = 5
+[<Literal>]
+let private BR_META_HDR = 6
+[<Literal>]
+let private BR_META_LEN = 7
+[<Literal>]
+let private BR_META_ALIGN = 8
+[<Literal>]
+let private BR_META_SKIP = 9
+[<Literal>]
+let private BR_MB_MLEN = 10
+[<Literal>]
+let private BR_MB_ISUNCOMP = 11
+[<Literal>]
+let private BR_UNCOMP_DATA = 12
+[<Literal>]
+let private BR_COMP_NBL = 13
+[<Literal>]
+let private BR_COMP_BT_TREE = 14
+[<Literal>]
+let private BR_COMP_BL_TREE = 15
+[<Literal>]
+let private BR_COMP_BL_INIT_SYM = 16
+[<Literal>]
+let private BR_COMP_BL_INIT_EX = 17
+[<Literal>]
+let private BR_COMP_DIST_PARAMS = 18
+[<Literal>]
+let private BR_COMP_CTX_MODES = 19
+[<Literal>]
+let private BR_COMP_NTL = 20
+[<Literal>]
+let private BR_COMP_CM_L = 21
+[<Literal>]
+let private BR_COMP_NTD = 22
+[<Literal>]
+let private BR_COMP_CM_D = 23
+[<Literal>]
+let private BR_COMP_LIT_TREES = 24
+[<Literal>]
+let private BR_COMP_IAC_TREES = 25
+[<Literal>]
+let private BR_COMP_DIST_TREES = 26
+[<Literal>]
+let private BR_SWITCH_BT = 27
+[<Literal>]
+let private BR_SWITCH_BL_SYM = 28
+[<Literal>]
+let private BR_SWITCH_BL_EX = 29
+[<Literal>]
+let private BR_CMD = 30
+[<Literal>]
+let private BR_CMD_INS_EX = 31
+[<Literal>]
+let private BR_CMD_COPY_EX = 32
+[<Literal>]
+let private BR_LITERAL = 33
+[<Literal>]
+let private BR_AFTER_LITERALS = 34
+[<Literal>]
+let private BR_DIST_SYM = 35
+[<Literal>]
+let private BR_DIST_RESOLVE = 36
+[<Literal>]
+let private BR_DIST_EX = 37
+[<Literal>]
+let private BR_DIST_READY = 38
+[<Literal>]
+let private BR_DICT_COPY = 39
+[<Literal>]
+let private BR_COPY = 40
+[<Literal>]
+let private BR_DONE = 41
+[<Literal>]
+let private BR_ERR = 42
+
+type private BrPrefixReader() =
+    member val Stage = PC_HSKIP with get, set
+    member val Alpha = 0 with get, set
+    member val AlphaBits = 0 with get, set
+    member val Nsym = 0 with get, set
+    member val Syms = Array.zeroCreate<int> 4 with get, set
+    member val Idx = 0 with get, set
+    member val ClLens = Array.zeroCreate<int> 18 with get, set
+    member val Space = 0 with get, set
+    member val NumCodes = 0 with get, set
+    member val SingleCl = -1 with get, set
+    member val ClTable = emptyHuffTable with get, set
+    member val Lens = [||] with get, set
+    member val PrevCodeLen = 8 with get, set
+    member val Repeat = 0 with get, set
+    member val RepeatCodeLen = 0 with get, set
+    member val RepCode = 0 with get, set
+    member val Result = emptyHuffTable with get, set
+    member val Error = "" with get, set
+
+let private brPrefixStart (pr: BrPrefixReader) (alpha: int) =
+    pr.Stage <- PC_HSKIP
+    pr.Alpha <- alpha
+    pr.AlphaBits <- brAlphabetBits alpha
+    pr.Idx <- 0
+    pr.Error <- ""
+
+let private brPrefixStep (pr: BrPrefixReader) (sb: StreamBits) (src: InBuf) : int =
+    let mutable rc = 1
+    while rc = 1 do
+        match pr.Stage with
+        | PC_HSKIP ->
+            let hskip = sbTryRead sb src 2
+            if hskip < 0 then rc <- -2
+            elif hskip = 1 then
+                pr.Stage <- PC_SIMPLE_NSYM
+            else
+                for i = 0 to 17 do pr.ClLens.[i] <- 0
+                pr.Space <- 32
+                pr.NumCodes <- 0
+                pr.SingleCl <- -1
+                pr.Idx <- hskip
+                pr.Stage <- PC_CPLX_CL
+        | PC_SIMPLE_NSYM ->
+            let nsymRaw = sbTryRead sb src 2
+            if nsymRaw < 0 then rc <- -2
+            else
+                pr.Nsym <- nsymRaw + 1
+                pr.Idx <- 0
+                pr.Stage <- PC_SIMPLE_SYM
+        | PC_SIMPLE_SYM ->
+            let syms = pr.Syms
+            while pr.Idx < pr.Nsym && rc = 1 do
+                let s = sbTryRead sb src pr.AlphaBits
+                if s < 0 then rc <- -2
+                elif s >= pr.Alpha then
+                    pr.Error <- "brotli: invalid simple prefix symbol"
+                    rc <- -1
+                else
+                    let mutable dup = false
+                    for j = 0 to pr.Idx - 1 do
+                        if syms.[j] = s then dup <- true
+                    if dup then
+                        pr.Error <- "brotli: duplicate simple prefix symbol"
+                        rc <- -1
+                    else
+                        syms.[pr.Idx] <- s
+                        pr.Idx <- pr.Idx + 1
+            if rc = 1 then
+                if pr.Nsym = 1 then
+                    pr.Result <- { RootBits = 0; Table = [| syms.[0] <<< 8 |]; IsEmpty = false }
+                    rc <- 0
+                elif pr.Nsym = 4 then
+                    pr.Stage <- PC_SIMPLE_SEL
+                else
+                    let lens = Array.zeroCreate<int> pr.Alpha
+                    if pr.Nsym = 2 then
+                        lens.[syms.[0]] <- 1
+                        lens.[syms.[1]] <- 1
+                    else
+                        lens.[syms.[0]] <- 1
+                        lens.[syms.[1]] <- 2
+                        lens.[syms.[2]] <- 2
+                    match buildHuffTable lens 15 8 true with
+                    | Error e ->
+                        pr.Error <- e
+                        rc <- -1
+                    | Ok t ->
+                        pr.Result <- t
+                        rc <- 0
+        | PC_SIMPLE_SEL ->
+            let treeSel = sbTryRead sb src 1
+            if treeSel < 0 then rc <- -2
+            else
+                let syms = pr.Syms
+                let lens = Array.zeroCreate<int> pr.Alpha
+                if treeSel = 0 then
+                    lens.[syms.[0]] <- 2
+                    lens.[syms.[1]] <- 2
+                    lens.[syms.[2]] <- 2
+                    lens.[syms.[3]] <- 2
+                else
+                    lens.[syms.[0]] <- 1
+                    lens.[syms.[1]] <- 2
+                    lens.[syms.[2]] <- 3
+                    lens.[syms.[3]] <- 3
+                match buildHuffTable lens 15 8 true with
+                | Error e ->
+                    pr.Error <- e
+                    rc <- -1
+                | Ok t ->
+                    pr.Result <- t
+                    rc <- 0
+        | PC_CPLX_CL ->
+            let clLens = pr.ClLens
+            while pr.Idx < 18 && pr.Space > 0 && rc = 1 do
+                if sb.Count < 4 then sbRefill sb src
+                let ix = int (sb.Bits &&& 0xFUL)
+                let plen = brClPrefixLen.[ix]
+                if plen > sb.Count then
+                    rc <- -2
+                else
+                    sb.Bits <- sb.Bits >>> plen
+                    sb.Count <- sb.Count - plen
+                    let v = brClPrefixVal.[ix]
+                    let sym = brClOrder.[pr.Idx]
+                    clLens.[sym] <- v
+                    if v <> 0 then
+                        pr.Space <- pr.Space - (32 >>> v)
+                        pr.NumCodes <- pr.NumCodes + 1
+                        pr.SingleCl <- sym
+                    pr.Idx <- pr.Idx + 1
+            if rc = 1 then
+                if pr.NumCodes = 0 || (pr.NumCodes > 1 && pr.Space <> 0) then
+                    pr.Error <- "brotli: invalid code-length tree"
+                    rc <- -1
+                else
+                    let clRes =
+                        if pr.NumCodes = 1 then
+                            Ok { RootBits = 0; Table = [| pr.SingleCl <<< 8 |]; IsEmpty = false }
+                        else
+                            buildHuffTable clLens 5 5 true
+                    match clRes with
+                    | Error e ->
+                        pr.Error <- e
+                        rc <- -1
+                    | Ok clT ->
+                        pr.ClTable <- clT
+                        pr.Lens <- Array.zeroCreate<int> pr.Alpha
+                        pr.Idx <- 0
+                        pr.PrevCodeLen <- 8
+                        pr.Repeat <- 0
+                        pr.RepeatCodeLen <- 0
+                        pr.Space <- 32768
+                        pr.Stage <- PC_CPLX_SYM
+        | PC_CPLX_SYM ->
+            let lens = pr.Lens
+            let clT = pr.ClTable
+            while pr.Idx < pr.Alpha && pr.Space > 0 && pr.Stage = PC_CPLX_SYM && rc = 1 do
+                let code = sbDecodeSym sb src clT
+                if code = -2 then rc <- -2
+                elif code < 0 then
+                    pr.Error <- "brotli: invalid symbol code length"
+                    rc <- -1
+                elif code < 16 then
+                    pr.Repeat <- 0
+                    lens.[pr.Idx] <- code
+                    pr.Idx <- pr.Idx + 1
+                    if code <> 0 then
+                        pr.PrevCodeLen <- code
+                        pr.Space <- pr.Space - (32768 >>> code)
+                else
+                    pr.RepCode <- code
+                    pr.Stage <- PC_CPLX_REP_EX
+            if rc = 1 && pr.Stage = PC_CPLX_SYM then
+                if pr.Space <> 0 then
+                    pr.Error <- "brotli: incomplete or oversubscribed prefix code"
+                    rc <- -1
+                else
+                    match buildHuffTable lens 15 8 true with
+                    | Error e ->
+                        pr.Error <- e
+                        rc <- -1
+                    | Ok t ->
+                        pr.Result <- t
+                        rc <- 0
+        | PC_CPLX_REP_EX ->
+            let code = pr.RepCode
+            let extraBits = code - 14
+            let ex = sbTryRead sb src extraBits
+            if ex < 0 then rc <- -2
+            else
+                let newLen = if code = 16 then pr.PrevCodeLen else 0
+                if pr.RepeatCodeLen <> newLen then
+                    pr.Repeat <- 0
+                    pr.RepeatCodeLen <- newLen
+                let oldRepeat = pr.Repeat
+                let mutable rep = if pr.Repeat > 0 then (pr.Repeat - 2) <<< extraBits else 0
+                rep <- rep + ex + 3
+                pr.Repeat <- rep
+                let delta = rep - oldRepeat
+                if pr.Idx + delta > pr.Alpha then
+                    pr.Error <- "brotli: code length repeat overflow"
+                    rc <- -1
+                else
+                    let lens = pr.Lens
+                    let rcl = pr.RepeatCodeLen
+                    let mutable i = pr.Idx
+                    for _ = 1 to delta do
+                        lens.[i] <- rcl
+                        i <- i + 1
+                    pr.Idx <- i
+                    if rcl <> 0 then
+                        pr.Space <- pr.Space - (delta <<< (15 - rcl))
+                    pr.Stage <- PC_CPLX_SYM
+        | _ ->
+            pr.Error <- "brotli: invalid prefix reader state"
+            rc <- -1
+    rc
+
+type private BrotliState(maxOutputBytes: int) =
+    member val MaxOutputBytes = maxOutputBytes
+    member val Bits = StreamBits()
+    member val Prefix = BrPrefixReader()
+    member val DictBuf = Array.zeroCreate<byte> 64
+    member val Phase = (if maxOutputBytes < 0 then BR_ERR else BR_WBITS) with get, set
+    member val LastError = (if maxOutputBytes < 0 then "brotli: negative maxOutputBytes" else "") with get, set
+    member val TotalOutput = 0 with get, set
+    member val MaxBackward = 0 with get, set
+    member val WinCap = 1 with get, set
+    member val Win = Array.zeroCreate<byte> 1 with get, set
+    member val WinPos = 0 with get, set
+    member val PrevByte1 = 0 with get, set
+    member val PrevByte2 = 0 with get, set
+    member val DistRing = [| 4; 11; 15; 16 |]
+    member val VlStage = VL_FLAG with get, set
+    member val VlN = 0 with get, set
+    member val VlVal = 0 with get, set
+    member val CmStage = CM_USE_RLE with get, set
+    member val CmMapSize = 0 with get, set
+    member val CmNumTrees = 0 with get, set
+    member val CmRleMax = 0 with get, set
+    member val CmTree = emptyHuffTable with get, set
+    member val CmMap = [||] with get, set
+    member val CmIdx = 0 with get, set
+    member val CmRunCode = 0 with get, set
+    member val IsLast = false with get, set
+    member val Mnibbles = 0 with get, set
+    member val Mskip = 0 with get, set
+    member val MetaLen = 0 with get, set
+    member val MbRem = 0 with get, set
+    member val Nbl = Array.zeroCreate<int> 3
+    member val BType = Array.zeroCreate<int> 3
+    member val BTypePrev = [| 1; 1; 1 |]
+    member val BLen = [| 1 <<< 24; 1 <<< 24; 1 <<< 24 |]
+    member val BtTrees = [| emptyHuffTable; emptyHuffTable; emptyHuffTable |]
+    member val BlTrees = [| emptyHuffTable; emptyHuffTable; emptyHuffTable |]
+    member val CatIdx = 0 with get, set
+    member val TmpSym = 0 with get, set
+    member val Npostfix = 0 with get, set
+    member val Ndirect = 0 with get, set
+    member val DistMask = 0 with get, set
+    member val DistAlpha = 0 with get, set
+    member val CtxModes = [||] with get, set
+    member val CtxMapL = [||] with get, set
+    member val CtxMapD = [||] with get, set
+    member val LitTrees = [||] with get, set
+    member val IacTrees = [||] with get, set
+    member val DistTrees = [||] with get, set
+    member val TreeIdx = 0 with get, set
+    member val SwCat = 0 with get, set
+    member val SwRet = 0 with get, set
+    member val RIdx = 0 with get, set
+    member val InsCode = 0 with get, set
+    member val CopyCode = 0 with get, set
+    member val InsRem = 0 with get, set
+    member val CopyLen = 0 with get, set
+    member val Dcode = 0 with get, set
+    member val DistNdb = 0 with get, set
+    member val DistOffset = 0 with get, set
+    member val DistLcode = 0 with get, set
+    member val DistVal = 0 with get, set
+    member val CopyRem = 0 with get, set
+    member val CopyDist = 0 with get, set
+    member val DictPos = 0 with get, set
+    member val DictTotal = 0 with get, set
+
+let private brReset (bs: BrotliState) =
+    sbReset bs.Bits
+    if bs.MaxOutputBytes < 0 then
+        bs.Phase <- BR_ERR
+        bs.LastError <- "brotli: negative maxOutputBytes"
+    else
+        bs.Phase <- BR_WBITS
+        bs.LastError <- ""
+    bs.TotalOutput <- 0
+    bs.MaxBackward <- 0
+    bs.WinPos <- 0
+    bs.PrevByte1 <- 0
+    bs.PrevByte2 <- 0
+    bs.DistRing.[0] <- 4
+    bs.DistRing.[1] <- 11
+    bs.DistRing.[2] <- 15
+    bs.DistRing.[3] <- 16
+    bs.VlStage <- VL_FLAG
+    bs.VlN <- 0
+    bs.VlVal <- 0
+    bs.CmStage <- CM_USE_RLE
+    bs.CmMapSize <- 0
+    bs.CmNumTrees <- 0
+    bs.CmRleMax <- 0
+    bs.CmTree <- emptyHuffTable
+    bs.CmMap <- [||]
+    bs.CmIdx <- 0
+    bs.CmRunCode <- 0
+    bs.IsLast <- false
+    bs.Mnibbles <- 0
+    bs.Mskip <- 0
+    bs.MetaLen <- 0
+    bs.MbRem <- 0
+    bs.CatIdx <- 0
+    bs.TmpSym <- 0
+    bs.Npostfix <- 0
+    bs.Ndirect <- 0
+    bs.DistMask <- 0
+    bs.DistAlpha <- 0
+    bs.CtxModes <- [||]
+    bs.CtxMapL <- [||]
+    bs.CtxMapD <- [||]
+    bs.LitTrees <- [||]
+    bs.IacTrees <- [||]
+    bs.DistTrees <- [||]
+    bs.TreeIdx <- 0
+    bs.SwCat <- 0
+    bs.SwRet <- 0
+    bs.RIdx <- 0
+    bs.InsCode <- 0
+    bs.CopyCode <- 0
+    bs.InsRem <- 0
+    bs.CopyLen <- 0
+    bs.Dcode <- 0
+    bs.DistNdb <- 0
+    bs.DistOffset <- 0
+    bs.DistLcode <- 0
+    bs.DistVal <- 0
+    bs.CopyRem <- 0
+    bs.CopyDist <- 0
+    bs.DictPos <- 0
+    bs.DictTotal <- 0
+
+let private brFail (bs: BrotliState) (msg: string) : DecodeStatus =
+    bs.Phase <- BR_ERR
+    bs.LastError <- msg
+    InvalidData
+
+let private brSetWindowBits (bs: BrotliState) (wb: int) =
+    let maxB = (1 <<< wb) - 16
+    bs.MaxBackward <- maxB
+    let cap =
+        if bs.MaxOutputBytes <= 0 then 1
+        elif bs.MaxOutputBytes < maxB then bs.MaxOutputBytes
+        else maxB
+    bs.WinCap <- cap
+    let initSz = if cap < 65536 then cap else 65536
+    if bs.Win.Length < initSz || bs.Win.Length > cap then
+        bs.Win <- Array.zeroCreate<byte> initSz
+    bs.WinPos <- 0
+
+let private brEmitByte (bs: BrotliState) (output: OutBufS) (outPos: int) (b: byte) =
+    output.[outPos] <- b
+    let mutable w = bs.Win
+    let mutable wp = bs.WinPos
+    if wp = w.Length then
+        if w.Length < bs.WinCap then
+            let doubled = if w.Length > bs.WinCap / 2 then bs.WinCap else w.Length * 2
+            let nw = Array.zeroCreate<byte> doubled
+            System.Array.Copy(w, 0, nw, 0, w.Length)
+            w <- nw
+            bs.Win <- nw
+        else
+            wp <- 0
+    w.[wp] <- b
+    bs.WinPos <- wp + 1
+    bs.PrevByte2 <- bs.PrevByte1
+    bs.PrevByte1 <- int b
+    bs.TotalOutput <- bs.TotalOutput + 1
+
+let private brStepVarLen (bs: BrotliState) (input: InBuf) : int =
+    let sb = bs.Bits
+    let mutable rc = 1
+    while rc = 1 do
+        if bs.VlStage = VL_FLAG then
+            let b = sbTryRead sb input 1
+            if b < 0 then rc <- -2
+            elif b = 0 then
+                bs.VlVal <- 0
+                bs.VlStage <- VL_FLAG
+                rc <- 0
+            else
+                bs.VlStage <- VL_N
+        elif bs.VlStage = VL_N then
+            let n = sbTryRead sb input 3
+            if n < 0 then rc <- -2
+            elif n = 0 then
+                bs.VlVal <- 1
+                bs.VlStage <- VL_FLAG
+                rc <- 0
+            else
+                bs.VlN <- n
+                bs.VlStage <- VL_EX
+        else
+            let ex = sbTryRead sb input bs.VlN
+            if ex < 0 then rc <- -2
+            else
+                bs.VlVal <- (1 <<< bs.VlN) + ex
+                bs.VlStage <- VL_FLAG
+                rc <- 0
+    rc
+
+let private brStartCtxMap (bs: BrotliState) (mapSize: int) (numTrees: int) =
+    bs.CmMapSize <- mapSize
+    bs.CmNumTrees <- numTrees
+    bs.CmStage <- CM_USE_RLE
+    bs.CmRleMax <- 0
+    bs.CmIdx <- 0
+
+let private brStepCtxMap (bs: BrotliState) (input: InBuf) : int =
+    if bs.CmNumTrees <= 1 then
+        bs.CmMap <- Array.zeroCreate<int> bs.CmMapSize
+        0
+    else
+        let sb = bs.Bits
+        let pr = bs.Prefix
+        let mutable rc = 1
+        while rc = 1 do
+            match bs.CmStage with
+            | CM_USE_RLE ->
+                let useRle = sbTryRead sb input 1
+                if useRle < 0 then rc <- -2
+                elif useRle = 0 then
+                    bs.CmRleMax <- 0
+                    brPrefixStart pr bs.CmNumTrees
+                    bs.CmStage <- CM_TREE
+                else
+                    bs.CmStage <- CM_RLE_MAX
+            | CM_RLE_MAX ->
+                let r = sbTryRead sb input 4
+                if r < 0 then rc <- -2
+                else
+                    bs.CmRleMax <- r + 1
+                    brPrefixStart pr (bs.CmNumTrees + bs.CmRleMax)
+                    bs.CmStage <- CM_TREE
+            | CM_TREE ->
+                let prc = brPrefixStep pr sb input
+                if prc = -2 then rc <- -2
+                elif prc < 0 then
+                    bs.LastError <- pr.Error
+                    rc <- -1
+                else
+                    bs.CmTree <- pr.Result
+                    bs.CmMap <- Array.zeroCreate<int> bs.CmMapSize
+                    bs.CmIdx <- 0
+                    bs.CmStage <- CM_ENTRY
+            | CM_ENTRY ->
+                let map = bs.CmMap
+                let cmTree = bs.CmTree
+                while bs.CmIdx < bs.CmMapSize && bs.CmStage = CM_ENTRY && rc = 1 do
+                    let code = sbDecodeSym sb input cmTree
+                    if code = -2 then rc <- -2
+                    elif code < 0 then
+                        bs.LastError <- "brotli: invalid context map symbol"
+                        rc <- -1
+                    elif code = 0 then
+                        map.[bs.CmIdx] <- 0
+                        bs.CmIdx <- bs.CmIdx + 1
+                    elif code <= bs.CmRleMax then
+                        bs.CmRunCode <- code
+                        bs.CmStage <- CM_RUN_EX
+                    else
+                        map.[bs.CmIdx] <- code - bs.CmRleMax
+                        bs.CmIdx <- bs.CmIdx + 1
+                if rc = 1 && bs.CmStage = CM_ENTRY then
+                    bs.CmStage <- CM_IMTF
+            | CM_RUN_EX ->
+                let ex = sbTryRead sb input bs.CmRunCode
+                if ex < 0 then rc <- -2
+                else
+                    let rep = (1 <<< bs.CmRunCode) + ex
+                    if bs.CmIdx + rep > bs.CmMapSize then
+                        bs.LastError <- "brotli: context map overflow"
+                        rc <- -1
+                    else
+                        bs.CmIdx <- bs.CmIdx + rep
+                        bs.CmStage <- CM_ENTRY
+            | CM_IMTF ->
+                let imtf = sbTryRead sb input 1
+                if imtf < 0 then rc <- -2
+                else
+                    if imtf = 1 then brInverseMtf bs.CmMap
+                    rc <- 0
+            | _ ->
+                bs.LastError <- "brotli: invalid context map state"
+                rc <- -1
+        rc
+
+let private brPrepareDictWord (bs: BrotliState) : string =
+    let copyLen = bs.CopyLen
+    if copyLen < 4 || copyLen > 24 then
+        "brotli: invalid dictionary word length"
+    else
+        let maxAllowed = if bs.TotalOutput < bs.MaxBackward then bs.TotalOutput else bs.MaxBackward
+        let wordId = bs.DistVal - maxAllowed - 1
+        let ndb = brDictNdBits.[copyLen]
+        let wordCount = 1 <<< ndb
+        let wordIdx = wordId &&& (wordCount - 1)
+        let tIdx = wordId >>> ndb
+        if tIdx >= 121 then
+            "brotli: invalid dictionary transform index"
+        else
+            let dict = getBrotliDict ()
+            let wBase = brDictOffsets.[copyLen] + wordIdx * copyLen
+            let pfx, op, sfx = brTransforms.[tIdx]
+            let mutable wStart = wBase
+            let mutable wLen = copyLen
+            if op >= 1 && op <= 9 then
+                wLen <- if wLen > op then wLen - op else 0
+            elif op >= 12 && op <= 20 then
+                let skip = op - 11
+                if skip >= wLen then wLen <- 0
+                else
+                    wStart <- wStart + skip
+                    wLen <- wLen - skip
+            let tot = pfx.Length + wLen + sfx.Length
+            let dictBuf = bs.DictBuf
+            if tot > dictBuf.Length then
+                "brotli: dictionary transform overflow"
+            elif tot > bs.MbRem then
+                "brotli: dictionary word exceeds meta-block"
+            elif tot > bs.MaxOutputBytes - bs.TotalOutput then
+                "brotli: output exceeds maxOutputBytes"
+            else
+                if pfx.Length > 0 then
+                    System.Array.Copy(pfx, 0, dictBuf, 0, pfx.Length)
+                let wDst = pfx.Length
+                if wLen > 0 then
+                    System.Array.Copy(dict, wStart, dictBuf, wDst, wLen)
+                    if op = 10 then
+                        ignore (brToUpperCase dictBuf wDst (wDst + wLen))
+                    elif op = 11 then
+                        let mutable i = wDst
+                        let stop = wDst + wLen
+                        while i < stop do
+                            i <- i + brToUpperCase dictBuf i stop
+                if sfx.Length > 0 then
+                    System.Array.Copy(sfx, 0, dictBuf, wDst + wLen, sfx.Length)
+                bs.DictPos <- 0
+                bs.DictTotal <- tot
+                ""
+
+let private brInitCompMeta (bs: BrotliState) =
+    for c = 0 to 2 do
+        bs.Nbl.[c] <- 1
+        bs.BType.[c] <- 0
+        bs.BTypePrev.[c] <- 1
+        bs.BLen.[c] <- 1 <<< 24
+        bs.BtTrees.[c] <- emptyHuffTable
+        bs.BlTrees.[c] <- emptyHuffTable
+    bs.CatIdx <- 0
+    bs.VlStage <- VL_FLAG
+    bs.Phase <- BR_COMP_NBL
+
+let private brDecompressCore (bs: BrotliState) (input: InBuf) (inStart: int) (inEnd: int) (output: OutBufS) (outStart: int) (outEnd: int) : struct (DecodeStatus * int * int) =
+    if bs.Phase = BR_DONE then
+        struct (Done, 0, 0)
+    elif bs.Phase = BR_ERR then
+        struct (InvalidData, 0, 0)
+    else
+        let sb = bs.Bits
+        let pr = bs.Prefix
+        sb.InPos <- inStart
+        sb.InEnd <- inEnd
+        let mutable outPos = outStart
+        let mutable status = NeedMoreData
+        let mutable running = true
+
+        while running do
+            match bs.Phase with
+            | BR_WBITS ->
+                let b0 = sbTryRead sb input 1
+                if b0 < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                elif b0 = 0 then
+                    brSetWindowBits bs 16
+                    bs.Phase <- BR_MB_ISLAST
+                else
+                    bs.Phase <- BR_WBITS_N1
+            | BR_WBITS_N1 ->
+                let n1 = sbTryRead sb input 3
+                if n1 < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                elif n1 <> 0 then
+                    brSetWindowBits bs (17 + n1)
+                    bs.Phase <- BR_MB_ISLAST
+                else
+                    bs.Phase <- BR_WBITS_N2
+            | BR_WBITS_N2 ->
+                let n2 = sbTryRead sb input 3
+                if n2 < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                elif n2 = 1 then
+                    status <- brFail bs "brotli: invalid window bits"
+                    running <- false
+                else
+                    brSetWindowBits bs (if n2 = 0 then 17 else 8 + n2)
+                    bs.Phase <- BR_MB_ISLAST
+            | BR_MB_ISLAST ->
+                let v = sbTryRead sb input 1
+                if v < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                elif v = 1 then
+                    bs.IsLast <- true
+                    bs.Phase <- BR_MB_ISLASTEMPTY
+                else
+                    bs.IsLast <- false
+                    bs.Phase <- BR_MB_MNIBBLES
+            | BR_MB_ISLASTEMPTY ->
+                let v = sbTryRead sb input 1
+                if v < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                elif v = 1 then
+                    if sbAlignByte sb true = 0 then
+                        status <- brFail bs "brotli: non-zero trailing padding bits"
+                        running <- false
+                    else
+                        sbRewindWholeBytes sb inStart
+                        bs.Phase <- BR_DONE
+                        status <- Done
+                        running <- false
+                else
+                    bs.Phase <- BR_MB_MNIBBLES
+            | BR_MB_MNIBBLES ->
+                let mnRaw = sbTryRead sb input 2
+                if mnRaw < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                elif mnRaw = 3 then
+                    bs.Phase <- BR_META_HDR
+                else
+                    bs.Mnibbles <- mnRaw + 4
+                    bs.Phase <- BR_MB_MLEN
+            | BR_META_HDR ->
+                let v = sbTryRead sb input 3
+                if v < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                elif (v &&& 1) <> 0 then
+                    status <- brFail bs "brotli: invalid metadata block header"
+                    running <- false
+                else
+                    bs.Mskip <- v >>> 1
+                    if bs.Mskip = 0 then
+                        bs.MetaLen <- 0
+                        bs.Phase <- BR_META_ALIGN
+                    else
+                        bs.Phase <- BR_META_LEN
+            | BR_META_LEN ->
+                let m = sbTryRead sb input (bs.Mskip * 8)
+                if m < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                elif bs.Mskip > 1 && (m >>> ((bs.Mskip - 1) * 8)) = 0 then
+                    status <- brFail bs "brotli: non-minimal metadata block length"
+                    running <- false
+                else
+                    bs.MetaLen <- m + 1
+                    bs.Phase <- BR_META_ALIGN
+            | BR_META_ALIGN ->
+                if sbAlignByte sb true = 0 then
+                    status <- brFail bs "brotli: non-zero padding before metadata"
+                    running <- false
+                else
+                    bs.Phase <- BR_META_SKIP
+            | BR_META_SKIP ->
+                while bs.MetaLen > 0 && running do
+                    let b = sbReadAlignedByte sb input
+                    if b < 0 then
+                        status <- NeedMoreData
+                        running <- false
+                    else
+                        bs.MetaLen <- bs.MetaLen - 1
+                if running then
+                    if bs.IsLast then
+                        sbRewindWholeBytes sb inStart
+                        bs.Phase <- BR_DONE
+                        status <- Done
+                        running <- false
+                    else
+                        bs.Phase <- BR_MB_ISLAST
+            | BR_MB_MLEN ->
+                let mlenM1 = sbTryRead sb input (bs.Mnibbles * 4)
+                if mlenM1 < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                elif bs.Mnibbles > 4 && (mlenM1 >>> ((bs.Mnibbles - 1) * 4)) = 0 then
+                    status <- brFail bs "brotli: non-minimal MLEN"
+                    running <- false
+                else
+                    bs.MbRem <- mlenM1 + 1
+                    if bs.IsLast then brInitCompMeta bs
+                    else bs.Phase <- BR_MB_ISUNCOMP
+            | BR_MB_ISUNCOMP ->
+                let v = sbTryRead sb input 1
+                if v < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                elif v = 1 then
+                    if sbAlignByte sb true = 0 then
+                        status <- brFail bs "brotli: non-zero padding before uncompressed block"
+                        running <- false
+                    elif bs.MbRem > bs.MaxOutputBytes - bs.TotalOutput then
+                        status <- brFail bs "brotli: output exceeds maxOutputBytes"
+                        running <- false
+                    else
+                        bs.Phase <- BR_UNCOMP_DATA
+                else
+                    brInitCompMeta bs
+            | BR_UNCOMP_DATA ->
+                while bs.MbRem > 0 && outPos < outEnd && running do
+                    let b = sbReadAlignedByte sb input
+                    if b < 0 then
+                        status <- NeedMoreData
+                        running <- false
+                    else
+                        brEmitByte bs output outPos (byte b)
+                        outPos <- outPos + 1
+                        bs.MbRem <- bs.MbRem - 1
+                if running then
+                    if bs.MbRem = 0 then bs.Phase <- BR_MB_ISLAST
+                    else
+                        status <- DestinationTooSmall
+                        running <- false
+            | BR_COMP_NBL ->
+                let vrc = brStepVarLen bs input
+                if vrc = -2 then
+                    status <- NeedMoreData
+                    running <- false
+                else
+                    let c = bs.CatIdx
+                    bs.Nbl.[c] <- bs.VlVal + 1
+                    if bs.Nbl.[c] >= 2 then
+                        brPrefixStart pr (bs.Nbl.[c] + 2)
+                        bs.Phase <- BR_COMP_BT_TREE
+                    else
+                        bs.CatIdx <- c + 1
+                        if bs.CatIdx = 3 then
+                            bs.Phase <- BR_COMP_DIST_PARAMS
+            | BR_COMP_BT_TREE ->
+                let prc = brPrefixStep pr sb input
+                if prc = -2 then
+                    status <- NeedMoreData
+                    running <- false
+                elif prc < 0 then
+                    status <- brFail bs pr.Error
+                    running <- false
+                else
+                    bs.BtTrees.[bs.CatIdx] <- pr.Result
+                    brPrefixStart pr 26
+                    bs.Phase <- BR_COMP_BL_TREE
+            | BR_COMP_BL_TREE ->
+                let prc = brPrefixStep pr sb input
+                if prc = -2 then
+                    status <- NeedMoreData
+                    running <- false
+                elif prc < 0 then
+                    status <- brFail bs pr.Error
+                    running <- false
+                else
+                    bs.BlTrees.[bs.CatIdx] <- pr.Result
+                    bs.Phase <- BR_COMP_BL_INIT_SYM
+            | BR_COMP_BL_INIT_SYM ->
+                let sym = sbDecodeSym sb input bs.BlTrees.[bs.CatIdx]
+                if sym = -2 then
+                    status <- NeedMoreData
+                    running <- false
+                elif sym < 0 || sym >= 26 then
+                    status <- brFail bs "brotli: invalid initial block length"
+                    running <- false
+                else
+                    bs.TmpSym <- sym
+                    bs.Phase <- BR_COMP_BL_INIT_EX
+            | BR_COMP_BL_INIT_EX ->
+                let ex = sbTryRead sb input brBlockLenExtra.[bs.TmpSym]
+                if ex < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                else
+                    bs.BLen.[bs.CatIdx] <- brBlockLenBase.[bs.TmpSym] + ex
+                    bs.CatIdx <- bs.CatIdx + 1
+                    if bs.CatIdx = 3 then
+                        bs.Phase <- BR_COMP_DIST_PARAMS
+                    else
+                        bs.VlStage <- VL_FLAG
+                        bs.Phase <- BR_COMP_NBL
+            | BR_COMP_DIST_PARAMS ->
+                let dp = sbTryRead sb input 6
+                if dp < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                else
+                    let np = dp &&& 3
+                    let nd = dp >>> 2
+                    bs.Npostfix <- np
+                    bs.Ndirect <- nd <<< np
+                    bs.DistMask <- (1 <<< np) - 1
+                    bs.DistAlpha <- 16 + bs.Ndirect + (48 <<< np)
+                    bs.CtxModes <- Array.zeroCreate<int> bs.Nbl.[0]
+                    bs.TreeIdx <- 0
+                    bs.Phase <- BR_COMP_CTX_MODES
+            | BR_COMP_CTX_MODES ->
+                let cmArr = bs.CtxModes
+                while bs.TreeIdx < bs.Nbl.[0] && running do
+                    let cm = sbTryRead sb input 2
+                    if cm < 0 then
+                        status <- NeedMoreData
+                        running <- false
+                    else
+                        cmArr.[bs.TreeIdx] <- cm
+                        bs.TreeIdx <- bs.TreeIdx + 1
+                if running then
+                    bs.VlStage <- VL_FLAG
+                    bs.Phase <- BR_COMP_NTL
+            | BR_COMP_NTL ->
+                let vrc = brStepVarLen bs input
+                if vrc = -2 then
+                    status <- NeedMoreData
+                    running <- false
+                else
+                    brStartCtxMap bs (bs.Nbl.[0] * 64) (bs.VlVal + 1)
+                    bs.Phase <- BR_COMP_CM_L
+            | BR_COMP_CM_L ->
+                let crc = brStepCtxMap bs input
+                if crc = -2 then
+                    status <- NeedMoreData
+                    running <- false
+                elif crc < 0 then
+                    status <- brFail bs bs.LastError
+                    running <- false
+                else
+                    bs.CtxMapL <- bs.CmMap
+                    bs.LitTrees <- Array.create bs.CmNumTrees emptyHuffTable
+                    bs.VlStage <- VL_FLAG
+                    bs.Phase <- BR_COMP_NTD
+            | BR_COMP_NTD ->
+                let vrc = brStepVarLen bs input
+                if vrc = -2 then
+                    status <- NeedMoreData
+                    running <- false
+                else
+                    brStartCtxMap bs (bs.Nbl.[2] * 4) (bs.VlVal + 1)
+                    bs.Phase <- BR_COMP_CM_D
+            | BR_COMP_CM_D ->
+                let crc = brStepCtxMap bs input
+                if crc = -2 then
+                    status <- NeedMoreData
+                    running <- false
+                elif crc < 0 then
+                    status <- brFail bs bs.LastError
+                    running <- false
+                else
+                    bs.CtxMapD <- bs.CmMap
+                    bs.IacTrees <- Array.create bs.Nbl.[1] emptyHuffTable
+                    bs.DistTrees <- Array.create bs.CmNumTrees emptyHuffTable
+                    bs.TreeIdx <- 0
+                    brPrefixStart pr 256
+                    bs.Phase <- BR_COMP_LIT_TREES
+            | BR_COMP_LIT_TREES ->
+                let arr = bs.LitTrees
+                while bs.TreeIdx < arr.Length && running do
+                    let prc = brPrefixStep pr sb input
+                    if prc = -2 then
+                        status <- NeedMoreData
+                        running <- false
+                    elif prc < 0 then
+                        status <- brFail bs pr.Error
+                        running <- false
+                    else
+                        arr.[bs.TreeIdx] <- pr.Result
+                        bs.TreeIdx <- bs.TreeIdx + 1
+                        if bs.TreeIdx < arr.Length then
+                            brPrefixStart pr 256
+                if running then
+                    bs.TreeIdx <- 0
+                    brPrefixStart pr 704
+                    bs.Phase <- BR_COMP_IAC_TREES
+            | BR_COMP_IAC_TREES ->
+                let arr = bs.IacTrees
+                while bs.TreeIdx < arr.Length && running do
+                    let prc = brPrefixStep pr sb input
+                    if prc = -2 then
+                        status <- NeedMoreData
+                        running <- false
+                    elif prc < 0 then
+                        status <- brFail bs pr.Error
+                        running <- false
+                    else
+                        arr.[bs.TreeIdx] <- pr.Result
+                        bs.TreeIdx <- bs.TreeIdx + 1
+                        if bs.TreeIdx < arr.Length then
+                            brPrefixStart pr 704
+                if running then
+                    bs.TreeIdx <- 0
+                    brPrefixStart pr bs.DistAlpha
+                    bs.Phase <- BR_COMP_DIST_TREES
+            | BR_COMP_DIST_TREES ->
+                let arr = bs.DistTrees
+                while bs.TreeIdx < arr.Length && running do
+                    let prc = brPrefixStep pr sb input
+                    if prc = -2 then
+                        status <- NeedMoreData
+                        running <- false
+                    elif prc < 0 then
+                        status <- brFail bs pr.Error
+                        running <- false
+                    else
+                        arr.[bs.TreeIdx] <- pr.Result
+                        bs.TreeIdx <- bs.TreeIdx + 1
+                        if bs.TreeIdx < arr.Length then
+                            brPrefixStart pr bs.DistAlpha
+                if running then
+                    bs.Phase <- BR_CMD
+            | BR_SWITCH_BT ->
+                let c = bs.SwCat
+                let sym = sbDecodeSym sb input bs.BtTrees.[c]
+                if sym = -2 then
+                    status <- NeedMoreData
+                    running <- false
+                elif sym < 0 then
+                    status <- brFail bs "brotli: invalid block type switch"
+                    running <- false
+                else
+                    let nextT =
+                        if sym = 0 then bs.BTypePrev.[c]
+                        elif sym = 1 then
+                            let t = bs.BType.[c] + 1
+                            if t = bs.Nbl.[c] then 0 else t
+                        else sym - 2
+                    if nextT < 0 || nextT >= bs.Nbl.[c] then
+                        status <- brFail bs "brotli: block type out of range"
+                        running <- false
+                    else
+                        bs.BTypePrev.[c] <- bs.BType.[c]
+                        bs.BType.[c] <- nextT
+                        bs.Phase <- BR_SWITCH_BL_SYM
+            | BR_SWITCH_BL_SYM ->
+                let sym = sbDecodeSym sb input bs.BlTrees.[bs.SwCat]
+                if sym = -2 then
+                    status <- NeedMoreData
+                    running <- false
+                elif sym < 0 || sym >= 26 then
+                    status <- brFail bs "brotli: invalid block length"
+                    running <- false
+                else
+                    bs.TmpSym <- sym
+                    bs.Phase <- BR_SWITCH_BL_EX
+            | BR_SWITCH_BL_EX ->
+                let ex = sbTryRead sb input brBlockLenExtra.[bs.TmpSym]
+                if ex < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                else
+                    bs.BLen.[bs.SwCat] <- brBlockLenBase.[bs.TmpSym] + ex
+                    bs.Phase <- bs.SwRet
+            | BR_CMD ->
+                if bs.MbRem = 0 then
+                    if bs.IsLast then
+                        if sbAlignByte sb true = 0 then
+                            status <- brFail bs "brotli: non-zero trailing padding bits"
+                            running <- false
+                        else
+                            sbRewindWholeBytes sb inStart
+                            bs.Phase <- BR_DONE
+                            status <- Done
+                            running <- false
+                    else
+                        bs.Phase <- BR_MB_ISLAST
+                elif bs.BLen.[1] = 0 then
+                    bs.SwCat <- 1
+                    bs.SwRet <- BR_CMD
+                    bs.Phase <- BR_SWITCH_BT
+                else
+                    let cmd = sbDecodeSym sb input bs.IacTrees.[bs.BType.[1]]
+                    if cmd = -2 then
+                        status <- NeedMoreData
+                        running <- false
+                    elif cmd < 0 || cmd >= 704 then
+                        status <- brFail bs "brotli: invalid command"
+                        running <- false
+                    else
+                        bs.BLen.[1] <- bs.BLen.[1] - 1
+                        let r = cmd >>> 6
+                        bs.RIdx <- r
+                        bs.InsCode <- brRangeInsBase.[r] + ((cmd >>> 3) &&& 7)
+                        bs.CopyCode <- brRangeCopyBase.[r] + (cmd &&& 7)
+                        bs.Phase <- BR_CMD_INS_EX
+            | BR_CMD_INS_EX ->
+                let insEx = sbTryRead sb input brInsExtra.[bs.InsCode]
+                if insEx < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                else
+                    bs.InsRem <- brInsBase.[bs.InsCode] + insEx
+                    bs.Phase <- BR_CMD_COPY_EX
+            | BR_CMD_COPY_EX ->
+                let copyEx = sbTryRead sb input brCopyExtra.[bs.CopyCode]
+                if copyEx < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                else
+                    bs.CopyLen <- brCopyBase.[bs.CopyCode] + copyEx
+                    if bs.InsRem > bs.MbRem then
+                        status <- brFail bs "brotli: insert length exceeds meta-block"
+                        running <- false
+                    elif bs.InsRem > bs.MaxOutputBytes - bs.TotalOutput then
+                        status <- brFail bs "brotli: output exceeds maxOutputBytes"
+                        running <- false
+                    elif bs.InsRem > 0 then
+                        bs.Phase <- BR_LITERAL
+                    else
+                        bs.Phase <- BR_AFTER_LITERALS
+            | BR_LITERAL ->
+                let ctxModes = bs.CtxModes
+                let ctxMapL = bs.CtxMapL
+                let litTrees = bs.LitTrees
+                while bs.InsRem > 0 && bs.Phase = BR_LITERAL && running do
+                    if outPos >= outEnd then
+                        status <- DestinationTooSmall
+                        running <- false
+                    elif bs.BLen.[0] = 0 then
+                        bs.SwCat <- 0
+                        bs.SwRet <- BR_LITERAL
+                        bs.Phase <- BR_SWITCH_BT
+                    else
+                        let lt = bs.BType.[0]
+                        let ctx = brLitContext ctxModes.[lt] bs.PrevByte1 bs.PrevByte2
+                        let tIdx = ctxMapL.[lt * 64 + ctx]
+                        let lit = sbDecodeSym sb input litTrees.[tIdx]
+                        if lit = -2 then
+                            status <- NeedMoreData
+                            running <- false
+                        elif lit < 0 || lit > 255 then
+                            status <- brFail bs "brotli: invalid literal"
+                            running <- false
+                        else
+                            bs.BLen.[0] <- bs.BLen.[0] - 1
+                            brEmitByte bs output outPos (byte lit)
+                            outPos <- outPos + 1
+                            bs.MbRem <- bs.MbRem - 1
+                            bs.InsRem <- bs.InsRem - 1
+                if running && bs.Phase = BR_LITERAL then
+                    bs.Phase <- BR_AFTER_LITERALS
+            | BR_AFTER_LITERALS ->
+                if bs.MbRem = 0 then
+                    bs.Phase <- BR_CMD
+                elif bs.RIdx >= 2 then
+                    bs.Phase <- BR_DIST_SYM
+                else
+                    bs.Dcode <- 0
+                    bs.Phase <- BR_DIST_RESOLVE
+            | BR_DIST_SYM ->
+                if bs.BLen.[2] = 0 then
+                    bs.SwCat <- 2
+                    bs.SwRet <- BR_DIST_SYM
+                    bs.Phase <- BR_SWITCH_BT
+                else
+                    let dctx = if bs.CopyLen >= 5 then 3 else bs.CopyLen - 2
+                    let dtIdx = bs.CtxMapD.[bs.BType.[2] * 4 + dctx]
+                    let ds = sbDecodeSym sb input bs.DistTrees.[dtIdx]
+                    if ds = -2 then
+                        status <- NeedMoreData
+                        running <- false
+                    elif ds < 0 || ds >= bs.DistAlpha then
+                        status <- brFail bs "brotli: invalid distance code"
+                        running <- false
+                    else
+                        bs.BLen.[2] <- bs.BLen.[2] - 1
+                        bs.Dcode <- ds
+                        bs.Phase <- BR_DIST_RESOLVE
+            | BR_DIST_RESOLVE ->
+                let dc = bs.Dcode
+                let dr = bs.DistRing
+                if dc = 0 then
+                    bs.DistVal <- dr.[0]
+                    bs.Phase <- BR_DIST_READY
+                elif dc = 1 then
+                    bs.DistVal <- dr.[1]
+                    bs.Phase <- BR_DIST_READY
+                elif dc = 2 then
+                    bs.DistVal <- dr.[2]
+                    bs.Phase <- BR_DIST_READY
+                elif dc = 3 then
+                    bs.DistVal <- dr.[3]
+                    bs.Phase <- BR_DIST_READY
+                elif dc <= 9 then
+                    bs.DistVal <- dr.[0] + brDistShortDelta.[dc - 4]
+                    bs.Phase <- BR_DIST_READY
+                elif dc <= 15 then
+                    bs.DistVal <- dr.[1] + brDistShortDelta.[dc - 10]
+                    bs.Phase <- BR_DIST_READY
+                elif dc < 16 + bs.Ndirect then
+                    bs.DistVal <- dc - 15
+                    bs.Phase <- BR_DIST_READY
+                else
+                    let adj = dc - bs.Ndirect - 16
+                    let ndb = 1 + (adj >>> (bs.Npostfix + 1))
+                    let hcode = adj >>> bs.Npostfix
+                    bs.DistNdb <- ndb
+                    bs.DistLcode <- adj &&& bs.DistMask
+                    bs.DistOffset <- ((2 + (hcode &&& 1)) <<< ndb) - 4
+                    bs.Phase <- BR_DIST_EX
+            | BR_DIST_EX ->
+                let dex = sbTryRead sb input bs.DistNdb
+                if dex < 0 then
+                    status <- NeedMoreData
+                    running <- false
+                else
+                    bs.DistVal <- ((bs.DistOffset + dex) <<< bs.Npostfix) + bs.DistLcode + bs.Ndirect + 1
+                    bs.Phase <- BR_DIST_READY
+            | BR_DIST_READY ->
+                let dv = bs.DistVal
+                if dv <= 0 then
+                    status <- brFail bs "brotli: non-positive distance"
+                    running <- false
+                else
+                    let maxAllowed = if bs.TotalOutput < bs.MaxBackward then bs.TotalOutput else bs.MaxBackward
+                    if dv > maxAllowed then
+                        let err = brPrepareDictWord bs
+                        if err.Length > 0 then
+                            status <- brFail bs err
+                            running <- false
+                        else
+                            bs.Phase <- BR_DICT_COPY
+                    else
+                        if bs.Dcode > 0 then
+                            let dr = bs.DistRing
+                            dr.[3] <- dr.[2]
+                            dr.[2] <- dr.[1]
+                            dr.[1] <- dr.[0]
+                            dr.[0] <- dv
+                        if bs.CopyLen > bs.MbRem then
+                            status <- brFail bs "brotli: copy length exceeds meta-block"
+                            running <- false
+                        elif bs.CopyLen > bs.MaxOutputBytes - bs.TotalOutput then
+                            status <- brFail bs "brotli: output exceeds maxOutputBytes"
+                            running <- false
+                        else
+                            bs.CopyRem <- bs.CopyLen
+                            bs.CopyDist <- dv
+                            bs.Phase <- BR_COPY
+            | BR_DICT_COPY ->
+                let db = bs.DictBuf
+                let mutable dp = bs.DictPos
+                let dt = bs.DictTotal
+                while dp < dt && outPos < outEnd do
+                    brEmitByte bs output outPos db.[dp]
+                    outPos <- outPos + 1
+                    dp <- dp + 1
+                    bs.MbRem <- bs.MbRem - 1
+                bs.DictPos <- dp
+                if dp = dt then
+                    bs.Phase <- BR_CMD
+                else
+                    status <- DestinationTooSmall
+                    running <- false
+            | BR_COPY ->
+                let mutable rem = bs.CopyRem
+                let dist = bs.CopyDist
+                while rem > 0 && outPos < outEnd do
+                    let mutable srcIdx = bs.WinPos - dist
+                    if srcIdx < 0 then srcIdx <- srcIdx + bs.Win.Length
+                    let bb = bs.Win.[srcIdx]
+                    brEmitByte bs output outPos bb
+                    outPos <- outPos + 1
+                    rem <- rem - 1
+                    bs.MbRem <- bs.MbRem - 1
+                bs.CopyRem <- rem
+                if rem = 0 then
+                    bs.Phase <- BR_CMD
+                else
+                    status <- DestinationTooSmall
+                    running <- false
+            | _ ->
+                status <- brFail bs "brotli: invalid decoder state"
+                running <- false
+
+        struct (status, sb.InPos - inStart, outPos - outStart)
+
+/// Stateful zero-copy streaming RFC 7932 Brotli decompressor (with static dictionary and transforms).
+type BrotliDecoder(maxOutputBytes: int) =
+    let bs = BrotliState(maxOutputBytes)
+
+    member _.TotalOutput = bs.TotalOutput
+    member _.IsDone = bs.Phase = BR_DONE
+    member _.LastError = bs.LastError
+    member _.Reset() = brReset bs
+
+#if !RBT
+    member _.Decompress(input: System.ReadOnlySpan<byte>, output: System.Span<byte>) : struct (DecodeStatus * int * int) =
+        brDecompressCore bs input 0 input.Length output 0 output.Length
+
+    member this.Decompress(input: byte[], inOff: int, inLen: int, output: byte[], outOff: int, outLen: int) : struct (DecodeStatus * int * int) =
+        if isNull input then
+            bs.LastError <- "brotli: input is null"
+            struct (InvalidData, 0, 0)
+        elif isNull output then
+            bs.LastError <- "brotli: output is null"
+            struct (InvalidData, 0, 0)
+        elif inOff < 0 || inLen < 0 || inOff > input.Length - inLen then
+            bs.LastError <- "brotli: input range out of bounds"
+            struct (InvalidData, 0, 0)
+        elif outOff < 0 || outLen < 0 || outOff > output.Length - outLen then
+            bs.LastError <- "brotli: output range out of bounds"
+            struct (InvalidData, 0, 0)
+        else
+            this.Decompress(System.ReadOnlySpan<byte>(input, inOff, inLen), System.Span<byte>(output, outOff, outLen))
+#else
+    member _.Decompress(input: byte[], inOff: int, inLen: int, output: byte[], outOff: int, outLen: int) : struct (DecodeStatus * int * int) =
+        if isNull input then
+            bs.LastError <- "brotli: input is null"
+            struct (InvalidData, 0, 0)
+        elif isNull output then
+            bs.LastError <- "brotli: output is null"
+            struct (InvalidData, 0, 0)
+        elif inOff < 0 || inLen < 0 || inOff > input.Length - inLen then
+            bs.LastError <- "brotli: input range out of bounds"
+            struct (InvalidData, 0, 0)
+        elif outOff < 0 || outLen < 0 || outOff > output.Length - outLen then
+            bs.LastError <- "brotli: output range out of bounds"
+            struct (InvalidData, 0, 0)
+        else
+            brDecompressCore bs input inOff (inOff + inLen) output outOff (outOff + outLen)
+#endif

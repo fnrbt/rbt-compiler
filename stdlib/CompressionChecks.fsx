@@ -383,5 +383,407 @@ checkError "brotli invalid wbits" (decompressBrotli 1024 [| 0x11uy |]) // 1, 000
 checkError "brotli truncated" (decompressBrotli 1024 (Array.sub bSample 0 (bSample.Length - 1)))
 checkError "brotli trailing junk" (decompressBrotli 1024 (Array.append bSample [| 0uy |]))
 
+// 5. Stateful zero-copy streaming decompressor tests
+let streamDecode
+    (step: byte[] -> int -> int -> byte[] -> int -> int -> struct (DecodeStatus * int * int))
+    (isDone: unit -> bool)
+    (totalOut: unit -> int)
+    (lastErr: unit -> string)
+    (src: byte[])
+    (inChunk: int)
+    (outChunk: int)
+    (useRandomIn: bool)
+    (useOffsets: bool)
+    (seed: uint32)
+    : Result<byte[] * int, string> =
+    let inPad = if useOffsets then 5 else 0
+    let outPad = if useOffsets then 7 else 0
+    let paddedIn = Array.zeroCreate<byte> (inPad + src.Length + inPad)
+    if src.Length > 0 then Array.Copy(src, 0, paddedIn, inPad, src.Length)
+    let outSlice = Array.zeroCreate<byte> (outPad + outChunk + outPad)
+    let outMs = new MemoryStream()
+    let mutable rng = seed
+    let nextRandIn () =
+        rng <- rng ^^^ (rng <<< 13)
+        rng <- rng ^^^ (rng >>> 17)
+        rng <- rng ^^^ (rng <<< 5)
+        1 + int (rng % 23u)
+    let mutable inPos = 0
+    let mutable st = NeedMoreData
+    let mutable doneFlag = false
+    let mutable errMsg = ""
+    let mutable noProgress = 0
+    let mutable iters = 0
+    let maxIters = max 10000 (src.Length * 8 + 200000)
+    while not doneFlag && iters < maxIters do
+        iters <- iters + 1
+        let rem = src.Length - inPos
+        let chunk =
+            if st = DestinationTooSmall then 0
+            elif useRandomIn then min rem (nextRandIn ())
+            else min rem inChunk
+        let struct (s, consumed, written) = step paddedIn (inPad + inPos) chunk outSlice outPad outChunk
+        if consumed < 0 || consumed > chunk then
+            errMsg <- sprintf "invalid consumed=%d (chunk=%d)" consumed chunk
+            doneFlag <- true
+        elif written < 0 || written > outChunk then
+            errMsg <- sprintf "invalid written=%d (outChunk=%d)" written outChunk
+            doneFlag <- true
+        else
+            inPos <- inPos + consumed
+            if written > 0 then
+                outMs.Write(outSlice, outPad, written)
+            st <- s
+            match s with
+            | Done -> doneFlag <- true
+            | InvalidData ->
+                errMsg <- lastErr ()
+                doneFlag <- true
+            | NeedMoreData ->
+                if consumed = 0 && written = 0 then
+                    if inPos >= src.Length then
+                        errMsg <- "truncated stream (NeedMoreData at EOF)"
+                        doneFlag <- true
+                    else
+                        noProgress <- noProgress + 1
+                        if noProgress > 8 then
+                            errMsg <- "stalled (NeedMoreData with no progress)"
+                            doneFlag <- true
+                else
+                    noProgress <- 0
+            | DestinationTooSmall ->
+                if consumed = 0 && written = 0 && outChunk = 0 then
+                    errMsg <- "DestinationTooSmall with 0-byte output"
+                    doneFlag <- true
+                elif consumed = 0 && written = 0 then
+                    noProgress <- noProgress + 1
+                    if noProgress > 8 then
+                        errMsg <- "stalled (DestinationTooSmall with no progress)"
+                        doneFlag <- true
+                else
+                    noProgress <- 0
+    if iters >= maxIters then Error "exceeded max iterations"
+    elif errMsg.Length > 0 then Error errMsg
+    elif not (isDone ()) then Error "decoder IsDone=false after Done"
+    elif totalOut () <> int outMs.Length then Error (sprintf "TotalOutput=%d <> written=%d" (totalOut ()) (int outMs.Length))
+    else Ok (outMs.ToArray(), inPos)
+
+let streamMultiGzip (maxOut: int) (src: byte[]) (inChunk: int) (outChunk: int) (useRandomIn: bool) (seed: uint32) : Result<byte[] * int, string> =
+    let dec = GzipDecoder(maxOut)
+    let outBuf = Array.zeroCreate<byte> outChunk
+    let outMs = new MemoryStream()
+    let mutable rng = seed
+    let nextRandIn () =
+        rng <- rng ^^^ (rng <<< 13)
+        rng <- rng ^^^ (rng >>> 17)
+        rng <- rng ^^^ (rng <<< 5)
+        1 + int (rng % 23u)
+    let mutable inPos = 0
+    let mutable st = NeedMoreData
+    let mutable members = 0
+    let mutable errMsg = ""
+    let mutable doneFlag = false
+    while not doneFlag do
+        let chunk =
+            if st = DestinationTooSmall then 0
+            elif useRandomIn then min (src.Length - inPos) (nextRandIn ())
+            else min (src.Length - inPos) inChunk
+        let struct (s, consumed, written) = dec.Decompress(src, inPos, chunk, outBuf, 0, outChunk)
+        inPos <- inPos + consumed
+        if written > 0 then outMs.Write(outBuf, 0, written)
+        st <- s
+        match s with
+        | Done ->
+            members <- members + 1
+            if inPos < src.Length then
+                dec.Reset()
+                st <- NeedMoreData
+            else
+                doneFlag <- true
+        | InvalidData ->
+            errMsg <- dec.LastError
+            doneFlag <- true
+        | NeedMoreData when consumed = 0 && written = 0 && inPos >= src.Length ->
+            errMsg <- "truncated multi-member gzip"
+            doneFlag <- true
+        | _ -> ()
+    if errMsg.Length > 0 then Error errMsg
+    else Ok (outMs.ToArray(), members)
+
+let checkStreamResult (name: string) (expected: byte[]) (expectedConsumed: int) (res: Result<byte[] * int, string>) =
+    match res with
+    | Ok (actual, consumed) when actual = expected && consumed = expectedConsumed ->
+        passed <- passed + 1
+    | Ok (actual, consumed) ->
+        failed <- failed + 1
+        let mutable diffIdx = -1
+        let lim = min expected.Length actual.Length
+        let mutable i = 0
+        while i < lim && diffIdx < 0 do
+            if expected.[i] <> actual.[i] then diffIdx <- i
+            i <- i + 1
+        printfn "FAIL: %s (len %d/%d, consumed %d/%d, first diff %d)" name actual.Length expected.Length consumed expectedConsumed diffIdx
+    | Error e ->
+        failed <- failed + 1
+        printfn "FAIL: %s (unexpected error: %s)" name e
+
+let checkStreamInvalid (name: string) (res: Result<byte[] * int, string>) =
+    match res with
+    | Error _ -> passed <- passed + 1
+    | Ok (actual, _) ->
+        failed <- failed + 1
+        printfn "FAIL: %s (expected error, got %d bytes)" name actual.Length
+
+let inChunkModes : (string * int * bool)[] = [|
+    "in1", 1, false
+    "in3", 3, false
+    "in7", 7, false
+    "inRand", 0, true
+|]
+let outChunkSizes = [| 1; 5; 17; 32768 |]
+
+let streamPayloads : (string * byte[])[] = [|
+    "empty", [||]
+    "1-byte", [| 0x42uy |]
+    "short-ascii", Encoding.ASCII.GetBytes("Hello, streaming compression world!")
+    "repetitive-50k", repeatBytes (Encoding.ASCII.GetBytes("abcde")) 10000
+    "html-css", htmlCssSample
+    "utf8-multibyte", utf8Sample
+    "multi-block-mixed", multiBlockMixed
+|]
+
+// Streaming sweep: Deflate, Zlib, Gzip across all input/output chunk sizes
+for (pname, data) in streamPayloads do
+    // .NET Optimal exercises dynamic Huffman + stored blocks + >32KB wraparound
+    let dNet = if data.Length = 0 then [| 0x03uy; 0x00uy |] else dotNetDeflate CompressionLevel.Optimal data
+    let zNet = if data.Length = 0 then deflateZlib data else dotNetZlib CompressionLevel.Optimal data
+    let gNet = if data.Length = 0 then deflateGzip data else dotNetGzip CompressionLevel.Optimal data
+    // Own deflate/zlib/gzip as well
+    let dOwn = deflate data
+    for (icName, ic, isRand) in inChunkModes do
+        for oc in outChunkSizes do
+            // Skip huge 1-byte output loops on 100KB payload to keep check runtime snappy (still cover 1-byte on <=15KB and 5/17/32768 on all!)
+            if oc > 1 || data.Length <= 20000 then
+                let df = DeflateDecoder(data.Length + 16)
+                checkStreamResult
+                    (sprintf "stream Deflate(.NET) %s %s out%d" pname icName oc)
+                    data dNet.Length
+                    (streamDecode (fun i io il o oo ol -> df.Decompress(i, io, il, o, oo, ol)) (fun () -> df.IsDone) (fun () -> df.TotalOutput) (fun () -> df.LastError) dNet ic oc isRand (oc = 5) 0x11223344u)
+
+                let zl = ZlibDecoder(data.Length + 16)
+                checkStreamResult
+                    (sprintf "stream Zlib(.NET) %s %s out%d" pname icName oc)
+                    data zNet.Length
+                    (streamDecode (fun i io il o oo ol -> zl.Decompress(i, io, il, o, oo, ol)) (fun () -> zl.IsDone) (fun () -> zl.TotalOutput) (fun () -> zl.LastError) zNet ic oc isRand (oc = 5) 0x22334455u)
+
+                let gz = GzipDecoder(data.Length + 16)
+                checkStreamResult
+                    (sprintf "stream Gzip(.NET) %s %s out%d" pname icName oc)
+                    data gNet.Length
+                    (streamDecode (fun i io il o oo ol -> gz.Decompress(i, io, il, o, oo, ol)) (fun () -> gz.IsDone) (fun () -> gz.TotalOutput) (fun () -> gz.LastError) gNet ic oc isRand (oc = 5) 0x33445566u)
+
+                if ic = 3 && oc = 17 then
+                    let df2 = DeflateDecoder(data.Length + 16)
+                    checkStreamResult
+                        (sprintf "stream Deflate(ours) %s in3 out17" pname)
+                        data dOwn.Length
+                        (streamDecode (fun i io il o oo ol -> df2.Decompress(i, io, il, o, oo, ol)) (fun () -> df2.IsDone) (fun () -> df2.TotalOutput) (fun () -> df2.LastError) dOwn 3 17 false false 0u)
+
+// Streaming sweep: Brotli (literals, backrefs, static dictionary + transforms, small window wrap, multi-block, metadata+uncomp)
+let brStreamCases : (string * byte[] * byte[])[] = [|
+    "empty", [||], dotNetBrotli 6 16 [||]
+    "1-byte", [| 0x42uy |], dotNetBrotli 6 16 [| 0x42uy |]
+    "html-css-q6-w18", htmlCssSample, dotNetBrotli 6 18 htmlCssSample
+    "html-css-q11-w10", htmlCssSample, dotNetBrotli 11 10 htmlCssSample
+    "utf8-q9-w18", utf8Sample, dotNetBrotli 9 18 utf8Sample
+    "mixed-q5-w20", multiBlockMixed, dotNetBrotli 5 20 multiBlockMixed
+    "meta+uncomp", Encoding.ASCII.GetBytes("Meta+Uncomp!"), brMetaAndUncomp
+|]
+
+for (cname, data, brSrc) in brStreamCases do
+    for (icName, ic, isRand) in inChunkModes do
+        for oc in outChunkSizes do
+            if oc > 1 || data.Length <= 20000 then
+                let brd = BrotliDecoder(data.Length + 16)
+                checkStreamResult
+                    (sprintf "stream Brotli %s %s out%d" cname icName oc)
+                    data brSrc.Length
+                    (streamDecode (fun i io il o oo ol -> brd.Decompress(i, io, il, o, oo, ol)) (fun () -> brd.IsDone) (fun () -> brd.TotalOutput) (fun () -> brd.LastError) brSrc ic oc isRand (oc = 5) 0x44556677u)
+
+// Zero-copy ReadOnlySpan<byte>/Span<byte> overload checks on all 4 decoders
+let runSpanKind (name: string) (kind: int) (expected: byte[]) (src: byte[]) (inChunk: int) (outChunk: int) =
+    let df = DeflateDecoder(expected.Length + 16)
+    let zl = ZlibDecoder(expected.Length + 16)
+    let gz = GzipDecoder(expected.Length + 16)
+    let br = BrotliDecoder(expected.Length + 16)
+    let outBuf = Array.zeroCreate<byte> outChunk
+    let outMs = new MemoryStream()
+    let mutable inPos = 0
+    let mutable st = NeedMoreData
+    let mutable doneFlag = false
+    let mutable errMsg = ""
+    while not doneFlag do
+        let chunk = if st = DestinationTooSmall then 0 else min (src.Length - inPos) inChunk
+        let inSpan = ReadOnlySpan<byte>(src, inPos, chunk)
+        let outSpan = Span<byte>(outBuf, 0, outChunk)
+        let struct (s, consumed, written) =
+            if kind = 0 then df.Decompress(inSpan, outSpan)
+            elif kind = 1 then zl.Decompress(inSpan, outSpan)
+            elif kind = 2 then gz.Decompress(inSpan, outSpan)
+            else br.Decompress(inSpan, outSpan)
+        inPos <- inPos + consumed
+        if written > 0 then outMs.Write(outBuf, 0, written)
+        st <- s
+        match s with
+        | Done -> doneFlag <- true
+        | InvalidData -> errMsg <- "InvalidData"; doneFlag <- true
+        | NeedMoreData when consumed = 0 && written = 0 && inPos >= src.Length ->
+            errMsg <- "truncated"; doneFlag <- true
+        | _ -> ()
+    let res = if errMsg.Length > 0 then Error errMsg else Ok (outMs.ToArray(), inPos)
+    checkStreamResult name expected src.Length res
+
+let spanPayload = htmlCssSample
+let dSpanSrc = dotNetDeflate CompressionLevel.Optimal spanPayload
+let zSpanSrc = dotNetZlib CompressionLevel.Optimal spanPayload
+let gSpanSrc = dotNetGzip CompressionLevel.Optimal spanPayload
+let bSpanSrc = dotNetBrotli 9 18 spanPayload
+
+runSpanKind "span DeflateDecoder" 0 spanPayload dSpanSrc 7 17
+runSpanKind "span ZlibDecoder" 1 spanPayload zSpanSrc 7 17
+runSpanKind "span GzipDecoder" 2 spanPayload gSpanSrc 7 17
+runSpanKind "span BrotliDecoder" 3 spanPayload bSpanSrc 7 17
+
+// Gzip with all optional header flags (FEXTRA, FNAME, FCOMMENT, FHCRC) streamed 1 byte at a time
+let gzFlagsDec = GzipDecoder(1024)
+checkStreamResult "stream gzip all flags + FHCRC" gzFlagPayload gzWithAll.Length
+    (streamDecode (fun i io il o oo ol -> gzFlagsDec.Decompress(i, io, il, o, oo, ol)) (fun () -> gzFlagsDec.IsDone) (fun () -> gzFlagsDec.TotalOutput) (fun () -> gzFlagsDec.LastError) gzWithAll 1 1 false false 0u)
+
+// Gzip multi-member (3 members including an empty member in the middle)
+let gzM1 = deflateGzip (Encoding.ASCII.GetBytes("First gzip member. "))
+let gzM2 = deflateGzip [||]
+let gzM3 = dotNetGzip CompressionLevel.Optimal (Encoding.ASCII.GetBytes("Third gzip member!"))
+let gzMulti3 = Array.concat [| gzM1; gzM2; gzM3 |]
+let gzMulti3Expected = Encoding.ASCII.GetBytes("First gzip member. Third gzip member!")
+for (icName, ic, isRand) in inChunkModes do
+    for oc in outChunkSizes do
+        match streamMultiGzip 1024 gzMulti3 ic oc isRand 0x55667788u with
+        | Ok (actual, members) when actual = gzMulti3Expected && members = 3 ->
+            passed <- passed + 1
+        | Ok (actual, members) ->
+            failed <- failed + 1
+            printfn "FAIL: stream multi-gzip %s out%d (members=%d, len=%d)" icName oc members actual.Length
+        | Error e ->
+            failed <- failed + 1
+            printfn "FAIL: stream multi-gzip %s out%d (%s)" icName oc e
+
+// Trailing data after stream terminator must NOT be over-consumed
+let dTrailing = Array.append dSample [| 0xDEuy; 0xADuy; 0xBEuy; 0xEFuy |]
+let dfTrail = DeflateDecoder(1024)
+checkStreamResult "stream deflate stops before trailing" sample dSample.Length
+    (streamDecode (fun i io il o oo ol -> dfTrail.Decompress(i, io, il, o, oo, ol)) (fun () -> dfTrail.IsDone) (fun () -> dfTrail.TotalOutput) (fun () -> dfTrail.LastError) dTrailing 7 32768 false false 0u)
+let zTrailing = Array.append zSample [| 0xDEuy; 0xADuy |]
+let zlTrail = ZlibDecoder(1024)
+checkStreamResult "stream zlib stops before trailing" sample zSample.Length
+    (streamDecode (fun i io il o oo ol -> zlTrail.Decompress(i, io, il, o, oo, ol)) (fun () -> zlTrail.IsDone) (fun () -> zlTrail.TotalOutput) (fun () -> zlTrail.LastError) zTrailing 7 32768 false false 0u)
+let bTrailing = Array.append bSample [| 0xDEuy; 0xADuy |]
+let brTrail = BrotliDecoder(1024)
+checkStreamResult "stream brotli stops before trailing" sample bSample.Length
+    (streamDecode (fun i io il o oo ol -> brTrail.Decompress(i, io, il, o, oo, ol)) (fun () -> brTrail.IsDone) (fun () -> brTrail.TotalOutput) (fun () -> brTrail.LastError) bTrailing 7 32768 false false 0u)
+
+// Calling Decompress with inLen=0 after Done returns (Done, 0, 0); calling after truncation returns (NeedMoreData, 0, 0)
+let emptyOut = Array.zeroCreate<byte> 16
+let struct (postDoneSt, postDoneC, postDoneW) = dfTrail.Decompress([||], 0, 0, emptyOut, 0, 16)
+check "inLen=0 after Done" (postDoneSt = Done && postDoneC = 0 && postDoneW = 0)
+
+let dTrunc = Array.sub dSample 0 (dSample.Length - 2)
+let dfTrunc = DeflateDecoder(1024)
+let struct (trSt1, _, _) = dfTrunc.Decompress(dTrunc, 0, dTrunc.Length, Array.zeroCreate<byte> 1024, 0, 1024)
+let struct (trSt2, trC2, trW2) = dfTrunc.Decompress([||], 0, 0, emptyOut, 0, 16)
+check "inLen=0 on truncated deflate" (trSt1 = NeedMoreData && trSt2 = NeedMoreData && trC2 = 0 && trW2 = 0 && not dfTrunc.IsDone)
+
+// Calling Decompress with 0-byte output on empty streams returns Done
+let dfEmpty0 = DeflateDecoder(0)
+let struct (de0St, _, de0W) = dfEmpty0.Decompress([| 0x03uy; 0x00uy |], 0, 2, [||], 0, 0)
+check "deflate empty with outLen=0" (de0St = Done && de0W = 0 && dfEmpty0.IsDone)
+let zlEmpty0 = ZlibDecoder(0)
+let zEmptySrc = deflateZlib [||]
+let struct (ze0St, _, ze0W) = zlEmpty0.Decompress(zEmptySrc, 0, zEmptySrc.Length, [||], 0, 0)
+check "zlib empty with outLen=0" (ze0St = Done && ze0W = 0 && zlEmpty0.IsDone)
+let gzEmpty0 = GzipDecoder(0)
+let gEmptySrc = deflateGzip [||]
+let struct (ge0St, _, ge0W) = gzEmpty0.Decompress(gEmptySrc, 0, gEmptySrc.Length, [||], 0, 0)
+check "gzip empty with outLen=0" (ge0St = Done && ge0W = 0 && gzEmpty0.IsDone)
+let brEmpty0 = BrotliDecoder(0)
+let bEmptySrc = dotNetBrotli 6 16 [||]
+let struct (be0St, _, be0W) = brEmpty0.Decompress(bEmptySrc, 0, bEmptySrc.Length, [||], 0, 0)
+check "brotli empty with outLen=0" (be0St = Done && be0W = 0 && brEmpty0.IsDone)
+
+// Streaming strict maxOutputBytes cap & zip-bomb tests
+let checkCap (name: string) (factory: int -> byte[] -> Result<byte[] * int, string>) (src: byte[]) (exact: int) =
+    checkStreamInvalid (name + " cap-1") (factory (exact - 1) src)
+    checkStreamInvalid (name + " cap-negative") (factory -1 src)
+    match factory exact src with
+    | Ok (b, _) when b.Length = exact -> passed <- passed + 1
+    | _ -> failed <- failed + 1; printfn "FAIL: %s exact cap failed" name
+
+checkCap "stream deflate" (fun cap src -> let d = DeflateDecoder(cap) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) src 3 5 false false 0u) dSample sample.Length
+checkCap "stream zlib" (fun cap src -> let d = ZlibDecoder(cap) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) src 3 5 false false 0u) zSample sample.Length
+checkCap "stream gzip" (fun cap src -> let d = GzipDecoder(cap) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) src 3 5 false false 0u) gSample sample.Length
+checkCap "stream brotli" (fun cap src -> let d = BrotliDecoder(cap) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) src 3 5 false false 0u) bSample sample.Length
+
+checkStreamInvalid "stream zip-bomb deflate" (let d = DeflateDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) (deflate zeros100k) 7 32768 false false 0u)
+checkStreamInvalid "stream zip-bomb zlib" (let d = ZlibDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) (deflateZlib zeros100k) 7 32768 false false 0u)
+checkStreamInvalid "stream zip-bomb gzip" (let d = GzipDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) (deflateGzip zeros100k) 7 32768 false false 0u)
+checkStreamInvalid "stream zip-bomb brotli" (let d = BrotliDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) (dotNetBrotli 6 20 zeros100k) 7 32768 false false 0u)
+
+// Streaming corrupt/truncated/invalid header tests
+checkStreamInvalid "stream zlib bad CM" (let d = ZlibDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) badZlibCm 1 5 false false 0u)
+checkStreamInvalid "stream zlib bad CINFO" (let d = ZlibDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) badZlibCinfo 1 5 false false 0u)
+checkStreamInvalid "stream zlib bad FCHECK" (let d = ZlibDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) badZlibFcheck 1 5 false false 0u)
+checkStreamInvalid "stream zlib FDICT" (let d = ZlibDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) badZlibFdict 1 5 false false 0u)
+checkStreamInvalid "stream zlib bad Adler-32" (let d = ZlibDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) badZlibAdler 1 5 false false 0u)
+checkStreamInvalid "stream zlib truncated" (let d = ZlibDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) (Array.sub zSample 0 (zSample.Length - 1)) 1 5 false false 0u)
+
+checkStreamInvalid "stream gzip bad magic" (let d = GzipDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) badGzMagic 1 5 false false 0u)
+checkStreamInvalid "stream gzip bad FHCRC" (let d = GzipDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) badGzHcrc 1 5 false false 0u)
+checkStreamInvalid "stream gzip bad CRC-32" (let d = GzipDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) badGzCrc 1 5 false false 0u)
+checkStreamInvalid "stream gzip bad ISIZE" (let d = GzipDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) badGzIsize 1 5 false false 0u)
+checkStreamInvalid "stream gzip truncated" (let d = GzipDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) (Array.sub gSample 0 (gSample.Length - 1)) 1 5 false false 0u)
+
+checkStreamInvalid "stream deflate reserved block type" (let d = DeflateDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) [| 0x07uy |] 1 5 false false 0u)
+checkStreamInvalid "stream deflate stored NLEN mismatch" (let d = DeflateDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) [| 0x01uy; 0x01uy; 0x00uy; 0x00uy; 0x00uy; 0x41uy |] 1 5 false false 0u)
+checkStreamInvalid "stream deflate truncated" (let d = DeflateDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) dTrunc 1 5 false false 0u)
+
+checkStreamInvalid "stream brotli invalid wbits" (let d = BrotliDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) [| 0x11uy |] 1 5 false false 0u)
+checkStreamInvalid "stream brotli truncated" (let d = BrotliDecoder(1024) in streamDecode (fun i io il o oo ol -> d.Decompress(i, io, il, o, oo, ol)) (fun () -> d.IsDone) (fun () -> d.TotalOutput) (fun () -> d.LastError) (Array.sub bSample 0 (bSample.Length - 1)) 1 5 false false 0u)
+
+// Reset() reuse after error
+let zlResetTest = ZlibDecoder(1024)
+let struct (badSt, _, _) = zlResetTest.Decompress(badZlibAdler, 0, badZlibAdler.Length, Array.zeroCreate<byte> 1024, 0, 1024)
+zlResetTest.Reset()
+let resetOut = Array.zeroCreate<byte> 1024
+let struct (goodSt, goodC, goodW) = zlResetTest.Decompress(zSample, 0, zSample.Length, resetOut, 0, 1024)
+check "zlib Reset() after InvalidData" (badSt = InvalidData && goodSt = Done && goodC = zSample.Length && goodW = sample.Length && Array.sub resetOut 0 goodW = sample)
+
+// Every single truncation prefix on small streams returns NeedMoreData (never InvalidData or false Done)
+for cut = 0 to zSample.Length - 1 do
+    let d = ZlibDecoder(1024)
+    let struct (s, _, _) = d.Decompress(zSample, 0, cut, Array.zeroCreate<byte> 1024, 0, 1024)
+    check (sprintf "zlib prefix truncation %d" cut) (s = NeedMoreData && not d.IsDone)
+for cut = 0 to gSample.Length - 1 do
+    let d = GzipDecoder(1024)
+    let struct (s, _, _) = d.Decompress(gSample, 0, cut, Array.zeroCreate<byte> 1024, 0, 1024)
+    check (sprintf "gzip prefix truncation %d" cut) (s = NeedMoreData && not d.IsDone)
+for cut = 0 to bSample.Length - 1 do
+    let d = BrotliDecoder(1024)
+    let struct (s, _, _) = d.Decompress(bSample, 0, cut, Array.zeroCreate<byte> 1024, 0, 1024)
+    check (sprintf "brotli prefix truncation %d" cut) (s = NeedMoreData && not d.IsDone)
+
+// Bounds checking (including int overflow guard)
+let oobDec = DeflateDecoder(16)
+let struct (oobSt, _, _) = oobDec.Decompress([| 0x03uy; 0x00uy |], Int32.MaxValue, 1, emptyOut, 0, 1)
+check "bounds check overflow guard" (oobSt = InvalidData && oobDec.LastError.Length > 0)
+
 printfn "CompressionChecks: %d passed, %d failed" passed failed
 if failed > 0 then exit 1
