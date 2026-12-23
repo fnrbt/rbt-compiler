@@ -596,6 +596,7 @@ type AotCompileOptions = {
     HeapExhaustedSymbol: string option
     OldAllocSymbol: string option
     DropUnreachableFunctions: bool
+    NoAllocSysVExports: Js.Asm.AotObject.NoAllocSysVSpec list
 }
 
 type private AotSafepointEntry = {
@@ -10093,6 +10094,10 @@ let private directRegCallAbiFunctionsForProgram (prog: Program) =
         for f in prog.Functions do
             scanExpr f.Body
         let allowEnv = directCallRegisterEnvArgsEnabled()
+        let sysVExcluded =
+            match CodegenThread.AotState with
+            | Some aot -> aot.Options.NoAllocSysVExports |> List.map (fun s -> s.InternalLabel) |> Set.ofList
+            | None -> Set.empty
         prog.Functions
         |> List.choose (fun f ->
             if f.DirectCallAbi
@@ -10100,6 +10105,7 @@ let private directRegCallAbiFunctionsForProgram (prog: Program) =
                && (not f.EnvParam || allowEnv)
                && f.Params.Length <= directCallArgRegs.Length
                && not (indirectlyCallable.Contains f.Name)
+               && not (sysVExcluded.Contains f.Name)
                && not (exprReadsArgsArea f.Body) then
                 Some f.Name
             else
@@ -12254,9 +12260,11 @@ let compileProgramToAotModule
     (options: AotCompileOptions)
     : Js.Asm.AotObject.AotModule =
     let target = { options.Target with Link = AotSymbolic }
+    let sysVRoots =
+        options.NoAllocSysVExports |> List.map (fun s -> s.InternalLabel) |> Set.ofList
     let prog =
         if options.DropUnreachableFunctions then
-            pruneUnreachableFunctions prog options.ExportedSymbols
+            pruneUnreachableFunctions prog (Set.union options.ExportedSymbols sysVRoots)
         else
             prog
     CompileTarget.withTarget target (fun () ->
@@ -12313,18 +12321,36 @@ let compileProgramToAotModule
                           ArgsArea = sp.Map.ArgsArea } : Js.Asm.AotObject.SafepointRecord)
                 | None -> ()
 
-            let symbols = Array.zeroCreate<Js.Asm.AotObject.SymbolDef> rootNames.Length
+            let sysVHelperSet = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+            if not options.NoAllocSysVExports.IsEmpty then
+                let funcMap = System.Collections.Generic.Dictionary<string, FunDef>(System.StringComparer.Ordinal)
+                for f in prog.Functions do
+                    funcMap.[f.Name] <- f
+                let q = System.Collections.Generic.Queue<string>()
+                for spec in options.NoAllocSysVExports do
+                    if sysVHelperSet.Add spec.InternalLabel then q.Enqueue spec.InternalLabel
+                while q.Count > 0 do
+                    let cur = q.Dequeue()
+                    match funcMap.TryGetValue cur with
+                    | true, f ->
+                        for dep in collectDirectRefs f.Body do
+                            if sysVHelperSet.Add dep then q.Enqueue dep
+                    | false, _ -> ()
+
+            let symbols = ResizeArray<Js.Asm.AotObject.SymbolDef>(rootNames.Length + options.NoAllocSysVExports.Length)
             let gcEntries = ResizeArray<Js.Asm.AotObject.FuncGcTableEntry>(rootNames.Length)
             for i = 0 to rootNames.Length - 1 do
                 let name, startOff = rootNames.[i]
                 let endOff = if i + 1 < rootNames.Length then snd rootNames.[i + 1] else code.Length
                 let size = max 0 (endOff - startOff)
-                symbols.[i] <-
+                symbols.Add
                     { Name = name
                       Section = ".text"
                       Offset = startOff
                       Size = size
                       IsExported = (name = "<main>" || options.ExportedSymbols.Contains name)
+                      IsNoAllocSysV = false
+                      IsNoAllocSysVHelper = sysVHelperSet.Contains name
                       Align = 0 }
                 let frameSize =
                     match aotState.FuncFrameSizes.TryGetValue name with
@@ -12341,12 +12367,98 @@ let compileProgramToAotModule
                       FrameSize = frameSize
                       Safepoints = sps })
 
+            let textBuf = ResizeArray<byte>(code)
+            let relocList = ResizeArray<Js.Asm.AotObject.SymbolReloc>(relocs)
+            if not options.NoAllocSysVExports.IsEmpty then
+                if target.Arch <> Js.Asm.Target.X64 then
+                    failwith "LowCodeGen: [<NoAllocSysV>] stubs are currently supported on x86-64 only"
+                let definedLabels = rootNames |> Array.map fst |> Set.ofArray
+                let seenExportNames = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+                for s in symbols do seenExportNames.Add s.Name |> ignore
+                for spec in options.NoAllocSysVExports do
+                    if not (definedLabels.Contains spec.InternalLabel) then
+                        failwithf "LowCodeGen: [<NoAllocSysV>] export '%s' references missing label '%s'" spec.ExportName spec.InternalLabel
+                    if not (seenExportNames.Add spec.ExportName) then
+                        failwithf "LowCodeGen: [<NoAllocSysV>] export name '%s' collides with an existing symbol" spec.ExportName
+                    let nArgs = spec.ParamKinds.Length
+                    if nArgs > 6 then
+                        failwithf "LowCodeGen: [<NoAllocSysV>] export '%s' has %d parameters (max 6)" spec.ExportName nArgs
+                    // Align entry stub to 16 bytes with INT3 padding.
+                    while textBuf.Count % 16 <> 0 do textBuf.Add 0xCCuy
+                    let stubOff = textBuf.Count
+                    // Assign SysV argument registers forward: gp in rdi,rsi,rdx,rcx,r8,r9; fp in xmm0..xmm5.
+                    let mutable gpIdx = 0
+                    let mutable fpIdx = 0
+                    let argRegs =
+                        spec.ParamKinds
+                        |> List.map (function
+                            | Js.Asm.AotObject.SysVFloat64 ->
+                                let r = fpIdx
+                                fpIdx <- fpIdx + 1
+                                Choice2Of2 r
+                            | Js.Asm.AotObject.SysVInt64 ->
+                                let r = gpIdx
+                                gpIdx <- gpIdx + 1
+                                Choice1Of2 r
+                            | Js.Asm.AotObject.SysVVoid ->
+                                failwithf "LowCodeGen: [<NoAllocSysV>] export '%s' has void parameter" spec.ExportName)
+                        |> List.toArray
+                    // Save R13 (the only SysV callee-saved register in allocatableRegs).
+                    // On entry rsp % 16 == 8; after push r13, rsp % 16 == 0.
+                    textBuf.Add 0x41uy; textBuf.Add 0x55uy // push r13
+                    if nArgs % 2 = 1 then
+                        textBuf.Add 0x48uy; textBuf.Add 0x83uy; textBuf.Add 0xECuy; textBuf.Add 0x08uy // sub rsp, 8
+                    // Push arguments in reverse order so arg 0 sits at [rbp+16] inside the callee.
+                    for i = nArgs - 1 downto 0 do
+                        match argRegs.[i] with
+                        | Choice2Of2 fpReg ->
+                            // movq rax, xmm<fpReg> ; push rax
+                            textBuf.Add 0x66uy; textBuf.Add 0x48uy; textBuf.Add 0x0Fuy; textBuf.Add 0x7Euy
+                            textBuf.Add (byte (0xC0 + 8 * fpReg))
+                            textBuf.Add 0x50uy
+                        | Choice1Of2 gpReg ->
+                            match gpReg with
+                            | 0 -> textBuf.Add 0x57uy // push rdi
+                            | 1 -> textBuf.Add 0x56uy // push rsi
+                            | 2 -> textBuf.Add 0x52uy // push rdx
+                            | 3 -> textBuf.Add 0x51uy // push rcx
+                            | 4 -> textBuf.Add 0x41uy; textBuf.Add 0x50uy // push r8
+                            | 5 -> textBuf.Add 0x41uy; textBuf.Add 0x51uy // push r9
+                            | _ -> failwithf "LowCodeGen: unexpected GP arg index %d" gpReg
+                    let callOff = textBuf.Count
+                    textBuf.Add 0xE8uy; textBuf.Add 0uy; textBuf.Add 0uy; textBuf.Add 0uy; textBuf.Add 0uy // call rel32
+                    relocList.Add
+                        { Offset = callOff
+                          Site = { Kind = Js.Asm.BackendInterface.LongBranch; Pos = callOff + 1 }
+                          Kind = Js.Asm.AotObject.CallRel
+                          Symbol = spec.InternalLabel
+                          Addend = 0L }
+                    let paddedBytes = ((nArgs + 1) / 2) * 16
+                    if paddedBytes > 0 then
+                        textBuf.Add 0x48uy; textBuf.Add 0x83uy; textBuf.Add 0xC4uy; textBuf.Add (byte paddedBytes) // add rsp, paddedBytes
+                    textBuf.Add 0x41uy; textBuf.Add 0x5Duy // pop r13
+                    match spec.RetKind with
+                    | Js.Asm.AotObject.SysVFloat64 ->
+                        textBuf.Add 0x66uy; textBuf.Add 0x48uy; textBuf.Add 0x0Fuy; textBuf.Add 0x6Euy; textBuf.Add 0xC0uy // movq xmm0, rax
+                    | _ -> ()
+                    textBuf.Add 0xC3uy // ret
+                    let stubLen = textBuf.Count - stubOff
+                    symbols.Add
+                        { Name = spec.ExportName
+                          Section = ".text"
+                          Offset = stubOff
+                          Size = stubLen
+                          IsExported = true
+                          IsNoAllocSysV = true
+                          IsNoAllocSysVHelper = false
+                          Align = 16 }
+
             { Arch = target.Arch
-              Text = code
+              Text = textBuf.ToArray()
               Rodata = [||]
               Data = [||]
-              Symbols = symbols
-              Relocations = Array.ofList relocs
+              Symbols = symbols.ToArray()
+              Relocations = relocList.ToArray()
               DataRelocations = [||]
               GcTable = gcEntries.ToArray() }
         finally

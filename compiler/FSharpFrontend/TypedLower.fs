@@ -311,8 +311,49 @@ let mutable private freshCounter = 0
 /// Attribute names that mark a function NoAlloc.
 let mutable noAllocAttributeNames : Set<string> = Set.ofList [ "NoAllocAttribute" ]
 
+/// Attribute names that mark a function as a heap-independent System V AMD64 export.
+let mutable noAllocSysVAttributeNames : Set<string> = Set.ofList [ "NoAllocSysVAttribute" ]
+
 let private noAllocNames = HashSet<string>()
+let private sysVInternalNames = HashSet<string>()
+let private noAllocSysVSpecs = ResizeArray<Js.Asm.AotObject.NoAllocSysVSpec>()
 let mutable private noAllocActive = false
+
+/// Verified `[<NoAllocSysV>]` exports from the last `buildEntryMain`.
+let noAllocSysVExports () : Js.Asm.AotObject.NoAllocSysVSpec list = List.ofSeq noAllocSysVSpecs
+
+let private tryGetNoAllocSysVName (mfv: FSharpMemberOrFunctionOrValue) : string option =
+    try
+        mfv.Attributes
+        |> Seq.tryPick (fun a ->
+            if noAllocSysVAttributeNames.Contains a.AttributeType.CompiledName then
+                if a.ConstructorArguments.Count = 1 then
+                    match snd a.ConstructorArguments.[0] with
+                    | :? string as s when s.Length > 0 -> Some s
+                    | _ -> failwithf "typed-lower: [<NoAllocSysV>] on '%s' requires a non-empty string export name" mfv.DisplayName
+                elif a.ConstructorArguments.Count = 0 then
+                    Some mfv.CompiledName
+                else
+                    failwithf "typed-lower: [<NoAllocSysV>] on '%s' accepts 0 or 1 string argument" mfv.DisplayName
+            else None)
+    with
+    | :? System.Exception as ex when ex.Message.StartsWith "typed-lower:" -> reraise ()
+    | _ -> None
+
+let private classifySysVScalar (context: string) (allowVoid: bool) (ty: FSharpType) : Js.Asm.AotObject.SysVScalarKind =
+    let t = try ty.StripAbbreviations() with _ -> ty
+    if t.IsGenericParameter || t.IsFunctionType || t.IsTupleType || t.IsStructTupleType || t.IsAnonRecordType || not t.HasTypeDefinition then
+        failwithf "typed-lower: [<NoAllocSysV>] %s has non-scalar type '%s'" context (typeKey t)
+    let ent = t.TypeDefinition
+    let fullName = try ent.FullName with _ -> ent.CompiledName
+    let fullName = measureAnnotatedPrimitive fullName |> Option.defaultValue fullName
+    match fullName with
+    | "System.Double" -> Js.Asm.AotObject.SysVFloat64
+    | "System.SByte" | "System.Byte" | "System.Int16" | "System.UInt16"
+    | "System.Int32" | "System.UInt32" | "System.Int64" | "System.UInt64"
+    | "System.Boolean" | "System.IntPtr" | "System.UIntPtr" -> Js.Asm.AotObject.SysVInt64
+    | "Microsoft.FSharp.Core.Unit" when allowVoid -> Js.Asm.AotObject.SysVVoid
+    | _ -> failwithf "typed-lower: [<NoAllocSysV>] %s has unsupported non-scalar type '%s'" context fullName
 
 /// Attribute names that mark a function-typed PARAMETER NoAllocArg: what is passed there runs
 /// where it must not allocate (an ISR handler, a raw entry). The argument at each call site must
@@ -10739,8 +10780,11 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     // Entry-local shape metadata and generated functions are owned by buildEntryMain.
     let env = newEntryEnv ()
     noAllocNames.Clear()
+    sysVInternalNames.Clear()
+    noAllocSysVSpecs.Clear()
     // [<NoAlloc>] functions stay out of line, so the check sees each body as its own function.
     HighLangOptimize.keepOutOfLine <- fun id -> noAllocNames.Contains id.Name
+    HighLangOptimize.keepLive <- fun id -> sysVInternalNames.Contains id.Name
     noAllocActive <- false
     noAllocLambdas.Clear()
     // USER-DEFINED EQUALITY: the type's own Equals / GetHashCode, called as corpus members. In the
@@ -10878,6 +10922,30 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
                 | true, ds -> for d in Seq.rev ds do work.Push d
                 | _ -> ()
     visit (topKey entryMfv)
+
+    // Collect and root all `[<NoAllocSysV>]` functions so they are lowered, verified
+    // heap-independent, and emitted with System V AMD64 entry stubs even if unused by entry.
+    let sysVByKey = Dictionary<TopKey, string * Js.Asm.AotObject.SysVScalarKind list * Js.Asm.AotObject.SysVScalarKind>(HashIdentity.Structural)
+    let sysVExportNames = HashSet<string>(StringComparer.Ordinal)
+    let sysVRoots = ResizeArray<FSharpMemberOrFunctionOrValue * FSharpExpr>()
+    for (mfv, ps, body) in functionBindings do
+        match tryGetNoAllocSysVName mfv with
+        | Some exportName ->
+            if not (sysVExportNames.Add exportName) then
+                failwithf "typed-lower: duplicate [<NoAllocSysV>] export name '%s'" exportName
+            if mfv.GenericParameters.Count <> 0 then
+                failwithf "typed-lower: [<NoAllocSysV>] function '%s' cannot be generic" mfv.DisplayName
+            let flat = ps |> List.collect id
+            if flat.Length > 6 then
+                failwithf "typed-lower: [<NoAllocSysV>] function '%s' has %d parameters (max 6)" mfv.DisplayName flat.Length
+            let paramKinds =
+                flat |> List.mapi (fun idx p ->
+                    classifySysVScalar (sprintf "'%s' param %d ('%s')" exportName idx p.DisplayName) false p.FullType)
+            let retKind = classifySysVScalar (sprintf "'%s' return" exportName) true body.Type
+            sysVByKey[topKey mfv] <- (exportName, paramKinds, retKind)
+            sysVRoots.Add(mfv, body)
+            visit (topKey mfv)
+        | None -> ()
 
     // MODULE INITIALISATION (FILE TRIGGERS). The corpus is a library, and .NET initialises a
     // library file as a whole - every value binding and every `do` of the file, in source order -
@@ -11277,6 +11345,16 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     // Seed the worklist with the entry, then drain it. DCE is now a CONSEQUENCE of the worklist:
     // a function that is never called at any instantiation is never lowered.
     let entryIdent = specializationIdent env (let (_, _, b) = entry.Value in b) entryMfv []
+    for (mfv, body) in sysVRoots do
+        let id = specializationIdent env body mfv []
+        let exportName, paramKinds, retKind = sysVByKey[topKey mfv]
+        noAllocNames.Add id.Name |> ignore
+        sysVInternalNames.Add id.Name |> ignore
+        noAllocSysVSpecs.Add
+            { InternalLabel = id.Name
+              ExportName = exportName
+              ParamKinds = paramKinds
+              RetKind = retKind }
 
     let loweredFns = ResizeArray<Specialization * (Ident.Ident * HL.Params * 'a option * HL.Expr)>()
     while env.Pending.Count > 0 do
@@ -11313,7 +11391,7 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
             | _ -> paramIds
         env.KnownTypes.Clear()
         for (i, t) in spec.KnownParams do env.KnownTypes[flatParams[i]] <- t
-        noAllocActive <- isNoAllocMember spec.Mfv
+        noAllocActive <- isNoAllocMember spec.Mfv || sysVByKey.ContainsKey(topKey spec.Mfv)
         if noAllocActive then noAllocNames.Add spec.Ident.Name |> ignore
         let body =
             try lowerWithCells spec.Body

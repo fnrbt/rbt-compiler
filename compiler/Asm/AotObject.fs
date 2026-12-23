@@ -26,6 +26,30 @@ type SymbolReloc = {
     Addend: int64
 }
 
+/// Symbol flag bits serialized in `RBTAOTM1` v3 symbol records.
+[<Literal>]
+let SymbolFlagExported = 0x01uy
+
+[<Literal>]
+let SymbolFlagNoAllocSysV = 0x02uy
+
+[<Literal>]
+let SymbolFlagNoAllocSysVHelper = 0x04uy
+
+/// Scalar argument/return classification for `[<NoAllocSysV>]` entry stubs.
+type SysVScalarKind =
+    | SysVFloat64
+    | SysVInt64
+    | SysVVoid
+
+/// Metadata describing a compiler-verified `[<NoAllocSysV>]` export.
+type NoAllocSysVSpec = {
+    InternalLabel: string
+    ExportName: string
+    ParamKinds: SysVScalarKind list
+    RetKind: SysVScalarKind
+}
+
 /// Defined symbol within an `AotModule`.
 type SymbolDef = {
     Name: string
@@ -34,6 +58,12 @@ type SymbolDef = {
     Offset: int
     Size: int
     IsExported: bool
+    /// True when the symbol is a compiler-verified heap-independent, allocation-free
+    /// System V AMD64 entry point safe for foreign callers. Implies `IsExported`.
+    IsNoAllocSysV: bool
+    /// True when the symbol is an internal helper transitively reachable from a
+    /// `NoAllocSysV` entry point and verified allocation-free and heap-independent.
+    IsNoAllocSysVHelper: bool
     /// Required start alignment of the symbol's unit in its section, in bytes (a power of two).
     /// 0 or 1: no requirement. `linkStatic` pads so the unit starts at a multiple of it.
     Align: int
@@ -400,13 +430,14 @@ let linkStatic (modules: AotModule list) (entryRoots: string list) : AotModule =
 // so a separate tool (a static linker or image writer for a freestanding
 // target) can consume compiler output without loading this assembly.
 //
-//   magic   "RBTAOTM1" (8 bytes), u32 version (= 2), u32 arch (0 X64, 1 Arm64)
+//   magic   "RBTAOTM1" (8 bytes), u32 version (= 3), u32 arch (0 X64, 1 Arm64)
 //   u32     section count; per section: str name, u32 alignment (at least the
 //           largest symbol alignment in it),
 //           u32 byte length, bytes. Written: ".text", ".rodata", ".data";
 //           readers skip names they do not know.
 //   u32     symbol count; per symbol: str name, str section, i32 offset,
-//           i32 size, u8 exported, u32 alignment (0/1 none; version 2)
+//           i32 size, u8 flags (bit 0 exported, bit 1 NoAllocSysV, bit 2 NoAllocSysVHelper; version 3),
+//           u32 alignment (0/1 none; versions 2+)
 //   u32     .text relocation count; per relocation: i32 offset (instruction
 //           start), u8 site kind (0 ShortBranch, 1 LongBranch, 2 AddressOf,
 //           3 Imm64), i32 site pos, u8 kind (0 CallRel, 1 LeaRel, 2 Abs64),
@@ -424,7 +455,7 @@ let linkStatic (modules: AotModule list) (entryRoots: string list) : AotModule =
 let private ModuleFileMagic = "RBTAOTM1"
 
 [<Literal>]
-let ModuleFileVersion = 2u
+let ModuleFileVersion = 3u
 
 let private siteKindCode =
     function
@@ -483,11 +514,19 @@ let writeModule (m: AotModule) : byte[] =
         bw.Write bytes
     bw.Write(uint32 m.Symbols.Length)
     for s in m.Symbols do
+        if s.IsNoAllocSysV && not s.IsExported then
+            failwithf "AotObject.writeModule: symbol '%s' is NoAllocSysV without Exported" s.Name
+        if s.IsNoAllocSysV && s.IsNoAllocSysVHelper then
+            failwithf "AotObject.writeModule: symbol '%s' cannot be both NoAllocSysV and NoAllocSysVHelper" s.Name
         str s.Name
         str s.Section
         bw.Write s.Offset
         bw.Write s.Size
-        bw.Write(if s.IsExported then 1uy else 0uy)
+        let flags =
+            (if s.IsExported then SymbolFlagExported else 0uy)
+            ||| (if s.IsNoAllocSysV then SymbolFlagNoAllocSysV else 0uy)
+            ||| (if s.IsNoAllocSysVHelper then SymbolFlagNoAllocSysVHelper else 0uy)
+        bw.Write flags
         bw.Write(uint32 (max 0 s.Align))
     bw.Write(uint32 m.Relocations.Length)
     for r in m.Relocations do
@@ -520,7 +559,7 @@ let readModule (bytes: byte[]) : AotModule =
     if magic <> ModuleFileMagic then
         failwithf "AotObject.readModule: invalid magic '%s'" magic
     let version = br.ReadUInt32()
-    if version <> ModuleFileVersion then
+    if version <> 1u && version <> 2u && version <> ModuleFileVersion then
         failwithf "AotObject.readModule: unsupported version %d" version
     let arch =
         match br.ReadUInt32() with
@@ -546,9 +585,18 @@ let readModule (bytes: byte[]) : AotModule =
             let section = str ()
             let offset = br.ReadInt32()
             let size = br.ReadInt32()
-            let exported = br.ReadByte() <> 0uy
-            let align = int (br.ReadUInt32())
-            { Name = name; Section = section; Offset = offset; Size = size; IsExported = exported; Align = align })
+            let flags = br.ReadByte()
+            let align = if version >= 2u then int (br.ReadUInt32()) else 0
+            if version < 3u then
+                if flags > 1uy then
+                    failwithf "AotObject.readModule: invalid v%d symbol flags 0x%02x for '%s'" version flags name
+            else
+                if flags <> 0uy && flags <> 1uy && flags <> 3uy && flags <> 4uy && flags <> 5uy then
+                    failwithf "AotObject.readModule: invalid v3 symbol flags 0x%02x for '%s'" flags name
+            let exported = (flags &&& SymbolFlagExported) <> 0uy
+            let noAllocSysV = version >= 3u && (flags &&& SymbolFlagNoAllocSysV) <> 0uy
+            let noAllocSysVHelper = version >= 3u && (flags &&& SymbolFlagNoAllocSysVHelper) <> 0uy
+            { Name = name; Section = section; Offset = offset; Size = size; IsExported = exported; IsNoAllocSysV = noAllocSysV; IsNoAllocSysVHelper = noAllocSysVHelper; Align = align })
     let relocs =
         Array.init (int (br.ReadUInt32())) (fun _ ->
             let offset = br.ReadInt32()

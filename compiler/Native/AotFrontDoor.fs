@@ -169,6 +169,8 @@ let appendFunctionTable (m: AotModule) (table: string[]) : AotModule =
           Offset = baseOff
           Size = 8 * table.Length
           IsExported = true
+          IsNoAllocSysV = false
+          IsNoAllocSysVHelper = false
           Align = 0 }
     let relocs =
         table
@@ -228,6 +230,44 @@ let verifyNoAlloc (low: LowIR.Program) : unit =
                 diags |> List.map (fun d -> sprintf "  %s: %s (via %s)" d.Function d.Message (String.concat " -> " d.CallChain))
             failwithf "[<NoAlloc>] violated:\n%s" (String.concat "\n" lines)
 
+/// Resolve `[<NoAllocSysV>]` internal labels against `low.Functions` (exact or `$<digits>` suffix).
+/// Fails hard if any `[<NoAllocSysV>]` export was dropped before LowIR verification.
+let private resolveSysVSpecs (low: LowIR.Program) : Js.Asm.AotObject.NoAllocSysVSpec list =
+    let specs = TL.noAllocSysVExports ()
+    if specs.IsEmpty then []
+    else
+        let names = low.Functions |> List.map (fun f -> f.Name) |> Set.ofList
+        specs |> List.map (fun spec ->
+            let matched =
+                if names.Contains spec.InternalLabel then Some spec.InternalLabel
+                else
+                    names
+                    |> Seq.tryFind (fun label ->
+                        let i = label.LastIndexOf '$'
+                        i > 0
+                        && label.Substring(0, i) = spec.InternalLabel
+                        && label.Substring(i + 1) |> Seq.forall System.Char.IsDigit)
+            match matched with
+            | Some actual -> { spec with InternalLabel = actual }
+            | None ->
+                failwithf "[<NoAllocSysV>] export '%s' (internal label '%s') is missing from LowIR" spec.ExportName spec.InternalLabel)
+
+/// `[<NoAllocSysV>]` (TypedLower.noAllocSysVExports): stronger check guaranteeing each
+/// exported function and its entire transitive call graph are allocation-free and completely
+/// independent of the managed heap, runtime context, static globals, and external symbols.
+let verifyNoAllocSysV (low: LowIR.Program) : unit =
+    let resolved = resolveSysVSpecs low
+    if not resolved.IsEmpty then
+        let roots = resolved |> List.map (fun s -> s.InternalLabel) |> Set.ofList
+        let isRoot label = roots.Contains label
+        let pass = IrVerify.noAllocHeapIndependentPass "no-alloc-sysv" isRoot
+        match IrVerify.verifyProgram [ pass ] low with
+        | [] -> ()
+        | diags ->
+            let lines =
+                diags |> List.map (fun d -> sprintf "  %s: %s (via %s)" d.Function d.Message (String.concat " -> " d.CallChain))
+            failwithf "[<NoAllocSysV>] violated:\n%s" (String.concat "\n" lines)
+
 /// Front end -> HighLang -> CPS -> LowIR, with the symbolic function table and the literal pool.
 let lowerSources (opts: Options) : Lowered =
     installPacks ()
@@ -265,6 +305,7 @@ let lowerSources (opts: Options) : Lowered =
                 let cps = Pipeline.compile m
                 LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false))
     verifyNoAlloc low
+    verifyNoAllocSysV low
     { Program = low
       Table = table
       Literals = if pool.IsValueCreated then pool.Value.Bytes else [||]
@@ -282,7 +323,7 @@ let appendHeapLiterals (m: AotModule) (blob: byte[]) : AotModule =
     System.BitConverter.GetBytes(int64 blob.Length).CopyTo(rodata, sizeOff)
     Array.blit blob 0 rodata blobOff blob.Length
     let sym name off size =
-        { Name = name; Section = ".rodata"; Offset = off; Size = size; IsExported = true; Align = 8 }
+        { Name = name; Section = ".rodata"; Offset = off; Size = size; IsExported = true; IsNoAllocSysV = false; IsNoAllocSysVHelper = false; Align = 8 }
     { m with
         Rodata = rodata
         Symbols = Array.append m.Symbols [| sym HeapLiteralsSizeSymbol sizeOff 8; sym HeapLiteralsSymbol blobOff blob.Length |] }
@@ -297,7 +338,7 @@ let appendStatics (m: AotModule) (statics: TL.StaticsLayout) : AotModule =
     Array.blit bytes 0 data baseOff bytes.Length
     { m with
         Data = data
-        Symbols = Array.append m.Symbols [| { Name = StaticsSymbol; Section = ".data"; Offset = baseOff; Size = bytes.Length; IsExported = true; Align = 8 } |] }
+        Symbols = Array.append m.Symbols [| { Name = StaticsSymbol; Section = ".data"; Offset = baseOff; Size = bytes.Length; IsExported = true; IsNoAllocSysV = false; IsNoAllocSysVHelper = false; Align = 8 } |] }
 
 /// Append each heap-entry root's slot set to `.rodata` as `SlotSetSymbol i` (8-aligned).
 let appendSlotSets (m: AotModule) (roots: TL.HeapEntryRoot list) : AotModule =
@@ -311,7 +352,7 @@ let appendSlotSets (m: AotModule) (roots: TL.HeapEntryRoot list) : AotModule =
         let off = blob.Count
         blob.AddRange(System.BitConverter.GetBytes(uint64 words))
         for w in bits do blob.AddRange(System.BitConverter.GetBytes w)
-        symbols.Add { Name = SlotSetSymbol i; Section = ".rodata"; Offset = off; Size = 8 * (words + 1); IsExported = true; Align = 8 })
+        symbols.Add { Name = SlotSetSymbol i; Section = ".rodata"; Offset = off; Size = 8 * (words + 1); IsExported = true; IsNoAllocSysV = false; IsNoAllocSysVHelper = false; Align = 8 })
     { m with Rodata = blob.ToArray(); Symbols = Array.append m.Symbols (symbols.ToArray()) }
 
 /// AOT code generation options for `opts` (symbolic link, runtime symbols, unreachable code dropped).
@@ -322,15 +363,45 @@ let aotOptions (opts: Options) : LowCodeGen.AotCompileOptions =
       GcTrampolineSymbol = Some opts.GcTrampolineSymbol
       HeapExhaustedSymbol = Some opts.HeapExhaustedSymbol
       OldAllocSymbol = None
-      DropUnreachableFunctions = true }
+      DropUnreachableFunctions = true
+      NoAllocSysVExports = [] }
+
+let private verifySysVClosure (m: AotModule) : unit =
+    let sysVRoots = m.Symbols |> Array.filter (fun s -> s.IsNoAllocSysV || s.IsNoAllocSysVHelper)
+    if sysVRoots.Length > 0 then
+        let byName = m.Symbols |> Array.map (fun s -> s.Name, s) |> Map.ofArray
+        let textSyms = m.Symbols |> Array.filter (fun s -> s.Section = ".text")
+        let ownerOf off =
+            textSyms |> Array.tryFind (fun s -> off >= s.Offset && off < s.Offset + s.Size)
+        let visited = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+        let queue = System.Collections.Generic.Queue<string>()
+        for r in sysVRoots do
+            if visited.Add r.Name then queue.Enqueue r.Name
+        while queue.Count > 0 do
+            let cur = queue.Dequeue()
+            for reloc in m.Relocations do
+                match ownerOf reloc.Offset with
+                | Some owner when owner.Name = cur ->
+                    match Map.tryFind reloc.Symbol byName with
+                    | None ->
+                        failwithf "[<NoAllocSysV>] post-codegen: '%s' references undefined symbol '%s'" cur reloc.Symbol
+                    | Some target ->
+                        if target.Section = ".data" then
+                            failwithf "[<NoAllocSysV>] post-codegen: '%s' references .data symbol '%s'" cur reloc.Symbol
+                        if target.Name = HeapLiteralsSymbol || target.Name = HeapLiteralsSizeSymbol then
+                            failwithf "[<NoAllocSysV>] post-codegen: '%s' references heap literals symbol '%s'" cur reloc.Symbol
+                        if target.Section = ".text" && visited.Add target.Name then
+                            queue.Enqueue target.Name
+                | _ -> ()
 
 /// Compile a lowered program (from `lowerSources`) to an AotModule with the function table in `.data`
 /// and the heap literals in `.rodata`.
 let compileLowered (opts: Options) (lowered: Lowered) : AotModule =
     let low, table = lowered.Program, lowered.Table
     let exported = Set.ofArray table |> Set.remove "" |> Set.add EntrySymbol
-    let aotOpts = { aotOptions opts with ExportedSymbols = exported }
+    let aotOpts = { aotOptions opts with ExportedSymbols = exported; NoAllocSysVExports = resolveSysVSpecs low }
     let m = LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty low false aotOpts
+    verifySysVClosure m
     appendSlotSets (appendStatics (appendHeapLiterals (appendFunctionTable m table) lowered.Literals) lowered.Statics) lowered.Roots
 
 /// Sources -> AotModule.

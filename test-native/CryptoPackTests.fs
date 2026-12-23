@@ -273,7 +273,7 @@ let private aotCase (features: int64) =
         { Target = { Arch = Js.Asm.Target.current; Gc = GcPolicy.semispaceCheney; Link = AotSymbolic }
           ExportedSymbols = Set.ofList [ "<main>" ]; ExternalBuiltinSymbols = Map.empty
           GcTrampolineSymbol = Some "rt_gc"; HeapExhaustedSymbol = Some "rt_oom"; OldAllocSymbol = None
-          DropUnreachableFunctions = true }
+          DropUnreachableFunctions = true; NoAllocSysVExports = [] }
     let m = LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty low false opts
     let defined = m.Symbols |> Array.map _.Name |> Set.ofArray
     let roots =
@@ -283,7 +283,7 @@ let private aotCase (features: int64) =
     let odd : Js.Asm.AotObject.AotModule =
         { Js.Asm.AotObject.emptyModule Js.Asm.Target.X64 with
             Text = [| 0x90uy; 0x90uy; 0xC3uy |]
-            Symbols = [| { Name = "odd_fn"; Section = ".text"; Offset = 0; Size = 3; IsExported = true; Align = 0 } |] }
+            Symbols = [| { Name = "odd_fn"; Section = ".text"; Offset = 0; Size = 3; IsExported = true; IsNoAllocSysV = false; IsNoAllocSysVHelper = false; Align = 0 } |] }
     let linked = Js.Asm.AotObject.linkStatic [ odd; m; r ] [ "odd_fn"; "<main>" ]
     // And through the file format.
     let linked = Js.Asm.AotObject.readModule (Js.Asm.AotObject.writeModule linked)

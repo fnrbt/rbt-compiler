@@ -344,7 +344,7 @@ let compileAot (stubs: (string * S) list) : AotObject.AotModule =
         offsets
         |> List.mapi (fun i (name, off) ->
             let next = if i + 1 < offsets.Length then snd offsets.[i + 1] else code.Length
-            ({ Name = name; Section = ".text"; Offset = off; Size = next - off; IsExported = true; Align = 0 } : AotObject.SymbolDef))
+            ({ Name = name; Section = ".text"; Offset = off; Size = next - off; IsExported = true; IsNoAllocSysV = false; IsNoAllocSysVHelper = false; Align = 0 } : AotObject.SymbolDef))
         |> Array.ofList
     { Arch = Js.Asm.Target.current
       Text = code
