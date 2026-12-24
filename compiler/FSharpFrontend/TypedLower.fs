@@ -311,13 +311,18 @@ let mutable private freshCounter = 0
 /// Attribute names that mark a function NoAlloc.
 let mutable noAllocAttributeNames : Set<string> = Set.ofList [ "NoAllocAttribute" ]
 
+/// Attribute names that mark a function non-preemptible (no safe-point preemption polls emitted).
+let mutable noPreemptAttributeNames : Set<string> = Set.ofList [ "NoPreemptAttribute" ]
+
 /// Attribute names that mark a function as a heap-independent System V AMD64 export.
 let mutable noAllocSysVAttributeNames : Set<string> = Set.ofList [ "NoAllocSysVAttribute" ]
 
 let private noAllocNames = HashSet<string>()
+let private noPreemptNames = HashSet<string>()
 let private sysVInternalNames = HashSet<string>()
 let private noAllocSysVSpecs = ResizeArray<Js.Asm.AotObject.NoAllocSysVSpec>()
 let mutable private noAllocActive = false
+let mutable private noPreemptActive = false
 
 /// Verified `[<NoAllocSysV>]` exports from the last `buildEntryMain`.
 let noAllocSysVExports () : Js.Asm.AotObject.NoAllocSysVSpec list = List.ofSeq noAllocSysVSpecs
@@ -373,8 +378,18 @@ let isNoAllocMember (mfv: FSharpMemberOrFunctionOrValue) =
         |> Seq.exists (fun a -> noAllocAttributeNames.Contains a.AttributeType.CompiledName)
     with _ -> false
 
+/// Is `mfv` marked NoPreempt?
+let isNoPreemptMember (mfv: FSharpMemberOrFunctionOrValue) =
+    try
+        mfv.Attributes
+        |> Seq.exists (fun a -> noPreemptAttributeNames.Contains a.AttributeType.CompiledName)
+    with _ -> false
+
 /// The HighLang function names of the last `buildEntryMain` that are NoAlloc (see above).
 let noAllocFunctions () : Set<string> = Set.ofSeq noAllocNames
+
+/// The HighLang function names of the last `buildEntryMain` that are NoPreempt.
+let noPreemptFunctions () : Set<string> = Set.ofSeq noPreemptNames
 
 /// Is a LowIR function label one of `noAllocFunctions`? Labels are HighLang names, possibly with
 /// the "$<n>" suffix that uniquification adds.
@@ -383,10 +398,17 @@ let isNoAllocLabel (label: string) : bool =
     || (let i = label.LastIndexOf '$'
         i > 0 && label.Substring(i + 1) |> Seq.forall Char.IsDigit && noAllocNames.Contains(label.Substring(0, i)))
 
+/// Is a LowIR function label one of `noPreemptFunctions`?
+let isNoPreemptLabel (label: string) : bool =
+    noPreemptNames.Contains label
+    || (let i = label.LastIndexOf '$'
+        i > 0 && label.Substring(i + 1) |> Seq.forall Char.IsDigit && noPreemptNames.Contains(label.Substring(0, i)))
+
 let private freshIdent (prefix: string) : Ident.Ident =
     freshCounter <- freshCounter + 1
     let name = sprintf "__typed_%s_%d" prefix freshCounter
     if noAllocActive then noAllocNames.Add name |> ignore
+    if noPreemptActive then noPreemptNames.Add name |> ignore
     Js.IR.Ident.src name
 
 /// A fresh identifier for a binder of `shape`: a parameter, a variable, or a function definition's
@@ -10780,12 +10802,14 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     // Entry-local shape metadata and generated functions are owned by buildEntryMain.
     let env = newEntryEnv ()
     noAllocNames.Clear()
+    noPreemptNames.Clear()
     sysVInternalNames.Clear()
     noAllocSysVSpecs.Clear()
-    // [<NoAlloc>] functions stay out of line, so the check sees each body as its own function.
-    HighLangOptimize.keepOutOfLine <- fun id -> noAllocNames.Contains id.Name
+    // [<NoAlloc>] / [<NoPreempt>] functions stay out of line, so checks see each body as its own function.
+    HighLangOptimize.keepOutOfLine <- fun id -> noAllocNames.Contains id.Name || noPreemptNames.Contains id.Name
     HighLangOptimize.keepLive <- fun id -> sysVInternalNames.Contains id.Name
     noAllocActive <- false
+    noPreemptActive <- false
     noAllocLambdas.Clear()
     // USER-DEFINED EQUALITY: the type's own Equals / GetHashCode, called as corpus members. In the
     // Equals call the argument is known to be of the type itself (KNOWN ARGUMENT TYPES), which is
@@ -11392,10 +11416,14 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         env.KnownTypes.Clear()
         for (i, t) in spec.KnownParams do env.KnownTypes[flatParams[i]] <- t
         noAllocActive <- isNoAllocMember spec.Mfv || sysVByKey.ContainsKey(topKey spec.Mfv)
+        noPreemptActive <- isNoPreemptMember spec.Mfv
         if noAllocActive then noAllocNames.Add spec.Ident.Name |> ignore
+        if noPreemptActive then noPreemptNames.Add spec.Ident.Name |> ignore
         let body =
             try lowerWithCells spec.Body
-            finally noAllocActive <- false
+            finally
+                noAllocActive <- false
+                noPreemptActive <- false
         env.This <- None
         env.KnownTypes.Clear()
         loweredFns.Add(spec, (returning (shapeOfIn env spec.Body.Type) spec.Ident, HL.Params.plain paramIds, None, body))

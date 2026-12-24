@@ -403,6 +403,8 @@ module Context =
     let ProxyReceiver = 320
     let GcRootSpillBase = 392
     let GcRootSpillCount = 400
+    let PreemptPending = int RuntimeContextLayout.PreemptPending
+    let PreemptHandler = int RuntimeContextLayout.PreemptHandler
 
     /// Displacement from `heapBase` of RuntimeContext field at `offset`.
     let disp (offset: int) = offset - size

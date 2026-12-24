@@ -4320,6 +4320,14 @@ let private collectCoalescedHeapAllocGroup (expr: Expr) : CoalescedAllocGroup op
                 Tail = tail
             }
 
+/// Optional per-thread preemption-poll filter installed by `AotFrontDoor` when `--preempt-poll` is enabled.
+/// `Some skip` inserts safe-point preemption polls on all functions where `skip name` is false.
+let mutable private preemptPollSkip : (string -> bool) option = None
+let setPreemptPollSkip (skip: (string -> bool) option) : (string -> bool) option =
+    let prev = preemptPollSkip
+    preemptPollSkip <- skip
+    prev
+
 let private computeAllocSafepointRootsWithLabelLiveIns (labelLiveness: LabelLiveness) (freeOf: Expr -> LiveRegSet) (expr: Expr) : SafepointRootTable =
     let skippedNodes = System.Collections.Generic.HashSet<Expr>(ExprReferenceComparer())
     computeSafepointRoots
@@ -4337,6 +4345,8 @@ let private computeAllocSafepointRootsWithLabelLiveIns (labelLiveness: LabelLive
                     | LetPrim(v, LowBuiltin "AllocPtr", args, _) ->
                         Some (liveArrayWith labelLiveness.Registers bodyFree v args)
                     | LetPrim(v, LowBuiltin "AllocBytes", args, _) ->
+                        Some (liveArrayWith labelLiveness.Registers bodyFree v args)
+                    | LetPrim(v, LowBuiltin "__rbt_preempt_poll", args, _) ->
                         Some (liveArrayWith labelLiveness.Registers bodyFree v args)
                     | LetAllocPtr(v, _) -> Some (liveArrayWithout labelLiveness.Registers bodyFree v)
                     | _ -> None)
@@ -4362,6 +4372,7 @@ let private registeredBuiltinMaySafepoint (builtins: BuiltinRegistry) name =
 let private lowBuiltinIsInlineOnlyCodegen name args =
     match name, args with
     | "NewRecord", _
+    | "__rbt_preempt_poll", _
     | "load_exn_value", _
     | "get_exn_payload", _
     | "load_global_this", _
@@ -4671,7 +4682,7 @@ let private safepointOfNode (builtins: BuiltinRegistry) (functionMaySafepoints: 
     match node with
     | LetPrim(v, prim, args, _) ->
         match normalizeSemanticPrimop prim with
-        | LowBuiltin ("AllocPtr" | "AllocBytes" as name) -> Some (v, name)
+        | LowBuiltin ("AllocPtr" | "AllocBytes" | "__rbt_preempt_poll" as name) -> Some (v, name)
         | LowBuiltin name when isHeapRecordConstructorName name || lowBuiltinEmitsCallSafepoint builtins name args ->
             Some (v, "call " + name)
         | LowJsOp op -> Some (v, sprintf "jsop %A" op)
@@ -5004,7 +5015,7 @@ let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Progra
     let exprMaySafepoint (known: Map<string, bool>) expr =
         existsCodegenNode (function
             | LetPrim(_, LowBuiltin name, args, _) ->
-                name = "AllocPtr" || name = "AllocBytes"
+                name = "AllocPtr" || name = "AllocBytes" || name = "__rbt_preempt_poll"
                 || lowBuiltinEmitsCallSafepoint builtins name args
                 || isHeapRecordConstructorName name
                 || (match tryPackInlineBuiltin name with Some entry -> entry.Allocates | None -> false)
@@ -6982,6 +6993,45 @@ let rec private genPrimopWithCallerSaved
             ]
         else
             Instr(Mc.mov Reg.R0 allocPtrReg)
+
+    | LowBuiltin("__rbt_preempt_poll"), [] ->
+        let lblCheck = freshGuardLabel "preempt_c"
+        let lblTrig = freshGuardLabel "preempt_trig"
+        let lblCall = freshGuardLabel "preempt_call"
+        let lblOk = freshGuardLabel "preempt_ok"
+        let stackMap = consumeAllocSafepointStackMap ctx "preempt-poll"
+        let saves = [ Instr(Mc.push (Reg.R3 :: allocatableRegs)) ]
+        seqList [
+            loadContextField Reg.R1 Context.PreemptPending
+            LabelBlock [
+                (lblCheck, Br(Cond.CZero Reg.R1, lblOk, lblTrig))
+                (lblTrig, seqList [
+                    loadContextField Reg.R1 Context.PreemptHandler
+                    Br(Cond.CZero Reg.R1, lblOk, lblCall)
+                ])
+                (lblCall, seqList [
+                    (Context.syncAllocPtr ())
+                    yield! saves
+                    storeRootHomes stackMap
+                    pushGcBitmapRootFrame stackMap
+                    Instr(Mc.mov Reg.R3 Reg.SP)
+                    Instr(Mc.mov (Js.Asm.Abi.arg 0) framePtr)
+                    Instr(Mc.mov (Js.Asm.Abi.arg 1) Reg.R3)
+                    loadContextField Reg.R1 Context.PreemptHandler
+                    Instr(Mc.alignSp ())
+                    Instr(Mc.callReg Reg.R1)
+                    maybeSafepointMark stackMap
+                    Instr(Mc.mov Reg.SP Reg.R3)
+                    popGcBitmapRootFrame stackMap
+                    Instr(Mc.pop (Reg.R3 :: allocatableRegs))
+                    reloadRootHomes stackMap
+                    (Context.reloadAllocPtr ())
+                    Goto lblOk
+                ])
+                (lblOk, Nil)
+            ]
+            Instr(movImmBestU64 Reg.R0 0UL)
+        ]
 
     | LowBuiltin("AllocPtrSet"), [newValue] ->
         let gcPolicy = GcPolicy.current ()
@@ -10125,6 +10175,10 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
     let prog = LowIR.normalizeSemanticBuiltinProgram prog
     // Self tail calls become jumps (a join block with GotoArgs), before the passes that read joins.
     let prog = LowIR.selfTailCallsToLoops prog
+    let prog =
+        match preemptPollSkip with
+        | Some skip -> LowIR.insertPreemptPolls skip prog
+        | None -> prog
     // Before join arguments become assignments: the address classification wants
     // join parameters as parameters.
     let prog = rematerializeAddressesAcrossSafepoints builtins (inferFunctionMaySafepoints builtins prog) prog
@@ -11850,6 +11904,10 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     let prog = LowIR.normalizeSemanticBuiltinProgram prog
     // Self tail calls become jumps (a join block with GotoArgs), before the passes that read joins.
     let prog = LowIR.selfTailCallsToLoops prog
+    let prog =
+        match preemptPollSkip with
+        | Some skip -> LowIR.insertPreemptPolls skip prog
+        | None -> prog
     // Before join arguments become assignments: the address classification wants
     // join parameters as parameters.
     let prog = rematerializeAddressesAcrossSafepoints builtins (inferFunctionMaySafepoints builtins prog) prog

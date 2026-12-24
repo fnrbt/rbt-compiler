@@ -36,7 +36,7 @@ let verifyInstalled (prog: Program) : Result<unit, VerifyDiagnostic list> =
 let private intrinsicNoAllocBuiltins =
     HashSet<string>(
         [ "HeapBase"; "CtxPtr"; "CodeAddr"; "MemCopy"; "HeapExhausted"
-          "heap_abs_from_ref"; "heap_ref_from_abs_ptr"; "AllocPtrSet" ],
+          "heap_abs_from_ref"; "heap_ref_from_abs_ptr"; "AllocPtrSet"; "__rbt_preempt_poll" ],
         System.StringComparer.Ordinal)
 
 let private isDirectNoAllocBuiltin (builtins: BuiltinRegistry) (allowIndirectCalls: bool) (name: string) : string option =

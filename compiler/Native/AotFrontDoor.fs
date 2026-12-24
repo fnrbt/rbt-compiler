@@ -96,7 +96,10 @@ type Options =
       /// `[<PerProc>]`/`[<Immutable>]` fails the compile; "report" (default until the OS marks its
       /// roots, RC.md 9.3 S2): roots and violations are only
       /// returned (`Lowered.Roots`); "off".
-      HeapEntryCheck: string }
+      HeapEntryCheck: string
+      /// Emit safe-point preemption polls at loop back-edges and non-leaf entries
+      /// (checking RuntimeContext.PreemptPending and calling PreemptHandler).
+      PreemptPoll: bool }
 
 let defaultOptions sources entry =
     { Sources = sources
@@ -107,7 +110,8 @@ let defaultOptions sources entry =
       HeapExhaustedSymbol = "rt_oom"
       LiteralAreaOffset = 8L
       HeapEntryFunctions = []
-      HeapEntryCheck = "report" }
+      HeapEntryCheck = "report"
+      PreemptPoll = false }
 
 /// A lowered program: LowIR, the function table (function name per index) and the heap-literal blob.
 type Lowered =
@@ -399,8 +403,15 @@ let private verifySysVClosure (m: AotModule) : unit =
 let compileLowered (opts: Options) (lowered: Lowered) : AotModule =
     let low, table = lowered.Program, lowered.Table
     let exported = Set.ofArray table |> Set.remove "" |> Set.add EntrySymbol
-    let aotOpts = { aotOptions opts with ExportedSymbols = exported; NoAllocSysVExports = resolveSysVSpecs low }
-    let m = LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty low false aotOpts
+    let resolvedSysV = resolveSysVSpecs low
+    let aotOpts = { aotOptions opts with ExportedSymbols = exported; NoAllocSysVExports = resolvedSysV }
+    let sysVLabels = resolvedSysV |> List.map (fun s -> s.InternalLabel) |> Set.ofList
+    let skipPreempt (name: string) =
+        TL.isNoAllocLabel name || TL.isNoPreemptLabel name || sysVLabels.Contains name
+    let prevSkip = LowCodeGen.setPreemptPollSkip (if opts.PreemptPoll then Some skipPreempt else None)
+    let m =
+        try LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty low false aotOpts
+        finally LowCodeGen.setPreemptPollSkip prevSkip |> ignore
     verifySysVClosure m
     appendSlotSets (appendStatics (appendHeapLiterals (appendFunctionTable m table) lowered.Literals) lowered.Statics) lowered.Roots
 

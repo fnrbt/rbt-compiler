@@ -36,6 +36,7 @@ let main argv =
     let defines = ResizeArray<string>()
     let mutable bad = false
     let mutable kernel = false
+    let mutable preemptPoll = false
     let mutable run = false
     let mutable buffer = 0
     let mutable dump = 0
@@ -53,6 +54,7 @@ let main argv =
             | _ -> bad <- true
         | "--define" | "-d" -> defines.Add(next ())
         | "--kernel" -> kernel <- true
+        | "--preempt-poll" -> preemptPoll <- true
         | "--run" -> run <- true
         | "--buffer" ->
             match Int32.TryParse(next ()) with
@@ -79,7 +81,7 @@ let main argv =
         let mem = if buffer > 0 then Runtime.InteropServices.NativeMemory.AllocZeroed(unativeint buffer) else NativeInterop.NativePtr.nullPtr<byte> |> NativeInterop.NativePtr.toVoidPtr
         try
             try
-                let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines }
+                let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines; PreemptPoll = preemptPoll }
                 let p = int64 (NativeInterop.NativePtr.toNativeInt (NativeInterop.NativePtr.ofVoidPtr<byte> mem))
                 let r = AotFrontDoor.runNative opts (if buffer > 0 then [ p ] else [])
                 printfn "result %d" r
@@ -95,7 +97,7 @@ let main argv =
     | Some outPath ->
         try
             let sw = Diagnostics.Stopwatch.StartNew()
-            let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines }
+            let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines; PreemptPoll = preemptPoll }
             let m = AotFrontDoor.compile opts
             File.WriteAllBytes(outPath, Js.Asm.AotObject.writeModule m)
             printfn "rbtc: %s: text=%d rodata=%d data=%d symbols=%d relocs=%d datarelocs=%d (%d ms)"
