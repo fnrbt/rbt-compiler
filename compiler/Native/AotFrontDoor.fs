@@ -50,6 +50,52 @@ let HeapLiteralsSymbol = "__rbt_heap_literals"
 [<Literal>]
 let HeapLiteralsSizeSymbol = "__rbt_heap_literals_size"
 
+/// `.rodata` 8-byte slot patched by the dynamic loader to `int64 baseSlot <<< 3`.
+[<Literal>]
+let DynFuncBaseSymbol = "__rbt_dyn_func_base"
+
+/// `.rodata` 8-byte slot patched by the dynamic loader to `PermanentAreaOffset + int64 litSlabOffset`.
+[<Literal>]
+let DynLitBaseSymbol = "__rbt_dyn_lit_base"
+
+/// String literals pooled relative to offset 0 (for dynamic `.rbo` loading).
+type RelativeLiteralPool(encode: string -> byte[]) =
+    let index = System.Collections.Generic.Dictionary<string, int64>()
+    let blob = ResizeArray<byte>()
+    member _.Intern(s: string) : int64 =
+        match index.TryGetValue s with
+        | true, v -> v
+        | _ ->
+            let pos = blob.Count
+            blob.AddRange(encode s)
+            while blob.Count % 8 <> 0 do blob.Add 0uy
+            let v = int64 pos
+            index[s] <- v
+            v
+    member _.Count = index.Count
+    member _.Bytes = blob.ToArray()
+
+/// Rewrite every `HL.Lit(HL.LString s)` in a HighLang expression into a dynamic load from
+/// `*(int64*)(SymbolAddress "__rbt_dyn_lit_base") + relOff`.
+let rewriteDynamicStringLiterals (pool: RelativeLiteralPool) (root: HL.Expr) : HL.Expr =
+    let mutable nextId = 0
+    let freshId prefix kind =
+        nextId <- nextId + 1
+        Ident.genStated (sprintf "%s_%d" prefix nextId) kind
+    let rec go (expr: HL.Expr) : HL.Expr =
+        match expr with
+        | HL.Lit(HL.LString s) ->
+            let relOff = pool.Intern s
+            let ptrId = freshId "__dlit_p" ValueKind.RawAddr
+            let baseId = freshId "__dlit_b" ValueKind.Int
+            let resId = freshId "__dlit_r" ValueKind.Ref
+            HL.Let([ ptrId ], HL.Intrinsic(SymbolAddress DynLitBaseSymbol, []),
+                HL.Let([ baseId ], HL.Load(W64, LoadKind.stated ValueKind.Int, HL.Var ptrId),
+                    HL.Let([ resId ], HL.Op(IAdd W64, [ HL.Var baseId; HL.Lit(HL.LInt relOff) ]),
+                        HL.Var resId)))
+        | _ -> HL.mapImmediate go expr
+    go root
+
 /// Encodes a string literal as the heap object the runtime's string operations read (8-byte multiple,
 /// no references inside): the heap string layout (`TypedPtr.StringObject.encode`). None makes a string
 /// literal a compile error.
@@ -99,7 +145,12 @@ type Options =
       HeapEntryCheck: string
       /// Emit safe-point preemption polls at loop back-edges and non-leaf entries
       /// (checking RuntimeContext.PreemptPending and calling PreemptHandler).
-      PreemptPoll: bool }
+      PreemptPoll: bool
+      /// Emit a relocatable dynamic `.rbo` loadable into an already-running heap
+      /// (relocatable function-table base, relocatable literal slab base, no statics).
+      DynamicRbo: bool
+      /// Extra top-level function names to export (exact match or `$<digits>` suffix).
+      ExtraExports: string list }
 
 let defaultOptions sources entry =
     { Sources = sources
@@ -111,7 +162,9 @@ let defaultOptions sources entry =
       LiteralAreaOffset = 8L
       HeapEntryFunctions = []
       HeapEntryCheck = "report"
-      PreemptPoll = false }
+      PreemptPoll = false
+      DynamicRbo = false
+      ExtraExports = [] }
 
 /// A lowered program: LowIR, the function table (function name per index) and the heap-literal blob.
 type Lowered =
@@ -279,13 +332,13 @@ let lowerSources (opts: Options) : Lowered =
     let savedDefines = Rbt.Compiler.FSharpFrontend.TypedFrontend.defines
     let savedStatics, savedStaticsSymbol = TL.staticScalarGlobals, TL.staticsSymbol
     Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- CompilerDefine :: opts.Defines
-    TL.staticScalarGlobals <- true
+    TL.staticScalarGlobals <- not opts.DynamicRbo
     TL.staticsSymbol <- StaticsSymbol
     let savedEntryFns, savedEntryCheck = TL.heapEntryFunctions, TL.heapEntryCheck
     TL.heapEntryFunctions <- Set.ofList opts.HeapEntryFunctions
     TL.heapEntryCheck <- opts.HeapEntryCheck
     let savedPublish = TL.publishModuleRecord
-    TL.publishModuleRecord <- true
+    TL.publishModuleRecord <- not opts.DynamicRbo
     let main =
         try TL.buildEntryMain opts.Entry (opts.EntryArgs |> List.map (fun n -> HL.Lit(HL.LInt n)))
         finally
@@ -297,22 +350,53 @@ let lowerSources (opts: Options) : Lowered =
             TL.publishModuleRecord <- savedPublish
     let statics = TL.lastStaticsLayout ()
     let roots = TL.lastHeapEntryRoots ()
-    let pool =
-        lazy
-            (match stringLiteralEncoder with
-             | Some encode -> LiteralPool(opts.LiteralAreaOffset, encode)
-             | None -> failwith "AOT front door: a string literal needs the F# runtime's string encoder (AotFrontDoor.stringLiteralEncoder is not set)")
-    let low, table =
-        lowerWithLiteralPool pool (fun () ->
-            lowerWithSymbolicTable (fun () ->
-                let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
-                let cps = Pipeline.compile m
-                LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false))
+    let low, table, litBytes =
+        if opts.DynamicRbo then
+            let encode =
+                match stringLiteralEncoder with
+                | Some e -> e
+                | None -> failwith "AOT front door: a string literal needs the F# runtime's string encoder (AotFrontDoor.stringLiteralEncoder is not set)"
+            let relPool = RelativeLiteralPool(encode)
+            let rewritten = rewriteDynamicStringLiterals relPool main
+            let savedDyn = LowerToLowIR.dynamicFuncBaseSymbol
+            let savedLowStr = LowerToLowIR.allocPermanentString
+            let savedCpsStr = CpsEmit.allocPermanentString
+            let savedNum = CpsEmit.allocPermanentNumber
+            LowerToLowIR.dynamicFuncBaseSymbol <- Some DynFuncBaseSymbol
+            // Avoid baking permanent offsets from closure FuncJsNames (leave undefined = 3L).
+            LowerToLowIR.allocPermanentString <- fun _ -> 3L
+            CpsEmit.allocPermanentString <- fun s -> failwithf "DynamicRbo: unexpected late string literal '%s'" s
+            CpsEmit.allocPermanentNumber <- fun f -> failwithf "DynamicRbo: float literal %g unsupported" f
+            let l, t =
+                try
+                    lowerWithSymbolicTable (fun () ->
+                        let m : HL.Module = HighLangOptimize.optimizeModule { Main = rewritten }
+                        let cps = Pipeline.compile m
+                        LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false)
+                finally
+                    LowerToLowIR.dynamicFuncBaseSymbol <- savedDyn
+                    LowerToLowIR.allocPermanentString <- savedLowStr
+                    CpsEmit.allocPermanentString <- savedCpsStr
+                    CpsEmit.allocPermanentNumber <- savedNum
+            l, t, relPool.Bytes
+        else
+            let pool =
+                lazy
+                    (match stringLiteralEncoder with
+                     | Some encode -> LiteralPool(opts.LiteralAreaOffset, encode)
+                     | None -> failwith "AOT front door: a string literal needs the F# runtime's string encoder (AotFrontDoor.stringLiteralEncoder is not set)")
+            let l, t =
+                lowerWithLiteralPool pool (fun () ->
+                    lowerWithSymbolicTable (fun () ->
+                        let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
+                        let cps = Pipeline.compile m
+                        LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false))
+            l, t, (if pool.IsValueCreated then pool.Value.Bytes else [||])
     verifyNoAlloc low
     verifyNoAllocSysV low
     { Program = low
       Table = table
-      Literals = if pool.IsValueCreated then pool.Value.Bytes else [||]
+      Literals = litBytes
       Statics = statics
       Roots = roots }
 
@@ -398,11 +482,46 @@ let private verifySysVClosure (m: AotModule) : unit =
                             queue.Enqueue target.Name
                 | _ -> ()
 
+/// Append 8-byte zero-initialized `.rodata` patch slots (e.g., `DynFuncBaseSymbol`, `DynLitBaseSymbol`).
+let appendRodataU64Slots (m: AotModule) (names: string list) : AotModule =
+    if names.IsEmpty then m
+    else
+        let align8 n = (n + 7) &&& ~~~7
+        let baseOff = align8 m.Rodata.Length
+        let rodata = Array.zeroCreate<byte> (baseOff + names.Length * 8)
+        Array.blit m.Rodata 0 rodata 0 m.Rodata.Length
+        let syms =
+            names
+            |> List.mapi (fun i name ->
+                { Name = name; Section = ".rodata"; Offset = baseOff + i * 8; Size = 8; IsExported = true; IsNoAllocSysV = false; IsNoAllocSysVHelper = false; Align = 8 })
+            |> Array.ofList
+        { m with Rodata = rodata; Symbols = Array.append m.Symbols syms }
+
+let private resolveExtraExports (low: LowIR.Program) (requested: string list) : string list =
+    if requested.IsEmpty then []
+    else
+        let names = low.Functions |> List.map (fun f -> f.Name)
+        requested
+        |> List.choose (fun req ->
+            if List.contains req names then Some req
+            else
+                names
+                |> List.tryFind (fun label ->
+                    let i = label.LastIndexOf '$'
+                    let bare = if i > 0 then label.Substring(0, i) else label
+                    let okSuffix = i < 0 || (label.Substring(i + 1) |> Seq.forall System.Char.IsDigit)
+                    okSuffix && (bare = req || bare.EndsWith("." + req) || bare.EndsWith("_" + req))))
+
 /// Compile a lowered program (from `lowerSources`) to an AotModule with the function table in `.data`
 /// and the heap literals in `.rodata`.
 let compileLowered (opts: Options) (lowered: Lowered) : AotModule =
     let low, table = lowered.Program, lowered.Table
-    let exported = Set.ofArray table |> Set.remove "" |> Set.add EntrySymbol
+    let extra = resolveExtraExports low opts.ExtraExports
+    let exported =
+        Set.ofArray table
+        |> Set.remove ""
+        |> Set.add EntrySymbol
+        |> Set.union (Set.ofList extra)
     let resolvedSysV = resolveSysVSpecs low
     let aotOpts = { aotOptions opts with ExportedSymbols = exported; NoAllocSysVExports = resolvedSysV }
     let sysVLabels = resolvedSysV |> List.map (fun s -> s.InternalLabel) |> Set.ofList
@@ -413,7 +532,10 @@ let compileLowered (opts: Options) (lowered: Lowered) : AotModule =
         try LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty low false aotOpts
         finally LowCodeGen.setPreemptPollSkip prevSkip |> ignore
     verifySysVClosure m
-    appendSlotSets (appendStatics (appendHeapLiterals (appendFunctionTable m table) lowered.Literals) lowered.Statics) lowered.Roots
+    let m = appendSlotSets (appendStatics (appendHeapLiterals (appendFunctionTable m table) lowered.Literals) lowered.Statics) lowered.Roots
+    if opts.DynamicRbo then
+        appendRodataU64Slots m [ DynFuncBaseSymbol; DynLitBaseSymbol ]
+    else m
 
 /// Sources -> AotModule.
 let compile (opts: Options) : AotModule =

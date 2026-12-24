@@ -655,6 +655,14 @@ let builtinRootArgMask (name: string) (argCount: int) =
         | "runtime_host_locale_lower" -> Some(all())
         | "debug_arr_raw_len" ->
             Some(only [0])
+        // Language-neutral BigIntCore builtins
+        | "bi_from_i64" | "bi_from_float" -> Some(none())
+        | "bi_from_smi" | "bi_to_smi_or_self" | "bi_from_string_raw" | "bi_negate"
+        | "bi_not" | "bi_shift" | "bi_truncate" | "bi_compare_float"
+        | "bi_float_bits" | "bi_string_raw" | "bi_string" -> Some(only [0])
+        | "bi_shift_by" | "bi_bitop" | "bi_addsub" | "bi_compare"
+        | "bi_mul" | "bi_divrem_raw" | "bi_pow_raw" | "bi_divrem"
+        | "bi_pow" | "bi_binary" -> Some(only [0; 1])
         | _ ->
             None
 
@@ -684,6 +692,12 @@ let resultRootKind (name: string) =
     | "dom_weak_get" -> ResultIsRoot
     // The checked allocators of the storage primitives: the new block.
     | "heap_slots_alloc" | "heap_bytes_alloc" -> ResultIsRoot
+    // Language-neutral arbitrary-precision integer service (BigIntCore).
+    | "bi_from_i64" | "bi_from_float" | "bi_from_smi" | "bi_to_smi_or_self"
+    | "bi_from_string_raw" | "bi_negate" | "bi_not" | "bi_shift" | "bi_shift_by"
+    | "bi_truncate" | "bi_bitop" | "bi_addsub" | "bi_mul" | "bi_divrem_raw"
+    | "bi_pow_raw" | "bi_string_raw" | "bi_string" | "bi_divrem" | "bi_pow"
+    | "bi_binary" -> ResultIsRoot
     // A JS tagged result may be either an immediate or a moving heap reference.
     | "hidden_slot_get" | "hidden_slot_get_ic" | "arr_get_proto" | "shared_record_alloc"
     | "obj_create" | "obj_create_default" | "obj_get_prototype"
@@ -733,7 +747,10 @@ let resultRootKind (name: string) =
     | "method_arr_push"
     | "debug_arr_raw_len"
     | "number_to_int_raw"
-    | "js_array_length_value" -> ResultIsNonRoot
+    | "js_array_length_value"
+    | "bi_compare"
+    | "bi_compare_float"
+    | "bi_float_bits" -> ResultIsNonRoot
 
     | _ -> ResultRootUnknown
 
@@ -807,7 +824,12 @@ let semanticDomain (name: string) =
     | "runtime_scratch_root0"
     | "runtime_scratch_root1"
     | "runtime_scratch_root2"
-    | "runtime_scratch_root3" -> RuntimeSemantics
+    | "runtime_scratch_root3"
+    | "bi_from_i64" | "bi_from_float" | "bi_from_smi" | "bi_to_smi_or_self"
+    | "bi_from_string_raw" | "bi_negate" | "bi_not" | "bi_shift" | "bi_shift_by"
+    | "bi_truncate" | "bi_bitop" | "bi_addsub" | "bi_compare" | "bi_compare_float"
+    | "bi_mul" | "bi_divrem_raw" | "bi_pow_raw" | "bi_float_bits" | "bi_string_raw"
+    | "bi_string" | "bi_divrem" | "bi_pow" | "bi_binary" -> RuntimeSemantics
 
     | _ when isJavaScriptFamilyBuiltinName name -> JavaScriptSemantics
     | "load_global_this"

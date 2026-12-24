@@ -448,6 +448,21 @@ let wasmSemanticValidationOptions = {
     WarnOnRuntimeCall = true
 }
 
+let dinahSemanticValidationOptions = {
+    AllowedDomains =
+        Set.ofList [
+            SourceNeutralSemantics
+            DinahSemantics
+            SharedAbiSemantics
+            RuntimeSemantics
+            MachineSemantics
+    ]
+    WarnOnUnknownBuiltin = true
+    WarnOnBuiltinDomainMismatch = true
+    WarnOnTaggedBoolIf = true
+    WarnOnRuntimeCall = false
+}
+
 let coreBoundarySemanticValidationOptions = {
     AllowedDomains =
         Set.ofList [
@@ -455,6 +470,7 @@ let coreBoundarySemanticValidationOptions = {
             FSharpSemantics
             JavaScriptSemantics
             WasmSemantics
+            DinahSemantics
             SharedAbiSemantics
             RuntimeSemantics
             MachineSemantics
@@ -709,6 +725,9 @@ let requireJavaScriptSemantics context expr =
 
 let requireWasmSemantics context expr =
     requireSemantics wasmSemanticValidationOptions context expr
+
+let requireDinahSemantics context expr =
+    requireSemantics dinahSemanticValidationOptions context expr
 
 let requireCoreBoundarySemantics context expr =
     requireSemantics coreBoundarySemanticValidationOptions context expr
