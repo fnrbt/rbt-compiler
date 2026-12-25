@@ -438,6 +438,16 @@ type AllocCtx = {
     IsMainEntry: bool
     /// Track which caller-saved registers have been allocated (avoids O(n) scan of VRegLoc)
     AllocatedCallerSaved: System.Collections.Generic.HashSet<Reg>
+    /// Callee-saved allocatable registers actually assigned in this function (non-main only).
+    UsedCalleeSaved: System.Collections.Generic.HashSet<Reg>
+    /// VRegs live across at least one call / IC / potentially-calling primop.
+    VRegsLiveAcrossCalls: System.Collections.Generic.HashSet<VReg>
+    /// VRegs defined inside a try body and live in its catch handler (must stay on Stack).
+    ForceStackVRegs: System.Collections.Generic.HashSet<VReg>
+    /// FP-relative stack save slots allocated for UsedCalleeSaved after body compilation.
+    CalleeSaveSlots: System.Collections.Generic.Dictionary<Reg, int>
+    /// Shared epilogue block (JIT direct-CFG path, non-main functions).
+    mutable EpilogueBlock: int option
     /// The function reads the caller-pushed JS argument area at run time
     /// (`LetArgsBase`: variadic runtime functions). Its declared parameters are
     /// copied into rooted vregs by the prologue like everyone's, but the rest of the
@@ -477,11 +487,14 @@ let private isBoxValueAccess width offset =
 ///   R14 - heap base + context base (callee-saved, pinned)
 ///   RBP - frame pointer
 ///   RSP - stack pointer
-/// Allocatable (all caller-saved):
+/// Allocatable (caller-saved):
 ///   R8, R9, R10, R11 - original set
 ///   RSI, RDI - caller-saved in the engine's fixed internal calling contract
 ///   R13 - freed from context pointer duty (caller-saved in internal functions)
-let allocatableRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.R6; Reg.R7; Reg.R13]
+let callerSavedAllocatableRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.R6; Reg.R7; Reg.R13]
+/// Allocatable (callee-saved inside internal functions; saved/restored in prologue/epilogue when used).
+let calleeSavedAllocatableRegs = [Reg.R15]
+let allocatableRegs = callerSavedAllocatableRegs @ calleeSavedAllocatableRegs
 
 // IMPORTANT: keep one internal JIT calling convention across platforms.
 // Do not introduce OS-specific ABI code generation paths.
@@ -1157,9 +1170,22 @@ let allocate (ctx: AllocCtx) (vr: VReg) : Location =
     match ctx.VRegLoc.TryGetValue(vr) with
     | true, loc -> loc  // Reuse existing location
     | false, _ ->
-        // Allocate new location
-        match ctx.FreeRegs with
-        | reg :: rest ->
+        // Allocate new location: prefer callee-saved for vregs live across calls,
+        // and caller-saved otherwise (falling back to callee-saved to avoid spilling).
+        let picked =
+            if ctx.ForceStackVRegs.Contains vr || List.isEmpty ctx.FreeRegs then None
+            else
+                let wantCallee = ctx.VRegsLiveAcrossCalls.Contains vr
+                let preferred =
+                    if wantCallee then
+                        ctx.FreeRegs |> List.tryFind (fun r -> List.contains r calleeSavedAllocatableRegs)
+                    else
+                        ctx.FreeRegs |> List.tryFind (fun r -> List.contains r callerSavedAllocatableRegs)
+                match preferred with
+                | Some r -> Some(r, ctx.FreeRegs |> List.filter ((<>) r))
+                | None -> Some(ctx.FreeRegs.Head, ctx.FreeRegs.Tail)
+        match picked with
+        | Some(reg, rest) ->
             ctx.FreeRegs <- rest
             let loc = InReg reg
             ctx.VRegLoc.[vr] <- loc
@@ -1167,8 +1193,10 @@ let allocate (ctx: AllocCtx) (vr: VReg) : Location =
             match ctx.SpillColors with Some plan -> plan.RegisterBindings.Add vr |> ignore | None -> ()
             if callerSavedRegSet.Contains(reg) then
                 ctx.AllocatedCallerSaved.Add(reg) |> ignore
+            elif not ctx.IsMainEntry && List.contains reg calleeSavedAllocatableRegs then
+                ctx.UsedCalleeSaved.Add(reg) |> ignore
             loc
-        | [] ->
+        | None ->
             let offset =
                 match ctx.SpillColors with
                 | Some plan when plan.Colors.ContainsKey vr ->
@@ -1554,7 +1582,120 @@ let private reloadRootHomes (map: GcStackMap) =
     |> Array.toList
     |> seqList
 
+let private gcRootLeafCache (make: unit -> byte[]) =
+    let cache = System.Collections.Concurrent.ConcurrentDictionary<Js.Asm.Target.Arch, Lazy<byte[]>>()
+    fun () ->
+        cache.GetOrAdd(
+            Js.Asm.Target.current,
+            fun _ -> lazy (make ())).Value
+
+let private gcBitmap1FrameBytes () = Js.Asm.Abi.pushSize (gcBitmapFrameHeaderWords + 1)
+
+/// Shared leaf: push an ArgsArea GC root frame (clobbers R0 on x64, R2 on all targets).
+let private pushGcArgsAreaLeaf =
+    gcRootLeafCache (fun () ->
+        asmBytes (fun a ->
+            if Js.Asm.Target.isX64 () then
+                a.Emit(Mc.pop [Reg.R0])
+            a.Emit(Mc.adjustSp (-gcArgsAreaFrameBytes))
+            a.Emit(Frame.loadArgCountBytes Reg.R2)
+            a.Emit(Mc.st64 Reg.SP 24 Reg.R2)
+            a.Emit(Mc.st64 Reg.SP 16 framePtr)
+            a.Emit(Mc.st64Imm Reg.SP 8 -2L)
+            a.Emit(loadContextFieldBytes Reg.R2 Context.GcRootSpillBase)
+            a.Emit(Mc.st64 Reg.SP 0 Reg.R2)
+            a.Emit(Mc.mov Reg.R2 Reg.SP)
+            a.Emit(storeContextFieldBytes Context.GcRootSpillBase Reg.R2)
+            if Js.Asm.Target.isX64 () then
+                a.Emit(Mc.jumpReg Reg.R0)))
+
+/// Shared leaf: pop an ArgsArea GC root frame (clobbers R2 only).
+let private popGcArgsAreaLeaf =
+    gcRootLeafCache (fun () ->
+        asmBytes (fun a ->
+            if Js.Asm.Target.isX64 () then
+                a.Emit(Mc.ld64 Reg.R2 Reg.SP 8)
+                a.Emit(storeContextFieldBytes Context.GcRootSpillBase Reg.R2)
+                a.Emit(Mc.pop [Reg.R2])
+                a.Emit(Mc.adjustSp gcArgsAreaFrameBytes)
+                a.Emit(Mc.jumpReg Reg.R2)
+            else
+                a.Emit(Mc.ld64 Reg.R2 Reg.SP 0)
+                a.Emit(storeContextFieldBytes Context.GcRootSpillBase Reg.R2)
+                a.Emit(Mc.adjustSp gcArgsAreaFrameBytes)))
+
+/// Shared leaf: push a 1-word bitmap GC root frame (compact push-built header).
+/// Inputs: R1 = bitmapWord0, R2 = (slotCount <<< 16) ||| ((-baseOffset) >>> 3).
+/// Clobbers R0 (x64 retPC), R1, R2.
+let private pushGcBitmap1Leaf =
+    gcRootLeafCache (fun () ->
+        let frameBytes = gcBitmap1FrameBytes ()
+        asmBytes (fun a ->
+            if Js.Asm.Target.isX64 () then
+                a.Emit(Mc.pop [Reg.R0])
+                a.Emit(pushWords [ Rg Reg.R1; Imm 1L ])
+                a.Emit(Mc.mov Reg.R1 Reg.R2)
+                a.Emit(Mc.shrImm Reg.R1 16)
+                a.Emit(pushWords [ Rg Reg.R1 ])
+                a.Emit(Mc.andImm Reg.R2 0xFFFF)
+                a.Emit(Mc.shlImm Reg.R2 3)
+                a.Emit(Mc.zero Reg.R1)
+                a.Emit(Mc.sub Reg.R1 Reg.R2)
+                a.Emit(loadContextFieldBytes Reg.R2 Context.GcRootSpillBase)
+                a.Emit(pushWords [ Rg Reg.R1; Rg framePtr; Imm -1L; Rg Reg.R2 ])
+                a.Emit(Mc.mov Reg.R2 Reg.SP)
+                a.Emit(storeContextFieldBytes Context.GcRootSpillBase Reg.R2)
+                a.Emit(Mc.jumpReg Reg.R0)
+            else
+                a.Emit(Mc.adjustSp (-frameBytes))
+                a.Emit(Mc.st64 Reg.SP 48 Reg.R1)
+                a.Emit(Mc.st64Imm Reg.SP 40 1L)
+                a.Emit(Mc.mov Reg.R1 Reg.R2)
+                a.Emit(Mc.shrImm Reg.R1 16)
+                a.Emit(Mc.st64 Reg.SP 32 Reg.R1)
+                a.Emit(Mc.andImm Reg.R2 0xFFFF)
+                a.Emit(Mc.shlImm Reg.R2 3)
+                a.Emit(Mc.zero Reg.R1)
+                a.Emit(Mc.sub Reg.R1 Reg.R2)
+                a.Emit(Mc.st64 Reg.SP 24 Reg.R1)
+                a.Emit(Mc.st64 Reg.SP 16 framePtr)
+                a.Emit(Mc.st64Imm Reg.SP 8 -1L)
+                a.Emit(loadContextFieldBytes Reg.R2 Context.GcRootSpillBase)
+                a.Emit(Mc.st64 Reg.SP 0 Reg.R2)
+                a.Emit(Mc.mov Reg.R2 Reg.SP)
+                a.Emit(storeContextFieldBytes Context.GcRootSpillBase Reg.R2)))
+
+/// Shared leaf: pop a 1-word bitmap GC root frame (clobbers R2 only).
+let private popGcBitmap1Leaf =
+    gcRootLeafCache (fun () ->
+        let frameBytes = gcBitmap1FrameBytes ()
+        asmBytes (fun a ->
+            if Js.Asm.Target.isX64 () then
+                a.Emit(Mc.ld64 Reg.R2 Reg.SP 8)
+                a.Emit(storeContextFieldBytes Context.GcRootSpillBase Reg.R2)
+                a.Emit(Mc.pop [Reg.R2])
+                a.Emit(Mc.adjustSp frameBytes)
+                a.Emit(Mc.jumpReg Reg.R2)
+            else
+                a.Emit(Mc.ld64 Reg.R2 Reg.SP 0)
+                a.Emit(storeContextFieldBytes Context.GcRootSpillBase Reg.R2)
+                a.Emit(Mc.adjustSp frameBytes)))
+
+let private canUseGcBitmap1Leaf (map: GcStackMap) =
+    map.BitmapWords.Length = 1
+    && map.SlotCount >= 0
+    && map.SlotCount <= 64
+    && map.BaseOffset <= 0
+    && (-map.BaseOffset) % 8 = 0
+    && ((-map.BaseOffset) >>> 3) <= 0xFFFF
+
 let private pushGcArgsAreaRootFrame () : S =
+    CallLeaf(pushGcArgsAreaLeaf ())
+
+let private popGcArgsAreaRootFrame () : S =
+    CallLeaf(popGcArgsAreaLeaf ())
+
+let private pushGcArgsAreaRootFrameInline () : S =
     seqList [
         Instr(Mc.adjustSp -gcArgsAreaFrameBytes)
         Frame.loadArgCount Reg.R2
@@ -1567,23 +1708,15 @@ let private pushGcArgsAreaRootFrame () : S =
         storeContextField Context.GcRootSpillBase Reg.R2
     ]
 
-let private popGcArgsAreaRootFrame () : S =
-    seqList [
-        Instr(Mc.ld64 Reg.R2 Reg.SP 0)
-        storeContextField Context.GcRootSpillBase Reg.R2
-        Instr(Mc.adjustSp gcArgsAreaFrameBytes)
-    ]
-
-let private pushGcBitmapRootFrame (map: GcStackMap) =
+/// Inline variant that clobbers R2 only (preserves R0 and R1 for JS operator slow paths).
+let private pushGcBitmapRootFrameInline (map: GcStackMap) =
     if (GcPolicy.current ()).SafepointMode = StaticStackMapTable then
         Nil
     else
         let frameBytes = gcBitmapOnlyFrameBytes map
         seqList [
-            // The argument-area frame goes first (deeper), the bitmap frame links to it.
-            if map.ArgsArea then yield (pushGcArgsAreaRootFrame ())
+            if map.ArgsArea then yield (pushGcArgsAreaRootFrameInline ())
             if frameBytes <> 0 then
-                // One batch of words, last listed at [SP] (see the layout above).
                 yield loadContextField Reg.R2 Context.GcRootSpillBase
                 yield Instr(pushWords [
                     for i = map.BitmapWords.Length - 1 downto 0 do
@@ -1596,8 +1729,36 @@ let private pushGcBitmapRootFrame (map: GcStackMap) =
                     yield Rg Reg.R2 ])
                 yield Instr(Mc.mov Reg.R2 Reg.SP)
                 yield storeContextField Context.GcRootSpillBase Reg.R2
-                // Bitmap frames carry their root count in the frame header sentinel.
-                // Keep GcRootSpillCount as legacy/baseline compatibility state.
+        ]
+
+let private pushGcBitmapRootFrame (map: GcStackMap) =
+    if (GcPolicy.current ()).SafepointMode = StaticStackMapTable then
+        Nil
+    else
+        let frameBytes = gcBitmapOnlyFrameBytes map
+        seqList [
+            // The argument-area frame goes first (deeper), the bitmap frame links to it.
+            if map.ArgsArea then yield (pushGcArgsAreaRootFrame ())
+            if frameBytes <> 0 then
+                if canUseGcBitmap1Leaf map then
+                    let packed = (int64 map.SlotCount <<< 16) ||| (int64 ((-map.BaseOffset) >>> 3))
+                    yield Instr(movImmBest Reg.R1 (int64 map.BitmapWords.[0]))
+                    yield Instr(movImmBest Reg.R2 packed)
+                    yield CallLeaf(pushGcBitmap1Leaf ())
+                else
+                    // One batch of words, last listed at [SP] (see the layout above).
+                    yield loadContextField Reg.R2 Context.GcRootSpillBase
+                    yield Instr(pushWords [
+                        for i = map.BitmapWords.Length - 1 downto 0 do
+                            yield Imm(int64 map.BitmapWords.[i])
+                        yield Imm(int64 map.BitmapWords.Length)
+                        yield Imm(int64 map.SlotCount)
+                        yield Imm(int64 map.BaseOffset)
+                        yield Rg framePtr
+                        yield Imm -1L
+                        yield Rg Reg.R2 ])
+                    yield Instr(Mc.mov Reg.R2 Reg.SP)
+                    yield storeContextField Context.GcRootSpillBase Reg.R2
         ]
 
 let private popGcBitmapRootFrame (map: GcStackMap) =
@@ -1607,13 +1768,13 @@ let private popGcBitmapRootFrame (map: GcStackMap) =
         let frameBytes = gcBitmapOnlyFrameBytes map
         seqList [
             if frameBytes <> 0 then
-                yield Instr(Mc.ld64 Reg.R2 Reg.SP 0)
-                yield storeContextField Context.GcRootSpillBase Reg.R2
-                yield Instr(Mc.adjustSp frameBytes)
+                if canUseGcBitmap1Leaf map then
+                    yield CallLeaf(popGcBitmap1Leaf ())
+                else
+                    yield Instr(Mc.ld64 Reg.R2 Reg.SP 0)
+                    yield storeContextField Context.GcRootSpillBase Reg.R2
+                    yield Instr(Mc.adjustSp frameBytes)
             if map.ArgsArea then yield (popGcArgsAreaRootFrame ())
-            if frameBytes <> 0 || map.ArgsArea then
-                yield Instr(Mc.zero Reg.R2)
-                yield storeContextField Context.GcRootSpillCount Reg.R2
         ]
 
 let private emptyGcStackMap (ctx: AllocCtx) : GcStackMap =
@@ -1773,6 +1934,44 @@ let private catchSavedRegsRootBitmap (ctx: AllocCtx) (liveAtEntry: LiveRegSet) :
              |> String.concat " ")
     bits
 
+/// VRegs that are live in a catch handler but not yet allocated at the `try`
+/// entry are defined inside the `try` body. Pin them to dedicated stack slots
+/// so `restoreCatchSavedRegs` on unwind cannot overwrite them with stale
+/// `try`-entry register values. Root slots in `ForceStackVRegs` are initialized
+/// once in the function prologue (never on every entry to a `try` inside a loop).
+let private ensureCatchBodyDefinedVRegsOnStack (ctx: AllocCtx) (handlerLive: LiveRegSet) : S =
+    for v in typedLiveRegs ctx.LiveRegisters handlerLive do
+        match ctx.VRegLoc.TryGetValue v with
+        | false, _ ->
+            let off = ctx.StackOffset
+            ctx.StackOffset <- off - 8
+            ctx.VRegLoc.[v] <- Stack off
+            noteLocBinding ctx (Stack off)
+            ctx.ReleaseProtected.Add v |> ignore
+            ctx.ForceStackVRegs.Add v |> ignore
+        | true, Stack _ when ctx.ForceStackVRegs.Contains v ->
+            ctx.ReleaseProtected.Add v |> ignore
+        | _ -> ()
+    Nil
+
+let private initForceStackRootSlots (ctx: AllocCtx) : S =
+    if ctx.ZeroDeadRefSlots || ctx.ForceStackVRegs.Count = 0 then Nil
+    else
+        let rootSlots =
+            [ for v in ctx.ForceStackVRegs do
+                if isRootReg v then
+                    match ctx.VRegLoc.TryGetValue v with
+                    | true, Stack off -> yield off
+                    | _ -> () ]
+            |> List.distinct
+        if rootSlots.IsEmpty then Nil
+        else
+            seqList [
+                yield Instr(Mc.movImm Reg.R2 3L)
+                for off in rootSlots do
+                    yield storeRegToStackSlot off Reg.R2
+            ]
+
 /// Save the allocatable registers and link root frames for the saved copies
 /// and for stack homes needed by the handler. The bitmap of stack homes must
 /// come from the values live at try entry, not all historical VRegLoc entries.
@@ -1802,10 +2001,10 @@ let private pushCatchSavedRegs (ctx: AllocCtx) (liveAtEntry: LiveRegSet) : S lis
       yield Instr(pushWords [ Imm(int64 bitmap); Imm 1L; Imm(int64 n); Imm 0L; Rg Reg.R2; Imm -1L; Rg Reg.R1 ])
       yield Instr(Mc.mov Reg.R2 Reg.SP)
       yield storeContextField Context.GcRootSpillBase Reg.R2
-      // Only the scratch register R2 is used by pushGcBitmapRootFrame;
-      // R0 keeps the saved-register frame's address until the bookmark.
-      yield Instr(Mc.mov Reg.R0 Reg.SP)
+      // pushGcBitmapRootFrame may clobber R0 on x64; recover the saved-register
+      // root frame's address afterwards from SP + stackFrameBytes.
       if stackFrameBytes <> 0 then yield pushGcBitmapRootFrame stackMap
+      yield Instr(if stackFrameBytes <> 0 then Mc.lea Reg.R0 Reg.SP stackFrameBytes else Mc.mov Reg.R0 Reg.SP)
       if bookmarkPad > 0 then yield Instr(pushWords (List.replicate (bookmarkPad / 8) (Imm 0L)))
       yield Instr(Mc.push [Reg.R0]) ]
 
@@ -2024,6 +2223,7 @@ let private tryCoalesceCopy (ctx: AllocCtx) (dst: VReg) (src: VReg) : bool =
         // Extending a colored spill's lifetime to that of a different vreg
         // invalidates its interference proof (including for root aliases).
         | true, Stack _ when ctx.SpillColors |> Option.exists (fun plan -> plan.Colors.ContainsKey src) -> false
+        | true, InReg _ when ctx.ForceStackVRegs.Contains dst -> false
         | true, loc ->
             ctx.VRegLoc.[dst] <- loc
             noteLocBinding ctx loc
@@ -3247,13 +3447,13 @@ let private callerSavedRegsForCallWithRootFrame (ctx: AllocCtx) (hasCallRootFram
     if ctx.LiveCallerSavesEnabled then
         callerSavedRegsOfLive ctx hasCallRootFrame (freeVRegsCached ctx body) (ctx.LiveRegisters.Dense bound.Id) []
     else
-        allocatableRegs
+        callerSavedAllocatableRegs
 
 let private callerSavedRegsForAllocation (ctx: AllocCtx) (bound: VReg) (elems: Atom list) (body: Expr) =
     if ctx.LiveCallerSavesEnabled then
         callerSavedRegsOfLive ctx true (freeVRegsCached ctx body) (ctx.LiveRegisters.Dense bound.Id) elems
     else
-        allocatableRegs
+        callerSavedAllocatableRegs
 
 let private callerSavedRegsForPrimop (ctx: AllocCtx) (bound: VReg) (primop: Primop) (args: Atom list) (body: Expr) =
     match primop with
@@ -3266,7 +3466,7 @@ let private callerSavedRegsForAllocSlowPath (ctx: AllocCtx) (bound: VReg) (body:
     if ctx.LiveCallerSavesEnabled then
         callerSavedRegsOfLive ctx true (freeVRegsCached ctx body) (ctx.LiveRegisters.Dense bound.Id) []
     else
-        allocatableRegs
+        callerSavedAllocatableRegs
 
 let private directCallMaySafepoint (ctx: AllocCtx) (funcName: string) =
     Map.tryFind funcName ctx.FunctionMaySafepoints
@@ -3394,7 +3594,15 @@ let private withJsOpSlowPathRootFrame (ctx: AllocCtx) (bound: VReg) (primop: Pri
         finally JsOpSlowPathThread.RootFrame <- saved
     | _ -> emit ()
 
-let private enterJsOpSlowPathRootFrame (mapOpt: GcStackMap option) : S = enterICGetRootFrame mapOpt
+let private enterJsOpSlowPathRootFrame (mapOpt: GcStackMap option) : S =
+    match mapOpt with
+    | None -> Nil
+    | Some map ->
+        seqList [
+            yield storeRootHomes map
+            yield pushPad (icGetRootFramePad map)
+            yield pushGcBitmapRootFrameInline map
+        ]
 
 /// Clobbers RDX only; the operator's result stays in RAX.
 let private leaveJsOpSlowPathRootFrame (mapOpt: GcStackMap option) : S =
@@ -3502,15 +3710,15 @@ let private callInJsOpFrame (addr: int64) (args: Operand list) : S =
             yield (Context.reloadAllocPtr ())
         ]
 
-/// Bytes the slow path pushes before its operand frame (the allocatable registers).
-let private jsOpSavedRegBytes () = Js.Asm.Abi.pushSize allocatableRegs.Length
+/// Bytes the slow path pushes before its operand frame (the caller-saved allocatable registers).
+let private jsOpSavedRegBytes () = Js.Asm.Abi.pushSize callerSavedAllocatableRegs.Length
 
 /// Enter a JS operator's slow path with its operands in `operands`.
 let private enterJsOpSlowPath (operands: Reg list) : S =
     seqList [
         yield (Context.syncAllocPtr ())
         yield enterJsOpSlowPathRootFrame JsOpSlowPathThread.RootFrame
-        yield Instr(Mc.push allocatableRegs)
+        yield Instr(Mc.push callerSavedAllocatableRegs)
         yield pushJsOperandFrame (jsOpSavedRegBytes ()) (operands |> List.map OpReg)
     ]
 
@@ -3518,7 +3726,7 @@ let private enterJsOpSlowPath (operands: Reg list) : S =
 let private leaveJsOpSlowPath (operandCount: int) : S =
     seqList [
         yield popJsOperandFrame (jsOpSavedRegBytes ()) operandCount
-        yield Instr(Mc.pop allocatableRegs)
+        yield Instr(Mc.pop callerSavedAllocatableRegs)
         yield leaveJsOpSlowPathRootFrame JsOpSlowPathThread.RootFrame
         yield (Context.reloadAllocPtr ())
     ]
@@ -5222,7 +5430,7 @@ let private genRegisteredBuiltinCall (ctx: AllocCtx) (builtins: BuiltinRegistry)
                     |> Option.defaultValue name
                 CallExternalSym sym
             | None -> failwithf "Unknown builtin: %s" name
-    let allocatedCallerSaved = defaultArg callerSavedRegs allocatableRegs
+    let allocatedCallerSaved = defaultArg callerSavedRegs callerSavedAllocatableRegs
     let storeArgs =
         args |> List.mapi (fun i arg -> seqList [ loadCallValueTo ctx arg Reg.R1; storeOutgoingWord i Reg.R1 ])
     let savedBytes = Js.Asm.Abi.pushSize allocatedCallerSaved.Length
@@ -5590,7 +5798,7 @@ let private genJsCallIC (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSaved
         | None -> failwithf "Unknown builtin: %s" name
     let icSlotAddr = allocCallICSlotFn.Value ()
     let jsArgCount = args.Length - 2
-    let allocatedCallerSaved = defaultArg callerSavedRegs allocatableRegs
+    let allocatedCallerSaved = defaultArg callerSavedRegs callerSavedAllocatableRegs
     let storeArgs =
         args |> List.mapi (fun i arg -> seqList [ loadCallValueTo ctx arg Reg.R1; storeOutgoingWord i Reg.R1 ])
     let savedBytes = Js.Asm.Abi.pushSize allocatedCallerSaved.Length
@@ -6819,7 +7027,7 @@ let rec private genPrimopWithCallerSaved
             | [ Lit index ] -> index
             | _ -> Js.QuoteLang.TypedPtr.PrebuiltRangeError.AllocBytesDefault
         let failureThrower = Js.QuoteLang.TypedPtr.PrebuiltRangeError.throwerNames.[int failureIndex]
-        let allocatedCallerSaved = defaultArg callerSavedRegs allocatableRegs
+        let allocatedCallerSaved = defaultArg callerSavedRegs callerSavedAllocatableRegs
         // The block is zero-filled: its only user is Arr.create, whose header
         // announces the full element count at once, so an array that is still being
         // filled when the collector runs must already hold valid JS values (0 is
@@ -6936,7 +7144,7 @@ let rec private genPrimopWithCallerSaved
             let stackMap = consumeAllocSafepointStackMap ctx "alloc-ptr"
             // Save live caller-saved regs plus RBX, then realign RSP before the reverse P/Invoke.
             let saves =
-                [ Instr(Mc.push (Reg.R3 :: allocatableRegs)) ]
+                [ Instr(Mc.push (Reg.R3 :: callerSavedAllocatableRegs)) ]
             let guardLabels = guards |> List.map (fun _ -> freshGuardLabel "gc_guard")
             let firstTrigLabel = match guardLabels with first :: _ -> first | [] -> "gc_trig"
             let guardBlocks =
@@ -6970,7 +7178,7 @@ let rec private genPrimopWithCallerSaved
                         maybeSafepointMark stackMap
                         Instr(Mc.mov Reg.SP Reg.R3)
                         popGcBitmapRootFrame stackMap
-                        Instr(Mc.pop (Reg.R3 :: allocatableRegs))
+                        Instr(Mc.pop (Reg.R3 :: callerSavedAllocatableRegs))
                         reloadRootHomes stackMap
                         (Context.reloadAllocPtr ())  // Reload R12 after GC
                         Goto "gc_ok"
@@ -8830,13 +9038,168 @@ let private structuredSequence (acc: ResizeArray<S>) =
             | s -> result <- Seq(s, result)
         result
 
-/// A named read (LetICGet): inline 4-entry polymorphic fast path (own-data,
+/// Shared per-(arch, proxyShapeId) IC-get fast path leaf body.
+/// Inputs: R0 = receiver JS value, R1 = icDataAddr.
+/// Outputs: R2 = 0 (hit, value in R0), 1 (slow miss), 2 (getter hit, fn ref in R1).
+let private icGetFastLeafCache =
+    System.Collections.Concurrent.ConcurrentDictionary<Js.Asm.Target.Arch * int64, Lazy<byte[]>>()
+
+let private icGetFastLeaf (pShapeId: int64) : byte[] =
+    icGetFastLeafCache.GetOrAdd(
+        (Js.Asm.Target.current, pShapeId),
+        fun (arch, psid) ->
+            lazy (
+                asmBytes (fun a ->
+                    let _ = arch
+                    let slow = a.NewLabel()
+                    let getter = a.NewLabel()
+                    let ownGetter = a.NewLabel()
+                    let hit = a.NewLabel()
+                    let fin = a.NewLabel()
+                    let inhSlow = a.NewLabel()
+                    let inhHit = a.NewLabel()
+                    let inhGetter = a.NewLabel()
+                    let entryLabels = Array.init 4 (fun _ -> a.NewLabel())
+                    let loadSlot () =
+                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objSlots)
+                        a.Emit(Mc.add Reg.R0 heapBaseReg)
+                        a.Emit(Masm.load Machine.W32 false Reg.R0 (Mem.idx Reg.R0 Reg.R1 1 IcLayout.slotFromEnd))
+                    a.Branch(CZero Reg.R0, slow)
+                    a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), slow)
+                    a.Emit(Mc.add Reg.R0 heapBaseReg)
+                    a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
+                    a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 2L), slow)
+                    // R2 holds the receiver shape across the proxy guard and all shape
+                    // misses. All four shape words are in the fixed slot, but even a
+                    // matching word can be stale: check count before using its payload.
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                    if psid <> 0L then
+                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm psid), slow)
+                    for entry in 0 .. 3 do
+                        let nonOwnLbl = a.NewLabel()
+                        let inhLbl = a.NewLabel()
+                        let inhVcLbl = a.NewLabel()
+                        let nextLbl = if entry < 3 then entryLabels.[entry + 1] else slow
+                        let inhNextLbl = if entry < 3 then a.NewLabel() else inhSlow
+                        a.Bind entryLabels.[entry]
+                        a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset entry)), nextLbl)
+                        a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
+                        a.Branch(CCmp(Machine.Le, Machine.W32, Reg.R2, Imm(int64 entry)), slow)
+                        a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset entry))
+                        a.Branch(CNotZero Reg.R2, nonOwnLbl)
+                        a.Emit(Mc.ld32 Reg.R1 Reg.R1 (IcLayout.entryByteOffset entry))
+                        loadSlot ()
+                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R0, Imm 7L), slow)
+                        a.Jump(fin) // own-data guard already left the hit code (0) in R2
+                        a.Bind nonOwnLbl
+                        a.Branch(CCmp(Machine.Lt, Machine.W32, Reg.R2, Imm 0L), inhLbl)
+                        a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R2, Imm(int64 IcLayout.ownAccessorGuardId)), slow)
+                        a.Emit(Mc.ld32 Reg.R1 Reg.R1 (IcLayout.entryByteOffset entry))
+                        a.Jump(ownGetter)
+                        a.Bind inhLbl
+                        a.Emit(Mc.push [Reg.R1])
+                        a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProto32Offset entry))
+                        a.Branch(CZero Reg.R2, inhNextLbl)
+                        a.Emit(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objSlots)
+                        a.Branch(CZero Reg.R1, inhNextLbl)
+                        a.Emit(Mc.add Reg.R1 heapBaseReg)
+                        a.Emit(Mc.ld32 Reg.R1 Reg.R1 4)
+                        a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R1, Rg Reg.R2), inhNextLbl)
+                        a.Emit(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objDynMapRef)
+                        a.Branch(CZero Reg.R1, inhVcLbl)
+                        a.Branch(CTest(false, Machine.W64, Reg.R1, Imm 7L), inhSlow)
+                        a.Emit(Mc.add Reg.R1 heapBaseReg)
+                        a.Emit(Mc.ld8 Reg.R2 Reg.R1 0)
+                        a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm(int64 IcLayout.dynMapTag)), inhSlow)
+                        a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.dynMapLiveCountSmiDisp)
+                        a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), inhSlow)
+                        a.Bind inhVcLbl
+                        a.Emit(Mc.ld64 Reg.R1 Reg.SP 0)
+                        a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset entry))
+                        a.Emit(Mc.mov Reg.R0 Reg.R2)
+                        a.Emit(Mc.andImm Reg.R0 IcLayout.inheritedCellMask)
+                        a.Branch(CZero Reg.R0, inhSlow)
+                        a.Emit(Context.loadFieldBytes Reg.R1 IcLayout.validityCellBaseOffset)
+                        a.Emit(Mc.add Reg.R1 Reg.R0)
+                        a.Emit(Mc.ld32 Reg.R0 Reg.R1 0)
+                        a.Branch(CZero Reg.R0, inhSlow)
+                        a.Emit(Mc.ld64 Reg.R1 Reg.SP 0)
+                        a.Emit(Mc.ld32 Reg.R0 Reg.R1 (IcLayout.entryByteOffset entry))
+                        a.Branch(CTest(false, Machine.W32, Reg.R2, Imm(int64 IcLayout.inheritedAccessorFlag)), inhGetter)
+                        a.Jump(inhHit)
+                        if entry < 3 then
+                            // A shape match with a different prototype consumed both
+                            // scratch registers. Resume probing with the original shape.
+                            a.Bind inhNextLbl
+                            a.Emit(Mc.pop [Reg.R1])
+                            a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                    a.Bind inhHit
+                    a.Emit(Mc.adjustSp (Js.Asm.Abi.pushSize 1))
+                    a.Bind hit
+                    a.Emit(Mc.zero Reg.R2)
+                    a.Jump(fin)
+                    a.Bind inhGetter
+                    a.Emit(Mc.adjustSp (Js.Asm.Abi.pushSize 1))
+                    a.Jump(getter)
+                    a.Bind ownGetter
+                    loadSlot ()
+                    a.Bind getter
+                    a.Branch(CZero Reg.R0, slow)
+                    a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), slow)
+                    a.Emit(Mc.mov Reg.R1 Reg.R0)
+                    a.Emit(movImmBest Reg.R2 2L)
+                    a.Jump(fin)
+                    a.Bind inhSlow
+                    a.Emit(Mc.adjustSp (Js.Asm.Abi.pushSize 1))
+                    a.Bind slow
+                    a.Emit(movImmBest Reg.R2 1L)
+                    a.Bind fin))).Value
+
+/// Shared per-(arch, proxyShapeId) Proxy fast-bypass check for LetICGet slow path.
+/// Inputs: R0 = receiver JS value, R1 = icDataAddr.
+/// Outputs: R0 = 1 (hit, nameStr in R2) or 0 (miss).
+let private icSlowProxyLeafCache =
+    System.Collections.Concurrent.ConcurrentDictionary<Js.Asm.Target.Arch * int64, Lazy<byte[]>>()
+
+let private icSlowProxyLeaf (pShapeId: int64) : byte[] =
+    icSlowProxyLeafCache.GetOrAdd(
+        (Js.Asm.Target.current, pShapeId),
+        fun (arch, psid) ->
+            lazy (
+                asmBytes (fun a ->
+                    let _ = arch
+                    let miss = a.NewLabel()
+                    let fwdLoop = a.NewLabel()
+                    let notFwd = a.NewLabel()
+                    let fin = a.NewLabel()
+                    a.Branch(CZero Reg.R0, miss)
+                    a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), miss)
+                    a.Bind fwdLoop
+                    a.Emit(Mc.add Reg.R0 heapBaseReg)
+                    a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
+                    a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 7L), notFwd)
+                    a.Emit(Mc.ld32 Reg.R0 Reg.R0 4)
+                    a.Branch(CZero Reg.R0, miss)
+                    a.Jump(fwdLoop)
+                    a.Bind notFwd
+                    a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 2L), miss)
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                    a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm psid), miss)
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.nameMagicOffset)
+                    a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm(int64 IcLayout.nameMagicValue)), miss)
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.nameStrOffset)
+                    a.Emit(movImmBest Reg.R0 1L)
+                    a.Jump(fin)
+                    a.Bind miss
+                    a.Emit(Mc.zero Reg.R0)
+                    a.Bind fin))).Value
+
+/// A named read (LetICGet): 4-entry polymorphic fast path (own-data,
 /// own-accessor, and inherited/negative-missing/inherited-accessor with
 /// prototype + empty-dynmap + validity-cell guards; Proxy objects bypass to
-/// baseline_named_get) collapsed into asmBytes (~13 CFG blocks instead of ~103)
-/// before entering the root frame or saving allocatable registers.
+/// baseline_named_get) shared via CallLeaf.
 let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRootFrame: GcStackMap option) (loc: Location) (obj: Atom) (propHash: int64) (icDataAddr: int64) (lbl: string -> string) (doneS: S) : S =
-    let regsToSave = allocatableRegs
+    let regsToSave = callerSavedAllocatableRegs
     let saveInstrs = [ Instr(Mc.push regsToSave) ]
     let restoreInstrs = [ Instr(Mc.pop regsToSave) ]
     let baselineNamedGetAddr =
@@ -8844,136 +9207,11 @@ let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRoo
     let useProxyFastBypass = proxyShapeId <> 0L && baselineNamedGetAddr <> 0L
     // ic_slow_get(obj, propHash, icData) / baseline_named_get(obj, nameStr): stack words from [SP] up.
     let reserve = outgoingWordsBytes (Js.Asm.Abi.pushSize regsToSave.Length) 3
-    // Exit codes in R2: 0 = hit (value in R0), 1 = slow miss, 2 = getter hit (fn ref in R1).
-    let icGetFastBytes =
-        asmBytes (fun a ->
-            let slow = a.NewLabel()
-            let getter = a.NewLabel()
-            let ownGetter = a.NewLabel()
-            let hit = a.NewLabel()
-            let fin = a.NewLabel()
-            let entryLabels = Array.init 4 (fun _ -> a.NewLabel())
-            let loadSlot () =
-                a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objSlots)
-                a.Emit(Mc.add Reg.R0 heapBaseReg)
-                a.Emit(Masm.load Machine.W32 false Reg.R0 (Mem.idx Reg.R0 Reg.R1 1 IcLayout.slotFromEnd))
-            a.Branch(CZero Reg.R0, slow)
-            a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), slow)
-            a.Emit(Mc.add Reg.R0 heapBaseReg)
-            a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
-            a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 2L), slow)
-            // R2 holds the receiver shape across the proxy guard and all shape
-            // misses. All four shape words are in the fixed slot, but even a
-            // matching word can be stale: check count before using its payload.
-            a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
-            if proxyShapeId <> 0L then
-                a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm proxyShapeId), slow)
-            a.Emit(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-            for entry in 0 .. 3 do
-                let nonOwnLbl = a.NewLabel()
-                let inhLbl = a.NewLabel()
-                let inhVcLbl = a.NewLabel()
-                let nextLbl = if entry < 3 then entryLabels.[entry + 1] else slow
-                let inhNextLbl = if entry < 3 then a.NewLabel() else slow
-                a.Bind entryLabels.[entry]
-                a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset entry)), nextLbl)
-                a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
-                a.Branch(CCmp(Machine.Le, Machine.W32, Reg.R2, Imm(int64 entry)), slow)
-                a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset entry))
-                a.Branch(CNotZero Reg.R2, nonOwnLbl)
-                a.Emit(Mc.ld32 Reg.R1 Reg.R1 (IcLayout.entryByteOffset entry))
-                loadSlot ()
-                a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R0, Imm 7L), slow)
-                a.Jump(fin) // own-data guard already left the hit code (0) in R2
-                a.Bind nonOwnLbl
-                a.Branch(CCmp(Machine.Lt, Machine.W32, Reg.R2, Imm 0L), inhLbl)
-                a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R2, Imm(int64 IcLayout.ownAccessorGuardId)), slow)
-                a.Emit(Mc.ld32 Reg.R1 Reg.R1 (IcLayout.entryByteOffset entry))
-                a.Jump(ownGetter)
-                a.Bind inhLbl
-                a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProto32Offset entry))
-                a.Branch(CZero Reg.R2, inhNextLbl)
-                a.Emit(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objSlots)
-                a.Branch(CZero Reg.R1, inhNextLbl)
-                a.Emit(Mc.add Reg.R1 heapBaseReg)
-                a.Emit(Mc.ld32 Reg.R1 Reg.R1 4)
-                a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R1, Rg Reg.R2), inhNextLbl)
-                a.Emit(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objDynMapRef)
-                a.Branch(CZero Reg.R1, inhVcLbl)
-                a.Branch(CTest(false, Machine.W64, Reg.R1, Imm 7L), slow)
-                a.Emit(Mc.add Reg.R1 heapBaseReg)
-                a.Emit(Mc.ld8 Reg.R2 Reg.R1 0)
-                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm(int64 IcLayout.dynMapTag)), slow)
-                a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.dynMapLiveCountSmiDisp)
-                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), slow)
-                a.Bind inhVcLbl
-                a.Emit(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-                a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset entry))
-                a.Emit(Mc.mov Reg.R0 Reg.R2)
-                a.Emit(Mc.andImm Reg.R0 IcLayout.inheritedCellMask)
-                a.Branch(CZero Reg.R0, slow)
-                a.Emit(Context.loadFieldBytes Reg.R1 IcLayout.validityCellBaseOffset)
-                a.Emit(Mc.add Reg.R1 Reg.R0)
-                a.Emit(Mc.ld32 Reg.R0 Reg.R1 0)
-                a.Branch(CZero Reg.R0, slow)
-                a.Emit(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-                a.Emit(Mc.ld32 Reg.R0 Reg.R1 (IcLayout.entryByteOffset entry))
-                a.Branch(CTest(false, Machine.W32, Reg.R2, Imm(int64 IcLayout.inheritedAccessorFlag)), getter)
-                a.Jump(hit)
-                if entry < 3 then
-                    // A shape match with a different prototype consumed both
-                    // scratch registers. Resume probing with the original shape.
-                    a.Bind inhNextLbl
-                    a.Emit(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-                    a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
-            a.Bind hit
-            a.Emit(Mc.zero Reg.R2)
-            a.Jump(fin)
-            a.Bind ownGetter
-            loadSlot ()
-            a.Bind getter
-            a.Branch(CZero Reg.R0, slow)
-            a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), slow)
-            a.Emit(Mc.mov Reg.R1 Reg.R0)
-            a.Emit(movImmBest Reg.R2 2L)
-            a.Jump(fin)
-            a.Bind slow
-            a.Emit(movImmBest Reg.R2 1L)
-            a.Bind fin)
-    let slowProxyBytes =
-        if not useProxyFastBypass then [||]
-        else
-            asmBytes (fun a ->
-                let miss = a.NewLabel()
-                let fwdLoop = a.NewLabel()
-                let notFwd = a.NewLabel()
-                let fin = a.NewLabel()
-                a.Branch(CZero Reg.R0, miss)
-                a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), miss)
-                a.Bind fwdLoop
-                a.Emit(Mc.add Reg.R0 heapBaseReg)
-                a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
-                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 7L), notFwd)
-                a.Emit(Mc.ld32 Reg.R0 Reg.R0 4)
-                a.Branch(CZero Reg.R0, miss)
-                a.Jump(fwdLoop)
-                a.Bind notFwd
-                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 2L), miss)
-                a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
-                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm proxyShapeId), miss)
-                a.Emit(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-                a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.nameMagicOffset)
-                a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm(int64 IcLayout.nameMagicValue)), miss)
-                a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.nameStrOffset)
-                a.Emit(movImmBest Reg.R0 1L)
-                a.Jump(fin)
-                a.Bind miss
-                a.Emit(Mc.zero Reg.R0)
-                a.Bind fin)
     LabelBlock [
         yield (lbl "fast", seqList [
             loadAtom ctx obj
-            Instr(icGetFastBytes)
+            Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
+            CallLeaf(icGetFastLeaf proxyShapeId)
             Br(Cond.CZero Reg.R2, lbl "f_hit", lbl "f_miss")
         ])
         yield (lbl "f_miss", Br(Cond.CEqualImm32(Reg.R2, 2), lbl "slow_getter_enter", lbl "slow"))
@@ -9005,7 +9243,8 @@ let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRoo
               Goto (if useProxyFastBypass then lbl "slow_proxy_chk" else lbl "slow_ic") ]))
         if useProxyFastBypass then
             yield (lbl "slow_proxy_chk", seqList [
-                Instr(slowProxyBytes)
+                Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
+                CallLeaf(icSlowProxyLeaf proxyShapeId)
                 Br(Cond.CZero Reg.R0, lbl "slow_ic", lbl "slow_proxy_call")
             ])
             yield (lbl "slow_proxy_call", seqList [
@@ -9035,8 +9274,8 @@ let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRoo
             loadContextField Reg.R2 Context.ProxyTarget
             Br(Cond.CNotZero(Reg.R2), lbl "proxy", lbl "getter")
         ])
-        yield (lbl "proxy", seqList [ icAccessorCall builtins (Js.Asm.Abi.pushSize allocatableRegs.Length) true; Goto (lbl "tail") ])
-        yield (lbl "getter", seqList [ icAccessorCall builtins (Js.Asm.Abi.pushSize allocatableRegs.Length) false; Goto (lbl "tail") ])
+        yield (lbl "proxy", seqList [ icAccessorCall builtins (Js.Asm.Abi.pushSize regsToSave.Length) true; Goto (lbl "tail") ])
+        yield (lbl "getter", seqList [ icAccessorCall builtins (Js.Asm.Abi.pushSize regsToSave.Length) false; Goto (lbl "tail") ])
         yield (lbl "plain", seqList [ Instr(Mc.mov Reg.R1 Reg.R0); Goto (lbl "tail") ])
         yield (lbl "tail", seqList (
             restoreInstrs @
@@ -9047,11 +9286,197 @@ let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRoo
         yield (lbl "done", doneS)
     ]
 
-/// A named write (LetICSet): inline 4-entry polymorphic fast path (own-shape data,
+/// Shared per-(arch, proxyShapeId, hasDynMapHelper) IC-set fast path leaf body.
+/// Inputs: R0 = receiver JS value, R1 = icDataAddr.
+/// Outputs: R2 = 0 (own/WT hit, slot addr in R1), 1 (slow miss), 2 (own-dynmap helper).
+let private icSetFastLeafCache =
+    System.Collections.Concurrent.ConcurrentDictionary<Js.Asm.Target.Arch * int64 * bool, Lazy<byte[]>>()
+
+let private icSetFastLeaf (pShapeId: int64) (hasDynMap: bool) : byte[] =
+    icSetFastLeafCache.GetOrAdd(
+        (Js.Asm.Target.current, pShapeId, hasDynMap),
+        fun (arch, psid, dyn) ->
+            lazy (
+                asmBytes (fun a ->
+                    let _ = arch
+                    let slow = a.NewLabel()
+                    let wtSlow = a.NewLabel()
+                    let ownDynMap = a.NewLabel()
+                    let ownHit = a.NewLabel()
+                    let ownStore = a.NewLabel()
+                    let writeTrans = a.NewLabel()
+                    let fin = a.NewLabel()
+                    let entryLabels = Array.init 4 (fun _ -> a.NewLabel())
+                    a.Branch(CZero Reg.R0, slow)
+                    a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), slow)
+                    a.Emit(Mc.add Reg.R0 heapBaseReg)
+                    a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
+                    a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 2L), slow)
+                    if psid <> 0L then
+                        a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm psid), slow)
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
+                    a.Branch(CZero Reg.R2, slow)
+                    for entry in 0 .. 3 do
+                        let kindLbl = a.NewLabel()
+                        let ownLbl = a.NewLabel()
+                        let nextLbl = if entry < 3 then entryLabels.[entry + 1] else slow
+                        let missShapeLbl = if entry = 0 then a.NewLabel() else nextLbl
+                        a.Bind entryLabels.[entry]
+                        if entry > 0 then
+                            a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
+                            a.Branch(CCmp(Machine.Le, Machine.W32, Reg.R2, Imm(int64 entry)), slow)
+                        a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                        a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset entry)), missShapeLbl)
+                        a.Jump(kindLbl)
+                        if entry = 0 then
+                            a.Bind missShapeLbl
+                            a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset 0))
+                            a.Branch(CTest(true, Machine.W32, Reg.R2, Imm(int64 IcLayout.writeTransitionFlag)), entryLabels.[1])
+                            a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                            a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset 0 + 4)), entryLabels.[1])
+                            a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryByteOffset 0))
+                            a.Emit(Mc.shlImm Reg.R2 2)
+                            a.Emit(Mc.addImm Reg.R2 8)
+                            a.Jump(ownHit)
+                        a.Bind kindLbl
+                        a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset entry))
+                        a.Branch(CZero Reg.R2, ownLbl)
+                        if entry = 0 then
+                            if dyn then
+                                a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm(int64 IcLayout.ownDynMapGuardId)), ownDynMap)
+                            a.Branch(CTest(false, Machine.W32, Reg.R2, Imm(int64 IcLayout.writeTransitionFlag)), writeTrans)
+                            a.Jump(slow)
+                        else
+                            a.Jump(nextLbl)
+                        a.Bind ownLbl
+                        a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryByteOffset entry))
+                        a.Jump(ownHit)
+                    // Own-slot hit: verify slots ref, non-accessor sentinel, invalidate validity cell.
+                    a.Bind ownHit
+                    a.Emit(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objSlots)
+                    a.Branch(CZero Reg.R1, slow)
+                    a.Emit(Mc.add Reg.R1 heapBaseReg)
+                    a.Emit(Mc.add Reg.R1 Reg.R2)
+                    a.Emit(Mc.subImm Reg.R1 4)
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 0)
+                    a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 7L), slow)
+                    a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objShape)
+                    a.Emit(Mc.shrImm Reg.R0 8)
+                    a.Emit(Mc.shlImm Reg.R0 IcLayout.shapeDescriptorLog2)
+                    a.Emit(Context.loadFieldBytes Reg.R2 IcLayout.shapeTableBaseOffset)
+                    a.Emit(Mc.add Reg.R0 Reg.R2)
+                    a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.validityCellIdxOffset)
+                    a.Branch(CZero Reg.R0, ownStore)
+                    a.Emit(Context.loadFieldBytes Reg.R2 IcLayout.validityCellBaseOffset)
+                    a.Emit(Mc.add Reg.R0 Reg.R2)
+                    a.Emit(Mc.zero Reg.R2)
+                    a.Emit(Mc.st32 Reg.R0 0 Reg.R2)
+                    a.Jump(ownStore)
+                    // WriteTransition fast path (entry 0): adds a new slot and advances objShape.
+                    // Push [absObj; icDataAddr]: R0 at [SP+8], R1 at [SP+0] on both x64 and ARM64.
+                    a.Bind writeTrans
+                    let wtNoCell = a.NewLabel()
+                    a.Emit(Mc.push [Reg.R0; Reg.R1])
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objDynMapRef)
+                    a.Branch(CNotZero Reg.R2, wtSlow)
+                    a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objSlots)
+                    a.Branch(CZero Reg.R0, wtSlow)
+                    a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), wtSlow)
+                    a.Emit(Mc.add Reg.R0 heapBaseReg)
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
+                    a.Emit(Mc.andImm Reg.R2 0xFF)
+                    a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm(int64 IcLayout.propsArrayTag)), wtSlow)
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R0 4)
+                    a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 24), wtSlow)
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
+                    a.Emit(Mc.shrImm Reg.R2 16)
+                    a.Emit(Mc.andImm Reg.R2 0xFFFF)
+                    a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 0xFFFFL), wtSlow)
+                    a.Emit(Mc.ld32 Reg.R0 Reg.R1 (IcLayout.entryByteOffset 0))
+                    a.Branch(CCmp(Machine.Ge, Machine.W64, Reg.R0, Rg Reg.R2), wtSlow)
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset 0))
+                    a.Emit(Mc.andImm Reg.R2 IcLayout.writeTransitionCellMask)
+                    a.Emit(Context.loadFieldBytes Reg.R0 IcLayout.validityCellBaseOffset)
+                    a.Emit(Mc.add Reg.R0 Reg.R2)
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
+                    a.Branch(CZero Reg.R2, wtSlow)
+                    // Commit WriteTransition (no bailouts below).
+                    a.Emit(Mc.ld64 Reg.R0 Reg.SP 8)
+                    a.Emit(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objShape)
+                    a.Emit(Mc.shrImm Reg.R1 8)
+                    a.Emit(Mc.shlImm Reg.R1 IcLayout.shapeDescriptorLog2)
+                    a.Emit(Context.loadFieldBytes Reg.R2 IcLayout.shapeTableBaseOffset)
+                    a.Emit(Mc.add Reg.R1 Reg.R2)
+                    a.Emit(Mc.ld32 Reg.R1 Reg.R1 IcLayout.validityCellIdxOffset)
+                    a.Branch(CZero Reg.R1, wtNoCell)
+                    a.Emit(Context.loadFieldBytes Reg.R2 IcLayout.validityCellBaseOffset)
+                    a.Emit(Mc.add Reg.R1 Reg.R2)
+                    a.Emit(Mc.zero Reg.R2)
+                    a.Emit(Mc.st32 Reg.R1 0 Reg.R2)
+                    a.Bind wtNoCell
+                    a.Emit(Mc.ld64 Reg.R1 Reg.SP 0)
+                    a.Emit(Mc.adjustSp (Js.Asm.Abi.pushSize 2))
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryShapeOffset 0 + 4))
+                    a.Emit(Mc.st32 Reg.R0 IcLayout.objShape Reg.R2)
+                    a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objSlots)
+                    a.Emit(Mc.add Reg.R0 heapBaseReg)
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryByteOffset 0))
+                    a.Emit(Mc.shlImm Reg.R2 2)
+                    a.Emit(Mc.addImm Reg.R2 4)
+                    a.Emit(Mc.add Reg.R0 Reg.R2)
+                    a.Emit(Mc.mov Reg.R1 Reg.R0)
+                    a.Bind ownStore
+                    a.Emit(Mc.zero Reg.R2)
+                    a.Jump(fin)
+                    if dyn then
+                        a.Bind ownDynMap
+                        a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objDynMapRef)
+                        a.Branch(CZero Reg.R2, slow)
+                        a.Emit(movImmBest Reg.R2 2L)
+                        a.Jump(fin)
+                    a.Bind wtSlow
+                    a.Emit(Mc.adjustSp (Js.Asm.Abi.pushSize 2))
+                    a.Bind slow
+                    a.Emit(movImmBest Reg.R2 1L)
+                    a.Bind fin))).Value
+
+/// Shared per-arch helper that reads the current shape of receiver R0 into R2 (0 on non-object).
+let private icOldShapeLeafCache =
+    System.Collections.Concurrent.ConcurrentDictionary<Js.Asm.Target.Arch, Lazy<byte[]>>()
+
+let private icOldShapeLeaf () : byte[] =
+    icOldShapeLeafCache.GetOrAdd(
+        Js.Asm.Target.current,
+        fun _ ->
+            lazy (
+                asmBytes (fun a ->
+                    let zeroShape = a.NewLabel()
+                    let fwdLoop = a.NewLabel()
+                    let fwdDone = a.NewLabel()
+                    let fin = a.NewLabel()
+                    a.Branch(CZero Reg.R0, zeroShape)
+                    a.Branch(CTest(false, Machine.W64, Reg.R0, Imm Value.tagMask), zeroShape)
+                    a.Emit(Obj.absFromRef Reg.R0 Reg.R0)
+                    a.Bind fwdLoop
+                    a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
+                    a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 7L), fwdDone)
+                    a.Emit(Mc.ld32 Reg.R0 Reg.R0 4)
+                    a.Branch(CZero Reg.R0, zeroShape)
+                    a.Emit(Obj.absFromRef Reg.R0 Reg.R0)
+                    a.Jump(fwdLoop)
+                    a.Bind fwdDone
+                    a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 2L), zeroShape)
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                    a.Jump(fin)
+                    a.Bind zeroShape
+                    a.Emit(Mc.zero Reg.R2)
+                    a.Bind fin))).Value
+
+/// A named write (LetICSet): 4-entry polymorphic fast path (own-shape data,
 /// WriteTransition adding-property fast path at Entry 0, and own-dynmap helper)
-/// collapsed into asmBytes (~11 CFG blocks instead of ~60); Proxy, accessors, and
-/// uncached shapes fall back to baseline_named_set[_strict] and populate the IC slot
-/// via ic_populate_own_data.
+/// shared via CallLeaf; Proxy, accessors, and uncached shapes fall back to
+/// baseline_named_set[_strict] and populate the IC slot via ic_populate_own_data.
 let private icSetViaSlowPathS
     (ctx: AllocCtx)
     (builtins: BuiltinRegistry)
@@ -9066,7 +9491,7 @@ let private icSetViaSlowPathS
     (lbl: string -> string)
     (doneS: S)
     : S =
-    let regsToSave = allocatableRegs
+    let regsToSave = callerSavedAllocatableRegs
     let saveInstrs = [ Instr(Mc.push regsToSave) ]
     let restoreInstrs = [ Instr(Mc.pop regsToSave) ]
     let setBuiltinName = if isStrict then "baseline_named_set_strict" else "baseline_named_set"
@@ -9106,174 +9531,11 @@ let private icSetViaSlowPathS
                     | Some home -> loadStackSlotToReg home Reg.R0
                     | None -> loadAtomTo ctx obj Reg.R0
                 | None -> loadAtomTo ctx obj Reg.R0
-    // Exit codes in R2: 0 = own/WT hit (slot addr in R1), 1 = slow miss, 2 = own-dynmap helper.
-    let icSetFastBytes =
-        asmBytes (fun a ->
-            let slow = a.NewLabel()
-            let ownDynMap = a.NewLabel()
-            let ownHit = a.NewLabel()
-            let ownStore = a.NewLabel()
-            let writeTrans = a.NewLabel()
-            let fin = a.NewLabel()
-            let entryLabels = Array.init 4 (fun _ -> a.NewLabel())
-            a.Branch(CZero Reg.R0, slow)
-            a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), slow)
-            a.Emit(Mc.add Reg.R0 heapBaseReg)
-            a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
-            a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 2L), slow)
-            if proxyShapeId <> 0L then
-                a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
-                a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm proxyShapeId), slow)
-            a.Emit(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-            a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
-            a.Branch(CZero Reg.R2, slow)
-            for entry in 0 .. 3 do
-                let kindLbl = a.NewLabel()
-                let ownLbl = a.NewLabel()
-                let nextLbl = if entry < 3 then entryLabels.[entry + 1] else slow
-                let missShapeLbl = if entry = 0 then a.NewLabel() else nextLbl
-                a.Bind entryLabels.[entry]
-                if entry > 0 then
-                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
-                    a.Branch(CCmp(Machine.Le, Machine.W32, Reg.R2, Imm(int64 entry)), slow)
-                a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
-                a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset entry)), missShapeLbl)
-                a.Jump(kindLbl)
-                if entry = 0 then
-                    a.Bind missShapeLbl
-                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset 0))
-                    a.Branch(CTest(true, Machine.W32, Reg.R2, Imm(int64 IcLayout.writeTransitionFlag)), entryLabels.[1])
-                    a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
-                    a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset 0 + 4)), entryLabels.[1])
-                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryByteOffset 0))
-                    a.Emit(Mc.shlImm Reg.R2 2)
-                    a.Emit(Mc.addImm Reg.R2 8)
-                    a.Jump(ownHit)
-                a.Bind kindLbl
-                a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset entry))
-                a.Branch(CZero Reg.R2, ownLbl)
-                if entry = 0 then
-                    if icTrySetDynAddr <> 0L then
-                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm(int64 IcLayout.ownDynMapGuardId)), ownDynMap)
-                    a.Branch(CTest(false, Machine.W32, Reg.R2, Imm(int64 IcLayout.writeTransitionFlag)), writeTrans)
-                    a.Jump(slow)
-                else
-                    a.Jump(nextLbl)
-                a.Bind ownLbl
-                a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryByteOffset entry))
-                a.Jump(ownHit)
-            // Own-slot hit: verify slots ref, non-accessor sentinel, invalidate validity cell.
-            a.Bind ownHit
-            a.Emit(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objSlots)
-            a.Branch(CZero Reg.R1, slow)
-            a.Emit(Mc.add Reg.R1 heapBaseReg)
-            a.Emit(Mc.add Reg.R1 Reg.R2)
-            a.Emit(Mc.subImm Reg.R1 4)
-            a.Emit(Mc.ld32 Reg.R2 Reg.R1 0)
-            a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 7L), slow)
-            a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objShape)
-            a.Emit(Mc.shrImm Reg.R0 8)
-            a.Emit(Mc.shlImm Reg.R0 IcLayout.shapeDescriptorLog2)
-            a.Emit(Context.loadFieldBytes Reg.R2 IcLayout.shapeTableBaseOffset)
-            a.Emit(Mc.add Reg.R0 Reg.R2)
-            a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.validityCellIdxOffset)
-            a.Branch(CZero Reg.R0, ownStore)
-            a.Emit(Context.loadFieldBytes Reg.R2 IcLayout.validityCellBaseOffset)
-            a.Emit(Mc.add Reg.R0 Reg.R2)
-            a.Emit(Mc.zero Reg.R2)
-            a.Emit(Mc.st32 Reg.R0 0 Reg.R2)
-            a.Jump(ownStore)
-            // WriteTransition fast path (entry 0): adds a new slot and advances objShape.
-            a.Bind writeTrans
-            let wtNoCell = a.NewLabel()
-            a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objDynMapRef)
-            a.Branch(CNotZero Reg.R2, slow)
-            a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objSlots)
-            a.Branch(CZero Reg.R0, slow)
-            a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), slow)
-            a.Emit(Mc.add Reg.R0 heapBaseReg)
-            a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
-            a.Emit(Mc.andImm Reg.R2 0xFF)
-            a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm(int64 IcLayout.propsArrayTag)), slow)
-            a.Emit(Mc.ld32 Reg.R2 Reg.R0 4)
-            a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 24), slow)
-            a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
-            a.Emit(Mc.shrImm Reg.R2 16)
-            a.Emit(Mc.andImm Reg.R2 0xFFFF)
-            a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 0xFFFFL), slow)
-            a.Emit(Mc.ld32 Reg.R0 Reg.R1 (IcLayout.entryByteOffset 0))
-            a.Branch(CCmp(Machine.Ge, Machine.W64, Reg.R0, Rg Reg.R2), slow)
-            a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset 0))
-            a.Emit(Mc.andImm Reg.R2 IcLayout.writeTransitionCellMask)
-            a.Emit(Context.loadFieldBytes Reg.R0 IcLayout.validityCellBaseOffset)
-            a.Emit(Mc.add Reg.R0 Reg.R2)
-            a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
-            a.Branch(CZero Reg.R2, slow)
-            // Commit WriteTransition (no bailouts below).
-            a.Emit(loadAtomToBytes ctx obj Reg.R0)
-            a.Emit(Obj.absFromRef Reg.R0 Reg.R0)
-            a.Emit(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objShape)
-            a.Emit(Mc.shrImm Reg.R1 8)
-            a.Emit(Mc.shlImm Reg.R1 IcLayout.shapeDescriptorLog2)
-            a.Emit(Context.loadFieldBytes Reg.R2 IcLayout.shapeTableBaseOffset)
-            a.Emit(Mc.add Reg.R1 Reg.R2)
-            a.Emit(Mc.ld32 Reg.R1 Reg.R1 IcLayout.validityCellIdxOffset)
-            a.Branch(CZero Reg.R1, wtNoCell)
-            a.Emit(Context.loadFieldBytes Reg.R2 IcLayout.validityCellBaseOffset)
-            a.Emit(Mc.add Reg.R1 Reg.R2)
-            a.Emit(Mc.zero Reg.R2)
-            a.Emit(Mc.st32 Reg.R1 0 Reg.R2)
-            a.Bind wtNoCell
-            a.Emit(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-            a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryShapeOffset 0 + 4))
-            a.Emit(Mc.st32 Reg.R0 IcLayout.objShape Reg.R2)
-            a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objSlots)
-            a.Emit(Mc.add Reg.R0 heapBaseReg)
-            a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryByteOffset 0))
-            a.Emit(Mc.shlImm Reg.R2 2)
-            a.Emit(Mc.addImm Reg.R2 4)
-            a.Emit(Mc.add Reg.R0 Reg.R2)
-            a.Emit(Mc.mov Reg.R1 Reg.R0)
-            a.Bind ownStore
-            a.Emit(Mc.zero Reg.R2)
-            a.Jump(fin)
-            if icTrySetDynAddr <> 0L then
-                a.Bind ownDynMap
-                a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objDynMapRef)
-                a.Branch(CZero Reg.R2, slow)
-                a.Emit(movImmBest Reg.R2 2L)
-                a.Jump(fin)
-            a.Bind slow
-            a.Emit(movImmBest Reg.R2 1L)
-            a.Bind fin)
-    let oldShapeBytes =
-        asmBytes (fun a ->
-            let zeroShape = a.NewLabel()
-            let fwdLoop = a.NewLabel()
-            let fwdDone = a.NewLabel()
-            let fin = a.NewLabel()
-            a.Emit(loadAtomToBytes ctx obj Reg.R0)
-            a.Branch(CZero Reg.R0, zeroShape)
-            a.Branch(CTest(false, Machine.W64, Reg.R0, Imm Value.tagMask), zeroShape)
-            a.Emit(Obj.absFromRef Reg.R0 Reg.R0)
-            a.Bind fwdLoop
-            a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
-            a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 7L), fwdDone)
-            a.Emit(Mc.ld32 Reg.R0 Reg.R0 4)
-            a.Branch(CZero Reg.R0, zeroShape)
-            a.Emit(Obj.absFromRef Reg.R0 Reg.R0)
-            a.Jump(fwdLoop)
-            a.Bind fwdDone
-            a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 2L), zeroShape)
-            a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
-            a.Jump(fin)
-            a.Bind zeroShape
-            a.Emit(Mc.zero Reg.R2)
-            a.Bind fin)
     LabelBlock [
         yield (lbl "fast", seqList [
             loadAtom ctx obj
-            Instr(icSetFastBytes)
+            Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
+            CallLeaf(icSetFastLeaf proxyShapeId (icTrySetDynAddr <> 0L))
             Br(Cond.CZero Reg.R2, lbl "f_own_store", lbl (if icTrySetDynAddr <> 0L then "f_miss" else "slow"))
         ])
         if icTrySetDynAddr <> 0L then
@@ -9323,7 +9585,8 @@ let private icSetViaSlowPathS
               raiseAllocPtrToR1 ()
               (Context.syncAllocPtr ())
               reserveOutgoing reserve
-              Instr(oldShapeBytes)
+              loadAtom ctx obj
+              CallLeaf(icOldShapeLeaf ())
               storeOutgoingWord 3 Reg.R2
               loadAtom ctx obj
               storeOutgoingWord 0 Reg.R0
@@ -9466,14 +9729,16 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
 
         | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
             let exnChainOffset = Context.ExceptionHandlerChain
-            let liveAtEntry = LiveBits.union (freeVRegsCached ctx body) (freeVRegsCached ctx afterBody)
+            let handlerLive = freeVRegsCached ctx afterBody
+            let initCatchBodySlots = ensureCatchBodyDefinedVRegsOnStack ctx handlerLive
+            let liveAtEntry = LiveBits.union (freeVRegsCached ctx body) handlerLive
             let saveInstrs = pushCatchSavedRegs ctx liveAtEntry
             let restoreInstrs = restoreCatchSavedRegs ()
             // Ensure normal exits from the try body always pop the catch frame before leaving scope.
             let bodyLocalLabels = collectLabelsInExpr body
             let bodyWithPop = ensurePopCatchOnNormalExit bodyLocalLabels body
             let setup = seqList (
-                saveInstrs @ linkCatchFrame handlerLabel @ [ Js.Asm.StructuredAsm.Goto "body" ])
+                initCatchBodySlots :: saveInstrs @ linkCatchFrame handlerLabel @ [ Js.Asm.StructuredAsm.Goto "body" ])
             push bodyWithPop (fun bodyCode ->
                 let pop = seqList (
                     unlinkCatchFrame ()
@@ -9494,13 +9759,14 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
             // ThrowWithUnwind only restores RSP/RBP; all other regs are trashed.
             // The handler stub pops these to restore register state from before the try
             // (as updated by any collection inside it: "try / catch and the collector").
-            let liveAtEntry =
-                LiveBits.union (freeVRegsCached ctx body)
-                    (Map.tryFind handlerLabel ctx.LabelLiveIns |> Option.defaultValue ctx.LiveRegisters.Empty)
+            let handlerLive =
+                Map.tryFind handlerLabel ctx.LabelLiveIns |> Option.defaultValue ctx.LiveRegisters.Empty
+            let initCatchBodySlots = ensureCatchBodyDefinedVRegsOnStack ctx handlerLive
+            let liveAtEntry = LiveBits.union (freeVRegsCached ctx body) handlerLive
             let saveInstrs = pushCatchSavedRegs ctx liveAtEntry
             let restoreInstrs = restoreCatchSavedRegs ()
             let setup = seqList (
-                saveInstrs                                            // save all allocatable regs
+                initCatchBodySlots :: saveInstrs                                            // save all allocatable regs
                 @ linkCatchFrame "pc_stub"                            // catch frame -> chain, handler = pc_stub
                 @ [ Goto "pc_body" ])
             push body (fun bodyCode ->
@@ -9686,10 +9952,10 @@ let genFrameInit (ctx: AllocCtx) (initialStackOffset: int) (_frameSize: int) : S
         else
             let slots =
                 [ for off in initialStackOffset .. -8 .. lowOffset do
-                    if ctx.ExnChainSlot <> Some off then yield off ]
+                    if ctx.ExnChainSlot <> Some off && not (ctx.CalleeSaveSlots.Values |> Seq.contains off) then yield off ]
             if slots.IsEmpty then
                 Nil
-            elif slots.Length <= 32 then
+            elif slots.Length <= 8 then
                 seqList [
                     yield Instr(Mc.movImm Reg.R2 3L)
                     for off in slots do
@@ -9885,7 +10151,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
     let struct (bindCounts, nonRefs) = bindingFacts labelLiveIns.Registers func.Params func.Body
     let zeroDeadRefSlots = (GcPolicy.current ()).ZeroDeadRefSlots
     let ctx = {
-        FreeRegs = allocatableRegs
+        FreeRegs = callerSavedAllocatableRegs
         FreeStackSlots = []
         FreeRootStackSlots = []
         SpillColors = None
@@ -9922,6 +10188,11 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         IsMainEntry = false
         ArgsAreaRoot = false
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
+        UsedCalleeSaved = System.Collections.Generic.HashSet()
+        VRegsLiveAcrossCalls = System.Collections.Generic.HashSet()
+        ForceStackVRegs = System.Collections.Generic.HashSet()
+        CalleeSaveSlots = System.Collections.Generic.Dictionary()
+        EpilogueBlock = None
         GcStackMapCount = 0
         GcStackMapRootSlots = 0
         GcStackMapBitmapWords = 0
@@ -10187,7 +10458,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
             let struct (bindCounts, nonRefs) = bindingFacts labelLiveIns.Registers func.Params func.Body
             let zeroDeadRefSlots = (GcPolicy.current ()).ZeroDeadRefSlots
             let ctx = {
-                FreeRegs = allocatableRegs
+                FreeRegs = callerSavedAllocatableRegs
                 FreeStackSlots = []
                 FreeRootStackSlots = []
                 SpillColors = None
@@ -10224,6 +10495,11 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 IsMainEntry = false
                 ArgsAreaRoot = argsAreaRootFrameEnabled.Value && not (usesDirectCallAbi jsCallConvention func) && exprReadsArgsArea func.Body
                 AllocatedCallerSaved = System.Collections.Generic.HashSet()
+                UsedCalleeSaved = System.Collections.Generic.HashSet()
+                VRegsLiveAcrossCalls = System.Collections.Generic.HashSet()
+                ForceStackVRegs = System.Collections.Generic.HashSet()
+                CalleeSaveSlots = System.Collections.Generic.Dictionary()
+                EpilogueBlock = None
                 GcStackMapCount = 0
                 GcStackMapRootSlots = 0
                 GcStackMapBitmapWords = 0
@@ -10280,7 +10556,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
     let struct (bindCounts, nonRefs) = bindingFacts mainLabelLiveIns2.Registers [] prog.Main
     let zeroDeadRefSlots = (GcPolicy.current ()).ZeroDeadRefSlots
     let mainCtx = {
-        FreeRegs = allocatableRegs
+        FreeRegs = callerSavedAllocatableRegs
         FreeStackSlots = []
         FreeRootStackSlots = []
         SpillColors = None
@@ -10317,6 +10593,11 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         IsMainEntry = true
         ArgsAreaRoot = false
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
+        UsedCalleeSaved = System.Collections.Generic.HashSet()
+        VRegsLiveAcrossCalls = System.Collections.Generic.HashSet()
+        ForceStackVRegs = System.Collections.Generic.HashSet()
+        CalleeSaveSlots = System.Collections.Generic.Dictionary()
+        EpilogueBlock = None
         GcStackMapCount = 0
         GcStackMapRootSlots = 0
         GcStackMapBitmapWords = 0
@@ -10433,6 +10714,10 @@ type JitCfg = {
     mutable LastSpillOffset: int
     mutable LastSpillReg: Reg
     mutable GcTrampolineHelper: int option
+    mutable IndirectCallHelper: int option
+    mutable HeapExhaustedHelper: int option
+    mutable ThrowWithUnwindHelper: int option
+    mutable ThrowWithUnwindRestoreHelper: int option
 }
 
 let private jitNewBlock (cfg: JitCfg) : int =
@@ -10538,6 +10823,10 @@ let private jitRootLabel (cfg: JitCfg) (name: string) : int =
     idx
 
 let private jitGcTrampolineHelperLabel = "__cps_gc_trampoline_call"
+let private jitIndirectCallHelperLabel = "__cps_check_indirect_call"
+let private jitHeapExhaustedHelperLabel = "__cps_heap_exhausted"
+let private jitThrowWithUnwindHelperLabel = "__cps_throw_with_unwind"
+let private jitThrowWithUnwindRestoreHelperLabel = "__cps_throw_with_unwind_restore"
 
 let private emitJitSafepointMark (cfg: JitCfg) (block: int) (map: GcStackMap) =
     match CodegenThread.AotState with
@@ -10592,6 +10881,37 @@ let private jitEnsureGcTrampolineHelper (cfg: JitCfg) : int =
         | None -> ()
         jitEmit cfg idx (CRaw (Masm.leaveFrame ()))
         jitTerm cfg idx CRet
+        idx
+
+/// Shared per-program indirect-call target validator (JIT mode only).
+/// Expects target address in Reg.R0 with caller's return PC and outgoing args on stack.
+/// On valid executable-interval hit, tail-jumps directly to Reg.R0 preserving stack layout.
+/// On miss, records diagnostics, calls typeErrorThrowAddr (if set), returns Tag.Undefined (3).
+let private jitEnsureIndirectCallHelper (cfg: JitCfg) : int =
+    match cfg.IndirectCallHelper with
+    | Some idx -> idx
+    | None ->
+        let idx = jitRootLabel cfg jitIndirectCallHelperLabel
+        cfg.IndirectCallHelper <- Some idx
+        let okLbl = jitNewBlock cfg
+        let badLbl = jitNewBlock cfg
+        jitEmitExecIntervalGuard cfg idx Reg.R0 okLbl badLbl
+        jitEmit cfg okLbl (CRaw (Mc.jumpReg Reg.R0))
+        jitTerm cfg okLbl CRet
+        jitEmit cfg badLbl (CRaw (Masm.enterFrame ()))
+        if typeErrorThrowAddr <> 0L then
+            jitEmit cfg badLbl (CRaw (Mc.movImmFixed Reg.R2 typeErrorDiagPropHashAddr))
+            jitEmit cfg badLbl (CRaw (Mc.movImmFixed Reg.R1 0UL))
+            jitEmit cfg badLbl (CRaw (Mc.st64 Reg.R2 0 Reg.R1))
+            jitEmit cfg badLbl (CRaw (Mc.movImmFixed Reg.R2 typeErrorDiagReasonAddr))
+            jitEmit cfg badLbl (CRaw (Mc.movImmFixed Reg.R1 2UL))
+            jitEmit cfg badLbl (CRaw (Mc.st64 Reg.R2 0 Reg.R1))
+            jitEmit cfg badLbl (CRaw (Mc.movImmFixed Reg.R2 typeErrorDiagAuxAddr))
+            jitEmit cfg badLbl (CRaw (Mc.st64 Reg.R2 0 Reg.R0))
+            jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
+        jitEmit cfg badLbl (CRaw (Mc.movImmFixed Reg.R0 3UL))
+        jitEmit cfg badLbl (CRaw (Masm.leaveFrame ()))
+        jitTerm cfg badLbl CRet
         idx
 
 /// Flatten a linear S tree (Instr/Seq/Nil/CallAddr/CallLabel/MovAddrSlot/LeaLabel) into CInstrs.
@@ -10785,6 +11105,82 @@ let private jitLoadDirectCallRegisterArgs (ctx: AllocCtx) (cfg: JitCfg) (block: 
                 pending.RemoveAt 0
     cur
 
+/// Shared per-program OOM helper for inline allocations that cannot fit even an empty nursery.
+let private jitEnsureHeapExhaustedHelper (cfg: JitCfg) : int =
+    match cfg.HeapExhaustedHelper with
+    | Some idx -> idx
+    | None ->
+        let idx = jitRootLabel cfg jitHeapExhaustedHelperLabel
+        cfg.HeapExhaustedHelper <- Some idx
+        jitEmit cfg idx (CRaw (Masm.enterFrame ()))
+        jitEmit cfg idx (CRaw (pushWords [ Imm 2L; Imm 2L ]))
+        jitFlattenS cfg idx (emitHeapExhaustedCall ()) |> ignore
+        jitEmit cfg idx (CRaw (Masm.leaveFrame ()))
+        jitTerm cfg idx CRet
+        idx
+
+/// Shared per-program ThrowWithUnwind tail-jump helper.
+/// Inputs: R0 = exception value, R1 = siteId (when not AOT), R8 = savedEntryExnChain (when restoreExn).
+/// Reached via CJmp so framePtr/SP remain the throwing function's frame.
+let private jitEnsureThrowWithUnwindHelper (cfg: JitCfg) (restoreExn: bool) : int =
+    let existing = if restoreExn then cfg.ThrowWithUnwindRestoreHelper else cfg.ThrowWithUnwindHelper
+    match existing with
+    | Some idx -> idx
+    | None ->
+        let label = if restoreExn then jitThrowWithUnwindRestoreHelperLabel else jitThrowWithUnwindHelperLabel
+        let idx = jitRootLabel cfg label
+        if restoreExn then cfg.ThrowWithUnwindRestoreHelper <- Some idx
+        else cfg.ThrowWithUnwindHelper <- Some idx
+        let exnChainOffset = Context.ExceptionHandlerChain
+        let twuCountAddr = uint64 (int64 throwWithUnwindCountPtr)
+        let twuValueAddr = uint64 (int64 throwWithUnwindCountPtr + 8L)
+        let twuSiteIdAddr = uint64 (int64 throwWithUnwindCountPtr + 24L)
+        let twuChainAddr = uint64 (int64 throwWithUnwindCountPtr + 32L)
+        let twuAbortAddr = uint64 (int64 throwWithUnwindCountPtr + 40L)
+        let aot = CodegenThread.AotState.IsSome
+        if not aot then
+            jitEmit cfg idx (CRaw (atomicIncQwordBytes twuCountAddr))
+            jitEmit cfg idx (CRaw (Mc.push [Reg.R1; Reg.R2]))
+            jitEmit cfg idx (CRaw (Mc.movImmFixed Reg.R2 twuValueAddr))
+            jitEmit cfg idx (CRaw (Mc.st64 Reg.R2 0 Reg.R0))
+            jitEmit cfg idx (CRaw (Mc.movImmFixed Reg.R2 twuSiteIdAddr))
+            jitEmit cfg idx (CRaw (Mc.st64 Reg.R2 0 Reg.R1))
+            jitEmit cfg idx (CRaw (Mc.pop [Reg.R1; Reg.R2]))
+        jitFlattenS cfg idx (storeContextField Context.ExceptionValue Reg.R0) |> ignore
+        jitFlattenS cfg idx (loadContextField Reg.R2 exnChainOffset) |> ignore
+        if not aot then
+            jitEmit cfg idx (CRaw (Mc.movImmFixed Reg.R9 twuChainAddr))
+            jitEmit cfg idx (CRaw (Mc.st64 Reg.R9 0 Reg.R2))
+        let abortBlock = jitNewBlock cfg
+        let unwindBlock = jitNewBlock cfg
+        jitTerm cfg idx (CJcc(Cond.CZero Reg.R2, abortBlock, unwindBlock))
+        jitEmit cfg unwindBlock (CRaw (CatchFrame.loadFromBytes Reg.R8 Reg.R2 CatchFrame.handlerSlot))
+        jitEmit cfg unwindBlock (CRaw (CatchFrame.loadFromBytes framePtr Reg.R2 CatchFrame.savedFramePtrSlot))
+        jitEmit cfg unwindBlock (CRaw (Mc.ld64 Reg.R9 Reg.R2 0))
+        jitFlattenS cfg unwindBlock (storeContextField exnChainOffset Reg.R9) |> ignore
+        jitEmit cfg unwindBlock (CRaw (Mc.mov Reg.SP Reg.R2))
+        jitEmit cfg unwindBlock (CRaw (Mc.jumpReg Reg.R8))
+        jitTerm cfg unwindBlock CRet
+        if aot then
+            jitFlattenS cfg abortBlock (aotUncaughtThrow ()) |> ignore
+            jitTerm cfg abortBlock CRet
+        else
+            jitEmit cfg abortBlock (CRaw (atomicIncQwordBytes twuAbortAddr))
+            if restoreExn then
+                jitFlattenS cfg abortBlock (storeContextField Context.ExceptionHandlerChain Reg.R8) |> ignore
+            jitFlattenS cfg abortBlock (loadContextField Reg.R7 Context.EntryRBP) |> ignore
+            jitFlattenS cfg abortBlock ((Context.syncAllocPtr ())) |> ignore
+            let abortEntryBlock = jitNewBlock cfg
+            let abortNoEntryBlock = jitNewBlock cfg
+            jitTerm cfg abortBlock (CJcc(Cond.CZero Reg.R7, abortNoEntryBlock, abortEntryBlock))
+            jitFlattenS cfg abortEntryBlock (Frame.restoreManagedPreservedFrom Reg.R7) |> ignore
+            jitEmit cfg abortEntryBlock (CRaw (Mc.mov framePtr Reg.R7))
+            jitFlattenS cfg abortEntryBlock (Frame.leave ()) |> ignore
+            jitTerm cfg abortEntryBlock CRet
+            jitFlattenS cfg abortNoEntryBlock (Frame.leave ()) |> ignore
+            jitTerm cfg abortNoEntryBlock CRet
+        idx
+
 let private jitGcCheckForAllocation (ctx: AllocCtx) (cfg: JitCfg) (block: int) (callerSavedRegs: Reg list) (allocationBytes: int) : int =
     if not (hasGcTrampoline ()) then
         block
@@ -10821,11 +11217,8 @@ let private jitGcCheckForAllocation (ctx: AllocCtx) (cfg: JitCfg) (block: int) (
             trig <- jitFlattenS cfg trig (Instr(Mc.sub Reg.R1 Reg.R2))
             trig <- jitFlattenS cfg trig (loadContextField Reg.R2 Context.YoungSize)
             jitTerm cfg trig (CJcc(Cond.CLess(Reg.R1, Reg.R2), lblGcOk, lblGcFull))
-            let mutable full = lblGcFull
-            full <- jitFlattenS cfg full (Instr(Mc.alignSp ()))
-            full <- jitFlattenS cfg full (Instr(pushWords [ Imm 2L; Imm 2L ]))
-            full <- jitFlattenS cfg full (emitHeapExhaustedCall ())
-            jitTerm cfg full (CJmp lblGcOk)
+            jitEmit cfg lblGcFull (CCallLabel (jitEnsureHeapExhaustedHelper cfg))
+            jitTerm cfg lblGcFull (CJmp lblGcOk)
         else
             jitTerm cfg lblGcTrig (CJmp lblGcOk)
         lblGcOk
@@ -11370,18 +11763,11 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 jitLoadAtomTo ctx cfg block arg Reg.R1
                 jitEmit cfg block (CRaw (Mc.st64 Reg.SP (8 * i) Reg.R1))
             jitEmit cfg block (CRaw (Mc.ld64 Reg.R0 Reg.SP (args.Length * 8)))
-            let okCallLbl = jitNewBlock cfg
-            let badLbl = jitNewBlock cfg
-            let contLbl = jitNewBlock cfg
-            jitEmitExecIntervalGuard cfg block Reg.R0 okCallLbl badLbl
-            jitEmitIndirectCallBadTarget cfg badLbl Reg.R0 Reg.R1 contLbl
-            // The interval guard clobbers scratch registers that may also hold
-            // the vreg backing `addr`.  Keep using the already validated target
-            // in RAX instead of reloading it from a possibly clobbered home.
-            jitEmit cfg okCallLbl (CRaw (Mc.callReg Reg.R0))
-            emitJitCallSafepointMark ctx cfg okCallLbl true callRootFrame
-            jitTerm cfg okCallLbl (CJmp contLbl)
-            block <- contLbl
+            if CodegenThread.AotState.IsSome then
+                jitEmit cfg block (CRaw (Mc.callReg Reg.R0))
+            else
+                jitEmit cfg block (CCallLabel (jitEnsureIndirectCallHelper cfg))
+            emitJitCallSafepointMark ctx cfg block true callRootFrame
             jitEmit cfg block (CRaw (Mc.adjustSp reserve))
             jitEmit cfg block (CRaw (Mc.pop allocatedCallerSaved))
             callRootFrame |> Option.iter (fun map ->
@@ -11463,19 +11849,12 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitEmit cfg block (CRaw (Mc.st64 Reg.SP 8 Reg.R0))
             block <- jitFlattenS cfg block (loadCallValueTo ctx thisArg Reg.R0)
             jitEmit cfg block (CRaw (Mc.st64 Reg.SP 0 Reg.R0))
-            jitEmit cfg block (CRaw (Mc.ld64 Reg.R1 Reg.SP ((argCount + 2) * 8)))
-            let okCallLbl = jitNewBlock cfg
-            let badLbl = jitNewBlock cfg
-            let contLbl = jitNewBlock cfg
-            jitEmitExecIntervalGuard cfg block Reg.R1 okCallLbl badLbl
-            jitEmitIndirectCallBadTarget cfg badLbl Reg.R1 Reg.R0 contLbl
-            // The interval guard clobbers scratch registers that may also hold
-            // the vreg backing `addr`.  Keep using the already validated target
-            // in RCX instead of reloading it from a possibly clobbered home.
-            jitEmit cfg okCallLbl (CRaw (Mc.callReg Reg.R1))
-            emitJitCallSafepointMark ctx cfg okCallLbl true callRootFrame
-            jitTerm cfg okCallLbl (CJmp contLbl)
-            block <- contLbl
+            jitEmit cfg block (CRaw (Mc.ld64 Reg.R0 Reg.SP ((argCount + 2) * 8)))
+            if CodegenThread.AotState.IsSome then
+                jitEmit cfg block (CRaw (Mc.callReg Reg.R0))
+            else
+                jitEmit cfg block (CCallLabel (jitEnsureIndirectCallHelper cfg))
+            emitJitCallSafepointMark ctx cfg block true callRootFrame
             jitEmit cfg block (CRaw (Mc.adjustSp reserve))
             jitEmit cfg block (CRaw (Mc.pop allocatedCallerSaved))
             callRootFrame |> Option.iter (fun map ->
@@ -11595,9 +11974,13 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                         jitTerm cfg curBlock CRet
                     else
                         jitFlattenS cfg curBlock (loadAtom ctx atom) |> ignore
-                        jitFlattenS cfg curBlock (restoreEntryExnChain ctx) |> ignore
-                        jitFlattenS cfg curBlock (Frame.leave ()) |> ignore
-                        jitTerm cfg curBlock CRet
+                        match ctx.EpilogueBlock with
+                        | Some epi ->
+                            jitTerm cfg curBlock (CJmp epi)
+                        | None ->
+                            jitFlattenS cfg curBlock (restoreEntryExnChain ctx) |> ignore
+                            jitFlattenS cfg curBlock (Frame.leave ()) |> ignore
+                            jitTerm cfg curBlock CRet
                     deliver itemCont (jitNewBlock cfg)
                     iterating <- false
 
@@ -11680,7 +12063,9 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     let popBlock = jitNewBlock cfg
                     let handlerBlock = jitLabel cfg handlerLabel
                     let afterBlock = jitNewBlock cfg
-                    let liveAtEntry = LiveBits.union (freeVRegsCached ctx body) (freeVRegsCached ctx afterBody)
+                    let handlerLive = freeVRegsCached ctx afterBody
+                    jitFlattenS cfg curBlock (ensureCatchBodyDefinedVRegsOnStack ctx handlerLive) |> ignore
+                    let liveAtEntry = LiveBits.union (freeVRegsCached ctx body) handlerLive
                     for s in pushCatchSavedRegs ctx liveAtEntry do jitFlattenS cfg curBlock s |> ignore
                     jitEmit cfg curBlock (CRaw (CatchFrame.reserveBytes ()))
                     jitFlattenS cfg curBlock (loadContextField Reg.R2 exnChainOffset) |> ignore
@@ -11711,9 +12096,10 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     let exnChainOffset = Context.ExceptionHandlerChain
                     let bodyBlock = jitNewBlock cfg
                     let stubBlock = jitNewBlock cfg
-                    let liveAtEntry =
-                        LiveBits.union (freeVRegsCached ctx body)
-                            (Map.tryFind handlerLabel ctx.LabelLiveIns |> Option.defaultValue ctx.LiveRegisters.Empty)
+                    let handlerLive =
+                        Map.tryFind handlerLabel ctx.LabelLiveIns |> Option.defaultValue ctx.LiveRegisters.Empty
+                    jitFlattenS cfg curBlock (ensureCatchBodyDefinedVRegsOnStack ctx handlerLive) |> ignore
+                    let liveAtEntry = LiveBits.union (freeVRegsCached ctx body) handlerLive
                     for s in pushCatchSavedRegs ctx liveAtEntry do jitFlattenS cfg curBlock s |> ignore
                     jitEmit cfg curBlock (CRaw (CatchFrame.reserveBytes ()))
                     jitFlattenS cfg curBlock (loadContextField Reg.R2 exnChainOffset) |> ignore
@@ -11733,62 +12119,22 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                         deliver itemCont bodyCont)
                     iterating <- false
 
-                | TerminalExpr(ThrowWithUnwind(ctxAddr, value)) ->
+                | TerminalExpr(ThrowWithUnwind(_ctxAddr, value)) ->
                     CodegenThread.TwuSiteCounter <- CodegenThread.TwuSiteCounter + 1
                     let siteId = CodegenThread.TwuSiteCounter
-                    let exnChainOffset = Context.ExceptionHandlerChain
-                    let twuCountAddr = uint64 (int64 throwWithUnwindCountPtr)
-                    let twuValueAddr = uint64 (int64 throwWithUnwindCountPtr + 8L)
-                    let twuSiteIdAddr = uint64 (int64 throwWithUnwindCountPtr + 24L)
                     let aot = CodegenThread.AotState.IsSome
                     jitFlattenS cfg curBlock (loadAtom ctx value) |> ignore
                     if not aot then
-                        jitEmit cfg curBlock (CRaw (atomicIncQwordBytes twuCountAddr))
-                        jitEmit cfg curBlock (CRaw (Mc.push [Reg.R1; Reg.R2]))
-                        jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R1 twuValueAddr))
-                        jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R1 0 Reg.R0))
-                        jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R1 twuSiteIdAddr))
-                        jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R2 (uint64 siteId)))
-                        jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R1 0 Reg.R2))
-                        jitEmit cfg curBlock (CRaw (Mc.pop [Reg.R1; Reg.R2]))
-                    // The exception value goes to the context now (R0 keeps it too):
-                    // both paths below need it there, and nothing below clobbers R0.
-                    jitFlattenS cfg curBlock (storeContextField Context.ExceptionValue Reg.R0) |> ignore
-                    jitFlattenS cfg curBlock (loadContextField Reg.R2 exnChainOffset) |> ignore
-                    let twuChainAddr = uint64 (int64 throwWithUnwindCountPtr + 32L)
-                    // R9 as the address temp: no throw target reads it (the unwind
-                    // path below overwrites it; R9 is not preserved across calls).
-                    if not aot then
-                        jitEmit cfg curBlock (CRaw (Mc.movImmFixed Reg.R9 twuChainAddr))
-                        jitEmit cfg curBlock (CRaw (Mc.st64 Reg.R9 0 Reg.R2))
-                    let abortBlock = jitNewBlock cfg
-                    let unwindBlock = jitNewBlock cfg
-                    jitTerm cfg curBlock (CJcc(Cond.CZero Reg.R2, abortBlock, unwindBlock))
-                    jitEmit cfg unwindBlock (CRaw (CatchFrame.loadFromBytes Reg.R8 Reg.R2 CatchFrame.handlerSlot))
-                    jitEmit cfg unwindBlock (CRaw (CatchFrame.loadFromBytes framePtr Reg.R2 CatchFrame.savedFramePtrSlot))
-                    jitEmit cfg unwindBlock (CRaw (Mc.ld64 Reg.R9 Reg.R2 0))
-                    jitFlattenS cfg unwindBlock (storeContextField exnChainOffset Reg.R9) |> ignore
-                    jitEmit cfg unwindBlock (CRaw (Mc.mov Reg.SP Reg.R2))
-                    jitEmit cfg unwindBlock (CRaw (Mc.jumpReg Reg.R8))
-                    jitTerm cfg unwindBlock CRet
-                    let twuAbortAddr = uint64 (int64 throwWithUnwindCountPtr + 40L)
-                    if aot then
-                        jitFlattenS cfg abortBlock (aotUncaughtThrow ()) |> ignore
-                        jitTerm cfg abortBlock CRet
-                    else
-                        jitEmit cfg abortBlock (CRaw (atomicIncQwordBytes twuAbortAddr))
-                        jitFlattenS cfg abortBlock (restoreEntryExnChain ctx) |> ignore
-                        jitFlattenS cfg abortBlock (loadContextField Reg.R7 Context.EntryRBP) |> ignore
-                        jitFlattenS cfg abortBlock ((Context.syncAllocPtr ())) |> ignore
-                        let abortEntryBlock = jitNewBlock cfg
-                        let abortNoEntryBlock = jitNewBlock cfg
-                        jitTerm cfg abortBlock (CJcc(Cond.CZero Reg.R7, abortNoEntryBlock, abortEntryBlock))
-                        jitFlattenS cfg abortEntryBlock (Frame.restoreManagedPreservedFrom Reg.R7) |> ignore
-                        jitEmit cfg abortEntryBlock (CRaw (Mc.mov framePtr Reg.R7))
-                        jitFlattenS cfg abortEntryBlock (Frame.leave ()) |> ignore
-                        jitTerm cfg abortEntryBlock CRet
-                        jitFlattenS cfg abortNoEntryBlock (Frame.leave ()) |> ignore
-                        jitTerm cfg abortNoEntryBlock CRet
+                        jitEmit cfg curBlock (CRaw (movImmBest Reg.R1 (int64 siteId)))
+                    let restoreExn =
+                        if aot then false
+                        else
+                            match ctx.ExnChainSlot with
+                            | Some slot ->
+                                jitFlattenS cfg curBlock (loadStackSlotToReg slot Reg.R8) |> ignore
+                                true
+                            | None -> false
+                    jitTerm cfg curBlock (CJmp (jitEnsureThrowWithUnwindHelper cfg restoreExn))
                     deliver itemCont (jitNewBlock cfg)
                     iterating <- false
 
@@ -11839,6 +12185,65 @@ let private reportNativeFrame observer frameSize isMain =
 // expression-keyed caches), and the mutable CFG builder are needed only until
 // the final CFunc is built. Keep them out of the frame that emits its bytes.
 [<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+/// Populate ctx.VRegsLiveAcrossCalls and ctx.ForceStackVRegs before allocation begins.
+let private computeVRegsLiveAcrossCalls (ctx: AllocCtx) (body: Expr) =
+    let collectBinders (root: Expr) =
+        let binders = System.Collections.Generic.HashSet<int>()
+        let bw = System.Collections.Generic.Stack<Expr>()
+        bw.Push root
+        while bw.Count > 0 do
+            let n = bw.Pop()
+            match exprBinder n with
+            | ValueSome v -> binders.Add v.Id |> ignore
+            | ValueNone -> ()
+            iterExprSteps bw.Push n
+        binders
+    let markForceStack (handlerLive: LiveRegSet) (tryBody: Expr) =
+        let binders = collectBinders tryBody
+        for v in typedLiveRegs ctx.LiveRegisters handlerLive do
+            if binders.Contains v.Id then
+                ctx.ForceStackVRegs.Add v |> ignore
+                ctx.ReleaseProtected.Add v |> ignore
+    let mark (bound: VReg) (rest: Expr) =
+        let live = freeVRegsCached ctx rest
+        let except = ctx.LiveRegisters.Dense bound.Id
+        for ci = 0 to live.Length - 1 do
+            let c = live.[ci]
+            if not (isNull c) then
+                let first = ci * c.Length
+                for j = 0 to c.Length - 1 do
+                    let mutable bits = c.[j]
+                    while bits <> 0UL do
+                        let d = ((first + j) <<< 6) + System.Numerics.BitOperations.TrailingZeroCount bits
+                        bits <- bits &&& (bits - 1UL)
+                        if d <> except then
+                            ctx.VRegsLiveAcrossCalls.Add(ctx.LiveRegisters.[d]) |> ignore
+    let work = System.Collections.Generic.Stack<Expr>()
+    work.Push body
+    while work.Count > 0 do
+        let node = work.Pop()
+        match node with
+        | Call(vr, target, _, rest) ->
+            if Map.tryFind target ctx.FunctionMaySafepoints <> Some false then mark vr rest
+        | CallIndirect(vr, _, _, rest)
+        | JsCall(vr, _, _, _, rest)
+        | JsCallIndirect(vr, _, _, _, rest)
+        | LetICGet(vr, _, _, _, rest)
+        | LetICSet(vr, _, _, _, _, _, _, rest) ->
+            mark vr rest
+        | LetPrim(vr, prim, _, rest) ->
+            match prim with
+            | LowOp _ -> ()
+            | _ -> mark vr rest
+        | PushCatch(handlerLabel, tryBody) ->
+            match Map.tryFind handlerLabel ctx.LabelLiveIns with
+            | Some handlerLive -> markForceStack handlerLive tryBody
+            | None -> ()
+        | PushCatchFrame(_, _, tryBody, afterBody) ->
+            markForceStack (freeVRegsCached ctx afterBody) tryBody
+        | _ -> ()
+        iterExprSteps work.Push node
+
 let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) frameObserver : CFunc =
     let directPrimBranch = directPrimBranchEnabled()
     let prog = LowIR.normalizeSemanticBuiltinProgram prog
@@ -11867,7 +12272,11 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
           LastSpillBlock = -1
           LastSpillOffset = 0
           LastSpillReg = Reg.R0
-          GcTrampolineHelper = None }
+          GcTrampolineHelper = None
+          IndirectCallHelper = None
+          HeapExhaustedHelper = None
+          ThrowWithUnwindHelper = None
+          ThrowWithUnwindRestoreHelper = None }
 
     // Pre-allocate entry blocks for main + all functions
     let _ = jitRootLabel cfg "<main>"
@@ -11961,6 +12370,11 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             IsMainEntry = false
             ArgsAreaRoot = argsAreaRootFrameEnabled.Value && not (usesDirectRegCallAbi directRegCallAbiFunctions func) && not (usesDirectCallAbi jsCallConvention func) && exprReadsArgsArea func.Body
             AllocatedCallerSaved = System.Collections.Generic.HashSet()
+            UsedCalleeSaved = System.Collections.Generic.HashSet()
+            VRegsLiveAcrossCalls = System.Collections.Generic.HashSet()
+            ForceStackVRegs = System.Collections.Generic.HashSet()
+            CalleeSaveSlots = System.Collections.Generic.Dictionary()
+            EpilogueBlock = None
             GcStackMapCount = 0
             GcStackMapRootSlots = 0
             GcStackMapBitmapWords = 0
@@ -11969,6 +12383,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             LocalRaStackReuses = 0
         }
         planSpills ctx func.Params func.Body
+        computeVRegsLiveAcrossCalls ctx func.Body
         let tCtx = markFunc ()
         // Step 1: allocate params and build loadParams S tree
         let loadParams =
@@ -11990,8 +12405,10 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             else
                 genJsCallParamLoad ctx func
         let tParams = markFunc ()
-        // Step 2: compile body to a temporary block
+        // Step 2: compile body to a temporary block (with shared epilogue)
         let bodyStartBlock = jitNewBlock cfg
+        let epilogueBlock = jitNewBlock cfg
+        ctx.EpilogueBlock <- Some epilogueBlock
         let swFunc = System.Diagnostics.Stopwatch.StartNew()
         let icBefore = CodegenThread.IcGetCounter
         let blocksBefore = cfg.Blocks.Count
@@ -12014,7 +12431,12 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             eprintfn "[jit-codegen-func] '%s' compiled in %dms (frame=%d blocks=%d)" func.Name tFunc (computeFrameSize ctx initialStackOffset) blocksCreated
             eprintfn "  icgets=%d heapload=%d heapstore=%d allocptr=%d callind=%d jscallind=%d" icCount (CodegenThread.DiagLetHeapLoad-hlBefore) (CodegenThread.DiagHeapStore-hsBefore) (CodegenThread.DiagLetAllocPtr-apBefore) (CodegenThread.DiagCallIndirect-ciBefore) (CodegenThread.DiagJsCallIndirect-jcBefore)
             eprintfn "  flattenS calls=%d fallbacks=%d" (CodegenThread.DiagFlattenSCalls-flatBefore) (CodegenThread.DiagFlattenSFallback-flatFallBefore)
-        // Step 3: compute frame size
+        // Step 3: allocate callee-saved register slots, then compute frame size
+        for reg in calleeSavedAllocatableRegs do
+            if ctx.UsedCalleeSaved.Contains reg then
+                let slot = ctx.StackOffset
+                ctx.StackOffset <- slot - 8
+                ctx.CalleeSaveSlots.[reg] <- slot
         let frameSize = computeFrameSize ctx initialStackOffset
         match CodegenThread.AotState with
         | Some aot -> aot.FuncFrameSizes.[func.Name] <- frameSize
@@ -12033,13 +12455,26 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             for (vr, loc) in entries do
                 eprintfn "  %O -> %A" vr loc
         | _ -> ()
+        let saveCalleeRegs =
+            [ for KeyValue(reg, slot) in ctx.CalleeSaveSlots do
+                yield storeRegToStackSlot slot reg ] |> seqList
+        let restoreCalleeRegs =
+            [ for KeyValue(reg, slot) in ctx.CalleeSaveSlots do
+                yield loadStackSlotToReg slot reg ] |> seqList
         // Step 4: build prologue S tree
         let prologue = seqList [
             (Frame.enter ())
             genStackAlloc func.Name frameSize
             genFrameInit ctx initialStackOffset frameSize
+            initForceStackRootSlots ctx
+            saveCalleeRegs
             saveEntryExnChain ctx
         ]
+        // Populate shared epilogue block
+        jitFlattenS cfg epilogueBlock (restoreEntryExnChain ctx) |> ignore
+        jitFlattenS cfg epilogueBlock restoreCalleeRegs |> ignore
+        jitFlattenS cfg epilogueBlock (Frame.leave ()) |> ignore
+        jitTerm cfg epilogueBlock CRet
         // Step 5: emit prologue + loadParams to entry block, connect to body
         let funcEntryBlock = cfg.Labels.[func.Name]
         let afterPrologue = jitFlattenS cfg funcEntryBlock prologue
@@ -12123,6 +12558,11 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         IsMainEntry = true
         ArgsAreaRoot = false
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
+        UsedCalleeSaved = System.Collections.Generic.HashSet()
+        VRegsLiveAcrossCalls = System.Collections.Generic.HashSet()
+        ForceStackVRegs = System.Collections.Generic.HashSet()
+        CalleeSaveSlots = System.Collections.Generic.Dictionary()
+        EpilogueBlock = None
         GcStackMapCount = 0
         GcStackMapRootSlots = 0
         GcStackMapBitmapWords = 0
@@ -12131,6 +12571,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         LocalRaStackReuses = 0
     }
     planSpills mainCtx [] prog.Main
+    computeVRegsLiveAcrossCalls mainCtx prog.Main
     let argReg = entryContextReg
     let mainBodyStartBlock = jitNewBlock cfg
     let swMain = System.Diagnostics.Stopwatch.StartNew()
@@ -12167,6 +12608,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         Context.loadPinnedRegsFrom argReg
         (conditionalSetEntryRBP ())
         genFrameInit mainCtx mainInitialStackOffset mainFrameSize
+        initForceStackRootSlots mainCtx
         saveEntryExnChain mainCtx
     ]
     let mainEntryBlock = cfg.Labels.["<main>"]
@@ -12278,8 +12720,14 @@ let compileProgramToAotModule
                     yield "<main>"
                     for f in prog.Functions do
                         yield f.Name
-                    if Map.containsKey jitGcTrampolineHelperLabel labelOffsets then
-                        yield jitGcTrampolineHelperLabel
+                    for helperLabel in [
+                        jitGcTrampolineHelperLabel
+                        jitIndirectCallHelperLabel
+                        jitHeapExhaustedHelperLabel
+                        jitThrowWithUnwindHelperLabel
+                        jitThrowWithUnwindRestoreHelperLabel ] do
+                        if Map.containsKey helperLabel labelOffsets then
+                            yield helperLabel
                 }
                 |> Seq.distinct
                 |> Seq.choose (fun name ->

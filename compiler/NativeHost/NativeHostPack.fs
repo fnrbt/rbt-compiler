@@ -60,7 +60,7 @@ let private zeroResult = Instr(Mc.zero inlineResult)
 
 /// The registers the code around a primop needs kept (all allocatable ones when unknown).
 let private savedRegs (a: InlineEmitArgs) =
-    defaultArg a.CallerSavedRegs allocatableRegs
+    defaultArg a.CallerSavedRegs callerSavedAllocatableRegs
 
 /// R0 := address of context word `off` + `disp` (literal offsets fold into the displacement).
 let private ctxWordMem (a: InlineEmitArgs) (offAtom: Atom) : S * Mem =

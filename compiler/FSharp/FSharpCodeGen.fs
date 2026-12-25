@@ -40,10 +40,10 @@ let private ft = FReg.F0
 /// need preserved, topped up with live ones. Returns (registers, the live ones among them,
 /// which the sequence saves and restores with one batched push / pop).
 let private extraScratch (a: InlineEmitArgs) (n: int) : Reg list * Reg list =
-    let live = defaultArg a.CallerSavedRegs allocatableRegs
+    let live = defaultArg a.CallerSavedRegs callerSavedAllocatableRegs
     let isLive r = List.contains r live
     let chosen =
-        (allocatableRegs |> List.filter (isLive >> not)) @ (allocatableRegs |> List.filter isLive)
+        (callerSavedAllocatableRegs |> List.filter (isLive >> not)) @ (callerSavedAllocatableRegs |> List.filter isLive)
         |> List.take n
     chosen, chosen |> List.filter isLive
 
