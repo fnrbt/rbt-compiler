@@ -119,9 +119,9 @@ let private contextCase =
           "module M ="
           "    open Native"
           "    let main (x: int64) : int64 ="
-          "        // AllocPtr (0) and HeapBase (48) of the RuntimeContext; the heap base is the context + 1568."
+          "        // AllocPtr (0) and HeapBase (48) of the RuntimeContext; the heap base is the context + 1584."
           "        let ctx = ctxSelfAddr ()"
-          "        let heapOk = if ctxRead64 48L = ctx + 1568L then 1L else 0L"
+          "        let heapOk = if ctxRead64 48L = ctx + 1584L then 1L else 0L"
           "        let before = ctxRead64 0L"
           "        let xs = [ x; x + 1L ]"
           "        let after = ctxRead64 0L"
@@ -267,7 +267,7 @@ let private twoHeapsCase =
           "        write64 (top + 8L) 0L"
           "        write64 areaB top"
           "        write64 (areaB + 8L) 0L"
-          "        write64 (areaB + 16L) (ctxB + 1568L + wref)"
+          "        write64 (areaB + 16L) (ctxB + 1584L + wref)"
           "        let mutable total = 0L"
           "        let mutable r = 0L"
           "        while r < 12L do"
@@ -300,7 +300,7 @@ let private slotSetCase =
           "    let main (x: int64) : int64 ="
           "        big.[0] <- 1L"
           "        let ctxA = ctxSelfAddr ()"
-          "        let hbA = ctxA + 1568L"
+          "        let hbA = ctxA + 1584L"
           "        let ctxB = rtHeapWindowInit (read64 (x + 16L)) 196608L 0L 0L 64L 16L"
           "        write64 x ctxB"
           "        let areaA = x + 64L"
@@ -342,7 +342,7 @@ let private slotSetCase =
           "        write64 (top + 8L) 0L"
           "        write64 areaB top"
           "        write64 (areaB + 8L) 0L"
-          "        write64 (areaB + 16L) (ctxB + 1568L + wref)"
+          "        write64 (areaB + 16L) (ctxB + 1584L + wref)"
           "        mine <- (fun v -> v + 1000L)"
           "        let mutable total = 0L"
           "        let mutable r = 0L"
@@ -480,7 +480,8 @@ let runAll () : int =
                       GcTrampolineSymbol = Some "rt_gc"
                       HeapExhaustedSymbol = Some "rt_oom"
                       OldAllocSymbol = None
-                      DropUnreachableFunctions = false }
+                      DropUnreachableFunctions = false
+                      NoAllocSysVExports = [] }
                 let m = Js.NativeHostBackend.Runtime.aotModule opts
                 let exported = m.Symbols |> Array.filter (fun s -> s.IsExported) |> Array.map (fun s -> s.Name) |> Set.ofArray
                 let wanted = set [ "rt_gc_collect"; "gc_collect"; "rt_heap_window_init"; "rt_copy_graph" ]

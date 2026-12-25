@@ -23,7 +23,7 @@ open System.IO
 open Js.Native
 
 let private usage () =
-    eprintfn "usage: rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--sources-from LISTFILE] FILE..."
+    eprintfn "usage: rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--dynamic-rbo] [--export NAME]... [--sources-from LISTFILE] FILE..."
     eprintfn "       rbtc --run [--buffer BYTES] [--dump WORDS] [--entry NAME] [--arg N]... [--define SYM]... FILE..."
     2
 
@@ -36,6 +36,9 @@ let main argv =
     let defines = ResizeArray<string>()
     let mutable bad = false
     let mutable kernel = false
+    let mutable preemptPoll = false
+    let mutable dynamicRbo = false
+    let extraExports = ResizeArray<string>()
     let mutable run = false
     let mutable buffer = 0
     let mutable dump = 0
@@ -53,6 +56,9 @@ let main argv =
             | _ -> bad <- true
         | "--define" | "-d" -> defines.Add(next ())
         | "--kernel" -> kernel <- true
+        | "--preempt-poll" -> preemptPoll <- true
+        | "--dynamic-rbo" -> dynamicRbo <- true
+        | "--export" -> extraExports.Add(next ())
         | "--run" -> run <- true
         | "--buffer" ->
             match Int32.TryParse(next ()) with
@@ -79,7 +85,7 @@ let main argv =
         let mem = if buffer > 0 then Runtime.InteropServices.NativeMemory.AllocZeroed(unativeint buffer) else NativeInterop.NativePtr.nullPtr<byte> |> NativeInterop.NativePtr.toVoidPtr
         try
             try
-                let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines }
+                let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines; PreemptPoll = preemptPoll; DynamicRbo = dynamicRbo; ExtraExports = List.ofSeq extraExports }
                 let p = int64 (NativeInterop.NativePtr.toNativeInt (NativeInterop.NativePtr.ofVoidPtr<byte> mem))
                 let r = AotFrontDoor.runNative opts (if buffer > 0 then [ p ] else [])
                 printfn "result %d" r
@@ -95,7 +101,7 @@ let main argv =
     | Some outPath ->
         try
             let sw = Diagnostics.Stopwatch.StartNew()
-            let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines }
+            let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines; PreemptPoll = preemptPoll; DynamicRbo = dynamicRbo; ExtraExports = List.ofSeq extraExports }
             let m = AotFrontDoor.compile opts
             File.WriteAllBytes(outPath, Js.Asm.AotObject.writeModule m)
             printfn "rbtc: %s: text=%d rodata=%d data=%d symbols=%d relocs=%d datarelocs=%d (%d ms)"

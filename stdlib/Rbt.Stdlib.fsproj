@@ -8,6 +8,7 @@
     <Compile Include="BitConverter.fs" />
     <Compile Include="Calendar.fs" />
     <Compile Include="Collections.fs" />
+    <Compile Include="Math.fs" />
     <Compile Include="Trig.fs" />
     <Compile Include="Text.fs" />
     <Compile Include="BigInt.fs" />

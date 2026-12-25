@@ -819,6 +819,86 @@ let selfTailCallsToLoops (program: Program) : Program =
             { f with Body = MultiLabel [ ("__self_tail_entry_" + f.Name, [], entry); (loopLabel, fresh, body) ] }
     { program with Functions = program.Functions |> List.map convert }
 
+/// Insert safe-point preemption polls (`LowBuiltin "__rbt_preempt_poll"`) at
+/// loop back-edges and entries of non-leaf functions, skipping any function
+/// matched by `skipFunc` (e.g. `[<NoAlloc>]`, `[<NoPreempt>]`, SysV exports).
+/// Must run after `selfTailCallsToLoops` and before safepoint/address passes.
+let insertPreemptPolls (skipFunc: string -> bool) (program: Program) : Program =
+    let hasCallOrBackEdge (body: Expr) : bool =
+        let mutable found = false
+        let rec scan (seen: Set<string>) (e: Expr) =
+            if not found then
+                match e with
+                | Call _ | CallIndirect _ | CallDirect _ | JsCall _ | JsCallIndirect _ ->
+                    found <- true
+                | Goto target when seen.Contains target -> found <- true
+                | GotoArgs(target, _) when seen.Contains target -> found <- true
+                | Label(name, b) -> scan (seen.Add name) b
+                | MultiLabel blocks ->
+                    let mutable s = seen
+                    for (name, _, b) in blocks do
+                        s <- s.Add name
+                        scan s b
+                | _ -> iterExprSteps (scan seen) e
+        scan Set.empty body
+        found
+    let instrument (f: FunDef) : FunDef =
+        if skipFunc f.Name then f
+        else
+            let mutable next = 1 + List.fold (fun m (p: VReg) -> max m p.Id) (exprMaxVReg f.Body) f.Params
+            let freshDummy () =
+                let v = VReg.stated next ValueKind.Int
+                next <- next + 1
+                v
+            let wrapPoll rest =
+                LetPrim(freshDummy (), LowBuiltin "__rbt_preempt_poll", [], rest)
+            let rec rw (seen: Set<string>) (e: Expr) : Expr =
+                match e with
+                | Goto target when seen.Contains target -> wrapPoll e
+                | GotoArgs(target, _) when seen.Contains target -> wrapPoll e
+                | LetAtom(v, a, b) -> LetAtom(v, a, rw seen b)
+                | LetPrim(v, LowBuiltin "__rbt_preempt_poll", args, b) ->
+                    LetPrim(v, LowBuiltin "__rbt_preempt_poll", args, rw seen b)
+                | LetPrim(v, p, args, b) -> LetPrim(v, p, args, rw seen b)
+                | LetLoad(v, w, ptr, b) -> LetLoad(v, w, ptr, rw seen b)
+                | Store(w, ptr, vl, b) -> Store(w, ptr, vl, rw seen b)
+                | LetPtrAdd(v, ptr, off, b) -> LetPtrAdd(v, ptr, off, rw seen b)
+                | LetHeapLoad(v, w, ptr, off, b) -> LetHeapLoad(v, w, ptr, off, rw seen b)
+                | HeapStore(w, ptr, off, vl, b) -> HeapStore(w, ptr, off, vl, rw seen b)
+                | LetAllocPtr(v, b) -> LetAllocPtr(v, rw seen b)
+                | SetAllocPtr(a, b) -> SetAllocPtr(a, rw seen b)
+                | LetFuncAddr(v, n, b) -> LetFuncAddr(v, n, rw seen b)
+                | LetArgCount(v, b) -> LetArgCount(v, rw seen b)
+                | LetArgsBase(v, b) -> LetArgsBase(v, rw seen b)
+                | LetICGet(v, obj, ph, ic, b) -> LetICGet(v, obj, ph, ic, rw seen b)
+                | LetICSet(v, obj, k, vl, ph, ic, st, b) -> LetICSet(v, obj, k, vl, ph, ic, st, rw seen b)
+                | LetJsNewArray(v, elems, b) -> LetJsNewArray(v, elems, rw seen b)
+                | LetHeapRecord(v, recd, elems, b) -> LetHeapRecord(v, recd, elems, rw seen b)
+                | Call(v, n, args, b) -> Call(v, n, args, rw seen b)
+                | CallIndirect(v, a, args, b) -> CallIndirect(v, a, args, rw seen b)
+                | CallDirect(v, a, args, b) -> CallDirect(v, a, args, rw seen b)
+                | JsCall(v, n, t, args, b) -> JsCall(v, n, t, args, rw seen b)
+                | JsCallIndirect(v, a, t, args, b) -> JsCallIndirect(v, a, t, args, rw seen b)
+                | PushCatchFrame(ctx, h, b, after) -> PushCatchFrame(ctx, h, rw seen b, rw seen after)
+                | PushCatch(h, b) -> PushCatch(h, rw seen b)
+                | PopCatch b -> PopCatch(rw seen b)
+                | CaseTaggedBool(c, t, fl) -> CaseTaggedBool(c, rw seen t, rw seen fl)
+                | CaseRawBool(c, t, fl) -> CaseRawBool(c, rw seen t, rw seen fl)
+                | Loop(vars, inits, cond, b, after) -> Loop(vars, inits, cond, rw seen b, rw seen after)
+                | Label(name, b) -> Label(name, rw (seen.Add name) b)
+                | MultiLabel blocks ->
+                    let mutable s = seen
+                    let outBlocks =
+                        blocks |> List.map (fun (name, pars, b) ->
+                            s <- s.Add name
+                            (name, pars, rw s b))
+                    MultiLabel outBlocks
+                | Return _ | Throw _ | ThrowWithUnwind _ | Goto _ | GotoArgs _ -> e
+            let needEntry = hasCallOrBackEdge f.Body
+            let body = rw Set.empty f.Body
+            { f with Body = if needEntry then wrapPoll body else body }
+    { program with Functions = program.Functions |> List.map instrument }
+
 // ============================================================================
 // Value kinds
 // ============================================================================

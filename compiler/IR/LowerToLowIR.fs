@@ -69,6 +69,9 @@ let mutable funcTableBaseAddr: int64 = 0L
 /// (`Intrinsic.SymbolAddress`) instead of the absolute `funcTableBaseAddr`: relocatable
 /// (AOT) code, where the table's address is only known when the image is linked.
 let mutable funcTableSymbol: string option = None
+/// When set, closure allocation adds `*(int64*)(SymbolAddress sym)` (loader-patched `baseSlot <<< 3`)
+/// to each local function-table Smi index before storing ClosureLayout.FuncIdxOffset.
+let mutable dynamicFuncBaseSymbol: string option = None
 let mutable funcTableRegister: (int64 -> int) = fun _ -> 0
 let mutable funcTablePatch: (int -> int64 -> unit) = fun _ _ -> ()
 /// The front-end's hook for a function definition whose identifier states metadata words
@@ -893,17 +896,28 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                     ctx.FuncName
                                     ex.Message)
                     let slots = Low.Lit 3L :: Low.Lit nameVal :: Low.Lit callMetaVal :: captureAtoms
+                    let patchDynamicFuncIdx (tail: Low.Expr) =
+                        match dynamicFuncBaseSymbol with
+                        | None -> tail
+                        | Some sym ->
+                            let basePtr = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+                            let baseVal = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
+                            let dynIdx = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
+                            Low.LetPrim(basePtr, Low.LowIntrinsic(SymbolAddress sym), [],
+                                Low.LetLoad(baseVal, W64, Low.Vreg basePtr,
+                                    Low.LetPrim(dynIdx, Low.LowOp(IAdd W64), [ Low.Vreg baseVal; Low.Lit smiIdx ],
+                                        Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.FuncIdxOffset, Low.Vreg dynIdx, tail))))
                     if closureSize <= int64 Low.nurseryPostCollectionFitBytes then
                         let record : Low.HeapRecord =
                             { Ctor = funcLabel; Kind = BuiltinMetadata.ClosureSlots smiIdx; RootMask = None }
-                        frames.Add(fun b -> Low.LetHeapRecord(vreg, record, slots, b))
+                        frames.Add(fun b -> Low.LetHeapRecord(vreg, record, slots, patchDynamicFuncIdx b))
                     else
                         // A fresh allocation need not be young. AllocBytes checks the size and
                         // can go straight to old space; its slots need ordinary write barriers.
                         let addr = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
                         let header = ClosureLayout.header (4 + captureCount)
                         frames.Add(fun b ->
-                            let mutable init = b
+                            let mutable init = patchDynamicFuncIdx b
                             let mutable offset = ClosureLayout.captureOffset captureCount
                             for slot in List.rev slots do
                                 offset <- offset - 4L
@@ -1375,6 +1389,7 @@ let mutable preseedIndices: (string * int) list = []
 let resetProcessLocalStateForTesting () =
     funcTableBaseAddr <- 0L
     funcTableSymbol <- None
+    dynamicFuncBaseSymbol <- None
     funcTableRegister <- fun _ -> 0
     funcTablePatch <- fun _ _ -> ()
     funcTableSetMeta <- fun _ _ -> ()

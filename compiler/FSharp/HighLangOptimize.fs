@@ -309,6 +309,10 @@ let private isSimpleInlineArg =
 /// noAllocationPass by label), and an inlined copy would move the body into an unchecked caller.
 let mutable keepOutOfLine : Ident.Ident -> bool = fun _ -> false
 
+/// Functions a front end requires kept alive even when unreferenced by the entry body
+/// (e.g. `[<NoAllocSysV>]` shared-library exports).
+let mutable keepLive : Ident.Ident -> bool = fun _ -> false
+
 let private inlineCandidate maxNodes (name: Ident.Ident) (ps: Ident.Ident list) (rest: Ident.Ident option) (body: HL.Expr) =
     not (keepOutOfLine name)
     && rest.IsNone
@@ -587,7 +591,9 @@ let private pruneUnreferencedLetRec bindings body =
         | name :: rest ->
             let next = Map.tryFind name refMap |> Option.defaultValue Set.empty |> Set.toList
             close (Set.add name seen) (next @ rest)
-    let roots = Set.intersect names (freeVars body) |> Set.toList
+    let roots =
+        Set.union (Set.intersect names (freeVars body)) (names |> Set.filter keepLive)
+        |> Set.toList
     let live = close Set.empty roots
     bindings |> List.filter (fun (name, _, _, _) -> Set.contains name live)
 

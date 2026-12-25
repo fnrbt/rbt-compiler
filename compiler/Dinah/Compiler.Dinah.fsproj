@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <PackageId>Rbt.Compiler.Dinah</PackageId>
+    <Description>JS-free Dinah bootstrap compiler, language pack, composition-trie shapes, 4-way method PIC, and SemispaceRuntime/AOT driver.</Description>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="FParsec" Version="1.1.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Adapted bootstrap frontend -->
+    <Compile Include="Util.fs" />
+    <Compile Include="Literal.fs" />
+    <Compile Include="Core.fs" />
+    <Compile Include="Parser.fs" />
+    <Compile Include="Validate.fs" />
+    <Compile Include="LowerSyntax.fs" />
+
+    <!-- Dinah object layout, composition-trie shapes, 4-way PIC, pack, runtime & lowering -->
+    <Compile Include="DinahLayout.fs" />
+    <Compile Include="DinahShapes.fs" />
+    <Compile Include="DinahPack.fs" />
+    <Compile Include="DinahRuntime.fs" />
+    <Compile Include="DinahToHighLang.fs" />
+    <Compile Include="DinahEngine.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Asm\Asm.fsproj" />
+    <ProjectReference Include="..\Compiler.fsproj" />
+  </ItemGroup>
+
+</Project>

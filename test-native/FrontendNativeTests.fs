@@ -147,7 +147,7 @@ let private symbolicTableCases (dir: string) : int =
             { Target = { Arch = Js.Asm.Target.current; Gc = GcPolicy.semispaceCheney; Link = AotSymbolic }
               ExportedSymbols = Set.ofList [ "<main>" ]; ExternalBuiltinSymbols = Map.empty
               GcTrampolineSymbol = Some "rt_gc"; HeapExhaustedSymbol = Some "rt_oom"; OldAllocSymbol = None
-              DropUnreachableFunctions = false }
+              DropUnreachableFunctions = false; NoAllocSysVExports = [] }
         let m = LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty low false opts
         let tableRelocs = m.Relocations |> Array.filter (fun r -> r.Symbol = sym)
         check "closure calls reference the table symbol in AOT code (Abs64)"

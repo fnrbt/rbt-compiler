@@ -58,7 +58,7 @@ let routinesModule (roots: string list) : AotObject.AotModule =
         let off = text.Count
         let code, calls = Crypto.assembleCached name
         text.AddRange code
-        symbols.Add { Name = name; Section = ".text"; Offset = off; Size = code.Length; IsExported = name.StartsWith "crypto_"; Align = 64 }
+        symbols.Add { Name = name; Section = ".text"; Offset = off; Size = code.Length; IsExported = name.StartsWith "crypto_"; IsNoAllocSysV = false; IsNoAllocSysVHelper = false; Align = 64 }
         for (pos, callee) in calls do
             // pos is the rel32 field of a one-byte-opcode call/jmp (E8 / E9)
             relocs.Add { Offset = off + pos - 1

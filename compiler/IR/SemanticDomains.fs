@@ -11,6 +11,7 @@ type SemanticDomain =
     | FSharpSemantics
     | JavaScriptSemantics
     | WasmSemantics
+    | DinahSemantics
     | SharedAbiSemantics
     | RuntimeSemantics
     | MachineSemantics
@@ -31,6 +32,7 @@ let semanticDomainName = function
     | FSharpSemantics -> "fsharp"
     | JavaScriptSemantics -> "javascript"
     | WasmSemantics -> "wasm"
+    | DinahSemantics -> "dinah"
     | SharedAbiSemantics -> "shared-abi"
     | RuntimeSemantics -> "runtime"
     | MachineSemantics -> "machine"
