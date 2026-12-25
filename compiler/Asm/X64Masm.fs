@@ -426,6 +426,13 @@ let private testOp (e: E) (w: Width) (a: Reg) (b: Operand) =
         | W16 ->
             ins1 e 0x66 false 0xF7 0 (Rm.R(ri a))
             e.I16(int i)
+        | (W32 | W64) when i >= 0L && i <= 0xFFL ->
+            if ri a = 0 then
+                e.Byte 0xA8
+                e.Byte(int i)
+            else
+                insX1 e 0 false false true 0xF6 0 (Rm.R(ri a))
+                e.Byte(int i)
         | _ ->
             ins1 e 0 (is64 w) 0xF7 0 (Rm.R(ri a))
             e.I32(int i)

@@ -51,7 +51,37 @@ let private saveRegs (regs: Reg list) = match regs with [] -> Nil | _ -> Instr(M
 let private restoreRegs (regs: Reg list) = match regs with [] -> Nil | _ -> Instr(Masm.pop regs)
 
 let private fresh = freshGuardLabel
-let private movImm (dst: Reg) (value: int64) = Instr(Masm.movImm W64 dst value)
+let private movImm (dst: Reg) (value: int64) =
+    if value = 0L then Instr(HC.Mc.zero dst) else Instr(Masm.movImm W64 dst value)
+
+let private movImmBytes (dst: Reg) (value: int64) : byte[] =
+    if value = 0L then HC.Mc.zero dst else Masm.movImm W64 dst value
+
+let private perTargetLeaf<'K when 'K : equality> (make: 'K -> byte[]) =
+    let cache = System.Collections.Concurrent.ConcurrentDictionary<Js.Asm.Target.Arch * 'K, Lazy<byte[]>>()
+    fun (key: 'K) ->
+        cache.GetOrAdd(
+            (Js.Asm.Target.current, key),
+            fun _ -> lazy (make key)).Value
+
+/// Emit a heap-ref guard followed by deref+followForwarding; jumps to `notRef` if not a heap ref.
+let private emitDerefLiveOrBranch (a: Masm.Asm) (absReg: Reg) (tagReg: Reg) (notRef: Masm.Label) (longBranch: bool) =
+    if longBranch then
+        HC.Value.branchUnlessHeapRef a absReg notRef
+    else
+        HC.Value.branchUnlessHeapRefShort a absReg notRef
+    a.Emit(HC.Obj.absFromRef absReg absReg)
+    HC.Obj.followForwarding a absReg tagReg
+
+/// Emit deref of an F# array (bytes block, or also slots block if `acceptSlots`).
+/// Input: `absReg` = array value; clobbers `tagReg`. On fallthrough `absReg` = live block abs addr.
+let private emitDerefArrayOrBranch (a: Masm.Asm) (absReg: Reg) (tagReg: Reg) (acceptSlots: bool) (notArray: Masm.Label) (longBranch: bool) =
+    let isArray = a.NewLabel()
+    emitDerefLiveOrBranch a absReg tagReg notArray longBranch
+    if acceptSlots then
+        a.Branch(CCmp(Eq, W32, tagReg, Imm HC.Block.slotsTag), isArray, false)
+    a.Branch(CCmp(Ne, W32, tagReg, Imm HC.Block.bytesTag), notArray, longBranch)
+    a.Bind isArray
 
 // ============================================================================
 // Structured-assembly glue over the shared heap idioms (Js.IR.HeapCodegen,
@@ -196,70 +226,112 @@ let private genFSharpPrivateFieldAddSmiUnchecked (ctx: AllocCtx) writeResult arr
         unitResult writeResult
     ]
 
+/// Specialized leaf for field get ref at fixed displacement (index 0 / undefined, index 1 / 0L).
+/// Input: res = arr. Output: res = live field ref or invalidValue. Clobbers res, t1, t2.
+let private fieldGetRefConstLeaf =
+    perTargetLeaf (fun (disp: int, invalidValue: int64) ->
+        HC.asmBytes (fun a ->
+            let invalid = a.NewLabel()
+            let doneLabel = a.NewLabel()
+            emitDerefLiveOrBranch a res t2 invalid false
+            a.Emit(Masm.load W32 false res (Mem.at res disp))
+            a.Branch(CCmp(Eq, W64, res, Imm holeValue), invalid, false)
+            a.Emit(HC.Ref.normalizeBytes res t2 t1)
+            a.Jump(doneLabel, false)
+            a.Bind invalid
+            a.Emit(movImmBytes res invalidValue)
+            a.Bind doneLabel))
+
+/// General leaf for field get ref at runtime displacement.
+/// Input: res = arr, t1 = disp. Output: res = live field ref or invalidValue. Clobbers res, t1, t2.
+let private fieldGetRefDispLeaf =
+    perTargetLeaf (fun (invalidValue: int64) ->
+        HC.asmBytes (fun a ->
+            let invalid = a.NewLabel()
+            let doneLabel = a.NewLabel()
+            emitDerefLiveOrBranch a res t2 invalid false
+            a.Emit(Masm.alu Add W64 res res (Rg t1))
+            a.Emit(Masm.load W32 false res (Mem.at res 0))
+            a.Branch(CCmp(Eq, W64, res, Imm holeValue), invalid, false)
+            a.Emit(HC.Ref.normalizeBytes res t2 t1)
+            a.Jump(doneLabel, false)
+            a.Bind invalid
+            a.Emit(movImmBytes res invalidValue)
+            a.Bind doneLabel))
+
+/// Leaf for raw field get (no reference normalization).
+/// Input: res = arr, t1 = disp. Output: res = field word or undefined. Clobbers res, t2.
+let private fieldGetRawDispLeaf =
+    perTargetLeaf (fun () ->
+        HC.asmBytes (fun a ->
+            let undef = a.NewLabel()
+            let doneLabel = a.NewLabel()
+            emitDerefLiveOrBranch a res t2 undef false
+            a.Emit(Masm.alu Add W64 res res (Rg t1))
+            a.Emit(Masm.load W32 false res (Mem.at res 0))
+            a.Branch(CCmp(Eq, W64, res, Imm holeValue), undef, false)
+            a.Jump(doneLabel, false)
+            a.Bind undef
+            a.Emit(movImmBytes res undefinedValue)
+            a.Bind doneLabel))
+
+/// Leaf for signed 32-bit integer field get.
+/// Input: res = arr, t1 = disp. Output: res = sign-extended field or undefined. Clobbers res, t2.
+let private fieldGetSmiDispLeaf =
+    perTargetLeaf (fun () ->
+        HC.asmBytes (fun a ->
+            let undef = a.NewLabel()
+            let doneLabel = a.NewLabel()
+            emitDerefLiveOrBranch a res t2 undef false
+            a.Emit(Masm.alu Add W64 res res (Rg t1))
+            a.Emit(Masm.load W32 true res (Mem.at res 0))
+            a.Jump(doneLabel, false)
+            a.Bind undef
+            a.Emit(movImmBytes res undefinedValue)
+            a.Bind doneLabel))
+
+/// Leaf for union tag with forwarding header chasing.
+/// Input: res = union value. Output: res = tag (or immediate value unchanged). Clobbers res, t2.
+let private unionTagLeaf =
+    perTargetLeaf (fun () ->
+        HC.asmBytes (fun a ->
+            let doneLabel = a.NewLabel()
+            emitDerefLiveOrBranch a res t2 doneLabel false
+            a.Emit(Masm.load W32 false res (Mem.at res (compactArrayFieldDisp 0L)))
+            a.Bind doneLabel))
+
 /// A reference field of a record, list cell or union case: `invalidValue` for a non-record or a
 /// hole; a reference to a forwarded object is replaced by the live object's reference.
-let private genFSharpFieldGetRef (ctx: AllocCtx) prefix (invalidValue: int64) arr index =
+let private genFSharpFieldGetRef (ctx: AllocCtx) _prefix (invalidValue: int64) arr index =
     let disp = compactArrayFieldDisp index
-    let deref = fresh (prefix + "_deref")
-    let normalize = fresh (prefix + "_normalize")
-    let invalid = fresh (prefix + "_invalid")
-    let doneLabel = fresh (prefix + "_done")
-    LabelBlock [
-        (fresh (prefix + "_entry"), seqList [
+    if (index = 0L && invalidValue = undefinedValue) || (index = 1L && invalidValue = 0L) then
+        seqList [
             loadAtomTo ctx arr res
-            branchHeapRef res deref invalid
-        ])
-        (deref, seqList [
-            derefLive res res t2
-            Instr(Masm.load W32 false res (Mem.at res disp))
-            Br(CCmp(Eq, W64, res, Imm holeValue), invalid, normalize)
-        ])
-        (normalize, seqList [
-            normalizeRef res t2 t1
-            Goto doneLabel
-        ])
-        (invalid, movImm res invalidValue)
-        (doneLabel, Nil)
-    ]
+            CallLeaf(fieldGetRefConstLeaf (disp, invalidValue))
+        ]
+    else
+        seqList [
+            loadAtomTo ctx arr res
+            movImm t1 (int64 disp)
+            CallLeaf(fieldGetRefDispLeaf invalidValue)
+        ]
 
 /// The raw field word (no reference normalization): undefined for a non-record or a hole.
-let private genFSharpFieldGetRaw (ctx: AllocCtx) prefix arr index =
+let private genFSharpFieldGetRaw (ctx: AllocCtx) _prefix arr index =
     let disp = compactArrayFieldDisp index
-    let deref = fresh (prefix + "_deref")
-    let undef = fresh (prefix + "_undef")
-    let doneLabel = fresh (prefix + "_done")
-    LabelBlock [
-        (fresh (prefix + "_entry"), seqList [
-            loadAtomTo ctx arr res
-            branchHeapRef res deref undef
-        ])
-        (deref, seqList [
-            derefLive res res t2
-            Instr(Masm.load W32 false res (Mem.at res disp))
-            Br(CCmp(Eq, W64, res, Imm holeValue), undef, doneLabel)
-        ])
-        (undef, movImm res undefinedValue)
-        (doneLabel, Nil)
+    seqList [
+        loadAtomTo ctx arr res
+        movImm t1 (int64 disp)
+        CallLeaf(fieldGetRawDispLeaf ())
     ]
 
 /// A raw 32-bit integer field (sign-extended): undefined for a non-record.
-let private genFSharpFieldGetSmi (ctx: AllocCtx) prefix arr index =
+let private genFSharpFieldGetSmi (ctx: AllocCtx) _prefix arr index =
     let disp = compactArrayFieldDisp index
-    let deref = fresh (prefix + "_deref")
-    let undef = fresh (prefix + "_undef")
-    let doneLabel = fresh (prefix + "_done")
-    LabelBlock [
-        (fresh (prefix + "_entry"), seqList [
-            loadAtomTo ctx arr res
-            branchHeapRef res deref undef
-        ])
-        (deref, seqList [
-            derefLive res res t2
-            Instr(Masm.load W32 true res (Mem.at res disp))
-            Goto doneLabel
-        ])
-        (undef, movImm res undefinedValue)
-        (doneLabel, Nil)
+    seqList [
+        loadAtomTo ctx arr res
+        movImm t1 (int64 disp)
+        CallLeaf(fieldGetSmiDispLeaf ())
     ]
 
 /// The field of a value statically known to be a record: no checks.
@@ -273,20 +345,26 @@ let private genFSharpFieldGetUnchecked (ctx: AllocCtx) (signed: bool) arr index 
 
 /// A union value's tag: field 0 of a case record; a value that is not a reference (a nullary
 /// case's immediate, or 0) is its own tag.
-let private genFSharpUnionTag (ctx: AllocCtx) prefix followForwardingHeaders value =
-    let deref = fresh (prefix + "_deref")
-    let doneLabel = fresh (prefix + "_done")
-    LabelBlock [
-        (fresh (prefix + "_entry"), seqList [
+let private genFSharpUnionTag (ctx: AllocCtx) prefix followForwardingHeaders useLeaf value =
+    if followForwardingHeaders && useLeaf then
+        seqList [
             loadAtomTo ctx value res
-            branchHeapRef res deref doneLabel
-        ])
-        (deref, seqList [
-            (if followForwardingHeaders then derefLive res res t2 else absFromRef res res)
-            Instr(Masm.load W32 false res (Mem.at res (compactArrayFieldDisp 0L)))
-        ])
-        (doneLabel, Nil)
-    ]
+            CallLeaf(unionTagLeaf ())
+        ]
+    else
+        let deref = fresh (prefix + "_deref")
+        let doneLabel = fresh (prefix + "_done")
+        LabelBlock [
+            (fresh (prefix + "_entry"), seqList [
+                loadAtomTo ctx value res
+                branchHeapRef res deref doneLabel
+            ])
+            (deref, seqList [
+                (if followForwardingHeaders then derefLive res res t2 else absFromRef res res)
+                Instr(Masm.load W32 false res (Mem.at res (compactArrayFieldDisp 0L)))
+            ])
+            (doneLabel, Nil)
+        ]
 
 // ---- strings ----
 
@@ -430,68 +508,70 @@ let private derefArray (ctx: AllocCtx) arr (abs: Reg) (tag: Reg) acceptSlots isA
         (bytesCheck, Br(CCmp(Eq, W32, tag, Imm HC.Block.bytesTag), isArray, notArray))
     ]
 
+/// Leaf for array length as Smi; Smi 0 for anything but an array.
+/// Input: t2 = arr. Output: res = Smi length. Clobbers res, t1, t2.
+let private arrayLenSmiLeaf =
+    perTargetLeaf (fun (acceptSlots: bool) ->
+        HC.asmBytes (fun a ->
+            let zero = a.NewLabel()
+            let doneLabel = a.NewLabel()
+            emitDerefArrayOrBranch a t2 t1 acceptSlots zero false
+            a.Emit(HC.Block.loadLength res t2)
+            a.Emit(HC.Value.smiEncode res res)
+            a.Jump(doneLabel, false)
+            a.Bind zero
+            a.Emit(movImmBytes res (HC.Value.smiBits 0L))
+            a.Bind doneLabel))
+
 /// Length as a Smi; Smi 0 for anything but an array.
 let private genFSharpArrayLenSmi (ctx: AllocCtx) acceptSlots (arr: Atom) =
-    let block = fresh "fsharp_array_len_block"
-    let zero = fresh "fsharp_array_len_zero"
-    let doneLabel = fresh "fsharp_array_len_done"
-    LabelBlock [
-        (fresh "fsharp_array_len_entry", derefArray ctx arr t2 t1 acceptSlots block zero)
-        (block, seqList [
-            blockLength res t2
-            smiEncode res
-            Goto doneLabel
-        ])
-        (zero, movImm res (HC.Value.smiBits 0L))
-        (doneLabel, Nil)
+    seqList [
+        loadAtomTo ctx arr t2
+        CallLeaf(arrayLenSmiLeaf acceptSlots)
     ]
+
+/// Leaf for array element access at raw integer index.
+/// Input: t2 = arr, res = index. Output: res = element or undefined. Clobbers res, t1, t2.
+let private arrayGetIndexLeaf =
+    perTargetLeaf (fun (normalizeRootElems: bool) ->
+        HC.asmBytes (fun a ->
+            let undef = a.NewLabel()
+            let doneLabel = a.NewLabel()
+            if normalizeRootElems then
+                let bytes = a.NewLabel()
+                emitDerefLiveOrBranch a t2 t1 undef true
+                a.Branch(CCmp(Ne, W32, t1, Imm HC.Block.slotsTag), bytes, false)
+                a.Emit(HC.Block.loadLength t1 t2)
+                a.Branch(CCmp(GeU, W64, res, Rg t1), undef, false)
+                a.Emit(Masm.load W32 false res (blockElem t2 res 4))
+                a.Branch(CCmp(Eq, W64, res, Imm holeValue), undef, false)
+                a.Emit(HC.Ref.normalizeBytes res t2 t1)
+                a.Jump(doneLabel, false)
+                a.Bind bytes
+                a.Branch(CCmp(Ne, W32, t1, Imm HC.Block.bytesTag), undef, false)
+                a.Emit(HC.Block.loadLength t1 t2)
+                a.Branch(CCmp(GeU, W64, res, Rg t1), undef, false)
+                a.Emit(Masm.load W32 false res (blockElem t2 res 4))
+                a.Jump(doneLabel, false)
+            else
+                emitDerefArrayOrBranch a t2 t1 true undef false
+                a.Emit(HC.Block.loadLength t1 t2)
+                a.Branch(CCmp(GeU, W64, res, Rg t1), undef, false)
+                a.Emit(Masm.load W32 false res (blockElem t2 res 4))
+                a.Jump(doneLabel, false)
+            a.Bind undef
+            a.Emit(movImmBytes res undefinedValue)
+            a.Bind doneLabel))
 
 /// Element `index` (raw integer) of an array: undefined for anything but an array or an index out
 /// of range. With normalizeRootElems a slots block's element is a reference: a hole reads as
 /// undefined and a forwarded reference is replaced by the live one.
 let private genFSharpArrayGetIndex (ctx: AllocCtx) (arr: Atom) (index: Atom) (normalizeRootElems: bool) =
-    let entry = fresh "fsharp_array_get_entry"
-    let undef = fresh "fsharp_array_get_undef"
-    let doneLabel = fresh "fsharp_array_get_done"
-    let boundedLoad label next =
-        let load = fresh "fsharp_array_get_load"
-        [ (label, seqList [
-              loadAtomTo ctx index res
-              branchBlockIndex t2 res t1 load undef
-          ])
-          (load, seqList [
-              Instr(Masm.load W32 false res (blockElem t2 res 4))
-              next
-          ]) ]
-    let tail = [ (undef, movImm res undefinedValue); (doneLabel, Nil) ]
-    if normalizeRootElems then
-        let deref = fresh "fsharp_array_get_deref"
-        let bytesCheck = fresh "fsharp_array_get_bytes_check"
-        let bytes = fresh "fsharp_array_get_bytes"
-        let slots = fresh "fsharp_array_get_slots"
-        let normalize = fresh "fsharp_array_get_normalize"
-        LabelBlock (
-            [ (entry, seqList [
-                  loadAtomTo ctx arr t2
-                  branchHeapRef t2 deref undef
-              ])
-              (deref, seqList [
-                  derefLive t2 t2 t1
-                  Br(CCmp(Eq, W32, t1, Imm HC.Block.slotsTag), slots, bytesCheck)
-              ])
-              (bytesCheck, Br(CCmp(Eq, W32, t1, Imm HC.Block.bytesTag), bytes, undef)) ]
-            // A bytes block (4-byte raw elements): the element as it is.
-            @ boundedLoad bytes (Goto doneLabel)
-            // A slots block: a reference.
-            @ boundedLoad slots (Br(CCmp(Eq, W64, res, Imm holeValue), undef, normalize))
-            @ [ (normalize, seqList [ normalizeRef res t2 t1; Goto doneLabel ]) ]
-            @ tail)
-    else
-        let elems = fresh "fsharp_array_get_elems"
-        LabelBlock (
-            [ (entry, derefArray ctx arr t2 t1 true elems undef) ]
-            @ boundedLoad elems (Goto doneLabel)
-            @ tail)
+    seqList [
+        loadAtomTo ctx arr t2
+        loadAtomTo ctx index res
+        CallLeaf(arrayGetIndexLeaf normalizeRootElems)
+    ]
 
 /// Element of an array statically known, with an index statically in range.
 let private genFSharpArrayGetIndexUnchecked (ctx: AllocCtx) (arr: Atom) (index: Atom) =
@@ -523,24 +603,28 @@ let private genFSharpArrayGetKnownLength (ctx: AllocCtx) (elemWidth: Width) (arr
         (doneLabel, Nil)
     ]
 
+/// Leaf for byte[] element read.
+/// Input: t2 = arr, res = index. Output: res = byte or undefined. Clobbers res, t1, t2.
+let private byteArrayGetU8Leaf =
+    perTargetLeaf (fun () ->
+        HC.asmBytes (fun a ->
+            let undef = a.NewLabel()
+            let doneLabel = a.NewLabel()
+            emitDerefArrayOrBranch a t2 t1 false undef false
+            a.Emit(HC.Block.loadLength t1 t2)
+            a.Branch(CCmp(GeU, W64, res, Rg t1), undef, false)
+            a.Emit(Masm.load W8 false res (blockElem t2 res 1))
+            a.Jump(doneLabel, false)
+            a.Bind undef
+            a.Emit(movImmBytes res undefinedValue)
+            a.Bind doneLabel))
+
 /// byte[] element: undefined for anything but a byte[] or an index out of range.
 let private genFSharpByteArrayGetU8 (ctx: AllocCtx) (arr: Atom) (index: Atom) =
-    let block = fresh "fsharp_bytes_get_block"
-    let load = fresh "fsharp_bytes_get_load"
-    let undef = fresh "fsharp_bytes_get_undef"
-    let doneLabel = fresh "fsharp_bytes_get_done"
-    LabelBlock [
-        (fresh "fsharp_bytes_get_entry", derefArray ctx arr t2 t1 false block undef)
-        (block, seqList [
-            loadAtomTo ctx index res
-            branchBlockIndex t2 res t1 load undef
-        ])
-        (load, seqList [
-            Instr(Masm.load W8 false res (blockElem t2 res 1))
-            Goto doneLabel
-        ])
-        (undef, movImm res undefinedValue)
-        (doneLabel, Nil)
+    seqList [
+        loadAtomTo ctx arr t2
+        loadAtomTo ctx index res
+        CallLeaf(byteArrayGetU8Leaf ())
     ]
 
 /// Big-endian 1/2/4-byte read at byte `index` of a byte[] known to be in range.
@@ -561,51 +645,69 @@ let private genFSharpByteArrayGetBEUnchecked (ctx: AllocCtx) (width: Width) (arr
         | W64 -> failwith "genFSharpByteArrayGetBEUnchecked: 64-bit reads are not an F# builtin"
     ]
 
+/// Leaf for byte[] element store.
+/// Input: t2 = arr, res = index, t1 = value. Clobbers res, t1, t2.
+let private byteArraySetU8Leaf =
+    perTargetLeaf (fun () ->
+        HC.asmBytes (fun a ->
+            let doneLabel = a.NewLabel()
+            // Preserve value (t1) across derefArray tag check using stack? Better:
+            // push t1? No — use longBranch=false and check tag in res? Wait, res holds index!
+            // Caller passes value in t1; save/restore t1 around emitDerefArrayOrBranch!
+            a.Emit(Masm.push [ t1 ])
+            emitDerefArrayOrBranch a t2 t1 false doneLabel false
+            a.Emit(HC.Block.loadLength t1 t2)
+            a.Branch(CCmp(GeU, W64, res, Rg t1), doneLabel, false)
+            a.Emit(Masm.pop [ t1 ])
+            a.Emit(Masm.store W8 (blockElem t2 res 1) t1)
+            let fin = a.NewLabel()
+            a.Jump(fin, false)
+            a.Bind doneLabel
+            a.Emit(Masm.pop [ t1 ])
+            a.Bind fin))
+
 /// byte[] store of the value's low byte; anything but a byte[] or an index out of range is ignored.
 let private genFSharpByteArraySetU8 (ctx: AllocCtx) (arr: Atom) (index: Atom) (value: Atom) (writeResult: bool) =
-    let block = fresh "fsharp_bytes_set_block"
-    let store = fresh "fsharp_bytes_set_store"
-    let doneLabel = fresh "fsharp_bytes_set_done"
-    LabelBlock [
-        (fresh "fsharp_bytes_set_entry", derefArray ctx arr t2 t1 false block doneLabel)
-        (block, seqList [
-            loadAtomTo ctx index res
-            branchBlockIndex t2 res t1 store doneLabel
-        ])
-        (store, seqList [
-            loadAtomTo ctx value t1
-            Instr(Masm.store W8 (blockElem t2 res 1) t1)
-        ])
-        (doneLabel, unitResult writeResult)
+    seqList [
+        loadAtomTo ctx arr t2
+        loadAtomTo ctx index res
+        loadAtomTo ctx value t1
+        CallLeaf(byteArraySetU8Leaf ())
+        unitResult writeResult
     ]
+
+/// Leaf for F# array store at a Smi index (includes GC write barrier).
+/// Input: t2 = arr, res = smi index, t1 = value. Clobbers res, t1, t2.
+let private arraySetLeaf =
+    perTargetLeaf (fun (_wb: Js.IR.CompileTarget.WriteBarrierPolicy) ->
+        HC.asmBytes (fun a ->
+            let doneLabel = a.NewLabel()
+            let fin = a.NewLabel()
+            a.Emit(Masm.push [ t1 ])
+            emitDerefArrayOrBranch a t2 t1 true doneLabel true
+            a.Emit(Masm.alu And W64 t1 res (Imm HC.Value.tagMask))
+            a.Branch(CCmp(Ne, W64, t1, Imm HC.Value.smiTag), doneLabel, true)
+            a.Emit(Masm.alu Sar W64 res res (Imm(int64 HC.Value.smiShift)))
+            a.Emit(HC.Block.loadLength t1 t2)
+            a.Branch(CCmp(GeU, W64, res, Rg t1), doneLabel, true)
+            a.Emit(Masm.pop [ t1 ])
+            a.Emit(Masm.lea res (blockElem t2 res 4))
+            a.Emit(Masm.store W32 (Mem.at res 0) t1)
+            HC.Barrier.emit a res t1 t2
+            a.Jump(fin, false)
+            a.Bind doneLabel
+            a.Emit(Masm.pop [ t1 ])
+            a.Bind fin))
 
 /// Array store at a Smi index; anything but an array, a non-Smi index or an index out of range is
 /// ignored.
 let private genFSharpArraySet (ctx: AllocCtx) (arr: Atom) (index: Atom) (value: Atom) (writeResult: bool) =
-    let block = fresh "fsharp_array_set_block"
-    let untag = fresh "fsharp_array_set_untag"
-    let store = fresh "fsharp_array_set_store"
-    let doneLabel = fresh "fsharp_array_set_done"
-    LabelBlock [
-        (fresh "fsharp_array_set_entry", derefArray ctx arr t2 t1 true block doneLabel)
-        (block, seqList [
-            loadAtomTo ctx index res
-            Instr(Masm.alu And W64 t1 res (Imm HC.Value.tagMask))
-            Br(CCmp(Eq, W64, t1, Imm HC.Value.smiTag), untag, doneLabel)
-        ])
-        (untag, seqList [
-            Instr(Masm.alu Sar W64 res res (Imm(int64 HC.Value.smiShift)))
-            branchBlockIndex t2 res t1 store doneLabel
-        ])
-        (store, seqList [
-            loadAtomTo ctx value t1
-            Instr(Masm.lea res (blockElem t2 res 4))
-            Instr(Masm.store W32 (Mem.at res 0) t1)
-            // The barrier for either block: a raw element of a bytes block that looks like a young
-            // reference only marks a card the collector scans for nothing.
-            HC.Barrier.storeBarrier res t1 t2
-        ])
-        (doneLabel, unitResult writeResult)
+    seqList [
+        loadAtomTo ctx arr t2
+        loadAtomTo ctx index res
+        loadAtomTo ctx value t1
+        CallLeaf(arraySetLeaf (Js.IR.CompileTarget.GcPolicy.current ()).WriteBarrier)
+        unitResult writeResult
     ]
 
 // ---- ASCII class tests: a raw 0/1 in res ----
@@ -682,24 +784,40 @@ let private emitAsciiClass name =
 // Emitters
 // ============================================================================
 
+let private stringLengthLeaf =
+    perTargetLeaf (fun () ->
+        HC.asmBytes (fun a ->
+            let zero = a.NewLabel()
+            let doneLabel = a.NewLabel()
+            HC.Value.branchUnlessHeapRefShort a res zero
+            a.Emit(HC.Obj.absFromRef res res)
+            a.Emit(HC.Str.loadLength res res)
+            a.Jump(doneLabel, false)
+            a.Bind zero
+            a.Emit(HC.Mc.zero res)
+            a.Bind doneLabel))
+
+let private stringCharCodeAtLeaf =
+    perTargetLeaf (fun () ->
+        HC.asmBytes (fun a ->
+            let zero = a.NewLabel()
+            let doneLabel = a.NewLabel()
+            HC.Value.branchUnlessHeapRefShort a res zero
+            a.Emit(HC.Obj.absFromRef res res)
+            a.Emit(HC.Str.loadLength t2 res)
+            a.Branch(CCmp(GeU, W64, t1, Rg t2), zero, false)
+            a.Emit(Masm.load W16 false res (HC.Str.charAt res t1))
+            a.Jump(doneLabel, false)
+            a.Bind zero
+            a.Emit(HC.Mc.zero res)
+            a.Bind doneLabel))
+
 let private emit_fsharp_string_length_value (a: InlineEmitArgs) : S option =
     match a.Args with
     | [value] ->
-        let length = fresh "fsharp_str_len_length"
-        let zero = fresh "fsharp_str_len_zero"
-        let doneLabel = fresh "fsharp_str_len_done"
-        Some(LabelBlock [
-            (fresh "fsharp_str_len_entry", seqList [
-                loadAtomTo a.Ctx value res
-                branchHeapRef res length zero
-            ])
-            (length, seqList [
-                absFromRef res res
-                stringLength res res
-                Goto doneLabel
-            ])
-            (zero, movImm res 0L)
-            (doneLabel, Nil)
+        Some(seqList [
+            loadAtomTo a.Ctx value res
+            CallLeaf(stringLengthLeaf ())
         ])
     | _ -> None
 
@@ -716,27 +834,10 @@ let private emit_fsharp_string_length_unchecked_value (a: InlineEmitArgs) : S op
 let private emit_fsharp_string_char_code_at (a: InlineEmitArgs) : S option =
     match a.Args with
     | [value; index] ->
-        let boundsCheck = fresh "fsharp_str_char_bounds_check"
-        let loadChar = fresh "fsharp_str_char_load"
-        let zero = fresh "fsharp_str_char_zero"
-        let doneLabel = fresh "fsharp_str_char_done"
-        Some(LabelBlock [
-            (fresh "fsharp_str_char_entry", seqList [
-                loadAtomTo a.Ctx value res
-                loadAtomTo a.Ctx index t1
-                branchHeapRef res boundsCheck zero
-            ])
-            (boundsCheck, seqList [
-                absFromRef res res
-                stringLength t2 res
-                Br(CCmp(LtU, W64, t1, Rg t2), loadChar, zero)
-            ])
-            (loadChar, seqList [
-                stringChar res res t1
-                Goto doneLabel
-            ])
-            (zero, movImm res 0L)
-            (doneLabel, Nil)
+        Some(seqList [
+            loadAtomTo a.Ctx value res
+            loadAtomTo a.Ctx index t1
+            CallLeaf(stringCharCodeAtLeaf ())
         ])
     | _ -> None
 
@@ -1078,12 +1179,12 @@ let private genPrivateUnionTagRaw (ctx: AllocCtx) value =
 let private emit_fsharp_private_union_tag (a: InlineEmitArgs) : S option =
     match a.Args with
     | [value] when rawPrivateUnionTagEnabled () -> Some(genPrivateUnionTagRaw a.Ctx value)
-    | [value] -> Some(genFSharpUnionTag a.Ctx "fsharp_private_union_tag" true value)
+    | [value] -> Some(genFSharpUnionTag a.Ctx "fsharp_private_union_tag" true false value)
     | _ -> None
 
 let private emit_fsharp_union_tag (a: InlineEmitArgs) : S option =
     match a.Args with
-    | [value] -> Some(genFSharpUnionTag a.Ctx "fsharp_union_tag" true value)
+    | [value] -> Some(genFSharpUnionTag a.Ctx "fsharp_union_tag" true true value)
     | _ -> None
 
 let private fieldSet (gen: AllocCtx -> Atom -> int64 -> Atom -> S) (a: InlineEmitArgs) : S option =

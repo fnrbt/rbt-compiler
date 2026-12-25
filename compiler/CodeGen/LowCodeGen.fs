@@ -490,10 +490,10 @@ let private isBoxValueAccess width offset =
 /// Allocatable (caller-saved):
 ///   R8, R9, R10, R11 - original set
 ///   RSI, RDI - caller-saved in the engine's fixed internal calling contract
-///   R13 - freed from context pointer duty (caller-saved in internal functions)
-let callerSavedAllocatableRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.R6; Reg.R7; Reg.R13]
+///   R13 - callee-saved in internal functions (also SysV callee-saved)
+let callerSavedAllocatableRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.R6; Reg.R7]
 /// Allocatable (callee-saved inside internal functions; saved/restored in prologue/epilogue when used).
-let calleeSavedAllocatableRegs = [Reg.R15]
+let calleeSavedAllocatableRegs = [Reg.R13; Reg.R15]
 let allocatableRegs = callerSavedAllocatableRegs @ calleeSavedAllocatableRegs
 
 // IMPORTANT: keep one internal JIT calling convention across platforms.
@@ -1149,7 +1149,7 @@ let icLoadDwordR8 () = Mc.ld32 Reg.R8 Reg.R8 0
 let icLoadR11FromR8Disp8 (disp: int8) = Mc.ld32 Reg.R11 Reg.R8 (int disp)
 
 /// Caller-saved registers that need save/restore around calls
-let private callerSavedRegSet = System.Collections.Generic.HashSet([Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.R6; Reg.R7; Reg.R13; Reg.R2])
+let private callerSavedRegSet = System.Collections.Generic.HashSet([Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.R6; Reg.R7; Reg.R2])
 
 /// Internal direct-call argument registers. RDX is deliberately excluded because
 /// generated function prologues use it before parameters are loaded.
@@ -1239,7 +1239,9 @@ let allocate (ctx: AllocCtx) (vr: VReg) : Location =
             loc
 
 let movImmBest (dst: Reg) (value: int64) =
-    if value >= 0L && value <= int64 System.UInt32.MaxValue then
+    if value = 0L then
+        Mc.zero dst
+    elif value >= 0L && value <= int64 System.UInt32.MaxValue then
         Mc.movImm dst (int64 (uint32 value))
     else
         Mc.movImmFixed dst (uint64 value)
@@ -1247,7 +1249,9 @@ let movImmBest (dst: Reg) (value: int64) =
 let private loadUndefinedRax () = movImmBest Reg.R0 3L
 
 let private movImmBestU64 (dst: Reg) (value: uint64) =
-    if value <= uint64 System.UInt32.MaxValue then
+    if value = 0UL then
+        Mc.zero dst
+    elif value <= uint64 System.UInt32.MaxValue then
         Mc.movImm dst (int64 (uint32 value))
     else
         Mc.movImmFixed dst value
@@ -1690,6 +1694,94 @@ let private canUseGcBitmap1Leaf (map: GcStackMap) =
     && (-map.BaseOffset) % 8 = 0
     && ((-map.BaseOffset) >>> 3) <= 0xFFFF
 
+let private canUseGcBitmapNLeaf (map: GcStackMap) =
+    map.BitmapWords.Length >= 2
+    && map.SlotCount >= 0
+    && map.SlotCount <= 0xFFFF
+    && map.BaseOffset <= 0
+    && (-map.BaseOffset) % 8 = 0
+    && ((-map.BaseOffset) >>> 3) <= 0xFFFF
+
+/// Shared leaf: prepend the 6-word header onto `wordCount` bitmap words already pushed on stack.
+/// Inputs: R1 = wordCount, R2 = (slotCount <<< 16) ||| ((-baseOffset) >>> 3).
+/// Clobbers R0 (x64 retPC), R1, R2.
+let private pushGcBitmapHeaderLeaf =
+    gcRootLeafCache (fun () ->
+        asmBytes (fun a ->
+            if Js.Asm.Target.isX64 () then
+                a.Emit(Mc.pop [Reg.R0])
+                a.Emit(pushWords [ Rg Reg.R1 ])
+                a.Emit(Mc.mov Reg.R1 Reg.R2)
+                a.Emit(Mc.shrImm Reg.R1 16)
+                a.Emit(pushWords [ Rg Reg.R1 ])
+                a.Emit(Mc.andImm Reg.R2 0xFFFF)
+                a.Emit(Mc.shlImm Reg.R2 3)
+                a.Emit(Mc.zero Reg.R1)
+                a.Emit(Mc.sub Reg.R1 Reg.R2)
+                a.Emit(loadContextFieldBytes Reg.R2 Context.GcRootSpillBase)
+                a.Emit(pushWords [ Rg Reg.R1; Rg framePtr; Imm -1L; Rg Reg.R2 ])
+                a.Emit(Mc.mov Reg.R2 Reg.SP)
+                a.Emit(storeContextFieldBytes Context.GcRootSpillBase Reg.R2)
+                a.Emit(Mc.jumpReg Reg.R0)
+            else
+                a.Emit(Mc.adjustSp (-(Js.Asm.Abi.pushSize gcBitmapFrameHeaderWords)))
+                a.Emit(Mc.st64 Reg.SP 40 Reg.R1)
+                a.Emit(Mc.mov Reg.R1 Reg.R2)
+                a.Emit(Mc.shrImm Reg.R1 16)
+                a.Emit(Mc.st64 Reg.SP 32 Reg.R1)
+                a.Emit(Mc.andImm Reg.R2 0xFFFF)
+                a.Emit(Mc.shlImm Reg.R2 3)
+                a.Emit(Mc.zero Reg.R1)
+                a.Emit(Mc.sub Reg.R1 Reg.R2)
+                a.Emit(Mc.st64 Reg.SP 24 Reg.R1)
+                a.Emit(Mc.st64 Reg.SP 16 framePtr)
+                a.Emit(Mc.st64Imm Reg.SP 8 -1L)
+                a.Emit(loadContextFieldBytes Reg.R2 Context.GcRootSpillBase)
+                a.Emit(Mc.st64 Reg.SP 0 Reg.R2)
+                a.Emit(Mc.mov Reg.R2 Reg.SP)
+                a.Emit(storeContextFieldBytes Context.GcRootSpillBase Reg.R2)))
+
+/// Shared leaf: pop an N-word bitmap GC root frame (input: R1 = frameBytes, clobbers R2 only).
+let private popGcBitmapNLeaf =
+    gcRootLeafCache (fun () ->
+        asmBytes (fun a ->
+            if Js.Asm.Target.isX64 () then
+                a.Emit(Mc.ld64 Reg.R2 Reg.SP 8)
+                a.Emit(storeContextFieldBytes Context.GcRootSpillBase Reg.R2)
+                a.Emit(Mc.pop [Reg.R2])
+                a.Emit(Mc.add Reg.SP Reg.R1)
+                a.Emit(Mc.jumpReg Reg.R2)
+            else
+                a.Emit(Mc.ld64 Reg.R2 Reg.SP 0)
+                a.Emit(storeContextFieldBytes Context.GcRootSpillBase Reg.R2)
+                a.Emit(Mc.add Reg.SP Reg.R1)))
+
+/// Shared leaf: preemption-poll slow path (called after root frame is pushed).
+/// Checks PreemptHandler, syncs AllocPtr, saves all allocatable regs + R3 (and LR on ARM64),
+/// invokes PreemptHandler(framePtr, savedSp), restores regs and reloads AllocPtr.
+let private preemptTrampolineLeaf =
+    gcRootLeafCache (fun () ->
+        let saved = Reg.R3 :: allocatableRegs
+        asmBytes (fun a ->
+            let fin = a.NewLabel()
+            a.Emit(loadContextFieldBytes Reg.R1 Context.PreemptHandler)
+            a.Branch(Cond.CZero Reg.R1, fin, false)
+            a.Emit(storeContextFieldBytes Context.AllocPtr allocPtrReg)
+            if not (Js.Asm.Target.isX64 ()) then
+                a.Emit(Js.Asm.Arm64Asm.toBytes [| Js.Asm.Arm64Asm.stpX Js.Asm.Arm64Asm.PairMode.Pre Js.Asm.Arm64Asm.Regs.FP Js.Asm.Arm64Asm.Regs.LR 31 -16 |])
+            a.Emit(Mc.push saved)
+            a.Emit(Mc.mov Reg.R3 Reg.SP)
+            a.Emit(Mc.mov (Js.Asm.Abi.arg 0) framePtr)
+            a.Emit(Mc.mov (Js.Asm.Abi.arg 1) Reg.R3)
+            a.Emit(Mc.alignSp ())
+            a.Emit(Masm.callReg Reg.R1)
+            a.Emit(Mc.mov Reg.SP Reg.R3)
+            a.Emit(Mc.pop saved)
+            if not (Js.Asm.Target.isX64 ()) then
+                a.Emit(Js.Asm.Arm64Asm.toBytes [| Js.Asm.Arm64Asm.ldpX Js.Asm.Arm64Asm.PairMode.Post Js.Asm.Arm64Asm.Regs.FP Js.Asm.Arm64Asm.Regs.LR 31 16 |])
+            a.Emit(loadContextFieldBytes allocPtrReg Context.AllocPtr)
+            a.Bind fin))
+
 let private pushGcArgsAreaRootFrame () : S =
     CallLeaf(pushGcArgsAreaLeaf ())
 
@@ -1746,6 +1838,14 @@ let private pushGcBitmapRootFrame (map: GcStackMap) =
                     yield Instr(movImmBest Reg.R1 (int64 map.BitmapWords.[0]))
                     yield Instr(movImmBest Reg.R2 packed)
                     yield CallLeaf(pushGcBitmap1Leaf ())
+                elif canUseGcBitmapNLeaf map then
+                    let packed = (int64 map.SlotCount <<< 16) ||| (int64 ((-map.BaseOffset) >>> 3))
+                    yield Instr(pushWords [
+                        for i = map.BitmapWords.Length - 1 downto 0 do
+                            yield Imm(int64 map.BitmapWords.[i]) ])
+                    yield Instr(movImmBest Reg.R1 (int64 map.BitmapWords.Length))
+                    yield Instr(movImmBest Reg.R2 packed)
+                    yield CallLeaf(pushGcBitmapHeaderLeaf ())
                 else
                     // One batch of words, last listed at [SP] (see the layout above).
                     yield loadContextField Reg.R2 Context.GcRootSpillBase
@@ -1771,6 +1871,9 @@ let private popGcBitmapRootFrame (map: GcStackMap) =
             if frameBytes <> 0 then
                 if canUseGcBitmap1Leaf map then
                     yield CallLeaf(popGcBitmap1Leaf ())
+                elif canUseGcBitmapNLeaf map then
+                    yield Instr(movImmBest Reg.R1 (int64 frameBytes))
+                    yield CallLeaf(popGcBitmapNLeaf ())
                 else
                     yield Instr(Mc.ld64 Reg.R2 Reg.SP 0)
                     yield storeContextField Context.GcRootSpillBase Reg.R2
@@ -5328,6 +5431,28 @@ let private perTarget (make: unit -> 'T) =
 let private narrowStoreBarrierCall = perTarget (fun () -> CallLeaf(storeBarrierBytes Reg.R0 Reg.R1 Reg.R1))
 let private wideStoreBarrierCall = perTarget (fun () -> CallLeaf(storeBarrierWideBytes Reg.R0 Reg.R1))
 
+/// Shared leaf for box value loads: input R0 = ptr, clobbers R0 and R2, output R0 = value (or undefined).
+let private boxHeapLoadLeaf =
+    perTarget (fun () ->
+        asmBytes (fun a ->
+            let bad = a.NewLabel()
+            let alias = a.NewLabel()
+            let fin = a.NewLabel()
+            a.Branch(CTest(false, Machine.W64, Reg.R0, Imm Value.tagMask), bad, false)
+            a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
+            a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
+            a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm(int64 boxAliasHeader)), alias, false)
+            a.Emit(Mc.ld32 Reg.R0 Reg.R0 (int boxValueOffset))
+            a.Jump(fin, false)
+            a.Bind alias
+            a.Emit(Mc.ld32 Reg.R0 Reg.R0 (int boxAliasTargetOffset))
+            a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
+            a.Emit(Mc.ld32 Reg.R0 Reg.R0 0)
+            a.Jump(fin, false)
+            a.Bind bad
+            a.Emit(loadUndefinedRax ())
+            a.Bind fin))
+
 /// The barrier of a store just emitted: RAX = the slot, RCX = the value (clobbered).
 let private storeBarrierAfter (ctx: AllocCtx) (width: Width) (ptr: Atom) (value: Atom) : S =
     if (GcPolicy.current ()).WriteBarrier = NoBarrier then
@@ -5372,16 +5497,16 @@ let private genArrGetIndexRaw (ctx: AllocCtx) (arr: Atom) (index: Atom) =
         a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R1, Imm(int64 smallArrayLengthSentinel)), large, false)
         a.Branch(CCmp(GeU, Machine.W64, Reg.R0, Rg Reg.R1), undef)
         a.Emit(Mc.ld32x Reg.R0 Reg.R2 Reg.R0 4 (int Js.QuoteLang.TypedPtr.Offsets.ArrayData))
-        a.Jump(normalize)
+        a.Jump(normalize, false)
         a.Bind large
         a.Emit(Mc.ld32 Reg.R1 Reg.R2 (int Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength))
         a.Branch(CCmp(GeU, Machine.W64, Reg.R0, Rg Reg.R1), undef)
         a.Emit(Mc.ld32x Reg.R0 Reg.R2 Reg.R0 4 (int Js.QuoteLang.TypedPtr.Offsets.LargeArrayData))
         a.Bind normalize
-        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R0, Imm arrayHoleBits), undef)
+        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R0, Imm arrayHoleBits), undef, false)
         // A heap reference element: the live object's reference.
         a.Emit(Ref.normalizeBytes Reg.R0 Reg.R2 Reg.R1)
-        a.Jump(fin)
+        a.Jump(fin, false)
         a.Bind undef
         a.Emit(movImmBest Reg.R0 Value.undefinedBits)
         a.Bind fin)
@@ -7204,41 +7329,25 @@ let rec private genPrimopWithCallerSaved
 
     | LowBuiltin("__rbt_preempt_poll"), [] ->
         let lblCheck = freshGuardLabel "preempt_c"
-        let lblTrig = freshGuardLabel "preempt_trig"
         let lblCall = freshGuardLabel "preempt_call"
         let lblOk = freshGuardLabel "preempt_ok"
         let stackMap = consumeAllocSafepointStackMap ctx "preempt-poll"
-        let saves = [ Instr(Mc.push (Reg.R3 :: allocatableRegs)) ]
         seqList [
             loadContextField Reg.R1 Context.PreemptPending
             LabelBlock [
-                (lblCheck, Br(Cond.CZero Reg.R1, lblOk, lblTrig))
-                (lblTrig, seqList [
-                    loadContextField Reg.R1 Context.PreemptHandler
-                    Br(Cond.CZero Reg.R1, lblOk, lblCall)
-                ])
+                (lblCheck, Br(Cond.CZero Reg.R1, lblOk, lblCall))
                 (lblCall, seqList [
-                    (Context.syncAllocPtr ())
-                    yield! saves
                     storeRootHomes stackMap
                     pushGcBitmapRootFrame stackMap
-                    Instr(Mc.mov Reg.R3 Reg.SP)
-                    Instr(Mc.mov (Js.Asm.Abi.arg 0) framePtr)
-                    Instr(Mc.mov (Js.Asm.Abi.arg 1) Reg.R3)
-                    loadContextField Reg.R1 Context.PreemptHandler
-                    Instr(Mc.alignSp ())
-                    Instr(Mc.callReg Reg.R1)
+                    CallLeaf(preemptTrampolineLeaf ())
                     maybeSafepointMark stackMap
-                    Instr(Mc.mov Reg.SP Reg.R3)
                     popGcBitmapRootFrame stackMap
-                    Instr(Mc.pop (Reg.R3 :: allocatableRegs))
                     reloadRootHomes stackMap
-                    (Context.reloadAllocPtr ())
                     Goto lblOk
                 ])
                 (lblOk, Nil)
             ]
-            Instr(movImmBestU64 Reg.R0 0UL)
+            Instr(Mc.zero Reg.R0)
         ]
 
     | LowBuiltin("AllocPtrSet"), [newValue] ->
@@ -8462,40 +8571,26 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             let loc = allocate ctx vr
             // W32 heap-field loads may be compressed refs; W8/W16 never are.
             // Guard invalid heap pointers to avoid hard crashes from unresolved boxed vars.
-            let loadBytes =
-                asmBytes (fun a ->
-                    let bad = a.NewLabel()
-                    let fin = a.NewLabel()
-                    a.Emit(loadAtomToBytes ctx ptr Reg.R0)
-                    a.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
-                    a.Branch(CNotZero Reg.R2, bad)
-                    a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
-                    if isBoxValueAccess width offset then
-                        let alias = a.NewLabel()
-                        a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
-                        a.Emit(Mc.movImmFixed Reg.R1 (uint64 boxAliasHeader))
-                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Rg Reg.R1), alias)
-                        a.Emit(Mc.addImm Reg.R0 (int (int offset)))
-                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 0)
-                        a.Jump(fin)
-                        a.Bind alias
-                        a.Emit(Mc.addImm Reg.R0 (int boxAliasTargetOffset))
-                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 0)
-                        a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
-                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 0)
-                        a.Jump(fin)
-                    else
-                        if offset <> 0L then a.Emit(Mc.addImm Reg.R0 (int (int offset)))
-                        match width with
-                        | W8 -> a.Emit(Mc.ld8 Reg.R0 Reg.R0 0)
-                        | W16 -> a.Emit(Mc.ld16 Reg.R0 Reg.R0 0)
-                        | W32 -> a.Emit(Mc.ld32 Reg.R0 Reg.R0 0)
-                        | W64 -> a.Emit(Mc.ld64 Reg.R0 Reg.R0 0)
-                        a.Jump(fin)
-                    a.Bind bad
-                    a.Emit(loadUndefinedRax ())
-                    a.Bind fin)
-            acc.Add(seqList [ Instr(loadBytes); storeTo ctx loc ])
+            if isBoxValueAccess width offset then
+                acc.Add(seqList [ loadAtomTo ctx ptr Reg.R0; CallLeaf(boxHeapLoadLeaf ()); storeTo ctx loc ])
+            else
+                let mw = match width with W8 -> Machine.W8 | W16 -> Machine.W16 | W32 -> Machine.W32 | W64 -> Machine.W64
+                let loadBytes =
+                    asmBytes (fun a ->
+                        let bad = a.NewLabel()
+                        let fin = a.NewLabel()
+                        a.Emit(loadAtomToBytes ctx ptr Reg.R0)
+                        a.Branch(CTest(false, Machine.W64, Reg.R0, Imm Value.tagMask), bad, false)
+                        if Js.Asm.Target.isX64 () || offset = 0L then
+                            a.Emit(Masm.load mw false Reg.R0 (Mem.idx heapBaseReg Reg.R0 1 (int offset)))
+                        else
+                            a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
+                            a.Emit(Masm.load mw false Reg.R0 (Mem.at Reg.R0 (int offset)))
+                        a.Jump(fin, false)
+                        a.Bind bad
+                        a.Emit(loadUndefinedRax ())
+                        a.Bind fin)
+                acc.Add(seqList [ Instr(loadBytes); storeTo ctx loc ])
             advance body [ptr]
         | other ->
             failwithf "compileLinear emitPureStep unexpected node: %A" other
@@ -8630,19 +8725,16 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                         let fin = a.NewLabel()
                         let alias = a.NewLabel()
                         a.Emit(loadAtomToBytes ctx ptr Reg.R0)
-                        a.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
-                        a.Branch(CNotZero Reg.R2, fin)
+                        a.Branch(CTest(false, Machine.W64, Reg.R0, Imm Value.tagMask), fin, false)
                         a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
                         a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
-                        a.Emit(Mc.movImmFixed Reg.R1 (uint64 boxAliasHeader))
-                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Rg Reg.R1), alias)
-                        a.Emit(Mc.addImm Reg.R0 (int (int offset)))
+                        a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm(int64 boxAliasHeader)), alias, false)
+                        a.Emit(Mc.addImm Reg.R0 (int offset))
                         a.Emit(loadAtomToBytes ctx value Reg.R1)
                         a.Emit(Mc.st32 Reg.R0 0 Reg.R1)
-                        a.Jump(fin)
+                        a.Jump(fin, false)
                         a.Bind alias
-                        a.Emit(Mc.addImm Reg.R0 (int boxAliasTargetOffset))
-                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 0)
+                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 (int boxAliasTargetOffset))
                         a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
                         a.Emit(loadAtomToBytes ctx value Reg.R1)
                         a.Emit(Mc.st32 Reg.R0 0 Reg.R1)
@@ -8653,8 +8745,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     asmBytes (fun a ->
                         let fin = a.NewLabel()
                         a.Emit(loadAtomToBytes ctx ptr Reg.R0)
-                        a.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
-                        a.Branch(CNotZero Reg.R2, fin)
+                        a.Branch(CTest(false, Machine.W64, Reg.R0, Imm Value.tagMask), fin, false)
                         a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
                         if offset <> 0L then a.Emit(Mc.addImm Reg.R0 (int (int offset)))
                         a.Emit(loadAtomToBytes ctx value Reg.R1)
@@ -11470,37 +11561,27 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             CodegenThread.DiagLetHeapLoad <- CodegenThread.DiagLetHeapLoad + 1
             let loc = allocate ctx vr
             // W32 heap-field loads may be compressed refs; W8/W16 never are.
-            // Inline guard: emit tag check + heap load as single CRaw with forward jumps
             jitLoadAtomTo ctx cfg block ptr Reg.R0
-            // Inline guard: a tagged (non-reference) pointer loads undefined.
-            let guardBytes =
-                asmBytes (fun a ->
-                    let bad = a.NewLabel()
-                    let fin = a.NewLabel()
-                    a.Branch(CTest(false, Machine.W64, Reg.R0, Imm Value.tagMask), bad)
-                    a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
-                    if isBoxValueAccess width offset then
-                        // A box aliasing another box: load through the target.
-                        let alias = a.NewLabel()
-                        a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
-                        a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm(int64 boxAliasHeader)), alias)
-                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 (int offset))
-                        a.Jump(fin)
-                        a.Bind alias
-                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 (int boxAliasTargetOffset))
-                        a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
-                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 0)
-                    else
-                        a.Emit(match width with
-                               | W8 -> Mc.ld8 Reg.R0 Reg.R0 (int offset)
-                               | W16 -> Mc.ld16 Reg.R0 Reg.R0 (int offset)
-                               | W32 -> Mc.ld32 Reg.R0 Reg.R0 (int offset)
-                               | W64 -> Mc.ld64 Reg.R0 Reg.R0 (int offset))
-                    a.Jump(fin)
-                    a.Bind bad
-                    a.Emit(loadUndefinedRax ())
-                    a.Bind fin)
-            jitEmit cfg block (CRaw guardBytes)
+            if isBoxValueAccess width offset then
+                jitEmit cfg block (cfg.Leaves.Call(cfg.Blocks, boxHeapLoadLeaf ()))
+            else
+                let mw = match width with W8 -> Machine.W8 | W16 -> Machine.W16 | W32 -> Machine.W32 | W64 -> Machine.W64
+                // Inline guard: a tagged (non-reference) pointer loads undefined.
+                let guardBytes =
+                    asmBytes (fun a ->
+                        let bad = a.NewLabel()
+                        let fin = a.NewLabel()
+                        a.Branch(CTest(false, Machine.W64, Reg.R0, Imm Value.tagMask), bad, false)
+                        if Js.Asm.Target.isX64 () || offset = 0L then
+                            a.Emit(Masm.load mw false Reg.R0 (Mem.idx heapBaseReg Reg.R0 1 (int offset)))
+                        else
+                            a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
+                            a.Emit(Masm.load mw false Reg.R0 (Mem.at Reg.R0 (int offset)))
+                        a.Jump(fin, false)
+                        a.Bind bad
+                        a.Emit(loadUndefinedRax ())
+                        a.Bind fin)
+                jitEmit cfg block (CRaw guardBytes)
             // RAX now has either heap-loaded value or undefined — storeTo in same block
             jitStoreResult cfg block loc
             advance body [ptr]
@@ -11645,17 +11726,17 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                     // Inline guard: a tagged (non-reference) pointer skips the store.
                     asmBytes (fun a ->
                         let fin = a.NewLabel()
-                        a.Branch(CTest(false, Machine.W64, Reg.R0, Imm Value.tagMask), fin)
+                        a.Branch(CTest(false, Machine.W64, Reg.R0, Imm Value.tagMask), fin, false)
                         a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
                         if isBoxValueAccess width offset then
                             // A box aliasing another box: store through the target.
                             let alias = a.NewLabel()
                             a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
-                            a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm(int64 boxAliasHeader)), alias)
+                            a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm(int64 boxAliasHeader)), alias, false)
                             a.Emit(Mc.addImm Reg.R0 (int offset))
                             a.Emit(valueLoadBytes)
                             a.Emit(Mc.st32 Reg.R0 0 Reg.R1)
-                            a.Jump(fin)
+                            a.Jump(fin, false)
                             a.Bind alias
                             a.Emit(Mc.ld32 Reg.R0 Reg.R0 (int boxAliasTargetOffset))
                             a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)

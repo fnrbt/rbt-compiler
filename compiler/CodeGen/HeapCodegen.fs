@@ -158,6 +158,11 @@ module Value =
         a.Branch(CZero v, notRef)
         a.Branch(CTest(false, Machine.W64, v, Imm tagMask), notRef)
 
+    /// Short-branch variant for tiny local sequences (< 120 bytes to `notRef`).
+    let branchUnlessHeapRefShort (a: Asm) (v: Reg) (notRef: Label) =
+        a.Branch(CZero v, notRef, false)
+        a.Branch(CTest(false, Machine.W64, v, Imm tagMask), notRef, false)
+
 // ============================================================================
 // Heap objects
 // ============================================================================
@@ -183,13 +188,10 @@ module Obj =
     /// object's header tag byte (part of the contract: callers test it).
     let followForwarding (a: Asm) (absReg: Reg) (tmp: Reg) =
         let check = a.NewLabel()
-        let fwd = a.NewLabel()
         let ok = a.NewLabel()
         a.Bind check
         a.Emit(loadTag tmp absReg)
-        a.Branch(CCmp(Eq, Machine.W64, tmp, Imm forwardedTag), fwd, false)
-        a.Jump(ok, false)
-        a.Bind fwd
+        a.Branch(CCmp(Ne, Machine.W64, tmp, Imm forwardedTag), ok, false)
         a.Emit(Masm.load Machine.W32 false absReg (Mem.at absReg forwardedRefOffset))
         a.Emit(absFromRef absReg absReg)
         a.Jump(check, false)
@@ -330,7 +332,7 @@ module Ref =
     let normalizeBytes (value: Reg) (absReg: Reg) (tmp: Reg) : byte[] =
         asmBytes (fun a ->
             let out = a.NewLabel()
-            Value.branchUnlessHeapRef a value out
+            Value.branchUnlessHeapRefShort a value out
             a.Emit(Obj.absFromRef absReg value)
             Obj.followForwarding a absReg tmp
             a.Emit(Masm.alu Sub Machine.W64 value absReg (Rg heapBase))
