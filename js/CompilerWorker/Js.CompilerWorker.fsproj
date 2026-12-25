@@ -1,0 +1,75 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>Js.CompilerWorker</AssemblyName>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DefineConstants>$(DefineConstants);RJS_COMPILER_WORKER</DefineConstants>
+    <DefineConstants Condition="'$(RbtOsWorker)' == 'true'">$(DefineConstants);RBT_OS_WORKER</DefineConstants>
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <StripSymbols>false</StripSymbols>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Pure x86-64/ARM64 assembler & encoder (NO Memory.fs, NO Jit.fs, NO LinuxIpc.fs) -->
+    <Compile Include="..\..\compiler\Asm\Target.fs" />
+    <Compile Include="..\..\compiler\Asm\Machine.fs" />
+    <Compile Include="..\..\compiler\Asm\Arm64Asm.fs" />
+    <Compile Include="..\..\compiler\Asm\Abi.fs" />
+    <Compile Include="..\..\compiler\Asm\Encoding.fs" />
+    <Compile Include="..\..\compiler\Asm\BackendInterface.fs" />
+    <Compile Include="..\..\compiler\Asm\X64Masm.fs" />
+    <Compile Include="..\..\compiler\Asm\Arm64Masm.fs" />
+    <Compile Include="..\..\compiler\Asm\Masm.fs" />
+    <Compile Include="..\..\compiler\Asm\Backend.fs" />
+    <Compile Include="..\..\compiler\Asm\AotObject.fs" />
+    <Compile Include="..\..\compiler\Asm\StructuredAsm.fs" />
+
+    <!-- Minimal shared IR/layout modules needed by BaselineV4 (NO LowCodeGen.fs) -->
+    <Compile Include="..\..\compiler\IR\CompileTarget.fs" />
+    <Compile Include="..\..\compiler\IR\Types.fs" />
+    <Compile Include="..\..\compiler\IR\StructLayout.fs" />
+    <Compile Include="..\..\compiler\IR\RuntimeContextLayout.fs" />
+    <Compile Include="..\..\compiler\QuoteLang\Val.fs" />
+    <Compile Include="..\..\compiler\QuoteLang\TypedPtr.fs" />
+    <Compile Include="..\..\compiler\CodeGen\JitConvention.fs" />
+    <Compile Include="..\..\compiler\CodeGen\HeapCodegen.fs" />
+    <Compile Include="RjsPreShims.fs" />
+    <Compile Include="..\..\compiler\QuoteLang\JsHeap.fs" />
+    <Compile Include="..\..\compiler\QuoteLang\CoroutineLayout.fs" />
+
+    <!-- RJS1 flat binary ABI & pure in-memory host shims -->
+    <Compile Include="RjsAbi.fs" />
+    <Compile Include="RjsHostShims.fs" />
+
+    <!-- Pure JS frontend & BaselineV4 compiler (NO Builtins.fs, NO Compile.fs, NO Snapshot.fs) -->
+    <Compile Include="..\Value\Tagged.fs" />
+    <Compile Include="..\Value\JsTypes.fs" />
+    <Compile Include="..\Object\Shape.fs" />
+    <Compile Include="..\Object\JsObject.fs" />
+    <Compile Include="..\Lang\Lexer.fs" />
+    <Compile Include="..\Lang\Ast.fs" />
+    <Compile Include="..\Lang\Parser.fs" />
+    <Compile Include="..\Compile\ModuleLoader.fs" />
+    <Compile Include="..\Compile\JsIR.fs" />
+    <Compile Include="..\Compile\JsAstToJsIR.fs" />
+    <Compile Include="..\Compile\BaselineV4.fs" />
+
+    <!-- Worker entrypoint, MemPipe/OsChan IPC & CLI -->
+    <Compile Include="..\..\ipc\MemPipe.fs" />
+    <Compile Include="..\..\ipc\LinuxMemPipe.fs" />
+    <Compile Include="RbtOsChan.fs" />
+    <Compile Include="RjsCompilerEntry.fs" />
+    <Compile Include="Program.fs" />
+    <RdXmlFile Include="rd.xml" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Rbt.Unicode.Core" Version="0.1.6" />
+    <DirectPInvoke Include="libc" Condition="'$(RuntimeIdentifier)' == 'linux-musl-x64'" />
+    <DirectPInvoke Include="__Internal" Condition="'$(RbtOsWorker)' == 'true'" />
+  </ItemGroup>
+
+</Project>

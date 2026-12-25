@@ -901,6 +901,9 @@ let private jmpSite (e: E) (long: bool) =
 /// Throws when the host is x64 but lacks the instructions this backend emits.
 let private checkCpuBaseline =
     lazy
+#if RJS_COMPILER_WORKER
+        ()
+#else
         (if System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture = System.Runtime.InteropServices.Architecture.X64 then
             let missing =
                 [ if not System.Runtime.Intrinsics.X86.Lzcnt.IsSupported then "LZCNT"
@@ -909,6 +912,7 @@ let private checkCpuBaseline =
                   if not System.Runtime.Intrinsics.X86.Sse41.IsSupported then "SSE4.1" ]
             if not missing.IsEmpty then
                 failwithf "x64 backend requires LZCNT, BMI1, POPCNT, SSE4.1; this CPU lacks %s" (String.concat ", " missing))
+#endif
 
 type X64Masm() =
     do checkCpuBaseline.Force()

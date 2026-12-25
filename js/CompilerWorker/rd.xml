@@ -1,0 +1,113 @@
+<Directives xmlns="http://schemas.microsoft.com/netfx/2013/01/metadata">
+  <Application>
+    <Assembly Name="FSharp.Core">
+      <Type Name="Microsoft.FSharp.Core.PrintfImpl+Specializations`3[[Microsoft.FSharp.Core.Unit, FSharp.Core],[System.String, System.Private.CoreLib],[System.String, System.Private.CoreLib]]" Dynamic="Required All">
+        <Method Name="CaptureFinal1" Dynamic="Required All">
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+        </Method>
+        <Method Name="CaptureFinal1" Dynamic="Required All">
+          <GenericArgument Name="System.Int64, System.Private.CoreLib" />
+        </Method>
+        <Method Name="CaptureFinal1" Dynamic="Required All">
+          <GenericArgument Name="System.String, System.Private.CoreLib" />
+        </Method>
+        <Method Name="CaptureFinal1" Dynamic="Required All">
+          <GenericArgument Name="System.Boolean, System.Private.CoreLib" />
+        </Method>
+        <Method Name="CaptureFinal1" Dynamic="Required All">
+          <GenericArgument Name="System.Object, System.Private.CoreLib" />
+        </Method>
+        <Method Name="OneStepWithArg" Dynamic="Required All">
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+        </Method>
+        <Method Name="OneStepWithArg" Dynamic="Required All">
+          <GenericArgument Name="System.Int64, System.Private.CoreLib" />
+        </Method>
+        <Method Name="OneStepWithArg" Dynamic="Required All">
+          <GenericArgument Name="System.String, System.Private.CoreLib" />
+        </Method>
+        <Method Name="OneStepWithArg" Dynamic="Required All">
+          <GenericArgument Name="System.Boolean, System.Private.CoreLib" />
+        </Method>
+        <Method Name="OneStepWithArg" Dynamic="Required All">
+          <GenericArgument Name="System.Object, System.Private.CoreLib" />
+        </Method>
+        <Method Name="CaptureFinal2" Dynamic="Required All">
+          <GenericArgument Name="System.String, System.Private.CoreLib" />
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+        </Method>
+        <Method Name="CaptureFinal2" Dynamic="Required All">
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+        </Method>
+        <Method Name="CaptureFinal2" Dynamic="Required All">
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+          <GenericArgument Name="System.String, System.Private.CoreLib" />
+        </Method>
+        <Method Name="CaptureFinal2" Dynamic="Required All">
+          <GenericArgument Name="System.String, System.Private.CoreLib" />
+          <GenericArgument Name="System.String, System.Private.CoreLib" />
+        </Method>
+        <Method Name="CaptureFinal2" Dynamic="Required All">
+          <GenericArgument Name="System.Int64, System.Private.CoreLib" />
+          <GenericArgument Name="System.Int64, System.Private.CoreLib" />
+        </Method>
+        <Method Name="TwoStepWithArg" Dynamic="Required All">
+          <GenericArgument Name="System.String, System.Private.CoreLib" />
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+        </Method>
+        <Method Name="TwoStepWithArg" Dynamic="Required All">
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+        </Method>
+        <Method Name="TwoStepWithArg" Dynamic="Required All">
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+          <GenericArgument Name="System.String, System.Private.CoreLib" />
+        </Method>
+        <Method Name="TwoStepWithArg" Dynamic="Required All">
+          <GenericArgument Name="System.String, System.Private.CoreLib" />
+          <GenericArgument Name="System.String, System.Private.CoreLib" />
+        </Method>
+        <Method Name="TwoStepWithArg" Dynamic="Required All">
+          <GenericArgument Name="System.Int64, System.Private.CoreLib" />
+          <GenericArgument Name="System.Int64, System.Private.CoreLib" />
+        </Method>
+        <Method Name="Capture1" Dynamic="Required All">
+          <GenericArgument Name="System.String, System.Private.CoreLib" />
+          <GenericArgument Name="Microsoft.FSharp.Core.FSharpFunc`2[[System.Int32, System.Private.CoreLib],[System.String, System.Private.CoreLib]], FSharp.Core" />
+        </Method>
+        <Method Name="Capture1" Dynamic="Required All">
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+          <GenericArgument Name="Microsoft.FSharp.Core.FSharpFunc`2[[System.Int32, System.Private.CoreLib],[System.String, System.Private.CoreLib]], FSharp.Core" />
+        </Method>
+        <Method Name="Capture1" Dynamic="Required All">
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+          <GenericArgument Name="Microsoft.FSharp.Core.FSharpFunc`2[[System.String, System.Private.CoreLib],[System.String, System.Private.CoreLib]], FSharp.Core" />
+        </Method>
+        <Method Name="Capture1" Dynamic="Required All">
+          <GenericArgument Name="System.String, System.Private.CoreLib" />
+          <GenericArgument Name="Microsoft.FSharp.Core.FSharpFunc`2[[System.String, System.Private.CoreLib],[System.String, System.Private.CoreLib]], FSharp.Core" />
+        </Method>
+      </Type>
+      <Type Name="Microsoft.FSharp.Core.PrintfImpl+Specializations`3[[Microsoft.FSharp.Core.Unit, FSharp.Core],[System.IO.TextWriter, System.Runtime.Extensions],[Microsoft.FSharp.Core.Unit, FSharp.Core]]" Dynamic="Required All">
+        <Method Name="CaptureFinal1" Dynamic="Required All">
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+        </Method>
+        <Method Name="CaptureFinal1" Dynamic="Required All">
+          <GenericArgument Name="System.Int64, System.Private.CoreLib" />
+        </Method>
+        <Method Name="CaptureFinal1" Dynamic="Required All">
+          <GenericArgument Name="System.String, System.Private.CoreLib" />
+        </Method>
+        <Method Name="CaptureFinal2" Dynamic="Required All">
+          <GenericArgument Name="System.String, System.Private.CoreLib" />
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+        </Method>
+        <Method Name="CaptureFinal2" Dynamic="Required All">
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+          <GenericArgument Name="System.String, System.Private.CoreLib" />
+        </Method>
+      </Type>
+    </Assembly>
+  </Application>
+</Directives>
