@@ -39,6 +39,25 @@ let private cases : (string * string list * string list * int64 * int64) list =
         "#endif"
         "let main (x: int) : int = width" ],
       0L, 4L
+      "large shared match target receives each edge's binding and preserves guards and mutable captures",
+      [],
+      [ yield "let make seed ="
+        yield "    let mutable checks = 0"
+        yield "    let mutable total = seed"
+        yield "    let dispatch (a:int) (b:int) ="
+        yield "        match a,b with"
+        yield "        | (x,0) | (0,x) when (checks <- checks + 1; x > 0) ->"
+        yield "            let mutable s = 0"
+        for _ in 1..100 do yield "            s <- s + x"
+        yield "            total <- total + s"
+        yield "            total + checks"
+        for i in 1..8 do yield sprintf "        | %d, _ -> -%d" i i
+        yield "        | _ -> checks"
+        yield "    dispatch"
+        yield "let main (seed:int) ="
+        yield "    let f = make seed"
+        yield "    f 2 0 + f 0 3 + f 0 (-1) + f 9 9" ],
+      5L, 719L
       "interface dispatch through mixed generic objects preserves identity, fields and globals",
       [],
       [ "type ICounter ="

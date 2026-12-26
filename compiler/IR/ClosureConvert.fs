@@ -3,7 +3,7 @@
 ///
 /// Handles TLetRec nodes where functions ESCAPE (are used as first-class values).
 /// Non-escaping TLetRec functions (only called directly) are left for CoreToCFG's
-/// inline dispatch mechanism.
+/// lambda lifting.
 ///
 /// For escaping functions:
 /// - Mutable captured variables are boxed (EAllocBox/ELoadBox/SStoreBox)
@@ -215,7 +215,9 @@ let private containsEnvGetStmt (s: C.Stmt) : bool =
     | C.SStoreBox(b, v) -> containsEnvGetExpr b || containsEnvGetExpr v
 
 let private containsEnvGetTerm t =
-    Walk.existsTerm true (function
+    // A nested closure owns its env parameter. Only the enclosing continuation
+    // (including closure creation and capture expressions) runs in this scope.
+    Walk.existsTerm false (function
         | C.THalt e | C.TIfRawBool(e,_,_) | C.TIfTaggedBool(e,_,_) -> containsEnvGetExpr e
         | C.TSeq(ss,_) -> List.exists containsEnvGetStmt ss
         | C.TBreak(_,xs) | C.TContinue(_,xs) | C.TReturn xs | C.TThrow(_,xs) -> List.exists containsEnvGetExpr xs
@@ -1738,33 +1740,25 @@ let private convertLetRecWithForced (last: C.Term ref) (forcedEscaping: Set<Iden
                     eprintfn "[CC] Promoting due to nested function body reference: %s" (promoted |> Set.toList |> List.map Ident.toLabel |> String.concat ", ")
                 fixpoint (Set.union allEscaping promoted)
 
-    let allEscaping =
-        if funs.Length <> 1 then allEscaping
-        else
-            let f = funs.Head
-            if Set.contains f.Name allEscaping then allEscaping
-            else
-                let bodyNodes = termNodeCount f.Body
-                if bodyNodes >= 5000 && containsNestedLetRecTerm f.Body then
-                    fixpoint (Set.add f.Name allEscaping)
-                else allEscaping
-
-    // A function whose rewritten body still contains EEnvGet is not actually
-    // lambda-liftable as a plain capture-param function. This usually comes from
-    // nested closure/self-box rewriting inside the body. Promote it so closure
-    // conversion gives it an env parameter explicitly.
+    // The actual rewrite below checks every plain body for residual env reads
+    // and retries the group with any such function promoted. Only a mixed group
+    // *inside* a closure has different env bindings at that point: it clears
+    // EnvVars for plain siblings after extracting the enclosing captures. Probe
+    // those before stripping the env. Probing all functions unconditionally
+    // otherwise doubles the number of rewrites at every nested direct letrec.
     let probeSw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
     let mutable residualEnvPromoted = Set.empty
-    for f in funs do
-        if not (Set.contains f.Name allEscaping) then
-            let probeCtx =
-                { ctx with
-                    CurrentFunc = Some f.Name
-                    IsEscaping = false
-                    BoxAccum = System.Collections.Generic.Dictionary<_,_>()
-                    ScopeMutations = Map.find f.Name funMutationsMap }
-            yield Rewrite(probeCtx,f.Body)
-            if containsEnvGetTerm last.Value then residualEnvPromoted <- Set.add f.Name residualEnvPromoted
+    if not ctx.EnvVars.IsEmpty && not allEscaping.IsEmpty then
+        for f in funs do
+            if not (Set.contains f.Name allEscaping) then
+                let probeCtx =
+                    { ctx with
+                        CurrentFunc = Some f.Name
+                        IsEscaping = false
+                        BoxAccum = System.Collections.Generic.Dictionary<_,_>()
+                        ScopeMutations = Map.find f.Name funMutationsMap }
+                yield Rewrite(probeCtx,f.Body)
+                if containsEnvGetTerm last.Value then residualEnvPromoted <- Set.add f.Name residualEnvPromoted
     match probeSw with Some s -> timeResidualProbe <- timeResidualProbe + s.ElapsedMilliseconds | None -> ()
     markCc "residual-probe" (sprintf "promoted=%d ms=%d" residualEnvPromoted.Count timeResidualProbe)
     let allEscaping =

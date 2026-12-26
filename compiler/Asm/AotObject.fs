@@ -165,72 +165,110 @@ let findSafepoint (entries: FuncGcTableEntry[]) (pcOffset: int) : SafepointRecor
         | None -> None
         | Some f -> findSp f.Safepoints 0 (f.Safepoints.Length - 1)
 
-/// Serialize sorted `FuncGcTableEntry` records into a compact deterministic
-/// little-endian binary section (`RBTGCTB1`).
-let serializeGcTable (entries: FuncGcTableEntry[]) : byte[] =
+/// The two binary searches require disjoint function extents and unique
+/// return PCs inside each extent. Check this before publishing a table.
+let validateGcTable (textLength: int) (entries: FuncGcTableEntry[]) =
+    let mutable previousEnd = 0
+    for f in entries do
+        if String.IsNullOrEmpty f.Name || f.CodeOffset < previousEnd || f.CodeSize <= 0 ||
+           f.CodeOffset > textLength - f.CodeSize || f.FrameSize < 0 then
+            failwithf "Invalid GC function '%s': start=%d size=%d frame=%d previousEnd=%d textLength=%d"
+                f.Name f.CodeOffset f.CodeSize f.FrameSize previousEnd textLength
+        previousEnd <- f.CodeOffset + f.CodeSize
+        let mutable previousPc = f.CodeOffset - 1
+        for sp in f.Safepoints do
+            if sp.CodeOffset <= previousPc || sp.CodeOffset >= previousEnd then
+                failwithf "Invalid safepoint PC %d in '%s' [%d,%d), previous PC %d"
+                    sp.CodeOffset f.Name f.CodeOffset previousEnd previousPc
+            if sp.FrameSize <> f.FrameSize || sp.SlotCount < 0 ||
+               int64 sp.BitmapWords.Length <> (int64 sp.SlotCount + 63L) / 64L then
+                failwithf "Invalid root map in '%s' at PC %d" f.Name sp.CodeOffset
+            previousPc <- sp.CodeOffset
+
+let private encodeGcTable textLength (entries: FuncGcTableEntry[]) : byte[] =
+    // The emitter already supplies sorted tables. Preserve canonical order
+    // for callers constructing their own without copying the common case.
+    let orderedBy key (xs: 'a[]) =
+        let mutable i = 1
+        while i < xs.Length && key xs.[i - 1] <= key xs.[i] do i <- i + 1
+        i >= xs.Length
+    let orderedPoints (f: FuncGcTableEntry) =
+        orderedBy (fun (sp: SafepointRecord) -> sp.CodeOffset) f.Safepoints
     let sortedFuncs =
-        entries
-        |> Array.map (fun e ->
-            { e with Safepoints = e.Safepoints |> Array.sortBy (fun sp -> sp.CodeOffset) })
-        |> Array.sortBy (fun e -> e.CodeOffset)
-    let allSafepoints = ResizeArray<SafepointRecord>()
-    let spStartByFunc = Array.zeroCreate<int> sortedFuncs.Length
-    for i = 0 to sortedFuncs.Length - 1 do
-        spStartByFunc.[i] <- allSafepoints.Count
-        allSafepoints.AddRange sortedFuncs.[i].Safepoints
+        if orderedBy (fun (f: FuncGcTableEntry) -> f.CodeOffset) entries && Array.forall orderedPoints entries then entries
+        else
+            let sorted = entries |> Array.sortBy (fun f -> f.CodeOffset)
+            for i = 0 to sorted.Length - 1 do
+                let f = sorted.[i]
+                if not (orderedPoints f) then
+                    sorted.[i] <- { f with Safepoints = Array.sortBy (fun sp -> sp.CodeOffset) f.Safepoints }
+            sorted
+    validateGcTable textLength sortedFuncs
+    let spCount = sortedFuncs |> Array.sumBy (fun f -> f.Safepoints.Length)
 
     let bitmapWords = ResizeArray<uint64>()
-    let bitmapStartBySp = Array.zeroCreate<int> allSafepoints.Count
-    for i = 0 to allSafepoints.Count - 1 do
-        bitmapStartBySp.[i] <- bitmapWords.Count
-        bitmapWords.AddRange allSafepoints.[i].BitmapWords
+    // v1 references slices, not a stream. First occurrence determines the
+    // offset, independent of dictionary enumeration or object identity.
+    let starts = Dictionary<uint64[], int>(HashIdentity.Structural)
+    let bitmapStartBySp = Array.zeroCreate<int> spCount
+    let mutable index = 0
+    let mutable stringLength = 0
+    for f in sortedFuncs do
+        stringLength <- stringLength + Encoding.UTF8.GetByteCount f.Name
+        for sp in f.Safepoints do
+            let words = sp.BitmapWords
+            match starts.TryGetValue words with
+            | true, start -> bitmapStartBySp.[index] <- start
+            | _ ->
+                starts.Add(words, bitmapWords.Count)
+                bitmapStartBySp.[index] <- bitmapWords.Count
+                bitmapWords.AddRange words
+            index <- index + 1
 
-    use stringMs = new MemoryStream()
-    let nameOffsets = Array.zeroCreate<int * int> sortedFuncs.Length
-    for i = 0 to sortedFuncs.Length - 1 do
-        let nameBytes = Encoding.UTF8.GetBytes sortedFuncs.[i].Name
-        nameOffsets.[i] <- (int stringMs.Position, nameBytes.Length)
-        stringMs.Write(nameBytes, 0, nameBytes.Length)
-    let stringBytes = stringMs.ToArray()
-
-    use ms = new MemoryStream()
+    let bytes = Array.zeroCreate<byte> (28 * (1 + sortedFuncs.Length + spCount) + 8 * bitmapWords.Count + stringLength)
+    use ms = new MemoryStream(bytes, true)
     use bw = new BinaryWriter(ms, Encoding.UTF8, true)
     bw.Write(Encoding.ASCII.GetBytes GcTableMagic)
     bw.Write GcTableVersion
     bw.Write(uint32 sortedFuncs.Length)
-    bw.Write(uint32 allSafepoints.Count)
+    bw.Write(uint32 spCount)
     bw.Write(uint32 bitmapWords.Count)
-    bw.Write(uint32 stringBytes.Length)
+    bw.Write(uint32 stringLength)
 
-    for i = 0 to sortedFuncs.Length - 1 do
-        let f = sortedFuncs.[i]
-        let nameOff, nameLen = nameOffsets.[i]
+    let stringStart = bytes.Length - stringLength
+    let mutable nameOff = 0
+    index <- 0
+    for f in sortedFuncs do
+        let nameLen = Encoding.UTF8.GetBytes(f.Name, 0, f.Name.Length, bytes, stringStart + nameOff)
         bw.Write f.CodeOffset
         bw.Write f.CodeSize
         bw.Write f.FrameSize
-        bw.Write spStartByFunc.[i]
+        bw.Write index
         bw.Write f.Safepoints.Length
         bw.Write nameOff
         bw.Write nameLen
+        nameOff <- nameOff + nameLen
+        index <- index + f.Safepoints.Length
 
-    for i = 0 to allSafepoints.Count - 1 do
-        let sp = allSafepoints.[i]
-        bw.Write sp.CodeOffset
-        bw.Write sp.FrameSize
-        bw.Write sp.BaseOffset
-        bw.Write sp.SlotCount
-        bw.Write(if sp.ArgsArea then 1u else 0u)
-        bw.Write bitmapStartBySp.[i]
-        bw.Write sp.BitmapWords.Length
-
-    for w in bitmapWords do
-        bw.Write w
-    bw.Write stringBytes
+    index <- 0
+    for f in sortedFuncs do
+        for sp in f.Safepoints do
+            bw.Write sp.CodeOffset
+            bw.Write sp.FrameSize
+            bw.Write sp.BaseOffset
+            bw.Write sp.SlotCount
+            bw.Write(if sp.ArgsArea then 1u else 0u)
+            bw.Write bitmapStartBySp.[index]
+            bw.Write sp.BitmapWords.Length
+            index <- index + 1
+    for w in bitmapWords do bw.Write w
     bw.Flush()
-    ms.ToArray()
+    bytes
 
-/// Deserialize a binary GC stack-map table produced by `serializeGcTable`.
-let deserializeGcTable (bytes: byte[]) : FuncGcTableEntry[] =
+/// Serialize a compact deterministic little-endian section (`RBTGCTB1`).
+let serializeGcTable entries = encodeGcTable Int32.MaxValue entries
+
+let private decodeGcTable textLength (bytes: byte[]) : FuncGcTableEntry[] =
     use ms = new MemoryStream(bytes, false)
     use br = new BinaryReader(ms, Encoding.UTF8, false)
     let magic = Encoding.ASCII.GetString(br.ReadBytes(8))
@@ -243,6 +281,9 @@ let deserializeGcTable (bytes: byte[]) : FuncGcTableEntry[] =
     let totalSps = int (br.ReadUInt32())
     let totalBitmapWords = int (br.ReadUInt32())
     let stringLen = int (br.ReadUInt32())
+    if funcCount < 0 || totalSps < 0 || totalBitmapWords < 0 || stringLen < 0 ||
+       28L * (int64 funcCount + int64 totalSps) + 8L * int64 totalBitmapWords + int64 stringLen <> ms.Length - ms.Position then
+        failwith "AotObject: invalid GC section lengths"
 
     let rawFuncs =
         Array.init funcCount (fun _ ->
@@ -253,12 +294,19 @@ let deserializeGcTable (bytes: byte[]) : FuncGcTableEntry[] =
     let bitmapWords = Array.init totalBitmapWords (fun _ -> br.ReadUInt64())
     let stringBytes = br.ReadBytes(stringLen)
 
-    rawFuncs
-    |> Array.map (fun struct (codeOff, codeSize, frameSize, spStart, spCount, nameOff, nameLen) ->
+    let mutable nextSp = 0
+    let entries = rawFuncs |> Array.map (fun struct (codeOff, codeSize, frameSize, spStart, spCount, nameOff, nameLen) ->
+        if spStart <> nextSp || spCount < 0 || spStart > totalSps - spCount ||
+           nameOff < 0 || nameLen <= 0 || nameOff > stringLen - nameLen then
+            failwithf "AotObject: invalid GC slices at function offset %d" codeOff
+        nextSp <- spStart + spCount
         let name = Encoding.UTF8.GetString(stringBytes, nameOff, nameLen)
         let sps =
             Array.init spCount (fun j ->
                 let struct (spCodeOff, spFrame, spBase, spSlots, flags, bmStart, bmCount) = rawSps.[spStart + j]
+                if flags > 1u || bmStart < 0 || bmCount < 0 || bmStart > totalBitmapWords - bmCount ||
+                   spSlots < 0 || int64 bmCount <> (int64 spSlots + 63L) / 64L then
+                    failwithf "AotObject: invalid GC bitmap or flags at PC %d" spCodeOff
                 let words = Array.sub bitmapWords bmStart bmCount
                 { CodeOffset = spCodeOff
                   FrameSize = spFrame
@@ -271,6 +319,12 @@ let deserializeGcTable (bytes: byte[]) : FuncGcTableEntry[] =
           CodeSize = codeSize
           FrameSize = frameSize
           Safepoints = sps })
+    if nextSp <> totalSps then failwith "AotObject: unowned GC safepoints"
+    validateGcTable textLength entries
+    entries
+
+/// Deserialize a binary GC stack-map table produced by `serializeGcTable`.
+let deserializeGcTable bytes = decodeGcTable Int32.MaxValue bytes
 
 let private alignUp (value: int) (alignment: int) =
     if alignment <= 1 then value
@@ -413,6 +467,8 @@ let linkStatic (modules: AotModule list) (entryRoots: string list) : AotModule =
                 | _ ->
                     outRelocs.Add { r with Offset = newOffset; Site = newSite }
 
+        let gcTable = outGc.ToArray() |> Array.sortBy (fun g -> g.CodeOffset)
+        validateGcTable linkedText.Length gcTable
         { Arch = arch
           Text = linkedText
           Rodata = linkedRodata
@@ -420,7 +476,7 @@ let linkStatic (modules: AotModule list) (entryRoots: string list) : AotModule =
           Symbols = outSymbols.ToArray()
           Relocations = outRelocs.ToArray()
           DataRelocations = outDataRelocs.ToArray()
-          GcTable = outGc.ToArray() |> Array.sortBy (fun g -> g.CodeOffset) }
+          GcTable = gcTable }
 
 // ============================================================================
 // On-disk module file ("RBTAOTM1")
@@ -542,7 +598,7 @@ let writeModule (m: AotModule) : byte[] =
         bw.Write r.Offset
         str r.Symbol
         bw.Write r.Addend
-    let gc = if m.GcTable.Length = 0 then [||] else serializeGcTable m.GcTable
+    let gc = if m.GcTable.Length = 0 then [||] else encodeGcTable m.Text.Length m.GcTable
     bw.Write(uint32 gc.Length)
     bw.Write gc
     bw.Flush()
@@ -618,9 +674,8 @@ let readModule (bytes: byte[]) : AotModule =
             let addend = br.ReadInt64()
             ({ Section = section; Offset = offset; Symbol = symbol; Addend = addend } : DataReloc))
     let gcLen = int (br.ReadUInt32())
-    let gcTable = if gcLen = 0 then [||] else deserializeGcTable (br.ReadBytes gcLen)
-    if ms.Position <> ms.Length then
-        failwithf "AotObject.readModule: %d trailing bytes" (ms.Length - ms.Position)
+    if int64 gcLen <> ms.Length - ms.Position then failwith "AotObject: invalid GC table length"
+    let gcTable = if gcLen = 0 then [||] else decodeGcTable text.Length (br.ReadBytes gcLen)
     { Arch = arch
       Text = text
       Rodata = rodata

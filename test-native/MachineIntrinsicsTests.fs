@@ -28,16 +28,18 @@ let private contains (code: byte[]) (pat: byte[]) =
 
 let private lit (n: int64) = HL.Lit(HL.LInt n)
 
-/// The native code of `main = name(args)`.
-let private codeOf (name: string) (args: int64 list) : byte[] =
-    let main = HL.semanticBuiltin SemanticDomains.MachineSemantics name (args |> List.map lit)
-    let cps = Pipeline.compile { HL.Module.Main = main }
-    let low = LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false
+let private lowBytes low =
     let code, _, _ =
         CompileTarget.withTarget { Arch = Target.current; Gc = GcPolicy.semispaceCheney; Link = JitAbsolute } (fun () ->
             LowCodeGen.compileProgramToBytesWithSitesAndFrameSizes
                 (Backend.current ()) BuiltinRegistry.empty low false ValueNone)
     code
+
+/// The native code of `main = name(args)`.
+let private codeOf (name: string) (args: int64 list) : byte[] =
+    let main = HL.semanticBuiltin SemanticDomains.MachineSemantics name (args |> List.map lit)
+    let cps = Pipeline.compile { HL.Module.Main = main }
+    LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false |> lowBytes
 
 /// name, argument count, x86-64 byte sequences the code must contain (in order of appearance not
 /// required). Encodings from the Intel SDM / AMD APM, written out independently of the pack.
@@ -50,11 +52,13 @@ let private encodings : (string * int * string list) list =
       "ptr_write16", 2, [ "66 89 08" ]                  // mov [rax], cx
       "ptr_write32", 2, [ "89 08" ]                     // mov [rax], ecx
       "ptr_write64", 2, [ "48 89 08" ]                  // mov [rax], rcx
-      "ptr_read32_off", 2, [ "8B 04 08" ]               // mov eax, [rax+rcx]
-      "ptr_read32_idx", 4, [ "48 0F AF CA"; "8B 04 08" ] // imul rcx, rdx ; mov eax, [rax+rcx]
-      "ptr_write32_off", 3, [ "89 14 08" ]              // mov [rax+rcx], edx
-      "ptr_write32_idx", 5, [ "48 0F AF CA"; "89 08" ]
+      "ptr_read32_off", 2, [ "8B 80 08 10 00 00" ]     // mov eax, [rax+0x1008]
+      "ptr_read32_idx", 4, [ "48 0F AF CA"; "8B 84 08 08 10 00 00" ] // scale 0x1018 needs a multiply
+      "ptr_write32_off", 3, [ "89 90 08 10 00 00" ]
+      "ptr_write32_idx", 5, [ "48 0F AF CA"; "89 94 08 08 10 00 00" ]
       "mem_copy_words", 3, [ "48 C1 E1 03"; "F3 A4" ]   // shl rcx, 3 ; rep movsb
+      "mem_fill32", 3, [ "57 48 89 D7 F3 AB 5F" ]       // preserve rdi around rep stosd
+      "cpu_or64", 2, [ "F0 48 09 01" ]                  // lock or [rcx], rax
       "struct_at", 1, []
       "port_in8", 1, [ "EC 0F B6 C0" ]                  // in al, dx ; movzx eax, al
       "port_in16", 1, [ "66 ED 0F B7 C0" ]              // in ax, dx ; movzx eax, ax
@@ -112,6 +116,45 @@ let private encodings : (string * int * string list) list =
       "cpu_vmsave", 1, [ "0F 01 DB" ]
       "cpu_clgi", 0, [ "0F 01 DD" ]
       "cpu_stgi", 0, [ "0F 01 DC" ] ]
+
+open Js.IR.LowIR
+
+let private fusedAccessChecks () =
+    let i n = VReg.stated n ValueKind.Int
+    let addr n = VReg.stated n ValueKind.RawAddr
+    let compile body = lowBytes { Functions = []; Main = body }
+    let atIndex tail =
+        LetPrim(i 0, LowOp(IMul W64), [Lit 3L; Lit 4L],
+            LetPrim(addr 1, LowOp(IAdd W64), [Lit 4096L; Vreg(i 0)],
+                LetPtrAdd(addr 2, Vreg(addr 1), Lit -16L, tail)))
+    let write tail =
+        LetPrim(i 3, semanticLowBuiltin SemanticDomains.MachineSemantics "ptr_write32",
+                [Vreg(addr 2); Lit 42L], tail)
+    let read = compile (atIndex (LetLoad(i 3, W64, Vreg(addr 2), Return(Vreg(i 3)))))
+    let dead = compile (atIndex (write (Return(Lit 7L))))
+    let kept = compile (atIndex (write (Return(Vreg(i 3)))))
+    let shared = compile (atIndex (write (Return(Vreg(addr 2)))))
+    let store = hex "89 54 88 F0"   // mov [rax+rcx*4-16],edx
+    if contains read (hex "48 8B 44 88 F0")
+       && contains dead store && not (contains dead (hex "89 54 88 F0 48 31 C0"))
+       && contains kept (hex "89 54 88 F0 48 31 C0")
+       && not (contains shared store) then
+        printfn "  PASS: folded ALU/load and effectful native write; shared address kept"
+        0
+    else
+        printfn "  FAIL: folded memory operands or write-result liveness"
+        1
+
+let private addressingChecks () =
+    let scaledRead = codeOf "ptr_read32_idx" [0x1000L; -16L; 3L; 8L]
+    let scaledWrite = codeOf "ptr_write32_idx" [0x1000L; 124L; 5L; 4L; 42L]
+    if contains scaledRead (hex "8B 44 C8 F0") && contains scaledWrite (hex "89 54 88 7C")
+       && not (contains scaledRead (hex "48 0F AF CA") || contains scaledWrite (hex "48 0F AF CA")) then
+        printfn "  PASS: scaled read/write use signed displacement and index without a multiply"
+        0
+    else
+        printfn "  FAIL: scaled read/write addressing"
+        1
 
 let private encodingChecks () =
     let mutable failures = 0
@@ -297,4 +340,4 @@ let runAll () : int =
         printfn "  SKIP: x86-64 encodings and runs (host is %A)" Target.host
         targetChecks ()
     else
-        encodingChecks () + runChecks () + targetChecks ()
+        encodingChecks () + addressingChecks () + fusedAccessChecks () + runChecks () + targetChecks ()

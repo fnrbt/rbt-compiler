@@ -1158,7 +1158,6 @@ let private directCallArgRegs = [| Reg.R1; Reg.R8; Reg.R9; Reg.R6; Reg.R7; Reg.R
 type private CallArgSource =
     | CallArgReg of Reg
     | CallArgAtom of Atom
-    | CallArgScratch
 
 type private CallArgMove = {
     Dest: Reg
@@ -1309,9 +1308,6 @@ let private loadCallTargetTo (ctx: AllocCtx) (atom: Atom) (dest: Reg) : S =
     | Lit n -> MovAddrSlot(dest, n)
     | _ -> loadAtomTo ctx atom dest
 
-let private loadCallValueTo (ctx: AllocCtx) (atom: Atom) (dest: Reg) : S =
-    loadAtomTo ctx atom dest
-
 let loadAtomToBytes (ctx: AllocCtx) (atom: Atom) (dest: Reg) =
     match loadAtomTo ctx atom dest with
     | Nil -> [||]
@@ -1327,11 +1323,37 @@ let private callArgSource (ctx: AllocCtx) (atom: Atom) =
         | _ -> CallArgAtom atom
     | Lit _ -> CallArgAtom atom
 
-let private callArgSourceReg =
-    function
-    | CallArgReg reg -> Some reg
-    | CallArgScratch -> Some Reg.R0
-    | CallArgAtom _ -> None
+let private addArgMove (pending: ResizeArray<CallArgMove>) dest source =
+    match source with
+    | CallArgReg reg when reg = dest -> ()
+    | _ -> pending.Add({ Dest = dest; Source = source })
+
+// The managed and native argument banks both exclude R0. Emit readers
+// before overwriting their sources, breaking each remaining cycle with R0.
+let private emitArgMoves ctx (pending: ResizeArray<CallArgMove>) emit =
+    while pending.Count > 0 do
+        let mutable sources = 0
+        for move in pending do
+            match move.Source with
+            | CallArgReg reg -> sources <- sources ||| (1 <<< int reg)
+            | CallArgAtom _ -> ()
+        let mutable i = 0
+        while i < pending.Count && sources &&& (1 <<< int pending.[i].Dest) <> 0 do
+            i <- i + 1
+        if i < pending.Count then
+            let move = pending.[i]
+            match move.Source with
+            | CallArgReg reg -> emit (Instr(Mc.mov move.Dest reg))
+            | CallArgAtom atom -> emit (loadAtomTo ctx atom move.Dest)
+            pending.RemoveAt i
+        else
+            // Every destination is a source; save one before rewriting it.
+            let reg = pending.[0].Dest
+            emit (Instr(Mc.mov Reg.R0 reg))
+            for move in pending do
+                match move.Source with
+                | CallArgReg r when r = reg -> move.Source <- CallArgReg Reg.R0
+                | _ -> ()
 
 /// Store RAX to location
 let storeTo (ctx: AllocCtx) (loc: Location) : S =
@@ -1353,52 +1375,18 @@ let private directRegParamLoad (ctx: AllocCtx) (pars: VReg list) =
     let pending = ResizeArray<CallArgMove>()
     for (i, p) in List.indexed pars do
         let src = directCallArgRegs.[i]
+        // R1 is scratch: relocate the first parameter to the one caller-save
+        // outside the argument bank. Keep the others in place where possible.
+        // allocate still gives cross-call values first pick of callee saves.
+        let preferred = if i = 0 then Reg.R11 else src
+        if ctx.LocalRaEnabled && List.contains preferred ctx.FreeRegs then
+            ctx.FreeRegs <- preferred :: List.filter ((<>) preferred) ctx.FreeRegs
         let loc = allocate ctx p
         match loc with
         | Stack stackOffset ->
             items.Add(storeRegToStackSlot stackOffset src)
-        | InReg dest ->
-            if dest <> src then
-                pending.Add({ Dest = dest; Source = CallArgReg src })
-    while pending.Count > 0 do
-        let sourceRegs =
-            pending
-            |> Seq.choose (fun move -> callArgSourceReg move.Source)
-            |> Set.ofSeq
-        let readyIndex =
-            pending
-            |> Seq.mapi (fun i move -> i, move)
-            |> Seq.tryFind (fun (_, move) -> not (Set.contains move.Dest sourceRegs))
-            |> Option.map fst
-        match readyIndex with
-        | Some i ->
-            let move = pending.[i]
-            match move.Source with
-            | CallArgReg reg -> items.Add(Instr(Mc.mov move.Dest reg))
-            | CallArgScratch -> items.Add(Instr(Mc.mov move.Dest Reg.R0))
-            | CallArgAtom _ -> failwith "unexpected atom source in directRegParamLoad"
-            pending.RemoveAt i
-        | None ->
-            let cycleSource =
-                pending
-                |> Seq.tryPick (fun move ->
-                    match move.Source with
-                    | CallArgReg reg -> Some reg
-                    | _ -> None)
-            match cycleSource with
-            | Some reg ->
-                items.Add(Instr(Mc.mov Reg.R0 reg))
-                for move in pending do
-                    match move.Source with
-                    | CallArgReg r when r = reg -> move.Source <- CallArgScratch
-                    | _ -> ()
-            | None ->
-                let move = pending.[0]
-                match move.Source with
-                | CallArgScratch -> items.Add(Instr(Mc.mov move.Dest Reg.R0))
-                | CallArgReg reg -> items.Add(Instr(Mc.mov move.Dest reg))
-                | CallArgAtom _ -> failwith "unexpected atom source in directRegParamLoad"
-                pending.RemoveAt 0
+        | InReg dest -> addArgMove pending dest (CallArgReg src)
+    emitArgMoves ctx pending items.Add
     items |> Seq.toList |> seqList
 
 /// allocPtr := max(allocPtr, R1) (signed): context[AllocPtr] may be ahead of
@@ -1436,16 +1424,20 @@ let private currentRootVRegs (ctx: AllocCtx) =
 
 let private buildGcStackMap (ctx: AllocCtx) (liveRoots: VReg array) =
     System.Threading.Interlocked.Increment(&diagGcStackMapsBuilt) |> ignore
+    // Coalesced aliases in one physical register are one root. Publish
+    // exactly one home and restore the relocated value only once.
+    let mutable published = 0
     let rootHomes =
         liveRoots
         |> Array.choose (fun vr ->
             match ctx.VRegLoc.TryGetValue(vr) with
-            | true, loc when isRootReg vr ->
-                let home =
-                    match loc with
-                    | Stack offset -> offset
-                    | InReg _ -> ensureGcHome ctx vr
-                Some(loc, home)
+            | true, (InReg reg as loc) when isRootReg vr ->
+                let bit = 1 <<< int reg
+                if published &&& bit <> 0 then None
+                else
+                    published <- published ||| bit
+                    Some(loc, ensureGcHome ctx vr)
+            | true, (Stack offset as loc) when isRootReg vr -> Some(loc, offset)
             | _ -> None)
 
     let rootOffsets =
@@ -2567,9 +2559,11 @@ let declareContextRootSlots (offsets: int64 list) =
 
 let private builtinNameOfFunction (name: string) = BuiltinMetadata.builtinNameOfFunction name
 
-let private primHasOnlyDummyResult =
+let private canEmitEffectOnly =
     function
-    | LowBuiltin name -> BuiltinMetadata.hasOnlyDummyResult name
+    | LowBuiltin name ->
+        BuiltinMetadata.hasOnlyDummyResult name || (BuiltinMetadata.tryRawMemoryAccess name).IsSome
+    | LowIntrinsic MemBarrier -> true
     | _ -> false
 
 let private saveEntryExnChain (ctx: AllocCtx) : S =
@@ -3451,9 +3445,26 @@ let private releaseDeadAtomUses (ctx: AllocCtx) (body: Expr) (atoms: Atom list) 
         let liveAfter = freeVRegsCached ctx body
         releaseDeadAtomUsesWithLive ctx liveAfter atoms
 
-/// Forward a result left in RAX only to an immediately following operation
-/// whose first read is that value in RAX. Branches, returns, other operand
-/// orders, and safepoints need an ordinary allocated home.
+// Tie a fresh integer result to its dying lhs. Keep both names until
+// emission reads the operands; normal last-use release then drops the lhs.
+// Never overwrite an alias, a join/catch home, or a collector-visible root.
+let private allocatePrimResult (ctx: AllocCtx) vr primop args body =
+    match primop, args with
+    | LowOp _, Vreg src :: _ when ctx.LocalRaEnabled && not (isRootReg src || isRootReg vr)
+                                 && not (ctx.ReleaseProtected.Contains src || ctx.ReleaseProtected.Contains vr)
+                                 && not (ctx.ForceStackVRegs.Contains vr || ctx.VRegLoc.ContainsKey vr) ->
+        match ctx.VRegLoc.TryGetValue src with
+        | true, (InReg reg as loc) when reg <> Reg.R0 && ctx.LocUsers.[loc] = 1
+                                       && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx body) src) ->
+            ctx.VRegLoc.Add(vr, loc)
+            noteLocBinding ctx loc
+            match ctx.SpillColors with Some plan -> plan.RegisterBindings.Add vr |> ignore | None -> ()
+            ctx.LocalRaRegReuses <- ctx.LocalRaRegReuses + 1
+            LocalRaDiag.RegReuses <- LocalRaDiag.RegReuses + 1
+            loc
+        | _ -> allocate ctx vr
+    | _ -> allocate ctx vr
+
 let private tryAtomInOtherReg (ctx: AllocCtx) (atom: Atom) : Reg option =
     match atom with
     | Vreg vr ->
@@ -3462,6 +3473,7 @@ let private tryAtomInOtherReg (ctx: AllocCtx) (atom: Atom) : Reg option =
         | _ -> None
     | Lit _ -> None
 
+/// Forward R0 only to an immediate consumer, before another safepoint or branch.
 let private canForwardRaxResult (ctx: AllocCtx) (vr: VReg) (body: Expr) =
     if not ctx.LocalRaEnabled || isRootReg vr ||
        ctx.VRegLoc.ContainsKey vr || ctx.ReleaseProtected.Contains vr ||
@@ -3492,6 +3504,22 @@ let private bindForwardedRax (ctx: AllocCtx) (vr: VReg) =
     match ctx.SpillColors with
     | Some plan -> plan.RegisterBindings.Add vr |> ignore
     | None -> ()
+
+let private deadSingleResult (ctx: AllocCtx) (vr: VReg) body =
+    match ctx.VRegBindCounts.TryGetValue vr with
+    | true, 1 -> not (ctx.ReleaseProtected.Contains vr || liveHasReg ctx.LiveRegisters (freeVRegsCached ctx body) vr)
+    | _ -> false
+
+// Root publication and argument marshaling are finished before choosing
+// the result home. A dying argument can now supply that home, and an unused
+// result or a value returned unchanged needs no move out of R0.
+let private callResultHome (ctx: AllocCtx) vr body used =
+    releaseDeadAtomUses ctx body used
+    if ctx.LocalRaEnabled && deadSingleResult ctx vr body then InReg Reg.R0
+    elif canForwardRaxResult ctx vr body then
+        bindForwardedRax ctx vr
+        InReg Reg.R0
+    else allocate ctx vr
 
 let private callerSavedRegMask =
     let mutable mask = 0
@@ -3897,14 +3925,9 @@ let private leaveICGetRootFrame (mapOpt: GcStackMap option) (resultLoc: Location
         ]
 
 let private canSkipDeadPrimResultStore (ctx: AllocCtx) (vr: VReg) (primop: Primop) (body: Expr) =
-    if not (primHasOnlyDummyResult primop) then
-        false
-    else
-        let bindCount =
-            match ctx.VRegBindCounts.TryGetValue(vr) with
-            | true, count -> count
-            | false, _ -> 0
-        bindCount = 1 && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx body) vr)
+    match primop with
+    | LowBuiltin "__rbt_preempt_poll" -> deadSingleResult ctx vr body
+    | _ -> canEmitEffectOnly primop && deadSingleResult ctx vr body
 
 let private flipCmpOp = function
     | Machine.Lt -> Machine.Gt
@@ -5533,27 +5556,58 @@ let private outgoingWordsBytes (depthBefore: int) (n: int) =
 
 let private storeOutgoingWord (i: int) (reg: Reg) = Instr(Mc.st64 Reg.SP (8 * i) reg)
 
+let private storeOutgoingAtom ctx scratch i arg =
+    match tryAtomInOtherReg ctx arg with
+    | Some reg -> storeOutgoingWord i reg
+    | None -> seqList [loadAtomTo ctx arg scratch; storeOutgoingWord i scratch]
+
 let private reserveOutgoing (reserve: int) : S =
     if reserve = 0 then Nil else Instr(Mc.adjustSp (-reserve))
 
 let private releaseOutgoing (reserve: int) : S =
     if reserve = 0 then Nil else Instr(Mc.adjustSp reserve)
 
-/// A call of native code by the platform ABI (CallDirect). Every argument is
-/// first stored to the outgoing area (so loading one cannot clobber another's
-/// home); the register arguments are then loaded from it. Layout from SP: the
-/// shadow space, the stack arguments, then the register-argument staging words.
-let private nativeArgRegCount () = (Js.Asm.Abi.current ()).Args.Length
-let private nativeRegArgs n = min n (nativeArgRegCount ())
-let private nativeStackArgs n = n - nativeRegArgs n
-let private nativeCallReserve (n: int) =
-    Js.Asm.Abi.roundStack (Js.Asm.Abi.shadowSpace () + 8 * n)
-let private nativeArgOffset (n: int) (i: int) =
-    let shadow = Js.Asm.Abi.shadowSpace ()
-    if i < nativeRegArgs n then shadow + 8 * nativeStackArgs n + 8 * i
-    else shadow + 8 * (i - nativeRegArgs n)
-let private storeNativeArg (n: int) (i: int) (reg: Reg) = Instr(Mc.st64 Reg.SP (nativeArgOffset n i) reg)
-let private loadNativeRegArg (n: int) (i: int) = Instr(Mc.ld64 (Js.Asm.Abi.arg i) Reg.SP (nativeArgOffset n i))
+/// Stack arguments precede the parallel register transfer. Only shadow
+/// space, real stack arguments and alignment padding belong in the reserve.
+let private emitNativeCall ctx vr addr args body emit =
+    let abi = Js.Asm.Abi.current ()
+    let frame = tryBuildCallRootFrame ctx true "call-direct" vr body args
+    let saved =
+        callerSavedRegsForCallWithRootFrame ctx frame.IsSome vr body
+        |> List.filter (fun reg -> List.contains reg abi.CallerSaved)
+    let n = abi.Args.Length
+    let shadow = abi.ShadowSpace / 8
+    let depth = callRootFrameBytes frame + Js.Asm.Abi.pushSize saved.Length
+    let reserve = outgoingWordsBytes depth (shadow + max 0 (args.Length - n))
+    frame |> Option.iter (fun map ->
+        emit (storeRootHomes map)
+        emit (pushGcBitmapRootFrame map))
+    if not saved.IsEmpty then emit (Instr(Mc.push saved))
+    if reserve > 0 then emit (reserveOutgoing reserve)
+    let pending = ResizeArray<CallArgMove>()
+    args |> List.iteri (fun i arg ->
+        if i < n then addArgMove pending abi.Args.[i] (callArgSource ctx arg)
+        else emit (storeOutgoingAtom ctx Reg.R0 (shadow + i - n) arg))
+    emitArgMoves ctx pending emit
+    emit (CallAddr addr)
+    emit (maybeCallSafepointMark ctx true frame)
+    if abi.Ret <> Reg.R0 then emit (Instr(Mc.mov Reg.R0 abi.Ret))
+    if reserve > 0 then emit (releaseOutgoing reserve)
+    if not saved.IsEmpty then emit (Instr(Mc.pop saved))
+    frame |> Option.iter (fun map ->
+        emit (popGcBitmapRootFrame map)
+        emit (reloadRootHomes map))
+
+// Restoring a live root from a raw push is redundant: its GC home contains
+// the post-collection value. Keep saves for all other scratch registers.
+let private withoutRootHomeSaves (map: GcStackMap) (regs: Reg list) =
+    let mutable homes = 0
+    for loc, _ in map.RootHomes do
+        match loc with
+        | InReg reg -> homes <- homes ||| (1 <<< int reg)
+        | Stack _ -> ()
+    if homes = 0 then regs
+    else List.filter (fun reg -> homes &&& (1 <<< int reg) = 0) regs
 
 let private genRegisteredBuiltinCall (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSavedRegs: Reg list option) (name: string) (args: Atom list) =
     let callTargetS =
@@ -5569,11 +5623,12 @@ let private genRegisteredBuiltinCall (ctx: AllocCtx) (builtins: BuiltinRegistry)
             | None -> failwithf "Unknown builtin: %s" name
     let allocatedCallerSaved = defaultArg callerSavedRegs callerSavedAllocatableRegs
     let storeArgs =
-        args |> List.mapi (fun i arg -> seqList [ loadCallValueTo ctx arg Reg.R1; storeOutgoingWord i Reg.R1 ])
-    let savedBytes = Js.Asm.Abi.pushSize allocatedCallerSaved.Length
+        args |> List.mapi (storeOutgoingAtom ctx Reg.R1)
     let useRootChain = BuiltinRegistry.maySafepoint builtins name
     if useRootChain then
         let stackMap = consumeCallSafepointStackMap ctx ("builtin:" + name)
+        let allocatedCallerSaved = withoutRootHomeSaves stackMap allocatedCallerSaved
+        let savedBytes = Js.Asm.Abi.pushSize allocatedCallerSaved.Length
         let rootFrameBytes = gcBitmapFrameBytes stackMap
         let reserve = outgoingWordsBytes (savedBytes + rootFrameBytes) args.Length
         seqList [
@@ -5594,7 +5649,7 @@ let private genRegisteredBuiltinCall (ctx: AllocCtx) (builtins: BuiltinRegistry)
             yield (Context.reloadAllocPtr ())
         ]
     else
-        let reserve = outgoingWordsBytes savedBytes args.Length
+        let reserve = outgoingWordsBytes (Js.Asm.Abi.pushSize allocatedCallerSaved.Length) args.Length
         seqList [
             // Sync R12->context[0] before call. Use MAX(R12, context[0])
             // because CPS builtins may advance context[0] via store64i without
@@ -5937,12 +5992,16 @@ let private genJsCallIC (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSaved
     let jsArgCount = args.Length - 2
     let allocatedCallerSaved = defaultArg callerSavedRegs callerSavedAllocatableRegs
     let storeArgs =
-        args |> List.mapi (fun i arg -> seqList [ loadCallValueTo ctx arg Reg.R1; storeOutgoingWord i Reg.R1 ])
-    let savedBytes = Js.Asm.Abi.pushSize allocatedCallerSaved.Length
+        args |> List.mapi (storeOutgoingAtom ctx Reg.R1)
     let useRootChain = BuiltinRegistry.maySafepoint builtins name
     let stackMapOpt =
         if useRootChain then Some (consumeCallSafepointStackMap ctx ("builtin:" + name))
         else None
+    let allocatedCallerSaved =
+        match stackMapOpt with
+        | Some map -> withoutRootHomeSaves map allocatedCallerSaved
+        | None -> allocatedCallerSaved
+    let savedBytes = Js.Asm.Abi.pushSize allocatedCallerSaved.Length
     let rootFrameBytes =
         match stackMapOpt with
         | Some m -> gcBitmapFrameBytes m
@@ -6228,7 +6287,16 @@ let private tryAluInto (ctx: AllocCtx) (dst: Reg) (primop: Primop) (args: Atom l
             | _ ->
                 let into = if rhs = Rg dst then Reg.R0 else dst
                 into, loadAtomTo ctx a into
-        Some(seqList [ lhsLoad; rhsLoad; Instr(Masm.alu op mw dst lhs rhs) ])
+        // Label parameters, kind-changing copies and unoptimized IR can
+        // still carry identities. A W32 write must clear the high half,
+        // even when allocation gave the input and result the same register.
+        match op, rhs with
+        | Mul, Imm 1L
+        | And, Imm -1L
+        | (Add | Sub | Or | Xor | Shl | Sar | Shr | Rol | Ror), Imm 0L ->
+            if mw = Machine.W64 && dst = lhs then Some lhsLoad
+            else Some(seqList [lhsLoad; Instr(Masm.mov mw dst lhs)])
+        | _ -> Some(seqList [ lhsLoad; rhsLoad; Instr(Masm.alu op mw dst lhs rhs) ])
     | _ -> None
 
 /// Shared relational operator emitter (`<`, `<=`, `>`, `>=`) with Smi literal
@@ -6631,8 +6699,28 @@ let private genJsStrictEqCore
             (doneLabel, Nil)
         ]
 
-/// Compile Low IR to machine code
-/// Generate primop code (helper for compile)
+let private preemptPoll ctx =
+    let lblCheck = freshGuardLabel "preempt_c"
+    let lblCall = freshGuardLabel "preempt_call"
+    let lblOk = freshGuardLabel "preempt_ok"
+    let stackMap = consumeAllocSafepointStackMap ctx "preempt-poll"
+    seqList [
+        loadContextField Reg.R1 Context.PreemptPending
+        LabelBlock [
+            (lblCheck, Br(Cond.CZero Reg.R1, lblOk, lblCall))
+            (lblCall, seqList [
+                storeRootHomes stackMap
+                pushGcBitmapRootFrame stackMap
+                CallLeaf(preemptTrampolineLeaf ())
+                maybeSafepointMark stackMap
+                popGcBitmapRootFrame stackMap
+                reloadRootHomes stackMap
+                Goto lblOk
+            ])
+            (lblOk, Nil)
+        ]
+    ]
+
 let rec private genPrimopWithCallerSaved
     (ctx: AllocCtx)
     (builtins: BuiltinRegistry)
@@ -7328,27 +7416,7 @@ let rec private genPrimopWithCallerSaved
             Instr(Mc.mov Reg.R0 allocPtrReg)
 
     | LowBuiltin("__rbt_preempt_poll"), [] ->
-        let lblCheck = freshGuardLabel "preempt_c"
-        let lblCall = freshGuardLabel "preempt_call"
-        let lblOk = freshGuardLabel "preempt_ok"
-        let stackMap = consumeAllocSafepointStackMap ctx "preempt-poll"
-        seqList [
-            loadContextField Reg.R1 Context.PreemptPending
-            LabelBlock [
-                (lblCheck, Br(Cond.CZero Reg.R1, lblOk, lblCall))
-                (lblCall, seqList [
-                    storeRootHomes stackMap
-                    pushGcBitmapRootFrame stackMap
-                    CallLeaf(preemptTrampolineLeaf ())
-                    maybeSafepointMark stackMap
-                    popGcBitmapRootFrame stackMap
-                    reloadRootHomes stackMap
-                    Goto lblOk
-                ])
-                (lblOk, Nil)
-            ]
-            Instr(Mc.zero Reg.R0)
-        ]
+        seqList [preemptPoll ctx; Instr(Mc.zero Reg.R0)]
 
     | LowBuiltin("AllocPtrSet"), [newValue] ->
         let gcPolicy = GcPolicy.current ()
@@ -8395,6 +8463,7 @@ let private genPrimopEffectOnlyWithCallerSaved
     : S =
     let packEffectOnly =
         match primop with
+        | LowBuiltin "__rbt_preempt_poll" when args.IsEmpty -> Some(preemptPoll ctx)
         | LowBuiltin name ->
             tryPackInlineBuiltin name
             |> Option.bind (fun pack ->
@@ -8502,6 +8571,104 @@ let private tryBranchFromExprWithJs (ctx: AllocCtx) (builtins: BuiltinRegistry) 
         | None -> None
     | None -> None
 
+type private MemoryTransfer =
+    | ReadInto of VReg
+    | WriteFrom of Atom * VReg option
+
+let private (|AddressAdd|_|) = function
+    | LetPrim(dst, LowOp(IAdd W64), [a; b], tail)
+    | LetPtrAdd(dst, a, b, tail) -> Some(dst, a, b, tail)
+    | _ -> None
+
+/// Consume adjacent, single-use address temporaries only. No load, call,
+/// poll or other effect is reordered. A managed store requiring a barrier
+/// must keep the ordinary path (the barrier needs the full slot in R0).
+let private (|FusedMemory|_|) (ctx: AllocCtx) expr =
+    let removable v body = not (isRootReg v) && deadSingleResult ctx v body
+    let emit addr baseAtom index scale disp access =
+        let memory width transfer body =
+            let storesAddress = match transfer with WriteFrom(Vreg v, _) -> v = addr | _ -> false
+            if storesAddress || not (removable addr body) then None else
+            let mw = match width with W8 -> Machine.W8 | W16 -> Machine.W16 | W32 -> Machine.W32 | W64 -> Machine.W64
+            let operand atom scratch =
+                match tryAtomInOtherReg ctx atom with
+                | Some reg -> reg, Nil
+                | None -> scratch, loadAtomTo ctx atom scratch
+            let bas, baseLoad = operand baseAtom Reg.R0
+            let mem, indexLoad, used =
+                match index with
+                | None -> Mem.at bas disp, Nil, [baseAtom]
+                | Some i ->
+                    let ix, prep = operand i Reg.R1
+                    Mem.idx bas ix scale disp, prep, [baseAtom; i]
+            // The index may be the previous instruction's forwarded R0.
+            // Capture it before loading a spilled or literal base into R0.
+            let code, used =
+                match transfer with
+                | ReadInto dst ->
+                    let loc =
+                        if deadSingleResult ctx dst body then InReg Reg.R0
+                        elif canForwardRaxResult ctx dst body then
+                            bindForwardedRax ctx dst
+                            InReg Reg.R0
+                        else allocate ctx dst
+                    let reg = match loc with InReg r -> r | Stack _ -> Reg.R0
+                    let save = match loc with Stack _ -> storeTo ctx loc | InReg _ -> Nil
+                    seqList [indexLoad; baseLoad; Instr(Masm.load mw false reg mem); save], used
+                | WriteFrom(v, result) ->
+                    let src, valueLoad = operand v Reg.R2
+                    let writeResult =
+                        match result with
+                        | Some dst when canForwardRaxResult ctx dst body ->
+                            bindForwardedRax ctx dst
+                            Instr(Mc.zero Reg.R0)
+                        | Some dst when not (deadSingleResult ctx dst body) ->
+                            match allocate ctx dst with
+                            | InReg reg -> Instr(Mc.zero reg)
+                            | Stack _ as loc -> seqList [Instr(Mc.zero Reg.R0); storeTo ctx loc]
+                        | _ -> Nil
+                    seqList [indexLoad; baseLoad; valueLoad; Instr(Masm.store mw mem src); writeResult], v :: used
+            Some(code, body, used)
+        match access with
+        | LetLoad(dst, w, Vreg p, body) when p = addr ->
+            memory w (ReadInto dst) body
+        | Store(w, (Vreg p as ptr), value, body)
+            when p = addr && storeBarrierAfter ctx w ptr value = Nil ->
+            memory w (WriteFrom(value, None)) body
+        | LetPrim(dst, (LowBuiltin name as op), (Vreg p :: args as operands), body) when p = addr ->
+            let fused =
+                match BuiltinMetadata.tryRawMemoryAccess name, args with
+                | Some(BuiltinMetadata.RawRead w), [] -> memory w (ReadInto dst) body
+                | Some(BuiltinMetadata.RawWrite w), [v] -> memory w (WriteFrom(v, Some dst)) body
+                | _ -> None
+            if fused.IsSome then setKnownFactsFromPrim ctx dst op operands
+            fused
+        | _ -> None
+    let indexed addr bas ix scale tail =
+        match tail with
+        | AddressAdd(next, Vreg p, Lit d, access)
+        | AddressAdd(next, Lit d, Vreg p, access)
+            when p = addr && int64 (int32 d) = d && removable addr access ->
+            emit next bas (Some ix) scale (int d) access
+        | _ -> emit addr bas (Some ix) scale 0 tail
+    let scaled tmp ix scale next =
+        match next with
+        | AddressAdd(addr, a, b, access) when (a = Vreg tmp || b = Vreg tmp) && a <> b && removable tmp access ->
+            indexed addr (if a = Vreg tmp then b else a) ix scale access
+        | _ -> None
+    match expr with
+    | LetPrim(tmp, LowOp(IMul W64), [ix; Lit ((1L | 2L | 4L | 8L) as scale)], next)
+    | LetPrim(tmp, LowOp(IMul W64), [Lit ((1L | 2L | 4L | 8L) as scale); ix], next) ->
+        scaled tmp ix (int scale) next
+    | LetPrim(tmp, LowOp(IShl W64), [ix; Lit n], next) when n >= 0L && n <= 3L ->
+        scaled tmp ix (1 <<< int n) next
+    | AddressAdd(addr, a, b, tail) ->
+        match a, b with
+        | _, Lit d when int64 (int32 d) = d -> emit addr a None 1 (int d) tail
+        | Lit d, _ when int64 (int32 d) = d -> emit addr b None 1 (int d) tail
+        | _ -> indexed addr a b 1 tail
+    | _ -> None
+
 /// Process linear LowIR nodes in a tight loop, returning the first non-linear node.
 let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<S>) (startExpr: Expr) : LinearTerminal =
     let mutable current = startExpr
@@ -8518,15 +8685,21 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
         | LetAtom(vr, atom, body) ->
             let loc = allocate ctx vr
             setKnownFactsFromAtom ctx vr atom
-            acc.Add(loadAtom ctx atom)
-            acc.Add(storeTo ctx loc)
+            match loc with
+            | InReg reg -> acc.Add(loadAtomTo ctx atom reg)
+            | Stack offset ->
+                match tryAtomInOtherReg ctx atom with
+                | Some reg -> acc.Add(spillStore offset reg)
+                | None ->
+                    acc.Add(loadAtom ctx atom)
+                    acc.Add(storeTo ctx loc)
             advance body [atom]
         | LetPrim(vr, primop, args, body) ->
             let forward =
                 match primop with
                 | LowOp _ -> canForwardRaxResult ctx vr body
                 | _ -> false
-            let loc = if forward then InReg Reg.R0 else allocate ctx vr
+            let loc = if forward then InReg Reg.R0 else allocatePrimResult ctx vr primop args body
             setKnownFactsFromPrim ctx vr primop args
             // A plain ALU result goes straight to its home register.
             match (match loc with InReg home when not forward -> tryAluInto ctx home primop args | _ -> None) with
@@ -8638,6 +8811,9 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             running <- false
         | None ->
         match current with
+        | FusedMemory ctx (code, body, used) ->
+            acc.Add code
+            advance body used
         | LetAtom _ ->
             emitPureStep current
         | LetPrim(vr, LowBuiltin("AllocPtr"), [], body) ->
@@ -8860,7 +9036,6 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             | Some group -> emitCoalescedGroup group
             | None -> failwith "unreachable heap-record group"
         | Call(vr, funcName, args, body) ->
-            let loc = allocate ctx vr
             let maySafepoint = directCallMaySafepoint ctx funcName
             let callRootFrame =
                 tryBuildCallRootFrame
@@ -8881,8 +9056,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             acc.Add(Instr(Mc.push allocatedCallerSaved))
             acc.Add(reserveOutgoing reserve)
             for i, arg in List.indexed args do
-                acc.Add(loadAtomTo ctx arg Reg.R1)
-                acc.Add(storeOutgoingWord i Reg.R1)
+                acc.Add(storeOutgoingAtom ctx Reg.R1 i arg)
             acc.Add(CallLabel funcName)
             acc.Add(maybeCallSafepointMark ctx maySafepoint callRootFrame)
             acc.Add(releaseOutgoing reserve)
@@ -8891,28 +9065,24 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 acc.Add(popGcBitmapRootFrame map)
                 acc.Add(reloadRootHomes map))
             if maySafepoint then acc.Add((Context.reloadAllocPtr ()))
-            acc.Add(storeTo ctx loc)
-            advance body args
+            acc.Add(storeTo ctx (callResultHome ctx vr body args))
+            current <- body
         | CallIndirect(vr, addr, args, body) ->
-            let loc = allocate ctx vr
             let callRootFrame = tryBuildCallRootFrame ctx true "call_indirect" vr body (addr :: args)
             let allocatedCallerSaved = callerSavedRegsForCallWithRootFrame ctx callRootFrame.IsSome vr body
-            // Words: the arguments, then the target above them.
+            // Load the target last: argument stores need no target spill.
             let reserve =
                 outgoingWordsBytes
                     (callRootFrameBytes callRootFrame + Js.Asm.Abi.pushSize allocatedCallerSaved.Length)
-                    (args.Length + 1)
+                    args.Length
             callRootFrame |> Option.iter (fun map ->
                 acc.Add(storeRootHomes map)
                 acc.Add(pushGcBitmapRootFrame map))
             acc.Add(Instr(Mc.push allocatedCallerSaved))
             acc.Add(reserveOutgoing reserve)
-            acc.Add(loadCallTargetTo ctx addr Reg.R0)
-            acc.Add(storeOutgoingWord args.Length Reg.R0)
             for i, arg in List.indexed args do
-                acc.Add(loadAtomTo ctx arg Reg.R1)
-                acc.Add(storeOutgoingWord i Reg.R1)
-            acc.Add(Instr(Mc.ld64 Reg.R0 Reg.SP (args.Length * 8)))
+                acc.Add(storeOutgoingAtom ctx Reg.R1 i arg)
+            acc.Add(loadCallTargetTo ctx addr Reg.R0)
             if indirectCallGuardStart < indirectCallGuardEnd then
                 let chkHi = freshGuardLabel "join_K_calli_chk_hi"
                 let okLbl = freshGuardLabel "join_K_calli_ok"
@@ -8993,24 +9163,13 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 acc.Add(popGcBitmapRootFrame map)
                 acc.Add(reloadRootHomes map))
             acc.Add((Context.reloadAllocPtr ()))
-            acc.Add(storeTo ctx loc)
-            advance body (addr :: args)
+            acc.Add(storeTo ctx (callResultHome ctx vr body (addr :: args)))
+            current <- body
         | CallDirect(vr, addr, args, body) ->
-            let loc = allocate ctx vr
-            let reserve = nativeCallReserve args.Length
-            acc.Add(reserveOutgoing reserve)
-            for i, arg in List.indexed args do
-                acc.Add(loadAtomTo ctx arg Reg.R0)
-                acc.Add(storeNativeArg args.Length i Reg.R0)
-            for i in 0 .. nativeRegArgs args.Length - 1 do
-                acc.Add(loadNativeRegArg args.Length i)
-            acc.Add(CallAddr addr)
-            acc.Add(releaseOutgoing reserve)
-            acc.Add(Instr(Mc.mov Reg.R0 (Js.Asm.Abi.ret ())))
-            acc.Add(storeTo ctx loc)
-            advance body args
+            emitNativeCall ctx vr addr args body acc.Add
+            acc.Add(storeTo ctx (callResultHome ctx vr body args))
+            current <- body
         | JsCall(vr, funcName, thisArg, args, body) ->
-            let loc = allocate ctx vr
             let callRootFrame =
                 tryBuildCallRootFrame
                     ctx
@@ -9032,12 +9191,10 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             acc.Add(Instr(Mc.push allocatedCallerSaved))
             acc.Add(reserveOutgoing reserve)
             for i, arg in List.indexed args do
-                acc.Add(loadCallValueTo ctx arg Reg.R0)
-                acc.Add(storeOutgoingWord (i + 2) Reg.R0)
+                acc.Add(storeOutgoingAtom ctx Reg.R0 (i + 2) arg)
             acc.Add(Instr(movImmBest Reg.R0 (int64 argCount)))
             acc.Add(storeOutgoingWord 1 Reg.R0)
-            acc.Add(loadCallValueTo ctx thisArg Reg.R0)
-            acc.Add(storeOutgoingWord 0 Reg.R0)
+            acc.Add(storeOutgoingAtom ctx Reg.R0 0 thisArg)
             acc.Add(CallLabel funcName)
             acc.Add(maybeCallSafepointMark ctx (directCallMaySafepoint ctx funcName) callRootFrame)
             acc.Add(releaseOutgoing reserve)
@@ -9046,33 +9203,27 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 acc.Add(popGcBitmapRootFrame map)
                 acc.Add(reloadRootHomes map))
             acc.Add((Context.reloadAllocPtr ()))
-            acc.Add(storeTo ctx loc)
-            advance body (thisArg :: args)
+            acc.Add(storeTo ctx (callResultHome ctx vr body (thisArg :: args)))
+            current <- body
         | JsCallIndirect(vr, addr, thisArg, args, body) ->
-            let loc = allocate ctx vr
             let callRootFrame = tryBuildCallRootFrame ctx true "jscall_indirect" vr body (addr :: thisArg :: args)
             let allocatedCallerSaved = callerSavedRegsForCallWithRootFrame ctx callRootFrame.IsSome vr body
             let argCount = List.length args
-            // Words: this, argCount, the arguments, then the target.
             let reserve =
                 outgoingWordsBytes
                     (callRootFrameBytes callRootFrame + Js.Asm.Abi.pushSize allocatedCallerSaved.Length)
-                    (argCount + 3)
+                    (argCount + 2)
             callRootFrame |> Option.iter (fun map ->
                 acc.Add(storeRootHomes map)
                 acc.Add(pushGcBitmapRootFrame map))
             acc.Add(Instr(Mc.push allocatedCallerSaved))
             acc.Add(reserveOutgoing reserve)
-            acc.Add(loadCallTargetTo ctx addr Reg.R1)
-            acc.Add(storeOutgoingWord (argCount + 2) Reg.R1)
             for i, arg in List.indexed args do
-                acc.Add(loadCallValueTo ctx arg Reg.R0)
-                acc.Add(storeOutgoingWord (i + 2) Reg.R0)
+                acc.Add(storeOutgoingAtom ctx Reg.R0 (i + 2) arg)
             acc.Add(Instr(movImmBest Reg.R0 (int64 argCount)))
             acc.Add(storeOutgoingWord 1 Reg.R0)
-            acc.Add(loadCallValueTo ctx thisArg Reg.R0)
-            acc.Add(storeOutgoingWord 0 Reg.R0)
-            acc.Add(Instr(Mc.ld64 Reg.R1 Reg.SP ((argCount + 2) * 8)))
+            acc.Add(storeOutgoingAtom ctx Reg.R0 0 thisArg)
+            acc.Add(loadCallTargetTo ctx addr Reg.R1)
             if indirectCallGuardStart < indirectCallGuardEnd then
                 let chkHi = freshGuardLabel "join_K_jscalli_chk_hi"
                 let okLbl = freshGuardLabel "join_K_jscalli_ok"
@@ -9152,8 +9303,8 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 acc.Add(popGcBitmapRootFrame map)
                 acc.Add(reloadRootHomes map))
             acc.Add((Context.reloadAllocPtr ()))
-            acc.Add(storeTo ctx loc)
-            advance body (addr :: thisArg :: args)
+            acc.Add(storeTo ctx (callResultHome ctx vr body (addr :: thisArg :: args)))
+            current <- body
         | PopCatch(body) ->
             let exnChainOffset = Context.ExceptionHandlerChain
             ignore exnChainOffset
@@ -10890,20 +11041,25 @@ let private jitEmit (cfg: JitCfg) (block: int) (instr: CInstr) =
     | _ -> ()
     b.Insns.Add(instr)
 
-// Only a physically adjacent store and reload in one block are equivalent.
-// All other instructions and terminators invalidate the fact.
-let private jitEmitSpillStore (cfg: JitCfg) block offset reg =
-    jitEmit cfg block (CRaw (spillStoreBytes offset reg))
+// A spill load or store establishes slot == register. Preserve the fact
+// through redundant accesses and forwarded moves only. jitEmit and jitTerm
+// kill it on everything else, including calls, GC marks and control flow.
+let private noteSpill (cfg: JitCfg) block offset reg =
     cfg.LastSpillBlock <- block
     cfg.LastSpillOffset <- offset
     cfg.LastSpillReg <- reg
 
+let private jitEmitSpillStore (cfg: JitCfg) block offset reg =
+    if cfg.LastSpillBlock <> block || cfg.LastSpillOffset <> offset || cfg.LastSpillReg <> reg then
+        jitEmit cfg block (CRaw (spillStoreBytes offset reg))
+        noteSpill cfg block offset reg
+
 let private jitEmitSpillLoad (cfg: JitCfg) block reg offset =
     if cfg.LastSpillBlock = block && cfg.LastSpillOffset = offset then
-        if reg = cfg.LastSpillReg then cfg.LastSpillBlock <- -1
-        else jitEmit cfg block (CRaw (Mc.mov reg cfg.LastSpillReg))
+        if reg <> cfg.LastSpillReg then jitEmit cfg block (CRaw (Mc.mov reg cfg.LastSpillReg))
     else
         jitEmit cfg block (CRaw (spillLoadBytes reg offset))
+    noteSpill cfg block offset reg
 
 let private jitLoadAtomTo ctx cfg block atom dest =
     loadAtomToWith () (fun bytes -> jitEmit cfg block (CRaw bytes)) (jitEmitSpillLoad cfg block) ctx atom dest
@@ -11198,62 +11354,11 @@ let private jitFlattenS (cfg: JitCfg) (block: int) (s: S) : int =
             else stmt <- pending.Pop()
     cur
 
-let private jitEmitCallArgMove (ctx: AllocCtx) (cfg: JitCfg) (block: int) (source: CallArgSource) (dest: Reg) : int =
-    match source with
-    | CallArgReg reg ->
-        if reg <> dest then
-            jitEmit cfg block (CRaw (Mc.mov dest reg))
-        block
-    | CallArgScratch ->
-        if dest <> Reg.R0 then
-            jitEmit cfg block (CRaw (Mc.mov dest Reg.R0))
-        block
-    | CallArgAtom atom ->
-        jitLoadAtomTo ctx cfg block atom dest
-        block
-
-let private jitLoadDirectCallRegisterArgs (ctx: AllocCtx) (cfg: JitCfg) (block: int) (args: Atom list) : int =
+let private jitLoadDirectCallRegisterArgs ctx cfg block args =
     let pending = ResizeArray<CallArgMove>()
-    args
-    |> List.iteri (fun i arg ->
-        let dest = directCallArgRegs.[i]
-        match callArgSource ctx arg with
-        | CallArgReg reg when reg = dest -> ()
-        | source -> pending.Add({ Dest = dest; Source = source }))
+    args |> List.iteri (fun i arg -> addArgMove pending directCallArgRegs.[i] (callArgSource ctx arg))
     let mutable cur = block
-    while pending.Count > 0 do
-        let sourceRegs =
-            pending
-            |> Seq.choose (fun move -> callArgSourceReg move.Source)
-            |> Set.ofSeq
-        let readyIndex =
-            pending
-            |> Seq.mapi (fun i move -> i, move)
-            |> Seq.tryFind (fun (_, move) -> not (Set.contains move.Dest sourceRegs))
-            |> Option.map fst
-        match readyIndex with
-        | Some i ->
-            let move = pending.[i]
-            cur <- jitEmitCallArgMove ctx cfg cur move.Source move.Dest
-            pending.RemoveAt i
-        | None ->
-            let cycleSource =
-                pending
-                |> Seq.tryPick (fun move ->
-                    match move.Source with
-                    | CallArgReg reg -> Some reg
-                    | _ -> None)
-            match cycleSource with
-            | Some reg ->
-                jitEmit cfg cur (CRaw (Mc.mov Reg.R0 reg))
-                for move in pending do
-                    match move.Source with
-                    | CallArgReg r when r = reg -> move.Source <- CallArgScratch
-                    | _ -> ()
-            | None ->
-                let move = pending.[0]
-                cur <- jitEmitCallArgMove ctx cfg cur move.Source move.Dest
-                pending.RemoveAt 0
+    emitArgMoves ctx pending (fun s -> cur <- jitFlattenS cfg cur s)
     cur
 
 /// Shared per-program OOM helper for inline allocations that cannot fit even an empty nursery.
@@ -11511,15 +11616,21 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
         | LetAtom(vr, atom, body) ->
             let loc = allocate ctx vr
             setKnownFactsFromAtom ctx vr atom
-            block <- jitFlattenS cfg block (loadAtom ctx atom)
-            jitStoreResult cfg block loc
+            match loc with
+            | InReg reg -> jitLoadAtomTo ctx cfg block atom reg
+            | Stack offset ->
+                match tryAtomInOtherReg ctx atom with
+                | Some reg -> jitEmitSpillStore cfg block offset reg
+                | None ->
+                    jitLoadAtomTo ctx cfg block atom Reg.R0
+                    jitStoreResult cfg block loc
             advance body [atom]
         | LetPrim(vr, primop, args, body) ->
             let forward =
                 match primop with
                 | LowOp _ -> canForwardRaxResult ctx vr body
                 | _ -> false
-            let loc = if forward then InReg Reg.R0 else allocate ctx vr
+            let loc = if forward then InReg Reg.R0 else allocatePrimResult ctx vr primop args body
             setKnownFactsFromPrim ctx vr primop args
             // A plain ALU result goes straight to its home register.
             match (match loc with InReg home when not forward -> tryAluInto ctx home primop args | _ -> None) with
@@ -11631,6 +11742,9 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             running <- false
         | None ->
         match current with
+        | FusedMemory ctx (code, body, used) ->
+            block <- jitFlattenS cfg block code
+            advance body used
         | LetAtom _ ->
             emitPureStep current
         | LetPrim(vr, LowBuiltin("AllocPtr"), [], body) ->
@@ -11848,7 +11962,6 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             | Some group -> emitCoalescedGroup group
             | None -> failwith "unreachable heap-record group"
         | Call(vr, funcName, args, body) ->
-            let loc = allocate ctx vr
             let maySafepoint = directCallMaySafepoint ctx funcName
             let callRootFrame =
                 tryBuildCallRootFrame
@@ -11873,8 +11986,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitLoadDirectCallRegisterArgs ctx cfg block args
             else
                 for i, arg in List.indexed args do
-                    jitLoadAtomTo ctx cfg block arg Reg.R1
-                    jitEmit cfg block (CRaw (Mc.st64 Reg.SP (8 * i) Reg.R1))
+                    block <- jitFlattenS cfg block (storeOutgoingAtom ctx Reg.R1 i arg)
             let funcIdx = jitLabel cfg funcName
             jitEmit cfg block (CCallLabel funcIdx)
             emitJitCallSafepointMark ctx cfg block maySafepoint callRootFrame
@@ -11884,55 +11996,39 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
                 block <- jitFlattenS cfg block (reloadRootHomes map))
             if maySafepoint then block <- jitFlattenS cfg block ((Context.reloadAllocPtr ()))
-            jitStoreResult cfg block loc
-            advance body args
+            jitStoreResult cfg block (callResultHome ctx vr body args)
+            current <- body
         | CallIndirect(vr, addr, args, body) ->
             CodegenThread.DiagCallIndirect <- CodegenThread.DiagCallIndirect + 1
-            let loc = allocate ctx vr
             let callRootFrame = tryBuildCallRootFrame ctx true "call_indirect" vr body (addr :: args)
             let allocatedCallerSaved = callerSavedRegsForCallWithRootFrame ctx callRootFrame.IsSome vr body
-            // Words: the arguments, then the target above them.
-            let reserve = outgoingWordsBytes (callRootFrameBytes callRootFrame + Js.Asm.Abi.pushSize allocatedCallerSaved.Length) (args.Length + 1)
+            let reserve = outgoingWordsBytes (callRootFrameBytes callRootFrame + Js.Asm.Abi.pushSize allocatedCallerSaved.Length) args.Length
             callRootFrame |> Option.iter (fun map ->
                 block <- jitFlattenS cfg block (storeRootHomes map)
                 block <- jitFlattenS cfg block (pushGcBitmapRootFrame map))
             jitEmit cfg block (CRaw (Mc.push allocatedCallerSaved))
-            jitEmit cfg block (CRaw (Mc.adjustSp (-reserve)))
-            block <- jitFlattenS cfg block (loadCallTargetTo ctx addr Reg.R0)
-            jitEmit cfg block (CRaw (Mc.st64 Reg.SP (8 * args.Length) Reg.R0))
+            if reserve > 0 then jitEmit cfg block (CRaw (Mc.adjustSp (-reserve)))
             for i, arg in List.indexed args do
-                jitLoadAtomTo ctx cfg block arg Reg.R1
-                jitEmit cfg block (CRaw (Mc.st64 Reg.SP (8 * i) Reg.R1))
-            jitEmit cfg block (CRaw (Mc.ld64 Reg.R0 Reg.SP (args.Length * 8)))
+                block <- jitFlattenS cfg block (storeOutgoingAtom ctx Reg.R1 i arg)
+            block <- jitFlattenS cfg block (loadCallTargetTo ctx addr Reg.R0)
             if CodegenThread.AotState.IsSome then
                 jitEmit cfg block (CRaw (Mc.callReg Reg.R0))
             else
                 jitEmit cfg block (CCallLabel (jitEnsureIndirectCallHelper cfg))
             emitJitCallSafepointMark ctx cfg block true callRootFrame
-            jitEmit cfg block (CRaw (Mc.adjustSp reserve))
+            if reserve > 0 then jitEmit cfg block (CRaw (Mc.adjustSp reserve))
             jitEmit cfg block (CRaw (Mc.pop allocatedCallerSaved))
             callRootFrame |> Option.iter (fun map ->
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
                 block <- jitFlattenS cfg block (reloadRootHomes map))
             block <- jitFlattenS cfg block ((Context.reloadAllocPtr ()))
-            jitStoreResult cfg block loc
-            advance body (addr :: args)
+            jitStoreResult cfg block (callResultHome ctx vr body (addr :: args))
+            current <- body
         | CallDirect(vr, addr, args, body) ->
-            let loc = allocate ctx vr
-            let reserve = nativeCallReserve args.Length
-            if reserve > 0 then jitEmit cfg block (CRaw (Mc.adjustSp (-reserve)))
-            for i, arg in List.indexed args do
-                jitLoadAtomTo ctx cfg block arg Reg.R0
-                block <- jitFlattenS cfg block (storeNativeArg args.Length i Reg.R0)
-            for i in 0 .. nativeRegArgs args.Length - 1 do
-                block <- jitFlattenS cfg block (loadNativeRegArg args.Length i)
-            jitEmit cfg block (CCallAddr addr)
-            if reserve > 0 then jitEmit cfg block (CRaw (Mc.adjustSp reserve))
-            jitEmit cfg block (CRaw (Mc.mov Reg.R0 (Js.Asm.Abi.ret ())))
-            jitStoreResult cfg block loc
-            advance body args
+            emitNativeCall ctx vr addr args body (fun s -> block <- jitFlattenS cfg block s)
+            jitStoreResult cfg block (callResultHome ctx vr body args)
+            current <- body
         | JsCall(vr, funcName, thisArg, args, body) ->
-            let loc = allocate ctx vr
             let callRootFrame =
                 tryBuildCallRootFrame
                     ctx
@@ -11951,12 +12047,10 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitEmit cfg block (CRaw (Mc.push allocatedCallerSaved))
             jitEmit cfg block (CRaw (Mc.adjustSp (-reserve)))
             for i, arg in List.indexed args do
-                block <- jitFlattenS cfg block (loadCallValueTo ctx arg Reg.R0)
-                jitEmit cfg block (CRaw (Mc.st64 Reg.SP (8 * (i + 2)) Reg.R0))
+                block <- jitFlattenS cfg block (storeOutgoingAtom ctx Reg.R0 (i + 2) arg)
             jitEmit cfg block (CRaw (movImmBest Reg.R0 (int64 argCount)))
             jitEmit cfg block (CRaw (Mc.st64 Reg.SP 8 Reg.R0))
-            block <- jitFlattenS cfg block (loadCallValueTo ctx thisArg Reg.R0)
-            jitEmit cfg block (CRaw (Mc.st64 Reg.SP 0 Reg.R0))
+            block <- jitFlattenS cfg block (storeOutgoingAtom ctx Reg.R0 0 thisArg)
             let funcIdx = jitLabel cfg funcName
             jitEmit cfg block (CCallLabel funcIdx)
             emitJitCallSafepointMark ctx cfg block (directCallMaySafepoint ctx funcName) callRootFrame
@@ -11966,31 +12060,25 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
                 block <- jitFlattenS cfg block (reloadRootHomes map))
             block <- jitFlattenS cfg block ((Context.reloadAllocPtr ()))
-            jitStoreResult cfg block loc
-            advance body (thisArg :: args)
+            jitStoreResult cfg block (callResultHome ctx vr body (thisArg :: args))
+            current <- body
         | JsCallIndirect(vr, addr, thisArg, args, body) ->
             CodegenThread.DiagJsCallIndirect <- CodegenThread.DiagJsCallIndirect + 1
-            let loc = allocate ctx vr
             let callRootFrame = tryBuildCallRootFrame ctx true "jscall_indirect" vr body (addr :: thisArg :: args)
             let allocatedCallerSaved = callerSavedRegsForCallWithRootFrame ctx callRootFrame.IsSome vr body
             let argCount = List.length args
-            // Words: this, argCount, the arguments, then the target.
-            let reserve = outgoingWordsBytes (callRootFrameBytes callRootFrame + Js.Asm.Abi.pushSize allocatedCallerSaved.Length) (argCount + 3)
+            let reserve = outgoingWordsBytes (callRootFrameBytes callRootFrame + Js.Asm.Abi.pushSize allocatedCallerSaved.Length) (argCount + 2)
             callRootFrame |> Option.iter (fun map ->
                 block <- jitFlattenS cfg block (storeRootHomes map)
                 block <- jitFlattenS cfg block (pushGcBitmapRootFrame map))
             jitEmit cfg block (CRaw (Mc.push allocatedCallerSaved))
             jitEmit cfg block (CRaw (Mc.adjustSp (-reserve)))
-            block <- jitFlattenS cfg block (loadCallTargetTo ctx addr Reg.R1)
-            jitEmit cfg block (CRaw (Mc.st64 Reg.SP (8 * (argCount + 2)) Reg.R1))
             for i, arg in List.indexed args do
-                block <- jitFlattenS cfg block (loadCallValueTo ctx arg Reg.R0)
-                jitEmit cfg block (CRaw (Mc.st64 Reg.SP (8 * (i + 2)) Reg.R0))
+                block <- jitFlattenS cfg block (storeOutgoingAtom ctx Reg.R0 (i + 2) arg)
             jitEmit cfg block (CRaw (movImmBest Reg.R0 (int64 argCount)))
             jitEmit cfg block (CRaw (Mc.st64 Reg.SP 8 Reg.R0))
-            block <- jitFlattenS cfg block (loadCallValueTo ctx thisArg Reg.R0)
-            jitEmit cfg block (CRaw (Mc.st64 Reg.SP 0 Reg.R0))
-            jitEmit cfg block (CRaw (Mc.ld64 Reg.R0 Reg.SP ((argCount + 2) * 8)))
+            block <- jitFlattenS cfg block (storeOutgoingAtom ctx Reg.R0 0 thisArg)
+            block <- jitFlattenS cfg block (loadCallTargetTo ctx addr Reg.R0)
             if CodegenThread.AotState.IsSome then
                 jitEmit cfg block (CRaw (Mc.callReg Reg.R0))
             else
@@ -12002,8 +12090,8 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
                 block <- jitFlattenS cfg block (reloadRootHomes map))
             block <- jitFlattenS cfg block ((Context.reloadAllocPtr ()))
-            jitStoreResult cfg block loc
-            advance body (addr :: thisArg :: args)
+            jitStoreResult cfg block (callResultHome ctx vr body (addr :: thisArg :: args))
+            current <- body
         | PopCatch(body) ->
             for s in unlinkCatchFrame () do block <- jitFlattenS cfg block s
             for s in (unlinkCatchRootFrame ()) do block <- jitFlattenS cfg block s
@@ -12345,7 +12433,7 @@ let private computeVRegsLiveAcrossCalls (ctx: AllocCtx) (body: Expr) =
             if binders.Contains v.Id then
                 ctx.ForceStackVRegs.Add v |> ignore
                 ctx.ReleaseProtected.Add v |> ignore
-    let mark (bound: VReg) (rest: Expr) =
+    let mark rooted (bound: VReg) (rest: Expr) =
         let live = freeVRegsCached ctx rest
         let except = ctx.LiveRegisters.Dense bound.Id
         for ci = 0 to live.Length - 1 do
@@ -12358,24 +12446,31 @@ let private computeVRegsLiveAcrossCalls (ctx: AllocCtx) (body: Expr) =
                         let d = ((first + j) <<< 6) + System.Numerics.BitOperations.TrailingZeroCount bits
                         bits <- bits &&& (bits - 1UL)
                         if d <> except then
-                            ctx.VRegsLiveAcrossCalls.Add(ctx.LiveRegisters.[d]) |> ignore
+                            // A published root is reloaded even if assigned
+                            // a callee-save. Prefer those for unrooted values.
+                            let vr = ctx.LiveRegisters.[d]
+                            if not (rooted && ctx.CallRootFramesEnabled && isRootReg vr) then
+                                ctx.VRegsLiveAcrossCalls.Add vr |> ignore
     let work = System.Collections.Generic.Stack<Expr>()
     work.Push body
     while work.Count > 0 do
         let node = work.Pop()
         match node with
-        | Call(vr, target, _, rest) ->
-            if Map.tryFind target ctx.FunctionMaySafepoints <> Some false then mark vr rest
+        | Call(vr, target, _, rest)
+        | JsCall(vr, target, _, _, rest) ->
+            mark (directCallMaySafepoint ctx target) vr rest
+        | CallDirect(vr, _, _, rest)
         | CallIndirect(vr, _, _, rest)
-        | JsCall(vr, _, _, _, rest)
         | JsCallIndirect(vr, _, _, _, rest)
         | LetICGet(vr, _, _, _, rest)
         | LetICSet(vr, _, _, _, _, _, _, rest) ->
-            mark vr rest
+            mark true vr rest
         | LetPrim(vr, prim, _, rest) ->
             match prim with
+            // The poll trampoline preserves all allocatable registers.
+            | LowBuiltin "__rbt_preempt_poll"
             | LowOp _ -> ()
-            | _ -> mark vr rest
+            | _ -> mark false vr rest
         | PushCatch(handlerLabel, tryBody) ->
             match Map.tryFind handlerLabel ctx.LabelLiveIns with
             | Some handlerLive -> markForceStack handlerLive tryBody
@@ -12888,10 +12983,7 @@ let compileProgramToAotModule
             for sp in aotState.Safepoints do
                 match Map.tryFind sp.Id safepointPcOffsets with
                 | Some pcOff ->
-                    let frameSize =
-                        match aotState.FuncFrameSizes.TryGetValue sp.FuncName with
-                        | true, fs -> fs
-                        | false, _ -> 0
+                    let frameSize = aotState.FuncFrameSizes.[sp.FuncName]
                     let list =
                         match spsByFunc.TryGetValue sp.FuncName with
                         | true, l -> l
@@ -12904,7 +12996,7 @@ let compileProgramToAotModule
                           FrameSize = frameSize
                           BaseOffset = sp.Map.BaseOffset
                           SlotCount = sp.Map.SlotCount
-                          BitmapWords = Array.copy sp.Map.BitmapWords
+                          BitmapWords = sp.Map.BitmapWords
                           ArgsArea = sp.Map.ArgsArea } : Js.Asm.AotObject.SafepointRecord)
                 | None -> ()
 
@@ -12929,7 +13021,7 @@ let compileProgramToAotModule
             for i = 0 to rootNames.Length - 1 do
                 let name, startOff = rootNames.[i]
                 let endOff = if i + 1 < rootNames.Length then snd rootNames.[i + 1] else code.Length
-                let size = max 0 (endOff - startOff)
+                let size = endOff - startOff
                 symbols.Add
                     { Name = name
                       Section = ".text"
@@ -12945,7 +13037,10 @@ let compileProgramToAotModule
                     | false, _ -> 0
                 let sps =
                     match spsByFunc.TryGetValue name with
-                    | true, l -> l.ToArray() |> Array.sortBy (fun s -> s.CodeOffset)
+                    | true, l ->
+                        let points = l.ToArray()
+                        Array.sortInPlaceBy (fun s -> s.CodeOffset) points
+                        points
                     | false, _ -> [||]
                 gcEntries.Add(
                     { Name = name
@@ -12953,6 +13048,13 @@ let compileProgramToAotModule
                       CodeSize = size
                       FrameSize = frameSize
                       Safepoints = sps })
+
+            // Unreachable CFG blocks have no emitted mark. Every emitted mark
+            // must be accounted for exactly once, by its original frame.
+            let gcTable = gcEntries.ToArray()
+            if Array.sumBy (fun (f: Js.Asm.AotObject.FuncGcTableEntry) -> f.Safepoints.Length) gcTable <> safepointPcOffsets.Count then
+                failwith "LowCodeGen: unowned emitted safepoint"
+            Js.Asm.AotObject.validateGcTable code.Length gcTable
 
             let textBuf = ResizeArray<byte>(code)
             let relocList = ResizeArray<Js.Asm.AotObject.SymbolReloc>(relocs)
@@ -13047,6 +13149,6 @@ let compileProgramToAotModule
               Symbols = symbols.ToArray()
               Relocations = relocList.ToArray()
               DataRelocations = [||]
-              GcTable = gcEntries.ToArray() }
+              GcTable = gcTable }
         finally
             CodegenThread.AotState <- saved)

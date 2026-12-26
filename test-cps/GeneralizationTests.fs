@@ -247,6 +247,22 @@ let private testAotEmissionAndLinking (arch: Target.Arch) =
         failures <- failures + expect (sprintf "AOT %s StructuredAsm symbolic relocs + SafepointMark" tag)
             (code.Length > 0 && hasKinds && Map.containsKey 101 spOffs && spOffs.[101] > 0)
 
+        // The helper has an empty forwarding entry. Threading across that
+        // entry would place its private body (and PC 2) inside the caller.
+        let block (instructions: CInstr list) term =
+            { Insns = ResizeArray<CInstr>(instructions); BlockRefs = []; Term = Some term }
+        let split =
+            { Entry = 0; PlacementRoots = Set.ofList [0; 3]; LabelMap = readOnlyDict [ "helper", 3 ]
+              Blocks =
+                [| block [] (CJcc(Cond.CZero Reg.R0, 1, 2))
+                   block [ CRaw(Masm.nops 4) ] (CJmp 3)
+                   block [ CCallExternalSym "gc"; CSafepointMark 1 ] CRet
+                   block [] (CJmp 4)
+                   block [ CCallExternalSym "gc"; CSafepointMark 2 ] CRet |] }
+        let _, _, _, entries, points = emitWithRelocations backend split
+        failures <- failures + expect (sprintf "AOT %s tail jump never threads through another frame" tag)
+            (points.[1] < entries.["helper"] && entries.["helper"] < points.[2])
+
         // LowCodeGen.compileProgramToAotModule with DCE + StaticStackMapTable
         let vRoot = r 1
         let vRes = ri 2
@@ -303,6 +319,46 @@ let private testAotEmissionAndLinking (arch: Target.Arch) =
                 | None -> false))
         failures <- failures + expect (sprintf "AOT %s static GC table serialize/deserialize + PC lookup" tag)
             (roundTripped.Length = aotMod.GcTable.Length && lookupOk)
+
+        // DFS reaches a tail jump to the shared throw helper before the
+        // sibling containing the call. The sibling still owns main's frame.
+        let unwindProg =
+            { aotProg with
+                Main =
+                    LetHeapRecord(vRoot, heapRecord "fsharp_tuple_new", [ Lit (smi 7L); Lit (smi 8L) ],
+                        Call(vRes, "live_fn", [ Vreg vRoot ],
+                            CaseRawBool(Vreg vRes, ThrowWithUnwind(Lit 0L, Vreg vRoot),
+                                Call(ri 3, "live_fn", [ Vreg vRoot ], Return (Vreg vRoot))))) }
+        let unwind = LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty unwindProg true aotOpts
+        let maps = unwind.GcTable |> serializeGcTable |> deserializeGcTable
+        let main = maps |> Array.find (fun f -> f.Name = "<main>")
+        let helper = unwind.Symbols |> Array.find (fun s -> s.Name = "__cps_throw_with_unwind")
+        failures <- failures + expect (sprintf "AOT %s unwind keeps sibling maps in main" tag)
+            (main.CodeOffset + main.CodeSize <= helper.Offset && helper.Size > 0 &&
+             main.Safepoints.Length >= 3 && Array.exists (fun p -> p.BitmapWords.Length > 0) main.Safepoints &&
+             maps |> Array.forall (fun f ->
+                 f.Safepoints |> Array.forall (fun p -> findSafepoint maps p.CodeOffset = Some p)))
+
+        let point pc words =
+            { CodeOffset = pc; FrameSize = 544; BaseOffset = -8; SlotCount = 65
+              BitmapWords = words; ArgsArea = false }
+        let first = point 4 [| 1UL; 1UL |]
+        let second = point 8 [| 3UL; 1UL |]
+        let repeated = { point 12 [| 1UL; 1UL |] with ArgsArea = true }
+        let owner =
+            { Name = "owner"; CodeOffset = 0; CodeSize = 16; FrameSize = 544
+              Safepoints = [| first; second; repeated |] }
+        let packed = serializeGcTable [| owner |]
+        failures <- failures + expect (sprintf "AOT %s exact multiword bitmap slices shared, PC flags preserved" tag)
+            (BitConverter.ToInt32(packed, 20) = 4 && deserializeGcTable packed = [| owner |])
+        let rejects entries =
+            try serializeGcTable entries |> ignore; false
+            with Failure _ -> true
+        failures <- failures + expect (sprintf "AOT %s reject ambiguous return PCs and invalid function extents" tag)
+            (rejects [| { owner with CodeSize = 12 } |] &&
+             rejects [| { owner with Safepoints = [| first; first |] } |] &&
+             rejects [| owner; { owner with Name = "overlap"; CodeOffset = 15; Safepoints = [||] } |] &&
+             rejects [| { owner with CodeOffset = Int32.MaxValue; Safepoints = [||] } |])
 
         // Multi-module linkStatic with DCE and cross-module CallRel patching.
         let modACode, _, modARelocs, _, _ =

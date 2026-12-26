@@ -348,6 +348,20 @@ let private sumArrayElements (arrVRegs: VReg list) =
                     go (i + 1) (Vreg sumV) rest))
     go 0 (Lit 0L) arrVRegs
 
+let private testCoalescedRegisterRoots () =
+    let name = "coalesced-register-roots"
+    let main =
+        LetJsNewArray(r 0, [Lit (smi 41L)],
+            LetAtom(r 1, Vreg (r 0),
+                setAllocEndToCurrent
+                    (LetJsNewArray(r 2, [Lit (smi 7L)],
+                        sumArrayElements [r 0; r 1]))))
+    let run = runLow name main
+    requireGc name run
+    requireEq name (2L * smi 41L) run.Result
+    requireEq (name + "-physical-homes") 1L (int64 run.Diag.MaxRootSlots)
+    printOk name run
+
 let private allocateArrays count body =
     let rec go i =
         if i = count then body
@@ -1145,6 +1159,7 @@ let runAll () =
     try
         testEmptyRootFrame ()
         testLiveRegisterRoot ()
+        testCoalescedRegisterRoots ()
         testTaggedWordStoreBarrier false
         testTaggedWordStoreBarrier true
         testNurseryInitThenOldMutation ()

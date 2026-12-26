@@ -411,6 +411,33 @@ let private lowerJumpArgs (functionParams: VReg list) (expr: Expr) : Expr =
         nextVReg <- nextVReg + 1
         v
 
+    // After scheduling parallel moves, the first destination may be updated
+    // directly: no later move still needs its old value. Do not remove a
+    // temporary also consumed by another edge, a later move or the target.
+    let singleUse =
+        lazy
+            let counts = System.Collections.Generic.Dictionary<VReg, int>()
+            iterRegisters (fun v ->
+                match counts.TryGetValue v with
+                | true, n -> counts.[v] <- n + 1
+                | _ -> counts.Add(v, 1)) expr
+            counts
+    let fuseInduction node =
+        match node with
+        | LetPrim(tmp, (LowOp(IAdd (W32 | W64) | ISub (W32 | W64)) as op), ([Vreg index; Lit _] as args), tail)
+            when index.Kind = ValueKind.Int && tmp.Kind = ValueKind.Int && index <> tmp ->
+            match tail with
+            | LetAtom(dst, Vreg src, rest)
+                when dst = index && src = tmp && singleUse.Value.[tmp] = 2 ->
+                LetPrim(index, op, args, rest)
+            // The poll has no operands and only observes roots. Keep the
+            // arithmetic and poll in order, updating the integer home in place.
+            | LetPrim(p, (LowBuiltin "__rbt_preempt_poll" as poll), [], LetAtom(dst, Vreg src, rest))
+                when dst = index && src = tmp && p <> index && singleUse.Value.[tmp] = 2 ->
+                LetPrim(index, op, args, LetPrim(p, poll, [], rest))
+            | _ -> node
+        | _ -> node
+
     let buildJump (labelParams: Map<string, VReg list>) label (args: Atom list) =
         match Map.tryFind label labelParams with
         | Some pars when pars.Length <> args.Length ->
@@ -493,7 +520,7 @@ let private lowerJumpArgs (functionParams: VReg list) (expr: Expr) : Expr =
                 let child = results.[cursor]
                 cursor <- cursor + 1
                 child
-            let rebuilt = if before = lowered then e else mapChildren next e
+            let rebuilt = if before = lowered then e else fuseInduction (mapChildren next e)
             results.RemoveRange(start, results.Count - start)
             results.Add rebuilt
         else
