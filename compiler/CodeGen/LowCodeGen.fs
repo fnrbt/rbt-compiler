@@ -13039,7 +13039,7 @@ let compileProgramToAotModule
                     match spsByFunc.TryGetValue name with
                     | true, l ->
                         let points = l.ToArray()
-                        Array.sortInPlaceBy (fun s -> s.CodeOffset) points
+                        Array.sortInPlaceBy (fun (s: Js.Asm.AotObject.SafepointRecord) -> s.CodeOffset) points
                         points
                     | false, _ -> [||]
                 gcEntries.Add(
