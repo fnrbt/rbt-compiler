@@ -1165,6 +1165,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
     let mutable globals: Global[] = [||]
     let mutable segments: Data list = []
     let mutable dataCount: int option = None
+    let mutable startFunc: int option = None
     let mutable exports = [||]
     let mutable code = [||]
     let mutable lastRank = 0
@@ -1261,6 +1262,13 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                         ExportMem 0
                     | _ -> reject "Only function, table and memory exports are supported"
                 { Name = name; Desc = desc })
+        | 8 ->
+            let idx = s.U32()
+            if idx >= uint32 functionTypes.Length then reject "Invalid Wasm start function index"
+            let sigTy = types.[functionTypes.[int idx]]
+            if not sigTy.Params.IsEmpty || not sigTy.Results.IsEmpty then
+                reject "Wasm start function must have type [] -> []"
+            startFunc <- Some (int idx)
         | 9 ->
             elements <- List.init (s.Elements()) (fun _ ->
                 if tables.Length = 0 then reject "Active Wasm element segment requires a table"
@@ -1332,6 +1340,9 @@ let private decode (mode: DecodeMode) (data: byte[]) =
         for index in slots do
             if index >= 0 then expose index
     | _ -> ()
+    match startFunc with
+    | Some index -> expose index
+    | None -> ()
     let charges = Array.zeroCreate<int> functionTypes.Length
     let functionImports = functionTypes.Length - functions.Length
     for i = 0 to functionImports - 1 do
@@ -1366,6 +1377,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                     Globals = List.ofArray globals
                     Data = segments
                     DataCount = dataCount
+                    Start = startFunc
                     Exports = List.ofArray exports
                     Code = bodies }
     WasmIR.Module(ast, table, memory, memoryImportIndex, callable, charges, usesMemoryGrow, compilationInputBytes, loopSitesByFunction, stackCells, functionLocals, controlFloors, metadataCells)

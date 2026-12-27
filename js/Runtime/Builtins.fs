@@ -6636,12 +6636,14 @@ let createJsBufferDescriptorBuiltins () : Builtin list =
                                     int64 (decodeSmi (hidden_slot_get view typedArrayByteOffsetHiddenSlot))
                             let avail = if sabLen > byteOffset then sabLen - byteOffset else 0L
                             if throwIfDetached then
-                                mkSmi (int32 avail)
+                                if avail <= 268435455L then mkSmi (int32 avail)
+                                else Num.create (FloatI.fromInt avail)
                             else
                                 let width = int64 (decodeSmi (hidden_slot_get view typedArrayBytesPerElementHiddenSlot))
                                 let elems = if width > 0L then avail / width else 0L
-                                if countElements then mkSmi (int32 elems)
-                                else mkSmi (int32 (elems * width))
+                                let result = if countElements then elems else elems * width
+                                if result <= 268435455L then mkSmi (int32 result)
+                                else Num.create (FloatI.fromInt result)
         @>
         defineBuiltin name quot.Raw
     let typed name slot count = viewGetter name typedArrayBufferHiddenSlot slot count false
@@ -20508,7 +20510,7 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
                                 if length < 0L || length > available / width then js_throw_range_error () |> ignore
                             else
                                 let sabDesc = (%sharedBufferDescAddr) value
-                                let isGrowableSab = sabDesc <> 0L && ((load64i (sabDesc + 32L) &&& (1L <<< 32)) <> 0L)
+                                let isGrowableSab = sabDesc <> 0L && ((load64i (sabDesc + 32L) &&& (3L <<< 32)) <> 0L)
                                 if isGrowableSab then
                                     isAutoLength <- true
                                     length <- available / width
@@ -20527,7 +20529,7 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
             if length < 0L then
                 length <- 0L
 
-            if length > 268435455L / (elementBytesBits >>> 3) then js_throw_range_error () |> ignore
+            if not isAutoLength && length > 268435455L / (elementBytesBits >>> 3) then js_throw_range_error () |> ignore
             let byteLength = length * (elementBytesBits >>> 3)
             if (int64 sourceBuffer) = 0L then
                 sourceBuffer <- createArrayBuffer byteLength

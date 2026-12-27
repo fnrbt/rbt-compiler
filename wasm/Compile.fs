@@ -1000,6 +1000,16 @@ module private LinearMemory =
 
 /// One executable region shared by a module and all of its live instances.
 /// The module owns the initial reference; each instance owns another.
+let private perfMapGate = obj()
+let private perfMapEnabled = Environment.GetEnvironmentVariable "WASM_PERF_MAP" = "1"
+let private appendPerfMap (lines: string list) =
+    if perfMapEnabled && not lines.IsEmpty then
+        try
+            let path = sprintf "/tmp/perf-%d.map" Environment.ProcessId
+            lock perfMapGate (fun () ->
+                System.IO.File.AppendAllLines(path, lines))
+        with _ -> ()
+
 type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                            descriptors: nativeint,
                            entries: CompiledFunc[],
@@ -1027,7 +1037,8 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                            argumentReserve: int,
                            baselineBytes: int,
                            policy: EntryPolicy,
-                           perCallStackBytes: int64) =
+                           perCallStackBytes: int64,
+                           startFunction: int option) =
     let sync = obj()
     let mutable references = 1
     let mutable argumentSlots = 1
@@ -1061,6 +1072,62 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                 Marshal.WriteInt64(record, TierUp.KeyWord * 8, (int64 site.FunctionIndex <<< 32) ||| int64 site.SiteId)
             table
         else 0n
+    let mutable spinStop = 0
+    do
+        if hotEnabled && Environment.GetEnvironmentVariable "WASM_SPIN_TRACE" = "1" then
+            let initCall = if hot.Value.CallEnabled then int64 hot.Value.CallThreshold else -1L
+            let initBack = if hot.Value.BackedgeEnabled then int64 hot.Value.BackedgeThreshold else -1L
+            let prevFunc = Array.create functionCount initCall
+            let prevLoop = Array.create loopCount initBack
+            let prevFuncEnt = Array.zeroCreate<int64> functionCount
+            let prevLoopEnt = Array.zeroCreate<int64> loopCount
+            let t = Threading.Thread(Threading.ThreadStart(fun () ->
+                let mutable tick = 0
+                while Threading.Volatile.Read(&spinStop) = 0 do
+                    Threading.Thread.Sleep 1000
+                    if Threading.Volatile.Read(&spinStop) = 0 then
+                        tick <- tick + 1
+                        let fnDeltas = ResizeArray<struct (int * int64)>()
+                        let lpDeltas = ResizeArray<struct (int * int * int64)>()
+                        let entDeltas = ResizeArray<struct (string * int64)>()
+                        for f in 0 .. functionCount - 1 do
+                            let recPtr = tierTable + nativeint (TierUp.functionRecordWord f * 8)
+                            let cur = Marshal.ReadInt64(recPtr, TierUp.CountdownWord * 8)
+                            if cur >= 0L && prevFunc.[f] >= 0L && prevFunc.[f] > cur then
+                                fnDeltas.Add(struct (f, prevFunc.[f] - cur))
+                            prevFunc.[f] <- cur
+                            let ent = Marshal.ReadInt64(recPtr, TierUp.EnterWord * 8)
+                            if ent > prevFuncEnt.[f] then
+                                entDeltas.Add(struct (sprintf "f%d" f, ent - prevFuncEnt.[f]))
+                            prevFuncEnt.[f] <- ent
+                        for o in 0 .. loopCount - 1 do
+                            let recPtr = tierTable + nativeint (TierUp.loopRecordWord functionCount o * 8)
+                            let cur = Marshal.ReadInt64(recPtr, TierUp.CountdownWord * 8)
+                            if cur >= 0L && prevLoop.[o] >= 0L && prevLoop.[o] > cur then
+                                let s = sites.[o]
+                                lpDeltas.Add(struct (s.FunctionIndex, s.SiteId, prevLoop.[o] - cur))
+                            prevLoop.[o] <- cur
+                            let ent = Marshal.ReadInt64(recPtr, TierUp.EnterWord * 8)
+                            if ent > prevLoopEnt.[o] then
+                                let s = sites.[o]
+                                entDeltas.Add(struct (sprintf "l%d:%d" s.FunctionIndex s.SiteId, ent - prevLoopEnt.[o]))
+                            prevLoopEnt.[o] <- ent
+                        if fnDeltas.Count > 0 || lpDeltas.Count > 0 || entDeltas.Count > 0 then
+                            let topFn =
+                                fnDeltas |> Seq.sortByDescending (fun (struct (_, d)) -> d) |> Seq.truncate 10
+                                |> Seq.map (fun (struct (f, d)) -> sprintf "%d:%d" f d) |> String.concat " "
+                            let topLp =
+                                lpDeltas |> Seq.sortByDescending (fun (struct (_, _, d)) -> d) |> Seq.truncate 10
+                                |> Seq.map (fun (struct (f, s, d)) -> sprintf "%d@%d:%d" f s d) |> String.concat " "
+                            let topEnt =
+                                entDeltas |> Seq.sortByDescending (fun (struct (_, d)) -> d) |> Seq.truncate 10
+                                |> Seq.map (fun (struct (k, d)) -> sprintf "%s:%d" k d) |> String.concat " "
+                            eprintfn "[wasm-spin pid=%d t=%d] calls=[%s] loops=[%s] cps=[%s]"
+                                Environment.ProcessId tick topFn topLp topEnt))
+            t.IsBackground <- true
+            t.Name <- "wasm-spin-trace"
+            t.Start()
+
     let mutable hookDelegate : TierHook = null
     let mutable hookAddress = 0L
     let promoted = ResizeArray<Js.Asm.Memory.DualMappedRegion>()
@@ -1142,6 +1209,7 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
         signature
     member _.UsesHostMemoryGrow = usesHostMemoryGrow
     member _.IsSharedMemory = isSharedMemory
+    member _.StartFunction = startFunction
 
     // ========================================================================
     // Opt-in tier-up: shared table, speculative publication and witnesses
@@ -1199,6 +1267,9 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                 let baseAddress = mapped.Write combined
                 promoted.Add mapped
                 promotedBytes <- promotedBytes + total
+                if perfMapEnabled then
+                    let kindName = if enter.Kind = 2 then "call" else sprintf "osr_%d" enter.Ordinal
+                    appendPerfMap [ sprintf "%x %x wasm_cps_%d_%s" (int64 baseAddress) total enter.FunctionIndex kindName ]
                 // Publish the prefix, not the body: the prefix counts the
                 // actual entry (and traces the first one) and then jumps to
                 // the compiled entry at `prefix.Length + offset`.
@@ -1326,6 +1397,8 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
         lock sync (fun () ->
             references <- references - 1
             if references = 0 then
+                Threading.Volatile.Write(&spinStop, 1)
+                Threading.Thread.Sleep 50
                 Marshal.FreeHGlobal descriptors
                 // Speculative products are never unmapped while frames or
                 // retained wrappers can reach them; they die with the code.
@@ -2254,6 +2327,7 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
             | None -> ()
             | Some mapping ->
                 descriptors <- Marshal.AllocHGlobal(typeIds.Length * 16)
+                let perfLines = if perfMapEnabled then ResizeArray<string>(chunks.Length) else null
                 for i = 0 to chunks.Length - 1 do
                     let struct (bytes, body, main) = chunks.[i]
                     let exposed = validated.CallableSignatures.[i].Arity >= 0
@@ -2261,10 +2335,14 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
                     // private baseline unit legitimately shares one offset.
                     if exposed && body = main then invalidOp "Cold Wasm host entry overlaps its body"
                     let baseAddr = mapping.Write bytes
+                    if perfMapEnabled then
+                        perfLines.Add(sprintf "%x %x wasm_%s_%d" (int64 baseAddr) bytes.Length tierLabel i)
                     Marshal.WriteIntPtr(descriptors, i * 16, baseAddr + nativeint body)
                     Marshal.WriteInt64(descriptors, i * 16 + 8, int64 typeIds.[i])
                     if exposed then
                         entries.[i] <- Marshal.GetDelegateForFunctionPointer<CompiledFunc>(baseAddr + nativeint main)
+                if perfMapEnabled && perfLines.Count > 0 then
+                    appendPerfMap (Seq.toList perfLines)
             let hasTable = not module'.Tables.IsEmpty
             let tableMax = match module'.Tables with t :: _ -> t.Limits.Max | [] -> None
             CompiledCode(region, descriptors, entries, exports, validated.CallableSignatures, types, canonicalTypeIds types, imports,
@@ -2272,7 +2350,7 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
                          initialMemoryBytes, ownedMemoryBytes, initialGlobals, initialData, passiveData,
                          WasmEngine.Validation.initialTable validated, hasTable, tableMax, tierLabel,
                          sites, hot, (if hot.IsSome then Some validated else None),
-                         argumentReserve, size, policy, perCallStackBytes)
+                         argumentReserve, size, policy, perCallStackBytes, module'.Start)
         with _ ->
             Marshal.FreeHGlobal descriptors
             match region with Some r -> (r :> System.IDisposable).Dispose() | None -> ()
@@ -2296,6 +2374,7 @@ type CompiledModule internal (code: CompiledCode) =
     member _.ImportedMemory = code.ImportedMemory
     member _.IsSharedMemory = code.IsSharedMemory
     member _.UsesHostMemoryGrow = code.UsesHostMemoryGrow
+    member _.StartFunction = code.StartFunction
     member _.OwnedMemoryBytes = code.OwnedMemoryBytes
     member _.HasTable = code.HasTable
     member _.TableMax = code.TableMax
