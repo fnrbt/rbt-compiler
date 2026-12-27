@@ -346,6 +346,36 @@ let private reassignedSibling _ =
             (callsCurrent (fs |> List.find (fun f -> f.Name = reader)).Body)
     | _ -> failwith "missing shared mutable function binding"
 
+// QuoteLang emits the same generated callback label for unrelated local
+// definitions. Neither their captures nor their box allocations are shared.
+let private repeatedCallbackLabels _ =
+    let value n = genStated n ValueKind.Value
+    let callback = value "fulfilled"
+    let factory name local seed : C.FunDef =
+        let child : C.FunDef =
+            { Name = callback; Params = []; Rest = None; Conv = FunConv.plain
+              Body = C.THalt(C.EVar local) }
+        { Name = name; Params = []; Rest = None; Conv = FunConv.plain
+          Body = C.TSeq([C.SLet(local,C.ELit seed); C.SSet(local,C.ELit(seed + 1L))],
+                         C.TLetRec([child], C.THalt(C.EFuncAddr callback))) }
+    let a = factory (value "firstFactory") (value "firstLocal") 1L
+    let b = factory (value "secondFactory") (value "secondLocal") 3L
+    let input = C.TLetRec([a;b],C.THalt(C.EJsNewArray [C.EFuncAddr a.Name; C.EFuncAddr b.Name]))
+    let result = ClosureConvert.convert { C.Main = input }
+    let check (f: C.FunDef) =
+        match f.Body with
+        | C.TSeq([C.SLet(cell,C.EAllocBox C.EUndefined)],
+            C.TSeq([C.SStoreBox(C.EVar init,_); C.SStoreBox(C.EVar update,_)],
+                C.TLetRec(_,C.TSeq([C.SLet(_,C.EMakeClosure(target,[C.EVar capture]))],_)))) ->
+            expect "callback used the other factory's box"
+                (target = callback && init = cell && update = cell && capture = cell)
+            cell
+        | _ -> failwith "callback box escaped its owning factory"
+    match result.Main with
+    | C.TLetRec([first;second],C.TSeq([C.SLet(_,C.EMakeClosure(_,[])); C.SLet(_,C.EMakeClosure(_,[]))],_)) ->
+        expect "unrelated callbacks shared one cell" (check first <> check second)
+    | _ -> failwith "a factory captured another factory's local at module entry"
+
 // Feed CoreToCFG directly: ClosureConvert normally supplies the missing env.
 // A real capture and a direct caller select lambda lifting. The unexpected
 // reads lie on opposite sides of a deep left spine, in non-numeric slot order.
@@ -651,6 +681,7 @@ let cases : (string * (int -> unit)) list =
       "core-transitive-late-box", transitiveLateBox
       "core-compound-box-scopes", compoundBoxScopes; "core-recursive-capture-components", recursiveCaptureComponents
       "core-reassigned-sibling", reassignedSibling
+      "core-repeated-callback-labels", repeatedCallbackLabels
       "cps-call-returns", callReturns; "linear-escaping-slots", escapingSlots
       "low-inline-effect-order", smallInliner; "asm-forwarder-path-cycle", forwarders
       "asm-deep-scopes", asmScopes; "native-ordered-root-maps", orderedRootMaps

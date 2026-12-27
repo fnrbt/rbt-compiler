@@ -34,6 +34,7 @@ let private ccTimingThresholdMs =
     | true, ms when ms >= 0 -> ms
     | _ -> 50
 let private termComparer = RefComparer<C.Term>()
+let private funComparer = RefComparer<C.FunDef>()
 type private References = {
     All: Set<Ident>
     Values: Set<Ident>
@@ -512,14 +513,16 @@ let private seqLetVarsTerm t =
 type private CaptureFacts = {
     Free: Set<Ident>
     Calls: Set<Ident>
+    Group: Map<Ident,C.FunDef>
     Forward: Set<Ident>
 }
 
 type private BoxPlan = {
-    Escapes: System.Collections.Generic.HashSet<Ident>
-    Facts: System.Collections.Generic.Dictionary<Ident, CaptureFacts>
+    Escapes: System.Collections.Generic.HashSet<C.FunDef>
+    Facts: System.Collections.Generic.Dictionary<C.FunDef, CaptureFacts>
     MutableFunctions: Set<Ident>
-    Entries: Map<Ident option, C.Stmt list>
+    MainEntry: C.Stmt list
+    Entries: System.Collections.Generic.Dictionary<C.FunDef,C.Stmt list>
     Iterations: System.Collections.Generic.Dictionary<C.Term, C.Stmt list>
     Symbols: Set<Ident>
 }
@@ -939,7 +942,7 @@ let private sibAllFuncAddrsWithin (ctx: RewriteCtx) (t: C.Term) within =
 /// SSet targets already count as free uses. Replace those as well as
 /// address expressions, without constructing an alternate tree to analyze.
 let private sibFreeVars (ctx: RewriteCtx) (f: C.FunDef) : Set<C.Var> =
-    let free = ctx.Plan.Facts.[f.Name].Free
+    let free = ctx.Plan.Facts.[f].Free
     if Map.isEmpty ctx.PendingSib then free
     else
         let renamed =
@@ -1014,30 +1017,35 @@ let private propagateCaptures follows refs (initial: Map<Ident, Set<C.Var>>) =
 /// forward capture then needs a box, which promotes every other user, even
 /// across groups or in the opposite arm of a branch. No rewrite is speculative.
 let private planBoxes (gen: FreshGen) root =
-    let facts = System.Collections.Generic.Dictionary<Ident, CaptureFacts>()
-    let users = System.Collections.Generic.Dictionary<Ident, ResizeArray<Ident>>()
-    let envUsers = System.Collections.Generic.Dictionary<Ident, ResizeArray<Ident>>()
-    let addUser (index: System.Collections.Generic.Dictionary<Ident, ResizeArray<Ident>>) key name =
+    // Generated function labels can repeat in disjoint lexical groups
+    // (e.g. two independent pairs of fulfilled/rejected callbacks). Only
+    // edges *within* a group can use names; plan nodes are the definitions.
+    let facts = System.Collections.Generic.Dictionary<C.FunDef, CaptureFacts>(funComparer)
+    let users = System.Collections.Generic.Dictionary<Ident, ResizeArray<C.FunDef>>()
+    let envUsers = System.Collections.Generic.Dictionary<C.FunDef, ResizeArray<C.FunDef>>(funComparer)
+    let addUser (index: System.Collections.Generic.Dictionary<'K, ResizeArray<C.FunDef>>) key name =
         match index.TryGetValue key with
         | true, names -> names.Add name
         | _ -> index.Add(key, ResizeArray([name]))
-    let forUsers (index: System.Collections.Generic.Dictionary<Ident, ResizeArray<Ident>>) key action =
+    let forUsers (index: System.Collections.Generic.Dictionary<'K, ResizeArray<'V>>) key action =
         match index.TryGetValue key with
         | true, names -> for name in names do action name
         | _ -> ()
-    let escapes = System.Collections.Generic.HashSet<Ident>()
-    let queued = System.Collections.Generic.Queue<Ident>()
+    let escapes = System.Collections.Generic.HashSet<C.FunDef>(funComparer)
+    let queued = System.Collections.Generic.Queue<C.FunDef>()
     let promote name = if escapes.Add name then queued.Enqueue name
     let mutated = setTargetsTerm root
     let mutableFunctions = mutated |> Set.filter (cc().ModuleFunNames).Contains
-    let work = System.Collections.Generic.Stack<struct (Ident option * C.Term)>()
-    let push parent t = work.Push(struct (parent,t))
-    push None root
+    let work = System.Collections.Generic.Stack<struct (C.FunDef option * Map<Ident,C.FunDef> * C.Term)>()
+    let push parent visible t = work.Push(struct (parent,visible,t))
+    push None Map.empty root
     while work.Count > 0 do
-        let struct (parent,t) = work.Pop()
+        let struct (parent,visible,t) = work.Pop()
         match t with
         | C.TLetRec(fs,body) ->
-            let names = fs |> List.map (fun f -> f.Name) |> Set.ofList
+            let group = fs |> List.map (fun f -> f.Name,f) |> Map.ofList
+            let scope = Map.foldBack Map.add group visible
+            let names = group |> Map.keys |> Set.ofSeq
             let free = computeFunFreeVars fs
             let refs = references t
             let groupCalls =
@@ -1055,23 +1063,24 @@ let private planBoxes (gen: FreshGen) root =
                 let late =
                     if fv.IsEmpty then Set.empty
                     else fv |> Set.filter (fun v -> not (mutated.Contains v) && forward.Value.Contains v)
-                facts.[name] <- { Free = fv; Calls = groupCalls.[name]; Forward = late }
-                for v in fv do addUser users v name
+                facts.[f] <- { Free = fv; Calls = groupCalls.[name]; Group = group; Forward = late }
+                for v in fv do addUser users v f
                 match parent with
-                | Some owner when Set.exists facts.[owner].Free.Contains fv -> addUser envUsers owner name
+                | Some owner when Set.exists facts.[owner].Free.Contains fv -> addUser envUsers owner f
                 | _ -> ()
                 // An enclosing direct target only becomes a captured local
                 // after its promotion to a closure. Account for this before
                 // classifying an otherwise closed recursive or nested target.
                 if fv.IsEmpty && (nonTailTargets.Contains name || nested.Contains name) then
                     for target in (references f.Body).All do
-                        if not (names.Contains target) && facts.ContainsKey target then
-                            addUser envUsers target name
-                if refs.Values.Contains name || (references f.Body).ReadsEnv ||
+                        match Map.tryFind target visible with
+                        | Some outer when not (names.Contains target) -> addUser envUsers outer f
+                        | _ -> ()
+                if mutableFunctions.Contains name || refs.Values.Contains name || (references f.Body).ReadsEnv ||
                    (not fv.IsEmpty &&
                      (nonTailTargets.Contains name || Set.exists (mutatedVarsTerm f.Body).Contains fv)) then
-                    promote name
-                push (Some name) f.Body
+                    promote f
+                push (Some f) scope f.Body
             // Capturable targets of calls from nested functions cannot be
             // extracted as closed entry points. Follow direct chains and cycles.
             if Set.exists nested.Contains names then
@@ -1083,28 +1092,27 @@ let private planBoxes (gen: FreshGen) root =
                     if not fv.IsEmpty then mark name
                 while pending.Count > 0 do forUsers callers (pending.Dequeue()) mark
                 for name in names do
-                    if nested.Contains name && capturable.Contains name && not (escapes.Contains name) then
-                        promote name
+                    if nested.Contains name && capturable.Contains name && not (escapes.Contains group.[name]) then
+                        promote group.[name]
                         pending.Enqueue name
                 if pending.Count > 0 then
-                    for name in names do if escapes.Contains name then pending.Enqueue name
+                    for f in fs do if escapes.Contains f then pending.Enqueue f.Name
                     while pending.Count > 0 do
                         for target in groupCalls.[pending.Dequeue()] do
-                            if capturable.Contains target && not (escapes.Contains target) then
-                                promote target
+                            if capturable.Contains target && not (escapes.Contains group.[target]) then
+                                promote group.[target]
                                 pending.Enqueue target
-            push parent body
-        | _ -> Walk.pushTerms (push parent) false t
+            push parent scope body
+        | _ -> Walk.pushTerms (push parent visible) false t
 
     let boxed = System.Collections.Generic.HashSet<Ident>()
     // A reassigned function binding must use its canonical sibling cell,
     // not a snapshot of the original closure under a generated alias.
     for name in mutableFunctions do
         boxed.Add name |> ignore
-        promote name
         forUsers users name promote
-    let required = System.Collections.Generic.HashSet<Ident>()
-    let deps = System.Collections.Generic.Stack<Ident>()
+    let required = System.Collections.Generic.HashSet<C.FunDef>(funComparer)
+    let deps = System.Collections.Generic.Stack<C.FunDef>()
     while queued.Count > 0 do
         let name = queued.Dequeue()
         forUsers envUsers name promote
@@ -1116,27 +1124,32 @@ let private planBoxes (gen: FreshGen) root =
                 for v in info.Free do
                     if (mutated.Contains v || info.Forward.Contains v) && boxed.Add v then
                         forUsers users v promote
-                for callee in info.Calls do deps.Push callee
+                for callee in info.Calls do deps.Push info.Group.[callee]
 
     // Ownership is by binding, not by the first closure encountered. A let
     // under a loop is fresh per iteration; parameters, rest and catch values
     // already exist at their entry and must seed the box with their value.
     let mutable boxes = Map.empty
-    let mutable entries = Map.empty
+    let mutable mainEntry = []
+    let entries = System.Collections.Generic.Dictionary<C.FunDef,C.Stmt list>(funComparer)
     let iterations = System.Collections.Generic.Dictionary<C.Term, C.Stmt list>(termComparer)
     let allocate owner region v init =
         if boxed.Contains v && not (Map.containsKey v boxes) then
             let symbol = gen.FreshRef(Ident.name v + "_box")
             boxes <- Map.add v symbol boxes
             let stmt = C.SLet(symbol, C.EAllocBox(wrapBoxInit v init))
-            match region with
-            | None -> entries <- Map.add owner (stmt :: (Map.tryFind owner entries |> Option.defaultValue [])) entries
-            | Some node ->
+            match owner,region with
+            | None,None -> mainEntry <- stmt :: mainEntry
+            | Some f,None ->
+                match entries.TryGetValue f with
+                | true, stmts -> entries.[f] <- stmt :: stmts
+                | _ -> entries.Add(f,[stmt])
+            | _,Some node ->
                 match iterations.TryGetValue node with
                 | true, stmts -> iterations.[node] <- stmt :: stmts
                 | _ -> iterations.Add(node,[stmt])
     if boxed.Count > 0 then
-        let scopes = System.Collections.Generic.Stack<struct (Ident option * C.Term option * C.Term)>()
+        let scopes = System.Collections.Generic.Stack<struct (C.FunDef option * C.Term option * C.Term)>()
         let visit owner region t = scopes.Push(struct (owner,region,t))
         visit None None root
         while scopes.Count > 0 do
@@ -1150,10 +1163,10 @@ let private planBoxes (gen: FreshGen) root =
                 visit owner region b
             | C.TLetRec(fs,b) ->
                 for f in fs do
-                    let param v = if boxed.Contains v then allocate (Some f.Name) None v (C.EVar v)
+                    let param v = if boxed.Contains v then allocate (Some f) None v (C.EVar v)
                     List.iter param f.Params
                     Option.iter param f.Rest
-                    visit (Some f.Name) None f.Body
+                    visit (Some f) None f.Body
                 visit owner region b
             | C.TLoop b -> visit owner (Some t) b
             | C.TTry(b,v,h) ->
@@ -1167,7 +1180,7 @@ let private planBoxes (gen: FreshGen) root =
             elif not (Map.containsKey v boxes) then allocate None None v (C.EVar v)
     let plan =
         { Escapes = escapes; Facts = facts; MutableFunctions = mutableFunctions
-          Entries = entries; Iterations = iterations
+          MainEntry = mainEntry; Entries = entries; Iterations = iterations
           Symbols = Map.values boxes |> Set.ofSeq }
     plan, boxes
 
@@ -1181,10 +1194,10 @@ type private RewriteStep =
     | JoinSeq of C.Term
     | Resume of System.Collections.Generic.IEnumerator<RewriteStep>
 
-let private enterScope ctx name body =
-    match Map.tryFind name ctx.Plan.Entries with
-    | Some stmts -> C.TSeq(stmts,body)
-    | None -> body
+let private enterScope ctx f body =
+    match ctx.Plan.Entries.TryGetValue f with
+    | true,stmts -> C.TSeq(stmts,body)
+    | _ -> body
 
 let private enterRegion ctx node body =
     match ctx.Plan.Iterations.TryGetValue node with
@@ -1258,7 +1271,7 @@ let private convertLetRec (last: C.Term ref) (ctx: RewriteCtx) (funs: C.FunDef l
     let sample () = funs |> List.truncate 8 |> List.map (fun f -> Ident.toLabel f.Name) |> String.concat ", "
     if traceCCProgress then eprintfn "[cc-progress] phase=start sample=[%s]" (sample ())
     let gen = ctx.Gen
-    let closureFuns, otherFuns = List.partition (fun (f: C.FunDef) -> ctx.Plan.Escapes.Contains f.Name) funs
+    let closureFuns, otherFuns = List.partition ctx.Plan.Escapes.Contains funs
     let functions = funs |> List.fold (fun acc f -> Map.add f.Name f acc) ctx.Functions
     let ctx = { ctx with Functions = functions }
     if closureFuns.IsEmpty then
@@ -1266,20 +1279,20 @@ let private convertLetRec (last: C.Term ref) (ctx: RewriteCtx) (funs: C.FunDef l
         for f in funs do
             let inner = { ctx with CurrentFunc = Some f.Name; IsEscaping = false; EnvVars = Map.empty }
             yield Rewrite(inner,f.Body)
-            rewritten.Add({ f with Body = enterScope ctx (Some f.Name) last.Value })
+            rewritten.Add({ f with Body = enterScope ctx f last.Value })
         yield Rewrite(ctx,body)
         last.Value <- C.TLetRec(List.ofSeq rewritten,last.Value)
     else
-        let needsClosureConversion = ctx.Plan.Escapes
+        let needsClosureConversion name = ctx.Plan.Escapes.Contains functions.[name]
         let funcNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
         // Pending aliases only name enclosing groups, so the original
         // intra-group graph remains exact after replacement.
-        let refs = funs |> List.map (fun f -> f.Name, ctx.Plan.Facts.[f.Name].Calls) |> Map.ofList
+        let refs = funs |> List.map (fun f -> f.Name, ctx.Plan.Facts.[f].Calls) |> Map.ofList
         let siblingRefs =
             refs |> Map.map (fun name targets ->
                 let targets =
                     targets |> Set.filter (fun target ->
-                        (target <> name || ctx.BoxedVars.ContainsKey target) && needsClosureConversion.Contains target)
+                        (target <> name || ctx.BoxedVars.ContainsKey target) && needsClosureConversion target)
                 if ctx.Plan.MutableFunctions.IsEmpty then targets
                 else
                     (targets, setTargetsTerm functions.[name].Body)
@@ -1297,7 +1310,7 @@ let private convertLetRec (last: C.Term ref) (ctx: RewriteCtx) (funs: C.FunDef l
             refs |> Map.map (fun name _ ->
                 (sibFreeVars ctx functions.[name], siblingRefs.[name])
                 ||> Set.fold (fun captures target -> Set.add closureBoxMap.[target] captures))
-            |> propagateCaptures (fun name -> not (needsClosureConversion.Contains name)) refs
+            |> propagateCaptures (needsClosureConversion >> not) refs
         let allNeededFreeVars =
             if ctx.EnvVars.IsEmpty then Set.empty
             else needed |> Map.fold (fun acc _ free -> Set.union acc free) Set.empty
@@ -1342,7 +1355,7 @@ let private convertLetRec (last: C.Term ref) (ctx: RewriteCtx) (funs: C.FunDef l
                 { ctx with EnvVars = Map.empty; CurrentFunc = Some f.Name; IsEscaping = false }
                 |> withSiblingBoxes f.Name
             yield Rewrite(inner,f.Body)
-            rewritten.Add({ f with Body = enterScope inner (Some f.Name) last.Value })
+            rewritten.Add({ f with Body = enterScope inner f last.Value })
 
         let closures = ResizeArray<C.Stmt>()
         for f in closureFuns do
@@ -1368,7 +1381,7 @@ let private convertLetRec (last: C.Term ref) (ctx: RewriteCtx) (funs: C.FunDef l
                 if not nested && otherFuns.IsEmpty && ctx.BoxedVars.IsEmpty &&
                    closureBoxMap.IsEmpty && envExtractStmts.IsEmpty then []
                 else env |> Map.toList |> List.map (fun (v,slot) -> C.SLet(v,C.EEnvGet slot))
-            let body = enterScope inner (Some f.Name) last.Value
+            let body = enterScope inner f last.Value
             let body = if extracts.IsEmpty then body else C.TSeq(extracts,body)
             // If a lifted helper exposed an implicit outer box, bind its
             // symbol to a trailing slot. All uses are already pointer uses;
@@ -1587,7 +1600,8 @@ let private convertSlow (m: C.Module) : C.Module =
         Functions = Map.empty
         PendingSib = Map.empty
     }
-    let main' = rewriteTerm ctx m.Main |> enterScope ctx None
+    let rewritten = rewriteTerm ctx m.Main
+    let main' = if plan.MainEntry.IsEmpty then rewritten else C.TSeq(plan.MainEntry,rewritten)
     validateNoStaleBoxedAccess boxes main'
     { C.Module.Main = main' }
 
