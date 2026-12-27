@@ -918,6 +918,30 @@ let private testSpillReloadAfterCall () =
                 runLowProgram "spill-reload-call" { (directHelperProgram ()) with Main = main })
         requireEq "spill-reload-call" 141L result.Result
 
+// Keep the allocatable bank occupied. Each subtraction writes R0 but
+// preserves the spilled RHS in R1; switching RHS must kill that fact.
+let private testSpilledOperandRuns () =
+    let build inputs =
+        let rec fold next acc = function
+            | [] -> Return acc
+            | i :: rest ->
+                let op = if i < 7 then IAdd W64 else ISub W64
+                LetPrim(ri next, LowOp op, [acc; Vreg (ri i)],
+                    fold (next + 1) (Vreg (ri next)) rest)
+        let body = fold 10 (Vreg (ri 7)) (inputs @ [0 .. 6])
+        [1L .. 7L] @ [104L; 7L; 11L]
+        |> List.indexed
+        |> List.foldBack (fun (i, n) tail -> LetAtom(ri i, Lit n, tail)) <| body
+    let grouped = build (List.replicate 5 8 @ List.replicate 5 9)
+    let alternating = build (List.replicate 5 [8; 9] |> List.concat)
+    for localRa in [false; true] do
+        let same = runLow "spill-grouped" localRa grouped
+        let switched = runLow "spill-alternating" localRa alternating
+        requireEq "spill-grouped" 42L same.Result
+        requireEq "spill-alternating" 42L switched.Result
+        require (same.CodeBytes < switched.CodeBytes)
+            (sprintf "repeated RHS reloads not eliminated: grouped=%d alternating=%d" same.CodeBytes switched.CodeBytes)
+
 // Keep all seven allocatable registers occupied when the third input dies.
 // Its result is consumed immediately, while the other inputs remain live.
 let private pressureSpillProgram repeated acrossCall =
@@ -1004,6 +1028,7 @@ let runAll () =
         testColoredCatchSpills ()
         testSpillReloadAtJoin ()
         testSpillReloadAfterCall ()
+        testSpilledOperandRuns ()
         testLocalSpillAvoidPressure ()
         testDirectTemporaryConsumers ()
         testDirectCompareBranchOutcomes ()

@@ -248,6 +248,104 @@ let private transitiveLateBox _ =
         ((instructions caller |> List.exists (function G.SCall(_, t, [G.AVar v]) -> t = middle && v = callerBox | _ -> false))
          && (middleBody |> List.exists (function G.SCall(_, t, [G.AVar v]) -> t = leaf && v = forwarded | _ -> false)))
 
+let private captureVariables fields =
+    fields |> List.map (function C.EVar v -> v | _ -> failwith "expected a captured variable") |> Set.ofList
+
+// A handler-only closure exposes three distinct lifetimes: an incoming
+// parameter, a let inside the loop, and the exception at handler entry.
+let private compoundBoxScopes depth =
+    let value n = genStated n ValueKind.Value
+    let owner, reader = value "boxOwner", value "boxReader"
+    let arg, local, caught = value "boxArg", value "boxLocal", value "boxCaught"
+    let fn name pars body : C.FunDef =
+        { Name = name; Params = pars; Rest = None; Conv = FunConv.plain; Body = body }
+    let read = fn reader [] (C.THalt(C.EJsNewArray [C.EVar arg; C.EVar local; C.EVar caught]))
+    let handler =
+        C.TSeq([C.SSet(caught,C.ELit 4L)],C.TLetRec([read],C.THalt(C.EFuncAddr reader)))
+    let protectedBody = C.TSeq([C.SSet(local,C.ELit 3L)], C.THalt(C.EVar arg))
+    let mutable iteration =
+        C.TSeq([C.SLet(local,C.ELit 2L)],
+            C.TIfRawBool(C.EVar arg, C.THalt(C.EVar local), C.TTry(protectedBody,caught,handler)))
+    for _ = 1 to depth do iteration <- C.TBlock iteration
+    let body = C.TSeq([C.SSet(arg,C.ELit 1L)], C.TSeqTerm(C.THalt(C.EVar arg), C.TLoop iteration))
+    let input = C.TLetRec([fn owner [arg] body], C.THalt(C.EFuncAddr owner))
+    let result = ClosureConvert.convert { C.Main = input }
+    let rec findOwner = function
+        | C.TLetRec([f],_) when f.Name = owner -> f.Body
+        | C.TSeq(_,tail) -> findOwner tail
+        | _ -> failwith "lost owner of compound boxes"
+    let argBox, loopBody =
+        match findOwner result.Main with
+        | C.TSeq([C.SLet(box,C.EAllocBox(C.EVar seed))],
+            C.TSeq([C.SStoreBox(C.EVar ptr,C.ELit 1L)],
+                C.TSeqTerm(C.THalt(C.ELoadBox(C.EVar first)),C.TLoop loop))) ->
+            expect "prefix and earlier sibling lost the incoming parameter box" (seed = arg && ptr = box && first = box)
+            box, loop
+        | _ -> failwith "parameter box did not dominate the loop"
+    let localBox, mutableBody =
+        match loopBody with
+        | C.TSeq([C.SLet(box,C.EAllocBox C.EUndefined)],rest) -> box,rest
+        | _ -> failwith "loop-local box was not freshly allocated per iteration"
+    let mutable inner = mutableBody
+    for _ = 1 to depth do
+        match inner with C.TBlock next -> inner <- next | _ -> failwith "lost loop block"
+    match inner with
+    | C.TSeq([C.SStoreBox(C.EVar init,C.ELit 2L)],
+        C.TIfRawBool(C.ELoadBox(C.EVar test),C.THalt(C.ELoadBox(C.EVar yes)),
+            C.TTry(C.TSeq([C.SStoreBox(C.EVar write,C.ELit 3L)],C.THalt(C.ELoadBox(C.EVar outer))),exn,
+                C.TSeq([C.SLet(exnBox,C.EAllocBox(C.EVar seed))],
+                    C.TSeq([C.SStoreBox(C.EVar exnPtr,C.ELit 4L)],
+                        C.TLetRec(_,C.TSeq([C.SLet(_,C.EMakeClosure(name,caps))],_))))))) ->
+        expect "conditional and protected writes did not share the right cells"
+            (init = localBox && test = argBox && yes = localBox && write = localBox && outer = argBox)
+        expect "handler closed over a stale or uninitialized cell"
+            (exn = caught && seed = caught && exnPtr = exnBox && name = reader &&
+             caps.Length = 3 && captureVariables caps = Set.ofList [argBox; localBox; exnBox])
+    | _ -> failwith "missing boxed branch or handler accesses"
+
+let private recursiveCaptureComponents _ =
+    let value n = genStated n ValueKind.Value
+    let a,b,c,d = value "cycleA",value "cycleB",value "entryC",value "independentD"
+    let x,y,z = value "cycleX",value "cycleY",value "independentZ"
+    let fn name body : C.FunDef =
+        { Name = name; Params = []; Rest = None; Conv = FunConv.plain; Body = body }
+    let call name = C.THalt(C.ECall(C.EFuncAddr name,[]))
+    let cycle name v next = fn name (C.TIfRawBool(C.EVar v,C.THalt(C.EVar v),call next))
+    let group = [cycle a x b; cycle b y a; fn c (call a); fn d (C.THalt(C.EVar z))]
+    let defs = [C.SLet(x,C.ELit 1L); C.SLet(y,C.ELit 2L); C.SLet(z,C.ELit 3L)]
+    let input = C.TSeq(defs,C.TLetRec(group,C.THalt(C.EJsNewArray [C.EFuncAddr c; C.EFuncAddr d])))
+    match (ClosureConvert.convert { C.Main = input }).Main with
+    | C.TSeq(_,C.TLetRec(_,C.TSeq([C.SLet(_,C.EMakeClosure(first,fields)); C.SLet(_,C.EMakeClosure(second,[C.EVar own]))],_))) ->
+        expect "recursive component lost or leaked captures"
+            (first = c && second = d && own = z && fields.Length = 2 &&
+             captureVariables fields = Set.ofList [x; y])
+    | _ -> failwith "plain recursive helpers unexpectedly became closure objects"
+
+// Reassigning a function binding must change what an already created
+// sibling calls, not just the variable in the group's continuation.
+let private reassignedSibling _ =
+    let value n = genStated n ValueKind.Value
+    let a,b,reader = value "original",value "replacement",value "callCurrent"
+    let fn name expr : C.FunDef =
+        { Name = name; Params = []; Rest = None; Conv = FunConv.plain; Body = C.THalt expr }
+    let defs = [fn a (C.ELit 1L); fn b (C.ELit 2L); fn reader (C.ECall(C.EFuncAddr a,[]))]
+    let body = C.TSeq([C.SSet(a,C.EFuncAddr b)], C.THalt(C.EFuncAddr reader))
+    let result = ClosureConvert.convert { C.Main = C.TLetRec(defs,body) }
+    match result.Main with
+    | C.TSeq([C.SLet(cell,C.EAllocBox C.EUndefined)],
+        C.TLetRec(fs,C.TSeq(stmts,C.TSeq([C.SStoreBox(C.EVar dst,C.EVar replacement)],_)))) ->
+        let binding name =
+            stmts |> List.pick (function C.SLet(v,C.EMakeClosure(n,xs)) when n = name -> Some(v,xs) | _ -> None)
+        expect "reassignment bypassed the cell captured by the sibling"
+            (cell = dst && fst (binding b) = replacement && captureVariables (snd (binding reader)) = Set.singleton cell)
+        let rec callsCurrent = function
+            | C.TSeq(_,tail) -> callsCurrent tail
+            | C.THalt(C.EInternalClosureCall(C.ELoadBox(C.EEnvGet 0),[],_)) -> true
+            | _ -> false
+        expect "sibling still called the original code after reassignment"
+            (callsCurrent (fs |> List.find (fun f -> f.Name = reader)).Body)
+    | _ -> failwith "missing shared mutable function binding"
+
 // Feed CoreToCFG directly: ClosureConvert normally supplies the missing env.
 // A real capture and a direct caller select lambda lifting. The unexpected
 // reads lie on opposite sides of a deep left spine, in non-numeric slot order.
@@ -551,6 +649,8 @@ let cases : (string * (int -> unit)) list =
       "core-closed-singleton", closedUnit; "core-sibling-environments", siblingClosures
       "core-compact-sibling-layouts", compactSiblingLayouts; "cfg-late-sibling-capture", lateSiblingCapture
       "core-transitive-late-box", transitiveLateBox
+      "core-compound-box-scopes", compoundBoxScopes; "core-recursive-capture-components", recursiveCaptureComponents
+      "core-reassigned-sibling", reassignedSibling
       "cps-call-returns", callReturns; "linear-escaping-slots", escapingSlots
       "low-inline-effect-order", smallInliner; "asm-forwarder-path-cycle", forwarders
       "asm-deep-scopes", asmScopes; "native-ordered-root-maps", orderedRootMaps

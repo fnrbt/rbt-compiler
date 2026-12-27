@@ -40,6 +40,31 @@ let main (x:int) =
             File.WriteAllText(jitPath, jitSource)
             let jit = AotFrontDoor.runNative (AotFrontDoor.defaultOptions [ jitPath ] "main") [ 4L ]
             check "JIT: measured arithmetic, char wrap and captured arguments in a closure array" (jit = 45L) (string jit)
+            // Force several initializer calls. Each step reads the previous step's
+            // state, and allocations move the first slot and its captured reader.
+            let initPath = Path.Combine(dir, "init.fs")
+            File.WriteAllLines(initPath, [|
+                yield "module Init"
+                yield "let state = [| 0 |]"
+                yield "let reader (a: int[]) () = a.[0]"
+                yield "let saved = reader state"
+                yield "let step i ="
+                yield "    let scratch : byte[] = Array.zeroCreate 8192"
+                yield "    scratch.[8191] <- 1uy"
+                yield "    state.[0] <- if saved () = i then i + int scratch.[8191] else -1"
+                for i in 0 .. 191 do
+                    yield sprintf "do step %d" i
+                    if i = 95 then yield "let halfway = saved ()"
+                yield "let main (x: int) = halfway * 1000 + saved () + x"
+            |])
+            let initOpts = { AotFrontDoor.defaultOptions [ initPath ] "main" with EntryArgs = [ 7L ] }
+            let initLow = AotFrontDoor.lowerSources initOpts
+            let chunks = initLow.Program.Functions |> List.filter (fun f -> f.Name.StartsWith("__rbt_module_init_", StringComparison.Ordinal))
+            check "AOT: large module initialization is split into direct calls"
+                (chunks.Length > 1 && chunks |> List.forall (fun f -> not f.EnvParam)) (sprintf "%d helpers" chunks.Length)
+            let initResult = AotFrontDoor.runNative initOpts []
+            check "JIT: initializers run once in order with roots live across collections"
+                (initResult = 96199L) (string initResult)
             let structPath = Path.Combine(dir, "structArrays.fs")
             let structSource = """module StructArrays
 [<Struct>]

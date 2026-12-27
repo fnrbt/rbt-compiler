@@ -1282,26 +1282,26 @@ let loadAtom (ctx: AllocCtx) (atom: Atom) : S =
             | Stack offset ->
                 spillLoad Reg.R0 offset
 
-let inline private loadAtomToWith nil instr spill (ctx: AllocCtx) (atom: Atom) dest =
+let inline private loadAtomToWith nil instr move spill (ctx: AllocCtx) (atom: Atom) dest =
     match atom with
     | Lit n -> instr (movImmBest dest n)
     | Vreg vr ->
         match ctx.VRegLoc.TryGetValue(vr) with
         | true, InReg reg ->
             if reg = dest then nil
-            else instr (Mc.mov dest reg)
+            else move dest reg
         | true, Stack offset -> spill dest offset
         | false, _ ->
             // VReg not yet allocated — allocate on the stack as fallback
             eprintfn "WARNING: VReg %O not allocated in loadAtomTo, allocating fallback" vr
             let loc = allocate ctx vr
             match loc with
-            | InReg reg -> instr (Mc.mov dest reg)
+            | InReg reg -> move dest reg
             | Stack offset -> spill dest offset
 
 /// Load atom into a specific register.
 let loadAtomTo ctx atom dest : S =
-    loadAtomToWith Nil Instr spillLoad ctx atom dest
+    loadAtomToWith Nil Instr (fun dst src -> Instr(Mc.mov dst src)) spillLoad ctx atom dest
 
 let private loadCallTargetTo (ctx: AllocCtx) (atom: Atom) (dest: Reg) : S =
     match atom with
@@ -6228,7 +6228,7 @@ let private aluIntoHomeEnabled () =
 /// rhs that is not in a register (always for a shift/rotate count, which x64
 /// wants in CL), R0 for the lhs only when dst holds the rhs. None for any
 /// other primop.
-let private tryAluInto (ctx: AllocCtx) (dst: Reg) (primop: Primop) (args: Atom list) : S option =
+let private tryAluPlan (ctx: AllocCtx) (dst: Reg) (primop: Primop) (args: Atom list) =
     let spec =
         if dst <> Reg.R0 && not (aluIntoHomeEnabled ()) then None else
         match primop with
@@ -6276,17 +6276,17 @@ let private tryAluInto (ctx: AllocCtx) (dst: Reg) (primop: Primop) (args: Atom l
             else a, b
         let rhs, rhsLoad =
             match immOf b with
-            | Some i -> Imm i, Nil
+            | Some i -> Imm i, ValueNone
             | None ->
                 match rhsReg b with
-                | Some r -> Rg r, Nil
-                | None -> Rg Reg.R1, loadAtomTo ctx b Reg.R1
+                | Some r -> Rg r, ValueNone
+                | None -> Rg Reg.R1, ValueSome b
         let lhs, lhsLoad =
             match inReg a with
-            | Some r when not (r = Reg.R1 && rhsLoad <> Nil) -> r, Nil
+            | Some r when not (r = Reg.R1 && rhsLoad.IsSome) -> r, ValueNone
             | _ ->
                 let into = if rhs = Rg dst then Reg.R0 else dst
-                into, loadAtomTo ctx a into
+                into, ValueSome a
         // Label parameters, kind-changing copies and unoptimized IR can
         // still carry identities. A W32 write must clear the high half,
         // even when allocation gave the input and result the same register.
@@ -6294,10 +6294,20 @@ let private tryAluInto (ctx: AllocCtx) (dst: Reg) (primop: Primop) (args: Atom l
         | Mul, Imm 1L
         | And, Imm -1L
         | (Add | Sub | Or | Xor | Shl | Sar | Shr | Rol | Ror), Imm 0L ->
-            if mw = Machine.W64 && dst = lhs then Some lhsLoad
-            else Some(seqList [lhsLoad; Instr(Masm.mov mw dst lhs)])
-        | _ -> Some(seqList [ lhsLoad; rhsLoad; Instr(Masm.alu op mw dst lhs rhs) ])
-    | _ -> None
+            let finish = if mw = Machine.W64 && dst = lhs then ValueNone else ValueSome(Masm.mov mw dst lhs)
+            ValueSome(struct (lhs, lhsLoad, ValueNone, finish))
+        | _ -> ValueSome(struct (lhs, lhsLoad, rhsLoad, ValueSome(Masm.alu op mw dst lhs rhs)))
+    | _ -> ValueNone
+
+let private tryAluInto ctx dst primop args =
+    match tryAluPlan ctx dst primop args with
+    | ValueNone -> None
+    | ValueSome(struct (lhs, lhsLoad, rhsLoad, finish)) ->
+        Some(seqList [
+            match lhsLoad with ValueSome a -> yield loadAtomTo ctx a lhs | _ -> ()
+            match rhsLoad with ValueSome b -> yield loadAtomTo ctx b Reg.R1 | _ -> ()
+            match finish with ValueSome bytes -> yield Instr bytes | _ -> ()
+        ])
 
 /// Shared relational operator emitter (`<`, `<=`, `>`, `>=`) with Smi literal
 /// specialization, string lexicographic compare, float fast paths, and slow-path
@@ -11012,9 +11022,9 @@ type JitCfg = {
     Leaves: LeafBlocks
     Labels: System.Collections.Generic.Dictionary<string, int>  // name → block index
     RootLabels: System.Collections.Generic.HashSet<string>
-    mutable LastSpillBlock: int
-    mutable LastSpillOffset: int
-    mutable LastSpillReg: Reg
+    mutable SpillBlock: int
+    mutable SpillMask: uint32
+    SpillOffsets: int array
     mutable GcTrampolineHelper: int option
     mutable IndirectCallHelper: int option
     mutable HeapExhaustedHelper: int option
@@ -11033,7 +11043,7 @@ let private jitScopedLabelKey (name: string) =
 
 let private jitEmit (cfg: JitCfg) (block: int) (instr: CInstr) =
     let b = cfg.Blocks.[block]
-    cfg.LastSpillBlock <- -1
+    cfg.SpillMask <- 0u
     match instr with
     | CCallLabel target
     | CLeaLabel(_, target) ->
@@ -11041,36 +11051,67 @@ let private jitEmit (cfg: JitCfg) (block: int) (instr: CInstr) =
     | _ -> ()
     b.Insns.Add(instr)
 
-// A spill load or store establishes slot == register. Preserve the fact
-// through redundant accesses and forwarded moves only. jitEmit and jitTerm
-// kill it on everything else, including calls, GC marks and control flow.
-let private noteSpill (cfg: JitCfg) block offset reg =
-    cfg.LastSpillBlock <- block
-    cfg.LastSpillOffset <- offset
-    cfg.LastSpillReg <- reg
+// One known FP-relative home per physical register; multiple registers may
+// hold the same word. Only instructions with explicit effects bypass jitEmit:
+// unknown bytes (including aliasing stores), calls and GC marks flush all.
+let inline private spillBit (reg: Reg) = 1u <<< int reg
+
+let inline private enterSpillBlock (cfg: JitCfg) block =
+    if cfg.SpillBlock <> block then
+        cfg.SpillBlock <- block
+        cfg.SpillMask <- 0u
+
+let private jitWriteReg (cfg: JitCfg) block dst bytes =
+    enterSpillBlock cfg block
+    cfg.SpillMask <- cfg.SpillMask &&& ~~~(spillBit dst)
+    cfg.Blocks.[block].Insns.Add(CRaw bytes)
+
+let private jitMoveReg (cfg: JitCfg) block dst src =
+    enterSpillBlock cfg block
+    if dst <> src then
+        jitWriteReg cfg block dst (Mc.mov dst src)
+        if cfg.SpillMask &&& spillBit src <> 0u then
+            cfg.SpillOffsets.[int dst] <- cfg.SpillOffsets.[int src]
+            cfg.SpillMask <- cfg.SpillMask ||| spillBit dst
 
 let private jitEmitSpillStore (cfg: JitCfg) block offset reg =
-    if cfg.LastSpillBlock <> block || cfg.LastSpillOffset <> offset || cfg.LastSpillReg <> reg then
-        jitEmit cfg block (CRaw (spillStoreBytes offset reg))
-        noteSpill cfg block offset reg
+    enterSpillBlock cfg block
+    if cfg.SpillMask &&& spillBit reg = 0u || cfg.SpillOffsets.[int reg] <> offset then
+        cfg.Blocks.[block].Insns.Add(CRaw (spillStoreBytes offset reg))
+        // Spill homes are aligned machine words. A shared/colored home may
+        // still be cached in several registers after earlier loads or moves.
+        let mutable bits = cfg.SpillMask
+        while bits <> 0u do
+            let i = System.Numerics.BitOperations.TrailingZeroCount bits
+            if cfg.SpillOffsets.[i] = offset then
+                cfg.SpillMask <- cfg.SpillMask &&& ~~~(1u <<< i)
+            bits <- bits &&& (bits - 1u)
+        cfg.SpillOffsets.[int reg] <- offset
+        cfg.SpillMask <- cfg.SpillMask ||| spillBit reg
 
 let private jitEmitSpillLoad (cfg: JitCfg) block reg offset =
-    if cfg.LastSpillBlock = block && cfg.LastSpillOffset = offset then
-        if reg <> cfg.LastSpillReg then jitEmit cfg block (CRaw (Mc.mov reg cfg.LastSpillReg))
-    else
-        jitEmit cfg block (CRaw (spillLoadBytes reg offset))
-    noteSpill cfg block offset reg
+    enterSpillBlock cfg block
+    if cfg.SpillMask &&& spillBit reg = 0u || cfg.SpillOffsets.[int reg] <> offset then
+        let mutable bits = cfg.SpillMask
+        let mutable source = -1
+        while bits <> 0u && source < 0 do
+            let i = System.Numerics.BitOperations.TrailingZeroCount bits
+            if cfg.SpillOffsets.[i] = offset then source <- i
+            bits <- bits &&& (bits - 1u)
+        let bytes = if source < 0 then spillLoadBytes reg offset else Mc.mov reg (enum<Reg> source)
+        cfg.Blocks.[block].Insns.Add(CRaw bytes)
+        cfg.SpillOffsets.[int reg] <- offset
+        cfg.SpillMask <- cfg.SpillMask ||| spillBit reg
 
 let private jitLoadAtomTo ctx cfg block atom dest =
-    loadAtomToWith () (fun bytes -> jitEmit cfg block (CRaw bytes)) (jitEmitSpillLoad cfg block) ctx atom dest
+    loadAtomToWith () (jitWriteReg cfg block dest) (jitMoveReg cfg block) (jitEmitSpillLoad cfg block) ctx atom dest
 
 let private jitStoreResult cfg block = function
     | Stack offset -> jitEmitSpillStore cfg block offset Reg.R0
-    | InReg reg when reg <> Reg.R0 -> jitEmit cfg block (CRaw (Mc.mov reg Reg.R0))
-    | InReg _ -> ()
+    | InReg reg -> jitMoveReg cfg block reg Reg.R0
 
 let private jitTerm (cfg: JitCfg) (block: int) (term: CTerm) =
-    cfg.LastSpillBlock <- -1
+    cfg.SpillMask <- 0u
     let b = cfg.Blocks.[block]
     if b.Term.IsNone then b.Term <- Some term
     // If already terminated, silently skip (dead code after Goto/Ret)
@@ -11633,9 +11674,15 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             let loc = if forward then InReg Reg.R0 else allocatePrimResult ctx vr primop args body
             setKnownFactsFromPrim ctx vr primop args
             // A plain ALU result goes straight to its home register.
-            match (match loc with InReg home when not forward -> tryAluInto ctx home primop args | _ -> None) with
-            | Some code -> block <- jitFlattenS cfg block code
-            | None ->
+            let dst = match loc with InReg home -> home | Stack _ -> Reg.R0
+            match tryAluPlan ctx dst primop args with
+            | ValueSome(struct (lhs, lhsLoad, rhsLoad, finish)) ->
+                match lhsLoad with ValueSome a -> jitLoadAtomTo ctx cfg block a lhs | _ -> ()
+                match rhsLoad with ValueSome b -> jitLoadAtomTo ctx cfg block b Reg.R1 | _ -> ()
+                match finish with ValueSome bytes -> jitWriteReg cfg block dst bytes | _ -> ()
+                if forward then bindForwardedRax ctx vr
+                elif dst = Reg.R0 then jitStoreResult cfg block loc
+            | ValueNone ->
                 let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
                 if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
@@ -11649,7 +11696,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             // would "evacuate" it (see classifyPrimResult comment).
             jitLoadAtomTo ctx cfg block ptr Reg.R0
             let widthInstr = match width with | W8 -> Mc.ld8 Reg.R0 Reg.R0 0 | W16 -> Mc.ld16 Reg.R0 Reg.R0 0 | W32 -> Mc.ld32 Reg.R0 Reg.R0 0 | W64 -> Mc.ld64 Reg.R0 Reg.R0 0
-            jitEmit cfg block (CRaw widthInstr)
+            jitWriteReg cfg block Reg.R0 widthInstr
             if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
             advance body [ptr]
         | LetPtrAdd(vr, ptr, offset, body) ->
@@ -11659,13 +11706,13 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             match offset with
             | Lit off when tryImm32 off |> Option.isSome ->
                 let imm = int32 off
-                if imm <> 0 then jitEmit cfg block (CRaw (Mc.addImm Reg.R0 (int imm)))
+                if imm <> 0 then jitWriteReg cfg block Reg.R0 (Mc.addImm Reg.R0 (int imm))
             | _ ->
                 match tryAtomInOtherReg ctx offset with
-                | Some reg -> jitEmit cfg block (CRaw (Mc.add Reg.R0 reg))
+                | Some reg -> jitWriteReg cfg block Reg.R0 (Mc.add Reg.R0 reg)
                 | None ->
                     jitLoadAtomTo ctx cfg block offset Reg.R1
-                    jitEmit cfg block (CRaw (Mc.add Reg.R0 Reg.R1))
+                    jitWriteReg cfg block Reg.R0 (Mc.add Reg.R0 Reg.R1)
             if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
             advance body [ptr; offset]
         | LetHeapLoad(vr, width, ptr, offset, body) ->
@@ -11804,7 +11851,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             let loc = if forward then InReg Reg.R0 else allocate ctx v2
             setKnownFactsFromPrim ctx v2 (LowOp(IShr W64)) [Vreg v1; Lit 32L]
             jitLoadAtomTo ctx cfg block src Reg.R0
-            jitEmit cfg block (CRaw (Mc.sext32 Reg.R0 Reg.R0))
+            jitWriteReg cfg block Reg.R0 (Mc.sext32 Reg.R0 Reg.R0)
             if forward then bindForwardedRax ctx v2 else jitStoreResult cfg block loc
             advance body [src]
         | LetPrim _ ->
@@ -12509,9 +12556,9 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
           Leaves = LeafBlocks()
           Labels = System.Collections.Generic.Dictionary<string, int>()
           RootLabels = System.Collections.Generic.HashSet<string>()
-          LastSpillBlock = -1
-          LastSpillOffset = 0
-          LastSpillReg = Reg.R0
+          SpillBlock = -1
+          SpillMask = 0u
+          SpillOffsets = Array.zeroCreate (1 + int Reg.R15)
           GcTrampolineHelper = None
           IndirectCallHelper = None
           HeapExhaustedHelper = None

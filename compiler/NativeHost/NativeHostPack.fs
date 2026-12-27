@@ -104,6 +104,25 @@ let private objAddr (a: InlineEmitArgs) =
             Instr(Mc.add inlineResult heapBase) ]
     | _ -> failwith "obj_addr takes one argument"
 
+/// Copy from a packed F# byte/32-bit scalar array. Never expose a heap
+/// address to the caller or carry one across a poll. The typed wrapper
+/// validates the slice and bounds the byte count before entering here.
+let private copyPacked (a: InlineEmitArgs) =
+    match a.Args with
+    | [ source; offset; destination; count ] ->
+        seqList [
+            loadAtomTo a.Ctx source inlineScratch2
+            Instr(Masm.mov W32 inlineScratch2 inlineScratch2)
+            Instr(Mc.add inlineScratch2 heapBase)
+            loadAtomTo a.Ctx offset inlineResult
+            Instr(Mc.add inlineScratch2 inlineResult)
+            Instr(Mc.addImm inlineScratch2 (int Js.QuoteLang.TypedPtr.Offsets.BlockData))
+            loadAtomTo a.Ctx destination inlineResult
+            loadAtomTo a.Ctx count inlineScratch1
+            Instr(Masm.copyBytes inlineResult inlineScratch2 inlineScratch1)
+            zeroResult ]
+    | _ -> failwith "copy_packed takes source, byte offset, destination and byte count"
+
 /// call_rawN code a0 .. a(N-1): a native-ABI call of machine code at `code` with up to three
 /// integer arguments; the result is the native return register.
 let private callRaw (a: InlineEmitArgs) =
@@ -280,6 +299,7 @@ let private builtins : InlineBuiltin list =
       inl "reload_alloc_ptr" (fun _ -> seqList [ Context.reloadAllocPtr (); zeroResult ])
       inl "gc_slot_bytes" (fun _ -> Instr(Masm.movImm W64 inlineResult 4L))
       inl "obj_addr" objAddr
+      inl "copy_packed" copyPacked
       inl "call_raw0" callRaw
       inl "call_raw1" callRaw
       inl "call_raw2" callRaw
@@ -303,7 +323,7 @@ let private coreLowering (builtin: SemanticDomains.SemanticBuiltinRef) (args: Co
 let private facts name =
     let rootArgs =
         match name with
-        | "obj_addr" | "cleaner_add" | "rt_copy_graph" -> RootArgsAt [ 0 ]
+        | "obj_addr" | "copy_packed" | "cleaner_add" | "rt_copy_graph" -> RootArgsAt [ 0 ]
         | "root_set" -> RootArgsAt [ 1 ]
         | _ -> RootArgsAt []
     let result = if name = "root_get" then ResultIsRoot else ResultIsNonRoot

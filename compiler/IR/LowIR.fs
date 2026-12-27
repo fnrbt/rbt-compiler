@@ -869,9 +869,28 @@ let insertPreemptPolls (skipFunc: string -> bool) (program: Program) : Program =
                 | _ -> iterExprSteps (scan seen) e
         scan Set.empty body
         found
+    // Only a tiny forwarding thunk can use its callee's first instruction
+    // as its own entry check. Bound the argument shuffle, and never rely
+    // on another thunk: even recursion can defer by at most one call.
+    let forwardingTarget (f: FunDef) =
+        match f.Body with
+        | Call(v, target, args, Return(Vreg result))
+            when v = result && args.Length <= 6 && f.Params.Length <= 6 -> ValueSome target
+        | _ -> ValueNone
+    let entries = System.Collections.Generic.Dictionary<string, struct (bool * bool)>()
+    for f in program.Functions do
+        if not (skipFunc f.Name) then
+            let need = hasCallOrBackEdge f.Body
+            match entries.TryGetValue f.Name with
+            | true, struct (previous, _) ->
+                // Ambiguous definitions cannot discharge another function's check.
+                entries.[f.Name] <- struct (previous || need, false)
+            | _ ->
+                entries.[f.Name] <- struct (need, need && (forwardingTarget f).IsNone)
     let instrument (f: FunDef) : FunDef =
-        if skipFunc f.Name then f
-        else
+        match entries.TryGetValue f.Name with
+        | false, _ -> f
+        | true, struct (needEntry, _) ->
             let mutable next = 1 + List.fold (fun m (p: VReg) -> max m p.Id) (exprMaxVReg f.Body) f.Params
             let freshDummy () =
                 let v = VReg.stated next ValueKind.Int
@@ -884,8 +903,15 @@ let insertPreemptPolls (skipFunc: string -> bool) (program: Program) : Program =
                 | Goto target when seen.Contains target -> wrapPoll e
                 | GotoArgs(target, _) when seen.Contains target -> wrapPoll e
                 | LetAtom(v, a, b) -> LetAtom(v, a, rw seen b)
-                | LetPrim(v, LowBuiltin "__rbt_preempt_poll", args, b) ->
-                    LetPrim(v, LowBuiltin "__rbt_preempt_poll", args, rw seen b)
+                | LetPrim(v, LowBuiltin "__rbt_preempt_poll", [], b) ->
+                    // An explicit check already covers the immediately
+                    // following back-edge. Keep any live poll results (zero).
+                    let rec checkedTail = function
+                        | LetPrim(w, LowBuiltin "__rbt_preempt_poll", [], rest) ->
+                            LetAtom(w, Lit 0L, checkedTail rest)
+                        | (Goto _ | GotoArgs _) as jump -> jump
+                        | rest -> rw seen rest
+                    LetPrim(v, LowBuiltin "__rbt_preempt_poll", [], checkedTail b)
                 | LetPrim(v, p, args, b) -> LetPrim(v, p, args, rw seen b)
                 | LetLoad(v, w, ptr, b) -> LetLoad(v, w, ptr, rw seen b)
                 | Store(w, ptr, vl, b) -> Store(w, ptr, vl, rw seen b)
@@ -921,9 +947,19 @@ let insertPreemptPolls (skipFunc: string -> bool) (program: Program) : Program =
                             (name, pars, rw s b))
                     MultiLabel outBlocks
                 | Return _ | Throw _ | ThrowWithUnwind _ | Goto _ | GotoArgs _ -> e
-            let needEntry = hasCallOrBackEdge f.Body
             let body = rw Set.empty f.Body
-            { f with Body = if needEntry then wrapPoll body else body }
+            let entry =
+                match body with
+                | LetPrim(_, LowBuiltin "__rbt_preempt_poll", [], _) -> body
+                | _ when not needEntry -> body
+                | _ ->
+                    match forwardingTarget f with
+                    | ValueSome target ->
+                        match entries.TryGetValue target with
+                        | true, struct (_, true) -> body
+                        | _ -> wrapPoll body
+                    | ValueNone -> wrapPoll body
+            { f with Body = entry }
     { program with Functions = program.Functions |> List.map instrument }
 
 // ============================================================================
