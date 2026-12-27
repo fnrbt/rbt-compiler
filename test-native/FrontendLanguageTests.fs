@@ -224,6 +224,16 @@ let private cases : (string * string list * string list * int64 * int64) list =
         "    let b = fs.[x] a 2 3"
         "    trace * 100 + b" ],
       1L, 123415L
+      "parenthesized partial application enters the first closure before later arguments",
+      [],
+      [ "let main (x: int) ="
+        "    let mutable trace = 0"
+        "    let mark n = trace <- trace * 10 + n; n"
+        "    let fs = [| (fun a -> mark 4 |> ignore; fun b c -> a + b + c); (fun a b c -> a * b + c) |]"
+        "    let a = (fs.[mark 0] (mark 1)) (mark 2) (mark 3)"
+        "    let b = fs.[x] a 2 3"
+        "    trace * 100 + b" ],
+      1L, 142315L
       "partial dispatch preserves wide integers and floats across distinct physical arities",
       [],
       [ "let partial (fs: (int -> int64 -> float -> int -> float)[]) i = fs.[i] 2 0x100000003L 1.5"

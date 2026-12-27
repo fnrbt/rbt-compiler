@@ -553,6 +553,7 @@ type private Env =
       /// groups). A curried chain becomes ONE n-ary HL function, so applying it to fewer arguments
       /// than this is not a call - see `tryPartialApplicationOfMaterialisedFunction`.
       Arities: Dictionary<FSharpMemberOrFunctionOrValue, int>
+      AdjacentArguments: (FSharp.Compiler.Text.range -> FSharp.Compiler.Text.range -> bool) option
       /// Shared by all edges of this decision tree, not by other instantiations.
       mutable Targets: DecisionTarget array
       TargetWork: Stack<HL.Expr>
@@ -5317,6 +5318,17 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
             return List.foldBack (fun ((_, id), value) acc -> HL.Let([ id ], value, acc)) snapshots closure
 
     | Application(f, _, args) ->
+        // A function-valued Call (notably an indexer) can be followed by a
+        // synthetic unary Application per argument. Rejoin only applications
+        // whose arguments are adjacent in the same source application. An
+        // explicit partial application must enter its callee before later args.
+        let rec group fn supplied =
+            match stripDebugPoints fn, supplied, env.AdjacentArguments with
+            | Application(inner, [], (_ :: _ as prefix)), (next: FSharpExpr) :: _, Some adjacent
+                when adjacent (List.last prefix).Range next.Range ->
+                group inner (prefix @ supplied)
+            | _ -> fn, supplied
+        let f, args = group f args
         // FCS models an instance PROPERTY access as a Call to the getter wrapped in an
         // Application to a unit literal: `value.IsNone` is
         //     Application(Call(get_IsNone, [value]), [unit])
@@ -10889,6 +10901,7 @@ let private newEntryEnv () : Env =
       LambdaUsedAsValue = HashSet<_>(symbolIdentity)
       SpanItemRefs = Dictionary<_, _>(symbolIdentity)
       Arities = Dictionary<_, _>(symbolIdentity)
+      AdjacentArguments = None
       Targets = [||]
       TargetWork = Stack<HL.Expr>()
       CurrentFunction = None
@@ -10963,10 +10976,10 @@ let private interfaceDispatch (slot: InterfaceCall) =
     slot.Name, HL.Params.plain slot.Args, None, body
 
 let private buildEntryMainCore (persistentModule: bool) (entryName: string) (args: HL.Expr list) : HL.Expr =
-    let results = TypedFrontend.parseAndCheckFSharpMany (getSourcePaths ())
+    let results, adjacent = TypedFrontend.parseAndCheckWithApplications (getSourcePaths ())
     setSharedRecordTypes results
     // Entry-local shape metadata and generated functions are owned by buildEntryMain.
-    let env = newEntryEnv ()
+    let env = { newEntryEnv () with AdjacentArguments = Some adjacent }
     noAllocNames.Clear()
     noPreemptNames.Clear()
     sharedContinuations.Clear()

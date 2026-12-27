@@ -105,7 +105,7 @@ let private projectOptionsFor (checker: FSharpChecker) (paths: string list) =
 /// A checked project is an FCS object graph (implementation bodies, symbols and checker
 /// state), not a reusable piece of representation metadata. Keep it only inside callers
 /// deliberately lowering several entries of the same corpus in one operation.
-let mutable private checkedProjects: Dictionary<string, FSharpCheckProjectResults> option = None
+let mutable private checkedProjects: Dictionary<string, FSharpCheckProjectResults * (range -> range -> bool)> option = None
 
 let withCachedProjects (f: unit -> 'T) : 'T =
     match checkedProjects with
@@ -115,7 +115,36 @@ let withCachedProjects (f: unit -> 'T) : 'T =
         try f ()
         finally checkedProjects <- None
 
-let rec parseAndCheckFSharpMany (paths: string list) =
+// For `array.[i] a b`, FCS exposes the same nested unary Applications as
+// `(array.[i] a) b`. Only the original syntax still knows whether a and b
+// must both be evaluated before entering the closure. Index adjacent arguments
+// on demand from the project's cached parse, never from text or column gaps.
+let private adjacentArguments (checker: FSharpChecker) (opts: FSharpProjectOptions) =
+    let files = Dictionary<string, HashSet<struct (range * range)>>()
+    let rec argumentRange = function
+        | SynExpr.Paren(inner, _, _, _) -> argumentRange inner
+        | expr -> expr.Range
+    let index path =
+        let pairs = HashSet<struct (range * range)>()
+        // Generated expressions and #line directives can name non-project
+        // files. Without matching syntax, retain the typed boundaries.
+        if Array.contains path opts.SourceFiles then
+            let parsed = checker.GetBackgroundParseResultsForFileInProject(path, opts) |> Async.RunSynchronously
+            parsed.ParseTree |> ParsedInput.fold (fun () _ node ->
+                match node with
+                | SyntaxNode.SynExpr(SynExpr.App(_, false, SynExpr.App(_, false, _, left, _), right, _)) ->
+                    pairs.Add(struct (argumentRange left, argumentRange right)) |> ignore
+                | _ -> ()) ()
+        files.Add(path, pairs)
+        pairs
+    fun (left: range) (right: range) ->
+        let pairs =
+            match files.TryGetValue left.FileName with
+            | true, cached -> cached
+            | _ -> index left.FileName
+        pairs.Contains(struct (left, right))
+
+let rec internal parseAndCheckWithApplications (paths: string list) =
     match checkedProjects with
     | None -> parseAndCheckFSharpManyUncached paths
     | Some cache ->
@@ -145,7 +174,9 @@ and private parseAndCheckFSharpManyUncached (paths: string list) =
                 for d in errors |> Array.skip shown do
                     eprintfn "  %s(%d,%d): FS%04d: %s" d.FileName d.StartLine d.StartColumn d.ErrorNumber d.Message
         failwithf "typed-frontend: type check failed with %d error(s)" errors.Length
-    results
+    results, adjacentArguments checker opts
+
+let parseAndCheckFSharpMany paths = parseAndCheckWithApplications paths |> fst
 
 // ---------------------------------------------------------------------------
 // Typed tree traversal
