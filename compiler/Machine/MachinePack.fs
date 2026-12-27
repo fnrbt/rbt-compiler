@@ -12,8 +12,12 @@ open Js.IR.BuiltinMetadata
 /// Every builtin is a machine operation with raw (never traced) arguments and a raw integer
 /// result. None is CSE-able or removable: a read may be a device register access.
 let facts : (string * PackBuiltinFacts) list =
-    [ for name in Intrinsics.names ->
-        name, { packBuiltinFactsOf SemanticDomains.MachineSemantics with Result = ResultIsNonRoot } ]
+    [ for entry in Intrinsics.entries ->
+        entry.Name,
+        { packBuiltinFactsOf SemanticDomains.MachineSemantics with
+            Result = ResultIsNonRoot
+            DummyResult = entry.Effect.IsSome
+            RawMemory = entry.RawMemory } ]
 
 let pack : Backend.LanguagePack =
     { Backend.generic with

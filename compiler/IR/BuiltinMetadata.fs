@@ -52,6 +52,12 @@ type BuiltinRootArgs =
     | RootArgsAt of int list
     | AllRootArgs
 
+/// An effectful, non-safepointing native memory operation. Raw writes have
+/// no managed write barrier and return zero. Reads are unsigned, even for MMIO.
+type RawMemoryAccess =
+    | RawRead of Width
+    | RawWrite of Width
+
 /// Facts about a builtin supplied by a language pack (Js.IR.Backend.install).
 /// The tables in this file name the generic runtime's builtins; a pack describes
 /// its own here instead of adding names to them. Empty unless a pack is installed.
@@ -67,6 +73,7 @@ type PackBuiltinFacts = {
     LowIrCse: bool
     /// The result is a dummy (a write): hasOnlyDummyResult.
     DummyResult: bool
+    RawMemory: RawMemoryAccess option
     /// A store simple enough for the LowIR direct-call inliner: isSimpleDirectInlineEffectBuiltinName.
     DirectInlineEffect: bool
     /// tryIntegerResultRange.
@@ -81,6 +88,7 @@ let packBuiltinFactsOf (domain: SemanticDomain) : PackBuiltinFacts =
       LinearCse = false
       LowIrCse = false
       DummyResult = false
+      RawMemory = None
       DirectInlineEffect = false
       IntegerRange = None }
 
@@ -99,6 +107,11 @@ let private tryPackBuiltinFacts (name: string) =
     match packBuiltinFacts.TryGetValue name with
     | true, fact -> Some fact
     | false, _ -> None
+
+let tryRawMemoryAccess name =
+    match packBuiltinFacts.TryGetValue name with
+    | true, facts -> facts.RawMemory
+    | _ -> None
 
 /// How a heap constructor holds its operands. Each form describes a layout the collector knows.
 type HeapRecordKind =

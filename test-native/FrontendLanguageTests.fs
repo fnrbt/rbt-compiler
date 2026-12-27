@@ -39,6 +39,25 @@ let private cases : (string * string list * string list * int64 * int64) list =
         "#endif"
         "let main (x: int) : int = width" ],
       0L, 4L
+      "large shared match target receives each edge's binding and preserves guards and mutable captures",
+      [],
+      [ yield "let make seed ="
+        yield "    let mutable checks = 0"
+        yield "    let mutable total = seed"
+        yield "    let dispatch (a:int) (b:int) ="
+        yield "        match a,b with"
+        yield "        | (x,0) | (0,x) when (checks <- checks + 1; x > 0) ->"
+        yield "            let mutable s = 0"
+        for _ in 1..100 do yield "            s <- s + x"
+        yield "            total <- total + s"
+        yield "            total + checks"
+        for i in 1..8 do yield sprintf "        | %d, _ -> -%d" i i
+        yield "        | _ -> checks"
+        yield "    dispatch"
+        yield "let main (seed:int) ="
+        yield "    let f = make seed"
+        yield "    f 2 0 + f 0 3 + f 0 (-1) + f 9 9" ],
+      5L, 719L
       "interface dispatch through mixed generic objects preserves identity, fields and globals",
       [],
       [ "type ICounter ="
@@ -195,6 +214,64 @@ let private cases : (string * string list * string list * int64 * int64) list =
         "    let second = invoke fs 1"
         "    first * 100 + second * 10 + calls" ],
       4L, 2321L
+      "unknown applications snapshot arguments before invoking a staged closure",
+      [],
+      [ "let main (x: int) ="
+        "    let mutable trace = 0"
+        "    let mark n = trace <- trace * 10 + n; n"
+        "    let fs = [| (fun a -> mark 4 |> ignore; fun b c -> a + b + c); (fun a b c -> a * b + c) |]"
+        "    let a = fs.[mark 0] (mark 1) (mark 2) (mark 3)"
+        "    let b = fs.[x] a 2 3"
+        "    trace * 100 + b" ],
+      1L, 123415L
+      "parenthesized partial application enters the first closure before later arguments",
+      [],
+      [ "let main (x: int) ="
+        "    let mutable trace = 0"
+        "    let mark n = trace <- trace * 10 + n; n"
+        "    let fs = [| (fun a -> mark 4 |> ignore; fun b c -> a + b + c); (fun a b c -> a * b + c) |]"
+        "    let a = (fs.[mark 0] (mark 1)) (mark 2) (mark 3)"
+        "    let b = fs.[x] a 2 3"
+        "    trace * 100 + b" ],
+      1L, 142315L
+      "partial dispatch preserves wide integers and floats across distinct physical arities",
+      [],
+      [ "let partial (fs: (int -> int64 -> float -> int -> float)[]) i = fs.[i] 2 0x100000003L 1.5"
+        "let main (x: int) ="
+        "    let mutable calls = 0"
+        "    let fs : (int -> int64 -> float -> int -> float)[] ="
+        "        [| (fun a b c d -> float (a + int (b >>> 32) + d) + c);"
+        "           (fun a -> calls <- calls + 1; fun b c d -> float (a + int (b >>> 32) + d) - c) |]"
+        "    let f = partial fs 0"
+        "    let g = partial fs 1"
+        "    let before = calls"
+        "    int (2.0 * f x) * 100 + int (2.0 * g x) * 10 + before" ],
+      4L, 1811L
+      "guarded alternatives preserve binding order, live captures and mutable writes",
+      [],
+      [ "type Choice = A of int * int | B of int * int | C of int * int"
+        "let main (x: int) ="
+        "    let mutable total = 0"
+        "    let choose item ="
+        "        match item with"
+        "        | A (v, _) when v = 0 -> -1"
+        "        | B (_, v) when v = 0 -> -2"
+        "        | C (v, _) when v = 0 -> -3"
+        "        | A (v, _) when v < 0 -> -4"
+        "        | B (_, v) when v < 0 -> -5"
+        "        | C (v, _) when v < 0 -> -6"
+        "        | A (v, _) when v > 10 -> -7"
+        "        | A (v, unused) | B (unused, v) | C (v, unused) ->"
+        "            for i in 1 .. 10 do"
+        "                total <- total + v * x + i"
+        "                total <- total - i + (v * v + x) % 7"
+        "                total <- total + (v + x + i) % 3"
+        "            total"
+        "    let a = choose (A (1, 88))"
+        "    let b = choose (B (99, 2))"
+        "    let c = choose (C (3, 77))"
+        "    a + b + c + total" ],
+      2L, 791L
       "failwith caught by try/with",
       [],
       [ "let check (n: int) = if n > 3 then failwith \"too big\" else n"

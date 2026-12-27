@@ -153,6 +153,45 @@ let private testContextLoadedHeapBaseIsTheHeapBase () =
     require (List.contains "gc_addr_to_ref" ops2) (sprintf "heap base through a computed context address: got %A" ops2)
     pass "heap base read through the context is the heap base"
 
+let private testPollCoverage () =
+    let fn name body =
+        { Name = name; Params = [r 0]; ThisParam = false; EnvParam = false
+          DirectCallAbi = true; Body = body }
+    let forward target = Call(r 1, target, [Vreg (r 0)], Return(Vreg (r 1)))
+    let poll n tail = LetPrim(ri n, LowBuiltin "__rbt_preempt_poll", [], tail)
+    let loop = Label("again", CaseRawBool(Lit 0L, Goto "again", Return(Vreg (r 0))))
+    let functions =
+        [ fn "outer" (forward "thunk")
+          fn "thunk" (forward "worker")
+          fn "worker" loop
+          fn "leaf" (Return(Vreg (r 0)))
+          fn "toLeaf" (forward "leaf")
+          fn "excluded" loop
+          fn "toExcluded" (forward "excluded")
+          fn "external" (forward "unknown")
+          fn "left" (forward "right")
+          fn "right" (forward "left")
+          fn "explicit" (poll 1 (Label("again", poll 2 (Goto "again"))))
+          fn "duplicate" (poll 1 (poll 2 (Return(Vreg (ri 2))))) ]
+    let program = insertPreemptPolls ((=) "excluded") { Functions = functions; Main = Return(Lit 0L) }
+    let body name = (program.Functions |> List.find (fun f -> f.Name = name)).Body
+    let roots name = Js.IR.LowCodeGen.computeAllocSafepointRootsForTesting (body name)
+    for name in ["thunk"; "leaf"; "excluded"] do
+        require ((roots name).Length = 0) (name + ": unexpected entry poll")
+    for name in ["outer"; "toLeaf"; "toExcluded"; "external"; "left"; "right"] do
+        match body name with
+        | LetPrim(_, LowBuiltin "__rbt_preempt_poll", [], Call _) -> ()
+        | _ -> failwithf "%s: missing entry check" name
+    let worker = roots "worker"
+    require (worker.Length = 2 && Array.forall (Array.contains (r 0)) worker)
+        "worker entry and loop checks must both trace the argument"
+    require ((roots "explicit").Length = 2) "entry and back-edge already have explicit checks"
+    match body "duplicate" with
+    | LetPrim(_, LowBuiltin "__rbt_preempt_poll", [], LetAtom(v, Lit 0L, Return(Vreg result)))
+        when v = result -> ()
+    | _ -> failwith "coalesced check lost its live result"
+    pass "entry checks, bounded forwarding, live roots and back-edges"
+
 // ---- executed: the address really is rebuilt --------------------------------------
 
 let private testAddressSurvivesARealCollection () =
@@ -192,6 +231,7 @@ let runAll () =
           "dead address", testAddressNotLiveIsUntouched
           "unknown base", testUnknownBaseIsReported
           "context heap base", testContextLoadedHeapBaseIsTheHeapBase
+          "preemption coverage", testPollCoverage
           "real collection", testAddressSurvivesARealCollection ]
     let mutable failures = 0
     for (name, test) in tests do

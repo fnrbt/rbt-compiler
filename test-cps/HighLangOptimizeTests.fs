@@ -2110,6 +2110,26 @@ let private testClosureConvertClosedDirectUnit () =
          && not (obj.ReferenceEquals(escape, converted escape))
          && rejectsLegacy)
 
+// The env read in the escaping leaf belongs to it, not to the enclosing
+// direct functions. Rewriting a speculative copy at every level is exponential.
+let private testNestedDirectClosureFactory () =
+    let value, leaf = src "factoryValue", src "factoryLeaf"
+    let fn name args body : C.FunDef =
+        { Name = name; Params = args; Rest = None; Conv = FunConv.plain; Body = body }
+    let mutable body =
+        C.TLetRec([fn leaf [] (C.THalt(C.EVar value))], C.THalt(C.EFuncAddr leaf))
+    for i in 1 .. 8 do
+        let name = src (sprintf "factory%d" i)
+        body <- C.TLetRec([fn name [] body], C.THalt(C.ECall(C.EFuncAddr name, [])))
+    let input = { C.Module.Main = C.TSeq([C.SLet(value, C.ELit 7L)], body) }
+    let cfg = Js.IR.ClosureConvert.convert input |> Js.IR.CoreToCFG.convert
+    let closures = cfg.Functions |> List.filter (fun f -> f.Conv.HasEnv)
+    expect "nested factories lift the value directly; only the returned function owns an env"
+        (match closures with
+         | [f] -> f.Name = leaf && f.Blocks |> List.exists (fun b ->
+             b.Stmts |> List.exists (function Cfg.SLet(_, Cfg.EEnvGet 0) -> true | _ -> false))
+         | _ -> false)
+
 let private testCoreToCfgPathSensitiveCaptures () =
     let x, y = src "captureX", src "captureY"
     let target, inner = src "captureTarget", src "captureInner"
@@ -3236,6 +3256,7 @@ let runAll () =
       testCoreUniquifyCatchScope
       testClosureConvertRejectsLegacyCoreBuiltinsAtBoundary
       testClosureConvertClosedDirectUnit
+      testNestedDirectClosureFactory
       testCoreToCfgPathSensitiveCaptures
       testCoreToCfgRejectsLegacyBuiltinsAtBoundary
       testCoreToCfgRejectsSemanticBuiltinDomainMismatch

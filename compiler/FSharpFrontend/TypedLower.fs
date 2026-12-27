@@ -319,6 +319,7 @@ let mutable noAllocSysVAttributeNames : Set<string> = Set.ofList [ "NoAllocSysVA
 
 let private noAllocNames = HashSet<string>()
 let private noPreemptNames = HashSet<string>()
+let private sharedContinuations = HashSet<string>()
 let private sysVInternalNames = HashSet<string>()
 let private noAllocSysVSpecs = ResizeArray<Js.Asm.AotObject.NoAllocSysVSpec>()
 let mutable private noAllocActive = false
@@ -496,8 +497,17 @@ type private InterfaceCall =
       Targets: ResizeArray<int64 * HL.Expr>
       mutable Visited: int }
 
+type private DecisionTarget =
+    { Bindings: FSharpMemberOrFunctionOrValue list
+      Body: FSharpExpr
+      mutable Incoming: int
+      mutable Helper: (Ident.Ident * HL.Params * HL.Expr * (HL.Expr list -> HL.Expr)) option }
+
 type private Env =
     { Vars: Dictionary<FSharpMemberOrFunctionOrValue, Ident.Ident>
+      // Only data bindings, not the function names also held in Vars. A
+      // specialised/inlined binding can have several distinct live identifiers.
+      SourceValues: Dictionary<Ident.Ident, FSharpMemberOrFunctionOrValue>
       /// Values already supplied to a compiler-generated partial application.
       Snapshots: (FSharpMemberOrFunctionOrValue * Ident.Ident) list
       /// Lexically scoped factories. Each owns its specialization queue, so
@@ -543,9 +553,12 @@ type private Env =
       /// groups). A curried chain becomes ONE n-ary HL function, so applying it to fewer arguments
       /// than this is not a call - see `tryPartialApplicationOfMaterialisedFunction`.
       Arities: Dictionary<FSharpMemberOrFunctionOrValue, int>
-      /// The enclosing DecisionTree's targets. T3 inlines a target at every
-      /// DecisionTreeSuccess (duplicating it); sharing them as join points is T5.
-      mutable Targets: (FSharpMemberOrFunctionOrValue list * FSharpExpr) list
+      AdjacentArguments: (FSharp.Compiler.Text.range -> FSharp.Compiler.Text.range -> bool) option
+      /// Shared by all edges of this decision tree, not by other instantiations.
+      mutable Targets: DecisionTarget array
+      TargetWork: Stack<HL.Expr>
+      /// Keep recursive calls in their own function for self-tail lowering.
+      mutable CurrentFunction: Ident.Ident option
       /// The object under construction, inside a class CONSTRUCTOR body (FCS's `ThisValue` node).
       /// An instance MEMBER does not use this: its `this` is an ordinary first parameter.
       mutable This: Ident.Ident option
@@ -1638,6 +1651,34 @@ type private AvlFns =
       Remove: Ident.Ident
       ToList: Ident.Ident }
 
+// Dispatch depends on argument conversion and capture layout, not nominal types.
+// In particular, ValueKind alone loses signedness, integer widths and the
+// difference between a tagged float, an erased value and an ordinary reference.
+type private ApplyRepresentation =
+    | ApplyInt of Width * IntSign
+    | ApplyEnum
+    | ApplyChar
+    | ApplyRawFloat
+    | ApplyTaggedFloat
+    | ApplyErased
+    | ApplyReference
+
+let private applyRepresentation = function
+    | IntValue(w, s) -> ApplyInt(w, s)
+    | EnumValue _ -> ApplyEnum
+    | CharValue -> ApplyChar
+    | RawFloat64Value -> ApplyRawFloat
+    | FloatValue -> ApplyTaggedFloat
+    | UnknownValue -> ApplyErased
+    | _ -> ApplyReference
+
+type private ApplySignature =
+    { Parameters: ApplyRepresentation list
+      Supplied: ApplyRepresentation list
+      Result: ValueKind
+      NoAlloc: bool
+      NoPreempt: bool }
+
 type private StructuralState =
     { EqFns: Dictionary<ValueShape, Ident.Ident>
       CmpFns: Dictionary<ValueShape, Ident.Ident>
@@ -1651,6 +1692,7 @@ type private StructuralState =
       mutable StringCompareFn: Ident.Ident option
       /// The text helpers behind `sprintf` (see PRINTF), by name.
       TextFns: Dictionary<string, Ident.Ident>
+      ApplyFns: Dictionary<ApplySignature, Ident.Ident>
       Defs: ResizeArray<GeneratedFn> }
 
 let private newStructuralState () =
@@ -1663,6 +1705,7 @@ let private newStructuralState () =
       PhysicalHashFn = None
       StringCompareFn = None
       TextFns = Dictionary<_, _>()
+      ApplyFns = Dictionary<_, _>()
       Defs = ResizeArray<_>() }
 
 /// The functions generated for the entry being lowered. Reset by `buildEntryMain`.
@@ -4970,6 +5013,84 @@ let private (|LocalInstance|_|) (env: Env) (e: FSharpExpr) =
     | Value _ -> resolve e [] |> Option.map (fun instance -> instance, [])
     | _ -> None
 
+let private bindData (env: Env) v id =
+    env.Vars[v] <- id
+    env.SourceValues[id] <- v
+
+// Only joins need a continuation. A large single-predecessor arm already
+// occurs once in the CFG, and outlining it adds a call and lifted arguments.
+// A nested decision has its own success indices; don't count those here.
+let private countDecisionEdges (scope: DecisionTarget array) decision =
+    let work = Stack<FSharpExpr>()
+    work.Push decision
+    while work.Count <> 0 do
+        match stripDebugPoints (work.Pop()) with
+        | DecisionTreeSuccess(index, _) ->
+            match Array.tryItem index scope with
+            | Some target -> target.Incoming <- target.Incoming + 1
+            | None -> () // lower reports the malformed index
+        | DecisionTree _ -> ()
+        | IfThenElse(_, yes, no) -> work.Push yes; work.Push no
+        | Let(_, body) -> work.Push body
+        | other -> for child in other.ImmediateSubExpressions do work.Push child
+
+// A guarded match may reach the same fallback from several failed tests. That
+// fallback can itself be another such match. Bound the amount duplicated at
+// each success, and give wide matches a smaller per-arm inlining budget.
+// Count nested definitions too: duplicating the enclosing target would emit
+// fresh copies of every helper in a shared fallback, defeating the size bound.
+let private largeDecisionTarget (env: Env) incoming body =
+    let budget = if env.Targets.Length >= 8 then 96 else 384
+    let mutable remaining = max 16 (budget / (incoming - 1))
+    let work = env.TargetWork
+    work.Push body
+    while remaining > 0 && work.Count > 0 do
+        remaining <- remaining - 1
+        HL.pushChildrenReverse work.Push (work.Pop())
+    work.Clear()
+    remaining = 0
+
+let private outlineDecisionTarget (env: Env) (target: DecisionTarget) resultShape ids body =
+    let used = HL.freeVars body
+    let free = Set.difference used (Set.ofList ids)
+    let writes = HL.modifiedVars body
+    let canLift =
+        not (Option.exists free.Contains env.CurrentFunction)
+        && writes |> Set.forall (fun id ->
+            not (free.Contains id)
+            || (not noAllocActive &&
+                match env.SourceValues.TryGetValue id with
+                | true, v -> v.IsMutable && not (env.Cells.Contains v)
+                | _ -> false))
+    // Pass data directly, including raw 64-bit scalars and managed cells.
+    // A function name stays a direct reference, never a new escaping value.
+    // Rebind the original ids just as closureCaptures does; Core uniquifies
+    // them. A write through an ordinary parameter would lose the update.
+    if canLift then
+        let captures =
+            [ for id in free do
+                match env.SourceValues.TryGetValue id with
+                | true, v ->
+                    if writes.Contains id then env.CellRequests.Add v |> ignore
+                    yield id
+                | _ when id = env.Globals || env.CaptureShapes.ContainsKey id || env.This = Some id -> yield id
+                | _ -> () ]
+        let name = freshOfShape "match_target" resultShape
+        sharedContinuations.Add name.Name |> ignore
+        let live id = used.Contains id || writes.Contains id
+        let parameters = List.filter live ids
+        let call args = HL.PlainClosureCall(HL.Var name, args @ List.map HL.Var captures)
+        let invoke =
+            if parameters.Length = ids.Length then call
+            else
+                // Dead bindings need no parameter, but the edge still evaluates
+                // every argument in order, before reading lifted mutable data.
+                fun args ->
+                    List.foldBack2 (fun id arg rest ->
+                        if live id then HL.Let([ id ], arg, rest)
+                        else HL.Seq(arg, rest)) ids args (call (List.map HL.Var parameters))
+        target.Helper <- Some(name, HL.Params.plain (parameters @ captures), body, invoke)
+
 let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = lowering {
     let e = stripDebugPoints expr
     match e with
@@ -4995,7 +5116,7 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
             return HL.PlainClosureCall(HL.Var id, values)
         | _ ->
             let! values = Lowering.mapList (valueOf env) args
-            return applyUnknownFunctionValue env { Expr = HL.Var id; Shape = shape } values
+            return applyFunctionValue env (Some arity) { Expr = HL.Var id; Shape = shape } values
 
     | Value v when not env.Snapshots.IsEmpty && env.Snapshots |> List.exists (fun (source, _) -> source = v) ->
         return HL.Var(snd (List.find (fun (source, _) -> source = v) env.Snapshots))
@@ -5039,7 +5160,7 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
                 || isSpanLikeShape (shapeOf env source)) ->
         let! bound = lower env source
         let id = freshOfShape v.CompiledName (shapeOf env source)
-        env.Vars[v] <- id
+        bindData env v id
         let! result = lower env body
         return HL.Let([ id ], bound, result)
 
@@ -5128,7 +5249,7 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
         let initId = freshOfShape (v.CompiledName + "_init") shape
         let cellId = freshIdent (v.CompiledName + "_cell") |> Ident.withKind ValueKind.Ref
         let! bound = lower env bind
-        env.Vars[v] <- cellId
+        bindData env v cellId
         let cell = cellNew "__FSharpRef" [ shape ] [ HL.Var initId ]
         let! loweredBody = lower env body
         return HL.Let(
@@ -5197,6 +5318,17 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
             return List.foldBack (fun ((_, id), value) acc -> HL.Let([ id ], value, acc)) snapshots closure
 
     | Application(f, _, args) ->
+        // A function-valued Call (notably an indexer) can be followed by a
+        // synthetic unary Application per argument. Rejoin only applications
+        // whose arguments are adjacent in the same source application. An
+        // explicit partial application must enter its callee before later args.
+        let rec group fn supplied =
+            match stripDebugPoints fn, supplied, env.AdjacentArguments with
+            | Application(inner, [], (_ :: _ as prefix)), (next: FSharpExpr) :: _, Some adjacent
+                when adjacent (List.last prefix).Range next.Range ->
+                group inner (prefix @ supplied)
+            | _ -> fn, supplied
+        let f, args = group f args
         // FCS models an instance PROPERTY access as a Call to the getter wrapped in an
         // Application to a unit literal: `value.IsNone` is
         //     Application(Call(get_IsNone, [value]), [unit])
@@ -5429,7 +5561,7 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
         let! peeled =
             Lowering.map2List
                 (fun id (v: FSharpMemberOrFunctionOrValue, rhs, _) -> lowering {
-                    match! peelLambdas env (stripDebugPoints rhs) with
+                    match! peelLambdas { env with CurrentFunction = Some id } (stripDebugPoints rhs) with
                     | Some(paramIds, bodyExpr, resultShape) -> return returning resultShape id, paramIds, bodyExpr
                     | None ->
                         unsupported (sprintf "recursive binding '%s' is not a function" v.CompiledName) e
@@ -5474,32 +5606,44 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
                             (HL.Break(0, [])))))
         | _ -> return unsupported "for-loop consumer is not a lambda" e
 
-    // --- decision trees (NAIVE: targets are duplicated at every success; T5 shares them) ---
+    // --- decision trees: keep tests and guards in place, share large targets ---
 
     | DecisionTree(decision, targets) ->
         let saved = env.Targets
-        env.Targets <- targets
+        let scope = [| for vs, code in targets -> { Bindings = vs; Body = code; Incoming = 0; Helper = None } |]
+        countDecisionEdges scope decision
+        env.Targets <- scope
         let! result = lower env decision
         env.Targets <- saved
-        return result
+        let defs =
+            [ for target in scope do
+                match target.Helper with
+                | Some(name, ps, body, _) -> yield name, ps, None, body
+                | None -> () ]
+        return if defs.IsEmpty then result else HL.LetRec(defs, result)
 
     | DecisionTreeSuccess(index, targetArgs) ->
-        match List.tryItem index env.Targets with
+        match Array.tryItem index env.Targets with
         | None -> return unsupported (sprintf "decision-tree target %d out of range" index) e
-        | Some(targetVars, targetBody) ->
-            // Lower the args in the OUTER scope, then bind them, then re-lower the target body.
-            // Re-lowering is what makes this naive: a shared target is emitted once per success.
-            let! loweredArgs = targetArgs |> Lowering.mapList (lower env)
-            if targetVars.Length <> loweredArgs.Length then
+        | Some target ->
+            // Arguments belong to the incoming edge, not the shared body. Evaluate
+            // them once in order before reading any extra lifted parameters.
+            let! args = targetArgs |> Lowering.mapList (lower env)
+            if target.Bindings.Length <> args.Length then
                 return unsupported
-                    (sprintf "decision-tree target %d expects %d bindings, got %d" index targetVars.Length loweredArgs.Length)
+                    (sprintf "decision-tree target %d expects %d bindings, got %d" index target.Bindings.Length args.Length)
                     e
             else
-            let ids =
-                targetVars
-                |> List.map (bindSourceValue env)
-            let! body = lower env targetBody
-            return List.foldBack2 (fun id arg acc -> HL.Let([ id ], arg, acc)) ids loweredArgs body
+            match target.Helper with
+            | Some(_, _, _, invoke) -> return invoke args
+            | None ->
+                let ids = List.map (bindSourceValue env) target.Bindings
+                let! body = lower env target.Body
+                if target.Incoming > 1 && largeDecisionTarget env target.Incoming body then
+                    outlineDecisionTarget env target (shapeOf env target.Body) ids body
+                match target.Helper with
+                | Some(_, _, _, invoke) -> return invoke args
+                | None -> return List.foldBack2 (fun id arg acc -> HL.Let([ id ], arg, acc)) ids args body
 
     // `Unchecked.defaultof<'T>` and the default initialisation FCS emits for a mutable/out-param.
     | DefaultValue ty ->
@@ -5555,7 +5699,7 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
         // What is thrown, and the exception value the handler sees, are tagged values.
         let caughtId = freshOfShape "caught" UnknownValue
         let exnId = freshOfShape "exn" UnknownValue
-        env.Vars[catchVar] <- exnId
+        bindData env catchVar exnId
         let! loweredBody = lower env body
         let saved = env.Handlers
         env.Handlers <- exnId :: saved
@@ -6003,7 +6147,7 @@ and private lowerLocalGroup (env: Env) (bindings: (FSharpMemberOrFunctionOrValue
     let mutable defs = []
     while pending.Count > 0 do
         let id, rhs, inst = pending.Dequeue()
-        match! peelLambdas { scope with TypeInst = inst } rhs with
+        match! peelLambdas { scope with TypeInst = inst; CurrentFunction = Some id } rhs with
         | Some(args, code, result) -> defs <- (returning result id, args, code) :: defs
         | None -> failwithf "typed-lower: local generic is not a function at %O" rhs.Range
     if defs.IsEmpty then return continuation
@@ -6122,24 +6266,32 @@ and private knownFunctionArity env (f: FSharpExpr) =
         | _ -> None
     | _ -> None
 
-and private applyUnknownFunctionValue env (fn: LoweredExpr) (args: LoweredExpr list) : HL.Expr =
+and private applyFunctionValue env knownArity (fn: LoweredExpr) (args: LoweredExpr list) : HL.Expr =
     let shapes, resultShape = flattenCurriedFunctionShape fn.Shape
-    let fnId = freshOfShape "apply_function" fn.Shape
-    env.CaptureShapes[fnId] <- fn.Shape
-    // An FCS Application evaluates all its supplied arguments before entering its callee.
-    // A separately written partial application is a separate Application and returns sooner.
-    let boundArgs =
-        args |> List.map (fun value ->
-            let id = freshOfShape "apply_argument" value.Shape
-            env.CaptureShapes[id] <- value.Shape
-            id, value)
+    // An FCS Application evaluates its callee and ALL supplied arguments before
+    // the first call, even when it crosses an effectful physical arity boundary.
+    let boundArgs = args |> List.map (fun value -> freshOfShape "apply_argument" value.Shape, value)
     let argValues =
         boundArgs |> List.map (fun (id, value) -> { Expr = HL.Var id; Shape = value.Shape })
-    // There is one shared continuation for each remaining argument suffix. The old recursive
-    // expression builder expanded every partition of an arity-n call (2^(n-1) copies). Passing
-    // the remaining values as parameters keeps those continuations direct and allocation-free.
-    let suffixIds = Array.init args.Length (fun _ -> freshIdent "apply_suffix")
-    let dispatch start (callee: Ident.Ident) (parameters: ValueShape list) (supplied: LoweredExpr list) =
+    let count = args.Length
+    let first =
+        match knownArity with
+        | Some n when n > 0 && n < count -> n
+        | _ -> 0
+    // Each suffix has its own physical call signature. Share it across the
+    // entry, including the initial dispatch, but never across checking policies.
+    // Partial dispatch returns a closure, not the final arrow's result.
+    let _, appliedResult = calledShapes count fn.Shape
+    let signature =
+        { Parameters = List.map applyRepresentation shapes
+          Supplied = List.map (fun (arg: LoweredExpr) -> applyRepresentation arg.Shape) args
+          Result = shapeValueKind resultShape
+          NoAlloc = noAllocActive
+          NoPreempt = noPreemptActive }
+    let suffix start =
+        { signature with Parameters = List.skip start signature.Parameters
+                         Supplied = List.skip start signature.Supplied }
+    let dispatch (suffixIds: Ident.Ident array) start (callee: Ident.Ident) (parameters: ValueShape list) (supplied: LoweredExpr list) =
         let count = List.length supplied
         let calleeShape = FunctionValue(parameters, resultShape)
         let arityId = freshIdent "closure_arity"
@@ -6185,29 +6337,53 @@ and private applyUnknownFunctionValue env (fn: LoweredExpr) (args: LoweredExpr l
                 HL.IfRawBool(rawEq (HL.Var arityId) (intLit (int64 physical)), case physical, rest))
                 [ 1 .. List.length parameters ] invalid
         HL.Let([ arityId ], arity, cases)
-    let suffixes =
-        [ for start in 1 .. args.Length - 1 do
-            let parameters = List.skip start shapes
-            let calleeShape = FunctionValue(parameters, resultShape)
-            let callee = freshOfShape "apply_suffix_function" calleeShape
-            env.CaptureShapes[callee] <- calleeShape
-            let suffixArgs =
-                argValues |> List.skip start |> List.map (fun value ->
-                    let id = freshOfShape "apply_suffix_argument" value.Shape
-                    env.CaptureShapes[id] <- value.Shape
-                    id, value.Shape)
-            let supplied = suffixArgs |> List.map (fun (id, shape) -> { Expr = HL.Var id; Shape = shape })
-            let body = dispatch start callee parameters supplied
-            yield returning resultShape suffixIds.[start], HL.Params.plain (callee :: (suffixArgs |> List.map fst)), None, body ]
-    let body = dispatch 0 fnId shapes argValues
-    let body = if suffixes.IsEmpty then body else HL.LetRec(suffixes, body)
-    let body = List.foldBack (fun (id, value) rest -> HL.Let([ id ], value.Expr, rest)) boundArgs body
-    HL.Let([ fnId ], fn.Expr, body)
+    let key = suffix first
+    let helper =
+        match structural.ApplyFns.TryGetValue key with
+        | true, name -> name
+        | _ ->
+            // Bottom-up: each case can call only a strictly shorter suffix.
+            let suffixIds = Array.zeroCreate<Ident.Ident> count
+            for start = count - 1 downto first do
+                let current = if start = first then key else suffix start
+                match structural.ApplyFns.TryGetValue current with
+                | true, name -> suffixIds[start] <- name
+                | _ ->
+                    let parameters = List.skip start shapes
+                    let param prefix shape =
+                        let id = freshOfShape prefix shape
+                        if count < shapes.Length then env.CaptureShapes[id] <- shape
+                        id
+                    let callee = param "apply_suffix_function" (FunctionValue(parameters, resultShape))
+                    let suffixArgs =
+                        args |> List.skip start |> List.map (fun arg -> param "apply_suffix_argument" arg.Shape, arg.Shape)
+                    let supplied = suffixArgs |> List.map (fun (id, shape) -> { Expr = HL.Var id; Shape = shape })
+                    let body = dispatch suffixIds start callee parameters supplied
+                    let name = freshOfShape "apply_suffix" appliedResult
+                    sharedContinuations.Add name.Name |> ignore
+                    structural.Defs.Add(name, HL.Params.plain (callee :: List.map fst suffixArgs), None, body)
+                    structural.ApplyFns.Add(current, name)
+                    suffixIds[start] <- name
+            suffixIds[first]
+    let prefix, rest = List.splitAt first argValues
+    let invoke callee =
+        HL.PlainClosureCall(HL.Var helper, callee :: List.map (fun (value: LoweredExpr) -> value.Expr) rest)
+    let bindArgs body =
+        List.foldBack (fun (id, value) rest -> HL.Let([ id ], value.Expr, rest)) boundArgs body
+    if first > 0 then
+        // A known local is a direct name. Do not materialise a closure just
+        // to read back its known arity; dispatch only on what it returns.
+        let adapted = List.map2 adaptCallArgumentForParamShape (List.take first shapes) prefix
+        bindArgs (invoke (HL.PlainClosureCall(fn.Expr, adapted)))
+    else
+        let fnId = freshOfShape "apply_function" fn.Shape
+        HL.Let([ fnId ], fn.Expr, bindArgs (invoke (HL.Var fnId)))
 
 and private tryApplyUnknownFunctionValue env (f: FSharpExpr) (args: FSharpExpr list) : Lowering<HL.Expr option> =
     // A saturated local call already has an exact physical signature. In particular,
     // its erased generic callee need not have an inspectable monomorphic FCS type.
-    if args.IsEmpty || knownFunctionArity env f = Some args.Length then Lowering.result None
+    let known = knownFunctionArity env f
+    if args.IsEmpty || known = Some args.Length then Lowering.result None
     else
         let shape = shapeOf env f
         match shape with
@@ -6217,7 +6393,7 @@ and private tryApplyUnknownFunctionValue env (f: FSharpExpr) (args: FSharpExpr l
             else lowering {
                 let! fn = valueOf env f
                 let! supplied = Lowering.mapList (valueOf env) args
-                return Some(applyUnknownFunctionValue env fn supplied)
+                return Some(applyFunctionValue env known fn supplied)
             }
         | _ -> Lowering.result None
 
@@ -6277,9 +6453,10 @@ and private closureCaptures (env: Env) (groupIds: Ident.Ident list) (fns: (Ident
         id, (fns |> List.map snd)
     else
         let captured =
-            [ for kv in env.Vars do
-                if Set.contains kv.Value free then
-                    yield kv.Key, kv.Value, (try shapeOfIn env kv.Key.FullType with _ -> UnknownValue) ]
+            [ for id in free do
+                match env.SourceValues.TryGetValue id with
+                | true, v -> yield v, id, (try shapeOfIn env v.FullType with _ -> UnknownValue)
+                | _ -> () ]
         for (v, _, shape) in captured do
             if v.IsMutable && not (env.Cells.Contains v) && (asValue || isRawScalarShape shape) then
                 env.CellRequests.Add v |> ignore
@@ -6930,7 +7107,7 @@ and private shapeOfIn (env: Env) (ty: FSharpType) = shapeOfFSharpType (instantia
 /// to: fresh, stating the kind of a value of `v`'s type, and entered in `env.Vars`.
 and private bindSourceValue (env: Env) (v: FSharpMemberOrFunctionOrValue) : Ident.Ident =
     let id = freshOfShape v.CompiledName (shapeOfIn env v.FullType)
-    env.Vars[v] <- id
+    bindData env v id
     id
 
 and private shapeOf (env: Env) (e: FSharpExpr) =
@@ -7097,15 +7274,15 @@ and private leafApplier env (fnExpr: FSharpExpr) : Applier =
                 if not args.IsEmpty && args.Length <= parameters.Length then
                     let remaining = List.skip args.Length parameters
                     let shape = if remaining.IsEmpty then result else FunctionValue(remaining, result)
-                    let knownExact = knownFunctionArity env fnExpr = Some args.Length
+                    let known = knownFunctionArity env fnExpr
                     let call =
-                        if parameters.Length > 1 && not knownExact then
-                            applyUnknownFunctionValue env fn args
+                        if parameters.Length > 1 && known <> Some args.Length then
+                            applyFunctionValue env known fn args
                         else
                             let adapted = List.map2 adaptCallArgumentForParamShape (List.take args.Length parameters) args
                             // A local function defined by name is called directly; anything else
                             // is a closure value.
-                            if Option.isSome (knownFunctionArity env fnExpr) then HL.PlainClosureCall(fn.Expr, adapted)
+                            if known.IsSome then HL.PlainClosureCall(fn.Expr, adapted)
                             else closureValueCall shape fn.Expr adapted
                     return { Expr = call; Shape = shape }
                 else return lowerApplyLoweredFunctionValue () fn args
@@ -10638,8 +10815,6 @@ and private tryLowerTypedNumericTryParse env (e: FSharpExpr) (name: string) (arg
 // dedicated representations (with an immediate-nullary fast path), and NewUnionCase on those
 // entities is routed away from fsharpUnionNewNamed.
 //
-// Still naive here, by design (T5): DecisionTree lowers to nested if-chains with the target
-// duplicated at every DecisionTreeSuccess.
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
@@ -10709,6 +10884,7 @@ let private initialiserIsPure (e: FSharpExpr) : bool =
 
 let private newEntryEnv () : Env =
     { Vars = Dictionary<_, _>(symbolIdentity)
+      SourceValues = Dictionary<_, _>()
       Snapshots = []
       LocalGenerics = []
       TopValues = Dictionary<_, _>(HashIdentity.Structural)
@@ -10725,7 +10901,10 @@ let private newEntryEnv () : Env =
       LambdaUsedAsValue = HashSet<_>(symbolIdentity)
       SpanItemRefs = Dictionary<_, _>(symbolIdentity)
       Arities = Dictionary<_, _>(symbolIdentity)
-      Targets = []
+      AdjacentArguments = None
+      Targets = [||]
+      TargetWork = Stack<HL.Expr>()
+      CurrentFunction = None
       This = None
       ThisCell = None
       Handlers = []
@@ -10797,16 +10976,18 @@ let private interfaceDispatch (slot: InterfaceCall) =
     slot.Name, HL.Params.plain slot.Args, None, body
 
 let private buildEntryMainCore (persistentModule: bool) (entryName: string) (args: HL.Expr list) : HL.Expr =
-    let results = TypedFrontend.parseAndCheckFSharpMany (getSourcePaths ())
+    let results, adjacent = TypedFrontend.parseAndCheckWithApplications (getSourcePaths ())
     setSharedRecordTypes results
     // Entry-local shape metadata and generated functions are owned by buildEntryMain.
-    let env = newEntryEnv ()
+    let env = { newEntryEnv () with AdjacentArguments = Some adjacent }
     noAllocNames.Clear()
     noPreemptNames.Clear()
+    sharedContinuations.Clear()
     sysVInternalNames.Clear()
     noAllocSysVSpecs.Clear()
     // [<NoAlloc>] / [<NoPreempt>] functions stay out of line, so checks see each body as its own function.
-    HighLangOptimize.keepOutOfLine <- fun id -> noAllocNames.Contains id.Name || noPreemptNames.Contains id.Name
+    HighLangOptimize.keepOutOfLine <- fun id ->
+        noAllocNames.Contains id.Name || noPreemptNames.Contains id.Name || sharedContinuations.Contains id.Name
     HighLangOptimize.keepLive <- fun id -> sysVInternalNames.Contains id.Name
     noAllocActive <- false
     noPreemptActive <- false
@@ -11386,6 +11567,7 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         if Environment.GetEnvironmentVariable "JS_FSHARP_TYPED_TRACE_SPECS" = "1" then
             eprintfn "[typed-lower-spec] %s" (Ident.toLabel spec.Ident)
         env.TypeInst <- spec.Inst
+        env.CurrentFunction <- Some spec.Ident
         // Curried groups are flattened; the `unit` parameter is kept (call sites are lined up
         // with the declaration by `corpusCallArgs`).
         let flatParams = spec.Params |> List.collect id

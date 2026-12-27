@@ -867,6 +867,50 @@ let private testImmutableReadValueNumberingStopsAtEffectBoundary () =
          && countPrim fieldGet optimized = 2
          && countPrim stringLength optimized = 2)
 
+let private testIntegerIdentities () =
+    let x = Vreg (ri 0)
+    let folded op args = optimize (LetPrim(ri 1, LowOp op, args, Return(Vreg (ri 1)))) |> fst
+    let identities =
+        [ IMul W64, [Lit 1L; x]; IMul W64, [x; Lit 1L]; IAnd W64, [x; Lit -1L]
+          IOr W64, [Lit 0L; x]; IXor W64, [x; Lit 0L]; ISub W64, [x; Lit 0L]
+          IAdd W64, [x; Lit 0L]; IShr W64, [x; Lit 0L] ]
+    let effect =
+        LetLoad(ri 0, W64, Vreg (ra 2),
+            LetPrim(ri 1, LowOp(IMul W64), [x; Lit 0L], Return(Vreg (ri 1))))
+    let rebound =
+        LetLoad(ri 0, W64, Vreg (ra 2),
+            LetPrim(ri 1, LowOp(IMul W64), [x; Lit 1L],
+                LetLoad(ri 0, W64, Vreg (ra 3), Return(Vreg (ri 1)))))
+    let deadBits =
+        LetPrim(ri 1, LowIntrinsic(IPopcnt W64), [x],
+            LetPrim(ri 2, LowIntrinsic MemBarrier, [], Return x))
+    expect "Integer identities preserve W32 truncation, operand order and effectful producers"
+        ((identities |> List.forall (fun (op, args) -> folded op args = Return x))
+         && folded (ISub W64) [Lit 0L; x] <> Return x
+         && folded (IMul W32) [x; Lit 1L] <> Return x
+         && folded (IMul W32) [Lit -1L; Lit 1L] = Return(Lit 0xFFFFFFFFL)
+         && fst (optimize rebound) = rebound
+         && fst (optimize deadBits) = LetPrim(ri 2, LowIntrinsic MemBarrier, [], Return x)
+         && fst (optimize effect) = LetLoad(ri 0, W64, Vreg (ra 2), Return(Lit 0L)))
+
+let private testInductionJump () =
+    let i, next, poll = ri 1, ri 2, ri 3
+    let bump tail = LetPrim(next, LowOp(IAdd W64), [Vreg i; Lit 8L], tail)
+    let check tail = LetPrim(poll, LowBuiltin "__rbt_preempt_poll", [], tail)
+    let lowered pars tail =
+        match lowerGotoArgsToAssignments (MultiLabel ["loop", pars, bump tail]) with
+        | MultiLabel [_, _, body] -> body
+        | _ -> failwith "missing loop body"
+    let back = GotoArgs("loop", [Vreg next])
+    let expected tail = LetPrim(i, LowOp(IAdd W64), [Vreg i; Lit 8L], tail)
+    let duplicate = lowered [i; ri 4] (GotoArgs("loop", [Vreg next; Vreg next]))
+    let previous = lowered [i; ri 4] (GotoArgs("loop", [Vreg next; Vreg i]))
+    let keepsTemporary = function LetPrim(v, _, _, _) -> v = next | _ -> false
+    expect "Integer induction updates the loop home, retaining polls and parallel edge uses"
+        (lowered [i] back = expected (Goto "loop")
+         && lowered [i] (check back) = expected (check (Goto "loop"))
+         && keepsTemporary duplicate && keepsTemporary previous)
+
 let private testLiteralLowOpFolding () =
     let folded64Body =
         LetPrim(
@@ -3169,6 +3213,8 @@ let runAll () =
       testEffectBoundary
       testImmutableFieldAndLengthValueNumbering
       testImmutableReadValueNumberingStopsAtEffectBoundary
+      testIntegerIdentities
+      testInductionJump
       testLiteralLowOpFolding
       testLiteralAtomForwardingFoldsBranch
       testLiteralAtomForwardingKeepsTaggedJsFalseTruthiness

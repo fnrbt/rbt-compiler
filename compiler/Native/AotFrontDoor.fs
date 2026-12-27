@@ -325,6 +325,71 @@ let verifyNoAllocSysV (low: LowIR.Program) : unit =
                 diags |> List.map (fun d -> sprintf "  %s: %s (via %s)" d.Function d.Message (String.concat " -> " d.CallChain))
             failwithf "[<NoAllocSysV>] violated:\n%s" (String.concat "\n" lines)
 
+// TypedLower's non-persistent entry has one outer recursive group, optionally
+// wrapped in record allocation and publication. Only the right spine of its
+// continuation is a list of independent initializer scopes. Never descend into
+// an initializer (even a large one), or into the final entry call. Do this
+// before inlining can obscure that boundary.
+//
+// Use ordinary direct siblings, not closures stored in the record or raw
+// pointers to it. Lambda lifting then threads the same kinded module root and
+// any required sibling environments through calls, including across GC.
+let private partitionInitializers main =
+    let split defs body =
+        let maxNodes = 1024
+        let maxStatements = 64
+        let work = System.Collections.Generic.Stack<HL.Expr>()
+        let weight statement =
+            work.Push statement
+            let mutable count = 0
+            while count < maxNodes && work.Count <> 0 do
+                HL.pushChildrenReverse work.Push (work.Pop())
+                count <- count + 1
+            work.Clear()
+            count
+        let mutable helpers = []
+        let mutable calls = []
+        let mutable index = 0
+        let mutable start = body
+        let mutable nodes = 0
+        let mutable statements = 0
+        // Copy only the bounded sequence spine, sharing every statement.
+        let rec chunk count expr =
+            match expr with
+            | HL.Seq(stmt, rest) when count > 0 -> HL.Seq(stmt, chunk (count - 1) rest)
+            | _ -> HL.Lit(HL.LInt 0L)
+        let flush next =
+            let name = Ident.genStated (sprintf "__rbt_module_init_%d" index) ValueKind.Int
+            index <- index + 1
+            helpers <- (name, HL.Params.plain [], None, chunk statements start) :: helpers
+            calls <- HL.PlainClosureCall(HL.Var name, []) :: calls
+            start <- next
+            nodes <- 0
+            statements <- 0
+        let rec collect expr =
+            match expr with
+            | HL.Seq(statement, rest) ->
+                let cost = weight statement
+                if statements = maxStatements || (statements > 0 && nodes + cost > maxNodes) then
+                    flush expr
+                statements <- statements + 1
+                nodes <- nodes + cost
+                collect rest
+            | entry ->
+                if statements > 0 && (not calls.IsEmpty || nodes >= maxNodes) then flush entry
+                if calls.IsEmpty then HL.LetRec(defs, body)
+                else
+                    let run = List.fold (fun rest call -> HL.Seq(call, rest)) entry calls
+                    HL.LetRec(List.fold (fun acc helper -> helper :: acc) defs helpers, run)
+        collect body
+    match main with
+    | HL.LetRec(defs, body) -> split defs body
+    | HL.Let(ids, record, HL.LetRec(defs, body)) ->
+        HL.Let(ids, record, split defs body)
+    | HL.Let(ids, record, HL.Seq(publish, HL.LetRec(defs, body))) ->
+        HL.Let(ids, record, HL.Seq(publish, split defs body))
+    | _ -> main
+
 /// Front end -> HighLang -> CPS -> LowIR, with the symbolic function table and the literal pool.
 let lowerSources (opts: Options) : Lowered =
     installPacks ()
@@ -340,7 +405,7 @@ let lowerSources (opts: Options) : Lowered =
     let savedPublish = TL.publishModuleRecord
     TL.publishModuleRecord <- not opts.DynamicRbo
     let main =
-        try TL.buildEntryMain opts.Entry (opts.EntryArgs |> List.map (fun n -> HL.Lit(HL.LInt n)))
+        try TL.buildEntryMain opts.Entry (opts.EntryArgs |> List.map (fun n -> HL.Lit(HL.LInt n))) |> partitionInitializers
         finally
             Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- savedDefines
             TL.staticScalarGlobals <- savedStatics
@@ -591,7 +656,7 @@ let runNative (opts: Options) (extraArgs: int64 list) : int64 =
     let savedDefines = Rbt.Compiler.FSharpFrontend.TypedFrontend.defines
     Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- CompilerDefine :: opts.Defines
     let main =
-        try TL.buildEntryMain opts.Entry ((extraArgs @ opts.EntryArgs) |> List.map (fun n -> HL.Lit(HL.LInt n)))
+        try TL.buildEntryMain opts.Entry ((extraArgs @ opts.EntryArgs) |> List.map (fun n -> HL.Lit(HL.LInt n))) |> partitionInitializers
         finally Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- savedDefines
     use table = new Js.Runtime.NativeFuncTable.NativeFuncTable(4096)
     let pool = lazy (LiteralPool(8L, Js.QuoteLang.TypedPtr.StringObject.encode))

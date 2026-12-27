@@ -314,6 +314,7 @@ let private purePrimitiveCanDrop = function
         | IDivU _
         | IRem _
         | IRemU _ -> false
+    | LowIntrinsic(IClz _ | ICtz _ | IPopcnt _ | IRotl _ | IRotr _) -> true
     | _ ->
         false
 
@@ -792,19 +793,31 @@ let private tryInt32 value =
     else
         None
 
+/// Only full-word identities can forward a register: even `x * 1` at W32
+/// clears the upper half. Never reclassify an integer as a GC root or address.
+let private tryIntegerIdentity (dst: VReg) op args =
+    match op, args with
+    | (IAdd W64 | IOr W64 | IXor W64), [Lit 0L; Vreg x]
+    | (IAdd W64 | ISub W64 | IOr W64 | IXor W64 | IShl W64 | IShr W64 | IShrU W64), [Vreg x; Lit 0L]
+    | IMul W64, [Vreg x; Lit 1L]
+    | IMul W64, [Lit 1L; Vreg x]
+    | IAnd W64, [Vreg x; Lit -1L]
+    | IAnd W64, [Lit -1L; Vreg x] when x.Kind = dst.Kind && x <> dst -> ValueSome x
+    | _ -> ValueNone
+
 let private tryEvalLiteralLowOp op args =
     let boolLit value = if value then 1L else 0L
     let tryW32Binary f a b =
         match tryInt32 a, tryInt32 b with
         | Some a', Some b' ->
-            let result = int64 (f a' b')
-            if result >= int64 System.Int32.MinValue && result <= int64 System.Int32.MaxValue then
-                Some result
-            else
-                None
+            // Match a W32 destination register, not a sign extension of it.
+            Some(int64 (uint32 (f a' b')))
         | _ ->
             None
     match op, args with
+    | (IMul (W32 | W64) | IAnd (W32 | W64)), [Lit 0L; _]
+    | (IMul (W32 | W64) | IAnd (W32 | W64)), [_; Lit 0L] -> Some 0L
+    | (ISub (W32 | W64) | IXor (W32 | W64)), [Vreg a; Vreg b] when a = b -> Some 0L
     | IAdd W64, [Lit a; Lit b] -> Some(a + b)
     | ISub W64, [Lit a; Lit b] -> Some(a - b)
     | IMul W64, [Lit a; Lit b] -> Some(a * b)
@@ -824,9 +837,9 @@ let private tryEvalLiteralLowOp op args =
     | IOr W32, [Lit a; Lit b] -> tryW32Binary (|||) a b
     | IXor W32, [Lit a; Lit b] -> tryW32Binary (^^^) a b
     | IShl W32, [Lit a; Lit b] when b >= 0L && b < 32L ->
-        tryInt32 a |> Option.map (fun a' -> int64 (a' <<< int b))
+        tryInt32 a |> Option.map (fun a' -> int64 (uint32 (a' <<< int b)))
     | IShr W32, [Lit a; Lit b] when b >= 0L && b < 32L ->
-        tryInt32 a |> Option.map (fun a' -> int64 (a' >>> int b))
+        tryInt32 a |> Option.map (fun a' -> int64 (uint32 (a' >>> int b)))
     | IShrU W32, [Lit a; Lit b] when b >= 0L && b < 32L ->
         match tryInt32 a with
         | Some a' -> Some(int64 (uint32 a' >>> int b))
@@ -2571,12 +2584,24 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
                             else
                                 LetAtom(v, Lit lit, body'), removeFree v.Id bodyFree)
                     | None ->
-                        frames.Add(fun (body', bodyFree) ->
-                            if purePrimDce && bindingIsDead v bodyFree && purePrimitiveCanDrop prim then
-                                stats <- { stats with PrimitiveBindingsRemoved = stats.PrimitiveBindingsRemoved + 1L }
-                                body', bodyFree
-                            else
-                                LetPrim(v, prim, args', body'), addAtomsFree args' (removeFree v.Id bodyFree))
+                        match tryIntegerIdentity v op args' with
+                        | ValueSome src when not (isProtected v) ->
+                            addAlias v (Vreg src)
+                            // Rebinding src kills the alias, not the saved value.
+                            // Retain its producer if such a use survives substitution.
+                            frames.Add(fun (body', bodyFree) ->
+                                if bindingIsDead v bodyFree then
+                                    stats <- { stats with PrimitiveBindingsRemoved = stats.PrimitiveBindingsRemoved + 1L }
+                                    body', bodyFree
+                                else
+                                    LetPrim(v, prim, args', body'), addAtomFree (Vreg src) (removeFree v.Id bodyFree))
+                        | _ ->
+                            frames.Add(fun (body', bodyFree) ->
+                                if purePrimDce && bindingIsDead v bodyFree && purePrimitiveCanDrop prim then
+                                    stats <- { stats with PrimitiveBindingsRemoved = stats.PrimitiveBindingsRemoved + 1L }
+                                    body', bodyFree
+                                else
+                                    LetPrim(v, prim, args', body'), addAtomsFree args' (removeFree v.Id bodyFree))
                 | _ ->
                     frames.Add(fun (body', bodyFree) ->
                         if purePrimDce && bindingIsDead v bodyFree && purePrimitiveCanDrop prim then

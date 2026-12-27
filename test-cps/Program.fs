@@ -44,6 +44,11 @@ let main args =
         0
     elif args = [| "--masm-test" |] then
         TestCps.MasmTests.runAll ()
+    elif args = [| "--low-codegen-test" |] then
+        Js.Runtime.FSharpRuntimeBuiltins.install ()
+        let safepoints = guard "LowCodeGenSafepointPassTests" TestCps.LowCodeGenSafepointPassTests.runAll
+        let allocation = guard "LowCodeGenLocalRaTests" TestCps.LowCodeGenLocalRaTests.runAll
+        if safepoints + allocation = 0 then 0 else 1
     elif args = [| "--lowir-optimize-test" |] then
         Js.Runtime.FSharpRuntimeBuiltins.install ()
         TestCps.LowIROptimizeTests.runAll ()

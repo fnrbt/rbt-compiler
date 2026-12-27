@@ -151,6 +151,9 @@ type Entry = {
     Name: string
     /// Emits the code, given the call's arguments. Result in R0.
     Emit: InlineEmitArgs -> S
+    /// A zero-result operation can omit materializing zero when only the effect is used.
+    Effect: (InlineEmitArgs -> S) option
+    RawMemory: BuiltinMetadata.RawMemoryAccess option
     /// Written with target-neutral Masm (works on every target).
     Portable: bool
 }
@@ -164,28 +167,74 @@ let private argsTo (a: InlineEmitArgs) (regs: Reg list) =
 
 let private bytes (b: byte[]) = Instr b
 
-let private x64 name (emit: InlineEmitArgs -> S) =
-    { Name = name; Portable = false; Emit = (fun a -> requireX64 name; emit a) }
+let private portable name emit =
+    { Name = name; Portable = true; Emit = emit; Effect = None; RawMemory = None }
 
-let private portable name emit = { Name = name; Portable = true; Emit = emit }
+let private x64 name (emit: InlineEmitArgs -> S) =
+    { portable name (fun a -> requireX64 name; emit a) with Portable = false }
+
+let private writes entry =
+    { entry with Effect = Some entry.Emit; Emit = fun a -> seqList [ entry.Emit a; zero ] }
+
+let private memory access entry = { entry with RawMemory = Some access }
 
 /// No argument: one instruction, result 0.
 let private simple name (code: byte[]) =
-    x64 name (fun a -> seqList [ argsTo a []; bytes code; zero ])
+    x64 name (fun a -> seqList [ argsTo a []; bytes code ]) |> writes
 
 /// One argument in RAX: one instruction, result 0.
 let private onRax name (code: byte[]) =
-    x64 name (fun a -> seqList [ argsTo a [ rax ]; bytes code; zero ])
+    x64 name (fun a -> seqList [ argsTo a [ rax ]; bytes code ]) |> writes
 
 /// No argument: the instruction leaves the result in RAX.
 let private reads name (code: byte[]) =
     x64 name (fun a -> seqList [ argsTo a []; bytes code ])
 
+let private irWidth = function
+    | W8 -> Types.W8 | W16 -> Types.W16 | W32 -> Types.W32 | W64 -> Types.W64
+
 let private ptrRead name (w: Width) =
     portable name (fun a -> seqList [ argsTo a [ rax ]; Instr(Masm.load w false rax (Mem.at rax 0)) ])
+    |> memory (BuiltinMetadata.RawRead(irWidth w))
 
 let private ptrWrite name (w: Width) =
-    portable name (fun a -> seqList [ argsTo a [ rax; rcx ]; Instr(Masm.store w (Mem.at rax 0) rcx); zero ])
+    portable name (fun a -> seqList [ argsTo a [ rax; rcx ]; Instr(Masm.store w (Mem.at rax 0) rcx) ])
+    |> writes
+    |> memory (BuiltinMetadata.RawWrite(irWidth w))
+
+/// Both _off and _idx use base + displacement + index * scale. When the
+/// displacement or scale isn't encodable, compute just that part in scratch.
+let private indexed32 (a: InlineEmitArgs) write indexed =
+    let access b off index value =
+        let address, prep =
+            match off, index with
+            | LowIR.Lit d, None when int64 (int32 d) = d ->
+                Mem.at rax (int d), Nil
+            | _, None ->
+                Mem.idx rax rcx 1 0, loadAtomTo a.Ctx off rcx
+            | _, Some(i, scale) ->
+                let multiplier, product =
+                    match scale with
+                    | LowIR.Lit ((1L | 2L | 4L | 8L) as n) -> int n, Nil
+                    | _ -> 1, seqList [ loadAtomTo a.Ctx scale rdx; Instr(Masm.alu Mul W64 rcx rcx (Rg rdx)) ]
+                let disp, adjust =
+                    match off with
+                    | LowIR.Lit d when int64 (int32 d) = d -> int d, Nil
+                    | _ -> 0, seqList [ loadAtomTo a.Ctx off rdx; Instr(HC.Mc.add rax rdx) ]
+                Mem.idx rax rcx multiplier disp, seqList [ loadAtomTo a.Ctx i rcx; product; adjust ]
+        seqList [
+            loadAtomTo a.Ctx b rax
+            prep
+            match value with
+            | None -> Instr(Masm.load W32 false rax address)
+            | Some v -> seqList [ loadAtomTo a.Ctx v rdx; Instr(Masm.store W32 address rdx) ]
+        ]
+    match write, indexed, a.Args with
+    | false, false, [b; off] -> access b off None None
+    | true, false, [b; off; v] -> access b off None (Some v)
+    | false, true, [b; off; i; scale] -> access b off (Some(i, scale)) None
+    | true, true, [b; off; i; scale; v] -> access b off (Some(i, scale)) (Some v)
+    | _ -> failwithf "machine intrinsic '%s': invalid argument count %d" a.Name a.Args.Length
 
 /// VMX instruction on an m64 operand that holds the argument (a physical address): result 1 on
 /// VMfail (CF or ZF set), 0 on success.
@@ -214,8 +263,7 @@ let private vmrunWith (a: InlineEmitArgs) (loadSave: S) (loadVmcb: S) =
         seqList [ for (r, off) in X64.vmexitStores -> Instr(HC.Mc.st64 rax off r) ]
         Instr(Masm.pop [ rax ])
         Instr(Masm.adjustSp 8)                         // drop the save area pointer
-        Instr(Masm.pop X64.vmrunSaved)
-        zero ]
+        Instr(Masm.pop X64.vmrunSaved) ]
 
 let entries : Entry list =
     [ // ---- raw memory (portable) ----
@@ -227,41 +275,26 @@ let entries : Entry list =
       ptrWrite "ptr_write16" W16
       ptrWrite "ptr_write32" W32
       ptrWrite "ptr_write64" W64
-      // ptr_read32_off(base, offset) = [base + offset]
-      portable "ptr_read32_off" (fun a ->
-          seqList [ argsTo a [ rax; rcx ]; Instr(HC.Mc.ld32x rax rax rcx 1 0) ])
-      // ptr_read32_idx(base, offset, index, scale) = [base + offset + index * scale]
-      portable "ptr_read32_idx" (fun a ->
-          match a.Args with
-          | [ b; off; idx; scale ] ->
-              seqList [ loadAtomTo a.Ctx idx rcx; loadAtomTo a.Ctx scale rdx
-                        Instr(Masm.alu Mul W64 rcx rcx (Rg rdx))
-                        loadAtomTo a.Ctx off rdx; Instr(HC.Mc.add rcx rdx)
-                        loadAtomTo a.Ctx b rax
-                        Instr(HC.Mc.ld32x rax rax rcx 1 0) ]
-          | _ -> argsTo a [ rax; rcx; rdx; rdx ])
-      // ptr_write32_off(base, offset, value)
-      portable "ptr_write32_off" (fun a ->
-          seqList [ argsTo a [ rax; rcx; rdx ]; Instr(HC.Mc.st32x rax rcx 1 0 rdx); zero ])
-      // ptr_write32_idx(base, offset, index, scale, value)
-      portable "ptr_write32_idx" (fun a ->
-          match a.Args with
-          | [ b; off; idx; scale; v ] ->
-              seqList [ loadAtomTo a.Ctx idx rcx; loadAtomTo a.Ctx scale rdx
-                        Instr(Masm.alu Mul W64 rcx rcx (Rg rdx))
-                        loadAtomTo a.Ctx off rdx; Instr(HC.Mc.add rcx rdx)
-                        loadAtomTo a.Ctx b rax; Instr(HC.Mc.add rax rcx)
-                        loadAtomTo a.Ctx v rcx
-                        Instr(HC.Mc.st32 rax 0 rcx); zero ]
-          | _ -> argsTo a [ rax; rcx; rdx; rdx; rdx ])
+      portable "ptr_read32_off" (fun a -> indexed32 a false false)
+      portable "ptr_read32_idx" (fun a -> indexed32 a false true)
+      portable "ptr_write32_off" (fun a -> indexed32 a true false) |> writes
+      portable "ptr_write32_idx" (fun a -> indexed32 a true true) |> writes
       // mem_copy_words(dst, src, nWords): nWords 8-byte words, forward.
       portable "mem_copy_words" (fun a ->
           // Masm.copyBytes saves and restores whatever string registers it borrows (x64: RDI/RSI).
           seqList [
               argsTo a [ rax; rdx; rcx ]
               Instr(HC.Mc.shlImm rcx 3)
-              Instr(Masm.copyBytes rax rdx rcx)
-              zero ])
+              Instr(Masm.copyBytes rax rdx rcx) ]) |> writes
+      // Preserve the allocator's RDI. The native ABI keeps DF clear, including
+      // on interrupts; never set it for a memory operation.
+      x64 "mem_fill32" (fun a ->
+          seqList [ argsTo a [ rdx; rax; rcx ]
+                    // push rdi; mov rdi,rdx; rep stosd; pop rdi
+                    bytes [| 0x57uy; 0x48uy; 0x89uy; 0xD7uy; 0xF3uy; 0xABuy; 0x5Fuy |] ]) |> writes
+      x64 "cpu_or64" (fun a ->
+          // lock or [rcx],rax
+          seqList [ argsTo a [ rcx; rax ]; bytes [| 0xF0uy; 0x48uy; 0x09uy; 0x01uy |] ]) |> writes
       // struct_at(addr): the address is the overlay value.
       portable "struct_at" (fun a -> argsTo a [ rax ])
 
@@ -269,9 +302,9 @@ let entries : Entry list =
       x64 "port_in8" (fun a -> seqList [ argsTo a [ rdx ]; bytes X64.inAlDx; bytes X64.movzxEaxAl ])
       x64 "port_in16" (fun a -> seqList [ argsTo a [ rdx ]; bytes X64.inAxDx; bytes X64.movzxEaxAx ])
       x64 "port_in32" (fun a -> seqList [ argsTo a [ rdx ]; bytes X64.inEaxDx ])
-      x64 "port_out8" (fun a -> seqList [ argsTo a [ rdx; rax ]; bytes X64.outDxAl; zero ])
-      x64 "port_out16" (fun a -> seqList [ argsTo a [ rdx; rax ]; bytes X64.outDxAx; zero ])
-      x64 "port_out32" (fun a -> seqList [ argsTo a [ rdx; rax ]; bytes X64.outDxEax; zero ])
+      x64 "port_out8" (fun a -> seqList [ argsTo a [ rdx; rax ]; bytes X64.outDxAl ]) |> writes
+      x64 "port_out16" (fun a -> seqList [ argsTo a [ rdx; rax ]; bytes X64.outDxAx ]) |> writes
+      x64 "port_out32" (fun a -> seqList [ argsTo a [ rdx; rax ]; bytes X64.outDxEax ]) |> writes
 
       // ---- CPU control ----
       simple "cpu_hlt" X64.hlt
@@ -308,7 +341,7 @@ let entries : Entry list =
       // read_msr(msr) -> EDX:EAX as one 64-bit value
       x64 "cpu_read_msr" (fun a -> seqList [ argsTo a [ rcx ]; bytes X64.rdmsr; bytes X64.combineEdxEax ])
       // write_msr(msr, value)
-      x64 "cpu_write_msr" (fun a -> seqList [ argsTo a [ rcx; rax ]; bytes X64.splitRaxToEdx; bytes X64.wrmsr; zero ])
+      x64 "cpu_write_msr" (fun a -> seqList [ argsTo a [ rcx; rax ]; bytes X64.splitRaxToEdx; bytes X64.wrmsr ]) |> writes
       // cpuid(leaf) -> ECX of subleaf 0. CPUID clobbers RBX, an allocatable register: saved around it.
       x64 "cpu_cpuid" (fun a ->
           seqList [ argsTo a [ rax ]; bytes X64.pushRbx; bytes X64.xorEcxEcx; bytes X64.cpuid
@@ -336,12 +369,12 @@ let entries : Entry list =
       x64 "cpu_vmrun_regs" (fun a ->
           match a.Args with
           | [ vmcb; save ] -> vmrunWith a (loadAtomTo a.Ctx save rax) (loadAtomTo a.Ctx vmcb rax)
-          | _ -> argsTo a [ rax; rcx ])
+          | _ -> argsTo a [ rax; rcx ]) |> writes
       // vmrun(vmcb): as vmrun_regs with the save area at physical 0xE00 (fsc's legacy form).
       x64 "cpu_vmrun" (fun a ->
           match a.Args with
           | [ vmcb ] -> vmrunWith a (Instr(HC.Mc.movImm rax 0xE00L)) (loadAtomTo a.Ctx vmcb rax)
-          | _ -> argsTo a [ rax ])
+          | _ -> argsTo a [ rax ]) |> writes
       onRax "cpu_vmload" X64.vmload
       onRax "cpu_vmsave" X64.vmsave
       simple "cpu_clgi" X64.clgi
@@ -354,7 +387,7 @@ let inlineBuiltins : InlineBuiltin list =
     [ for e in entries ->
         { Name = e.Name; IsPrefix = false
           Emit = (fun a -> Some(e.Emit a))
-          EmitEffectOnly = (fun a -> Some(e.Emit a))
+          EmitEffectOnly = (fun a -> e.Effect |> Option.map (fun emit -> emit a))
           EmitBranch = (fun _ _ -> None)
           IsInlineOnly = (fun _ -> true)
           ReturnsScalarBool = false; AsciiPredicate = None; StringLitPredicate = None

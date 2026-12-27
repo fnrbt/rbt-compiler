@@ -594,6 +594,75 @@ let private callerSaveProgram () =
                         LetPrim(ri 13, LowOp(IAdd W64), [Vreg (ri 0); Vreg (ri 10)],
                             Return(Vreg (ri 13))))))) }
 
+let private testCallResultHomes () =
+    let helper = directHelperProgram ()
+    // A dead return value must not make the call disappear. Keep a live
+    // alias of a dying operand over two calls and consume the final result
+    // as the rhs of a noncommutative operation (not an R0-forwarding case).
+    let main =
+        LetAtom(ri 0, Lit 50L,
+            LetAtom(ri 1, Vreg (ri 0),
+                LetPrim(ri 2, LowOp(ISub W64), [Vreg (ri 0); Lit 10L],
+                    Call(ri 3, "addOne", [Vreg (ri 1)],
+                        Call(ri 4, "addOne", [Vreg (ri 2)],
+                            LetPrim(ri 5, LowOp(ISub W64), [Vreg (ri 1); Vreg (ri 4)],
+                                Return(Vreg (ri 5))))))))
+    let run localRa =
+        withEnv "JS_CODEGEN_LOCAL_RA" localRa (fun () ->
+            runLowProgram "call-result-homes" { helper with Main = main })
+    let optimized, baseline = run "1", run "0"
+    requireEq "call-result-homes" 9L optimized.Result
+    requireEq "call-result-homes-baseline" 9L baseline.Result
+    require (optimized.CodeBytes < baseline.CodeBytes) "call result forwarding did not reduce code size"
+
+[<System.Runtime.InteropServices.UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+type private NativeSix = delegate of int64 * int64 * int64 * int64 * int64 * int64 -> int64
+
+let private testNativeRegisterCycles () =
+    // On SysV/AAPCS this transfer contains two independent register swaps.
+    // On Win64 the last two arguments are stack-passed above shadow space.
+    let callback = NativeSix(fun a b c d e f ->
+        a + 10L * b + 100L * c + 1000L * d + 10000L * e + 100000L * f)
+    let addr = int64 (System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate callback)
+    let args = [0; 1; 2; 3; 5; 4] |> List.map (ri >> Vreg)
+    let call = CallDirect(ri 6, addr, args, Return(Vreg (ri 6)))
+    let main =
+        [0 .. 5]
+        |> List.foldBack (fun i rest -> LetAtom(ri i, Lit (int64 (i + 1)), rest)) <| call
+    let result = runLow "native-register-cycles" true main
+    System.GC.KeepAlive callback
+    requireEq "native-register-cycles" 564321L result.Result
+
+let private testIndirectTargetAndPoll () =
+    // Zero stack arguments (no reservation) and a mix of literal, register
+    // and spilled arguments. A pending check cannot destroy the target.
+    for count in [0; 1; 10] do
+        let rec sum i acc =
+            if i = count then Return acc
+            else
+                let next = ri (count + i)
+                LetPrim(next, LowOp(IAdd W64), [acc; Vreg (ri i)], sum (i + 1) (Vreg next))
+        let fn =
+            { Name = "indirectSum"
+              Params = List.init count ri
+              ThisParam = false
+              EnvParam = false
+              DirectCallAbi = true
+              Body = sum 0 (Lit 42L) }
+        let args = List.init count (fun i -> if i = 0 then Lit 1L else Vreg (ri i))
+        let call =
+            LetFuncAddr(ra 20, fn.Name,
+                LetPrim(ri 21, LowBuiltin "__rbt_preempt_poll", [],
+                    CallIndirect(ri 22, Vreg (ra 20), args, Return(Vreg (ri 22)))))
+        let main =
+            [1 .. count - 1]
+            |> List.foldBack (fun i rest -> LetAtom(ri i, Lit (int64 (i + 1)), rest)) <| call
+        let name = sprintf "indirect-after-poll-%d" count
+        let result = runLowProgram name { Functions = [fn]; Main = main }
+        requireEq name (42L + int64 (count * (count + 1) / 2)) result.Result
+    let livePoll = LetPrim(ri 0, LowBuiltin "__rbt_preempt_poll", [], Return(Vreg (ri 0)))
+    requireEq "live-poll-result" 0L (runLow "live-poll-result" true livePoll).Result
+
 let private testLiveCallerSavesDefaultOn () =
     let name = "live-caller-saves-default-on"
     let defaultRun =
@@ -849,6 +918,30 @@ let private testSpillReloadAfterCall () =
                 runLowProgram "spill-reload-call" { (directHelperProgram ()) with Main = main })
         requireEq "spill-reload-call" 141L result.Result
 
+// Keep the allocatable bank occupied. Each subtraction writes R0 but
+// preserves the spilled RHS in R1; switching RHS must kill that fact.
+let private testSpilledOperandRuns () =
+    let build inputs =
+        let rec fold next acc = function
+            | [] -> Return acc
+            | i :: rest ->
+                let op = if i < 7 then IAdd W64 else ISub W64
+                LetPrim(ri next, LowOp op, [acc; Vreg (ri i)],
+                    fold (next + 1) (Vreg (ri next)) rest)
+        let body = fold 10 (Vreg (ri 7)) (inputs @ [0 .. 6])
+        [1L .. 7L] @ [104L; 7L; 11L]
+        |> List.indexed
+        |> List.foldBack (fun (i, n) tail -> LetAtom(ri i, Lit n, tail)) <| body
+    let grouped = build (List.replicate 5 8 @ List.replicate 5 9)
+    let alternating = build (List.replicate 5 [8; 9] |> List.concat)
+    for localRa in [false; true] do
+        let same = runLow "spill-grouped" localRa grouped
+        let switched = runLow "spill-alternating" localRa alternating
+        requireEq "spill-grouped" 42L same.Result
+        requireEq "spill-alternating" 42L switched.Result
+        require (same.CodeBytes < switched.CodeBytes)
+            (sprintf "repeated RHS reloads not eliminated: grouped=%d alternating=%d" same.CodeBytes switched.CodeBytes)
+
 // Keep all seven allocatable registers occupied when the third input dies.
 // Its result is consumed immediately, while the other inputs remain live.
 let private pressureSpillProgram repeated acrossCall =
@@ -935,6 +1028,7 @@ let runAll () =
         testColoredCatchSpills ()
         testSpillReloadAtJoin ()
         testSpillReloadAfterCall ()
+        testSpilledOperandRuns ()
         testLocalSpillAvoidPressure ()
         testDirectTemporaryConsumers ()
         testDirectCompareBranchOutcomes ()
@@ -952,6 +1046,9 @@ let runAll () =
         testDirectCallRegisterArgsOptIn ()
         testDirectCallRegisterArgsMultiArgMove ()
         testLiveCallerSavesDefaultOn ()
+        testCallResultHomes ()
+        testNativeRegisterCycles ()
+        testIndirectTargetAndPoll ()
         testExnChainSlotKeptForCatchCode ()
         testAsciiPredicateBranchShrinks ()
         testTaggedJsFalseKeepsGenericTruthiness ()

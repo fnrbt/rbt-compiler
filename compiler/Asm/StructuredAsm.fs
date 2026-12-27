@@ -354,7 +354,7 @@ let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : 
 // ============================================================================
 
 /// P1: Branch folding — single pass with path compression
-let private runBranchFolding (func: CFunc) =
+let private runBranchFolding (func: CFunc) (isRoot: bool[]) =
     let blocks = func.Blocks
     let n = blocks.Length
 
@@ -370,7 +370,9 @@ let private runBranchFolding (func: CFunc) =
             // exactly like a lookup of an in-progress self mark.
             resolved.[target] <- target
             match blocks.[target].Term with
-            | Some (CJmp next) when blocks.[target].Insns.Count = 0 ->
+            // Threading through another entry would make its private blocks
+            // reachable during placement of the caller.
+            | Some (CJmp next) when blocks.[target].Insns.Count = 0 && not isRoot.[target] ->
                 path.Push target
                 target <- next
             | _ -> ()
@@ -406,7 +408,7 @@ type private BlockOrder = {
     FallsThrough: bool[]   // FallsThrough.[i] = true if block i falls into i+1
 }
 
-let private blockPlacement (func: CFunc) : BlockOrder =
+let private blockPlacement (func: CFunc) (isRoot: bool[]) : BlockOrder =
     // Iterative DFS ordering from entry
     let n = func.Blocks.Length
     let visited = Array.zeroCreate<bool> n
@@ -423,10 +425,8 @@ let private blockPlacement (func: CFunc) : BlockOrder =
                 order.Add(idx)
 
                 succs.Clear()
-                // A call or address reference must not place another function
-                // inside the caller: symbol ranges and GC maps are contiguous.
                 for tgt in func.Blocks.[idx].BlockRefs do
-                    if not (func.PlacementRoots.Contains tgt) then succs.Add(tgt)
+                    succs.Add(tgt)
                 succs.Reverse()
 
                 match func.Blocks.[idx].Term with
@@ -438,9 +438,12 @@ let private blockPlacement (func: CFunc) : BlockOrder =
                     succs.Add(t)
                 | Some CRet | None -> ()
 
-                // Push in reverse order so first successor is popped first
+                // Defer every other entry to the outer loop, even for tail
+                // jumps (notably throw-with-unwind), so a function's return
+                // PCs all precede the next symbol. Keep local DFS order.
                 for i = succs.Count - 1 downto 0 do
-                    stack.Push(succs.[i])
+                    let tgt = succs.[i]
+                    if not isRoot.[tgt] then stack.Push(tgt)
 
     stack.Push(func.Entry)
     processBlock()
@@ -461,7 +464,7 @@ let private blockPlacement (func: CFunc) : BlockOrder =
         let nextBlockIdx = orderArr.[i + 1]
 
         match func.Blocks.[blockIdx].Term with
-        | Some (CJmp tgt) when tgt = nextBlockIdx ->
+        | Some (CJmp tgt) when tgt = nextBlockIdx && not isRoot.[tgt] ->
             // Jump to next block => can eliminate jump
             fallsThrough.[i] <- true
         | Some (CJcc(_, t, f)) ->
@@ -620,9 +623,12 @@ let private emitCore (backend: IBackend) (func: CFunc) : byte[] * ResizeArray<Ma
     let masm = Backend.masmOf backend
     // Run optimization passes
     let sw = System.Diagnostics.Stopwatch.StartNew()
-    runBranchFolding func
+    let isRoot = Array.zeroCreate<bool> func.Blocks.Length
+    isRoot.[func.Entry] <- true
+    for idx in func.PlacementRoots do isRoot.[idx] <- true
+    runBranchFolding func isRoot
     let t0 = sw.ElapsedMilliseconds
-    let ordering = blockPlacement func
+    let ordering = blockPlacement func isRoot
     // The instructions and branch encodings do not change during relaxation.
     // Encode/size each block once instead of rescanning it on every pass.
     let bodySizes = Array.zeroCreate<int> func.Blocks.Length
