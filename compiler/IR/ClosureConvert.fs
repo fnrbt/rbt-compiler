@@ -13,6 +13,7 @@
 /// - Call sites become explicit JS, F#, or internal closure-call forms
 module Js.IR.ClosureConvert
 
+open System.Collections.Generic
 open Js.IR.Types
 open Js.IR.Ident
 
@@ -45,9 +46,8 @@ type private References = {
     HasGroup: bool
 }
 
-/// The memo tables of one conversion. A conversion runs on one thread from
-/// start to end and clears what it uses first; each thread has its own, so independent
-/// programs can be converted on several threads at once.
+/// A conversion runs on one thread from start to end. Drop its memo tables
+/// before the next pass so they don't keep the whole input Core graph alive.
 [<Sealed; AllowNullLiteral>]
 type private ConvertState() =
     member val DefinedVarsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
@@ -56,7 +56,7 @@ type private ConvertState() =
     member val SetTargetsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
     member val MutatedVarsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
     member val SeqLetVarsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
-    member val ModuleFunNames : Set<Ident> = Set.empty with get, set
+    member val ModuleFunNames = HashSet<Ident>()
     /// Variables (globally unique after CoreUniquify) whose ClosureConvert box must
     /// hold a TAGGED value. Set once per `convert`; read at box read/write/alloc sites.
     member val RawFloatVars : Set<C.Var> = Set.empty with get, set
@@ -72,6 +72,7 @@ type private ConvertThread =
             ConvertThread.state <- fresh
             fresh
         else s
+    static member Release() = ConvertThread.state <- null
 
 let inline private cc () = ConvertThread.State
 
@@ -193,16 +194,14 @@ let private collectExprNames children select root =
 let private freeVarsExpr e =
     collectExprNames Walk.operands (function C.EVar v -> ValueSome v | _ -> ValueNone) e
 
-let private freeVarsStmt (s: C.Stmt) : Set<C.Var> * Set<C.Var> =
+let private freeVarsStmt (s: C.Stmt) =
     match s with
-    | C.SLet(v, e) -> (freeVarsExpr e, Set.singleton v)
-    | C.SSet(v, e) -> (Set.add v (freeVarsExpr e), Set.empty)
-    | C.SDo e -> (freeVarsExpr e, Set.empty)
-    | C.SStore(_, ptr, v) -> (Set.union (freeVarsExpr ptr) (freeVarsExpr v), Set.empty)
-    | C.SJsPropSet(obj, _, v) -> (Set.union (freeVarsExpr obj) (freeVarsExpr v), Set.empty)
+    | C.SLet(_, e) | C.SDo e -> freeVarsExpr e
+    | C.SSet(v, e) -> Set.add v (freeVarsExpr e)
+    | C.SStore(_, ptr, v) | C.SJsPropSet(ptr, _, v) | C.SStoreBox(ptr, v) ->
+        Set.union (freeVarsExpr ptr) (freeVarsExpr v)
     | C.SJsPropSetDyn(obj, key, v) ->
-        (Set.unionMany [freeVarsExpr obj; freeVarsExpr key; freeVarsExpr v], Set.empty)
-    | C.SStoreBox(b, v) -> (Set.union (freeVarsExpr b) (freeVarsExpr v), Set.empty)
+        Set.unionMany [freeVarsExpr obj; freeVarsExpr key; freeVarsExpr v]
 
 // Cache misses schedule children before publishing their parent's result.
 // A hit skips the subtree, including when two edges share the same term.
@@ -277,14 +276,26 @@ let private computeFreeVarsTerm full t =
     let reduce get t =
         match t with
         | C.THalt e -> freeVarsExpr e
+        | C.TSeq([], term) -> get term
+        | C.TSeq([s], term) ->
+            let rest = get term
+            let tail =
+                match s with
+                | C.SLet(v, _) when not rest.IsEmpty -> Set.filter ((<>) v) rest
+                | _ -> rest
+            Set.union (freeVarsStmt s) tail
         | C.TSeq(stmts, term) ->
+            // Only membership matters for binders. Keep the same union order
+            // for free uses, whose representative carries the stated kind.
+            let bound = HashSet<Ident>()
+            let unbound uses =
+                if bound.Count = 0 || Set.isEmpty uses then uses
+                else Set.filter (fun v -> not (bound.Contains v)) uses
             let mutable free = Set.empty
-            let mutable bound = Set.empty
             for s in stmts do
-                let (sfree, sdefined) = freeVarsStmt s
-                free <- Set.union free (setMinus sfree bound)
-                bound <- Set.union bound sdefined
-            Set.union free (setMinus (get term) bound)
+                free <- Set.union free (unbound (freeVarsStmt s))
+                match s with C.SLet(v, _) -> bound.Add v |> ignore | _ -> ()
+            Set.union free (unbound (get term))
         | C.TSeqTerm _ -> invalidOp "Sequence handled by cachedTermSet"
         | C.TIfTaggedBool(cond, thn, els)
         | C.TIfRawBool(cond, thn, els) ->
@@ -351,15 +362,15 @@ let private shallowFreeVarsTerm t = computeFreeVarsTerm false t
 /// Compute free variables for each function in a TLetRec group.
 /// Do not filter out compiler-generated names here: closure conversion can
 /// introduce boxed capture vars that must remain capturable.
-let private computeFunFreeVars (funs: C.FunDef list) : Map<Ident, Set<C.Var>> =
-    let funcNameIdents = funs |> List.map (fun f -> f.Name) |> Set.ofList
+let private computeFunFreeVars (names: Set<Ident>) (funs: C.FunDef list) =
+    let parameters = HashSet<Ident>()
     funs |> List.map (fun f ->
-        let paramBound = Set.ofList f.Params
-        let restBound = match f.Rest with Some r -> Set.singleton (r) | None -> Set.empty
-        let localBound = Set.unionMany [funcNameIdents; paramBound; restBound]
         let rawFv = freeVarsTerm f.Body
-        let fv = setMinus rawFv localBound
-        (f.Name, fv))
+        if rawFv.IsEmpty then f.Name, rawFv else
+        parameters.Clear()
+        for p in f.Params do parameters.Add p |> ignore
+        match f.Rest with Some r -> parameters.Add r |> ignore | None -> ()
+        f.Name, Set.filter (fun v -> not (parameters.Contains v || names.Contains v)) rawFv)
     |> Map.ofList
 
 /// Collect all variables that are targets of SSet in a term
@@ -512,7 +523,7 @@ let private seqLetVarsTerm t =
 
 type private CaptureFacts = {
     Free: Set<Ident>
-    Calls: Set<Ident>
+    GroupCalls: Map<Ident, Set<Ident>>
     Group: Map<Ident,C.FunDef>
     Forward: Set<Ident>
 }
@@ -524,12 +535,12 @@ type private BoxPlan = {
     MainEntry: C.Stmt list
     Entries: System.Collections.Generic.Dictionary<C.FunDef,C.Stmt list>
     Iterations: System.Collections.Generic.Dictionary<C.Term, C.Stmt list>
-    Symbols: Set<Ident>
+    Symbols: HashSet<Ident>
 }
 
 type private RewriteCtx = {
     /// Variables that have been boxed: original var → box variable
-    BoxedVars: Map<C.Var, C.Var>
+    BoxedVars: Dictionary<C.Var, C.Var>
     /// Variables captured via env slots (inside closure-converted function bodies)
     EnvVars: Map<C.Var, int>
     /// Maps escaping function names to their closure variable (for body continuation)
@@ -556,17 +567,16 @@ type private RewriteCtx = {
 /// Returns the box pointer for boxed vars, or the value for non-boxed vars.
 /// Uses the current function's context (EnvVars, BoxedVars) to resolve.
 let private resolveForCapture (ctx: RewriteCtx) (v: C.Var) : C.Expr =
-    match Map.tryFind v ctx.BoxedVars with
-    | Some _ ->
+    match ctx.BoxedVars.TryGetValue v with
+    | true, boxName ->
         // Boxed var: want the box pointer (not the value inside)
         match Map.tryFind v ctx.EnvVars with
         | Some slot -> C.EEnvGet slot  // env slot holds box pointer
         | None ->
-            let boxName = Map.find v ctx.BoxedVars
             match Map.tryFind boxName ctx.EnvVars with
             | Some slot -> C.EEnvGet slot
             | None -> C.EVar boxName
-    | None ->
+    | _ ->
         match Map.tryFind v ctx.EnvVars with
         | Some slot -> C.EEnvGet slot
         | None -> C.EVar v
@@ -628,13 +638,11 @@ let private namedClosureCall (ctx: RewriteCtx) (name: Ident) (clo: C.Expr) (args
 
 /// Check every scope against the completed boxing plan.
 
-let private validateNoStaleBoxedAccess (boxedVars: Map<C.Var, C.Var>) (t: C.Term) : unit =
-    if not boxedVars.IsEmpty then
-        let boxedSet0 = boxedVars |> Map.toSeq |> Seq.map fst |> Set.ofSeq
-        let boxNameSet0 = boxedVars |> Map.toSeq |> Seq.map snd |> Set.ofSeq
+let private validateNoStaleBoxedAccess (boxedVars: Dictionary<C.Var, C.Var>) (symbols: HashSet<Ident>) (t: C.Term) : unit =
+    if boxedVars.Count > 0 then
         let fail kind v detail =
             failwithf "ClosureConvert invariant failed: stale %s of boxed var '%s'%s" kind (Ident.toLabel v) detail
-        let validateExpr boxedSet allowBoxInit root =
+        let validateExpr allowBoxInit root =
             // Only tag wrappers pass the initial-value exemption to their child.
             let mutable allowed = allowBoxInit
             let children e =
@@ -646,28 +654,25 @@ let private validateNoStaleBoxedAccess (boxedVars: Map<C.Var, C.Var>) (t: C.Term
                 | _ -> allowed <- false; Walk.operands e
             Walk.existsExpr children (fun e ->
                 match e with
-                | C.EVar v when Set.contains v boxedSet && not allowed -> fail "read" v (sprintf " in expr `%s`" (C.prettyExpr e))
+                | C.EVar v when not allowed && boxedVars.ContainsKey v -> fail "read" v (sprintf " in expr `%s`" (C.prettyExpr e))
                 | _ -> ()
                 false) root |> ignore
-        let validateStmt boxedSet boxNameSet s =
+        let validateStmt s =
             try
                 match s with
-                | C.SLet(v, C.EAllocBox init) when Set.contains v boxNameSet ->
-                    validateExpr boxedSet true init
-                | C.SLet(_, e) -> validateExpr boxedSet false e
+                | C.SLet(v, C.EAllocBox init) when symbols.Contains v ->
+                    validateExpr true init
+                | C.SLet(_, e) | C.SDo e -> validateExpr false e
                 | C.SSet(v, e) ->
-                    if Set.contains v boxedSet then fail "write" v (sprintf " in stmt `%s`" (C.prettyStmt s))
-                    validateExpr boxedSet false e
-                | C.SDo e -> validateExpr boxedSet false e
-                | C.SStore(_, ptr, v) -> validateExpr boxedSet false ptr; validateExpr boxedSet false v
-                | C.SJsPropSet(obj, _, v) -> validateExpr boxedSet false obj; validateExpr boxedSet false v
+                    if boxedVars.ContainsKey v then fail "write" v (sprintf " in stmt `%s`" (C.prettyStmt s))
+                    validateExpr false e
+                | C.SStore(_, ptr, v) | C.SJsPropSet(ptr, _, v) | C.SStoreBox(ptr, v) ->
+                    validateExpr false ptr
+                    validateExpr false v
                 | C.SJsPropSetDyn(obj, key, v) ->
-                    validateExpr boxedSet false obj
-                    validateExpr boxedSet false key
-                    validateExpr boxedSet false v
-                | C.SStoreBox(b, v) ->
-                    validateExpr boxedSet false b
-                    validateExpr boxedSet false v
+                    validateExpr false obj
+                    validateExpr false key
+                    validateExpr false v
             with ex ->
                 failwithf "%s\nwhile validating stmt `%s`" ex.Message (C.prettyStmt s)
         let pending = System.Collections.Generic.Stack<struct (C.Term * Ident list)>()
@@ -677,9 +682,9 @@ let private validateNoStaleBoxedAccess (boxedVars: Map<C.Var, C.Var>) (t: C.Term
             let push child = pending.Push(struct (child, parents))
             try
                 match term with
-                | C.THalt e | C.TIfTaggedBool(e,_,_) | C.TIfRawBool(e,_,_) -> validateExpr boxedSet0 false e
-                | C.TSeq(ss,_) -> List.iter (validateStmt boxedSet0 boxNameSet0) ss
-                | C.TBreak(_,xs) | C.TContinue(_,xs) | C.TReturn xs | C.TThrow(_,xs) -> List.iter (validateExpr boxedSet0 false) xs
+                | C.THalt e | C.TIfTaggedBool(e,_,_) | C.TIfRawBool(e,_,_) -> validateExpr false e
+                | C.TSeq(ss,_) -> List.iter validateStmt ss
+                | C.TBreak(_,xs) | C.TContinue(_,xs) | C.TReturn xs | C.TThrow(_,xs) -> List.iter (validateExpr false) xs
                 | _ -> ()
                 match term with
                 | C.TLetRec(fs,b) ->
@@ -707,15 +712,16 @@ let private rewriteExpr (ctx: RewriteCtx) e =
         | C.EVar v ->
             match Map.tryFind v ctx.EnvVars with
             | Some slot ->
-                if Map.containsKey v ctx.BoxedVars then wrapBoxLoad v (C.ELoadBox(C.EEnvGet slot))
+                if ctx.BoxedVars.ContainsKey v then wrapBoxLoad v (C.ELoadBox(C.EEnvGet slot))
                 else C.EEnvGet slot
             | None ->
-                match Map.tryFind v ctx.BoxedVars with
-                | Some boxName ->
+                match ctx.BoxedVars.TryGetValue v with
+                | true, boxName ->
                     match Map.tryFind boxName ctx.EnvVars with
                     | Some slot -> wrapBoxLoad v (C.ELoadBox(C.EEnvGet slot))
                     | None -> wrapBoxLoad v (C.ELoadBox(C.EVar boxName))
-                | None -> functionClosure ctx v |> Option.defaultValue e
+                | _ when (cc().ModuleFunNames).Contains v -> functionClosure ctx v |> Option.defaultValue e
+                | _ -> e
         | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> e
         | C.EFuncAddr name -> functionClosure ctx name |> Option.defaultValue e
         | C.EEnvGet _ -> e
@@ -799,8 +805,8 @@ let private rewriteExpr (ctx: RewriteCtx) e =
 let private rewriteStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
     match s with
     | C.SLet(v, e) ->
-        match Map.tryFind v ctx.BoxedVars with
-        | Some boxName ->
+        match ctx.BoxedVars.TryGetValue v with
+        | true, boxName ->
             // Variable is boxed — store value into the pre-allocated box.
             // Resolve box pointer through EnvVars (inside closure) or EVar (body scope).
             let storeVal = wrapBoxStoreVal v (rewriteExpr ctx e)
@@ -810,18 +816,18 @@ let private rewriteStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
                 match Map.tryFind boxName ctx.EnvVars with
                 | Some slot -> C.SStoreBox(C.EEnvGet slot, storeVal)
                 | None -> C.SStoreBox(C.EVar boxName, storeVal)
-        | None -> C.SLet(v, rewriteExpr ctx e)
+        | _ -> C.SLet(v, rewriteExpr ctx e)
     | C.SSet(v, e) ->
         let storeVal () = wrapBoxStoreVal v (rewriteExpr ctx e)
         match Map.tryFind v ctx.EnvVars with
         | Some slot -> C.SStoreBox(C.EEnvGet slot, storeVal ())
         | None ->
-            match Map.tryFind v ctx.BoxedVars with
-            | Some boxName ->
+            match ctx.BoxedVars.TryGetValue v with
+            | true, boxName ->
                 match Map.tryFind boxName ctx.EnvVars with
                 | Some slot -> C.SStoreBox(C.EEnvGet slot, storeVal ())
                 | None -> C.SStoreBox(C.EVar boxName, storeVal ())
-            | None ->
+            | _ ->
                 // Check if target is a closure variable (LetRec function name with closure).
                 // Without this, reads go through closure var but writes bypass it.
                 match Map.tryFind v ctx.ClosureVars with
@@ -969,17 +975,16 @@ let private indexCallers follows (refs: Map<Ident, Set<Ident>>) =
 /// A plain sibling takes its lexical captures as trailing arguments. Propagate
 /// those requirements through its callers, including chains and cycles, but do
 /// not cross a closure call: its canonical object supplies its own environment.
-let private propagateCaptures follows refs (initial: Map<Ident, Set<C.Var>>) =
+let private propagateCaptures follows refs (captures: Dictionary<Ident, Set<C.Var>>) =
     let callers = indexCallers follows refs
-    if callers.Count = 0 then initial
-    else
+    if callers.Count <> 0 then
         // Iterative Kosaraju. Visit callers first so components of the
         // original graph are emitted callee-first. Each plain recursive
         // component needs one shared union; closure edges stop propagation.
         let seen = System.Collections.Generic.HashSet<Ident>()
         let order = System.Collections.Generic.Stack<Ident>()
         let work = System.Collections.Generic.Stack<struct (Ident * bool)>()
-        for KeyValue(name,_) in initial do
+        for KeyValue(name,_) in refs do
             if not (seen.Contains name) then
                 work.Push(struct (name,false))
                 while work.Count > 0 do
@@ -992,7 +997,8 @@ let private propagateCaptures follows refs (initial: Map<Ident, Set<C.Var>>) =
                         | _ -> ()
         seen.Clear()
         let members = ResizeArray<Ident>()
-        let mutable result = initial
+        // Publish a component only after computing its entire union. Until
+        // then all its members still hold their original requirements.
         while order.Count > 0 do
             let root = order.Pop()
             if seen.Add root then
@@ -1003,20 +1009,18 @@ let private propagateCaptures follows refs (initial: Map<Ident, Set<C.Var>>) =
                 while i < members.Count do
                     let v = members.[i]
                     i <- i + 1
-                    needed <- Set.union needed initial.[v]
+                    needed <- Set.union needed captures.[v]
                     for target in refs.[v] do
                         if follows target && target <> v then
                             if seen.Add target then members.Add target
-                            else needed <- Set.union needed result.[target]
-                for v in members do
-                    if not (obj.ReferenceEquals(needed, initial.[v])) then result <- result.Add(v, needed)
-        result
+                            else needed <- Set.union needed captures.[target]
+                for v in members do captures.[v] <- needed
 
 /// Solve the monotone dependencies on the original, uniquified Core. A
 /// closure needs the captures of every plain helper it calls. A mutable or
 /// forward capture then needs a box, which promotes every other user, even
 /// across groups or in the opposite arm of a branch. No rewrite is speculative.
-let private planBoxes (gen: FreshGen) root =
+let private planBoxes (gen: FreshGen) (mutated: HashSet<Ident>) root =
     // Generated function labels can repeat in disjoint lexical groups
     // (e.g. two independent pairs of fulfilled/rejected callbacks). Only
     // edges *within* a group can use names; plan nodes are the definitions.
@@ -1034,8 +1038,7 @@ let private planBoxes (gen: FreshGen) root =
     let escapes = System.Collections.Generic.HashSet<C.FunDef>(funComparer)
     let queued = System.Collections.Generic.Queue<C.FunDef>()
     let promote name = if escapes.Add name then queued.Enqueue name
-    let mutated = setTargetsTerm root
-    let mutableFunctions = mutated |> Set.filter (cc().ModuleFunNames).Contains
+    let mutableFunctions = mutated |> Seq.filter (cc().ModuleFunNames).Contains |> Set.ofSeq
     let work = System.Collections.Generic.Stack<struct (C.FunDef option * Map<Ident,C.FunDef> * C.Term)>()
     let push parent visible t = work.Push(struct (parent,visible,t))
     push None Map.empty root
@@ -1044,9 +1047,9 @@ let private planBoxes (gen: FreshGen) root =
         match t with
         | C.TLetRec(fs,body) ->
             let group = fs |> List.map (fun f -> f.Name,f) |> Map.ofList
-            let scope = Map.foldBack Map.add group visible
+            let scope = if visible.IsEmpty then group else Map.foldBack Map.add group visible
             let names = group |> Map.keys |> Set.ofSeq
-            let free = computeFunFreeVars fs
+            let free = computeFunFreeVars names fs
             let refs = references t
             let groupCalls =
                 fs |> List.map (fun f -> f.Name, withinGroup Map.empty (references f.Body).All names) |> Map.ofList
@@ -1063,7 +1066,7 @@ let private planBoxes (gen: FreshGen) root =
                 let late =
                     if fv.IsEmpty then Set.empty
                     else fv |> Set.filter (fun v -> not (mutated.Contains v) && forward.Value.Contains v)
-                facts.[f] <- { Free = fv; Calls = groupCalls.[name]; Group = group; Forward = late }
+                facts.[f] <- { Free = fv; GroupCalls = groupCalls; Group = group; Forward = late }
                 for v in fv do addUser users v f
                 match parent with
                 | Some owner when Set.exists facts.[owner].Free.Contains fv -> addUser envUsers owner f
@@ -1124,19 +1127,19 @@ let private planBoxes (gen: FreshGen) root =
                 for v in info.Free do
                     if (mutated.Contains v || info.Forward.Contains v) && boxed.Add v then
                         forUsers users v promote
-                for callee in info.Calls do deps.Push info.Group.[callee]
+                for callee in info.GroupCalls.[target.Name] do deps.Push info.Group.[callee]
 
     // Ownership is by binding, not by the first closure encountered. A let
     // under a loop is fresh per iteration; parameters, rest and catch values
     // already exist at their entry and must seed the box with their value.
-    let mutable boxes = Map.empty
+    let boxes = Dictionary<Ident, Ident>(boxed.Count)
     let mutable mainEntry = []
     let entries = System.Collections.Generic.Dictionary<C.FunDef,C.Stmt list>(funComparer)
     let iterations = System.Collections.Generic.Dictionary<C.Term, C.Stmt list>(termComparer)
     let allocate owner region v init =
-        if boxed.Contains v && not (Map.containsKey v boxes) then
+        if boxed.Contains v && not (boxes.ContainsKey v) then
             let symbol = gen.FreshRef(Ident.name v + "_box")
-            boxes <- Map.add v symbol boxes
+            boxes.Add(v, symbol)
             let stmt = C.SLet(symbol, C.EAllocBox(wrapBoxInit v init))
             match owner,region with
             | None,None -> mainEntry <- stmt :: mainEntry
@@ -1176,12 +1179,12 @@ let private planBoxes (gen: FreshGen) root =
             | _ -> Walk.pushTerms (visit owner region) false t
         for v in boxed do
             if mutableFunctions.Contains v then
-                boxes <- Map.add v (gen.FreshRef(Ident.name v + "_closbox")) boxes
-            elif not (Map.containsKey v boxes) then allocate None None v (C.EVar v)
+                boxes.[v] <- gen.FreshRef(Ident.name v + "_closbox")
+            elif not (boxes.ContainsKey v) then allocate None None v (C.EVar v)
     let plan =
         { Escapes = escapes; Facts = facts; MutableFunctions = mutableFunctions
           MainEntry = mainEntry; Entries = entries; Iterations = iterations
-          Symbols = Map.values boxes |> Set.ofSeq }
+          Symbols = HashSet<Ident>(boxes.Values) }
     plan, boxes
 
 // Each sequence frame is one suspended rewrite phase: its yielded child is
@@ -1272,7 +1275,10 @@ let private convertLetRec (last: C.Term ref) (ctx: RewriteCtx) (funs: C.FunDef l
     if traceCCProgress then eprintfn "[cc-progress] phase=start sample=[%s]" (sample ())
     let gen = ctx.Gen
     let closureFuns, otherFuns = List.partition ctx.Plan.Escapes.Contains funs
-    let functions = funs |> List.fold (fun acc f -> Map.add f.Name f acc) ctx.Functions
+    let functions =
+        match funs with
+        | f :: _ when ctx.Functions.IsEmpty -> ctx.Plan.Facts.[f].Group
+        | _ -> funs |> List.fold (fun acc f -> Map.add f.Name f acc) ctx.Functions
     let ctx = { ctx with Functions = functions }
     if closureFuns.IsEmpty then
         let rewritten = ResizeArray<C.FunDef>()
@@ -1283,37 +1289,41 @@ let private convertLetRec (last: C.Term ref) (ctx: RewriteCtx) (funs: C.FunDef l
         yield Rewrite(ctx,body)
         last.Value <- C.TLetRec(List.ofSeq rewritten,last.Value)
     else
-        let needsClosureConversion name = ctx.Plan.Escapes.Contains functions.[name]
-        let funcNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
-        // Pending aliases only name enclosing groups, so the original
-        // intra-group graph remains exact after replacement.
-        let refs = funs |> List.map (fun f -> f.Name, ctx.Plan.Facts.[f].Calls) |> Map.ofList
-        let siblingRefs =
-            refs |> Map.map (fun name targets ->
-                let targets =
-                    targets |> Set.filter (fun target ->
-                        (target <> name || ctx.BoxedVars.ContainsKey target) && needsClosureConversion target)
-                if ctx.Plan.MutableFunctions.IsEmpty then targets
-                else
-                    (targets, setTargetsTerm functions.[name].Body)
-                    ||> Set.fold (fun acc v -> if funcNames.Contains v && ctx.BoxedVars.ContainsKey v then acc.Add v else acc))
+        // Pending aliases only name enclosing groups, so reuse the original
+        // sorted graph. Per-node lookups need neither ordering nor persistence.
+        let group = ctx.Plan.Facts.[closureFuns.Head]
+        let refs = group.GroupCalls
+        let escaping = HashSet<Ident>()
+        for f in closureFuns do escaping.Add f.Name |> ignore
+        let siblingRefs = Dictionary<Ident, Set<Ident>>()
+        let mutable boxNames = Set.empty
+        for KeyValue(name, edges) in refs do
+            if ctx.BoxedVars.ContainsKey name then boxNames <- Set.add name boxNames
+            let mutable targets =
+                edges |> Set.filter (fun target ->
+                    (target <> name || ctx.BoxedVars.ContainsKey target) && escaping.Contains target)
+            if not ctx.Plan.MutableFunctions.IsEmpty then
+                for v in setTargetsTerm group.Group.[name].Body do
+                    if ctx.BoxedVars.ContainsKey v && refs.ContainsKey v then targets <- Set.add v targets
+            siblingRefs.Add(name, targets)
+            boxNames <- Set.union boxNames targets
         let closureBoxMap =
-            siblingRefs
-            |> Map.fold (fun acc _ targets -> Set.union acc targets) (Set.filter ctx.BoxedVars.ContainsKey funcNames)
-            |> Set.fold (fun acc name ->
+            boxNames |> Set.fold (fun acc name ->
                 let box =
-                    match Map.tryFind name ctx.BoxedVars with
-                    | Some symbol -> symbol
-                    | None -> gen.FreshRef(Ident.name name + "_closbox")
+                    match ctx.BoxedVars.TryGetValue name with
+                    | true, symbol -> symbol
+                    | _ -> gen.FreshRef(Ident.name name + "_closbox")
                 Map.add name box acc) Map.empty
-        let needed =
-            refs |> Map.map (fun name _ ->
-                (sibFreeVars ctx functions.[name], siblingRefs.[name])
-                ||> Set.fold (fun captures target -> Set.add closureBoxMap.[target] captures))
-            |> propagateCaptures (needsClosureConversion >> not) refs
+        let needed = Dictionary<Ident, Set<Ident>>(siblingRefs.Count)
+        for KeyValue(name, f) in group.Group do
+            let captures =
+                (sibFreeVars ctx f, siblingRefs.[name])
+                ||> Set.fold (fun captures target -> Set.add closureBoxMap.[target] captures)
+            needed.Add(name, captures)
+        propagateCaptures (escaping.Contains >> not) refs needed
         let allNeededFreeVars =
             if ctx.EnvVars.IsEmpty then Set.empty
-            else needed |> Map.fold (fun acc _ free -> Set.union acc free) Set.empty
+            else refs |> Map.fold (fun acc name _ -> Set.union acc needed.[name]) Set.empty
 
         // Extract env-captured variables into locals before the LetRec. This makes
         // them available as EVar to non-escaping functions (which don't have an env
@@ -1366,9 +1376,9 @@ let private convertLetRec (last: C.Term ref) (ctx: RewriteCtx) (funs: C.FunDef l
                 (Map.empty, List.indexed captures)
                 ||> List.fold (fun env (slot, v) ->
                     let env = Map.add v slot env
-                    match Map.tryFind v ctx.BoxedVars with
-                    | Some box -> Map.add box slot env
-                    | None -> env)
+                    match ctx.BoxedVars.TryGetValue v with
+                    | true, box -> Map.add box slot env
+                    | _ -> env)
             let inner =
                 { ctx with EnvVars = env; CurrentFunc = Some f.Name; IsEscaping = true }
                 |> withSiblingBoxes f.Name
@@ -1378,7 +1388,7 @@ let private convertLetRec (last: C.Term ref) (ctx: RewriteCtx) (funs: C.FunDef l
             // expressions. Materialize the slots once at function entry.
             let nested = (references f.Body).HasGroup
             let extracts =
-                if not nested && otherFuns.IsEmpty && ctx.BoxedVars.IsEmpty &&
+                if not nested && otherFuns.IsEmpty && ctx.BoxedVars.Count = 0 &&
                    closureBoxMap.IsEmpty && envExtractStmts.IsEmpty then []
                 else env |> Map.toList |> List.map (fun (v,slot) -> C.SLet(v,C.EEnvGet slot))
             let body = enterScope inner f last.Value
@@ -1387,7 +1397,7 @@ let private convertLetRec (last: C.Term ref) (ctx: RewriteCtx) (funs: C.FunDef l
             // symbol to a trailing slot. All uses are already pointer uses;
             // neither this function nor its nested groups need a second pass.
             let extras =
-                if not nested || ctx.Plan.Symbols.IsEmpty then []
+                if not nested || ctx.Plan.Symbols.Count = 0 then []
                 else
                     shallowFreeVarsTerm body
                     |> Set.filter (fun v -> ctx.Plan.Symbols.Contains v && not (List.contains v pars))
@@ -1555,27 +1565,16 @@ let private isClosedDirectUnit (main: C.Term) =
     entryPrefix 256 main
 
 let private convertSlow (m: C.Module) : C.Module =
-    (cc().DefinedVarsTermCache).Clear()
-    (cc().FreeVarsTermCache).Clear()
-    (cc().References).Clear()
-    (cc().SetTargetsTermCache).Clear()
-    (cc().MutatedVarsTermCache).Clear()
-    (cc().SeqLetVarsTermCache).Clear()
-    cc().ModuleFunNames <-
-        let names = System.Collections.Generic.HashSet<Ident>()
-        let work = System.Collections.Generic.Stack<C.Term>()
-        work.Push m.Main
-        while work.Count > 0 do
-            match work.Pop() with
-            | C.TSeq(_, t) | C.TBlock t | C.TLoop t -> work.Push t
-            | C.TSeqTerm(a, b) | C.TIfTaggedBool(_, a, b) | C.TIfRawBool(_, a, b) | C.TTry(a, _, b) -> work.Push a; work.Push b
-            | C.TLetRec(funs, body) ->
-                for f in funs do
-                    names.Add f.Name |> ignore
-                    work.Push f.Body
-                work.Push body
-            | C.THalt _ | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> ()
-        Set.ofSeq names
+    // Both module-wide queries are membership tests. Collect them together;
+    // per-body assignment sets are only needed for mutable function bindings.
+    let names = cc().ModuleFunNames
+    let mutated = HashSet<Ident>()
+    Walk.iterTerm true (function
+        | C.TLetRec(fs, _) -> for f in fs do names.Add f.Name |> ignore
+        | C.TSeq(ss, _) ->
+            for s in ss do
+                match s with C.SSet(v, _) -> mutated.Add v |> ignore | _ -> ()
+        | _ -> ()) m.Main
     // Which variables hold raw 64-bit bits that the installed language pack wants
     // tagged through a box (the box value slot is 32-bit). None without a pack hook.
     cc().RawFloatVars <-
@@ -1587,7 +1586,7 @@ let private convertSlow (m: C.Module) : C.Module =
             (Set.count (cc().RawFloatVars))
             ((cc().RawFloatVars) |> Set.toList |> List.truncate 16 |> List.map Ident.toLabel |> String.concat ", ")
     let gen = FreshGen()
-    let plan, boxes = planBoxes gen m.Main
+    let plan, boxes = planBoxes gen mutated m.Main
     let ctx = {
         BoxedVars = boxes
         EnvVars = Map.empty
@@ -1602,7 +1601,7 @@ let private convertSlow (m: C.Module) : C.Module =
     }
     let rewritten = rewriteTerm ctx m.Main
     let main' = if plan.MainEntry.IsEmpty then rewritten else C.TSeq(plan.MainEntry,rewritten)
-    validateNoStaleBoxedAccess boxes main'
+    validateNoStaleBoxedAccess boxes plan.Symbols main'
     { C.Module.Main = main' }
 
 let convert (m: C.Module) : C.Module =
@@ -1616,8 +1615,7 @@ let convert (m: C.Module) : C.Module =
     let candidate =
         depth > 0 && (match cursor with C.TLetRec([_], _) -> true | _ -> false)
     if candidate && isClosedDirectUnit m.Main then
-        // This proof admits no boxing, but retain the same postcondition check.
-        validateNoStaleBoxedAccess Map.empty m.Main
         m
     else
-        convertSlow m
+        try convertSlow m
+        finally ConvertThread.Release()
