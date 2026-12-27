@@ -391,6 +391,9 @@ type SpillColors = {
     PeakLive: int
 }
 
+[<Struct>]
+type SmiBounds = { Lo: int64; Hi: int64 }
+
 type AllocCtx = {
     mutable FreeRegs: Reg list
     mutable FreeStackSlots: int list
@@ -411,7 +414,8 @@ type AllocCtx = {
     LocUsers: System.Collections.Generic.Dictionary<Location, int>
     VRegBindCounts: System.Collections.Generic.Dictionary<VReg, int>
     /// Single-definition registers whose low word is provably not a heap reference.
-    NonReferenceWords: System.Collections.Generic.HashSet<VReg>
+    /// A known Smi also carries its signed payload bounds.
+    NonReferenceWords: System.Collections.Generic.Dictionary<VReg, SmiBounds voption>
     KnownAllocPtrs: System.Collections.Generic.HashSet<VReg>
     KnownFreshHeapRefs: System.Collections.Generic.HashSet<VReg>
     GcHomes: System.Collections.Generic.Dictionary<VReg, int>
@@ -2035,11 +2039,118 @@ let private setKnownFreshHeapRef (ctx: AllocCtx) (vr: VReg) (isKnown: bool) =
     if isKnown then ctx.KnownFreshHeapRefs.Add vr |> ignore
     else ctx.KnownFreshHeapRefs.Remove vr |> ignore
 
+let private trySmiLit32 (atom: Atom) : int32 option =
+    match atom with
+    | Lit v when (v &&& Value.tagMask) = Value.smiTag ->
+        let w = int32 v
+        if int64 w = v || int64 (uint32 w) = v then Some w else None
+    | _ -> None
+
+let private smiLow = int64 System.Int32.MinValue >>> Value.smiShift
+let private smiHigh = int64 System.Int32.MaxValue >>> Value.smiShift
+
+let private bounds lo hi =
+    if lo < smiLow || hi > smiHigh then ValueNone
+    else ValueSome { Lo = lo; Hi = hi }
+
+let private registerBounds (ctx: AllocCtx) v =
+    match ctx.NonReferenceWords.TryGetValue v with
+    | true, range -> range
+    | _ -> ValueNone
+
+let private smiBounds ctx atom =
+    match atom with
+    | Vreg v -> registerBounds ctx v
+    | Lit _ ->
+        match trySmiLit32 atom with
+        | Some w ->
+            let n = int64 w >>> Value.smiShift
+            bounds n n
+        | _ -> ValueNone
+
+let private knownSmi ctx atom = (smiBounds ctx atom).IsSome
+
+// Block/loop parameters, mutable slots and reassigned function inputs cannot
+// acquire a fact from one predecessor. Immutable definitions need no rollback.
+let private recordSmi (ctx: AllocCtx) (dst: VReg) range =
+    match range with
+    | ValueSome _ when ctx.VRegBindCounts.[dst] = 1 -> ctx.NonReferenceWords.[dst] <- range
+    | _ -> ()
+
+type private BitwiseOp =
+    | BitAnd
+    | BitOr
+    | BitXor
+    | BitShl
+    | BitShr
+    | BitUShr
+
+[<return: Struct>]
+let private (|BitwiseBuiltin|_|) = function
+    | "js_bitand" -> ValueSome BitAnd
+    | "js_bitor" -> ValueSome BitOr
+    | "js_bitxor" -> ValueSome BitXor
+    | "js_shl" -> ValueSome BitShl
+    | "js_shr" -> ValueSome BitShr
+    | "js_ushr" -> ValueSome BitUShr
+    | _ -> ValueNone
+
+// Facts must hold on *every* normal return, including coercing calls. A Smi
+// mask forces the numeric operation (mixed BigInt throws), and the runtime
+// boxes its int32 result as a Smi exactly when it fits. In particular, |0
+// alone proves nothing, nor does the existence of a guarded fast path.
+let private bitwiseBounds op a b =
+    match op, a, b with
+    | BitAnd, ValueSome x, _ when x.Lo >= 0L -> bounds 0L x.Hi
+    | BitAnd, _, ValueSome y when y.Lo >= 0L -> bounds 0L y.Hi
+    | BitOr, ValueSome x, _ when x.Hi < 0L -> bounds x.Lo -1L
+    | BitOr, _, ValueSome y when y.Hi < 0L -> bounds y.Lo -1L
+    | (BitAnd | BitOr | BitXor), ValueSome _, ValueSome _ -> bounds smiLow smiHigh
+    | (BitShr | BitUShr), _, ValueSome y when y.Lo = y.Hi ->
+        let count = int y.Lo &&& 31
+        match op, a with
+        | BitShr, ValueSome x -> bounds (x.Lo >>> count) (x.Hi >>> count)
+        | BitShr, _ -> bounds (int64 System.Int32.MinValue >>> count) (int64 System.Int32.MaxValue >>> count)
+        | _, ValueSome x when x.Lo >= 0L -> bounds (x.Lo >>> count) (x.Hi >>> count)
+        | _ -> bounds 0L (int64 System.UInt32.MaxValue >>> count)
+    | BitShr, ValueSome x, _ -> bounds (min x.Lo 0L) (max x.Hi 0L)
+    | BitUShr, ValueSome x, _ when x.Lo >= 0L -> bounds 0L x.Hi
+    | BitShl, ValueSome x, ValueSome y when y.Lo = y.Hi ->
+        let count = int y.Lo &&& 31
+        bounds (x.Lo <<< count) (x.Hi <<< count)
+    | _ -> ValueNone
+
+let private resultBounds ctx primop args =
+    match primop, args with
+    | LowBuiltin (BitwiseBuiltin op), [a; b] -> bitwiseBounds op (smiBounds ctx a) (smiBounds ctx b)
+    | LowBuiltin "js_bitnot", [a] ->
+        match smiBounds ctx a with
+        | ValueSome x -> bounds (~~~x.Hi) (~~~x.Lo)
+        | _ -> ValueNone
+    | LowBuiltin ("to_number_runtime" | "to_numeric"), [a] -> smiBounds ctx a
+    | LowJsOp ((JsAdd | JsSub | JsMul) as op), [a; b] ->
+        match smiBounds ctx a, smiBounds ctx b with
+        | ValueSome x, ValueSome y ->
+            match op with
+            | JsAdd -> bounds (x.Lo + y.Lo) (x.Hi + y.Hi)
+            | JsSub -> bounds (x.Lo - y.Hi) (x.Hi - y.Lo)
+            | _ ->
+                // A negative factor times zero produces a heap -0.
+                let includesZero r = r.Lo <= 0L && r.Hi >= 0L
+                if (x.Lo < 0L && includesZero y) || (y.Lo < 0L && includesZero x) then ValueNone
+                else
+                    let ll, lh, hl, hh = x.Lo * y.Lo, x.Lo * y.Hi, x.Hi * y.Lo, x.Hi * y.Hi
+                    bounds (min (min ll lh) (min hl hh)) (max (max ll lh) (max hl hh))
+        | _ -> ValueNone
+    | _ -> ValueNone
+
 let private setKnownFactsFromAtom (ctx: AllocCtx) (dst: VReg) (atom: Atom) =
+    if dst.Kind = ValueKind.Value then recordSmi ctx dst (smiBounds ctx atom)
     setKnownAllocPtr ctx dst (atomIsKnownAllocPtr ctx atom)
     setKnownFreshHeapRef ctx dst (atomIsKnownFreshHeapRef ctx atom)
 
 let private setKnownFactsFromPrim (ctx: AllocCtx) (dst: VReg) (primop: Primop) (args: Atom list) =
+    if dst.Kind = ValueKind.Value then recordSmi ctx dst (resultBounds ctx primop args)
     setKnownAllocPtr ctx dst false
     setKnownFreshHeapRef ctx dst false
     match LowIR.primopBuiltinName primop, args with
@@ -3219,9 +3330,41 @@ type private JsOpSlowPathThread =
     static val mutable private frame: GcStackMap option
     static member RootFrame with get () = JsOpSlowPathThread.frame and set v = JsOpSlowPathThread.frame <- v
 
+// The result proof excludes overflow and -0, so no fallback or call frame
+// is needed. Keep the payload scaled on the left of a multiply.
+let private boundedArithmetic ctx op a b =
+    let delta atom kind (w: int32) =
+        seqList [
+            loadAtomTo ctx atom Reg.R0
+            Instr(Masm.alu kind Machine.W32 Reg.R0 Reg.R0 (Imm (int64 w - Value.smiTag)))
+        ]
+    match op, trySmiLit32 a, trySmiLit32 b with
+    | JsAdd, _, Some w -> delta a Add w
+    | JsAdd, Some w, _ -> delta b Add w
+    | JsSub, _, Some w -> delta a Sub w
+    | _ ->
+        seqList [
+            yield loadAtomTo ctx a Reg.R0
+            yield loadAtomTo ctx b Reg.R1
+            match op with
+            | JsAdd ->
+                yield Instr(Masm.alu Add Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
+                yield Instr(Masm.alu Sub Machine.W32 Reg.R0 Reg.R0 (Imm Value.smiTag))
+            | JsSub ->
+                yield Instr(Masm.alu Sub Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
+                yield Instr(Masm.alu Add Machine.W32 Reg.R0 Reg.R0 (Imm Value.smiTag))
+            | _ ->
+                yield Instr(Masm.alu Sub Machine.W32 Reg.R0 Reg.R0 (Imm Value.smiTag))
+                yield Instr(Masm.alu Sar Machine.W32 Reg.R1 Reg.R1 (Imm (int64 Value.smiShift)))
+                yield Instr(Masm.alu Mul Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
+                yield Instr(Masm.alu Or Machine.W32 Reg.R0 Reg.R0 (Imm Value.smiTag))
+        ]
+
 let private withJsOpSlowPathRootFrame (ctx: AllocCtx) (bound: VReg) (primop: Primop) (args: Atom list) (body: Expr) (emit: unit -> S) : S =
-    match primop with
-    | LowJsOp _ ->
+    match primop, args with
+    | LowJsOp ((JsAdd | JsSub | JsMul) as op), [a; b] when (registerBounds ctx bound).IsSome ->
+        boundedArithmetic ctx op a b
+    | LowJsOp _, _ ->
         let saved = JsOpSlowPathThread.RootFrame
         JsOpSlowPathThread.RootFrame <- tryBuildCallRootFrame ctx true "jsop" bound body args
         try emit ()
@@ -3428,13 +3571,6 @@ let private canSkipDeadPrimResultStore (ctx: AllocCtx) (vr: VReg) (primop: Primo
             | false, _ -> 0
         bindCount = 1 && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx body) vr)
 
-let private trySmiLit32 (atom: Atom) : int32 option =
-    match atom with
-    | Lit v when (v &&& Value.tagMask) = Value.smiTag ->
-        let w = int32 v
-        if int64 w = v || int64 (uint32 w) = v then Some w else None
-    | _ -> None
-
 let private flipCmpOp = function
     | Machine.Lt -> Machine.Gt
     | Machine.Le -> Machine.Ge
@@ -3452,13 +3588,27 @@ let private evalSmiCmp (cmp: Machine.Cmp) (wa: int32) (wb: int32) =
     | Machine.Ge -> wa >= wb
     | other -> invalidArg "cmp" (sprintf "unsupported JS SMI cmp: %A" other)
 
+// Compare signed tagged words directly. Keep non-literals in their original
+// registers so a remaining guard always tests the right operand.
+let private smiComparison ctx a b cc =
+    match trySmiLit32 a, trySmiLit32 b with
+    | _, Some w -> struct (loadAtomTo ctx a Reg.R0, CCmp(cc, Machine.W32, Reg.R0, Imm(int64 w)))
+    | Some w, _ -> struct (loadAtomTo ctx b Reg.R1, CCmp(flipCmpOp cc, Machine.W32, Reg.R1, Imm(int64 w)))
+    | _ ->
+        struct (seqList [loadAtomTo ctx a Reg.R0; loadAtomTo ctx b Reg.R1],
+                CCmp(cc, Machine.W32, Reg.R0, Rg Reg.R1))
+
+let private smiComparisonValue ctx a b cc =
+    let struct (load, cond) = smiComparison ctx a b cc
+    seqList [load; Instr(Mc.setCond cond Reg.R0); Instr(Mc.addImm Reg.R0 (int Tag.False))]
+
 type private BranchTest =
     | BranchTaggedBool of Atom
     | BranchRawBool of Atom
     | BranchRaxTaggedBool
     | BranchRaxScalarBool
     | BranchIntCmp of width: Width * unsignedCmp: bool * cmpOp: CmpOp * left: Atom * right: Atom
-    | BranchJsCmp of left: Atom * right: Atom * smiCC: Machine.Cmp * fallback: S
+    | BranchJsCmp of load: S * firstGuard: Reg * guardBoth: bool * condition: Cond * fallback: S
     | BranchPackPredicate of compare: S * condition: Cond
     | BranchAsciiPredicate of name: string * value: Atom
     | BranchFSharpStringLitPredicate of name: string * value: Atom * length: int64 * chars: int list
@@ -3830,64 +3980,20 @@ let private genBranchTest ctx test thenLabel elseLabel =
                 loadAtomTo ctx right Reg.R1
                 Br(cond, trueLabel, falseLabel)
             ]
-    | BranchJsCmp(left, right, smiCC, fallback) ->
-        match trySmiLit32 left, trySmiLit32 right with
-        | Some wa, Some wb ->
-            Goto (if evalSmiCmp smiCC wa wb then thenLabel else elseLabel)
-        | None, Some wb ->
-            let p = freshGuardLabel "jscmp"
-            let cmpSmi = p + "_smi"
-            let fb = p + "_fb"
-            LabelBlock [
-                p + "_chk", seqList [
-                    loadAtomTo ctx left Reg.R0
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask))
-                    Br(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fb, cmpSmi)
-                ]
-                cmpSmi, Br(CCmp(smiCC, Machine.W32, Reg.R0, Imm(int64 wb)), thenLabel, elseLabel)
-                fb, seqList [
-                    fallback
-                    Br(Cond.CEqualImm32(Reg.R0, 4), elseLabel, thenLabel)
-                ]
+    | BranchJsCmp(load, firstGuard, guardBoth, condition, fallback) ->
+        let p = freshGuardLabel "jscmp"
+        let chkB, cmpSmi, fb = p + "_chkb", p + "_smi", p + "_fb"
+        let guard reg next =
+            seqList [
+                Instr(Masm.alu And Machine.W64 Reg.R2 reg (Imm Value.tagMask))
+                Br(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fb, next)
             ]
-        | Some wa, None ->
-            let p = freshGuardLabel "jscmp"
-            let cmpSmi = p + "_smi"
-            let fb = p + "_fb"
-            LabelBlock [
-                p + "_chk", seqList [
-                    loadAtomTo ctx right Reg.R1
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm Value.tagMask))
-                    Br(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fb, cmpSmi)
-                ]
-                cmpSmi, Br(CCmp(flipCmpOp smiCC, Machine.W32, Reg.R1, Imm(int64 wa)), thenLabel, elseLabel)
-                fb, seqList [
-                    fallback
-                    Br(Cond.CEqualImm32(Reg.R0, 4), elseLabel, thenLabel)
-                ]
-            ]
-        | None, None ->
-            let p = freshGuardLabel "jscmp"
-            let chkB = p + "_chkb"
-            let cmpSmi = p + "_smi"
-            let fb = p + "_fb"
-            LabelBlock [
-                p + "_chka", seqList [
-                    loadAtomTo ctx left Reg.R0
-                    loadAtomTo ctx right Reg.R1
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask))
-                    Br(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fb, chkB)
-                ]
-                chkB, seqList [
-                    Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm Value.tagMask))
-                    Br(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fb, cmpSmi)
-                ]
-                cmpSmi, Br(CCmp(smiCC, Machine.W32, Reg.R0, Rg Reg.R1), thenLabel, elseLabel)
-                fb, seqList [
-                    fallback
-                    Br(Cond.CEqualImm32(Reg.R0, 4), elseLabel, thenLabel)
-                ]
-            ]
+        LabelBlock [
+            yield p + "_chk", seqList [load; guard firstGuard (if guardBoth then chkB else cmpSmi)]
+            if guardBoth then yield chkB, guard Reg.R1 cmpSmi
+            yield cmpSmi, Br(condition, thenLabel, elseLabel)
+            yield fb, seqList [fallback; Br(Cond.CEqualImm32(Reg.R0, int32 Tag.False), elseLabel, thenLabel)]
+        ]
     | BranchPackPredicate(compare, condition) ->
         seqList [compare; Br(condition, thenLabel, elseLabel)]
     | BranchAsciiPredicate(name, value) ->
@@ -3938,11 +4044,13 @@ let private genBranchTest ctx test thenLabel elseLabel =
                 fail, Goto elseLabel
             ]
 
-let private computeVRegBindCountsWithCapacity (capacity: int) (nonRefs: System.Collections.Generic.HashSet<VReg>) (expr: Expr) =
+let private computeVRegBindCountsWithCapacity (capacity: int) (nonRefs: System.Collections.Generic.Dictionary<VReg, SmiBounds voption>) (expr: Expr) =
     let counts = System.Collections.Generic.Dictionary<VReg, int>(capacity)
     let add v =
         match counts.TryGetValue(v) with
-        | true, count -> counts.[v] <- count + 1
+        | true, count ->
+            counts.[v] <- count + 1
+            if not (isNull nonRefs) then nonRefs.Remove v |> ignore
         | false, _ -> counts.[v] <- 1
     let work = System.Collections.Generic.Stack<Expr>()
     work.Push(expr)
@@ -3953,8 +4061,8 @@ let private computeVRegBindCountsWithCapacity (capacity: int) (nonRefs: System.C
             match cur with
             | LetPrim(v, LowOp(IOr (W32 | W64)), [Lit mask; _], body)
             | LetPrim(v, LowOp(IOr (W32 | W64)), [_; Lit mask], body)
-                when not (isNull nonRefs) && mask &&& 7L <> 0L ->
-                nonRefs.Add v |> ignore
+                when not (isNull nonRefs) && mask &&& Value.tagMask <> 0L ->
+                nonRefs.[v] <- ValueNone
                 add v
                 cur <- body
             | LetAtom(v, _, body)
@@ -4012,13 +4120,15 @@ let private computeVRegBindCounts nonRefs expr = computeVRegBindCountsWithCapaci
 
 /// `registers`: the function's register numbering (sizes the tables).
 let private bindingFacts (registers: LiveIndex) pars body =
-    let nonRefs = System.Collections.Generic.HashSet<VReg>()
+    let nonRefs = System.Collections.Generic.Dictionary<VReg, SmiBounds voption>()
     let counts = computeVRegBindCountsWithCapacity registers.Count nonRefs body
-    // Inputs (including block and loop parameters) need not have the tag of a
-    // later assignment. Only trust words whose sole producer proves a set tag bit.
-    if nonRefs.Count <> 0 then
-        for p in pars do nonRefs.Remove p |> ignore
-        nonRefs.RemoveWhere(fun v -> counts.[v] <> 1) |> ignore
+    // Count a reassigned function parameter's incoming value as a definition.
+    for p in pars do
+        match counts.TryGetValue p with
+        | true, n ->
+            counts.[p] <- n + 1
+            nonRefs.Remove p |> ignore
+        | _ -> ()
     struct (counts, nonRefs)
 
 /// Offer every safepoint node of `expr` (by reference, in pre-order: a node before its
@@ -4981,7 +5091,7 @@ let private storeBarrierAfter (ctx: AllocCtx) (width: Width) (ptr: Atom) (value:
             || atomIsKnownAllocPtr ctx ptr
             // Only the low word is proven. A wide write can cover a second traced
             // slot, regardless of the tag in its low word.
-            || (width = W32 && (match value with Vreg v -> ctx.NonReferenceWords.Contains v | _ -> false))
+            || (width = W32 && (match value with Vreg v -> ctx.NonReferenceWords.ContainsKey v | _ -> false))
         if provablyNoReference || noStoreBarrierBuiltins.Contains (builtinNameOfFunction CodegenThread.CurrentCompileFuncName) then Nil
         elif width = W64 then wideStoreBarrierCall ()
         else narrowStoreBarrierCall ()
@@ -5321,7 +5431,7 @@ let private genJsSetByValFastPath (ctx: AllocCtx) (builtins: BuiltinRegistry) (c
     let valueNoRef =
         match value with
         | Lit _ -> true
-        | Vreg v -> ctx.NonReferenceWords.Contains v
+        | Vreg v -> ctx.NonReferenceWords.ContainsKey v
     LabelBlock [
         (entry, seqList [
             Instr(genJsSetByValFastPathRaw ctx obj key value)
@@ -5339,38 +5449,30 @@ let private genJsSetByValFastPath (ctx: AllocCtx) (builtins: BuiltinRegistry) (c
         (doneLabel, Nil)
     ]
 
-type private JsBitwiseOp =
-    | BitAnd
-    | BitOr
-    | BitXor
-    | BitShl
-    | BitShr
-    | BitUShr
+let private guardSmi ctx (asm: Masm.Asm) atom reg fail =
+    if not (knownSmi ctx atom) then
+        asm.Emit(Masm.alu And Machine.W64 Reg.R2 reg (Imm Value.tagMask))
+        asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
 
-let private isSmiLiteralAtom (atom: Atom) =
-    match atom with
-    | Lit v -> (v &&& Value.tagMask) = Value.smiTag
-    | _ -> false
+let private guardSmiPair ctx asm a b fail =
+    guardSmi ctx asm a Reg.R0 fail
+    if a <> b then guardSmi ctx asm b Reg.R1 fail
 
 /// Fast path for JS bitwise binary builtins (`js_bitand`, `js_bitor`, `js_bitxor`,
 /// `js_shl`, `js_shr`, `js_ushr`) on 29-bit signed SMIs. Leaves R2 = 1 and R0 = tagged
 /// SMI result on hit, R2 = 0 on miss (non-SMI operand or shift overflow).
-let private genJsBitwiseBinaryFastPathRaw (ctx: AllocCtx) (op: JsBitwiseOp) (a: Atom) (b: Atom) =
+let private genJsBitwiseBinaryFastPathRaw (ctx: AllocCtx) (op: BitwiseOp) (a: Atom) (b: Atom) canMiss =
     asmBytes (fun asm ->
         let fail = asm.NewLabel()
         let fin = asm.NewLabel()
         asm.Emit(loadAtomToBytes ctx a Reg.R0)
-        if not (isSmiLiteralAtom a) then
-            asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask))
-            asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
+        guardSmi ctx asm a Reg.R0 fail
         match op, b with
         | BitOr, Lit v when (int64 (int32 v)) = Value.smiTag ->
             asm.Emit(Mc.mov32 Reg.R0 Reg.R0)
         | _ ->
             asm.Emit(loadAtomToBytes ctx b Reg.R1)
-            if not (isSmiLiteralAtom b) then
-                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm Value.tagMask))
-                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
+            if a <> b then guardSmi ctx asm b Reg.R1 fail
             match op with
             | BitAnd ->
                 asm.Emit(Masm.alu And Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
@@ -5389,31 +5491,37 @@ let private genJsBitwiseBinaryFastPathRaw (ctx: AllocCtx) (op: JsBitwiseOp) (a: 
                 asm.Emit(Masm.alu Sar Machine.W32 Reg.R0 Reg.R0 (Imm(int64 Value.smiShift)))
                 asm.Emit(Masm.alu Sar Machine.W32 Reg.R1 Reg.R1 (Imm(int64 Value.smiShift)))
                 asm.Emit(Masm.alu Shl Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
-                asm.Emit(Masm.alu Add Machine.W32 Reg.R2 Reg.R0 (Imm 0x10000000L))
-                asm.Branch(CCmp(GeU, Machine.W32, Reg.R2, Imm 0x20000000L), fail)
+                if canMiss then
+                    asm.Emit(Masm.alu Add Machine.W32 Reg.R2 Reg.R0 (Imm (-smiLow)))
+                    asm.Branch(CCmp(GeU, Machine.W32, Reg.R2, Imm (smiHigh - smiLow + 1L)), fail)
                 asm.Emit(Masm.alu Shl Machine.W32 Reg.R0 Reg.R0 (Imm(int64 Value.smiShift)))
                 asm.Emit(Masm.alu Or Machine.W32 Reg.R0 Reg.R0 (Imm Value.smiTag))
             | BitUShr ->
                 asm.Emit(Masm.alu Sar Machine.W32 Reg.R0 Reg.R0 (Imm(int64 Value.smiShift)))
                 asm.Emit(Masm.alu Sar Machine.W32 Reg.R1 Reg.R1 (Imm(int64 Value.smiShift)))
                 asm.Emit(Masm.alu Shr Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
-                asm.Branch(CCmp(GeU, Machine.W32, Reg.R0, Imm 0x10000000L), fail)
+                if canMiss then asm.Branch(CCmp(GeU, Machine.W32, Reg.R0, Imm (-smiLow)), fail)
                 asm.Emit(Masm.alu Shl Machine.W32 Reg.R0 Reg.R0 (Imm(int64 Value.smiShift)))
                 asm.Emit(Masm.alu Or Machine.W32 Reg.R0 Reg.R0 (Imm Value.smiTag))
-        asm.Emit(movImmBest Reg.R2 1L)
-        asm.Jump(fin)
-        asm.Bind fail
-        asm.Emit(Mc.zero Reg.R2)
-        asm.Bind fin)
+        if canMiss then
+            asm.Emit(movImmBest Reg.R2 1L)
+            asm.Jump(fin)
+            asm.Bind fail
+            asm.Emit(Mc.zero Reg.R2)
+            asm.Bind fin)
 
-let private genJsBitwiseBinaryFastPath (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSavedRegs: Reg list option) (name: string) (op: JsBitwiseOp) (a: Atom) (b: Atom) =
+let private genJsBitwiseBinaryFastPath (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSavedRegs: Reg list option) (name: string) (op: BitwiseOp) (a: Atom) (b: Atom) =
+    let x, y = smiBounds ctx a, smiBounds ctx b
+    let canMiss = x.IsNone || y.IsNone || (bitwiseBounds op x y).IsNone
+    let fast = Instr(genJsBitwiseBinaryFastPathRaw ctx op a b canMiss)
+    if not canMiss then fast else
     let p = freshGuardLabel name
     let entry = p + "_entry"
     let fallback = p + "_fallback"
     let doneLabel = p + "_done"
     LabelBlock [
         (entry, seqList [
-            Instr(genJsBitwiseBinaryFastPathRaw ctx op a b)
+            fast
             Br(Cond.CZero Reg.R2, fallback, doneLabel)
         ])
         (fallback, seqList [
@@ -5423,68 +5531,25 @@ let private genJsBitwiseBinaryFastPath (ctx: AllocCtx) (builtins: BuiltinRegistr
         (doneLabel, Nil)
     ]
 
-/// Fast path for `js_bitnot` on 29-bit signed SMIs.
-let private genJsBitNotFastPath (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSavedRegs: Reg list option) (a: Atom) =
-    let p = freshGuardLabel "js_bitnot"
-    let entry = p + "_entry"
-    let fallback = p + "_fallback"
-    let doneLabel = p + "_done"
-    let fastBytes =
-        asmBytes (fun asm ->
-            let fail = asm.NewLabel()
-            let fin = asm.NewLabel()
-            asm.Emit(loadAtomToBytes ctx a Reg.R0)
-            if not (isSmiLiteralAtom a) then
-                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask))
-                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
-            asm.Emit(movImmBest Reg.R1 0xFFFFFFF8L)
-            asm.Emit(Masm.alu Xor Machine.W32 Reg.R0 Reg.R0 (Rg Reg.R1))
-            asm.Emit(movImmBest Reg.R2 1L)
-            asm.Jump(fin)
-            asm.Bind fail
-            asm.Emit(Mc.zero Reg.R2)
-            asm.Bind fin)
-    LabelBlock [
-        (entry, seqList [
-            Instr(fastBytes)
-            Br(Cond.CZero Reg.R2, fallback, doneLabel)
-        ])
-        (fallback, seqList [
-            genRegisteredBuiltinCall ctx builtins callerSavedRegs "js_bitnot" [a]
-            Goto doneLabel
-        ])
-        (doneLabel, Nil)
-    ]
-
-/// Fast path for `to_number_runtime` / `to_numeric`: SMIs are already numeric values.
-let private genJsToNumberSmiFastPath (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSavedRegs: Reg list option) (name: string) (a: Atom) =
+/// Complement only payload bits. Numeric conversion leaves a Smi unchanged.
+let private genUnarySmiFastPath ctx builtins callerSavedRegs name a =
+    let result =
+        if name = "js_bitnot" then
+            Instr(Masm.alu Xor Machine.W32 Reg.R0 Reg.R0 (Imm (~~~Value.tagMask)))
+        else Instr(Mc.mov32 Reg.R0 Reg.R0)
+    let load = loadAtomTo ctx a Reg.R0
+    if knownSmi ctx a then seqList [load; result] else
     let p = freshGuardLabel name
-    let entry = p + "_entry"
-    let fallback = p + "_fallback"
-    let doneLabel = p + "_done"
-    let fastBytes =
-        asmBytes (fun asm ->
-            let fail = asm.NewLabel()
-            let fin = asm.NewLabel()
-            asm.Emit(loadAtomToBytes ctx a Reg.R0)
-            asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask))
-            asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
-            asm.Emit(Mc.mov32 Reg.R0 Reg.R0)
-            asm.Emit(movImmBest Reg.R2 1L)
-            asm.Jump(fin)
-            asm.Bind fail
-            asm.Emit(Mc.zero Reg.R2)
-            asm.Bind fin)
+    let hit, fallback, doneLabel = p + "_hit", p + "_fallback", p + "_done"
     LabelBlock [
-        (entry, seqList [
-            Instr(fastBytes)
-            Br(Cond.CZero Reg.R2, fallback, doneLabel)
-        ])
-        (fallback, seqList [
-            genRegisteredBuiltinCall ctx builtins callerSavedRegs name [a]
-            Goto doneLabel
-        ])
-        (doneLabel, Nil)
+        p + "_entry", seqList [
+            load
+            Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask))
+            Br(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fallback, hit)
+        ]
+        hit, seqList [result; Goto doneLabel]
+        fallback, seqList [genRegisteredBuiltinCall ctx builtins callerSavedRegs name [a]; Goto doneLabel]
+        doneLabel, Nil
     ]
 
 /// Inline 4-entry polymorphic Call-Site IC for `fn_call0`..`fn_call4`.
@@ -5813,6 +5878,7 @@ let private genJsRelationalCore
     match (if skipBothSmi then None, None else aLit, bLit) with
     | Some wa, Some wb ->
         Instr(movImmBest Reg.R0 (if evalSmiCmp smiCC wa wb then Tag.True else Tag.False))
+    | _ when knownSmi ctx a && knownSmi ctx b -> smiComparisonValue ctx a b smiCC
     | _ ->
         let slowAddr = BuiltinRegistry.getAddress builtins slowName
         let fastBytes =
@@ -5864,11 +5930,7 @@ let private genJsRelationalCore
                     | _ ->
                         asm.Emit(loadAtomToBytes ctx a Reg.R0)
                         asm.Emit(loadAtomToBytes ctx b Reg.R1)
-                        // Both-SMI check: (a & 7) == 1 && (b & 7) == 1
-                        asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask))
-                        asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), notBothSmi)
-                        asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm Value.tagMask))
-                        asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), notBothSmi)
+                        guardSmiPair ctx asm a b notBothSmi
                         asm.Emit(Mc.setCond (CCmp(smiCC, Machine.W32, Reg.R0, Rg Reg.R1)) Reg.R0)
                         asm.Emit(Mc.addImm Reg.R0 4)
                         asm.Emit(movImmBest Reg.R2 1L)
@@ -6003,13 +6065,15 @@ let private genJsStrictEqCore
     (isNe: bool)
     (a: Atom)
     (b: Atom)
+    (skipBothSmi: bool)
     : S =
-    let aLit = trySmiLit32 a
-    let bLit = trySmiLit32 b
+    let aLit = if skipBothSmi then None else trySmiLit32 a
+    let bLit = if skipBothSmi then None else trySmiLit32 b
     let smiCC = if isNe then Machine.Ne else Machine.Eq
     match aLit, bLit with
     | Some wa, Some wb ->
         Instr(movImmBest Reg.R0 (if evalSmiCmp smiCC wa wb then Tag.True else Tag.False))
+    | _ when knownSmi ctx a && knownSmi ctx b -> smiComparisonValue ctx a b smiCC
     | _ ->
         let slowAddr = BuiltinRegistry.getAddress builtins "strictEqual"
         let yes, no = if isNe then 4u, 5u else 5u, 4u
@@ -7082,8 +7146,7 @@ let rec private genPrimopWithCallerSaved
                         let fail = asm.NewLabel()
                         let fin = asm.NewLabel()
                         asm.Emit(loadAtomToBytes ctx dynAtom Reg.R0)
-                        asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask))
-                        asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
+                        guardSmi ctx asm dynAtom Reg.R0 fail
                         asm.Emit(Mc.sext32 Reg.R0 Reg.R0)
                         if delta <> 0L then
                             asm.Emit(Masm.alu Add Machine.W64 Reg.R0 Reg.R0 (Imm delta))
@@ -7111,10 +7174,7 @@ let rec private genPrimopWithCallerSaved
                     asmBytes (fun asm ->
                         let fail = asm.NewLabel()
                         let fin = asm.NewLabel()
-                        asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask))
-                        asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
-                        asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm Value.tagMask))
-                        asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
+                        guardSmiPair ctx asm a b fail
                         asm.Emit(Mc.sext32 Reg.R0 Reg.R0)
                         asm.Emit(Mc.sext32 Reg.R1 Reg.R1)
                         asm.Emit(Mc.add Reg.R0 Reg.R1)
@@ -7168,8 +7228,7 @@ let rec private genPrimopWithCallerSaved
                     let fail = asm.NewLabel()
                     let fin = asm.NewLabel()
                     asm.Emit(loadAtomToBytes ctx a Reg.R0)
-                    asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask))
-                    asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
+                    guardSmi ctx asm a Reg.R0 fail
                     asm.Emit(Mc.sext32 Reg.R0 Reg.R0)
                     if delta <> 0L then
                         asm.Emit(Masm.alu Sub Machine.W64 Reg.R0 Reg.R0 (Imm delta))
@@ -7196,8 +7255,7 @@ let rec private genPrimopWithCallerSaved
                     let fail = asm.NewLabel()
                     let fin = asm.NewLabel()
                     asm.Emit(loadAtomToBytes ctx b Reg.R1)
-                    asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm Value.tagMask))
-                    asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
+                    guardSmi ctx asm b Reg.R1 fail
                     asm.Emit(movImmBest Reg.R0 lhs)
                     asm.Emit(Mc.sext32 Reg.R1 Reg.R1)
                     asm.Emit(Mc.sub Reg.R0 Reg.R1)
@@ -7222,10 +7280,7 @@ let rec private genPrimopWithCallerSaved
                 asmBytes (fun asm ->
                     let fail = asm.NewLabel()
                     let fin = asm.NewLabel()
-                    asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask))
-                    asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
-                    asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm Value.tagMask))
-                    asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
+                    guardSmiPair ctx asm a b fail
                     asm.Emit(Mc.sext32 Reg.R0 Reg.R0)
                     asm.Emit(Mc.sext32 Reg.R1 Reg.R1)
                     asm.Emit(Mc.sub Reg.R0 Reg.R1)
@@ -7268,16 +7323,14 @@ let rec private genPrimopWithCallerSaved
                 | Some wa ->
                     asm.Emit(movImmBest Reg.R0 (int64 wa >>> Value.smiShift))
                 | None ->
-                    asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask))
-                    asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
+                    guardSmi ctx asm a Reg.R0 fail
                     asm.Emit(Mc.sext32 Reg.R0 Reg.R0)
                     asm.Emit(Mc.sarImm Reg.R0 Value.smiShift)
                 match bLit with
                 | Some wb ->
                     asm.Emit(movImmBest Reg.R1 (int64 wb >>> Value.smiShift))
                 | None ->
-                    asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm Value.tagMask))
-                    asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
+                    if a <> b then guardSmi ctx asm b Reg.R1 fail
                     asm.Emit(Mc.sext32 Reg.R1 Reg.R1)
                     asm.Emit(Mc.sarImm Reg.R1 Value.smiShift)
                 // Save combined sign of operands in R2 before mul overwrites R0 (Mc.mul leaves R2 intact).
@@ -7327,14 +7380,11 @@ let rec private genPrimopWithCallerSaved
                 let frac = asm.NewLabel()
                 let fracFail = asm.NewLabel()
                 let fin = asm.NewLabel()
-                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
-                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), fail)
-                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm 7L))
-                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), fail)
+                guardSmiPair ctx asm a b fail
                 asm.Emit(Mc.sext32 Reg.R0 Reg.R0)
-                asm.Emit(Mc.sarImm Reg.R0 3)
+                asm.Emit(Mc.sarImm Reg.R0 Value.smiShift)
                 asm.Emit(Mc.sext32 Reg.R1 Reg.R1)
-                asm.Emit(Mc.sarImm Reg.R1 3)
+                asm.Emit(Mc.sarImm Reg.R1 Value.smiShift)
                 asm.Branch(CZero Reg.R1, fail)
                 asm.Emit(Mc.push [Reg.R0; Reg.R1])
                 asm.Emit(Masm.divRem true Machine.W64 (ValueSome Reg.R0) (ValueSome Reg.R2) Reg.R0 Reg.R1)
@@ -7399,14 +7449,11 @@ let rec private genPrimopWithCallerSaved
                 let fail = asm.NewLabel()
                 let remTag = asm.NewLabel()
                 let fin = asm.NewLabel()
-                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
-                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), fail)
-                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm 7L))
-                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), fail)
+                guardSmiPair ctx asm a b fail
                 asm.Emit(Mc.sext32 Reg.R0 Reg.R0)
-                asm.Emit(Mc.sarImm Reg.R0 3)
+                asm.Emit(Mc.sarImm Reg.R0 Value.smiShift)
                 asm.Emit(Mc.sext32 Reg.R1 Reg.R1)
-                asm.Emit(Mc.sarImm Reg.R1 3)
+                asm.Emit(Mc.sarImm Reg.R1 Value.smiShift)
                 asm.Branch(CZero Reg.R1, fail)
                 asm.Emit(Masm.divRem true Machine.W64 (ValueSome Reg.R0) (ValueSome Reg.R2) Reg.R0 Reg.R1)
                 asm.Branch(CNotZero Reg.R2, remTag)
@@ -7452,7 +7499,7 @@ let rec private genPrimopWithCallerSaved
         // integer, or two small integers, are unequal. Everything else (a heap number,
         // two strings, two BigInts, a number against a small integer) is the shared
         // strictEqual of the baseline tier, in the JS-operator frame.
-        genJsStrictEqCore ctx builtins (op = JsStrictNe) a b
+        genJsStrictEqCore ctx builtins (op = JsStrictNe) a b false
 
     | LowJsOp((JsEq | JsNe) as op), [a; b] ->
         // Loose equality / inequality: collapsed into a single asmBytes fast path.
@@ -7544,10 +7591,9 @@ let rec private genPrimopWithCallerSaved
             asmBytes (fun asm ->
                 let fail = asm.NewLabel()
                 let fin = asm.NewLabel()
-                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
-                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), fail)
+                guardSmi ctx asm a Reg.R0 fail
                 asm.Emit(Mc.mov32 Reg.R2 Reg.R0)
-                asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 1L), fail)
+                asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm Value.smiTag), fail)
                 asm.Emit(movImmBest Reg.R1 (int64 smiMin))
                 asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Rg Reg.R1), fail)
                 asm.Emit(Mc.mov Reg.R1 Reg.R0)
@@ -7877,32 +7923,12 @@ let rec private genPrimopWithCallerSaved
     | LowBuiltin("obj_set_by_val_strict"), [obj; key; value] when BuiltinRegistry.isRegistered builtins "obj_set_by_val_strict" ->
         genJsSetByValFastPath ctx builtins callerSavedRegs "obj_set_by_val_strict" obj key value
 
-    | LowBuiltin("js_bitand"), [a; b] when BuiltinRegistry.isRegistered builtins "js_bitand" ->
-        genJsBitwiseBinaryFastPath ctx builtins callerSavedRegs "js_bitand" BitAnd a b
+    | LowBuiltin (BitwiseBuiltin op as name), [a; b] when BuiltinRegistry.isRegistered builtins name ->
+        genJsBitwiseBinaryFastPath ctx builtins callerSavedRegs name op a b
 
-    | LowBuiltin("js_bitor"), [a; b] when BuiltinRegistry.isRegistered builtins "js_bitor" ->
-        genJsBitwiseBinaryFastPath ctx builtins callerSavedRegs "js_bitor" BitOr a b
-
-    | LowBuiltin("js_bitxor"), [a; b] when BuiltinRegistry.isRegistered builtins "js_bitxor" ->
-        genJsBitwiseBinaryFastPath ctx builtins callerSavedRegs "js_bitxor" BitXor a b
-
-    | LowBuiltin("js_shl"), [a; b] when BuiltinRegistry.isRegistered builtins "js_shl" ->
-        genJsBitwiseBinaryFastPath ctx builtins callerSavedRegs "js_shl" BitShl a b
-
-    | LowBuiltin("js_shr"), [a; b] when BuiltinRegistry.isRegistered builtins "js_shr" ->
-        genJsBitwiseBinaryFastPath ctx builtins callerSavedRegs "js_shr" BitShr a b
-
-    | LowBuiltin("js_ushr"), [a; b] when BuiltinRegistry.isRegistered builtins "js_ushr" ->
-        genJsBitwiseBinaryFastPath ctx builtins callerSavedRegs "js_ushr" BitUShr a b
-
-    | LowBuiltin("js_bitnot"), [a] when BuiltinRegistry.isRegistered builtins "js_bitnot" ->
-        genJsBitNotFastPath ctx builtins callerSavedRegs a
-
-    | LowBuiltin("to_number_runtime"), [a] when BuiltinRegistry.isRegistered builtins "to_number_runtime" ->
-        genJsToNumberSmiFastPath ctx builtins callerSavedRegs "to_number_runtime" a
-
-    | LowBuiltin("to_numeric"), [a] when BuiltinRegistry.isRegistered builtins "to_numeric" ->
-        genJsToNumberSmiFastPath ctx builtins callerSavedRegs "to_numeric" a
+    | LowBuiltin (("js_bitnot" | "to_number_runtime" | "to_numeric") as name), [a]
+        when BuiltinRegistry.isRegistered builtins name ->
+        genUnarySmiFastPath ctx builtins callerSavedRegs name a
 
     | LowBuiltin(("fn_call0" | "fn_call1" | "fn_call2" | "fn_call3" | "fn_call4") as name), args
         when CodegenThread.AotState.IsNone && allocCallICSlotFn.IsSome && funcTableBaseAddr <> 0L && BuiltinRegistry.isRegistered builtins name ->
@@ -7950,16 +7976,22 @@ let private genPrimopEffectOnlyWithCallerSaved
 let private tryDirectJsCmpBranch (ctx: AllocCtx) (builtins: BuiltinRegistry) (vr: VReg) (primop: Primop) (args: Atom list) (body: Expr) : BranchTest option =
     match primop, args with
     | LowJsOp(op), [a; b] ->
+        let make cc emitFallback =
+            match trySmiLit32 a, trySmiLit32 b with
+            | Some wa, Some wb ->
+                Some(BranchTaggedBool(Lit(if evalSmiCmp cc wa wb then Tag.True else Tag.False)))
+            | _ ->
+                let struct (load, cond) = smiComparison ctx a b cc
+                let checkA = not (knownSmi ctx a)
+                let checkB = a <> b && not (knownSmi ctx b)
+                if not checkA && not checkB then Some(BranchPackPredicate(load, cond))
+                else
+                    let fallback = withJsOpSlowPathRootFrame ctx vr primop args body emitFallback
+                    Some(BranchJsCmp(load, (if checkA then Reg.R0 else Reg.R1), checkA && checkB, cond, fallback))
         let makeRel smiCC strCC strLenCC floatCC slowName swapped =
-            let fallback =
-                withJsOpSlowPathRootFrame ctx vr primop args body (fun () ->
-                    genJsRelationalCore ctx builtins a b smiCC strCC strLenCC floatCC slowName swapped true)
-            Some(BranchJsCmp(a, b, smiCC, fallback))
+            make smiCC (fun () -> genJsRelationalCore ctx builtins a b smiCC strCC strLenCC floatCC slowName swapped true)
         let makeStrict isNe smiCC =
-            let fallback =
-                withJsOpSlowPathRootFrame ctx vr primop args body (fun () ->
-                    genJsStrictEqCore ctx builtins isNe a b)
-            Some(BranchJsCmp(a, b, smiCC, fallback))
+            make smiCC (fun () -> genJsStrictEqCore ctx builtins isNe a b true)
         match op with
         | JsLt -> makeRel Machine.Lt LtU LtU FLt "jsLessThan" false
         | JsLe -> makeRel Machine.Le LtU LeU FLe "jsLessOrEqual" false
@@ -8038,8 +8070,9 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
         current <- body
     let emitPureStep stepExpr =
         match stepExpr with
-        | LetAtom(vr, Vreg src, body) when tryCoalesceCopy ctx vr src ->
-            advance body [Vreg src]
+        | LetAtom(vr, (Vreg src as atom), body) when tryCoalesceCopy ctx vr src ->
+            if vr.Kind = ValueKind.Value then recordSmi ctx vr (smiBounds ctx atom)
+            advance body [atom]
         | LetAtom(vr, atom, body) ->
             let loc = allocate ctx vr
             setKnownFactsFromAtom ctx vr atom
@@ -10757,41 +10790,21 @@ let private jitEmitBranchTest (ctx: AllocCtx) (cfg: JitCfg) (block: int) test th
             jitLoadAtomTo ctx cfg cur right Reg.R1
             let cond, trueBlock, falseBlock = cmpBranchCondition width unsignedCmp cmpOp thenBlock elseBlock
             jitTerm cfg cur (CJcc(cond, trueBlock, falseBlock))
-    | BranchJsCmp(left, right, smiCC, fallback) ->
-        match trySmiLit32 left, trySmiLit32 right with
-        | Some wa, Some wb ->
-            jitTerm cfg block (CJmp (if evalSmiCmp smiCC wa wb then thenBlock else elseBlock))
-        | None, Some wb ->
-            let cmpSmi = jitNewBlock cfg
-            let fb = jitNewBlock cfg
-            jitLoadAtomTo ctx cfg block left Reg.R0
-            jitEmit cfg block (CRaw (Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask)))
-            jitTerm cfg block (CJcc(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fb, cmpSmi))
-            jitTerm cfg cmpSmi (CJcc(CCmp(smiCC, Machine.W32, Reg.R0, Imm(int64 wb)), thenBlock, elseBlock))
-            let fbEnd = jitFlattenS cfg fb fallback
-            jitTerm cfg fbEnd (CJcc(Cond.CEqualImm32(Reg.R0, 4), elseBlock, thenBlock))
-        | Some wa, None ->
-            let cmpSmi = jitNewBlock cfg
-            let fb = jitNewBlock cfg
-            jitLoadAtomTo ctx cfg block right Reg.R1
-            jitEmit cfg block (CRaw (Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm Value.tagMask)))
-            jitTerm cfg block (CJcc(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fb, cmpSmi))
-            jitTerm cfg cmpSmi (CJcc(CCmp(flipCmpOp smiCC, Machine.W32, Reg.R1, Imm(int64 wa)), thenBlock, elseBlock))
-            let fbEnd = jitFlattenS cfg fb fallback
-            jitTerm cfg fbEnd (CJcc(Cond.CEqualImm32(Reg.R0, 4), elseBlock, thenBlock))
-        | None, None ->
+    | BranchJsCmp(load, firstGuard, guardBoth, condition, fallback) ->
+        let start = jitFlattenS cfg block load
+        let cmpSmi = jitNewBlock cfg
+        let fb = jitNewBlock cfg
+        let guard src reg next =
+            jitEmit cfg src (CRaw (Masm.alu And Machine.W64 Reg.R2 reg (Imm Value.tagMask)))
+            jitTerm cfg src (CJcc(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fb, next))
+        if guardBoth then
             let chkB = jitNewBlock cfg
-            let cmpSmi = jitNewBlock cfg
-            let fb = jitNewBlock cfg
-            jitLoadAtomTo ctx cfg block left Reg.R0
-            jitLoadAtomTo ctx cfg block right Reg.R1
-            jitEmit cfg block (CRaw (Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask)))
-            jitTerm cfg block (CJcc(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fb, chkB))
-            jitEmit cfg chkB (CRaw (Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm Value.tagMask)))
-            jitTerm cfg chkB (CJcc(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), fb, cmpSmi))
-            jitTerm cfg cmpSmi (CJcc(CCmp(smiCC, Machine.W32, Reg.R0, Rg Reg.R1), thenBlock, elseBlock))
-            let fbEnd = jitFlattenS cfg fb fallback
-            jitTerm cfg fbEnd (CJcc(Cond.CEqualImm32(Reg.R0, 4), elseBlock, thenBlock))
+            guard start firstGuard chkB
+            guard chkB Reg.R1 cmpSmi
+        else guard start firstGuard cmpSmi
+        jitTerm cfg cmpSmi (CJcc(condition, thenBlock, elseBlock))
+        let fbEnd = jitFlattenS cfg fb fallback
+        jitTerm cfg fbEnd (CJcc(Cond.CEqualImm32(Reg.R0, int32 Tag.False), elseBlock, thenBlock))
     | BranchPackPredicate(compare, condition) ->
         let cur = jitFlattenS cfg block compare
         jitTerm cfg cur (CJcc(condition, thenBlock, elseBlock))
@@ -10870,8 +10883,9 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
         current <- body
     let emitPureStep stepExpr =
         match stepExpr with
-        | LetAtom(vr, Vreg src, body) when tryCoalesceCopy ctx vr src ->
-            advance body [Vreg src]
+        | LetAtom(vr, (Vreg src as atom), body) when tryCoalesceCopy ctx vr src ->
+            if vr.Kind = ValueKind.Value then recordSmi ctx vr (smiBounds ctx atom)
+            advance body [atom]
         | LetAtom(vr, atom, body) ->
             let loc = allocate ctx vr
             setKnownFactsFromAtom ctx vr atom

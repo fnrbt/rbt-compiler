@@ -8,5 +8,8 @@
     <Compile Include="Collections.fs" />
     <Compile Include="Trig.fs" />
     <Compile Include="Text.fs" />
+    <Compile Include="BigInt.fs" />
+    <Compile Include="Json.fs" />
+    <Compile Include="Compression.fs" />
   </ItemGroup>
 </Project>

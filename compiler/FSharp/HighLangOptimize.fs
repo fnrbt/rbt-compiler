@@ -18,6 +18,7 @@ let private optimizerSemanticValidationOptions : HL.SemanticValidationOptions = 
             FSharpSemantics
             JavaScriptSemantics
             WasmSemantics
+            DinahSemantics
             SharedAbiSemantics
             RuntimeSemantics
             MachineSemantics

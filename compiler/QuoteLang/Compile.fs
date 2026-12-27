@@ -447,6 +447,12 @@ let private registeredBuiltin name args =
         runtimeBuiltin name args
     | Js.IR.SemanticDomains.SharedAbiSemantics ->
         sharedAbiBuiltin name args
+    | Js.IR.SemanticDomains.WasmSemantics ->
+        HL.SemanticBuiltin(Js.IR.SemanticDomains.semanticBuiltinRef Js.IR.SemanticDomains.WasmSemantics name, args)
+    | Js.IR.SemanticDomains.DinahSemantics ->
+        HL.SemanticBuiltin(Js.IR.SemanticDomains.semanticBuiltinRef Js.IR.SemanticDomains.DinahSemantics name, args)
+    | Js.IR.SemanticDomains.MachineSemantics ->
+        HL.SemanticBuiltin(Js.IR.SemanticDomains.semanticBuiltinRef Js.IR.SemanticDomains.MachineSemantics name, args)
     | Js.IR.SemanticDomains.UnknownSemantics ->
         failwithf "registered builtin marker has no semantic domain: %s" name
 

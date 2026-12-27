@@ -665,6 +665,19 @@ type private CompletedTierJob = {
 }
 
 let private tierCellAddress = Js.Runtime.FuncTable.tierSiteAddress
+let inline private writeTierCell (addr: int64) (v: int64) =
+#if RJS_COMPILER_WORKER
+    ignore (addr, v)
+#else
+    Marshal.WriteInt64(nativeint addr, v)
+#endif
+let inline private readTierCell (addr: int64) : int64 =
+#if RJS_COMPILER_WORKER
+    ignore addr
+    0L
+#else
+    Marshal.ReadInt64(nativeint addr)
+#endif
 let private asyncQueueLock = obj()
 let private pendingTierSites = Dictionary<int, PendingTierSite>()
 let private inFlightTierSites = HashSet<int>()
@@ -732,7 +745,7 @@ let private commitPublishedTier (pending: PendingTierSite) (addr: int64) : int64
                         siblings.Add s
                 for s in siblings do
                     pendingTierSites.Remove s |> ignore
-                    Marshal.WriteInt64(nativeint (tierCellAddress s), -1L)
+                    writeTierCell (tierCellAddress s) -1L
         else
             inFlightBackedgeFtIdxs.Remove(pending.FtIdx) |> ignore
             committedBackedgeFtIdxs.Add(pending.FtIdx) |> ignore
@@ -743,11 +756,13 @@ let private commitPublishedTier (pending: PendingTierSite) (addr: int64) : int64
                         siblings.Add s
                 for s in siblings do
                     pendingTierSites.Remove s |> ignore
-                    Marshal.WriteInt64(nativeint (tierCellAddress s), -1L))
+                    writeTierCell (tierCellAddress s) -1L)
     pending.Publish addr
+#if !RJS_COMPILER_WORKER
     Marshal.WriteInt64(nativeint (tierCellAddress pending.Site) + 8n, addr)
     System.Threading.Thread.MemoryBarrier()
-    Marshal.WriteInt64(nativeint (tierCellAddress pending.Site), 0L)
+#endif
+    writeTierCell (tierCellAddress pending.Site) 0L
     if pending.Trace then
         match pending.LoopSite with
         | Some loop -> eprintfn "[tier-up] backedge FuncId=%d siteId=%d ftIdx=%d" pending.FuncId loop pending.FtIdx
@@ -855,7 +870,7 @@ let reportEnteredPageTiers () =
     lock asyncQueueLock (fun () ->
         for i = tierWitnesses.Count - 1 downto 0 do
             let struct (site, id, ftIdx, loopSite) = tierWitnesses.[i]
-            if Marshal.ReadInt64(nativeint (tierCellAddress site)) = -1L then
+            if readTierCell (tierCellAddress site) = -1L then
                 match loopSite with
                 | Some loop -> eprintfn "[tier-enter] backedge FuncId=%d siteId=%d ftIdx=%d" id loop ftIdx
                 | None -> eprintfn "[tier-enter] call FuncId=%d ftIdx=%d" id ftIdx
@@ -867,7 +882,7 @@ let private registerTierSite threshold funcId ftIdx loopSite (rejectPatch: unit 
     let remaining = int64 threshold + (if Option.isNone loopSite then 1L else 0L)
     let site = Js.Runtime.FuncTable.allocTierSite remaining
     let rejectSite () =
-        Marshal.WriteInt64(nativeint (tierCellAddress site), -1L)
+        writeTierCell (tierCellAddress site) -1L
         rejectPatch ()
     let entry = {
         Site = site
@@ -897,11 +912,13 @@ let invalidatePageTiers () =
         lock hlCompileLock (fun () ->
             lock asyncQueueLock (fun () ->
                 for KeyValue(site, _) in pendingTierSites do
-                    Marshal.WriteInt64(nativeint (tierCellAddress site), 0L)
+                    writeTierCell (tierCellAddress site) 0L
                 pendingTierSites.Clear()
                 for site in inFlightTierSites do
-                    Marshal.WriteInt64(nativeint (tierCellAddress site), 0L)
+                    writeTierCell (tierCellAddress site) 0L
+#if !RJS_COMPILER_WORKER
                     Marshal.WriteInt64(nativeint (tierCellAddress site) + 8n, 0L)
+#endif
                 inFlightTierSites.Clear()
                 inFlightCallFtIdxs.Clear()
                 committedCallFtIdxs.Clear()
@@ -911,8 +928,10 @@ let invalidatePageTiers () =
                 completedTierQueue.Clear()
                 Volatile.Write(&completedTierCount, 0)
                 for struct (site, ftIdx, oldEntry) in committedTierSites do
-                    Marshal.WriteInt64(nativeint (tierCellAddress site), 0L)
+                    writeTierCell (tierCellAddress site) 0L
+#if !RJS_COMPILER_WORKER
                     Marshal.WriteInt64(nativeint (tierCellAddress site) + 8n, 0L)
+#endif
                     if oldEntry <> 0L then Js.Runtime.FuncTable.patch ftIdx oldEntry
                 committedTierSites.Clear()
                 tierWitnesses.Clear())))
@@ -978,7 +997,7 @@ let private tierCompileDelegate = TierCompileDelegate(fun site ->
                             false
                         else
                             // -2L marks an in-flight async compile; both call and backedge probes branch past <= 0.
-                            Marshal.WriteInt64(nativeint (tierCellAddress site), -2L)
+                            writeTierCell (tierCellAddress site) -2L
                             inFlightTierSites.Add(site) |> ignore
                             if Option.isNone pending.LoopSite then
                                 inFlightCallFtIdxs.Add(pending.FtIdx) |> ignore
@@ -989,7 +1008,7 @@ let private tierCompileDelegate = TierCompileDelegate(fun site ->
                                             siblings.Add s
                                     for s in siblings do
                                         pendingTierSites.Remove s |> ignore
-                                        Marshal.WriteInt64(nativeint (tierCellAddress s), -1L)
+                                        writeTierCell (tierCellAddress s) -1L
                             else
                                 inFlightBackedgeFtIdxs.Add(pending.FtIdx) |> ignore
                                 if not pending.Trace && pendingTierSites.Count > 0 then
@@ -999,7 +1018,7 @@ let private tierCompileDelegate = TierCompileDelegate(fun site ->
                                             siblings.Add s
                                     for s in siblings do
                                         pendingTierSites.Remove s |> ignore
-                                        Marshal.WriteInt64(nativeint (tierCellAddress s), -1L)
+                                        writeTierCell (tierCellAddress s) -1L
                             asyncPendingQueue.Enqueue({ Pending = pending; Generation = gen; HeapBase = heapBase; Witness = witness })
                             ensureCompilerThreadStarted ()
                             Monitor.PulseAll(asyncQueueLock)
@@ -1015,9 +1034,14 @@ let private tierCompileDelegate = TierCompileDelegate(fun site ->
             pending.RejectSite ()
             0L)
 
+#if RJS_COMPILER_WORKER
+let tierCompileImportKey = "baseline:tier_compile"
+let tierCompileCallbackPtr () = 0L
+#else
 let private tierCompileHandle = System.Runtime.InteropServices.GCHandle.Alloc(tierCompileDelegate)
 let tierCompileImportKey = "baseline:tier_compile"
 let tierCompileCallbackPtr () = int64 (Marshal.GetFunctionPointerForDelegate tierCompileDelegate)
+#endif
 
 let private pendingLazyFunctions = Dictionary<int, PendingLazyFunction>()
 /// JS_PERFMAP: optional sink to register a B4-compiled function's
@@ -1153,6 +1177,14 @@ let private icSlotByteOffsetOffset = 16
 let private icSlotProtoValidityOffset = 20
 let private icSlotEntrySize = 16
 let private globalICVerifiedLexEpochOffset = 56 // entry3.ShapeId (unused by global ICs)
+#if RJS_COMPILER_WORKER
+let private globalLexicalEpochAddr () : int64 = int64 Js.CompilerWorker.RjsSession.globalLexicalEpochVa
+let private symbolNameByIndex = Dictionary<int32, string>()
+let private runtimeGlobalLexicals = HashSet<string>(StringComparer.Ordinal)
+let private bumpGlobalLexicalEpoch () = ()
+let globalLexicalEpochBumpImportKey = "baseline:global_lexical_epoch_bump"
+let globalLexicalEpochBumpCallbackPtr () = 0L
+#else
 let private globalLexicalEpochAddr : int64 =
     let p = Marshal.AllocHGlobal(8)
     Marshal.WriteInt64(p, 1L)
@@ -1176,6 +1208,7 @@ let private globalLexicalEpochBumpDelegate = GlobalLexicalEpochBumpDelegate(fun 
 let private globalLexicalEpochBumpHandle = System.Runtime.InteropServices.GCHandle.Alloc(globalLexicalEpochBumpDelegate)
 let globalLexicalEpochBumpImportKey = "baseline:global_lexical_epoch_bump"
 let globalLexicalEpochBumpCallbackPtr () = int64 (Marshal.GetFunctionPointerForDelegate globalLexicalEpochBumpDelegate)
+#endif
 let private stringPrimitiveProtoICGuardId = Js.Runtime.Context.ICGuardSentinel.StringPrimitivePrototype
 let private arrayPrototypeICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.ArrayPrototype
 let private ownDynMapICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.OwnDynMapEntry
@@ -1389,6 +1422,9 @@ let private localDisp (emitter: ThreadedEmitter) name =
         disp
 
 let private rootDispTableFor (rootDisps: int32 list) =
+#if RJS_COMPILER_WORKER
+    nativeint (Js.CompilerWorker.RjsSession.allocRoDataInt32sCached rootDisps)
+#else
     let mutable hash = 1469598103934665603L
     for disp in rootDisps do
         hash <- (hash ^^^ int64 disp) * 1099511628211L
@@ -1408,6 +1444,7 @@ let private rootDispTableFor (rootDisps: int32 list) =
         bucket.Add(rootDisps, ptr)
         rootDispTableCache.[hash] <- bucket
         ptr
+#endif
 
 let private markLocalRootDisp (emitter: ThreadedEmitter) disp =
     emitter.LocalRootDisps.Add disp |> ignore
@@ -1450,6 +1487,10 @@ let private tryStaticObjectLiteralNames props =
     if ok then Some(List.ofSeq names) else None
 
 let private allocateObjectLiteralStaticDescriptor (shape: Js.Object.Shape.Shape) (slotIndices: int list) =
+#if RJS_COMPILER_WORKER
+    let vals = [ yield int32 shape.Id; yield shape.SlotCount; yield slotIndices.Length; yield 0; yield! slotIndices ]
+    Js.CompilerWorker.RjsSession.allocRoDataInt32s vals
+#else
     let bytes = objectLiteralStaticDescriptorHeaderBytes + slotIndices.Length * 4
     let ptr = Marshal.AllocHGlobal(nativeint bytes)
     Marshal.WriteInt32(ptr, 0, int32 shape.Id)
@@ -1460,6 +1501,7 @@ let private allocateObjectLiteralStaticDescriptor (shape: Js.Object.Shape.Shape)
     |> List.iteri (fun i slot ->
         Marshal.WriteInt32(ptr, objectLiteralStaticDescriptorHeaderBytes + i * 4, slot))
     int64 ptr
+#endif
 
 let private tryCreateStaticObjectLiteralDescriptor (shapeRegistry: Js.Object.Shape.ShapeRegistry option) props =
     match shapeRegistry, tryStaticObjectLiteralNames props with
@@ -2260,16 +2302,22 @@ let private globalICSlotByName =
 let private allNamedICSlots = ResizeArray<int64>()
 
 let private writeNamedICMetadata (name: string) (addr: int64) =
+#if RJS_COMPILER_WORKER
+    Js.CompilerWorker.RjsSession.setNamedIcMeta addr name
+#else
     let struct(_, nameStr, propHash) = Js.Runtime.NameSymbols.internNameInfo name
     Js.Runtime.StructuredClone.registerPropertyNameWithHash propHash name
     Marshal.WriteInt32(nativeint addr + nativeint Js.Runtime.Context.ICDataNameStrOffset, int32 nameStr)
     Marshal.WriteInt32(nativeint addr + nativeint Js.Runtime.Context.ICDataNameMagicOffset, 0x344E4943)
     Marshal.WriteInt64(nativeint addr + nativeint Js.Runtime.Context.ICDataPropHashOffset, propHash)
+#endif
 
 let private allocEmptyICSlot () : int64 =
     let addr = int64 (Js.Compile.IcSlots.allocICSlot())
+#if !RJS_COMPILER_WORKER
     Marshal.WriteInt32(nativeint addr + 0n, 0)
     Marshal.WriteInt32(nativeint addr + 4n, 0)
+#endif
     allNamedICSlots.Add addr
     addr
 
@@ -2786,6 +2834,7 @@ let private compileActivationStub (jit: JitCompiler) (ftIdx: int) (actualAddr: i
     writePerfMappedBuffer jit (sprintf "b4_activation_stub_ft%d" ftIdx) buf
 
 let private forceMinorGcInLazyCallbackForTesting () =
+#if !RJS_COMPILER_WORKER
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_LAZY_FORCE_GC_IN_CALLBACK") = "1" then
         let gcAddr = Js.IR.LowCodeGen.getGcTrampoline()
         if gcAddr <> 0L then
@@ -2796,6 +2845,9 @@ let private forceMinorGcInLazyCallbackForTesting () =
             Js.Runtime.Heap.get().SyncWithNativeYoungState(
                 Js.Runtime.Context.readCtx (int Js.Runtime.Context.ContextOffsets.YoungFromBase),
                 Js.Runtime.Context.readCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr))
+#else
+    ()
+#endif
 
 /// R0 := normalize_heap_value(R0), from inside a framed word: the value is
 /// published on the eval stack (a root) for the duration of the call.
@@ -4442,7 +4494,13 @@ let private compileGlobalBindingReadICWordCore (throwIfMissing: bool) (jit: JitC
     // Skip global lexical cell hash probing and `currentNameSymbolDisp` store
     // when no global lexical declaration has been installed since this IC slot was
     // last verified against the lexical environment.
-    buf.MovImm(Reg.R11, int64 ((uint64 globalLexicalEpochAddr)))
+    buf.MovImm(Reg.R11, int64 ((uint64 (
+#if RJS_COMPILER_WORKER
+        globalLexicalEpochAddr ()
+#else
+        globalLexicalEpochAddr
+#endif
+    ))))
     buf.Load(Reg.R10, Reg.R11, 0)
     buf.Load(Reg.R1, Reg.R9, globalICVerifiedLexEpochOffset)
     let jeLexVerifiedPatch = buf.Branch(C.cmpR Eq Reg.R1 Reg.R10)
@@ -4460,7 +4518,13 @@ let private compileGlobalBindingReadICWordCore (throwIfMissing: bool) (jit: JitC
     buf.Add(evalSp, 8)
     buf.Return()
     buf.PatchHere(noLexicalPatch)
-    buf.MovImm(Reg.R11, int64 ((uint64 globalLexicalEpochAddr)))
+    buf.MovImm(Reg.R11, int64 ((uint64 (
+#if RJS_COMPILER_WORKER
+        globalLexicalEpochAddr ()
+#else
+        globalLexicalEpochAddr
+#endif
+    ))))
     buf.Load(Reg.R10, Reg.R11, 0)
     buf.Store(Reg.R9, globalICVerifiedLexEpochOffset, Reg.R10) // gc-store: native
     buf.Load32(Reg.R0, heapBase, currentNameSymbolDisp)
@@ -4634,7 +4698,13 @@ let private compileGlobalNamedWriteICWord (jit: JitCompiler) =
     let buf = B4Asm.Word(true)
 
     // Inputs: RAX = symbol_idx, R9 = ic_slot_addr.
-    buf.MovImm(Reg.R11, int64 ((uint64 globalLexicalEpochAddr)))
+    buf.MovImm(Reg.R11, int64 ((uint64 (
+#if RJS_COMPILER_WORKER
+        globalLexicalEpochAddr ()
+#else
+        globalLexicalEpochAddr
+#endif
+    ))))
     buf.Load(Reg.R10, Reg.R11, 0)
     buf.Load(Reg.R1, Reg.R9, globalICVerifiedLexEpochOffset)
     let jeLexVerifiedPatch = buf.Branch(C.cmpR Eq Reg.R1 Reg.R10)
@@ -4656,7 +4726,13 @@ let private compileGlobalNamedWriteICWord (jit: JitCompiler) =
     buf.PatchHere(notConstPatch)
     buf.Return()
     buf.PatchHere(noLexicalPatch)
-    buf.MovImm(Reg.R11, int64 ((uint64 globalLexicalEpochAddr)))
+    buf.MovImm(Reg.R11, int64 ((uint64 (
+#if RJS_COMPILER_WORKER
+        globalLexicalEpochAddr ()
+#else
+        globalLexicalEpochAddr
+#endif
+    ))))
     buf.Load(Reg.R10, Reg.R11, 0)
     buf.Store(Reg.R9, globalICVerifiedLexEpochOffset, Reg.R10) // gc-store: native
     buf.Load32(Reg.R0, heapBase, currentNameSymbolDisp)
@@ -10182,12 +10258,16 @@ and private compileFunctionBodyIntoSlot
             analyzeFunctionTree (Some concrete) layout.Locals concrete.Body
             |> buildFunctionLayouts layout.Tiering layout.GlobalLexicals layout.ParentEnvs
     let fn = concrete
+    let slowConstruct = fn.Kind <> Ordinary || fn.IsArrow || fn.IsMethod || fnUsesNewTarget fn
+#if RJS_COMPILER_WORKER
+    Js.Runtime.FuncTable.updateMetaSlowConstruct funcIdx slowConstruct
+#else
     let metaCell = nativeint (Js.Runtime.FuncTable.metaBaseAddress + int64 funcIdx * 16L)
     let curMeta = Marshal.ReadInt32(metaCell)
-    let slowConstruct = fn.Kind <> Ordinary || fn.IsArrow || fn.IsMethod || fnUsesNewTarget fn
     let updatedMeta = if slowConstruct then curMeta ||| metaSlowConstruct else curMeta &&& ~~~metaSlowConstruct
     if updatedMeta <> curMeta then
         Marshal.WriteInt32(metaCell, updatedMeta)
+#endif
     let profileEnabled = profile.IsSome
     let valueStackSlots, _ = measureTicks profileEnabled (fun () -> stmtListValueStackSlots fn.Body)
     // A generator is suspendable: one code blob, a normal entry and a resume entry
@@ -12120,7 +12200,11 @@ let private baselineV4LazyCompile (ftIdx: int32) =
                 installLazyStubsImpl pending.LazyJit childLazyStubs
                 pendingLazyFunctions.Remove idx |> ignore
                 let activationCounterAddr = Js.Runtime.FuncTable.activationCountAddress()
+#if !RJS_COMPILER_WORKER
                 Marshal.WriteInt64(activationCounterAddr, Marshal.ReadInt64(activationCounterAddr) + 1L)
+#else
+                ignore activationCounterAddr
+#endif
                 let newAllocPtr = Js.Runtime.Heap.get().FreePtr()
                 Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) newAllocPtr
                 forceMinorGcInLazyCallbackForTesting ()
@@ -12151,7 +12235,11 @@ let baselineLazyCompileImportKey = "baseline:lazy_compile"
 
 /// This process's entry point of the lazy-compile callback.
 let baselineLazyCompileCallbackPtr () : int64 =
+#if RJS_COMPILER_WORKER
+    0L
+#else
     int64 (Marshal.GetFunctionPointerForDelegate(ensureBaselineV4LazyCompileDelegate()))
+#endif
 
 let private compileBaselineV4LazyStubs (jit: JitCompiler) (deferrableIndices: ResizeArray<string * int>) =
     let entries =

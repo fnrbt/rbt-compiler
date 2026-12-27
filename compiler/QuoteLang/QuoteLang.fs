@@ -155,6 +155,60 @@ let heap_bytes_alloc (count: int64) (width: int64) : Val = Val 0
 [<QuoteBuiltin>]
 let bi_compare (_a: Val) (_b: Val) : int64 = 0L
 
+[<QuoteBuiltin>]
+let bi_from_i64 (_bits: int64) : Val = Val 0
+
+[<QuoteBuiltin>]
+let bi_from_smi (_v: Val) : Val = Val 0
+
+[<QuoteBuiltin>]
+let bi_to_smi_or_self (_v: Val) : Val = Val 0
+
+[<QuoteBuiltin>]
+let bi_from_float (_bits: int64) : Val = Val 0
+
+[<QuoteBuiltin>]
+let bi_negate (_v: Val) : Val = Val 0
+
+[<QuoteBuiltin>]
+let bi_not (_v: Val) : Val = Val 0
+
+[<QuoteBuiltin>]
+let bi_shift (_v: Val) (_count: int64) : Val = Val 0
+
+[<QuoteBuiltin>]
+let bi_shift_by (_v: Val) (_b: Val) (_direction: int64) : Val = Val 0
+
+[<QuoteBuiltin>]
+let bi_truncate (_v: Val) (_width: int64) (_signed: bool) : Val = Val 0
+
+[<QuoteBuiltin>]
+let bi_bitop (_a: Val) (_b: Val) (_op: int64) : Val = Val 0
+
+[<QuoteBuiltin>]
+let bi_addsub (_a: Val) (_b: Val) (_subtract: bool) : Val = Val 0
+
+[<QuoteBuiltin>]
+let bi_compare_float (_a: Val) (_bits: int64) : int64 = 0L
+
+[<QuoteBuiltin>]
+let bi_mul (_a: Val) (_b: Val) : Val = Val 0
+
+[<QuoteBuiltin>]
+let bi_divrem_raw (_a: Val) (_b: Val) (_remainder: bool) : Val = Val 0
+
+[<QuoteBuiltin>]
+let bi_pow_raw (_a: Val) (_b: Val) : Val = Val 0
+
+[<QuoteBuiltin>]
+let bi_float_bits (_v: Val) : int64 = 0L
+
+[<QuoteBuiltin>]
+let bi_string_raw (_v: Val) (_radix: int64) : Val = Val 0
+
+[<QuoteBuiltin>]
+let bi_from_string_raw (_text: Val) : Val = Val 0
+
 /// Throws the runtime's RangeError (the heap allocators' answer to a request no block can
 /// satisfy; the same builtin the checked allocation of LowCodeGen calls).
 [<QuoteBuiltin>]

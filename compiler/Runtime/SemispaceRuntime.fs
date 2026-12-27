@@ -56,6 +56,7 @@ type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool) =
     let rootHandles = ResizeArray<int64>()
     let mutable collectionCount = 0
     let mutable liveBytesAfterLastGc = 0L
+    let mutable postCollectionHook : (int64 -> int64 -> unit) option = None
 
     let readCtx offset = readI64 (ctxAddr + int64 offset)
     let writeCtx offset value = writeI64 (ctxAddr + int64 offset) value
@@ -246,6 +247,10 @@ type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool) =
                     rewriteSlot32 (scan + 8L + int64 (i * 4))
             scan <- scan + int64 size
 
+        match postCollectionHook with
+        | Some hook -> hook toStart free
+        | None -> ()
+
         if poison then
             let span = Span<byte>(nativeint fromBase |> NativeInterop.NativePtr.ofNativeInt<byte> |> NativeInterop.NativePtr.toVoidPtr, int sSize)
             span.Fill(0xCCuy)
@@ -288,6 +293,17 @@ type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool) =
 
     member _.GetRoot(handle: int) : int64 = rootHandles.[handle]
     member _.SetRoot(handle: int, value: int64) = rootHandles.[handle] <- value
+
+    member _.SetPostCollectionHook(hook: (int64 -> int64 -> unit) option) =
+        postCollectionHook <- hook
+
+    member _.ForEachLiveObject(startAddr: int64, endAddr: int64, visitor: int64 -> uint32 -> unit) =
+        let mutable cur = startAddr
+        while cur < endAddr do
+            let hdr = readU32 cur
+            let size = objectSizeAt cur hdr
+            visitor cur hdr
+            cur <- cur + int64 size
 
     member _.ForceCollect() =
         ignore (runCheneyCollection 0L 0L)

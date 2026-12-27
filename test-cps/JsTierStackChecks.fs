@@ -4107,6 +4107,56 @@ b79Suite(300)"""
     let gotVal = (int32 (uint32 t2b)) >>> 3
     expect (sprintf "b79 suite failed mask: %d" (-gotVal)) (gotVal > 0)
 
+let private b80SmiGuards _depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let source = """
+function guarded(x, y, limit, replace) {
+  var a = x & 255, b = y & 255;
+  var product = (a + 1) * (b + 1) - 1;
+  var negative = ~((a ^ b) >> 1);
+  if (negative >= 0) return -1;
+  if (!(0 < product)) return -1;
+  if (product <= negative) return -1;
+  if (a === limit) return -2;
+  if (limit < b) return -9;
+  var mixed = b;
+  if (replace) mixed = limit;
+  if (mixed + 1 !== (replace ? limit + 1 : b + 1)) return -3;
+
+  // A bounded result can still overflow on its next operation, or make -0.
+  var wide = x >>> 4;
+  if (wide === 268435455) {
+    if (wide + 1 <= wide || 0 >= wide * 2) return -4;
+    if ((wide << 1) !== 536870910 || (x >>> 0) !== 4294967295) return -5;
+    if ((x | 0) !== -1 || (x | 0) + 1 !== 0) return -6;
+  }
+  if (b === 0 && !Object.is(negative * b, -0)) return -7;
+  if (a === 0 && (x | 0) - 1 !== 536870911) return -8;
+  return product + negative;
+}
+guarded(7, 3, 4, false);
+guarded(7, 3, 4, false)"""
+    let opts =
+        [ "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"; "JS_HOT_CALL","1"
+          "JS_HOT_BACKEDGE","0"; "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+    try
+        environment opts (fun () ->
+            let run label expected js =
+                let entry = Engine.compilePageScript jit js
+                expectNumber label expected (Engine.runWithHeapNamedWithoutCheckpoint label entry)
+            run "b80 warmup" 28 source
+            expect "b80 async compiler timed out" (B4.waitForIdlePageTierCompilerForTesting 5000)
+            B4.drainCompletedPageTiers ()
+            run "b80 bounded arithmetic" 28 "guarded(7, 3, 4, false)"
+            expect "b80 guarded never entered Tier 2" ((captureTierTrace ()).Contains("[tier-enter] call FuncId=1 ", StringComparison.Ordinal))
+            run "b80 shift overflow and negative zero" 127 "guarded(-1, 0, 1, false)"
+            run "b80 coercion and reassignment" 28 """guarded("7", 3.5, "4", true)"""
+            run "b80 heap integer" 1 "guarded(536870912, 3, 4.5, true)"
+            run "b80 fractional comparison" -9 "guarded(7, 3, 2.5, false)"
+            run "b80 signed zero comparison" -2 "guarded(0, 3, -0, false)")
+    finally
+        Js.Program.resetForNavigation()
+
 let cases : (string * (int -> unit)) list =
     [ "gc-pushcatch-handler-phi", gcPushCatchHandlerPhiCase
       "js-idb-proxy-rest-spread", idbProxyRestAndSpreadTier
@@ -4126,6 +4176,7 @@ let cases : (string * (int -> unit)) list =
       "js-b77-osr-prefilter-and-default-policy", b77OsrPrefilterAndDefaultPolicy
       "js-b78-tier2-bitwise-fast", b78BitwiseFastPath
       "js-b79-tier2-branch-fusion-and-mul", b79BranchFusionAndMul
+      "js-b80-tier2-smi-guards", b80SmiGuards
       "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
       "js-tier-enter-backedge",promoted true; "js-tier-eobject-operands",objectTierOperands

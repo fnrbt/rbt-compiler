@@ -764,6 +764,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 store32i (a + blockLengthOff) (int32 count) |> ignore
                 int32 (heapRef a)
         @>
+        registerBuiltinGroup Js.Runtime.BigIntCore.operations.Raw
         registerBuiltinGroup Js.Runtime.BigInt.operations.Raw
 
         // Bridge-private fetch response factory slot. The function value is

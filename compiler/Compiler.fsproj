@@ -65,6 +65,7 @@
     <Compile Include="QuoteLang\JsObjectDef.fs" />
     <Compile Include="QuoteLang\Compile.fs" />
     <Compile Include="NamedFunctions.fs" />
+    <Compile Include="Runtime\BigIntCore.fs" />
 
     <!-- Backend configuration: the LanguagePack record and its install point -->
     <Compile Include="Backend.fs" />

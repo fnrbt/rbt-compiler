@@ -2803,6 +2803,98 @@ let private testJsLicmEnvSlotGetSafetyAndHoist () =
          && List.isEmpty (verifyKinds "jsLicmEnv" [rv 0] fwdOut)
          && List.isEmpty (verifyKinds "jsLicmEnvLoop" [rv 0] pureLoopOut))
 
+let private runJsIv expr =
+    let pass = Js.JavaScriptBackend.LowIRPasses.afterCse |> List.find (fun p -> p.Name = "js-iv")
+    pass.Run expr |> fst
+
+let private jsCounter start cmp limit stepOp amount =
+    MultiLabel [
+        "entry", [], GotoArgs("loop", [start])
+        "loop", [rv 1],
+            LetPrim(rv 2, LowJsOp cmp, [Vreg (rv 1); limit],
+                CaseTaggedBool(Vreg (rv 2),
+                    LetPrim(rv 3, LowJsOp stepOp, [Vreg (rv 1); amount], GotoArgs("loop", [Vreg (rv 3)])),
+                    Return(Vreg (rv 1))))
+    ]
+
+let private testJsCounterUnboxing () =
+    let smi n = Lit(jsMkSmi n)
+    let check expr expected =
+        let lowered = runJsIv expr
+        let intHeader =
+            match lowered with
+            | MultiLabel [_, [], _; _, pars, _] -> (List.last pars).Kind = ValueKind.Int
+            | _ -> false
+        let code, _ =
+            Js.Compile.Compile.compileLowProgramForTesting (Js.Program.ensureJitInitialized())
+                { Functions = []; Main = lowered }
+        let result = Js.Compile.Compile.runWithHeapNamed "js-iv" code
+        intHeader && List.isEmpty (verifyKinds "js-iv" [] lowered)
+        && countPrim (LowJsOp JsAdd) lowered = 0 && countPrim (LowJsOp JsSub) lowered = 0
+        && countPrim (LowOp(IAdd W64)) lowered = 1
+        && uint32 result = uint32 (jsMkSmi expected)
+
+    // The JS frontend emits !!(i < limit) and a ToNumeric + tag guard + join
+    // for i++. A second loop parameter must still receive a tagged copy of i.
+    let jump v = GotoArgs("updated", [Vreg v])
+    let update =
+        MultiLabel [
+            "dispatch", [],
+                CaseRawBool(Vreg (ri 8),
+                    LetPrim(rv 9, LowJsOp JsAdd, [Vreg (rv 6); smi 1], jump (rv 9)),
+                    LetPrim(rv 10, LowBuiltin "js_increment", [Vreg (rv 6)], jump (rv 10)))
+            "updated", [rv 11], GotoArgs("loop", [Vreg (rv 1); Vreg (rv 11)])
+        ]
+    let body =
+        LetPrim(rv 6, javaScriptLowBuiltin "to_numeric", [Vreg (rv 1)],
+            LetPrim(ri 7, LowOp(IAnd W64), [Vreg (rv 6); Lit Tag.Mask],
+                LetPrim(ri 8, LowOp(ICmp(W64, Eq)), [Vreg (ri 7); Lit Tag.Smi], update)))
+    let guarded =
+        MultiLabel [
+            "entry", [], GotoArgs("loop", [smi 99; smi -3])
+            "loop", [rv 0; rv 1],
+                LetPrim(rv 2, LowJsOp JsGt, [smi 3; Vreg (rv 1)],
+                    LetPrim(rv 3, javaScriptLowBuiltin "js_not", [Vreg (rv 2)],
+                        LetPrim(rv 4, LowJsOp JsNot, [Vreg (rv 3)],
+                            CaseTaggedBool(Vreg (rv 4), body, Return(Vreg (rv 0))))))
+        ]
+    let up = jsCounter (smi 268435450) JsLt (smi 268435454) JsAdd (smi 2)
+    let down = jsCounter (smi -268435450) JsGe (smi -268435456) JsSub (smi 1)
+    let disabled = withEnv "JS_LOWIR_OPT_JS_IV" "0" (fun () -> runJsIv up)
+    expect "JS LowIR unboxes bounded Smi counters, preserving signed exits and tagged loop-carried uses"
+        (check up 268435454
+         && check (jsCounter (smi 3) JsGe (smi -1) JsSub (smi 2)) -3
+         && check (jsCounter (smi -3) JsGt (smi 0) JsSub (smi 1)) -3
+         && check guarded 2
+         && countPrim (LowBuiltin "to_numeric") (runJsIv guarded) = 0
+         && countPrim (LowJsOp JsSub) (runJsIv down) = 1
+         && countPrim (LowJsOp JsAdd) disabled = 1)
+
+let private testJsCounterFallbacks () =
+    let smi n = Lit(jsMkSmi n)
+    let unchanged e = runJsIv e = e
+    let loop yes no =
+        MultiLabel [
+            "entry", [], GotoArgs("loop", [smi 0])
+            "loop", [rv 1], LetPrim(rv 2, LowJsOp JsLt, [Vreg (rv 1); smi 8], CaseTaggedBool(Vreg (rv 2), yes, no))
+        ]
+    let step = LetPrim(rv 3, LowJsOp JsAdd, [Vreg (rv 1); smi 1], GotoArgs("loop", [Vreg (rv 3)]))
+    let exit = Return(Vreg (rv 1))
+    let bypass = GotoArgs("loop", [Vreg (rv 0)])
+    expect "JS LowIR preserves overflow, possible -0, coercions, alternate inputs, live predicates and rebindings"
+        (unchanged (jsCounter (smi 268435454) JsLe (smi 268435455) JsAdd (smi 1))
+         && unchanged (jsCounter (smi 268435454) JsLt (smi 268435455) JsAdd (smi 2))
+         && unchanged (jsCounter (smi -268435455) JsGt (smi -268435456) JsSub (smi 2))
+         && unchanged (jsCounter (smi 0) JsLt (smi 8) JsMul (smi -1))
+         && unchanged (jsCounter (Vreg (rv 0)) JsLt (smi 8) JsAdd (smi 1))
+         && unchanged (jsCounter (smi 0) JsLt (Vreg (rv 0)) JsAdd (smi 1))
+         && unchanged (jsCounter (smi 0) JsLt (smi 8) JsAdd (Lit Tag.True))
+         && unchanged (jsCounter (smi 0) JsLt (smi 8) JsSub (smi 1))
+         && unchanged (loop step bypass)
+         && unchanged (loop (CaseTaggedBool(Vreg (rv 0), step, bypass)) exit)
+         && unchanged (loop step (Return(Vreg (rv 2))))
+         && unchanged (loop (LetAtom(rv 1, Vreg (rv 0), step)) exit))
+
 let private testJsPackLowIRPassesWired () =
     Js.Program.ensureJitInitialized () |> ignore
     let hasFold = packPassesBeforeCse |> List.exists (fun p -> p.Name = "js-fold")
@@ -2915,5 +3007,7 @@ let runAll () =
       testJsFoldCaseTaggedBoolAndOptOut
       testJsLicmStringLengthCseAndHoist
       testJsLicmEnvSlotGetSafetyAndHoist
+      testJsCounterUnboxing
+      testJsCounterFallbacks
       testJsPackLowIRPassesWired ]
     |> List.sumBy (fun test -> test ())
