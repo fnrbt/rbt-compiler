@@ -48,7 +48,6 @@ type JsTabContext(heapSize: int) =
     /// one tab's shape table and heap.
     static member ClearInlineCaches() =
         Js.Compile.BaselineV4.invalidateAllICSlots ()
-        Js.Compile.HlIcSeed.clearPerWorldCaches ()
         Js.Runtime.Builtins.resetIcYoungDirtyTable ()
 
     member _.Heap = heap

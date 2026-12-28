@@ -489,7 +489,7 @@ let private parallelUnits profile (ticks: int64[]) (started: int64) workers (uni
                 i sizes.[i] rank.[i] unitWorker.[i] (ms unitStart.[i]) (dur i)
     total, Array.max maxFrames
 
-let inline private checkedUnits profile (output: BinaryWriter option) builtins linkAddr importAddr (types: Wasm.FuncType[]) (typeIds: int[]) (validated: WasmIR.Module) =
+let inline private checkedUnits profile (output: BinaryWriter option) builtins linkAddr importAddr (types: Wasm.FuncType[]) canonical (typeIds: int[]) (validated: WasmIR.Module) =
     WasmEngine.WasmPack.install ()
     let count = validated.CallableSignatures.Length
     if count <> typeIds.Length then invalidOp "Inconsistent Wasm function descriptors"
@@ -498,7 +498,7 @@ let inline private checkedUnits profile (output: BinaryWriter option) builtins l
     let started = System.Diagnostics.Stopwatch.GetTimestamp()
     let counters = if profile then processCounters () else struct (0.0, 0.0, 0L)
     let allocated0 = GC.GetTotalAllocatedBytes false
-    let units = timed profile ticks 0 (fun () -> ValidatedUnits validated)
+    let units = timed profile ticks 0 (fun () -> ValidatedUnits(validated, types, canonical))
     if units.Count <> count then invalidOp "Inconsistent Wasm function units"
     let workers = min compileWorkers (max 1 count)
     let total, maxFrameBytes =
@@ -527,8 +527,7 @@ let inline private checkedUnits profile (output: BinaryWriter option) builtins l
                 (GC.GetTotalMemory false / 1048576L) (info.TotalCommittedBytes / 1048576L) (self.WorkingSet64 / 1048576L)
     chunks, total, maxFrameBytes
 
-let private unitTypeIds types (ast: Wasm.Module) =
-    let canonical = canonicalTypeIds types
+let private unitTypeIds (canonical: int[]) (ast: Wasm.Module) =
     [| for import in ast.Imports do
            match import.Desc with
            | Wasm.ImportFunc t -> yield canonical.[t]
@@ -606,7 +605,8 @@ let writeColdModule (source: byte[]) (output: Stream) =
     let validated = validateCold source |> Result.defaultWith invalidOp
     let ast = moduleAst validated
     let types = List.toArray ast.Types
-    let ids = unitTypeIds types ast
+    let canonical = canonicalTypeIds types
+    let ids = unitTypeIds canonical ast
     use w = new BinaryWriter(output, Text.Encoding.UTF8, true)
     w.Write(artifactStamp tag)
     w.Write(SHA256.HashData source)
@@ -625,7 +625,7 @@ let writeColdModule (source: byte[]) (output: Stream) =
                 writeColdUnit w bytes body main patches)
         | _ ->
             let builtins = BuiltinRegistry.fromMap (Map.ofList [InstanceLayout.LinkBuiltin, linkSymbol; InstanceLayout.ImportBuiltin, importSymbol])
-            let _, total, _ = checkedUnits profileCheckedCompilation (Some w) builtins linkSymbol importSymbol types ids validated
+            let _, total, _ = checkedUnits profileCheckedCompilation (Some w) builtins linkSymbol importSymbol types canonical ids validated
             total
     let elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started, System.Diagnostics.Stopwatch.GetTimestamp()).TotalMilliseconds
     eprintfn "[wasm-cold] tier=%s functions=%d emitted_bytes=%d elapsed_ms=%.1f"
@@ -819,26 +819,24 @@ let private compileCpsUnit (unit: HL.Module) (entryLabel: string voption) (sideE
         | _ -> invalidOp "Missing native Wasm tier-up entry"
     struct (bytes, offset, argumentWords))
 
-/// One speculative hot-call compilation. Bounded before any translation by
-/// the function's validated entry work and the module's code budget.
-let private compileCallUnit (validated: WasmIR.Module) (index: int) : struct (byte[] * int * int) voption =
-    let charges = WasmEngine.Validation.functionCharges validated
-    if index < 0 || index >= charges.Length then ValueNone
-    elif charges.[index] <= 0 || charges.[index] > TierUp.MaxSpeculativeWork then ValueNone
-    else
-        let unit = WasmEngine.ToIR.translateValidatedUnit validated index
-        ValueSome(compileCpsUnit unit ValueNone false)
+/// Both hooks bound translation before building IR. This is compiler work,
+/// not the execution charge debited on function entry.
+let private canPromote (units: ValidatedUnits) index =
+    let work = units.SizeEstimate index
+    work > 0 && work <= TierUp.MaxSpeculativeWork
+
+let private compileCallUnit (units: ValidatedUnits) (index: int) : struct (byte[] * int * int) voption =
+    if not (canPromote units index) then ValueNone
+    else ValueSome(compileCpsUnit (units.Translate index) ValueNone false)
 
 /// One speculative OSR compilation keyed by the validated loop site. The
 /// side-entry unit is selected by its own label because its `<main>` is a
 /// dummy; the snapshot must fit the invocation packet the loader reserved.
-let private compileOsrUnit (validated: WasmIR.Module) (site: LoopSite) (ordinal: int) (packetWords: int) :
+let private compileOsrUnit (units: ValidatedUnits) (site: LoopSite) (ordinal: int) (packetWords: int) :
         struct (byte[] * int * int) voption =
-    let charges = WasmEngine.Validation.functionCharges validated
-    if site.FunctionIndex < 0 || site.FunctionIndex >= charges.Length then ValueNone
-    elif charges.[site.FunctionIndex] <= 0 || charges.[site.FunctionIndex] > TierUp.MaxSpeculativeWork then ValueNone
+    if not (canPromote units site.FunctionIndex) then ValueNone
     else
-        match WasmEngine.ToIR.translateOsrEntry validated site ordinal with
+        match units.TranslateOsrEntry(site, ordinal) with
         | ValueSome entry when entry.SnapshotWords + 2 <= packetWords ->
             ValueSome(compileCpsUnit entry.Module (ValueSome entry.EntryLabel) true)
         | _ -> ValueNone
@@ -1033,7 +1031,7 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                            tier: string,
                            sites: LoopSite[],
                            hot: HotOptions voption,
-                           validatedForTierUp: WasmIR.Module option,
+                           tierUnits: ValidatedUnits option,
                            argumentReserve: int,
                            baselineBytes: int,
                            policy: EntryPolicy,
@@ -1294,10 +1292,10 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                     // marks the record attempted and never retries.
                     attemptedCalls.[index] <- true
                     writeWord (record + TierUp.CountdownWord) -2L
-                    match validatedForTierUp with
-                    | Some validated ->
+                    match tierUnits with
+                    | Some units ->
                         let compiled =
-                            try compileCallUnit validated index
+                            try compileCallUnit units index
                             with _ -> ValueNone
                         match compiled with
                         | ValueSome(struct (bytes, offset, argumentWords)) ->
@@ -1326,10 +1324,10 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
                     attemptedBackedges.[ordinal] <- true
                     writeWord (record + TierUp.CountdownWord) -2L
                     let site = sites.[ordinal]
-                    match validatedForTierUp with
-                    | Some validated when site.Reachable ->
+                    match tierUnits with
+                    | Some units when site.Reachable ->
                         let compiled =
-                            try compileOsrUnit validated site ordinal argumentReserve
+                            try compileOsrUnit units site ordinal argumentReserve
                             with _ -> ValueNone
                         match compiled with
                         | ValueSome(struct (bytes, offset, argumentWords)) ->
@@ -1766,7 +1764,9 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
     let checkBorrowedMemory (words: nativeint) length =
         let mem = memory.Value
         if mem.Shared then
-            if words <> mem.SharedDataPtr || length < 0 || int64 length > mem.ByteLength then
+            // Host refreshes carry the low 32 bits of a possibly stale size.
+            // The fixed shared mapping's header is authoritative, even at 4 GiB.
+            if words <> mem.SharedDataPtr || int64 (uint32 length) > mem.ByteLength then
                 invalidArg (nameof length) "Incorrect shared Wasm memory backing"
         else
             if int64 length <> mem.ByteLength then invalidArg (nameof length) "Incorrect Wasm memory backing length"
@@ -1880,6 +1880,8 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
         | Some required, Some supplied when supplied.Matches required -> ()
         | Some _, _ -> invalidArg (nameof memory) "Missing or incompatible Wasm memory import"
         | None, Some _ when code.DefinedExportMemory.IsNone -> invalidArg (nameof memory) "Unexpected Wasm memory"
+        | None, Some supplied when not (supplied.Matches code.DefinedExportMemory.Value) ->
+            invalidArg (nameof memory) "Incompatible exported Wasm memory"
         | _ -> ()
         match initialBacking with
         | ValueSome(struct (words, length)) -> checkBorrowedMemory words length
@@ -1907,9 +1909,10 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             for i = 0 to code.InitialGlobals.Length - 1 do
                 Marshal.WriteInt64(globals + nativeint (i * 8), code.InitialGlobals.[i])
             let struct (dest, length) =
-                match initialBacking with
-                | ValueSome(struct (p, n)) -> struct (p, int64 n)
-                | ValueNone -> struct (ownedMemory, code.InitialMemoryBytes)
+                match memory, initialBacking with
+                | Some mem, _ when mem.Shared -> struct (mem.SharedDataPtr, mem.ByteLength)
+                | _, ValueSome(struct (p, n)) -> struct (p, int64 n)
+                | _, ValueNone -> struct (ownedMemory, code.InitialMemoryBytes)
             // Each active segment checks its whole range before writing. On a
             // later trap earlier segments remain visible in an imported memory.
             for offset, payload in code.InitialData do
@@ -1924,6 +1927,12 @@ type ValidatedInstance internal (code: CompiledCode, initialBacking: struct (nat
             Marshal.WriteIntPtr(context, InstanceLayout.AtomicBridgeOffset, atomicBridgePtr)
             Marshal.WriteIntPtr(context, InstanceLayout.BulkBridgeOffset, bulkBridgePtr)
             Marshal.WriteInt64(sharedLengthSlot (), int64 sharedLengthPtr)
+            if code.IsSharedMemory then
+                let maxPages =
+                    match memory with
+                    | Some mem -> int64 mem.MaxPages
+                    | None -> code.OwnedMemoryBytes >>> 16
+                Marshal.WriteInt64(context, InstanceLayout.SharedMaxPagesOffset, maxPages)
             if code.HasPassiveData then
                 bulkDataSegments.[context] <- Array.copy code.PassiveData
             if not (isNull bridge) then
@@ -2228,7 +2237,8 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
                 | None -> Some segment.Init
                 | Some _ -> None)
             |> List.toArray
-        let typeIds = unitTypeIds types module'
+        let canonical = canonicalTypeIds types
+        let typeIds = unitTypeIds canonical module'
         // WASM_TIER overrides; otherwise a page starts on the baseline tier,
         // as engines do (a module compiles in a tenth of the time and runs
         // within about a fifth of the CPS code; see docs/WASM-ROADMAP.md), and
@@ -2309,8 +2319,8 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
                 | Some units when units.Chunks.Length = typeIds.Length -> units.Chunks, units.Size, MaxNativeFrameBytes
                 | Some _ -> invalidOp "Cold Wasm unit count does not match module"
                 | None ->
-                    if profileCheckedCompilation then checkedUnits true None builtins linkAddr importAddr types typeIds validated
-                    else checkedUnits false None builtins linkAddr importAddr types typeIds validated)
+                    if profileCheckedCompilation then checkedUnits true None builtins linkAddr importAddr types canonical typeIds validated
+                    else checkedUnits false None builtins linkAddr importAddr types canonical typeIds validated)
         // One nested call: the largest body frame (a tier-up product may use up
         // to TierUpFrameBytes), its outgoing arguments with target, instance and
         // depth, and the return address, saved registers and adapter words.
@@ -2345,11 +2355,12 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
                     appendPerfMap (Seq.toList perfLines)
             let hasTable = not module'.Tables.IsEmpty
             let tableMax = match module'.Tables with t :: _ -> t.Limits.Max | [] -> None
-            CompiledCode(region, descriptors, entries, exports, validated.CallableSignatures, types, canonicalTypeIds types, imports,
+            let tierUnits = if hot.IsSome then Some(ValidatedUnits(validated, types, canonical)) else None
+            CompiledCode(region, descriptors, entries, exports, validated.CallableSignatures, types, canonical, imports,
                          validated.MemoryImportIndex, hostMemory, validated.IsSharedMemory, usesHostMemoryGrow,
                          initialMemoryBytes, ownedMemoryBytes, initialGlobals, initialData, passiveData,
                          WasmEngine.Validation.initialTable validated, hasTable, tableMax, tierLabel,
-                         sites, hot, (if hot.IsSome then Some validated else None),
+                         sites, hot, tierUnits,
                          argumentReserve, size, policy, perCallStackBytes, module'.Start)
         with _ ->
             Marshal.FreeHGlobal descriptors
@@ -2405,7 +2416,7 @@ type CompiledModule internal (code: CompiledCode) =
     /// memory or to adopt an exported shared memory).
     member this.Instantiate(sharedMemory: BorrowedMemory, ?callback: int -> int64[] -> int64, ?externalCallback: int -> int64[] -> int64) =
         if not sharedMemory.Shared then invalidArg (nameof sharedMemory) "Expected a shared Wasm memory"
-        this.InstantiateCore(ValueSome(struct (sharedMemory.SharedDataPtr, int sharedMemory.ByteLength)), Some sharedMemory, callback, externalCallback)
+        this.InstantiateCore(ValueNone, Some sharedMemory, callback, externalCallback)
 
     /// A fresh export gets a new identity. Importers must supply the existing
     /// identity with a freshly borrowed address, never a copy of its contents.

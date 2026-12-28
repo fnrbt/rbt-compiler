@@ -76,7 +76,7 @@ type internal ControlFloor =
 
 /// Validation retains the decoded instructions and attaches shared type and control facts.
 [<Sealed>]
-type Module internal (ast: WasmEngine.Ast.Module, table: int[] option, memory: MemType option, memoryImportIndex: int, callableSignatures: CallableSignature[], charges: int[], usesMemoryGrow: bool, compilationInputBytes: int, loopSitesByFunction: LoopSite[][], stackCells: StackCell[][], localTypes: ValType[][], controlFloors: ControlFloor[][], loopMetadataCells: int) =
+type Module internal (ast: WasmEngine.Ast.Module, table: int[] option, memory: MemType option, memoryImportIndex: int, callableSignatures: CallableSignature[], charges: int[], compilationWork: int[], usesMemoryGrow: bool, compilationInputBytes: int, loopSitesByFunction: LoopSite[][], stackCells: StackCell[][], localTypes: ValType[][], controlFloors: ControlFloor[][], loopMetadataCells: int) =
     // Memory index zero may be imported without being re-exported. Its growth
     // still goes through the host, since other instances can see the buffer.
     let hostMemory = memoryImportIndex >= 0 || List.exists (fun e -> e.Desc = ExportMem 0) ast.Exports
@@ -89,6 +89,7 @@ type Module internal (ast: WasmEngine.Ast.Module, table: int[] option, memory: M
     // Indexed by function; arity -1 means this function has no host entry.
     member internal _.CallableSignatures = callableSignatures
     member internal _.FunctionCharges = charges
+    member internal _.CompilationWork = compilationWork
     member internal _.UsesMemoryGrow = usesMemoryGrow
     /// Authoritative per-function site arrays; consumers must not mutate them.
     member internal _.LoopSitesByFunction = loopSitesByFunction

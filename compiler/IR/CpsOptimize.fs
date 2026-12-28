@@ -1630,8 +1630,7 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
 
     current, stats
 
-let optimizeProgramWithOptions (options: OptimizeOptions) (program: CpsProgram) : CpsProgram * OptimizeStats =
-    let before = measureProgram program
+let private runPasses (options: OptimizeOptions) (program: CpsProgram) =
     let mutable current = program
     let mutable totalStats = emptyPassStats
     let mutable iterations = 0
@@ -1694,6 +1693,11 @@ let optimizeProgramWithOptions (options: OptimizeOptions) (program: CpsProgram) 
 
     if profile then
         eprintfn "[cps-opt-profile] visits=%d rewrites=%d rebuilds=%d reused=%d" cleanupVisits cleanupRewrites cleanupRebuilds cleanupReuses
+    struct (current, iterations, totalStats)
+
+let optimizeProgramWithOptions (options: OptimizeOptions) (program: CpsProgram) : CpsProgram * OptimizeStats =
+    let struct (current, iterations, totalStats) = runPasses options program
+    let before = measureProgram program
     let after = if obj.ReferenceEquals(program, current) then before else measureProgram current
     current,
     { Before = before
@@ -1717,4 +1721,5 @@ let optimizeProgramWithStats (program: CpsProgram) : CpsProgram * OptimizeStats 
     optimizeProgramWithOptions (optionsFromEnvironment()) program
 
 let optimizeProgram program =
-    optimizeProgramWithStats program |> fst
+    let struct (optimized, _, _) = runPasses (optionsFromEnvironment()) program
+    optimized

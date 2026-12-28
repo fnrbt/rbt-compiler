@@ -1623,30 +1623,14 @@ let lowerProgramWithOptimizationContract
     if LowIROptimize.optionsEnabled() then
         let optimized, stats = LowIROptimize.optimizeProgramWithContractAndStats optimizationContract program
         if LowIROptimize.traceEnabled() then
-            eprintfn
-                "[lowir-opt] letAtom=%d litAtom=%d alias=%d prim=%d cse=%d ptr=%d funcAddr=%d branch=%d cmpBranch=%d labelParams=%d constLabelParams=%d boolLabelParams=%d jumpLabels=%d retargetGotos=%d inlineCalls=%d removedFuncs=%d smiFieldUpdates=%d fsharpAggFields=%d fsharpAggLens=%d fsharpArrayUnchecked=%d fsharpArrayKnownLen=%d deadFsharpAggs=%d"
-                stats.LetAtomsRemoved
-                stats.LiteralBindingsForwarded
-                stats.AliasBindingsForwarded
-                stats.PrimitiveBindingsRemoved
-                stats.PrimitiveCseReuses
-                stats.PointerBindingsRemoved
-                stats.FuncAddrBindingsRemoved
-                stats.BranchesFolded
-                stats.CompareBranchesExposed
-                stats.MultiLabelParamsRemoved
-                stats.LabelConstParamsSpecialized
-                stats.LabelBoolParamsSpecialized
-                stats.JumpLabelsRemoved
-                stats.GotosRetargeted
-                stats.DirectCallsInlined
-                stats.DirectFunctionsRemoved
-                stats.SmiFieldUpdatesFolded
-                stats.FSharpAggregateFieldsForwarded
-                stats.FSharpAggregateLengthsForwarded
-                stats.FSharpArrayReadsUnchecked
-                stats.FSharpArrayReadsKnownLength
-                stats.DeadFSharpAggregatesRemoved
+            eprintfn "%s" (
+                $"[lowir-opt] letAtom={stats.LetAtomsRemoved} litAtom={stats.LiteralBindingsForwarded} alias={stats.AliasBindingsForwarded} "
+                + $"prim={stats.PrimitiveBindingsRemoved} cse={stats.PrimitiveCseReuses} ptr={stats.PointerBindingsRemoved} funcAddr={stats.FuncAddrBindingsRemoved} "
+                + $"branch={stats.BranchesFolded} cmpBranch={stats.CompareBranchesExposed} labelParams={stats.MultiLabelParamsRemoved} "
+                + $"constLabelParams={stats.LabelConstParamsSpecialized} boolLabelParams={stats.LabelBoolParamsSpecialized} "
+                + $"jumpLabels={stats.JumpLabelsRemoved} retargetGotos={stats.GotosRetargeted} inlineCalls={stats.DirectCallsInlined} removedFuncs={stats.DirectFunctionsRemoved} "
+                + $"smiFieldUpdates={stats.SmiFieldUpdatesFolded} fsharpAggFields={stats.FSharpAggregateFieldsForwarded} fsharpAggLens={stats.FSharpAggregateLengthsForwarded} "
+                + $"fsharpArrayUnchecked={stats.FSharpArrayReadsUnchecked} fsharpArrayKnownLen={stats.FSharpArrayReadsKnownLength} deadFsharpAggs={stats.DeadFSharpAggregatesRemoved}")
         optimized
     else
         program

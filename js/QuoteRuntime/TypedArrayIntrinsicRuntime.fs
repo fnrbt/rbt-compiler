@@ -1,4 +1,4 @@
-/// GC-mode QuoteLang: the %TypedArray% intrinsic and ArrayBuffer detaching.
+/// GC-mode QuoteLang: the %TypedArray% intrinsic and ArrayBuffer resizing and detaching.
 ///
 /// The nine typed-array constructors are built by ObjectDef with their own prototypes. This
 /// module, installed after the other runtime modules (and before the name/length table,
@@ -11,7 +11,7 @@
 ///     Array.prototype methods typed arrays used to inherit (the same functions:
 ///     they are generic over length and indices). Each `XArray.prototype` keeps only
 ///     `constructor` and `BYTES_PER_ELEMENT`.
-///   * ArrayBuffer.prototype.transfer / transferToFixedLength and the `detached` getter.
+///   * ArrayBuffer.prototype.resize / transfer / transferToFixedLength and their getters.
 ///     A detached buffer has a null backing store (HiddenSlot.arrayBufferData), which every
 ///     view getter and byte consumer already treats as detached.
 /// Typed-array instances have no own `length` / `byteLength` / `byteOffset` / `buffer` / `set` /
@@ -36,6 +36,7 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
         let reflectObj = JsHeap.get globalObj (JsHeap.nameLiteral "Reflect")
         let originalReflectConstruct = JsHeap.get reflectObj (JsHeap.nameLiteral "construct")
         let arrayBufferCtor = JsHeap.get globalObj (JsHeap.nameLiteral "ArrayBuffer")
+        let arrayBufferProto = JsHeap.get arrayBufferCtor (JsHeap.nameLiteral "prototype")
         let uint8Ctor = JsHeap.get globalObj (JsHeap.nameLiteral "Uint8Array")
         let uint8Proto = JsHeap.get uint8Ctor (JsHeap.nameLiteral "prototype")
         let typedArraySet = JsHeap.get uint8Proto (JsHeap.nameLiteral "set")
@@ -68,10 +69,6 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
                     (JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype)
             JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
             error
-
-        and rangeError (message: JsHeap.Value) =
-            let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "RangeError")
-            JsHeap.call1 ctor (JsHeap.undefined()) message
 
         /// Define `key` as a configurable, non-enumerable getter-only accessor.
         and defineGetter (obj: JsHeap.Value) (key: JsHeap.Value) (getter: JsHeap.Value) =
@@ -159,11 +156,9 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             fillFromList (typedArrayCreate ctor count) list
 
-        /// A typed array whose buffer was detached (its backing store is null) throws.
         and requireAttached (array: JsHeap.Value) =
-            let buffer = JsHeap.hiddenGet array JsHeap.HiddenSlot.typedArrayBuffer
-            if JsHeap.kind (JsHeap.hiddenGet buffer JsHeap.HiddenSlot.arrayBufferData) = JsHeap.ValueKind.null_ then
-                JsHeap.throwValue (typeError (JsHeap.stringLiteral "the typed array's buffer is detached")) |> ignore
+            if JsHeap.intValue (JsHeap.js_view_length_mode array) < 0L then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "The typed array is detached or out of bounds")) |> ignore
 
         and isBigIntArray (array: JsHeap.Value) =
             let name = JsHeap.hiddenGet array JsHeap.HiddenSlot.typedArrayCtorName
@@ -188,7 +183,6 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
         /// may detach the buffer.
         and typedArrayFill (thisArg: JsHeap.Value) (value: JsHeap.Value) (start: JsHeap.Value) (finish: JsHeap.Value) =
             let target = requireTypedArray thisArg
-            requireAttached target
             let numericValue = if isBigIntArray target then toBigIntValue value else JsHeap.call1 numberCtor (JsHeap.undefined()) value
             let startNumber = toNumberOrUndefined start
             let endNumber = toNumberOrUndefined finish
@@ -223,7 +217,6 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
         /// %TypedArray%.prototype.copyWithin: clamp indices and copy through TypedArray.set(subarray).
         and typedArrayCopyWithin (thisArg: JsHeap.Value) (targetIndex: JsHeap.Value) (start: JsHeap.Value) (finish: JsHeap.Value) =
             let target = requireTypedArray thisArg
-            requireAttached target
             let targetNumber = toNumberOrUndefined targetIndex
             let startNumber = toNumberOrUndefined start
             let endNumber = toNumberOrUndefined finish
@@ -283,6 +276,7 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
             if not (isObjectLike value)
                || JsHeap.kind (JsHeap.hiddenGet value JsHeap.HiddenSlot.typedArrayBuffer) <> JsHeap.ValueKind.object then
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "this is not a typed array")) |> ignore
+            requireAttached value
             value
 
         and requireCallable (fn: JsHeap.Value) =
@@ -488,56 +482,27 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
         and detachedGetter (thisArg: JsHeap.Value) =
             JsHeap.bool (requireArrayBuffer thisArg = 2L)
 
-        and byteLengthOf (buffer: JsHeap.Value) =
-            JsHeap.intValue (JsHeap.getInvokingAccessors buffer (JsHeap.nameLiteral "byteLength"))
+        and resizableGetter (thisArg: JsHeap.Value) =
+            requireArrayBuffer thisArg |> ignore
+            JsHeap.bool (not (isUndefined (JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.arrayBufferMaxByteLength)))
 
-        /// ToIndex for the new length (undefined: the current length).
-        and newLengthOf (requested: JsHeap.Value) (current: int64) =
-            if isUndefined requested then current
+        and maxByteLengthGetter (thisArg: JsHeap.Value) =
+            if requireArrayBuffer thisArg = 2L then JsHeap.int 0L
             else
-                let number = JsHeap.call1 numberCtor (JsHeap.undefined()) requested
-                let bits = JsHeap.float64Bits number
-                let expMask = 9218868437227405312L
-                if (bits &&& expMask) = expMask && (bits &&& 4503599627370495L) <> 0L then 0L
-                elif (bits &&& expMask) = expMask || ((bits &&& expMask) >>> 52) >= 1076L || Float.toInt bits < 0L then
-                    JsHeap.throwValue (rangeError (JsHeap.stringLiteral "Invalid array buffer length")) |> ignore
-                    0L
-                else
-                    let n = Float.toInt bits
-                    if n > 268435455L then
-                        JsHeap.throwValue (rangeError (JsHeap.stringLiteral "Invalid array buffer length")) |> ignore
-                    n
+                let maximum = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.arrayBufferMaxByteLength
+                if isUndefined maximum then JsHeap.js_array_buffer_byte_length thisArg else maximum
 
-        and detach (buffer: JsHeap.Value) =
-            JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferData (JsHeap.null_()) |> ignore
-            // The constructors give a buffer an own `byteLength` data property.
-            if isObjectLike (JsHeap.getOwnPropertyDescriptor buffer (JsHeap.stringLiteral "byteLength")) then
-                JsHeap.set buffer (JsHeap.nameLiteral "byteLength") (JsHeap.int 0L) |> ignore
+        and arrayBufferResize (thisArg: JsHeap.Value) (requested: JsHeap.Value) =
+            requireArrayBuffer thisArg |> ignore
+            JsHeap.js_array_buffer_change thisArg requested (JsHeap.undefined()) (JsHeap.bool false)
 
-        /// ArrayBuffer.prototype.transfer / transferToFixedLength: a new buffer with the bytes
-        /// (cut or zero-extended to the new length); this one is detached.
-        and transfer (thisArg: JsHeap.Value) (requested: JsHeap.Value) =
-            let state = requireArrayBuffer thisArg
-            if state = 2L then
-                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot transfer a detached ArrayBuffer"))
-            else
-                let oldLength = byteLengthOf thisArg
-                let newLength = newLengthOf requested oldLength
-                let result = constructWith arrayBufferCtor (JsHeap.int newLength)
-                let copyLength = if newLength < oldLength then newLength else oldLength
-                if copyLength > 0L then
-                    let target = constructWith uint8Ctor result
-                    let source = constructWith uint8Ctor thisArg
-                    let piece =
-                        if copyLength < oldLength then JsHeap.call2 typedArraySubarray source (JsHeap.int 0L) (JsHeap.int copyLength)
-                        else source
-                    JsHeap.call1 typedArraySet target piece |> ignore
-                detach thisArg
-                result
+        and arrayBufferTransfer (thisArg: JsHeap.Value) (requested: JsHeap.Value) =
+            requireArrayBuffer thisArg |> ignore
+            JsHeap.js_array_buffer_change thisArg requested arrayBufferProto (JsHeap.bool false)
 
-        and arrayBufferTransfer (thisArg: JsHeap.Value) (requested: JsHeap.Value) = transfer thisArg requested
-
-        and arrayBufferTransferToFixedLength (thisArg: JsHeap.Value) (requested: JsHeap.Value) = transfer thisArg requested
+        and arrayBufferTransferToFixedLength (thisArg: JsHeap.Value) (requested: JsHeap.Value) =
+            requireArrayBuffer thisArg |> ignore
+            JsHeap.js_array_buffer_change thisArg requested arrayBufferProto (JsHeap.bool true)
 
         if JsHeap.kind uint8Ctor = JsHeap.ValueKind.function_ && JsHeap.kind originalReflectConstruct = JsHeap.ValueKind.function_ then
             // %TypedArray% and its prototype.
@@ -679,9 +644,13 @@ let typedArrayIntrinsicQuotation : Expr<JsHeap.Value> =
             defineMethod reflectObj (JsHeap.nameLiteral "ownKeys") (JsHeap.stringLiteral "ownKeys")
                 (JsHeap.functionValue reflectOwnKeys (JsHeap.nameLiteral "ownKeys"))
 
-            // ArrayBuffer.prototype: transfer, transferToFixedLength, detached.
-            let arrayBufferProto = JsHeap.get arrayBufferCtor (JsHeap.nameLiteral "prototype")
             if isObjectLike arrayBufferProto then
+                defineGetter arrayBufferProto (JsHeap.stringLiteral "resizable")
+                    (JsHeap.functionValue resizableGetter (JsHeap.nameLiteral "get resizable"))
+                defineGetter arrayBufferProto (JsHeap.stringLiteral "maxByteLength")
+                    (JsHeap.functionValue maxByteLengthGetter (JsHeap.nameLiteral "get maxByteLength"))
+                defineMethod arrayBufferProto (JsHeap.nameLiteral "resize") (JsHeap.stringLiteral "resize")
+                    (JsHeap.functionValue arrayBufferResize (JsHeap.nameLiteral "resize"))
                 defineMethod arrayBufferProto (JsHeap.nameLiteral "transfer") (JsHeap.stringLiteral "transfer")
                     (JsHeap.functionValue arrayBufferTransfer (JsHeap.nameLiteral "transfer"))
                 defineMethod arrayBufferProto (JsHeap.nameLiteral "transferToFixedLength") (JsHeap.stringLiteral "transferToFixedLength")

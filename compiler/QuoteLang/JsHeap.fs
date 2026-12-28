@@ -62,6 +62,16 @@ let obj_get_prop_flags (_obj: Value) (_key: Value) : Value = failwith "QuoteLang
 [<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
 let js_typed_array_length (_view: Value) : Value = failwith "QuoteLang marker"
 [<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let js_typed_array_byte_length (_view: Value) : Value = failwith "QuoteLang marker"
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let js_dataview_byte_length (_view: Value) : Value = failwith "QuoteLang marker"
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let js_view_length_mode (_view: Value) : Value = failwith "QuoteLang marker"
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let js_array_buffer_byte_length (_buffer: Value) : Value = failwith "QuoteLang marker"
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
+let js_array_buffer_change (_buffer: Value) (_length: Value) (_prototype: Value) (_fixed: Value) : Value = failwith "QuoteLang marker"
+[<Js.QuoteLang.QuoteLang.QuoteBuiltin>]
 let bi_truncate (_value: Value) (_width: int64) (_signed: bool) : Value = failwith "QuoteLang marker"
 
 let nameLiteral (_name: string) : Name = failwith "QuoteLang marker"
@@ -717,6 +727,8 @@ module HiddenSlot =
     /// Logical byteLength of a lazy buffer. The host chain may cover only a prefix;
     /// materialized buffers use the length of their backing array instead.
     let arrayBufferByteLength = 210L
+    /// Present only on resizable buffers; retained after detachment.
+    let arrayBufferMaxByteLength = 231L
     let arrayBufferData = 126L
     let domTagName = 128L
     let domLocalName = 129L
@@ -920,10 +932,9 @@ let sourceByteOffsetQuotation = <@ fun (v: Value) ->
 let sourceByteLengthQuotation = <@ fun (v: Value) ->
     let typed = hiddenGet v HiddenSlot.typedArrayBuffer
     if kind typed = ValueKind.object then
-        if hiddenGet typed HiddenSlot.arrayBufferData = null_() then int 0L else hiddenGet v HiddenSlot.typedArrayByteLength
+        js_typed_array_byte_length v
     elif hiddenGet v HiddenSlot.dataViewBrand = int 1L then
-        let buffer = hiddenGet v HiddenSlot.dataViewBuffer
-        if hiddenGet buffer HiddenSlot.arrayBufferData = null_() then int 0L else hiddenGet v HiddenSlot.dataViewByteLength
+        if intValue (js_view_length_mode v) < 0L then int 0L else js_dataview_byte_length v
     else
         let data = hiddenGet v HiddenSlot.arrayBufferData
         if data = null_() then int 0L
@@ -931,4 +942,6 @@ let sourceByteLengthQuotation = <@ fun (v: Value) ->
             let bl = bytesBlockLength data
             if bl >= 0L then int bl
             elif kind data = ValueKind.array then int (arrayLength data)
-            else get v (nameLiteral "byteLength") @>
+            else
+                let logical = hiddenGet v HiddenSlot.arrayBufferByteLength
+                if kind logical = ValueKind.number then logical else get v (nameLiteral "byteLength") @>

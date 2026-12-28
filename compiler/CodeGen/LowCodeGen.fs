@@ -1078,6 +1078,36 @@ let mutable private proxyShapeId : int64 = 0L
 let setProxyShapeId (shapeId: int64) = proxyShapeId <- shapeId
 let getProxyShapeId () = proxyShapeId
 
+/// A page tier is compiled one function at a time. Its runtime can intern
+/// position-independent leaves and framed slow paths across those units.
+/// Snapshot and standalone compilation keep all dependencies in the unit.
+type SharedRoutine =
+    | ReadProbe of proxyShape: int64
+    | ReadMiss of proxyShape: int64 * slow: int64 * named: int64 * apply: int64 * alloc: int64
+    | WriteProbe of proxyShape: int64 * dyn: bool
+    | PrepareCall of table: int64 * arity: int
+    | BinaryMiss of builtin: int64
+
+[<AbstractClass; Sealed>]
+type private RoutineScope =
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private intern: (SharedRoutine -> (unit -> S) -> int64) option
+    static member Intern with get () = RoutineScope.intern and set value = RoutineScope.intern <- value
+
+let withSharedRoutines intern compile =
+    let previous = RoutineScope.Intern
+    RoutineScope.Intern <- Some intern
+    try compile ()
+    finally RoutineScope.Intern <- previous
+
+/// The probe receives R0 and R1. A CallAddr would overwrite R0.
+let private sharedProbe key bytes =
+    match RoutineScope.Intern with
+    | None -> CallLeaf bytes
+    | Some intern ->
+        let addr = intern key (fun () -> seqList [Instr bytes; Ret])
+        seqList [MovAddrSlot(Reg.R2,addr); Instr(Mc.callReg Reg.R2)]
+
 /// Permanent old-space string offsets for inline JsTypeOf fast path (None = always call js_typeof).
 type TypeofStrings = {
     Undefined: int64
@@ -1133,6 +1163,7 @@ module private IcLayout =
     let validityCellIdxOffset = 12   // ShapeHeader.ValidityCellIdx
     let propsArrayTag = int Js.QuoteLang.TypedPtr.Offsets.PropsArrayTag
     let ownDynMapGuardId = 0x444D5901
+    let arraySizeGuardId = 0x41535A01
     let writeTransitionFlag = 0x40000000
     let writeTransitionCellMask = 0x3FFFFFFF
 
@@ -1950,17 +1981,8 @@ let private consumeCallSafepointStackMap (ctx: AllocCtx) (kind: string) =
             false, currentRootVRegs ctx
     let map = buildGcStackMap ctx liveRoots
     if shouldTraceGcRoots () then
-        eprintfn "[gc-root-trace] func=%s kind=%s ap=%d found=%b liveRoots=%d stackRootSlots=%d bitmapWords=%d base=%d slots=%d sampleLive=%A"
-            CodegenThread.CurrentCompileFuncName
-            kind
-            ctx.NextJsCallSafepoint
-            found
-            liveRoots.Length
-            map.RootSlotCount
-            map.BitmapWords.Length
-            map.BaseOffset
-            map.SlotCount
-            (liveRoots |> Array.truncate 24)
+        let sample = sprintf "%A" (liveRoots |> Array.truncate 24)
+        eprintfn "%s" $"[gc-root-trace] func={CodegenThread.CurrentCompileFuncName} kind={kind} ap={ctx.NextJsCallSafepoint} found={found} liveRoots={liveRoots.Length} stackRootSlots={map.RootSlotCount} bitmapWords={map.BitmapWords.Length} base={map.BaseOffset} slots={map.SlotCount} sampleLive={sample}"
         eprintfn "[gc-root-trace] func=%s kind=%s ap=%d rootDetails=%s"
             CodegenThread.CurrentCompileFuncName
             kind
@@ -2316,9 +2338,10 @@ let private tryCoalesceCopy (ctx: AllocCtx) (dst: VReg) (src: VReg) : bool =
         false
     else
         match ctx.VRegLoc.TryGetValue(src) with
-        // Extending a colored spill's lifetime to that of a different vreg
+        // Extending a colored home's lifetime to that of a different vreg
         // invalidates its interference proof (including for root aliases).
         | true, Stack _ when ctx.SpillColors |> Option.exists (fun plan -> plan.Colors.ContainsKey src) -> false
+        | true, (InReg _ as loc) when ctx.SpillColors.IsSome && ctx.LocUsers.[loc] > 1 -> false
         | true, InReg _ when ctx.ForceStackVRegs.Contains dst -> false
         | true, loc ->
             ctx.VRegLoc.[dst] <- loc
@@ -3422,6 +3445,33 @@ let private planSpills (ctx: AllocCtx) (pars: VReg list) expr =
                 Some { Colors = colors; Offsets = Array.zeroCreate count
                        RegisterBindings = System.Collections.Generic.HashSet(); PeakLive = peak }
 
+// A lowered edge writes its parameters just like ordinary bindings. Parameters
+// of disjoint blocks can therefore share a register under the same interference
+// proof as a spill slot. Only share newly reserved, permanently protected
+// inputs in this group: no existing aliases, no roots and no release/rebinding.
+let private allocateBlockParams (ctx: AllocCtx) (blocks: (string * VReg list * Expr) list) =
+    match ctx.SpillColors with
+    | Some plan when not ctx.FreeRegs.IsEmpty ->
+        let homes = System.Collections.Generic.Dictionary<int, Location>()
+        for _, pars, _ in blocks do
+            for vr in pars do
+                match plan.Colors.TryGetValue vr with
+                | true, color when ctx.ReleaseProtected.Contains vr && not (ctx.ForceStackVRegs.Contains vr || ctx.VRegLoc.ContainsKey vr) ->
+                    match homes.TryGetValue color with
+                    | true, loc ->
+                        ctx.VRegLoc.Add(vr, loc)
+                        noteLocBinding ctx loc
+                        // RegisterBindings tracks releases and temporary branch
+                        // protections. This alias is protected for the whole function.
+                    | _ ->
+                        match allocate ctx vr with
+                        | InReg _ as loc -> homes.Add(color, loc)
+                        | Stack _ -> ()
+                | _ -> allocate ctx vr |> ignore
+    | _ ->
+        for _, pars, _ in blocks do
+            for vr in pars do allocate ctx vr |> ignore
+
 let private allocateLabelInputs (ctx: AllocCtx) name =
     // In particular, a call emitted before a later block's binding needs
     // the input location now to construct its saves and its GC bitmap.
@@ -3861,6 +3911,30 @@ let private leaveJsOpSlowPath (operandCount: int) : S =
         yield Instr(Mc.pop callerSavedAllocatableRegs)
         yield leaveJsOpSlowPathRootFrame JsOpSlowPathThread.RootFrame
         yield (Context.reloadAllocPtr ())
+    ]
+
+/// Only the live bitmap depends on the caller. The two operands are
+/// already in R0/R1, and publishing their counted frame clobbers R2 only.
+let private binaryMiss addr =
+    let invoke () =
+        seqList [
+            Instr(Mc.push callerSavedAllocatableRegs)
+            pushJsOperandFrame (jsOpSavedRegBytes ()) [OpReg Reg.R0; OpReg Reg.R1]
+            callInJsOpFrame addr [Rg Reg.R1; Rg Reg.R0]
+            popJsOperandFrame (jsOpSavedRegBytes ()) 2
+            Instr(Mc.pop callerSavedAllocatableRegs)
+        ]
+    let call =
+        match RoutineScope.Intern with
+        | None -> invoke ()
+        | Some intern ->
+            let target = intern (BinaryMiss addr) (fun () ->
+                seqList [Instr(Masm.enterFrame ()); invoke (); Instr(Masm.leaveFrame ()); Ret])
+            seqList [MovAddrSlot(Reg.R2, target); Instr(Mc.callReg Reg.R2)]
+    seqList [
+        enterJsOpSlowPathRootFrame JsOpSlowPathThread.RootFrame
+        call
+        leaveJsOpSlowPathRootFrame JsOpSlowPathThread.RootFrame
     ]
 
 /// The getter or proxy-trap call of an inline-cache read whose slow path returned
@@ -5010,28 +5084,39 @@ let private analyseRawHeapAddresses (pars: VReg list) (paramClasses: AddrClass o
                 | _ -> () ]
     { Classes = cls; CallArgs = callArgs }
 
-/// True if `node` is a point where the collector can run, as far as this function
-/// can tell. `v` is the vreg the node binds.
-let private safepointOfNode (builtins: BuiltinRegistry) (functionMaySafepoints: Map<string, bool>) (node: Expr) : (VReg * string) option =
+/// Keep diagnostic data without formatting it or capturing a closure at every site.
+[<Struct>]
+type private SafepointDescription =
+    | FixedSite of label: string
+    | NamedSite of prefix: string * name: string
+    | JsSite of op: JsOp
+    member site.Describe() =
+        match site with
+        | FixedSite label -> label
+        | NamedSite(prefix, name) -> prefix + name
+        | JsSite op -> sprintf "jsop %A" op
+
+/// The result register and description of a potentially collecting node.
+let private safepointOfNode (builtins: BuiltinRegistry) (functionMaySafepoints: Map<string, bool>) (node: Expr) =
     match node with
     | LetPrim(v, prim, args, _) ->
         match normalizeSemanticPrimop prim with
-        | LowBuiltin ("AllocPtr" | "AllocBytes" | "__rbt_preempt_poll" as name) -> Some (v, name)
+        | LowBuiltin ("AllocPtr" | "AllocBytes" | "__rbt_preempt_poll" as name) -> ValueSome struct (v, FixedSite name)
         | LowBuiltin name when isHeapRecordConstructorName name || lowBuiltinEmitsCallSafepoint builtins name args ->
-            Some (v, "call " + name)
-        | LowJsOp op -> Some (v, sprintf "jsop %A" op)
-        | _ -> None
-    | LetAllocPtr(v, _) -> Some (v, "AllocPtr")
-    | LetJsNewArray(v, _, _) | LetHeapRecord(v, _, _, _) -> Some (v, "new-array")
+            ValueSome struct (v, NamedSite("call ", name))
+        | LowJsOp op -> ValueSome struct (v, JsSite op)
+        | _ -> ValueNone
+    | LetAllocPtr(v, _) -> ValueSome struct (v, FixedSite "AllocPtr")
+    | LetJsNewArray(v, _, _) | LetHeapRecord(v, _, _, _) -> ValueSome struct (v, FixedSite "new-array")
     | Call(v, name, _, _) ->
-        if Map.tryFind name functionMaySafepoints |> Option.defaultValue true then Some (v, "call-fn " + name) else None
-    | CallDirect(v, _, _, _) -> Some (v, "call-direct")
-    | CallIndirect(v, _, _, _) -> Some (v, "call-indirect")
-    | JsCall(v, name, _, _, _) -> Some (v, "jscall " + name)
-    | JsCallIndirect(v, _, _, _, _) -> Some (v, "jscall-indirect")
-    | LetICGet(v, _, _, _, _) -> Some (v, "ic-get")
-    | LetICSet(v, _, _, _, _, _, _, _) -> Some (v, "ic-set")
-    | _ -> None
+        if Map.tryFind name functionMaySafepoints |> Option.defaultValue true then ValueSome struct (v, NamedSite("call-fn ", name)) else ValueNone
+    | CallDirect(v, _, _, _) -> ValueSome struct (v, FixedSite "call-direct")
+    | CallIndirect(v, _, _, _) -> ValueSome struct (v, FixedSite "call-indirect")
+    | JsCall(v, name, _, _, _) -> ValueSome struct (v, NamedSite("jscall ", name))
+    | JsCallIndirect(v, _, _, _, _) -> ValueSome struct (v, FixedSite "jscall-indirect")
+    | LetICGet(v, _, _, _, _) -> ValueSome struct (v, FixedSite "ic-get")
+    | LetICSet(v, _, _, _, _, _, _, _) -> ValueSome struct (v, FixedSite "ic-set")
+    | _ -> ValueNone
 
 /// For every safepoint node of `body` (by reference): the raw addresses live after it.
 let private addressesLiveAcrossSafepoints
@@ -5040,19 +5125,19 @@ let private addressesLiveAcrossSafepoints
     (labelLiveIns: LabelLiveness)
     (classes: System.Collections.Generic.Dictionary<VReg, AddrClass>)
     (body: Expr)
-    : System.Collections.Generic.List<Expr * string * VReg list> =
-    let found = System.Collections.Generic.List<Expr * string * VReg list>()
+    =
+    let found = System.Collections.Generic.Dictionary<Expr, struct (SafepointDescription * VReg list)>(HashIdentity.Reference)
     if classes.Count > 0 then
         computeSafepointRoots
             (fun node bodyFree ->
                 match safepointOfNode builtins functionMaySafepoints node with
-                | Some (v, kind) ->
-                    let live =
-                        liveArrayWithout labelLiveIns.Registers bodyFree v
-                        |> Seq.filter classes.ContainsKey
-                        |> Seq.toList
-                    if not live.IsEmpty then found.Add((node, kind, live))
-                | None -> ()
+                | ValueSome struct (v, kind) ->
+                    let regs = liveArrayWithout labelLiveIns.Registers bodyFree v
+                    let mutable live = []
+                    for i = regs.Length - 1 downto 0 do
+                        if classes.ContainsKey regs.[i] then live <- regs.[i] :: live
+                    if not live.IsEmpty then found.[node] <- struct (kind, live)
+                | ValueNone -> ()
                 None)
             (freeOfCache labelLiveIns (emptyFreeVRegsCache ()))
             body
@@ -5211,8 +5296,6 @@ let private rematerializeAddressesInBody
         let sites = addressesLiveAcrossSafepoints builtins functionMaySafepoints labelLiveIns classes body
         if sites.Count = 0 then body
         else
-            let bySite = System.Collections.Generic.Dictionary<Expr, string * VReg list>(HashIdentity.Reference)
-            for (node, kind, live) in sites do bySite.[node] <- (kind, live)
             let mutable nextVReg =
                 let counts = computeVRegBindCounts null body
                 let mutable m = pars.Length - 1
@@ -5224,7 +5307,7 @@ let private rematerializeAddressesInBody
                 nextVReg <- nextVReg + 1
                 v
             /// (code before the safepoint, code after it) as wrappers.
-            let plan (kind: string) (live: VReg list) : (Expr -> Expr) * (Expr -> Expr) * VReg list =
+            let plan (site: SafepointDescription) (live: VReg list) : (Expr -> Expr) * (Expr -> Expr) * VReg list =
                 let objects = System.Collections.Generic.List<VReg>()
                 let interiors = System.Collections.Generic.List<VReg * VReg>()
                 let unknown = System.Collections.Generic.List<VReg>()
@@ -5236,6 +5319,7 @@ let private rematerializeAddressesInBody
                         if not (objects.Contains b) then objects.Add b
                     | AddrUnknownBase -> unknown.Add v
                 if unknown.Count > 0 then
+                    let kind = site.Describe()
                     let f =
                         { Function = funcName
                           Safepoint = kind
@@ -5260,9 +5344,9 @@ let private rematerializeAddressesInBody
                     List.foldBack (fun (o, r) acc -> LetPrim(o, LowBuiltin gcRefToAddrBuiltin, [Vreg r; Vreg o], acc)) refs withInteriors
                 before, after, (objects |> Seq.filter (fun o -> classes.[o] = AddrFresh) |> List.ofSeq)
             rewriteCodegenBody (fun node ->
-                match bySite.TryGetValue node with
+                match sites.TryGetValue node with
                 | false, _ -> Descend
-                | true, (kind, live) ->
+                | true, struct (kind, live) ->
                     let before, after, freshObjects = plan kind live
                     // Safepoint sites are linear; the new reference is live across
                     // this node, and the raw address is reconstructed on return.
@@ -5991,8 +6075,10 @@ let private genJsCallIC (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSaved
     let icSlotAddr = allocCallICSlotFn.Value ()
     let jsArgCount = args.Length - 2
     let allocatedCallerSaved = defaultArg callerSavedRegs callerSavedAllocatableRegs
+    // Reserve the closure slot up front. Only non-closure and fallback calls
+    // need to slide the arguments down; ordinary JS calls leave them in place.
     let storeArgs =
-        args |> List.mapi (storeOutgoingAtom ctx Reg.R1)
+        args |> List.mapi (fun i arg -> storeOutgoingAtom ctx Reg.R1 (if i < 2 then i else i + 1) arg)
     let useRootChain = BuiltinRegistry.maySafepoint builtins name
     let stackMapOpt =
         if useRootChain then Some (consumeCallSafepointStackMap ctx ("builtin:" + name))
@@ -6007,17 +6093,16 @@ let private genJsCallIC (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSaved
         | Some m -> gcBitmapFrameBytes m
         | None -> 0
     let reserve = outgoingWordsBytes (savedBytes + rootFrameBytes) (args.Length + 1)
-    let prepBytes =
+    let prepare offset =
         asmBytes (fun a ->
             let slow = a.NewLabel()
             let fwdLoop = a.NewLabel()
             let fwdDone = a.NewLabel()
             let miss = a.NewLabel()
             let haveEnv = a.NewLabel()
-            let haveCode = a.NewLabel()
-            let noEnv = a.NewLabel()
+            let compact = a.NewLabel()
             let fin = a.NewLabel()
-            a.Emit(Mc.ld64 Reg.R10 Reg.SP 0)
+            a.Emit(Mc.ld64 Reg.R10 Reg.SP offset)
             a.Branch(CZero Reg.R10, slow)
             a.Branch(CTest(false, Machine.W64, Reg.R10, Imm Value.tagMask), slow)
             a.Emit(Context.loadFieldBytes Reg.R7 Context.OldGenEnd)
@@ -6042,7 +6127,6 @@ let private genJsCallIC (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSaved
             a.Emit(Mc.ld32 Reg.R8 Reg.R6 4)
             a.Emit(Masm.alu And Machine.W64 Reg.R0 Reg.R8 (Imm 7L))
             a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Imm 1L), slow)
-            a.Emit(Mc.movImmFixed Reg.R2 (uint64 icSlotAddr))
             for entry = 0 to 3 do
                 let nextE = a.NewLabel()
                 a.Emit(Mc.ld64 Reg.R0 Reg.R2 (IcLayout.entryShapeOffset entry))
@@ -6117,22 +6201,27 @@ let private genJsCallIC (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSaved
             a.Emit(Mc.movImmFixed Reg.R6 (uint64 funcTableBaseAddr))
             a.Emit(Masm.load Machine.W64 false Reg.R6 (Mem.idx Reg.R6 Reg.R11 1 0))
             a.Branch(CCmp(LeU, Machine.W64, Reg.R6, Imm 4096L), slow)
-            a.Bind haveCode
-            a.Emit(Mc.ld64 Reg.R0 Reg.SP 8)
-            a.Emit(Mc.st64 Reg.SP 0 Reg.R0)
+            a.Emit(Mc.ld64 Reg.R0 Reg.SP (offset + 8))
+            a.Emit(Mc.st64 Reg.SP offset Reg.R0)
             a.Emit(Mc.lea Reg.R0 Reg.R9 jsArgCount)
-            a.Emit(Mc.st64 Reg.SP 8 Reg.R0)
-            a.Branch(CZero Reg.R9, noEnv)
-            for i = jsArgCount - 1 downto 0 do
-                a.Emit(Mc.ld64 Reg.R0 Reg.SP (16 + 8 * i))
-                a.Emit(Mc.st64 Reg.SP (24 + 8 * i) Reg.R0)
-            a.Emit(Mc.st64 Reg.SP 16 Reg.R10)
-            a.Bind noEnv
+            a.Emit(Mc.st64 Reg.SP (offset + 8) Reg.R0)
             a.Emit(movImmBest Reg.R2 1L)
+            a.Branch(CZero Reg.R9, compact)
+            a.Emit(Mc.st64 Reg.SP (offset + 16) Reg.R10)
             a.Jump(fin)
             a.Bind slow
             a.Emit(Mc.zero Reg.R2)
+            a.Bind compact
+            for i = 0 to jsArgCount - 1 do
+                a.Emit(Mc.ld64 Reg.R0 Reg.SP (offset + 24 + 8 * i))
+                a.Emit(Mc.st64 Reg.SP (offset + 16 + 8 * i) Reg.R0)
             a.Bind fin)
+    let prep =
+        match RoutineScope.Intern with
+        | None -> Instr(prepare 0)
+        | Some intern ->
+            let offset = if Js.Asm.Target.isX64 () then 8 else 0
+            CallAddr(intern (PrepareCall(funcTableBaseAddr,jsArgCount)) (fun () -> seqList [Instr(prepare offset); Ret]))
     let p = freshGuardLabel "call_ic"
     let fastCall = p + "_fast"
     let fallback = p + "_fallback"
@@ -6149,7 +6238,8 @@ let private genJsCallIC (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSaved
         | None -> ()
         yield reserveOutgoing reserve
         yield! storeArgs
-        yield Instr(prepBytes)
+        yield Instr(Mc.movImmFixed Reg.R2 (uint64 icSlotAddr))
+        yield prep
         yield LabelBlock [
             (p + "_dispatch", Br(Cond.CZero Reg.R2, fallback, fastCall))
             (fastCall, seqList [
@@ -6318,13 +6408,15 @@ let private genJsRelationalCore
     (a: Atom)
     (b: Atom)
     (smiCC: Machine.Cmp)
-    (strCC: Machine.Cmp)
-    (strLenCC: Machine.Cmp)
-    (floatCC: Machine.FCmp)
-    (slowName: string)
-    (swapped: bool)
     (skipBothSmi: bool)
     : S =
+    let struct (strCC, strLenCC, floatCC, slowName, swapped) =
+        match smiCC with
+        | Machine.Lt -> struct (LtU, LtU, FLt, "jsLessThan", false)
+        | Machine.Le -> struct (LtU, LeU, FLe, "jsLessOrEqual", false)
+        | Machine.Gt -> struct (GtU, GtU, FGt, "jsLessThan", true)
+        | Machine.Ge -> struct (GtU, GeU, FGe, "jsLessOrEqual", true)
+        | _ -> invalidArg "smiCC" "Expected a relational comparison"
     let aLit = trySmiLit32 a
     let bLit = trySmiLit32 b
     match (if skipBothSmi then None, None else aLit, bLit) with
@@ -6697,11 +6789,7 @@ let private genJsStrictEqCore
                 Br(Cond.CZero Reg.R2, slowLabel, doneLabel)
             ])
             (slowLabel, seqList [
-                enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
-                loadJsOpSlot Reg.R0 0
-                loadJsOpSlot Reg.R1 1
-                callInJsOpFrame slowAddr [ Rg Reg.R1; Rg Reg.R0 ]
-                leaveJsOpSlowPath 2
+                binaryMiss slowAddr
                 (if isNe then seqList [ Instr(Mc.movImm Reg.R2 (int64 1u)); Instr(Mc.xorR Reg.R0 Reg.R2) ]
                  else Nil)
                 Goto doneLabel
@@ -6729,6 +6817,35 @@ let private preemptPoll ctx =
             ])
             (lblOk, Nil)
         ]
+    ]
+
+// Keep the emitter calls small enough for crossgen2 to compile the dispatcher.
+// A tail call requiring stack arguments can force the entire dispatcher to JIT.
+let private genIntegerComparison (ctx: AllocCtx) a b w cc =
+    let mw = if w = W32 then Machine.W32 else Machine.W64
+    let inReg atom =
+        match atom with
+        | Vreg vr ->
+            match ctx.VRegLoc.TryGetValue vr with
+            | true, InReg r -> Some r
+            | _ -> None
+        | Lit _ -> None
+    let rhs, rhsLoad =
+        match b with
+        | Lit n when w = W32 -> Imm(int64 (int32 (n &&& 0xFFFFFFFFL))), Nil
+        | Lit n when Option.isSome (tryImm32 n) -> Imm n, Nil
+        | _ ->
+            match inReg b with
+            | Some r when r <> Reg.R0 -> Rg r, Nil // R0 may receive the lhs
+            | _ -> Rg Reg.R1, loadAtomTo ctx b Reg.R1
+    let lhs, lhsLoad =
+        match inReg a with
+        | Some r when not (r = Reg.R1 && rhsLoad <> Nil) -> r, Nil
+        | _ -> Reg.R0, loadAtomTo ctx a Reg.R0
+    seqList [
+        lhsLoad
+        rhsLoad
+        Instr(Mc.setCond (CCmp(cc, mw, lhs, rhs)) Reg.R0)
     ]
 
 let rec private genPrimopWithCallerSaved
@@ -6779,17 +6896,8 @@ let rec private genPrimopWithCallerSaved
     /// operands (ToPrimitive / ToNumeric, strings, BigInt, Symbol TypeErrors: what the
     /// baseline tier calls), in the JS-operator frame.
     let genArithSlowWithConversion (slowAddr: int64) (doneLabel: string) : (string * S) list =
-        [ ("slow", seqList [ enterJsOpSlowPath [ Reg.R0; Reg.R1 ]; Goto "slow_call" ]) ]
-        @ [ ("slow_call", seqList [
-                loadJsOpSlot Reg.R0 0
-                loadJsOpSlot Reg.R1 1
-                callInJsOpFrame slowAddr [ Rg Reg.R1; Rg Reg.R0 ]
-                leaveJsOpSlowPath 2
-                Goto doneLabel
-            ]) ]
+        [ ("slow", seqList [binaryMiss slowAddr; Goto doneLabel]) ]
 
-    let jsRelational a b smiCC strCC strLenCC floatCC (slowName: string) (swapped: bool) =
-        genJsRelationalCore ctx builtins a b smiCC strCC strLenCC floatCC slowName swapped false
 
     match tryAluInto ctx Reg.R0 primop args with
     | Some code -> code
@@ -6822,32 +6930,7 @@ let rec private genPrimopWithCallerSaved
     // Comparison operations
     | LowOp(ICmp(w, cmpOp)), [a; b]
     | LowOp(ICmpU(w, cmpOp)), [a; b] ->
-        // Compare the operands where they are; only the 0/1 result lands in R0.
-        let mw = if w = W32 then Machine.W32 else Machine.W64
-        let inReg atom =
-            match atom with
-            | Vreg vr ->
-                match ctx.VRegLoc.TryGetValue vr with
-                | true, InReg r -> Some r
-                | _ -> None
-            | Lit _ -> None
-        let rhs, rhsLoad =
-            match b with
-            | Lit n when w = W32 -> Imm(int64 (int32 (n &&& 0xFFFFFFFFL))), Nil
-            | Lit n when Option.isSome (tryImm32 n) -> Imm n, Nil
-            | _ ->
-                match inReg b with
-                | Some r when r <> Reg.R0 -> Rg r, Nil // R0 may receive the lhs
-                | _ -> Rg Reg.R1, loadAtomTo ctx b Reg.R1
-        let lhs, lhsLoad =
-            match inReg a with
-            | Some r when not (r = Reg.R1 && rhsLoad <> Nil) -> r, Nil
-            | _ -> Reg.R0, loadAtomTo ctx a Reg.R0
-        seqList [
-            lhsLoad
-            rhsLoad
-            Instr(Mc.setCond (CCmp(machineCmp primop cmpOp, mw, lhs, rhs)) Reg.R0)
-        ]
+        genIntegerComparison ctx a b w (machineCmp primop cmpOp)
     // CPU-level intrinsics
     | LowIntrinsic(MemBarrier), [] ->
         Instr(Masm.fence ())
@@ -7630,11 +7713,7 @@ let rec private genPrimopWithCallerSaved
             seqList [
                 loadAtomTo ctx a Reg.R0
                 loadAtomTo ctx b Reg.R1
-                enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
-                loadJsOpSlot Reg.R0 0
-                loadJsOpSlot Reg.R1 1
-                callInJsOpFrame slowAddr [ Rg Reg.R1; Rg Reg.R0 ]
-                leaveJsOpSlowPath 2
+                binaryMiss slowAddr
             ]
         match aLit, bLit with
         | Some wa, Some wb ->
@@ -7713,11 +7792,7 @@ let rec private genPrimopWithCallerSaved
             seqList [
                 loadAtomTo ctx a Reg.R0
                 loadAtomTo ctx b Reg.R1
-                enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
-                loadJsOpSlot Reg.R0 0
-                loadJsOpSlot Reg.R1 1
-                callInJsOpFrame slowAddr [ Rg Reg.R1; Rg Reg.R0 ]
-                leaveJsOpSlowPath 2
+                binaryMiss slowAddr
             ]
         match aLit, bLit with
         | Some wa, Some wb ->
@@ -7826,11 +7901,13 @@ let rec private genPrimopWithCallerSaved
                     asm.Emit(loadAtomToBytes ctx b Reg.R1)
                 match aLit with
                 | Some wa ->
-                    asm.Emit(movImmBest Reg.R0 (int64 wa >>> Value.smiShift))
+                    asm.Emit(movImmBest Reg.R0 (int64 wa - Value.smiTag))
                 | None ->
                     guardSmi ctx asm a Reg.R0 fail
                     asm.Emit(Mc.sext32 Reg.R0 Reg.R0)
-                    asm.Emit(Mc.sarImm Reg.R0 Value.smiShift)
+                    // Keep the left payload scaled. Even the largest scaled
+                    // product fits int64; sign and zero tests are unchanged.
+                    asm.Emit(Mc.subImm Reg.R0 (int Value.smiTag))
                 match bLit with
                 | Some wb ->
                     asm.Emit(movImmBest Reg.R1 (int64 wb >>> Value.smiShift))
@@ -7848,7 +7925,6 @@ let rec private genPrimopWithCallerSaved
                 asm.Emit(movImmBest Reg.R2 1L)
                 asm.Jump(fin)
                 asm.Bind nonZero
-                asm.Emit(Mc.shlImm Reg.R0 Value.smiShift)
                 asm.Emit(Mc.orImm Reg.R0 (int Value.smiTag))
                 asm.Emit(Mc.sext32 Reg.R2 Reg.R0)
                 asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R2), fail)
@@ -7866,11 +7942,7 @@ let rec private genPrimopWithCallerSaved
             ("slow", seqList [
                 loadAtomTo ctx a Reg.R0
                 loadAtomTo ctx b Reg.R1
-                enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
-                loadJsOpSlot Reg.R0 0
-                loadJsOpSlot Reg.R1 1
-                callInJsOpFrame slowAddr [ Rg Reg.R1; Rg Reg.R0 ]
-                leaveJsOpSlowPath 2
+                binaryMiss slowAddr
                 Goto "done"
             ])
             ("done", Nil)
@@ -7936,11 +8008,7 @@ let rec private genPrimopWithCallerSaved
                 ("slow", seqList [
                     loadAtomTo ctx a Reg.R0
                     loadAtomTo ctx b Reg.R1
-                    enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
-                    loadJsOpSlot Reg.R0 0
-                    loadJsOpSlot Reg.R1 1
-                    callInJsOpFrame slowAddr [ Rg Reg.R1; Rg Reg.R0 ]
-                    leaveJsOpSlowPath 2
+                    binaryMiss slowAddr
                     Goto "done"
                 ])
                 ("done", Nil)
@@ -7986,11 +8054,7 @@ let rec private genPrimopWithCallerSaved
                 ("slow", seqList [
                     loadAtomTo ctx a Reg.R0
                     loadAtomTo ctx b Reg.R1
-                    enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
-                    loadJsOpSlot Reg.R0 0
-                    loadJsOpSlot Reg.R1 1
-                    callInJsOpFrame slowAddr [ Rg Reg.R1; Rg Reg.R0 ]
-                    leaveJsOpSlowPath 2
+                    binaryMiss slowAddr
                     Goto "done"
                 ])
                 ("done", Nil)
@@ -8006,6 +8070,19 @@ let rec private genPrimopWithCallerSaved
         // strictEqual of the baseline tier, in the JS-operator frame.
         genJsStrictEqCore ctx builtins (op = JsStrictNe) a b false
 
+    | LowJsOp((JsEq | JsNe) as op), [Lit k; other]
+    | LowJsOp((JsEq | JsNe) as op), [other; Lit k] when k = Value.nullBits || k = Value.undefinedBits ->
+        // Neither operand needs ToPrimitive. Null and undefined differ only
+        // in bit zero; no other JS value is in that pair.
+        let cc = if op = JsEq then Machine.Eq else Machine.Ne
+        seqList [
+            loadAtom ctx other
+            Instr(Mc.andImm Reg.R0 -2)
+            Instr(Mc.setCond (CCmp(cc, Machine.W32, Reg.R0, Imm Value.nullBits)) Reg.R0)
+            Instr(Mc.addImm Reg.R0 (int Tag.False))
+        ]
+    | LowJsOp((JsEq | JsNe) as op), [a; b] when knownSmi ctx a && knownSmi ctx b ->
+        smiComparisonValue ctx a b (if op = JsEq then Machine.Eq else Machine.Ne)
     | LowJsOp((JsEq | JsNe) as op), [a; b] ->
         // Loose equality / inequality: collapsed into a single asmBytes fast path.
         let slowAddr = BuiltinRegistry.getAddress builtins "loose_eq"
@@ -8067,11 +8144,7 @@ let rec private genPrimopWithCallerSaved
                 ("eq_slow", seqList [
                     loadAtomTo ctx a Reg.R0
                     loadAtomTo ctx b Reg.R1
-                    enterJsOpSlowPath [ Reg.R0; Reg.R1 ]
-                    loadJsOpSlot Reg.R0 0
-                    loadJsOpSlot Reg.R1 1
-                    callInJsOpFrame slowAddr [ Rg Reg.R1; Rg Reg.R0 ]
-                    leaveJsOpSlowPath 2
+                    binaryMiss slowAddr
                     (match op with
                      | JsNe -> seqList [ Instr(Mc.movImm Reg.R2 (int64 1u)); Instr(Mc.xorR Reg.R0 Reg.R2) ]
                      | _ -> Nil)
@@ -8081,13 +8154,10 @@ let rec private genPrimopWithCallerSaved
             ]
         ]
 
-    | LowJsOp(JsLt), [a; b] -> jsRelational a b Machine.Lt LtU LtU FLt "jsLessThan" false
-
-    | LowJsOp(JsLe), [a; b] -> jsRelational a b Machine.Le LtU LeU FLe "jsLessOrEqual" false
-
-    | LowJsOp(JsGt), [a; b] -> jsRelational a b Machine.Gt GtU GtU FGt "jsLessThan" true
-
-    | LowJsOp(JsGe), [a; b] -> jsRelational a b Machine.Ge GtU GeU FGe "jsLessOrEqual" true
+    | LowJsOp(JsLt), [a; b] -> genJsRelationalCore ctx builtins a b Machine.Lt false
+    | LowJsOp(JsLe), [a; b] -> genJsRelationalCore ctx builtins a b Machine.Le false
+    | LowJsOp(JsGt), [a; b] -> genJsRelationalCore ctx builtins a b Machine.Gt false
+    | LowJsOp(JsGe), [a; b] -> genJsRelationalCore ctx builtins a b Machine.Ge false
 
     | LowJsOp(JsNeg), [a] ->
         let slowAddr = BuiltinRegistry.getAddress builtins "js_neg_runtime"
@@ -8509,15 +8579,15 @@ let private tryDirectJsCmpBranch (ctx: AllocCtx) (builtins: BuiltinRegistry) (vr
                 else
                     let fallback = withJsOpSlowPathRootFrame ctx vr primop args body emitFallback
                     Some(BranchJsCmp(load, (if checkA then Reg.R0 else Reg.R1), checkA && checkB, cond, fallback))
-        let makeRel smiCC strCC strLenCC floatCC slowName swapped =
-            make smiCC (fun () -> genJsRelationalCore ctx builtins a b smiCC strCC strLenCC floatCC slowName swapped true)
+        let makeRel smiCC =
+            make smiCC (fun () -> genJsRelationalCore ctx builtins a b smiCC true)
         let makeStrict isNe smiCC =
             make smiCC (fun () -> genJsStrictEqCore ctx builtins isNe a b true)
         match op with
-        | JsLt -> makeRel Machine.Lt LtU LtU FLt "jsLessThan" false
-        | JsLe -> makeRel Machine.Le LtU LeU FLe "jsLessOrEqual" false
-        | JsGt -> makeRel Machine.Gt GtU GtU FGt "jsLessThan" true
-        | JsGe -> makeRel Machine.Ge GtU GeU FGe "jsLessOrEqual" true
+        | JsLt -> makeRel Machine.Lt
+        | JsLe -> makeRel Machine.Le
+        | JsGt -> makeRel Machine.Gt
+        | JsGe -> makeRel Machine.Ge
         | JsStrictEq -> makeStrict false Machine.Eq
         | JsStrictNe -> makeStrict true Machine.Ne
         | _ -> None
@@ -9362,6 +9432,8 @@ let private icGetFastLeaf (pShapeId: int64) : byte[] =
                     let inhSlow = a.NewLabel()
                     let inhHit = a.NewLabel()
                     let inhGetter = a.NewLabel()
+                    let ownDyn = a.NewLabel()
+                    let nonObject = a.NewLabel()
                     let entryLabels = Array.init 4 (fun _ -> a.NewLabel())
                     let loadSlot () =
                         a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objSlots)
@@ -9370,8 +9442,10 @@ let private icGetFastLeaf (pShapeId: int64) : byte[] =
                     a.Branch(CZero Reg.R0, slow)
                     a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), slow)
                     a.Emit(Mc.add Reg.R0 heapBaseReg)
+                    let header = a.NewLabel()
+                    a.Bind header
                     a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
-                    a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 2L), slow)
+                    a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 2L), nonObject)
                     // R2 holds the receiver shape across the proxy guard and all shape
                     // misses. All four shape words are in the fixed slot, but even a
                     // matching word can be stale: check count before using its payload.
@@ -9395,6 +9469,8 @@ let private icGetFastLeaf (pShapeId: int64) : byte[] =
                         a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R0, Imm 7L), slow)
                         a.Jump(fin) // own-data guard already left the hit code (0) in R2
                         a.Bind nonOwnLbl
+                        if entry = 0 then
+                            a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm(int64 IcLayout.ownDynMapGuardId)), ownDyn)
                         a.Branch(CCmp(Machine.Lt, Machine.W32, Reg.R2, Imm 0L), inhLbl)
                         a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R2, Imm(int64 IcLayout.ownAccessorGuardId)), slow)
                         a.Emit(Mc.ld32 Reg.R1 Reg.R1 (IcLayout.entryByteOffset entry))
@@ -9436,6 +9512,55 @@ let private icGetFastLeaf (pShapeId: int64) : byte[] =
                             a.Bind inhNextLbl
                             a.Emit(Mc.pop [Reg.R1])
                             a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                    // A dynamic entry is installed at the front. The shape alone
+                    // cannot guard its contents: recheck the live pair and flags
+                    // after growth, deletion, or a change to an accessor.
+                    a.Bind ownDyn
+                    let buckets = a.NewLabel()
+                    let data = int Js.QuoteLang.TypedPtr.Offsets.ArrayData
+                    let loadRef offset tag miss =
+                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 offset)
+                        a.Branch(CZero Reg.R0, miss)
+                        a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), miss)
+                        a.Emit(Mc.add Reg.R0 heapBaseReg)
+                        a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
+                        a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R2, Imm tag), miss)
+                    loadRef IcLayout.objDynMapRef (int64 IcLayout.dynMapTag) slow
+                    a.Emit(Mc.push [Reg.R1])
+                    a.Emit(Mc.ld32 Reg.R1 Reg.R1 (IcLayout.entryByteOffset 0))
+                    // The cached index is twice the bucket number, capacity is a Smi.
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R0 (int Js.QuoteLang.TypedPtr.Offsets.DynMapCapacitySmi))
+                    a.Emit(Mc.shrImm Reg.R2 2)
+                    a.Branch(CCmp(Machine.Ge, Machine.W64, Reg.R1, Rg Reg.R2), inhSlow)
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R0 (int Js.QuoteLang.TypedPtr.Offsets.DynMapFlags))
+                    a.Branch(CZero Reg.R2, buckets)
+                    a.Branch(CTest(false, Machine.W64, Reg.R2, Imm 7L), inhSlow)
+                    a.Emit(Mc.add Reg.R2 heapBaseReg)
+                    // Decode both Smi and legacy raw flags as in ic_slow_get.
+                    // A non-configurable global can still be a plain data slot.
+                    a.Emit(Mc.push [Reg.R0])
+                    a.Emit(Mc.ld8 Reg.R0 Reg.R2 0)
+                    let flagsMiss = a.NewLabel()
+                    let rawFlags = a.NewLabel()
+                    a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R0, Imm 4L), flagsMiss)
+                    a.Emit(Masm.load Machine.W32 false Reg.R2 (Mem.idx Reg.R2 Reg.R1 2 data))
+                    a.Emit(Masm.alu And Machine.W32 Reg.R0 Reg.R2 (Imm 7L))
+                    a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R0, Imm 1L), rawFlags)
+                    a.Emit(Mc.shrImm Reg.R2 3)
+                    a.Bind rawFlags
+                    a.Emit(Mc.pop [Reg.R0])
+                    a.Branch(CTest(false, Machine.W32, Reg.R2, Imm 24L), inhSlow)
+                    a.Bind buckets
+                    loadRef (int Js.QuoteLang.TypedPtr.Offsets.DynMapBuckets) 4L inhSlow
+                    a.Emit(Mc.pop [Reg.R2])
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R2 (IcLayout.entryProto32Offset 0))
+                    a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.idx Reg.R0 Reg.R1 4 data), slow)
+                    a.Emit(Masm.load Machine.W32 false Reg.R0 (Mem.idx Reg.R0 Reg.R1 4 (data + 4)))
+                    a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R0, Imm 7L), slow)
+                    a.Jump(hit)
+                    a.Bind flagsMiss
+                    a.Emit(Mc.adjustSp (Js.Asm.Abi.pushSize 1))
+                    a.Jump(inhSlow)
                     a.Bind inhHit
                     a.Emit(Mc.adjustSp (Js.Asm.Abi.pushSize 1))
                     a.Bind hit
@@ -9452,13 +9577,39 @@ let private icGetFastLeaf (pShapeId: int64) : byte[] =
                     a.Emit(Mc.mov Reg.R1 Reg.R0)
                     a.Emit(movImmBest Reg.R2 2L)
                     a.Jump(fin)
+                    // The runtime installs this guard only on an intrinsic array
+                    // size read. Always load the current size, including after growth.
+                    a.Bind nonObject
+                    // A growing array leaves a forwarding header even without GC.
+                    let array = a.NewLabel()
+                    a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R2, Imm 7L), array)
+                    a.Emit(Mc.ld32 Reg.R0 Reg.R0 4)
+                    a.Emit(Mc.add Reg.R0 heapBaseReg)
+                    a.Jump(header)
+                    a.Bind array
+                    a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R2, Imm 4L), slow)
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
+                    a.Branch(CZero Reg.R2, slow)
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset 0))
+                    a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R2, Imm(int64 IcLayout.arraySizeGuardId)), slow)
+                    a.Emit(Mc.ld32 Reg.R1 Reg.R0 0)
+                    a.Emit(Mc.shrImm Reg.R1 16)
+                    let small = a.NewLabel()
+                    a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R1, Imm 65535L), small)
+                    a.Emit(Mc.ld32 Reg.R1 Reg.R0 4)
+                    a.Bind small
+                    a.Emit(Mc.shlImm Reg.R1 3)
+                    a.Emit(Mc.addImm Reg.R1 1)
+                    a.Emit(Mc.mov32 Reg.R0 Reg.R1)
+                    a.Jump(hit)
                     a.Bind inhSlow
                     a.Emit(Mc.adjustSp (Js.Asm.Abi.pushSize 1))
                     a.Bind slow
                     a.Emit(movImmBest Reg.R2 1L)
                     a.Bind fin))).Value
 
-/// Shared per-(arch, proxyShapeId) Proxy fast-bypass check for LetICGet slow path.
+/// Route proxies and non-ordinary named reads to the runtime's generic
+/// named getter. Property-specific behavior belongs to that getter.
 /// Inputs: R0 = receiver JS value, R1 = icDataAddr.
 /// Outputs: R0 = 1 (hit, nameStr in R2) or 0 (miss).
 let private icSlowProxyLeafCache =
@@ -9485,9 +9636,13 @@ let private icSlowProxyLeaf (pShapeId: int64) : byte[] =
                     a.Branch(CZero Reg.R0, miss)
                     a.Jump(fwdLoop)
                     a.Bind notFwd
+                    let named = a.NewLabel()
+                    for tag in [1L; 3L] do
+                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm tag), named)
                     a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 2L), miss)
                     a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
                     a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm psid), miss)
+                    a.Bind named
                     a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.nameMagicOffset)
                     a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm(int64 IcLayout.nameMagicValue)), miss)
                     a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.nameStrOffset)
@@ -9503,90 +9658,100 @@ let private icSlowProxyLeaf (pShapeId: int64) : byte[] =
 /// baseline_named_get) shared via CallLeaf.
 let private icGetViaSlowPathS (ctx: AllocCtx) (builtins: BuiltinRegistry) (icRootFrame: GcStackMap option) (loc: Location) (obj: Atom) (propHash: int64) (icDataAddr: int64) (lbl: string -> string) (doneS: S) : S =
     let regsToSave = callerSavedAllocatableRegs
-    let saveInstrs = [ Instr(Mc.push regsToSave) ]
-    let restoreInstrs = [ Instr(Mc.pop regsToSave) ]
     let baselineNamedGetAddr =
         if BuiltinRegistry.isRegistered builtins "baseline_named_get" then BuiltinRegistry.getAddress builtins "baseline_named_get" else 0L
     let useProxyFastBypass = proxyShapeId <> 0L && baselineNamedGetAddr <> 0L
-    // ic_slow_get(obj, propHash, icData) / baseline_named_get(obj, nameStr): stack words from [SP] up.
-    let reserve = outgoingWordsBytes (Js.Asm.Abi.pushSize regsToSave.Length) 3
+    // R8 = receiver, R9 = hash, R10 = slot (zero for an already resolved
+    // getter). Only the caller knows the live roots. No caller register is
+    // read after a collecting call. The result comes back in R1.
+    let missBody () =
+        let reserve = outgoingWordsBytes 0 3
+        LabelBlock [
+            yield ("start", Br(Cond.CZero Reg.R10, "resolved", "lookup"))
+            yield ("resolved", seqList [
+                storeContextField Context.AccessorThisObj Reg.R8
+                storeContextField Context.ProxyTarget Reg.R10
+                Goto "getter"
+            ])
+            yield ("lookup", seqList [
+                reserveOutgoing reserve
+                storeOutgoingWord 0 Reg.R8
+                Goto (if useProxyFastBypass then "proxy_check" else "ic")
+            ])
+            if useProxyFastBypass then
+                yield ("proxy_check", seqList [
+                    Instr(Mc.mov Reg.R0 Reg.R8)
+                    Instr(Mc.mov Reg.R1 Reg.R10)
+                    CallLeaf(icSlowProxyLeaf proxyShapeId)
+                    Br(Cond.CZero Reg.R0, "ic", "named")
+                ])
+                yield ("named", seqList [
+                    storeOutgoingWord 1 Reg.R2
+                    CallAddr baselineNamedGetAddr
+                    releaseOutgoing reserve
+                    Context.reloadAllocPtr ()
+                    Goto "plain"
+                ])
+            yield ("ic", seqList [
+                storeOutgoingWord 1 Reg.R9
+                storeOutgoingWord 2 Reg.R10
+                if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
+                else Instr(Mc.movImmFixed Reg.R0 3UL)
+                releaseOutgoing reserve
+                Context.reloadAllocPtr ()
+                Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
+                Br(Cond.CEqualImm32(Reg.R2, 7), "accessor", "plain")
+            ])
+            yield ("accessor", seqList [
+                loadContextField Reg.R2 Context.ProxyTarget
+                Br(Cond.CNotZero Reg.R2, "proxy", "getter")
+            ])
+            yield ("proxy", seqList [icAccessorCall builtins 0 true; Goto "return"])
+            yield ("getter", seqList [icAccessorCall builtins 0 false; Goto "return"])
+            yield ("plain", Instr(Mc.mov Reg.R1 Reg.R0))
+            yield ("return", Nil)
+        ]
+    let miss =
+        match RoutineScope.Intern with
+        | None -> missBody ()
+        | Some intern ->
+            let alloc = if BuiltinRegistry.isRegistered builtins "arr_alloc" then BuiltinRegistry.getAddress builtins "arr_alloc" else 0L
+            let key = ReadMiss(proxyShapeId, icSlowPathAddr, baselineNamedGetAddr, fnApplyAddr, alloc)
+            CallAddr(intern key (fun () ->
+                seqList [Instr(Masm.enterFrame ()); missBody (); Instr(Masm.leaveFrame ()); Ret]))
     LabelBlock [
-        yield (lbl "fast", seqList [
+        lbl "fast", seqList [
             loadAtom ctx obj
             Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-            CallLeaf(icGetFastLeaf proxyShapeId)
-            Br(Cond.CZero Reg.R2, lbl "f_hit", lbl "f_miss")
-        ])
-        yield (lbl "f_miss", Br(Cond.CEqualImm32(Reg.R2, 2), lbl "slow_getter_enter", lbl "slow"))
-        yield (lbl "f_hit", seqList [
+            sharedProbe (ReadProbe proxyShapeId) (icGetFastLeaf proxyShapeId)
+            Br(Cond.CZero Reg.R2, lbl "hit", lbl "miss")
+        ]
+        lbl "hit", seqList [storeTo ctx loc; Goto (lbl "done")]
+        lbl "miss", Br(Cond.CEqualImm32(Reg.R2, 2), lbl "resolved", lbl "lookup")
+        lbl "resolved", seqList [
+            storeContextField Context.AccessorGetterFn Reg.R1
+            Instr(Mc.zero Reg.R1)
+            Goto (lbl "invoke")
+        ]
+        lbl "lookup", Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
+        lbl "invoke", seqList [
+            // Merge the two slow edges before saving roots. The inline
+            // frame builder preserves R1, unlike the bitmap leaf calls.
+            enterJsOpSlowPathRootFrame icRootFrame
+            Instr(Mc.push regsToSave)
+            loadAtomTo ctx obj Reg.R8
+            Instr(Mc.mov Reg.R10 Reg.R1)
+            Instr(Mc.movImmFixed Reg.R9 (uint64 propHash))
+            loadContextField Reg.R1 Context.AllocPtr
+            raiseAllocPtrToR1 ()
+            Context.syncAllocPtr ()
+            miss
+            Instr(Mc.pop regsToSave)
+            Instr(Mc.mov Reg.R0 Reg.R1)
             storeTo ctx loc
-            Goto (lbl "done")
-        ])
-        yield (lbl "slow_getter_enter", seqList (
-            [ storeContextField Context.AccessorGetterFn Reg.R1
-              Instr(Mc.movImmFixed Reg.R1 0UL)
-              storeContextField Context.ProxyTarget Reg.R1
-              enterICGetRootFrame icRootFrame ] @
-            saveInstrs @
-            [ loadContextField Reg.R1 Context.AllocPtr
-              raiseAllocPtrToR1 ()
-              (Context.syncAllocPtr ())
-              loadAtom ctx obj
-              storeContextField Context.AccessorThisObj Reg.R0
-              Goto (lbl "getter") ]))
-        yield (lbl "slow", seqList (
-            [ enterICGetRootFrame icRootFrame ] @
-            saveInstrs @
-            [ loadContextField Reg.R1 Context.AllocPtr
-              raiseAllocPtrToR1 ()
-              (Context.syncAllocPtr ())
-              reserveOutgoing reserve
-              loadAtom ctx obj
-              storeOutgoingWord 0 Reg.R0
-              Goto (if useProxyFastBypass then lbl "slow_proxy_chk" else lbl "slow_ic") ]))
-        if useProxyFastBypass then
-            yield (lbl "slow_proxy_chk", seqList [
-                Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-                CallLeaf(icSlowProxyLeaf proxyShapeId)
-                Br(Cond.CZero Reg.R0, lbl "slow_ic", lbl "slow_proxy_call")
-            ])
-            yield (lbl "slow_proxy_call", seqList [
-                storeOutgoingWord 1 Reg.R2
-                CallAddr baselineNamedGetAddr
-                releaseOutgoing reserve
-                (Context.reloadAllocPtr ())
-                Goto (lbl "plain")
-            ])
-        yield (lbl "slow_ic", seqList [
-            Instr(Mc.movImmFixed Reg.R0 (uint64 propHash))
-            storeOutgoingWord 1 Reg.R0
-            Instr(Mc.movImmFixed Reg.R0 (uint64 icDataAddr))
-            storeOutgoingWord 2 Reg.R0
-            if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
-            else Instr(Mc.movImmFixed Reg.R0 3UL)
-            releaseOutgoing reserve
-            (Context.reloadAllocPtr ())
-            Goto (lbl "chk")
-        ])
-        yield (lbl "chk", seqList [
-            Instr(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm(int64 7)))
-            Instr(Mc.subImm Reg.R2 (int 7))
-            Br(Cond.CZero Reg.R2, lbl "accessor", lbl "plain")
-        ])
-        yield (lbl "accessor", seqList [
-            loadContextField Reg.R2 Context.ProxyTarget
-            Br(Cond.CNotZero(Reg.R2), lbl "proxy", lbl "getter")
-        ])
-        yield (lbl "proxy", seqList [ icAccessorCall builtins (Js.Asm.Abi.pushSize regsToSave.Length) true; Goto (lbl "tail") ])
-        yield (lbl "getter", seqList [ icAccessorCall builtins (Js.Asm.Abi.pushSize regsToSave.Length) false; Goto (lbl "tail") ])
-        yield (lbl "plain", seqList [ Instr(Mc.mov Reg.R1 Reg.R0); Goto (lbl "tail") ])
-        yield (lbl "tail", seqList (
-            restoreInstrs @
-            [ Instr(Mc.mov Reg.R0 Reg.R1)
-              storeTo ctx loc
-              leaveICGetRootFrame icRootFrame loc
-              Goto (lbl "done") ]))
-        yield (lbl "done", doneS)
+            leaveICGetRootFrame icRootFrame loc
+        ]
+        lbl "done", doneS
     ]
 
 /// Shared per-(arch, proxyShapeId, hasDynMapHelper) IC-set fast path leaf body.
@@ -9838,7 +10003,7 @@ let private icSetViaSlowPathS
         yield (lbl "fast", seqList [
             loadAtom ctx obj
             Instr(Mc.movImmFixed Reg.R1 (uint64 icDataAddr))
-            CallLeaf(icSetFastLeaf proxyShapeId (icTrySetDynAddr <> 0L))
+            sharedProbe (WriteProbe(proxyShapeId, icTrySetDynAddr <> 0L)) (icSetFastLeaf proxyShapeId (icTrySetDynAddr <> 0L))
             Br(Cond.CZero Reg.R2, lbl "f_own_store", lbl (if icTrySetDynAddr <> 0L then "f_miss" else "slow"))
         ])
         if icTrySetDynAddr <> 0L then
@@ -10007,9 +10172,7 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
         | MultiLabel(blocks) ->
             // Multiple named blocks (join points): first is entry, rest are jump targets
             // Pre-allocate parameter VRegs for all blocks so they're visible everywhere
-            for (_, paramVregs, _) in blocks do
-                for vr in paramVregs do
-                    allocate ctx vr |> ignore
+            allocateBlockParams ctx blocks
             let compiled = ResizeArray<string * S>()
             let rec enqueueBlock remaining =
                 match remaining with
@@ -12286,11 +12449,9 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     | [] ->
                         deliver itemCont curBlock
                     | _ ->
+                        allocateBlockParams ctx blocks
                         // The continuation walks this group by index; materialize it once.
                         let blocks = List.toArray blocks
-                        for (_, paramVregs, _) in blocks do
-                            for vr in paramVregs do
-                                allocate ctx vr |> ignore
                         let firstName, _, _ = blocks.[0]
                         let inlineFirst =
                             ctx.InlineUnreferencedMultiLabelEntryEnabled
@@ -12779,22 +12940,11 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
                 compactBlockInstructions cfg.Blocks.[blockIdx]
         let tTotalFunc = markFunc ()
         if codegenPhaseTrace && tTotalFunc >= codegenPhaseTraceThresholdMs then
-            eprintfn
-                "[jit-codegen-phase] '%s' total=%dms exn=%dms liveIns=%dms bindCounts=%dms labelRefs=%dms allocRoots=%dms callRoots=%dms ctx=%dms params=%dms body=%dms prologue=%dms blocks=%d frame=%d"
-                func.Name
-                tTotalFunc
-                tExn
-                (tLabelLiveIns - tExn)
-                (tBindCounts - tLabelLiveIns)
-                (tLabelRefs - tBindCounts)
-                (tAllocRoots - tLabelRefs)
-                (tCallRoots - tAllocRoots)
-                (tCtx - tCallRoots)
-                (tParams - tCtx)
-                tFunc
-                (tTotalFunc - tParams - tFunc)
-                blocksCreated
-                frameSize
+            eprintfn "%s" (
+                $"[jit-codegen-phase] '{func.Name}' total={tTotalFunc}ms exn={tExn}ms liveIns={tLabelLiveIns - tExn}ms "
+                + $"bindCounts={tBindCounts - tLabelLiveIns}ms labelRefs={tLabelRefs - tBindCounts}ms allocRoots={tAllocRoots - tLabelRefs}ms "
+                + $"callRoots={tCallRoots - tAllocRoots}ms ctx={tCtx - tCallRoots}ms params={tParams - tCtx}ms body={tFunc}ms "
+                + $"prologue={tTotalFunc - tParams - tFunc}ms blocks={blocksCreated} frame={frameSize}")
 
     let tFuncs = swFuncs.ElapsedMilliseconds
     if tFuncs > 100L then

@@ -580,10 +580,11 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
     let work = Stack<FoldFrame>()
     let results = ResizeArray<Expr>()
     let mutable primFolds = 0L
+    let mutable seedsForwarded = 0L
     let mutable branchFolds = 0L
 
     let pushChildren e count =
-        work.Push(FoldRebuild(e, count, primFolds, branchFolds))
+        work.Push(FoldRebuild(e, count, primFolds + seedsForwarded, branchFolds))
 
     let bindReset (v: VReg) =
         aliases.Remove v.Id
@@ -621,7 +622,7 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
         | FoldRebuild(orig, count, bp, bb) ->
             if count = 0 then
                 results.Add orig
-            elif bp = primFolds && bb = branchFolds then
+            elif bp = primFolds + seedsForwarded && bb = branchFolds then
                 results.RemoveRange(results.Count - count, count)
                 results.Add orig
             else
@@ -724,6 +725,23 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
                     if binders.ContainsKey kv.Value.Id then badAliasTargets.Add kv.Key
                 for k in badAliasTargets do cleanedAliases.Remove k |> ignore
                 pushChildren e blocks.Length
+                // Expose literal reduction seeds before the IV pass chooses
+                // a guarded loop. Use only facts surviving the binder check.
+                let blocks =
+                    match blocks with
+                    | [(entry, [], GotoArgs(dst, [a; b])); ((header, _, _) as loop)] when dst = header ->
+                        let seed = function
+                            | Vreg v as arg when v.Kind = ValueKind.Value ->
+                                match cleanedFacts.TryGetValue v.Id with
+                                | true, ConstVal n when (tryDecodeSmi n).IsSome -> Lit n
+                                | _ -> arg
+                            | arg -> arg
+                        let x, y = seed a, seed b
+                        if x = a && y = b then blocks
+                        else
+                            seedsForwarded <- seedsForwarded + (if x = a || y = b then 1L else 2L)
+                            [entry, [], GotoArgs(dst, [x; y]); loop]
+                    | _ -> blocks
                 work.Push(FoldRestoreMap(outerFacts, outerAliases))
                 for (_, _, body) in List.rev blocks do
                     work.Push(FoldVisit body)
@@ -785,6 +803,7 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
     results.[0],
     { emptyStats with
         PrimitiveBindingsRemoved = primFolds
+        LiteralBindingsForwarded = seedsForwarded
         BranchesFolded = branchFolds }
 
 // ============================================================================
@@ -1360,7 +1379,7 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
     results.[0], { emptyStats with PrimitiveCseReuses = cseReuses; PrimitiveBindingsRemoved = removedSets }
 
 // ============================================================================
-// Pass 3: unbox a counted Smi induction variable
+// Pass 3: specialize a counted Smi induction variable
 // ============================================================================
 
 /// Normalize the test to iv <op> limit. The frontend also branches on !!test.
@@ -1518,7 +1537,128 @@ let private findCounterLatch iv entry header slot arity singleUse needsGuard bod
             | _ -> iterExprSteps work.Push node
     if valid then found else ValueNone
 
-let private unboxJsCounters expr =
+/// Keep a straight-line reduction and its counter in raw 32-bit registers.
+/// The entry seeds and every carried result must fit a Smi. Interior integer
+/// operations need only fit int32: an explicit mask may narrow them again.
+let private tryUnboxReduction freshInt freshLike guardSmi (entry, header, (pars: VReg list), (initial: Atom list))
+                              (slot, cmp, bound, delta) (prefix, (edge: Atom list), exit) fallback =
+    let decode = function Lit v -> tryDecodeSmi v | _ -> ValueNone
+    let fits lo hi = lo >= smiMin && hi <= smiMax
+    let other = 1 - slot
+    match pars, prefix with
+    | [_; _], LetPrim(result, _, _, _) :: _ when edge.[other] = Vreg result ->
+        let acc, iv = pars.[other], pars.[slot]
+        match decode initial.[other], decode initial.[slot] with
+        | ValueSome seed, ValueSome start when acc.Kind = ValueKind.Value ->
+            // A strict comparison against a guarded input can take at most
+            // as many iterations as the corresponding extreme Smi limit.
+            let limit =
+                match bound with
+                | Lit n -> n
+                | Vreg _ -> if delta > 0L then smiMax else smiMin
+            let distance =
+                match cmp with
+                | Lt -> limit - start
+                | Le -> limit - start + 1L
+                | Gt -> start - limit
+                | _ -> start - limit + 1L
+            let count = (max 0L distance + abs delta - 1L) / abs delta
+            let last = start + max 0L (count - 1L) * delta
+            let rawIv, rawAcc = freshInt(), freshInt()
+            let facts = Dictionary<VReg, struct (Atom * int64 * int64)>()
+            facts.[iv] <- struct (Vreg rawIv, min start last, max start last)
+            facts.[acc] <- struct (Vreg rawAcc, smiMin, smiMax)
+            let lookup a =
+                match a with
+                | Vreg v -> match facts.TryGetValue v with true, f -> ValueSome f | _ -> ValueNone
+                | Lit _ -> decode a |> ValueOption.map (fun n -> struct (Lit n, n, n))
+            // For acc +/- x, bound every partial sum by the sum of the
+            // absolute increments. For the IV use the trapezoid bound
+            // (abs is convex). Smi trip counts times int32 fit int64.
+            let safeSum x lo hi =
+                let span =
+                    if x = Vreg iv then count * (abs start + abs last) / 2L
+                    else count * max (abs lo) (abs hi)
+                fits (seed - span) (seed + span)
+            let mutable valid = true
+            let mutable checkCarry = false
+            let mutable ops = []
+            for node in List.rev prefix do
+                match node with
+                | LetPrim(v, prim, [a; b], _) when valid && v.Kind = ValueKind.Value ->
+                    match lookup a, lookup b with
+                    | ValueSome(struct (x, xl, xh)), ValueSome(struct (y, yl, yh)) ->
+                        let emit op lo hi =
+                            if lo < int64 System.Int32.MinValue || hi > int64 System.Int32.MaxValue then valid <- false
+                            else
+                                if v = result && not (fits lo hi)
+                                   && not ((op = IAdd W32 || op = ISub W32) && a = Vreg acc && safeSum b yl yh) then
+                                    if ValueOption.isSome fallback then checkCarry <- true
+                                    else valid <- false
+                                let raw = freshInt()
+                                facts.[v] <- struct (Vreg raw, lo, hi)
+                                ops <- (raw, op, [x; y]) :: ops
+                        match normalizeSemanticPrimop prim with
+                        | LowJsOp JsAdd -> emit (IAdd W32) (xl + yl) (xh + yh)
+                        | LowJsOp JsSub -> emit (ISub W32) (xl - yh) (xh - yl)
+                        | LowBuiltin "js_bitor" when yl = 0L && yh = 0L -> emit (IOr W32) xl xh
+                        | LowBuiltin "js_bitand" when yl >= 0L -> emit (IAnd W32) 0L yh
+                        | LowBuiltin "js_bitand" when xl >= 0L -> emit (IAnd W32) 0L xh
+                        | LowBuiltin (("js_bitand" | "js_bitor" | "js_bitxor") as name)
+                            when fits xl xh && fits yl yh ->
+                            let op = if name = "js_bitand" then IAnd elif name = "js_bitor" then IOr else IXor
+                            emit (op W32) smiMin smiMax
+                        | _ -> valid <- false
+                    | _ -> valid <- false
+                | _ -> valid <- false
+            if not valid then ValueNone
+            else
+                let order i a = if slot = 0 then [i; a] else [a; i]
+                let cond, step = freshInt(), freshInt()
+                let struct (next, _, _) = facts.[result]
+                let tag v raw body =
+                    let shifted = freshInt()
+                    LetPrim(shifted, LowOp(IShl W32), [Vreg raw; Lit(int64 smiShift)],
+                        LetPrim(v, LowOp(IOr W32), [Vreg shifted; Lit Tag.Smi], body))
+                // On a failed carry check replay the *current* iteration in
+                // the original loop. The prefix is pure, all its inputs are
+                // integers and no intermediate left int32. Normal completion
+                // reuses that same header for its final (pure) false test.
+                let resume () =
+                    match fallback with
+                    | ValueNone -> tag iv rawIv (tag acc rawAcc exit)
+                    | ValueSome(slow, _) ->
+                        let i, a = freshLike iv, freshLike acc
+                        tag i rawIv (tag a rawAcc (GotoArgs(slow, order (Vreg i) (Vreg a))))
+                let mutable taken =
+                    LetPrim(step, LowOp(IAdd W32), [Vreg rawIv; Lit delta],
+                        GotoArgs(header, order (Vreg step) next))
+                if checkCarry then
+                    let biased, ok = freshInt(), freshInt()
+                    taken <-
+                        LetPrim(biased, LowOp(ISub W32), [next; Lit smiMin],
+                            LetPrim(ok, LowOp(ICmpU(W32, Le)), [Vreg biased; Lit(smiMax - smiMin)],
+                                CaseRawBool(Vreg ok, taken, resume())))
+                for v, op, args in ops do taken <- LetPrim(v, LowOp op, args, taken)
+                let test n =
+                    LetPrim(cond, LowOp(ICmp(W32, cmp)), [Vreg rawIv; n],
+                        CaseRawBool(Vreg cond, taken, resume()))
+                let enter = GotoArgs(header, order (Lit start) (Lit seed))
+                match fallback with
+                | ValueNone ->
+                    ValueSome(MultiLabel [entry, [], enter; header, order rawIv rawAcc, test bound])
+                | ValueSome(slow, original) ->
+                    let n = freshInt()
+                    ValueSome(MultiLabel [
+                        entry, [], guardSmi bound enter (GotoArgs(slow, initial))
+                        header, order rawIv rawAcc,
+                            LetPrim(n, LowOp(IShr W32), [bound; Lit(int64 smiShift)], test (Vreg n))
+                        slow, pars, original
+                    ])
+        | _ -> ValueNone
+    | _ -> ValueNone
+
+let private specializeJsCounters expr =
     let mutable nextId = -1
     let freshId () =
         if nextId < 0 then nextId <- exprMaxVReg expr + 1
@@ -1545,13 +1685,8 @@ let private unboxJsCounters expr =
         let mutable label = header + "$iv"
         while not (labels.Value.Add label) do label <- label + "$"
         label
-    let rebox raw dst tail =
-        let shifted = freshInt()
-        LetPrim(shifted, LowOp(IShl W32), [Vreg raw; Lit(int64 smiShift)],
-            LetPrim(dst, LowOp(IOr W32), [Vreg shifted; Lit Tag.Smi], tail))
     // Backedge entry receives ordinary JS values. Accept both signed and
-    // zero-extended tagged words, just as tryDecodeSmi does. Shift the sign
-    // bit to bit 63 before decoding, including for a zero-extended negative.
+    // zero-extended tagged words, just as tryDecodeSmi does.
     let guardSmi value enter fallback =
         let mask, tagOk, biased, fits, ok = freshInt(), freshInt(), freshInt(), freshInt(), freshInt()
         let lo = int64 System.Int32.MinValue
@@ -1562,19 +1697,13 @@ let private unboxJsCounters expr =
                     LetPrim(fits, LowOp(ICmpU(W64, Le)), [Vreg biased; Lit(hi - lo)],
                         LetPrim(ok, LowOp(IAnd W64), [Vreg tagOk; Vreg fits],
                             CaseRawBool(Vreg ok, enter, fallback))))))
-    let guardInputs start bound slot initial fast slow =
+    let guardInputs start bound initial fast slow =
         let fallback = GotoArgs(slow, initial)
-        let enter raw = GotoArgs(fast, List.updateAt slot raw initial)
+        let enter = GotoArgs(fast, initial)
         let checkStart =
             match start with
-            | Lit _ -> enter start
-            | Vreg _ ->
-                let high, decoded = freshInt(), freshInt()
-                let decode =
-                    LetPrim(high, LowOp(IShl W64), [start; Lit 32L],
-                        LetPrim(decoded, LowOp(IShr W64), [Vreg high; Lit(32L + int64 smiShift)],
-                            enter (Vreg decoded)))
-                guardSmi start decode fallback
+            | Lit _ -> enter
+            | Vreg _ -> guardSmi start enter fallback
         match bound with
         | Lit _ -> checkStart
         | Vreg _ -> guardSmi bound checkStart fallback
@@ -1582,17 +1711,14 @@ let private unboxJsCounters expr =
     let mutable branches = 0L
     let rec seed iv slot pars args =
         match pars, args with
-        | p :: _, Lit n :: _ when p = iv ->
-            match tryDecodeSmi n with
-            | ValueSome start -> ValueSome(slot, Lit start)
-            | _ -> ValueNone
+        | p :: _, (Lit n as a) :: _ when p = iv && (tryDecodeSmi n).IsSome -> ValueSome(slot, a)
         | p :: _, (Vreg v as a) :: _ when p = iv && v.Kind = ValueKind.Value ->
             ValueSome(slot, a)
         | _ :: ps, _ :: rest -> seed iv (slot + 1) ps rest
         | _ -> ValueNone
     let rewrite e =
         match e with
-        | MultiLabel ([entry, [], GotoArgs(dst, initial); header, pars, LetPrim(test, LowJsOp op, args, body)] as blocks)
+        | MultiLabel ([entry, [], GotoArgs(dst, initial); header, pars, (LetPrim(test, LowJsOp op, args, body) as original)] as blocks)
             when dst = header && entry <> header && initial.Length = pars.Length ->
             let candidate =
                 match counterTest pars op args body with
@@ -1612,13 +1738,10 @@ let private unboxJsCounters expr =
                     | _ -> counts.[v.Id] <- 1) e
                 let singleUse (v: VReg) = counts.[v.Id] = 2
                 let mutable exits = true
-                let mutable cold = false
-                let noteExitUse v = if v = iv then cold <- true
                 let work = Stack<Expr>()
                 work.Push no
                 while exits && work.Count > 0 do
                     let node = work.Pop()
-                    if not cold then nodeRegisters node noteExitUse
                     match node with
                     | Goto t | GotoArgs(t, _) | Throw(t, _) | PushCatch(t, _) | PushCatchFrame(_, t, _, _)
                         when t = header || t = entry -> exits <- false
@@ -1632,7 +1755,15 @@ let private unboxJsCounters expr =
                     let needsGuard = match start, bound with Lit _, Lit _ -> false | _ -> true
                     match findCounterLatch iv entry header slot pars.Length singleUse needsGuard yes with
                     | ValueSome(target, (prefix, edge, delta, copies, dropped, guarded)) when safeCounterStep cmp bound delta ->
-                        let raw, cond, step = freshInt(), freshInt(), freshInt()
+                        // A signed 32-bit comparison orders tagged Smis exactly as
+                        // their payloads. The step proof includes the final update,
+                        // so adding a scaled delta preserves the tag and stays in
+                        // range. Keep one tagged IV for the test, body and exit.
+                        let taggedBound =
+                            match bound with
+                            | Lit n -> Lit((n <<< smiShift) ||| Tag.Smi)
+                            | Vreg _ -> bound
+                        let cond, step = freshInt(), freshLike iv
                         let fast = if needsGuard then freshLabel header else header
                         // A postfix update may carry its ToNumeric result to
                         // another slot. On the Smi path this is just the old iv.
@@ -1640,7 +1771,7 @@ let private unboxJsCounters expr =
                             edge |> List.mapi (fun i a ->
                                 if i = slot then Vreg step
                                 else match a with Vreg v when copies.Contains v -> Vreg iv | _ -> a)
-                        let latch = LetPrim(step, LowOp(IAdd W64), [Vreg raw; Lit delta], GotoArgs(fast, passed))
+                        let latch = LetPrim(step, LowOp(IAdd W32), [Vreg iv; Lit(delta <<< smiShift)], GotoArgs(fast, passed))
                         let replaceLatch replacement =
                             if obj.ReferenceEquals(yes, target) then replacement
                             else
@@ -1650,63 +1781,72 @@ let private unboxJsCounters expr =
                                     else node) yes
                         removed <- removed + int64 nots.Length
                         match start, bound with
-                        | Lit n, Lit limit ->
-                            let mutable taken = latch
-                            if not prefix.IsEmpty then
-                                for node in prefix do
-                                    taken <- mapChildren (fun _ -> taken) node
-                                iterRegisters (fun v ->
-                                    if copies.Remove v && v <> iv then taken <- LetAtom(v, Vreg iv, taken)) taken
-                            let taken = replaceLatch taken
-                            let mutable hot = false
-                            iterRegisters (fun v -> if v = iv then hot <- true) taken
-                            let exit = if cold && not hot then rebox raw iv no else no
-                            let branch =
-                                LetPrim(cond, LowOp(ICmp(W64, cmp)), [Vreg raw; bound], CaseRawBool(Vreg cond, taken, exit))
+                        | Lit _, Lit limit ->
                             removed <- removed + dropped
                             if guarded then branches <- branches + 1L
-                            if traceEnabled() then eprintfn "[js-iv] unboxed %d %A %d step=%d" n cmp limit delta
-                            MultiLabel [
-                                entry, [], GotoArgs(header, List.updateAt slot start initial)
-                                header, List.updateAt slot raw pars, (if hot then rebox raw iv branch else branch)
-                            ]
+                            let reduction =
+                                if not prefix.IsEmpty && obj.ReferenceEquals(yes, target) then
+                                    tryUnboxReduction freshInt freshLike guardSmi (entry, header, pars, initial)
+                                        (slot, cmp, bound, delta) (prefix, edge, no) ValueNone
+                                else ValueNone
+                            match reduction with
+                            | ValueSome raw -> raw
+                            | ValueNone ->
+                                let mutable taken = latch
+                                if not prefix.IsEmpty then
+                                    for node in prefix do
+                                        taken <- mapChildren (fun _ -> taken) node
+                                    iterRegisters (fun v ->
+                                        if copies.Remove v && v <> iv then taken <- LetAtom(v, Vreg iv, taken)) taken
+                                let taken = replaceLatch taken
+                                let branch =
+                                    LetPrim(cond, LowOp(ICmp(W32, cmp)), [Vreg iv; taggedBound], CaseRawBool(Vreg cond, taken, no))
+                                if traceEnabled() then eprintfn "[js-iv] tagged %A %d step=%d" cmp limit delta
+                                MultiLabel [
+                                    entry, [], GotoArgs(header, initial)
+                                    header, pars, branch
+                                ]
                         | _ ->
-                            // Version only the test and update, not calls, ICs, throwing
-                            // branches or the exit. The common body sees the original
-                            // tagged parameters plus a raw counter (an impossible Smi
-                            // marks the generic path). A generic update always goes
-                            // back to the original JS test, even if its type changes.
-                            let shared = freshLabel header
-                            let generic = Lit(smiMax + 1L)
-                            let fastPars = pars |> List.map (fun p -> if p = iv then freshInt() else freshLike p)
-                            let slowPars = List.map freshLike pars
-                            let fastIv, slowIv = fastPars.[slot], slowPars.[slot]
-                            let tagged, fastTest, slowTest, useRaw = freshLike iv, freshInt(), freshInt(), freshInt()
-                            let fastBody =
-                                let passed = fastPars |> List.map (fun p -> Vreg(if p = fastIv then tagged else p))
-                                let join = GotoArgs(shared, Vreg fastIv :: Vreg fastTest :: passed)
-                                match bound with
-                                | Lit _ ->
-                                    LetPrim(fastTest, LowOp(ICmp(W64, cmp)), [Vreg fastIv; bound], rebox fastIv tagged join)
-                                | Vreg _ ->
-                                    // Signed tagged words have the same order as their
-                                    // payloads. Reuse the body's rebox; no second decode.
-                                    rebox fastIv tagged (LetPrim(fastTest, LowOp(ICmp(W32, cmp)), [Vreg tagged; bound], join))
-                            let slowBody =
-                                let operands = args |> List.map (function Vreg v when v = iv -> Vreg slowIv | a -> a)
-                                LetPrim(test, LowJsOp op, operands,
-                                    LetPrim(slowTest, LowOp(ICmp(W64, Eq)), [Vreg test; Lit Tag.True],
-                                        GotoArgs(shared, generic :: Vreg slowTest :: List.map Vreg slowPars)))
-                            let update =
-                                LetPrim(useRaw, LowOp(ICmp(W64, Ne)), [Vreg raw; generic],
-                                    CaseRawBool(Vreg useRaw, latch, target))
-                            if traceEnabled() then eprintfn "[js-iv] guarded %A %A step=%d" cmp bound delta
-                            MultiLabel [
-                                entry, [], guardInputs start bound slot initial fast header
-                                fast, fastPars, fastBody
-                                header, slowPars, slowBody
-                                shared, raw :: cond :: pars, CaseRawBool(Vreg cond, replaceLatch update, no)
-                            ]
+                            let rec reductionPrefix rev node =
+                                if obj.ReferenceEquals(node, target) then
+                                    tryUnboxReduction freshInt freshLike guardSmi (entry, fast, pars, initial)
+                                        (slot, cmp, bound, delta) (rev, edge, no) (ValueSome(header, original))
+                                else
+                                    match node with
+                                    | LetPrim(_, _, [_; _], rest) -> reductionPrefix (node :: rev) rest
+                                    | _ -> ValueNone
+                            let reduction =
+                                match start, bound, pars with
+                                | Lit _, Vreg _, [_; _] -> reductionPrefix [] yes
+                                | _ -> ValueNone
+                            match reduction with
+                            | ValueSome raw -> raw
+                            | ValueNone ->
+                                // Version only the test and update, not calls, ICs, throwing
+                                // branches or the exit. The common body sees the original
+                                // tagged parameters plus a mode bit. A generic update goes
+                                // back to the original JS test, even if its type changes.
+                                let shared = freshLabel header
+                                let fastPars = List.map freshLike pars
+                                let slowPars = List.map freshLike pars
+                                let fastIv, slowIv = fastPars.[slot], slowPars.[slot]
+                                let fastTest, slowTest, isFast = freshInt(), freshInt(), freshInt()
+                                let fastBody =
+                                    LetPrim(fastTest, LowOp(ICmp(W32, cmp)), [Vreg fastIv; taggedBound],
+                                        GotoArgs(shared, Lit 1L :: Vreg fastTest :: List.map Vreg fastPars))
+                                let slowBody =
+                                    let operands = args |> List.map (function Vreg v when v = iv -> Vreg slowIv | a -> a)
+                                    LetPrim(test, LowJsOp op, operands,
+                                        LetPrim(slowTest, LowOp(ICmp(W64, Eq)), [Vreg test; Lit Tag.True],
+                                            GotoArgs(shared, Lit 0L :: Vreg slowTest :: List.map Vreg slowPars)))
+                                let update = CaseRawBool(Vreg isFast, latch, target)
+                                if traceEnabled() then eprintfn "[js-iv] guarded %A %A step=%d" cmp bound delta
+                                MultiLabel [
+                                    entry, [], guardInputs start bound initial fast header
+                                    fast, fastPars, fastBody
+                                    header, slowPars, slowBody
+                                    shared, isFast :: cond :: pars, CaseRawBool(Vreg cond, replaceLatch update, no)
+                                ]
                     | _ -> e
             | _ -> e
         | _ -> e
@@ -1729,5 +1869,5 @@ let afterCse : FunctionPass list =
         Run = fun body -> if jsLicmEnabled() then licmJsExpr body else body, emptyStats }
       { Name = "js-iv"
         Run = fun body ->
-            if System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_JS_IV") <> "0" then unboxJsCounters body
+            if System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_JS_IV") <> "0" then specializeJsCounters body
             else body, emptyStats } ]

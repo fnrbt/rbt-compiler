@@ -2983,21 +2983,22 @@ let private jsCounter start cmp limit stepOp amount =
                     Return(Vreg (rv 1))))
     ]
 
-let private testJsCounterUnboxing () =
+let private hasTaggedCounterStep lowered =
+    countPrim (LowOp(IAdd W32)) lowered = 1
+    && countPrim (LowOp(IShl W32)) lowered = 0
+    && countPrim (LowOp(IShr W64)) lowered = 0
+
+let private testJsTaggedCounter () =
     let smi n = Lit(jsMkSmi n)
     let check expr expected =
         let lowered = runJsIv expr
-        let intHeader =
-            match lowered with
-            | MultiLabel [_, [], _; _, pars, _] -> (List.last pars).Kind = ValueKind.Int
-            | _ -> false
         let code, _ =
             Js.Compile.Compile.compileLowProgramForTesting (Js.Program.ensureJitInitialized())
                 { Functions = []; Main = lowered }
         let result = Js.Compile.Compile.runWithHeapNamed "js-iv" code
-        intHeader && List.isEmpty (verifyKinds "js-iv" [] lowered)
+        List.isEmpty (verifyKinds "js-iv" [] lowered)
         && countPrim (LowJsOp JsAdd) lowered = 0 && countPrim (LowJsOp JsSub) lowered = 0
-        && countPrim (LowOp(IAdd W64)) lowered = 1
+        && hasTaggedCounterStep lowered
         && uint32 result = uint32 (jsMkSmi expected)
 
     // The JS frontend emits !!(i < limit) and a ToNumeric + tag guard + join
@@ -3027,14 +3028,41 @@ let private testJsCounterUnboxing () =
     let up = jsCounter (smi 268435450) JsLt (smi 268435454) JsAdd (smi 2)
     let down = jsCounter (smi -268435450) JsGe (smi -268435456) JsSub (smi 1)
     let disabled = withEnv "JS_LOWIR_OPT_JS_IV" "0" (fun () -> runJsIv up)
-    expect "JS LowIR unboxes bounded Smi counters, preserving signed exits and tagged loop-carried uses"
+    expect "JS LowIR steps tagged Smi counters directly, preserving signed exits and loop-carried uses"
         (check up 268435454
+         && check (jsCounter (smi -268435456) JsLt (smi 0) JsSub (smi -268435456)) 0
          && check (jsCounter (smi 3) JsGe (smi -1) JsSub (smi 2)) -3
          && check (jsCounter (smi -3) JsGt (smi 0) JsSub (smi 1)) -3
          && check guarded 2
          && countPrim (LowBuiltin "to_numeric") (runJsIv guarded) = 0
          && countPrim (LowJsOp JsSub) (runJsIv down) = 1
          && countPrim (LowJsOp JsAdd) disabled = 1)
+
+let private testJsIntegerReduction () =
+    let smi n = Lit(jsMkSmi n)
+    let reduction seed start limit =
+        MultiLabel [
+            "entry", [], GotoArgs("loop", [smi seed; smi start])
+            "loop", [rv 0; rv 1],
+                LetPrim(rv 2, LowJsOp JsGe, [Vreg (rv 1); smi limit],
+                    CaseTaggedBool(Vreg (rv 2),
+                        LetPrim(rv 3, LowJsOp JsAdd, [Vreg (rv 0); Vreg (rv 1)],
+                            LetPrim(rv 4, LowJsOp JsSub, [Vreg (rv 1); smi 3],
+                                GotoArgs("loop", [Vreg (rv 3); Vreg (rv 4)]))),
+                        Return(Vreg (rv 0))))
+        ] |> runJsIv
+    let check seed start limit expected =
+        let body = reduction seed start limit
+        let code, _ = Js.Compile.Compile.compileLowProgramForTesting (Js.Program.ensureJitInitialized())
+                          { Functions = []; Main = body }
+        let result = Js.Compile.Compile.runWithHeapNamed "js-integer-reduction" code
+        List.isEmpty (verifyKinds "js-integer-reduction" [] body)
+        && countPrim (LowJsOp JsAdd) body = 0
+        && uint32 result = uint32 (jsMkSmi expected)
+    expect "Descending reductions retag signed results and preserve overflow fallback"
+        (check -10 4 -3 -7 && check -9 -2 0 -9
+         && countPrim (LowJsOp JsAdd) (reduction 268435455 1 1) = 1
+         && countPrim (LowJsOp JsAdd) (reduction -268435456 -1 -1) = 1)
 
 let private testJsBackedgeCounter () =
     let cell = Marshal.AllocHGlobal(8)
@@ -3053,8 +3081,7 @@ let private testJsBackedgeCounter () =
                     let actual = Js.Compile.Compile.runWithHeapNamed "js-iv-backedge" code
                     uint32 actual = uint32 expected)
             outcomes && List.isEmpty (verifyKinds "js-iv-backedge" [] lowered)
-            && countPrim (LowOp(IAdd W64)) lowered = 1
-            && countPrim (LowOp(IShr W64)) lowered = 1
+            && hasTaggedCounterStep lowered
 
         // Reduced B71 OSR shape: two carried values, !!test, a computed
         // read's side exit, an inner join and both ++ arms jumping directly
@@ -3116,7 +3143,7 @@ let private testJsInvariantCounterLimit () =
                 Js.Compile.Compile.compileLowProgramForTesting (Js.Program.ensureJitInitialized())
                     { Functions = []; Main = lowered }
             List.isEmpty (verifyKinds "js-iv-limit" [] lowered)
-            && countPrim (LowOp(IAdd W64)) lowered = 1
+            && hasTaggedCounterStep lowered
             && (cases |> List.forall (fun (start: int64, bound: int64, expected: int64) ->
                 Marshal.WriteInt64(cell, start)
                 Marshal.WriteInt64(cell, 8, bound)
@@ -3132,13 +3159,42 @@ let private testJsInvariantCounterLimit () =
                             LetPrim(rv 3, LowJsOp JsSub, [Vreg (rv 1); smi 1], GotoArgs("loop", [Vreg (rv 3)])),
                             Return(Vreg (rv 1))))
             ]
-        expect "JS counter guards both OSR inputs, signed limits, mirrored comparisons and coercing fallback"
+        let counterFailures =
+          expect "JS counter guards both OSR inputs, signed limits, mirrored comparisons and coercing fallback"
             (run up [jsMkSmi -5, int64 (uint32 (jsMkSmi -2)), jsMkSmi -2
                      jsMkSmi 268435453, jsMkSmi 268435455, jsMkSmi 268435455
                      jsMkSmi -1, Tag.True, jsMkSmi 1
                      Tag.Undefined, jsMkSmi 3, Tag.Undefined
                      jsMkSmi 3, Tag.Undefined, jsMkSmi 3]
              && run down [0L, jsMkSmi -3, jsMkSmi -3; 0L, Tag.False, jsMkSmi 0])
+
+        // Cross the Smi boundary partway through the loop. Replaying a
+        // completed iteration or skipping the overflowing one changes the sum.
+        let reduction =
+            MultiLabel [
+                "entry", [], GotoArgs("loop", [smi 268435452; smi 1])
+                "loop", [rv 0; rv 1],
+                    LetPrim(rv 2, LowJsOp JsLt, [Vreg (rv 1); limit],
+                        CaseTaggedBool(Vreg (rv 2),
+                            LetPrim(rv 3, LowJsOp JsAdd, [Vreg (rv 0); Vreg (rv 1)],
+                                LetPrim(rv 5, LowJsOp JsAdd, [Vreg (rv 1); smi 1],
+                                    GotoArgs("loop", [Vreg (rv 3); Vreg (rv 5)]))),
+                            Return(Vreg (rv 0))))
+            ]
+        let lowered = LetLoad(rv 4, W64, Lit(int64 cell), reduction) |> runJsIv
+        let code, _ =
+            Js.Compile.Compile.compileLowProgramForTesting (Js.Program.ensureJitInitialized())
+                { Functions = []; Main = lowered }
+        let sum bound =
+            Marshal.WriteInt64(cell, bound)
+            Js.Compile.Compile.runWithHeapNamed "js-iv-sum" code |> int32 |> Js.Value.Tagged.toNumber
+        counterFailures +
+          expect "JS runtime-bound reduction resumes at the overflowing iteration"
+            (List.isEmpty (verifyKinds "js-iv-sum" [] lowered)
+             && countPrim (LowOp(IAdd W32)) lowered >= 2
+             && sum (jsMkSmi 3) = 268435455.
+             && sum (jsMkSmi 5) = 268435462.
+             && sum Tag.Undefined = 268435452.)
     finally
         Marshal.FreeHGlobal(cell)
 
@@ -3297,7 +3353,8 @@ let runAll () =
       testJsLicmDisjointEnvWrites
       testJsLicmMandatoryHeapLoad
       testJsDeadStores
-      testJsCounterUnboxing
+      testJsTaggedCounter
+      testJsIntegerReduction
       testJsInvariantCounterLimit
       testJsBackedgeCounter
       testJsCounterFallbacks

@@ -909,6 +909,8 @@ module ICGuardSentinel =
     [<Literal>]
     let ArrayPrototype = 0x41525201L
     [<Literal>]
+    let ArraySize = 0x41535A01L
+    [<Literal>]
     let OwnDynMapEntry = 0x444D5901L
     [<Literal>]
     let ComputedOwnShape = 0x434F5301L

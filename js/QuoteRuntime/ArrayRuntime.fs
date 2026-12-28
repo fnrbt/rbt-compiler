@@ -630,37 +630,26 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             && kind <> JsHeap.ValueKind.bigint
 
         and arrayJoin (thisArg: JsHeap.Value) (separator: JsHeap.Value) =
-            if JsHeap.kind thisArg = JsHeap.ValueKind.array then
-                // The fast join stringifies primitives only. An object element is converted
-                // with ToString first (its toString / valueOf run), then the strings are
-                // joined the fast way.
-                let len = JsHeap.arrayLength thisArg
-                let mutable allPrimitive = true
-                let mutable scan = 0L
-                while scan < len && allPrimitive do
-                    if not (isPrimitiveForJoin (JsHeap.arrayGet thisArg scan)) then allPrimitive <- false
-                    scan <- scan + 1L
-                if allPrimitive then
-                    JsHeap.arrayJoinFast thisArg separator
-                else
-                    let strings = JsHeap.newArray len
-                    let mutable i = 0L
-                    while i < len do
-                        let item = itemAt thisArg i
-                        if isUndefinedOrNull item then
-                            JsHeap.arraySet strings i (JsHeap.stringLiteral "") |> ignore
-                        else
-                            JsHeap.arraySet strings i (JsHeap.toString item) |> ignore
-                        i <- i + 1L
-                    JsHeap.arrayJoinFast strings separator
+            if isUndefinedOrNull thisArg then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot convert undefined or null to object")) |> ignore
+            // Coercion may mutate the receiver. Capture length before it, but
+            // inspect elements only afterwards, even for a dense array.
+            let array = isArray thisArg
+            let len = if array then JsHeap.arrayLength thisArg else lengthOf thisArg
+            let sep =
+                if separator = JsHeap.undefined() then JsHeap.stringLiteral ","
+                else JsHeap.toString separator
+            let mutable dense = array && JsHeap.arrayLength thisArg = len
+            let mutable scan = 0L
+            while dense && scan < len do
+                dense <- JsHeap.arrayHasIndex thisArg scan && isPrimitiveForJoin (JsHeap.arrayGetIndex thisArg scan)
+                scan <- scan + 1L
+            if dense then
+                JsHeap.arrayJoinFast thisArg sep
             else
-                let sep =
-                    if separator = JsHeap.undefined() then
-                        JsHeap.stringLiteral ","
-                    else
-                        JsHeap.toString separator
-                let len = lengthOf thisArg
-                let preSized = len >= 0L && len <= 65536L
+                // A hole can have a getter on the array or its prototype. Interleave
+                // each Get with ToString so either can affect the next element.
+                let preSized = len <= 65536L
                 let strings = if preSized then JsHeap.newArray len else JsHeap.newArray 0L
                 let mutable i = 0L
                 while i < len do

@@ -158,6 +158,44 @@ let private promoted backedge depth =
         expect "expected optimized entry never ran" (trace.Contains(expected,StringComparison.Ordinal))
         expectNumber "promoted result" result actual)
 
+let private promotedEquality _depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let source = """
+function compare(x,a,b) {
+    return (x == null ? 1 : 0) + (null != x ? 2 : 0) +
+           (void 0 == x ? 4 : 0) + (x != void 0 ? 8 : 0) +
+           ((a & 255) == (b & 255) ? 16 : 0) + ((a & 255) != (b & 255) ? 32 : 0);
+}
+compare(0,0,0);
+var obj = { valueOf: function() { throw 1; } };
+(compare(null,257,1) === 21 && compare(undefined,0,255) === 37 &&
+ compare(obj,0,0) === 26 && compare(false,0,1) === 42 &&
+ compare('',1,1) === 26 && compare(NaN,1,0) === 42) ? 1 : 0
+"""
+    environment ["JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"; "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"] (fun () ->
+        let entry = Engine.compilePageScript jit source
+        let result = Engine.runWithHeapNamedWithoutCheckpoint "tier-equality" entry
+        expect "comparison did not tier up" ((captureTierTrace ()).Contains("[tier-enter] call FuncId=1 ", StringComparison.Ordinal))
+        expectNumber "nullish equality without coercion and masked integer comparisons" 1 result)
+
+let private promotedReceiver _depth =
+    let jit = Js.Program.ensureJitInitialized()
+    let source = """
+function receiver() { return this; }
+var obj = { read: receiver }, arr = [], fn = function() {};
+obj.read();
+var boxed = receiver.call(7);
+(obj.read() === obj && receiver.call(arr) === arr && receiver.call(fn) === fn &&
+ receiver.call(null) === globalThis && receiver() === globalThis &&
+ typeof boxed === 'object' && boxed.valueOf() === 7 &&
+ receiver.call('abc').valueOf() === 'abc' && receiver.call(false).valueOf() === false) ? 1 : 0
+"""
+    environment ["JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"; "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"] (fun () ->
+        let entry = Engine.compilePageScript jit source
+        let result = Engine.runWithHeapNamedWithoutCheckpoint "tier-receiver" entry
+        expect "receiver did not tier up" ((captureTierTrace ()).Contains("[tier-enter] call FuncId=1 ", StringComparison.Ordinal))
+        expectNumber "sloppy receiver identity and boxing" 1 result)
+
 // Verify EObject lowering in tiered IR preserves computed-key evaluation order
 // and binds conditional property values so HLToCore never sees control flow in
 // value position.
@@ -2317,8 +2355,13 @@ let private icSlowGetCutsAndPolyGcPoison depth =
                 "dynObj.k_69 = 10;"
                 "protoRoot.pVal = 200;"
                 "var r4 = hotDynAndProto(dynObj, leaf1);"
+                "for (var k = 70; k < 350; k++) dynObj['k_' + k] = k;"
+                "if (hotDynAndProto(dynObj, leaf1) !== 211) throw new Error('rehash');"
+                "var reads = 0;"
+                "Object.defineProperty(dynObj, 'k_69', {get:function(){ reads++; return 17; }, configurable:true});"
+                "if (hotDynAndProto(dynObj, leaf1) !== 218 || reads !== 1) throw new Error('cached accessor');"
                 "delete dynObj.k_69;"
-                "var r5 = dynObj.k_69 === undefined ? 1 : 0;"
+                "var r5 = Number.isNaN(hotDynAndProto(dynObj, leaf1)) ? 1 : 0;"
                 // Calculations:
                 // hotNonOrdinary per call = 60 * (4 + 6 + 97 + 2 + 6 + 3 + 3) = 60 * 121 = 7260; r1 = 14520
                 // readLengthPoly(polyItems) = 4 + 6 + 2 + 9 = 21; r2 = 210
@@ -3816,6 +3859,10 @@ let private b77OsrPrefilterAndDefaultPolicy _depth =
     let accumulate = SExpr(EAssign(EVar "s", EBinary(Js.Lang.Ast.Add, EVar "s", EVar "i")))
     expect "mixed compute and dispatch retains its numeric opportunity"
         (Tier.isTierLoopWorthProbing 2500 8000 6 (dispatch [accumulate; forward]))
+    let copying = dispatch [SExpr(EWrite(EVar "xs", Computed(EVar "i"), EVar "v", false)); forward; accumulate]
+    expect "a single sum does not pay for dispatch plus an indexed write"
+        (not (Tier.isTierLoopWorthProbing 2500 8000 6 copying)
+         && Tier.isTierLoopWorthProbing 2500 1 6 copying)
     let coldCalls = { computeLoop with Body = computeLoop.Body @ List.replicate 6 (SExpr(call (EVar "done") [])) }
     expect "cold dispatch after a compute loop only counts towards code size"
         (Tier.isTierLoopWorthProbing 2500 8000 4 coldCalls)
@@ -3848,23 +3895,30 @@ let private b77OsrPrefilterAndDefaultPolicy _depth =
     | Error why -> failwith why
     | Ok _ -> expect "OSR parsed an already-created closure" (not deferredBody.IsValueCreated)
 
-    // 2. Verify JS_HOT_TIER=1 with no JS_HOT_CALL/JS_HOT_BACKEDGE defaults to backedge-only (defaultCall = 0)
-    //    and does not emit call-site tier probes for loop-free functions.
+    // Exercise the opt-in policy without overriding either threshold. A trivial
+    // addOne is deliberately ineligible: use a substantial loop-free leaf.
     try
-        let js = """
-function addOne(x) { return x + 1; }
-var s = 0;
-for (var i = 0; i < 1200; i++) { s = addOne(s); }
-s"""
-        environment [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"; "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0" ] (fun () ->
+        let js =
+            "function leaf(x) { return x" + String.replicate 32 "+1" + """; }
+function count(n) { var s = 0; for (var i = 0; i < n; i++) s += i & 1; return s; }
+var result = 0;
+for (var i = 0; i < 9000; i++) result = leaf(result);
+result + count(34000)"""
+        environment [ "JS_BASELINE_V4","1"; "JS_HOT_TIER","1"; "JS_HOT_TIER_SYNC","0"
+                      "JS_HOT_CALL",null; "JS_HOT_BACKEDGE",null
+                      "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0" ] (fun () ->
             let entry = Engine.compilePageScript jit js
-            let r = Engine.runWithHeapNamedWithoutCheckpoint "b77-default-osr-only" entry
+            let r = Engine.runWithHeapNamedWithoutCheckpoint "b77-default-warm" entry
+            expectNumber "b77 warm result" (9000 * 32 + 17000) r
             expect "b77 async compiler timed out" (B4.waitForIdlePageTierCompilerForTesting 5000)
             B4.drainCompletedPageTiers ()
+            let hot = Engine.compilePageScript jit "leaf(10) + count(100)"
+            expectNumber "b77 hot result" 92 (Engine.runWithHeapNamedWithoutCheckpoint "b77-default-hot" hot)
             let trace = captureTierTrace ()
-            expect (sprintf "b77 default JS_HOT_TIER=1 should not call-tier loop-free functions, got:\n%s" trace)
-                (not (trace.Contains("[tier-enter] call ", StringComparison.Ordinal)))
-            expectNumber "b77 default JS_HOT_TIER=1 result" 1200 r)
+            for kind in ["call"; "backedge"] do
+                expect (sprintf "missing default %s entry:\n%s" kind trace)
+                    (trace.Contains("[tier-enter] " + kind + " ", StringComparison.Ordinal)))
+        Js.Program.resetForNavigation()
 
         // With trace enabled, a hot callback-only loop must not consume the
         // function's one OSR slot before the following numeric loop.
@@ -4522,6 +4576,8 @@ let cases : (string * (int -> unit)) list =
       "js-b80-tier2-smi-guards", b80SmiGuards
       "js-baseline-capture",capturedRest; "js-baseline-eager-functions",eagerFunctions
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
+      "js-tier-receiver",promotedReceiver
+      "js-tier-equality",promotedEquality
       "js-tier-enter-backedge",promoted true; "js-tier-eobject-operands",objectTierOperands
       "js-tier-multi-navigation",multiNavigation; "js-baseline-suspend-finally",suspended
       "js-tier-switch",switchTier; "js-tier-try-finally",tryCatchFinallyTier

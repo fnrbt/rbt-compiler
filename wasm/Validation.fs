@@ -419,7 +419,7 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
     // Untyped select can leave an unknown numeric type on an unreachable stack.
     let stack = ResizeArray<ValType voption>()
     let mutable polymorphic = false
-    let mutable instructions = 0
+    let mutable tableTargets = 0
     let mutable nodes = 0
     let frames = ResizeArray<ControlFrame>()
     let mutable body = instructionSequence ()
@@ -593,10 +593,8 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
         pop I32
         emit (instr arg)
     while not ended do
-        instructions <- instructions + 1
+        let opOffset = r.Position
         let op = r.Byte()
-        let immediateStart = r.Position
-        let opOffset = immediateStart - 1
         // Containers occupy their opening position in pre-order; else/end are
         // delimiters, not AST nodes.
         let isNode = op <> 0x0buy && op <> 0x05uy
@@ -721,7 +719,9 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
             noteBranch defaultTarget
             branch fallback
             if mode.Emits then emit (BrTable(List.ofArray (Array.map int targets), int defaultTarget))
-            instructions <- instructions + count
+            // Each explicit target expands into a comparison and a branch in
+            // CPS. Execution takes only one branch, regardless of table size.
+            tableTargets <- tableTargets + count
         | 0x0fuy ->
             branch functionResult
             emit Return
@@ -1045,7 +1045,6 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
                 emit (AtomicCmpXchg(vt, width, arg))
             | _ -> reject (sprintf "Unsupported Wasm atomic opcode 0xfe 0x%02x" sub)
         | _ -> reject (sprintf "Unsupported Wasm opcode 0x%02x" op)
-        instructions <- instructions + r.Position - immediateStart
     r.Finish()
     let finalBody = finishSequence body
     let sites = loopSites.ToArray()
@@ -1116,7 +1115,8 @@ let private decodeBody (mode: DecodeMode) (types: FuncType[]) (popOrder: ValType
           Control = control
           Cells = sites.Length + shapes.Length + retainedLocals.Length + control.Length }
     let body = { TypeIdx = functionTypes.[index]; Locals = List.ofArray locals; Body = finalBody }
-    struct (body, instructions + localTypes.Length, max 1 (nodes + localTypes.Length), usesMemoryGrow, metadata)
+    let charge = max 1 (nodes + localTypes.Length)
+    struct (body, charge + tableTargets, charge, usesMemoryGrow, metadata)
 
 let private checkHostArity (signature: FuncType) =
     if signature.Params.Length > MaxHostParameters then reject (sprintf "A Wasm function called across the JS boundary may have at most %d parameters in this engine" MaxHostParameters)
@@ -1347,7 +1347,8 @@ let private decode (mode: DecodeMode) (data: byte[]) =
     let functionImports = functionTypes.Length - functions.Length
     for i = 0 to functionImports - 1 do
         charges.[i] <- 1 + types.[functionTypes.[i]].Params.Length
-    let mutable total = 0
+    // Imports have no body to promote.
+    let compilationWork = Array.zeroCreate<int> functionTypes.Length
     let mutable usesMemoryGrow = false
     // Pop only concrete operands; many unreachable calls of the same wide
     // type must not repeatedly walk its entire parameter list.
@@ -1358,7 +1359,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
         let struct (body, size, charge, grows, loops) =
             decodeBody mode types popOrder functionTypes globals memory.IsSome (tables.Length <> 0) dataCount index code.[i]
         usesMemoryGrow <- usesMemoryGrow || grows
-        total <- total + size
+        compilationWork.[index] <- size
         charges.[index] <- charge
         functionLoops.[index] <- loops
         body)
@@ -1380,7 +1381,7 @@ let private decode (mode: DecodeMode) (data: byte[]) =
                     Start = startFunc
                     Exports = List.ofArray exports
                     Code = bodies }
-    WasmIR.Module(ast, table, memory, memoryImportIndex, callable, charges, usesMemoryGrow, compilationInputBytes, loopSitesByFunction, stackCells, functionLocals, controlFloors, metadataCells)
+    WasmIR.Module(ast, table, memory, memoryImportIndex, callable, charges, compilationWork, usesMemoryGrow, compilationInputBytes, loopSitesByFunction, stackCells, functionLocals, controlFloors, metadataCells)
 
 /// Decode and fully validate before a module can reach the native compiler.
 let validate (data: byte[]) : Result<WasmIR.Module, string> =

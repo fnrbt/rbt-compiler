@@ -1909,7 +1909,7 @@ let private edgeIndexMayTarget (index: LabelEdgeIndex) (paramsByLabel: Map<strin
 // Only consecutive LetAtoms immediately before a jump are implicit argument
 // assignments. Explicit GotoArgs are assigned afterwards (in parallel).
 // Return assignments newest first so boolean selectors need only the head.
-let private iterLabelEdges getIndex (blockParams: Map<string, VReg list>) blocks visit =
+let private iterLabelEdges getIndex (blockParams: Map<string, VReg list>) (blocks: (string * VReg list * Expr) list) visit =
     let work = System.Collections.Generic.Stack<Expr>()
     for _, _, body in blocks do work.Push body
     while work.Count > 0 do

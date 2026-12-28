@@ -673,7 +673,6 @@ let private emitImportBridgeCall (chunk: Chunk) (reserve: int) =
 let private emitMemoryGrow (state: EmitState) =
     let chunk = state.Ctx.Chunk
     if state.Ctx.Memory.IsShared then
-        let maxPages = state.Ctx.Memory.MaxPages
         let retry = newLabel state "grow_cas_retry"
         let success = newLabel state "grow_cas_ok"
         let fail = newLabel state "grow_fail"
@@ -686,7 +685,7 @@ let private emitMemoryGrow (state: EmitState) =
         // result = observed length; scratch2 = requested length.
         chunk.Emit(Masm.alu Shr W64 scratch2 result (Imm 16L))
         chunk.Emit(Masm.alu Add W64 scratch2 scratch2 (Rg scratch1))
-        chunk.Branch(CCmp(GtU, W64, scratch2, Imm(int64 maxPages)), fail)
+        chunk.Branch(CCmpMem(GtU, W64, scratch2, inst WasmEngine.ToIR.InstanceLayout.SharedMaxPagesOffset), fail)
         chunk.Emit(Masm.alu Shl W64 scratch2 scratch2 (Imm 16L))
         chunk.Emit(Masm.compareExchange W64 scratch3 (Mem.at scratch4 0) result scratch2)
         chunk.Branch(CCmp(Eq, W64, scratch3, Rg result), success)

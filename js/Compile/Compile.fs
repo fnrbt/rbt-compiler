@@ -3223,6 +3223,27 @@ let private wrapEscapingChildEntry (f: Low.FunDef) =
     let allocSlot = Low.Lit (int64 contextPtr + int64 ContextOffsets.AllocPtr)
     { f with Body = wrapReturnAllocPtr (maxReg + returns) allocSlot f.Body }
 
+// A JIT owns its code for its entire lifetime. Only the serialized page
+// compiler populates this table; helpers contain no world-specific JS values.
+let private pageRoutines =
+    System.Runtime.CompilerServices.ConditionalWeakTable<JitCompiler, Collections.Generic.Dictionary<SharedRoutine,int64>>()
+
+let private internPageRoutine (jit: JitCompiler) trace =
+    let cache = pageRoutines.GetOrCreateValue jit
+    fun key build ->
+        match cache.TryGetValue key with
+        | true, addr -> addr
+        | _ ->
+            // Only the outer group is a function. Inner labels must fall
+            // through to the epilogue, not receive implicit returns.
+            let body = Js.Asm.StructuredAsm.LabelBlock ["entry", build ()]
+            let cfg = Js.Asm.StructuredAsm.lowerToCfg "page_helper" Map.empty body
+            let bytes, sites, _ = Js.Asm.StructuredAsm.emitWithSites (Js.Asm.Backend.current ()) cfg
+            let addr = int64 (writeCodeWithSites jit bytes sites)
+            cache.Add(key, addr)
+            if trace then eprintfn "[tier-helper] bytes=%d %A" bytes.Length key
+            addr
+
 /// Compile only the selected FuncDef/continuation, never its containing script.
 /// The isolated module returns its single entry as an escaping closure. Its
 /// main is not executed; publish the native JS entry, not the module trampoline.
@@ -3241,6 +3262,11 @@ let private preparePageTierCode
         if not (checkGeneration ()) then
             Error "stale tier generation"
         else
+            let stamp () = if witness.IsSome then System.Diagnostics.Stopwatch.GetTimestamp() else 0L
+            // Attribute only this compiler thread, not concurrent page or worker activity.
+            let jitStart = if witness.IsSome then System.Runtime.JitInfo.GetCompilationTime(true) else TimeSpan.Zero
+            let allocStart = if witness.IsSome then GC.GetAllocatedBytesForCurrentThread() else 0L
+            let start = stamp ()
             match produce () with
             | Error reason -> Error reason
             | Ok (prog, sourceLabel) ->
@@ -3257,11 +3283,18 @@ let private preparePageTierCode
                         Js.Compile.JsIRToHL.ensureTierEnvBuiltinFacts ()
                         configureJsLoweringForPageTier heapBase
                         let contract = ProgramOptimizationContract.openWorld
-                        let linear = compileModuleToCps prog |> Linearity.linearizeProgramWithOptimizationContract contract
+                        let prepared = stamp ()
+                        let cfg = Pipeline.compileToCfg prog
+                        let builtCfg = stamp ()
+                        let cps = Pipeline.compileCfg cfg
+                        let builtCps = stamp ()
+                        let linear = Linearity.linearizeProgramWithOptimizationContract contract cps
+                        let linearized = stamp ()
                         let low, slots =
                             LowerToLowIR.isolatedProgramTables (fun () ->
                                 let lowered = LowerToLowIR.lowerProgramWithOptimizationContract contract linear true false
                                 lowered, LowerToLowIR.getLinearityFuncTableIndices())
+                        let lowered = stamp ()
                         if not (checkGeneration ()) then
                             Error "stale tier generation"
                         else
@@ -3305,11 +3338,21 @@ let private preparePageTierCode
                                             else f)
                                     let program = { low with Functions = functions }
                                     let bytes, patches, labels =
-                                        compileProgramToBytesWithSites (Js.Asm.Backend.current ()) (getBuiltinRegistry()) program true
+                                        withSharedRoutines (internPageRoutine jit witness.IsSome) (fun () ->
+                                            compileProgramToBytesWithSites (Js.Asm.Backend.current ()) (getBuiltinRegistry()) program true)
                                     if not (checkGeneration ()) then
                                         Error "stale tier generation"
                                     else
                                         let offset = Map.find entryLabel labels
+                                        if witness.IsSome then
+                                            let finished = stamp ()
+                                            let us a b = (b - a) * 1000000L / System.Diagnostics.Stopwatch.Frequency
+                                            let allocated = GC.GetAllocatedBytesForCurrentThread() - allocStart
+                                            let clrUs = (System.Runtime.JitInfo.GetCompilationTime(true) - jitStart).Ticks / 10L
+                                            eprintfn "[tier-compile] %s prepare=%dus cfg=%dus cps=%dus linear=%dus lower=%dus codegen=%dus total=%dus bytes=%d clr=%dus alloc=%d"
+                                                sourceLabel (us start prepared) (us prepared builtCfg) (us builtCfg builtCps)
+                                                (us builtCps linearized) (us linearized lowered) (us lowered finished)
+                                                (us start finished) bytes.Length clrUs allocated
                                         Ok (fun () ->
                                             if witness.IsSome then eprintfn "[tier-frame] %s %s" sourceLabel frame
                                             let addr = int64 (writeCodeWithSites jit bytes patches)
@@ -3364,7 +3407,8 @@ let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
                 | true, n when n > 0 -> n
                 | true, _ -> 0
                 | false, _ -> defaultValue
-        let defaultCall, defaultBackedge = if pageTieringOptIn () then 0, 8000 else 0, 0
+        // Avoid compiling short initialization bursts that finish before publication.
+        let defaultCall, defaultBackedge = if pageTieringOptIn () then 8000, 32000 else 0, 0
         let calls, backedges = threshold "JS_HOT_CALL" defaultCall, threshold "JS_HOT_BACKEDGE" defaultBackedge
         if calls = 0 && backedges = 0 then None
         else
@@ -6912,8 +6956,6 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
     //   gc_next_ref(p, end, heapBase, c0Lo, c0Hi, c1Lo, c1Hi, mask, base): the address of the first
     //     slot in [p, end) that holds such a reference, or `end`. Slot i = (address - base) / 4 is looked
     //     at only if bit i (mod 64) of `mask` is set (-1: all), the F# aggregates' root mask.
-    //   gc_prefetch_range(p, end, heapBase, c0Lo, c0Hi, c1Lo, c1Hi): touches the object each such
-    //     slot refers to, for every slot in [p, end); returns 0.
     // Registers: R6 = p, R7 = end, R2 = heapBase, R8/R9 = c0, R10/R11 = c1, R12 = mask or stride,
     // R13 = base, R1 = scratch; jsResult (R0) holds the slot value.
     let p, pend, hb, c0Lo, c0Hi, c1Lo, c1Hi = Reg.R6, Reg.R7, Reg.R2, Reg.R8, Reg.R9, Reg.R10, Reg.R11
@@ -6960,36 +7002,6 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
                 a.Mov(v, pend)
                 a.Bind out)
     ignore nextRefAddr
-    // gc_prefetch_range: same registers, no mask. There is no prefetch instruction in the
-    // backend contract; a byte load of the referent warms the line the copy reads next.
-    writeGcHelper jit "gc_prefetch_range" [ p; pend; hb; Reg.R1; c0Lo; c0Hi; c1Lo; c1Hi ]
-        [ p; pend; hb; c0Lo; c0Hi; c1Lo; c1Hi ]
-        (fun a ->
-            let loop = a.NewLabel()
-            let hit = a.NewLabel()
-            let out = a.NewLabel()
-            // Test compressed offsets directly: unsigned (v - start) < length.
-            // Only the first nursery can start at heapBase; exclude null there.
-            // The empty old range of a minor collection has length zero.
-            a.SkipIf(CCmp(Ne, W64, c0Lo, Rg hb), fun () -> a.AddI(c0Lo, 1L))
-            for lo, hi in [ c0Lo, c0Hi; c1Lo, c1Hi ] do
-                a.SubR(hi, lo)
-                a.SubR(lo, hb)
-            a.Bind loop
-            a.Branch(CCmp(GeU, W64, p, Rg pend), out)
-            a.Ld32(v, Mem.at p 0)
-            a.AddI(p, 4L)
-            a.Branch(CTest(false, W64, v, Imm 7L), loop)
-            a.Alu(Sub, Reg.R1, v, Rg c0Lo)
-            a.Branch(CCmp(LtU, W64, Reg.R1, Rg c0Hi), hit)
-            a.Alu(Sub, Reg.R1, v, Rg c1Lo)
-            a.Branch(CCmp(GeU, W64, Reg.R1, Rg c1Hi), loop)
-            a.Bind hit
-            a.Ld8(Reg.R1, Mem.idx hb v 1 0)
-            a.Jump(loop)
-            a.Bind out
-            a.Zero v)
-    |> ignore
     // gc_next_ref_strided(p, end, heapBase, c0Lo, c0Hi, c1Lo, c1Hi, stride): the address of the first
     // slot p + k * stride below `end` that holds a reference into condemned space, or `end`. The
     // shape table's name slots (one per 24-byte descriptor, every descriptor of a block below
@@ -7251,7 +7263,6 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createJsTypedArrayConstructorBootstrapBuiltin ctxAddr "Float64Array" "js_float64_array_constructor" 8L) 3 |> ignore
     compileSingleBuiltin jit (createJsTypedArrayConstructorBootstrapBuiltin ctxAddr "BigInt64Array" "js_bigint64_array_constructor" 8L) 3 |> ignore
     compileSingleBuiltin jit (createJsTypedArrayConstructorBootstrapBuiltin ctxAddr "BigUint64Array" "js_biguint64_array_constructor" 8L) 3 |> ignore
-    compileSingleBuiltin jit (createJsArrayBufferConstructorBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createJsArrayBufferSliceBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsArrayBufferIsViewBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createJsDataViewConstructorBuiltin ctxAddr) 3 |> ignore
@@ -7364,6 +7375,9 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createJsConstructApplyBuiltin fnApplyAddr (Js.Runtime.BuiltinRegistry.getAddress "baseline_named_get") (Js.Runtime.BuiltinRegistry.getAddress "hidden_slot_get") (Js.Runtime.BuiltinRegistry.getAddress "hidden_slot_set") (Js.Runtime.BuiltinRegistry.getAddress "fn_is_constructor")) 3 |> ignore
     compileSingleBuiltin jit (createReflectConstructBuiltin()) 3 |> ignore
     let jsGetByValAddr = Js.Runtime.BuiltinRegistry.getAddress "js_get_by_val"
+    compileSingleBuiltin jit (createJsArrayBufferConstructorCallBuiltin ()) 2 |> ignore
+    compileSingleBuiltin jit (createJsArrayBufferConstructorBuiltin jsGetByValAddr) 3 |> ignore
+    compileSingleBuiltin jit (createJsArrayBufferChangeBuiltin ()) 4 |> ignore
     let jsConstructApplyAddr = Js.Runtime.BuiltinRegistry.getAddress "js_construct_apply"
     let sabAllocAddr = Js.Runtime.BuiltinRegistry.getAddress "js_sab_alloc"
     let sabFillDescAddr = Js.Runtime.BuiltinRegistry.getAddress "js_sab_fill_desc"

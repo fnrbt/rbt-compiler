@@ -2987,6 +2987,34 @@ let private hotCallPromotionBody () =
     assertEqual "import has no attempted body" false (importModule.TierCallAttempted 0)
     assertEqual "import publishes nothing" 0 importModule.TierPublicationCount
 
+    // Identical entry work, but only one switch fits the CPS expansion
+    // budget. The first invocation takes a backedge, the second gets hot at
+    // entry. Both hooks must select the right body in the same module.
+    let switch targets result =
+        { TypeIdx = 0; Locals = []
+          Body =
+            [ Loop(BlockEmpty, [ LocalGet 0; I32Const 1; I32Sub; LocalTee 0; BrIf 0 ])
+              Block(BlockEmpty, [ LocalGet 0; BrTable(List.replicate targets 0, 0) ])
+              I32Const result ] }
+    let switches =
+        { emptyModule with
+            Types = [ { Params = [ I32 ]; Results = [ I32 ] } ]
+            Functions = [ 0; 0 ]
+            Code = [ switch WasmEngine.TierUp.MaxSpeculativeWork 17; switch 1 29 ]
+            Exports = [ { Name = "wide"; Desc = ExportFunc 0 }; { Name = "small"; Desc = ExportFunc 1 } ] }
+        |> WasmEngine.Gen.generate
+    let charges = validatedOrFail "switch work" switches |> WasmEngine.Validation.functionCharges
+    assertEqual "table width does not change entry work" charges.[1] charges.[0]
+    use switchModule = promotionCompile (Some "baseline") (Some "1") (Some "1") "switch work" switches
+    use switchInstance = switchModule.Instantiate()
+    for index, expected, eligible in [ 0, 17L, false; 1, 29L, true ] do
+        for _ in 1 .. 2 do
+            assertEqual "hot switch result" expected (switchInstance.Invoke(index, [| 3L |]))
+        assertEqual "switch call attempted" true (switchModule.TierCallAttempted index)
+        assertEqual "switch OSR attempted" true (switchModule.TierBackedgeAttempted index)
+        assertEqual "switch call expansion budget" eligible (switchModule.TierCallPublished index)
+        assertEqual "switch OSR expansion budget" eligible (switchModule.TierBackedgePublished index)
+
     // The flag is a baseline-tier option. On any other effective tier (or with
     // no tier at all) it is a configuration error, not a silent fallback.
     for tier in [ Some "cps"; None ] do
@@ -4113,6 +4141,37 @@ and private testThreads () =
     assertEqual "cps grow past max returns -1" -1L (instCps.Invoke(1, [| 1L |]))
     printfn "PASS threads shared memory.grow cross-tier visibility"
 
+    // Reuse the same compiled modules with a stricter import. A failed grow
+    // must not publish a length beyond this mapping, even to a sibling.
+    for tier, compiled in [ "baseline", baselineMod; "cps", cpsMod ] do
+        use small = new WasmCompile.BorrowedMemory({ Min = 1; Max = Some 2; Shared = true })
+        use inst = compiled.Instantiate(small)
+        assertEqual (tier + " shared grow to supplied max") 1L (inst.Invoke(1, [| 1L |]))
+        assertEqual (tier + " shared grow past supplied max") -1L (inst.Invoke(1, [| 1L |]))
+        assertEqual (tier + " failed grow preserves shared length") 131072L small.ByteLength
+        assertEqual (tier + " zero grow at supplied max") 2L (inst.Invoke(1, [| 0L |]))
+        assertTrap (tier + " rejected page remains inaccessible") WasmCompile.Trap.OutOfBounds
+            (fun () -> inst.Invoke(2, [| 131072L |]) |> ignore)
+
+    // Sparse mappings only: touch just one byte. At 4 GiB the host's 32-bit
+    // size wraps to zero, but an active data segment must still initialize.
+    if OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() then
+        let wideBytes =
+            buildWasm [ ([], [ i32t ]) ] (Some(0x03uy, 1, Some 65536)) None
+                [ (0, [], [ 0x3Fuy; 0uy ]) ] false
+        let data = [| 11uy; 7uy; 1uy; 0uy; 0x41uy; 0uy; 0x0Buy; 1uy; 42uy |]
+        let wide = validatedOrFail "wide shared import" (Array.append wideBytes data)
+        use compiled = new WasmCompile.CompiledModule(wide)
+        use mem = new WasmCompile.BorrowedMemory({ Min = 32768; Max = Some 65536; Shared = true })
+        for pages in [ 32768; 65536 ] do
+            if pages = 65536 then assertEqual "grow to 4 GiB" 32768 (mem.GrowShared(32768))
+            System.Runtime.InteropServices.Marshal.WriteByte(mem.SharedDataPtr, 0uy)
+            use inst = compiled.Instantiate(mem)
+            assertEqual "wide shared data initializer" 42uy (System.Runtime.InteropServices.Marshal.ReadByte(mem.SharedDataPtr))
+            assertEqual "wide shared size via host refresh" (int64 pages)
+                (inst.Invoke(0, [||], mem.SharedDataPtr, int mem.ByteLength))
+    printfn "PASS threads shared import limits and wide backing"
+
     // 2-.NET-thread concurrent stress test (10,000x i32.atomic.rmw.add per thread + wait32/notify handoff)
     for label, modA, modB in [ ("baseline+baseline", baselineMod, baselineMod); ("cps+cps", cpsMod, cpsMod); ("baseline+cps", baselineMod, cpsMod) ] do
         use mem = new WasmCompile.BorrowedMemory({ Min = 1; Max = Some 4; Shared = true })
@@ -5229,7 +5288,7 @@ let private testCompilerStack depth =
         let _, _, _, body = WasmEngine.ToIR.translateFunc ast 0 ast.Code.Head
         match body with HL.Return [value] -> value | _ -> malformed "unchecked function return"
     let checkedBody bytes =
-        let program = WasmEngine.ToIR.translateValidatedUnit (cold bytes) 0
+        let program = WasmEngine.ToIR.ValidatedUnits(cold bytes).Translate 0
         let caseName (e: HL.Expr) =
             (Microsoft.FSharp.Reflection.FSharpValue.GetUnionFields(e, typeof<HL.Expr>) |> fst).Name
         let unexpected what (e: HL.Expr) = malformed (sprintf "%s (found %s)" what (caseName e))
@@ -5345,7 +5404,7 @@ let private testCompilerStack depth =
         let validated = cold (raw body)
         let site = (WasmEngine.Validation.loopSites validated).[1]
         let side =
-            match WasmEngine.ToIR.translateOsrEntry validated site 1 with
+            match WasmEngine.ToIR.ValidatedUnits(validated).TranslateOsrEntry(site, 1) with
             | ValueSome entry -> entry
             | ValueNone -> malformed "missing inner-loop side entry"
         let checkSuffix = function

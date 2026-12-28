@@ -325,8 +325,25 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
         and isIndexedString (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.string && not (isProtoString value)
 
+        // The object index also holds symbols and BigInts. Its three namespaces
+        // are disjoint: cached object ids start with "o", symbol keys with "@@",
+        // and signed hexadecimal BigInts use only "-0123456789abcdef". None
+        // depend on a heap address, a user conversion or a symbol description.
+        and collObjectIndexKey (key: JsHeap.Value) =
+            let kind = JsHeap.kind key
+            if kind = JsHeap.ValueKind.bigint then
+                JsHeap.bi_string key 16L
+            elif kind = JsHeap.ValueKind.string || kind = JsHeap.ValueKind.number then
+                JsHeap.undefined()
+            elif isSymbol key then
+                JsHeap.symbolKey key
+            elif isObjectLike key && key <> tombstone () then
+                weakCollectionObjectKey key
+            else
+                JsHeap.undefined()
+
         /// The side table in `slot`, built from the live keys when it does not exist.
-        /// `forObjects` selects the object-identity table over the string one.
+        /// `forObjects` selects the shared object/symbol/BigInt table over the string one.
         and collIndexTable (coll: JsHeap.Value) (keysSlot: int64) (slot: int64) (forObjects: bool) =
             let existing = JsHeap.hiddenGet coll slot
             if usable existing then
@@ -339,8 +356,9 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                 while i < len do
                     let key = JsHeap.arrayGetIndex keys i
                     if forObjects then
-                        if isObjectLike key && key <> tombstone () then
-                            JsHeap.internalSetByValue created (weakCollectionObjectKey key) (JsHeap.int (i + 1L)) |> ignore
+                        let token = collObjectIndexKey key
+                        if usable token then
+                            JsHeap.internalSetByValue created token (JsHeap.int (i + 1L)) |> ignore
                     elif isIndexedString key then
                         JsHeap.internalSetByValue created key (JsHeap.int (i + 1L)) |> ignore
                     i <- i + 1L
@@ -422,19 +440,20 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
         and collFindIndex (coll: JsHeap.Value) (keysSlot: int64) (stringSlot: int64) (objectSlot: int64) (key: JsHeap.Value) =
             let keys = collKeysOf coll keysSlot
             let len = JsHeap.arrayLength keys
-            if len >= stringIndexThreshold() && isIndexedString key then
+            if len < stringIndexThreshold() then
+                collFindIndexLinear keys len key
+            else
+                collFindIndexed coll keysSlot stringSlot objectSlot keys len key (collObjectIndexKey key)
+
+        and collFindIndexed (coll: JsHeap.Value) (keysSlot: int64) (stringSlot: int64) (objectSlot: int64)
+                            (keys: JsHeap.Value) (len: int64) (key: JsHeap.Value) (token: JsHeap.Value) =
+            if usable token then
+                let indexValue = JsHeap.internalGetByValue (collIndexTable coll keysSlot objectSlot true) token
+                collVerifyCandidate keys len indexValue key
+            elif isIndexedString key then
                 let indexValue = JsHeap.internalGetByValue (collIndexTable coll keysSlot stringSlot false) key
                 collVerifyCandidate keys len indexValue key
-            elif len >= stringIndexThreshold() && isObjectLike key then
-                let indexValue =
-                    JsHeap.internalGetByValue (collIndexTable coll keysSlot objectSlot true) (weakCollectionObjectKey key)
-                if JsHeap.kind indexValue = JsHeap.ValueKind.number then
-                    let index = JsHeap.intValue indexValue - 1L
-                    if index >= 0L && index < len && truthy (JsHeap.strictEquals (JsHeap.arrayGetIndex keys index) key) then index
-                    else -1L
-                else
-                    -1L
-            elif len >= stringIndexThreshold() && JsHeap.kind key = JsHeap.ValueKind.number then
+            elif JsHeap.kind key = JsHeap.ValueKind.number then
                 let small = smallIntKeyIndex key
                 if small >= 0L then
                     let smallTable = collSmallIntIndexTable coll keysSlot
@@ -465,25 +484,28 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             let key = normalizedZeroKey rawKey
             // A Set stores its value as its key: the same normalization.
             let value = if valuesSlot = 0L then key else rawValue
-            let index = collFindIndex coll keysSlot stringSlot objectSlot key
+            let keys = collKeysOf coll keysSlot
+            let len = JsHeap.arrayLength keys
+            // Reuse the lookup token on insertion. At the threshold itself no
+            // index exists yet; the next indexed lookup builds it from all keys.
+            let indexed = len >= stringIndexThreshold()
+            let token = if indexed then collObjectIndexKey key else JsHeap.undefined()
+            let index =
+                if indexed then collFindIndexed coll keysSlot stringSlot objectSlot keys len key token
+                else collFindIndexLinear keys len key
             if index >= 0L then
                 if valuesSlot <> 0L then
                     JsHeap.arraySet (JsHeap.hiddenGet coll valuesSlot) index value |> ignore
             else
-                let keys = collKeysOf coll keysSlot
                 JsHeap.arrayPush keys key |> ignore
                 if valuesSlot <> 0L then
                     JsHeap.arrayPush (JsHeap.hiddenGet coll valuesSlot) value |> ignore
-                let len = JsHeap.arrayLength keys
-                if len >= stringIndexThreshold() then
-                    if isIndexedString key then
+                if indexed then
+                    let len = len + 1L
+                    if usable token then
+                        JsHeap.internalSetByValue (collIndexTable coll keysSlot objectSlot true) token (JsHeap.int len) |> ignore
+                    elif isIndexedString key then
                         JsHeap.internalSetByValue (collIndexTable coll keysSlot stringSlot false) key (JsHeap.int len) |> ignore
-                    elif isObjectLike key then
-                        JsHeap.internalSetByValue
-                            (collIndexTable coll keysSlot objectSlot true)
-                            (weakCollectionObjectKey key)
-                            (JsHeap.int len)
-                        |> ignore
                     elif JsHeap.kind key = JsHeap.ValueKind.number then
                         let small = smallIntKeyIndex key
                         if small >= 0L then
@@ -1012,7 +1034,7 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                         JsHeap.intValue nextValue
                     else
                         1L
-                let keyText = JsHeap.toString (JsHeap.int next)
+                let keyText = JsHeap.concat (JsHeap.stringLiteral "o") (JsHeap.toString (JsHeap.int next))
                 JsHeap.hiddenSet key JsHeap.HiddenSlot.weakCollectionObjectKey keyText |> ignore
                 JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.weakCollectionNextObjectKey (JsHeap.int (next + 1L)) |> ignore
                 keyText

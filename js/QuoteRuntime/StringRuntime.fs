@@ -35,14 +35,84 @@ let private equalAtQuotation = <@ fun (haystack: JsHeap.Value) (needle: JsHeap.V
         j <- j + 1L
     same @>
 
-let private findFromQuotation = <@ fun (haystack: JsHeap.Value) (needle: JsHeap.Value) (start: int64) ->
-    let len = JsHeap.stringLength haystack
-    let needleLen = JsHeap.stringLength needle
+// Crochemore–Perrin two-way search: linear time, constant space. For lastIndexOf
+// read both strings backwards, keeping the candidate's original UTF-16 index.
+let private findFromQuotation = <@ fun (haystack: JsHeap.Value) (needle: JsHeap.Value) (start: int64) (reverse: bool) ->
+    let m = JsHeap.stringLength needle
+    let last = JsHeap.stringLength haystack - m
+    let step = if reverse then -1L else 1L
+    let origin = if reverse then m - 1L else 0L
+    let mutable pos = if reverse && start > last then last else start
     let mutable result = -1L
-    let mutable i = start
-    while i + needleLen <= len && result < 0L do
-        if (%equalAtQuotation) haystack needle i then result <- i
-        i <- i + 1L
+    if pos >= 0L && pos <= last then
+        if m = 0L then result <- pos
+        elif m <= 8L then
+            let first = JsHeap.stringCharCodeAt needle 0L
+            while pos >= 0L && pos <= last && result < 0L do
+                if JsHeap.stringCharCodeAt haystack pos = first && (m = 1L || (%equalAtQuotation) haystack needle pos) then
+                    result <- pos
+                pos <- pos + step
+        else
+            // The later of the maximal suffixes under the two alphabet
+            // orderings gives the critical cut and the right half's period.
+            let mutable cut = 0L
+            let mutable period = 1L
+            let mutable order = 0L
+            while order < 2L do
+                let mutable suffix = 0L
+                let mutable candidate = 1L
+                let mutable offset = 0L
+                let mutable p = 1L
+                while candidate + offset < m do
+                    let a = JsHeap.stringCharCodeAt needle (origin + step * (suffix + offset))
+                    let b = JsHeap.stringCharCodeAt needle (origin + step * (candidate + offset))
+                    if a = b then
+                        offset <- offset + 1L
+                        if offset = p then
+                            candidate <- candidate + p
+                            offset <- 0L
+                    elif (if order = 0L then a > b else a < b) then
+                        candidate <- candidate + offset + 1L
+                        offset <- 0L
+                        p <- candidate - suffix
+                    else
+                        suffix <- candidate
+                        candidate <- suffix + 1L
+                        offset <- 0L
+                        p <- 1L
+                if order = 0L || suffix > cut then
+                    cut <- suffix
+                    period <- p
+                order <- order + 1L
+
+            // If the period extends across the cut, remember the overlap
+            // after a shift. Otherwise both halves bound the safe shift.
+            let mutable prefix = 0L
+            while prefix < cut &&
+                  JsHeap.stringCharCodeAt needle (origin + step * prefix) = JsHeap.stringCharCodeAt needle (origin + step * (prefix + period)) do
+                prefix <- prefix + 1L
+            let mutable overlap = 0L
+            if prefix = cut then overlap <- m - period
+            else period <- if cut > m - cut then cut else m - cut + 1L
+
+            let mutable known = 0L
+            while pos >= 0L && pos <= last && result < 0L do
+                let mutable j = if known > cut then known else cut
+                while j < m &&
+                      JsHeap.stringCharCodeAt needle (origin + step * j) = JsHeap.stringCharCodeAt haystack (pos + origin + step * j) do
+                    j <- j + 1L
+                if j < m then
+                    pos <- pos + step * (j - cut + 1L)
+                    known <- 0L
+                else
+                    j <- cut
+                    while j > known &&
+                          JsHeap.stringCharCodeAt needle (origin + step * (j - 1L)) = JsHeap.stringCharCodeAt haystack (pos + origin + step * (j - 1L)) do
+                        j <- j - 1L
+                    if j <= known then result <- pos
+                    else
+                        pos <- pos + step * period
+                        known <- overlap
     result @>
 
 let prototypeMethodsQuotation : Expr<JsHeap.Value> =
@@ -186,38 +256,23 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let count = clamp 0L (len - start) requested
             sliceByLength str start count
 
+        and findFrom (text: JsHeap.Value) (needle: JsHeap.Value) (start: int64) (reverse: bool) =
+            (%findFromQuotation) text needle start reverse
+
         and stringIndexOf (thisArg: JsHeap.Value) (searchArg: JsHeap.Value) (fromArg: JsHeap.Value) =
             let str = stringOf thisArg
             let needle = stringOf searchArg
             let len = JsHeap.stringLength str
             let start = clamp 0L len (toIntegerOr 0L fromArg)
-            JsHeap.int ((%findFromQuotation) str needle start)
+            JsHeap.int (findFrom str needle start false)
 
         and stringLastIndexOf (thisArg: JsHeap.Value) (searchArg: JsHeap.Value) (fromArg: JsHeap.Value) =
             let str = stringOf thisArg
             let needle = stringOf searchArg
             let len = JsHeap.stringLength str
-            let needleLen = JsHeap.stringLength needle
             // lastIndexOf alone treats NaN (including undefined) as +Infinity.
             let fromIndex = clamp 0L len (integerPosition len fromArg)
-            let mutable result = -1L
-            if needleLen = 0L then
-                result <- fromIndex
-            elif needleLen <= len then
-                let mutable i = if fromIndex > len - needleLen then len - needleLen else fromIndex
-                while i >= 0L && result = -1L do
-                    if equalAt str needle i then
-                        result <- i
-                    i <- i - 1L
-            JsHeap.int result
-
-        // The result in one allocation. (Appending one code unit at a time copied the text
-        // built so far each time: 2.5 s for 150,000 characters.)
-        and stringToUpperCase (thisArg: JsHeap.Value) =
-            JsHeap.stringAsciiUpper (stringOf thisArg)
-
-        and stringToLowerCase (thisArg: JsHeap.Value) =
-            JsHeap.stringAsciiLower (stringOf thisArg)
+            JsHeap.int (findFrom str needle fromIndex true)
 
         /// The longest string: its length is the 24 bits above the tag byte of the header.
         and maxStringLength () =
@@ -309,7 +364,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let needle = stringOf searchArg
             let len = JsHeap.stringLength str
             let start = clamp 0L len (toIntegerOr 0L positionArg)
-            JsHeap.bool ((%findFromQuotation) str needle start >= 0L)
+            JsHeap.bool (findFrom str needle start false >= 0L)
 
         and stringConcat (thisArg: JsHeap.Value) =
             let args = JsArgs.current()
@@ -426,12 +481,20 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     i <- i + 1L
                 first
 
-        and stringLocaleCase (thisArg: JsHeap.Value) (locales: JsHeap.Value) (upper: bool) =
-            if not (usable thisArg) || (JsHeap.kind thisArg = JsHeap.ValueKind.other && not (isRegex thisArg)) then
-                JsHeap.throwValue (typeError (JsHeap.stringLiteral "String casing requires a string-coercible receiver"))
+        and stringCase (thisArg: JsHeap.Value) (locales: JsHeap.Value) (upper: bool) =
+            let source = requireString thisArg
+            let locale = firstCaseLocale locales
+            // Only the root locale has the ASCII fast path (e.g. Turkish i).
+            // ICU needs the whole string for contextual mappings such as final sigma.
+            let size = JsHeap.stringLength source
+            let mutable i = 0L
+            if isUndefined locale then
+                while i < size && JsHeap.stringCharCodeAt source i < 128L do
+                    i <- i + 1L
+            if size = 0L then source
+            elif i = size then
+                if upper then JsHeap.stringAsciiUpper source else JsHeap.stringAsciiLower source
             else
-                let source = stringOf thisArg
-                let locale = firstCaseLocale locales
                 let len =
                     if upper then JsHeap.stringLocaleUpper source locale (JsHeap.undefined())
                     else JsHeap.stringLocaleLower source locale (JsHeap.undefined())
@@ -444,11 +507,17 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                         else JsHeap.stringLocaleLower source locale result
                     if written = len then result else throwInvalidStringLength()
 
+        and stringToUpperCase (thisArg: JsHeap.Value) =
+            stringCase thisArg (JsHeap.undefined()) true
+
+        and stringToLowerCase (thisArg: JsHeap.Value) =
+            stringCase thisArg (JsHeap.undefined()) false
+
         and stringToLocaleUpperCase (thisArg: JsHeap.Value) (locales: JsHeap.Value) =
-            stringLocaleCase thisArg locales true
+            stringCase thisArg locales true
 
         and stringToLocaleLowerCase (thisArg: JsHeap.Value) (locales: JsHeap.Value) =
-            stringLocaleCase thisArg locales false
+            stringCase thisArg locales false
 
         and stringLocaleCompare (thisArg: JsHeap.Value) (other: JsHeap.Value) =
             if not (usable thisArg) then
@@ -833,7 +902,7 @@ let regExpMethodsQuotation : Expr<JsHeap.Value> =
             else typeError (JsHeap.stringLiteral "RegExp method called on non-object")
 
         and findFrom (text: JsHeap.Value) (needle: JsHeap.Value) (start: int64) =
-            (%findFromQuotation) text needle start
+            (%findFromQuotation) text needle start false
 
         and hasFlag (flags: JsHeap.Value) (flag: JsHeap.Value) =
             findFrom flags flag 0L >= 0L

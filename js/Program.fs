@@ -569,9 +569,6 @@ let private cloneRuntimeImageFrom (source: RuntimeImage option) =
     // Shape ids are reused after a world reset: drop the array-iteration
     // pristine check's (shapeId, slot) inline cache.
     Js.Runtime.BuiltinRegistry.resetArrayIterPristineCache()
-    // HL IC name offsets point into permanent heap space, which the image
-    // restore rewinds and overwrites.
-    Js.Compile.HlIcSeed.clearPerWorldCaches()
     match source with
     | None -> () // Runtime image is created by ensureJitInitialized.
     | Some image ->
@@ -772,7 +769,6 @@ let resetEngineForTesting () =
     Js.Compile.Compile.resetLazyCompilationForTesting()
     Js.Compile.Compile.resetProcessLocalRuntimeAdaptersForTesting()
     Js.Compile.BaselineV4.resetProcessLocalCachesForTesting()
-    Js.Compile.HlIcSeed.clearPerWorldCaches()
     Js.Compile.Compile.clearPropNameStringCache()
     Js.Runtime.ObjectDef.clearCachesForTesting()
     Js.Runtime.ObjectDef.resetRegisteredPrototypesForTesting()
@@ -5259,6 +5255,12 @@ let private mainInner (args: string[]) =
                 try
                     let display =
                         if isModule then runModuleToString (System.IO.Path.GetFullPath(filePath))
+                        elif Array.contains "--tier-trials" args then
+                            if System.Environment.GetEnvironmentVariable("JS_TIER_TRACE") <> "1" then
+                                failwith "--tier-trials requires JS_TIER_TRACE=1 and a nextSample() benchmark"
+                            runToString code |> ignore
+                            Js.Compile.BaselineV4.measurePageTiersForTesting (fun () -> runToString "nextSample();" |> int)
+                            "undefined"
                         else runToString code
                     Js.Compile.BaselineV4.reportEnteredPageTiers()
                     match Js.Runtime.Context.flushConsoleOutput() with

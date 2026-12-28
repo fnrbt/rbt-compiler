@@ -278,6 +278,11 @@ let pack : Backend.LanguagePack =
               "js_throw_integrity_error", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
               "obj_integrity_level", bigIntBuiltin [0] BuiltinMetadata.ResultIsNonRoot
               "js_typed_array_length", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              "js_typed_array_byte_length", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              "js_dataview_byte_length", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              "js_view_length_mode", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              "js_array_buffer_byte_length", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              "js_array_buffer_change", bigIntBuiltin [0;1;2;3] BuiltinMetadata.ResultIsRoot
               // Strict-mode assignment (Builtins obj_set_strict_reason and the strict write paths).
               "obj_set_strict_reason", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsNonRoot
               "js_strict_set_check", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot

@@ -191,8 +191,8 @@ let private mergeBranchPlans a b =
 let private smiConst (n: int) =
     int64 ((n <<< 3) ||| 1)
 
-let private valueUsesAny aliases = function
-    | LVar id -> Set.contains id aliases
+let private valueUsesAny isAlias = function
+    | LVar id -> isAlias id
     | LConst _ -> false
 
 let private valuesUseAny aliases values =
@@ -201,7 +201,7 @@ let private valuesUseAny aliases values =
 let private propsUseAny aliases props =
     props |> List.exists (fun (_, value) -> valueUsesAny aliases value)
 
-let private tryChainInspect (node: LExpr) : (Ident option * (Set<Ident> -> bool) * LExpr) option =
+let private tryChainInspect (node: LExpr) : (Ident option * ((Ident -> bool) -> bool) * LExpr) option =
     match node with
     | LLetVal(v, value, body) -> Some(Some v, (fun a -> valueUsesAny a value), body)
     | LLetPrim(v, _, args, body) -> Some(Some v, (fun a -> valuesUseAny a args), body)
@@ -211,8 +211,8 @@ let private tryChainInspect (node: LExpr) : (Ident option * (Set<Ident> -> bool)
     | LLetLoadBox(v, box, body) -> Some(Some v, (fun a -> valueUsesAny a box), body)
     | LStoreBox(box, value, body) -> Some(None, (fun a -> valueUsesAny a box || valueUsesAny a value), body)
     | LLetMakeClosure(v, funcName, captures, body) ->
-        Some(Some v, (fun a -> Set.contains funcName a || valuesUseAny a captures), body)
-    | LLetEnvGet(v, env, _, body) -> Some(Some v, (fun a -> Set.contains env a), body)
+        Some(Some v, (fun a -> a funcName || valuesUseAny a captures), body)
+    | LLetEnvGet(v, env, _, body) -> Some(Some v, (fun a -> a env), body)
     | LLetJsPropGet(v, obj, _, body) -> Some(Some v, (fun a -> valueUsesAny a obj), body)
     | LJsPropSet(obj, _, value, body) -> Some(None, (fun a -> valueUsesAny a obj || valueUsesAny a value), body)
     | LLetJsPropGetDyn(v, obj, key, body) ->
@@ -220,13 +220,13 @@ let private tryChainInspect (node: LExpr) : (Ident option * (Set<Ident> -> bool)
     | LJsPropSetDyn(obj, key, value, body) ->
         Some(None, (fun a -> valueUsesAny a obj || valueUsesAny a key || valueUsesAny a value), body)
     | LLetJsNewArray(v, elems, body) -> Some(Some v, (fun a -> valuesUseAny a elems), body)
-    | LLetFuncAddr(v, funcName, body) -> Some(Some v, (fun a -> Set.contains funcName a), body)
+    | LLetFuncAddr(v, funcName, body) -> Some(Some v, (fun a -> a funcName), body)
     | LLetICGet(v, obj, _, _, body) -> Some(Some v, (fun a -> valueUsesAny a obj), body)
-    | LPushCatch(handler, body) -> Some(None, (fun a -> Set.contains handler a), body)
+    | LPushCatch(handler, body) -> Some(None, (fun a -> a handler), body)
     | LPopCatch body -> Some(None, (fun _ -> false), body)
     | LCall(v, func, args, body)
     | LJsCall(v, func, args, body) ->
-        Some(Some v, (fun a -> Set.contains func a || valuesUseAny a args), body)
+        Some(Some v, (fun a -> a func || valuesUseAny a args), body)
     | LCallIndirect(v, addr, args, body)
     | LJsCallIndirect(v, addr, args, body)
     | LJsClosureCall(v, addr, args, body)
@@ -243,7 +243,7 @@ let private exprMentionsAliases (aliases: Set<_>) (expr: LExpr) : bool =
     while not found && work.Count > 0 do
         let aliases, expr = work.Pop()
         if not (Set.isEmpty aliases) then
-            let many values = values |> List.exists (valueUsesAny aliases)
+            let many values = valuesUseAny aliases.Contains values
             let next a e = work.Push((a, e))
             let here =
                 match tryChainInspect expr with
@@ -253,7 +253,7 @@ let private exprMentionsAliases (aliases: Set<_>) (expr: LExpr) : bool =
                         | Some v -> Set.remove v aliases
                         | None -> aliases
                     next bodyAliases body
-                    uses aliases
+                    uses aliases.Contains
                 | None ->
                     match expr with
                     | LLetCont(name, pars, _, contBody, body) ->
@@ -270,7 +270,7 @@ let private exprMentionsAliases (aliases: Set<_>) (expr: LExpr) : bool =
                     | LIfRawBool(cond, thn, els) ->
                         next aliases els
                         next aliases thn
-                        valueUsesAny aliases cond
+                        valueUsesAny aliases.Contains cond
                     | LTry(body, catches, catchAll) ->
                         catchAll |> Option.iter (next aliases)
                         for (_, pars, handler) in List.rev catches do
@@ -280,7 +280,7 @@ let private exprMentionsAliases (aliases: Set<_>) (expr: LExpr) : bool =
                     | LThrow(_, payload) ->
                         many payload
                     | LHalt value ->
-                        valueUsesAny aliases value
+                        valueUsesAny aliases.Contains value
                     | _ -> false
             if here then found <- true
     found
@@ -291,19 +291,21 @@ let private tryConstNonNegativeSlot elems index =
     else
         None
 
-let private tryFreshAggregateProjectionShapeAndSlot aliases prim args =
+// Probe the current scope directly. Rebuilding a set of all in-scope
+// constructors at every primitive grows quadratically along a let-chain.
+let private tryFreshAggregateProjectionShapeAndSlot isAlias prim args =
     match prim, args with
-    | BuiltinName name, [LVar aggregate] when Set.contains aggregate aliases ->
+    | BuiltinName name, [LVar aggregate] when isAlias aggregate ->
         match Js.FSharpBackend.BuiltinNames.tryFreshAggregateProjectionShape name with
         | Some (Js.FSharpBackend.BuiltinNames.FixedSlotProjection index) when index >= 0L ->
             Some(name, aggregate, index, None)
         | _ -> None
-    | BuiltinName name, [LVar aggregate; LConst index] when Set.contains aggregate aliases ->
+    | BuiltinName name, [LVar aggregate; LConst index] when isAlias aggregate ->
         match Js.FSharpBackend.BuiltinNames.tryFreshAggregateProjectionShape name with
         | Some Js.FSharpBackend.BuiltinNames.IndexedSlotProjection when index >= 0L ->
             Some(name, aggregate, index, None)
         | _ -> None
-    | BuiltinName name, [LVar aggregate; LConst index; LConst length] when Set.contains aggregate aliases ->
+    | BuiltinName name, [LVar aggregate; LConst index; LConst length] when isAlias aggregate ->
         match Js.FSharpBackend.BuiltinNames.tryFreshAggregateProjectionShape name with
         | Some Js.FSharpBackend.BuiltinNames.IndexedSlotWithKnownLengthProjection when index >= 0L ->
             Some(name, aggregate, index, Some length)
@@ -321,17 +323,17 @@ let private tryFreshAggregateProjectionSlot aliases elems prim args =
     | _ ->
         None
 
-let private tryFreshAggregateLengthRead aliases prim args =
+let private tryFreshAggregateLengthRead isAlias prim args =
     match prim, args with
-    | BuiltinName name, [LVar aggregate] when Set.contains aggregate aliases && Js.FSharpBackend.BuiltinNames.isFreshAggregateLengthReadBuiltinName name ->
+    | BuiltinName name, [LVar aggregate] when isAlias aggregate && Js.FSharpBackend.BuiltinNames.isFreshAggregateLengthReadBuiltinName name ->
         Some aggregate
     | _ -> None
 
-let private tryConstTagCompare aliases prim args =
+let private tryConstTagCompare isAlias prim args =
     match prim, args with
     | LOp(ICmp(W64, (Eq | Ne as cmp))), [LVar aggregate; LConst c]
     | LOp(ICmp(W64, (Eq | Ne as cmp))), [LConst c; LVar aggregate]
-        when Set.contains aggregate aliases && isNonHeapConst c ->
+        when isAlias aggregate && isNonHeapConst c ->
         Some(aggregate, cmp, c)
     | _ -> None
 
@@ -369,14 +371,14 @@ let private refEqComparer<'T when 'T : not struct> () =
         member _.Equals(a, b) = obj.ReferenceEquals(a, b)
         member _.GetHashCode(a) = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(a) }
 
-let private existsLAppContFor (contName: Ident) (expr: LExpr) : bool =
+let private existsNode predicate (expr: LExpr) : bool =
     let work = System.Collections.Generic.Stack<LExpr>()
     work.Push expr
     let mutable found = false
     while not found && work.Count > 0 do
         let node = work.Pop()
         match node with
-        | LAppCont(c, _) when c = contName -> found <- true
+        | _ when predicate node -> found <- true
         | LLetCont(_, _, _, contBody, body) -> work.Push body; work.Push contBody
         | LIfTaggedBool(_, thn, els) | LIfRawBool(_, thn, els) -> work.Push els; work.Push thn
         | LTry(body, catches, catchAll) ->
@@ -386,63 +388,75 @@ let private existsLAppContFor (contName: Ident) (expr: LExpr) : bool =
         | _ -> Option.iter work.Push (tryChainBody node)
     found
 
-/// Collect all identifiers present in `expr` so newly introduced temporaries never collide.
-let private collectUsedIdents (expr: LExpr) : System.Collections.Generic.HashSet<Ident> =
-    let used = System.Collections.Generic.HashSet<Ident>()
-    let addVal = function LVar v -> used.Add v |> ignore | LConst _ -> ()
+let private existsLAppContFor contName =
+    existsNode (function LAppCont(c, _) -> c = contName | _ -> false)
+
+let private hasAggregateConstructor =
+    existsNode (function
+        | LLetPrim(_, BuiltinName name, _, _) ->
+            isFSharpAggregateConstructorName name || isJoinScalarizableConstructorName name
+        | _ -> false)
+
+// Number nodes in the rewrite's preorder. A constructor's suffix matters only
+// through the last use of its aliases or the last rebinding of an element
+// (even a rebinding after the projection can cause a snapshot).
+type private Occurrences = {
+    mutable LastUse: int
+    mutable LastBinding: int
+}
+
+let private indexOccurrences (expr: LExpr) =
+    let index = System.Collections.Generic.Dictionary<Ident, Occurrences>()
+    let mutable position = 0
+    let entry id =
+        match index.TryGetValue id with
+        | true, e -> e
+        | _ ->
+            let e = { LastUse = 0; LastBinding = 0 }
+            index.Add(id, e)
+            e
+    let bind id = (entry id).LastBinding <- position
+    let note id =
+        (entry id).LastUse <- position
+        false // visit every operand, without short-circuiting
+    let addVal = function LVar v -> note v |> ignore | LConst _ -> ()
     let work = System.Collections.Generic.Stack<LExpr>()
     work.Push expr
     while work.Count > 0 do
+        position <- position + 1
         let node = work.Pop()
-        match node with
-        | LLetVal(v, value, body) -> used.Add v |> ignore; addVal value; work.Push body
-        | LLetPrim(v, _, args, body) -> used.Add v |> ignore; List.iter addVal args; work.Push body
-        | LLetLoad(v, _, _, ptr, body) -> used.Add v |> ignore; addVal ptr; work.Push body
-        | LStore(_, ptr, value, body) -> addVal ptr; addVal value; work.Push body
-        | LLetAllocBox(v, initial, body) -> used.Add v |> ignore; addVal initial; work.Push body
-        | LLetLoadBox(v, box, body) -> used.Add v |> ignore; addVal box; work.Push body
-        | LStoreBox(box, value, body) -> addVal box; addVal value; work.Push body
-        | LLetMakeClosure(v, fn, captures, body) -> used.Add v |> ignore; used.Add fn |> ignore; List.iter addVal captures; work.Push body
-        | LLetEnvGet(v, env, _, body) -> used.Add v |> ignore; used.Add env |> ignore; work.Push body
-        | LLetJsPropGet(v, obj, _, body) -> used.Add v |> ignore; addVal obj; work.Push body
-        | LJsPropSet(obj, _, value, body) -> addVal obj; addVal value; work.Push body
-        | LLetJsPropGetDyn(v, obj, key, body) -> used.Add v |> ignore; addVal obj; addVal key; work.Push body
-        | LJsPropSetDyn(obj, key, value, body) -> addVal obj; addVal key; addVal value; work.Push body
-        | LLetJsNewArray(v, elems, body) -> used.Add v |> ignore; List.iter addVal elems; work.Push body
-        | LLetFuncAddr(v, fn, body) -> used.Add v |> ignore; used.Add fn |> ignore; work.Push body
-        | LLetICGet(v, obj, _, _, body) -> used.Add v |> ignore; addVal obj; work.Push body
-        | LPushCatch(h, body) -> used.Add h |> ignore; work.Push body
-        | LPopCatch body -> work.Push body
-        | LCall(v, fn, args, body)
-        | LJsCall(v, fn, args, body) -> used.Add v |> ignore; used.Add fn |> ignore; List.iter addVal args; work.Push body
-        | LCallIndirect(v, addr, args, body)
-        | LJsCallIndirect(v, addr, args, body)
-        | LJsClosureCall(v, addr, args, body)
-        | LInternalClosureCall(v, addr, args, body) -> used.Add v |> ignore; addVal addr; List.iter addVal args; work.Push body
-        | LLetCont(name, pars, _, contBody, body) ->
-            used.Add name |> ignore
-            for p in pars do used.Add p |> ignore
+        match tryChainInspect node with
+        | Some(bound, uses, body) ->
+            Option.iter bind bound
+            uses note |> ignore
             work.Push body
-            work.Push contBody
-        | LAppCont(cont, args) -> used.Add cont |> ignore; List.iter addVal args
-        | LIfTaggedBool(cond, thn, els)
-        | LIfRawBool(cond, thn, els) -> addVal cond; work.Push els; work.Push thn
-        | LTry(body, catches, catchAll) ->
-            Option.iter work.Push catchAll
-            for (_, pars, h) in catches do
-                for p in pars do used.Add p |> ignore
-                work.Push h
-            work.Push body
-        | LThrow(_, payload) -> List.iter addVal payload
-        | LHalt value -> addVal value
-    used
+        | None ->
+            match node with
+            | LLetCont(name, pars, _, contBody, body) ->
+                bind name
+                List.iter bind pars
+                work.Push body
+                work.Push contBody
+            | LAppCont(cont, args) -> note cont |> ignore; List.iter addVal args
+            | LIfTaggedBool(cond, thn, els)
+            | LIfRawBool(cond, thn, els) -> addVal cond; work.Push els; work.Push thn
+            | LTry(body, catches, catchAll) ->
+                Option.iter work.Push catchAll
+                for (_, pars, h) in List.rev catches do
+                    List.iter bind pars
+                    work.Push h
+                work.Push body
+            | LThrow(_, payload) -> List.iter addVal payload
+            | LHalt value -> addVal value
+            | _ -> failwith "unexpected non-chain expression"
+    index
 
-type private IdentGen(used: System.Collections.Generic.HashSet<Ident>) =
+type private IdentGen(used: System.Collections.Generic.Dictionary<Ident, Occurrences>) =
     let mutable counter = 0
     let rec nextWith (mk: string -> Ident) (prefix: string) =
         counter <- counter + 1
         let cand = mk (prefix + "_" + string counter)
-        if used.Add cand then cand else nextWith mk prefix
+        if used.TryAdd(cand, { LastUse = 0; LastBinding = 0 }) then cand else nextWith mk prefix
     member _.Fresh(prefix: string) = nextWith Ident.gen prefix
     member _.FreshStated(prefix: string, kind: ValueKind) = nextWith (fun n -> Ident.genStated n kind) prefix
     member _.FreshLike(proto: Ident, prefix: string) =
@@ -565,11 +579,16 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
     else
         // Iterative cross-branch analysis of one constructor's uses across straight-line
         // bindings, LIfRawBool/LIfTaggedBool branches, local OneShot LLetConts, and LTry.
-        let tryAnalyzeFreshAggregate (aggregate: Ident) (elems: LValue list) (expr: LExpr) : (FreshAggregateUsePlan * Set<Ident>) option =
+        let tryAnalyzeFreshAggregate (index: System.Collections.Generic.Dictionary<Ident, Occurrences>) start (aggregate: Ident) (elems: LValue list) (expr: LExpr) : (FreshAggregateUsePlan * Set<Ident>) option =
             let elemVars =
                 elems
                 |> List.choose (function LVar id -> Some id | LConst _ -> None)
                 |> Set.ofList
+            let mutable last = index.[aggregate].LastUse
+            for v in elemVars do last <- max last index.[v].LastBinding
+            // This walk follows preorder but can skip subtrees. Counting only
+            // visited nodes gives a lower bound, so skipping can only delay exit.
+            let mutable position = start
             let mutable shadowedElemVars = Set.empty
             let noteBinder (v: Ident) =
                 if Set.contains v elemVars then
@@ -577,53 +596,54 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
 
             let work = System.Collections.Generic.Stack<AnalyzeWork>()
             let results = System.Collections.Generic.Stack<FreshAggregateUsePlan>()
-            work.Push(AnalyzeExpr(Set.empty, expr)) // placeholder replaced below
-            work.Pop() |> ignore
 
             let mutable failed = false
             let runExpr initialAliases startExpr =
-                let mutable aliases = initialAliases
+                let mutable aliases: Set<Ident> = initialAliases
+                let isAlias id = aliases.Contains id
                 let mutable localPlan = emptyFreshAggregateUsePlan
                 let mutable cur = startExpr
                 let mutable walking = true
                 while walking && not failed do
-                    if Set.isEmpty aliases then
+                    if position >= last || Set.isEmpty aliases then
                         results.Push localPlan
                         walking <- false
                     else
+                        position <- position + 1
                         match cur with
                         | LLetVal(alias, LVar source, body) when Set.contains source aliases ->
                             noteBinder alias
+                            last <- max last index.[alias].LastUse
                             aliases <- Set.add alias aliases
                             cur <- body
                         | LLetPrim(var, prim, args, body) ->
                             noteBinder var
-                            match tryFreshAggregateProjectionSlot aliases elems prim args with
+                            match tryFreshAggregateProjectionSlot isAlias elems prim args with
                             | Some(_, slot) ->
                                 localPlan <- addFreshAggregateSlotUse slot localPlan
                                 aliases <- Set.remove var aliases
                                 cur <- body
                             | None ->
-                                match tryFreshAggregateLengthRead aliases prim args with
+                                match tryFreshAggregateLengthRead isAlias prim args with
                                 | Some _ ->
                                     localPlan <- addFreshAggregateLengthUse localPlan
                                     aliases <- Set.remove var aliases
                                     cur <- body
                                 | None ->
-                                    match tryConstTagCompare aliases prim args with
+                                    match tryConstTagCompare isAlias prim args with
                                     | Some _ ->
                                         localPlan <- { localPlan with Projections = localPlan.Projections + 1L }
                                         aliases <- Set.remove var aliases
                                         cur <- body
                                     | None ->
-                                        if valuesUseAny aliases args then
+                                        if valuesUseAny isAlias args then
                                             failed <- true
                                         else
                                             aliases <- Set.remove var aliases
                                             cur <- body
                         | LIfTaggedBool(cond, thn, els)
                         | LIfRawBool(cond, thn, els) ->
-                            if valueUsesAny aliases cond then
+                            if valueUsesAny isAlias cond then
                                 failed <- true
                             else
                                 work.Push(FinishSequential localPlan)
@@ -672,7 +692,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                             match tryChainInspect node with
                             | Some(boundOpt, uses, body) ->
                                 Option.iter noteBinder boundOpt
-                                if uses aliases then
+                                if uses isAlias then
                                     failed <- true
                                 else
                                     match boundOpt with
@@ -706,8 +726,8 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
             if failed then None
             else Some(results.Pop(), shadowedElemVars)
 
-        let tryEliminableFreshAggregate aggregate elems body =
-            match tryAnalyzeFreshAggregate aggregate elems body with
+        let tryEliminableFreshAggregate index position aggregate elems body =
+            match tryAnalyzeFreshAggregate index position aggregate elems body with
             | Some(plan, shadowed) ->
                 if aggregatePlanIsSubstitutable elems plan && aggregatePlanIsProfitable plan then
                     Some shadowed
@@ -716,7 +736,8 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
             | None -> None
 
         // Cross-branch SROA pass over one function body (iterative, stack-safe).
-        let optCrossBranchExpr (idGen: IdentGen) (expr: LExpr) =
+        let optCrossBranchExpr (idGen: IdentGen) index (expr: LExpr) =
+            let mutable position = 0
             let work = System.Collections.Generic.Stack<OptFrame>()
             let results = ResizeArray<LExpr>()
             let visit e env = work.Push(VisitNode(e, env))
@@ -753,19 +774,18 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                     let branch () =
                         work.Push(RebuildNode(cur, results.Count))
                         walking <- false
+                    let isAlias id = env.Aliases.ContainsKey id
                     while walking do
-                        let activeAliasKeys () =
-                            env.Aliases |> Map.toSeq |> Seq.map fst |> Set.ofSeq
+                        position <- position + 1
                         match cur with
                         | LLetVal(alias, LVar source, body) when Map.containsKey source env.Aliases ->
                             let root = Map.find source env.Aliases
                             env <- { env with Aliases = Map.add alias root env.Aliases }
                             cur <- body
                         | LLetPrim(var, prim, args, body) ->
-                            let aliasKeys = activeAliasKeys ()
                             // Look up matching projection against the referenced aggregate's elems
                             let matchedProj =
-                                match tryFreshAggregateProjectionShapeAndSlot aliasKeys prim args with
+                                match tryFreshAggregateProjectionShapeAndSlot isAlias prim args with
                                 | Some(_, aggregate, slot, lengthOpt) ->
                                     let root = Map.find aggregate env.Aliases
                                     let agg = Map.find root env.Roots
@@ -781,7 +801,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                 env <- removeAlias var env
                                 keep (LLetVal(var, value, body)) body
                             | None ->
-                                match tryFreshAggregateLengthRead aliasKeys prim args with
+                                match tryFreshAggregateLengthRead isAlias prim args with
                                 | Some aggregate ->
                                     let root = Map.find aggregate env.Aliases
                                     let agg = Map.find root env.Roots
@@ -789,7 +809,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                     env <- removeAlias var env
                                     keep (LLetVal(var, LConst(smiConst (int agg.Length)), body)) body
                                 | None ->
-                                    match tryConstTagCompare aliasKeys prim args with
+                                    match tryConstTagCompare isAlias prim args with
                                     | Some(_, cmp, _) ->
                                         let constResult = if cmp = Eq then 0L else 1L
                                         projections <- projections + 1L
@@ -797,7 +817,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                         keep (LLetVal(var, LConst constResult, body)) body
                                     | None ->
                                         if isFSharpAggregateConstructorPrim prim then
-                                            match tryEliminableFreshAggregate var args body with
+                                            match tryEliminableFreshAggregate index position var args body with
                                             | Some shadowedElemVars ->
                                                 constructors <- constructors + 1L
                                                 let snapMap =
@@ -844,14 +864,20 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                 visit handler (removeAliases pars env)
                             visit body env
                         | LAppCont _ | LThrow _ | LHalt _ ->
-                            if not (Map.isEmpty env.Aliases) && exprMentionsAliases (activeAliasKeys ()) cur then
+                            let escapes =
+                                match cur with
+                                | LAppCont(cont, args) -> isAlias cont || valuesUseAny isAlias args
+                                | LThrow(_, payload) -> valuesUseAny isAlias payload
+                                | LHalt v -> valueUsesAny isAlias v
+                                | _ -> false
+                            if escapes then
                                 failwith "unexpected escaping use while rewriting fresh F# aggregate"
                             results.Add cur
                             walking <- false
                         | node ->
                             match tryChainInspect node with
                             | Some(boundOpt, uses, body) ->
-                                if not (Map.isEmpty env.Aliases) && uses (activeAliasKeys ()) then
+                                if not (Map.isEmpty env.Aliases) && uses isAlias then
                                     failwith "unexpected escaping use while rewriting fresh F# aggregate"
                                 match boundOpt with
                                 | Some v -> env <- removeAlias v env
@@ -914,6 +940,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
             work.Push(Set.singleton param, kBody)
             while not failed && work.Count > 0 do
                 let mutable aliases, cur = work.Pop()
+                let isAlias id = aliases.Contains id
                 let mutable walking = true
                 while walking && not failed do
                     if Set.isEmpty aliases then
@@ -924,7 +951,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                             aliases <- Set.add alias aliases
                             cur <- body
                         | LLetPrim(var, prim, args, body) ->
-                            match tryFreshAggregateProjectionShapeAndSlot aliases prim args with
+                            match tryFreshAggregateProjectionShapeAndSlot isAlias prim args with
                             | Some(primName, _, slot, lengthOpt) ->
                                 let primSupported =
                                     match lengthOpt with
@@ -946,7 +973,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                         aliases <- Set.remove var aliases
                                         cur <- body
                             | None ->
-                                match tryConstTagCompare aliases prim args with
+                                match tryConstTagCompare isAlias prim args with
                                 | Some(_, _, cmpConst) ->
                                     // Valid only if every incoming branch is ImmediateTag or union with constant tag <> cmpConst
                                     let cmpOk =
@@ -967,13 +994,13 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                         aliases <- Set.remove var aliases
                                         cur <- body
                                 | None ->
-                                    if valuesUseAny aliases args then failed <- true
+                                    if valuesUseAny isAlias args then failed <- true
                                     else
                                         aliases <- Set.remove var aliases
                                         cur <- body
                         | LIfTaggedBool(cond, thn, els)
                         | LIfRawBool(cond, thn, els) ->
-                            if valueUsesAny aliases cond then failed <- true
+                            if valueUsesAny isAlias cond then failed <- true
                             else
                                 work.Push(aliases, els)
                                 work.Push(aliases, thn)
@@ -1004,7 +1031,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                         | node ->
                             match tryChainInspect node with
                             | Some(boundOpt, uses, body) ->
-                                if uses aliases then failed <- true
+                                if uses isAlias then failed <- true
                                 else
                                     match boundOpt with
                                     | Some v -> aliases <- Set.remove v aliases
@@ -1125,14 +1152,14 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                     | LLetPrim(var, prim, args, body) ->
                         let ctors', consts' = bindShadow var ctors consts elemToCtors
                         // Check if this prim is a safe projection of an in-scope ctor
-                        let aliasKeys = ctors |> Map.toSeq |> Seq.map fst |> Set.ofSeq
                         let isSafeProj =
-                            if Set.isEmpty aliasKeys then None
+                            if Map.isEmpty ctors then None
                             else
-                                match tryFreshAggregateProjectionShapeAndSlot aliasKeys prim args with
+                                let isAlias id = ctors.ContainsKey id
+                                match tryFreshAggregateProjectionShapeAndSlot isAlias prim args with
                                 | Some(_, agg, _, _) -> Map.tryFind agg ctors
                                 | None ->
-                                    match tryConstTagCompare aliasKeys prim args with
+                                    match tryConstTagCompare isAlias prim args with
                                     | Some(agg, _, _) -> Map.tryFind agg ctors
                                     | None -> None
                         match isSafeProj with
@@ -1265,7 +1292,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                         | Some(boundOpt, uses, body) ->
                             // Note any ctors or cont names referenced by this chain node
                             for KeyValue(id, c) in ctors do
-                                if uses (Set.singleton id) then c.HasNonSafeUse <- true
+                                if uses ((=) id) then c.HasNonSafeUse <- true
                             // Also record non-AppCont mentions for continuation escaping check
                             match other with
                             | LLetLoad(_, _, _, ptr, _)
@@ -1562,14 +1589,14 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                 let rewrittenProj =
                                     if Map.isEmpty activeRewrites then None
                                     else
-                                        let activeKeys = activeRewrites |> Map.toSeq |> Seq.map fst |> Set.ofSeq
-                                        match tryFreshAggregateProjectionShapeAndSlot activeKeys prim args with
+                                        let isAlias id = activeRewrites.ContainsKey id
+                                        match tryFreshAggregateProjectionShapeAndSlot isAlias prim args with
                                         | Some(_, agg, slot, None) ->
                                             let plan = Map.find agg activeRewrites
                                             let slotParam = Map.find slot plan.SlotMap
                                             Some(LLetVal(var, LVar slotParam, body))
                                         | _ ->
-                                            match tryConstTagCompare activeKeys prim args with
+                                            match tryConstTagCompare isAlias prim args with
                                             | Some(agg, cmp, c) ->
                                                 let plan = Map.find agg activeRewrites
                                                 let tagParam = Map.find 0L plan.SlotMap
@@ -1666,8 +1693,9 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                 verifyJoinContArities fRes.[0]
                 fRes.[0], int64 selectedPlans.Count, ctorsDropped
 
-        let optExpr (expr: LExpr) =
-            let idGen = IdentGen(collectUsedIdents expr)
+        let optimizeAggregates (expr: LExpr) =
+            let initialIndex = indexOccurrences expr
+            let idGen = IdentGen(initialIndex)
             let mutable cur = expr
             let mutable totalStats = emptyLinearFSharpAggregateStats
             let mutable iter = 0
@@ -1675,19 +1703,20 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
             while changed && iter < 8 do
                 iter <- iter + 1
                 let cur1, joinCount, joinCtorsDropped = scalarizeJoinContinuations idGen cur
-                let cur2, crossStats = optCrossBranchExpr idGen cur1
+                let index = if obj.ReferenceEquals(cur1, expr) then initialIndex else indexOccurrences cur1
+                let cur2, crossStats = optCrossBranchExpr idGen index cur1
                 let iterStats =
                     { crossStats with
                         ConstructorsRemoved = crossStats.ConstructorsRemoved + joinCtorsDropped
                         JoinContsScalarized = joinCount }
                 totalStats <- addLinearFSharpAggregateStats totalStats iterStats
                 cur <- cur2
-                changed <-
-                    iterStats.JoinContsScalarized > 0L
-                    || iterStats.ConstructorsRemoved > 0L
-                    || iterStats.ProjectionsForwarded > 0L
-                    || iterStats.LengthsForwarded > 0L
+                changed <- iterStats <> emptyLinearFSharpAggregateStats && hasAggregateConstructor cur
             cur, totalStats
+
+        let optExpr expr =
+            if hasAggregateConstructor expr then optimizeAggregates expr
+            else expr, emptyLinearFSharpAggregateStats
 
         let functions, functionStats =
             (([], emptyLinearFSharpAggregateStats), prog.Functions)

@@ -2096,6 +2096,21 @@ let private testClosureConvertClosedDirectUnit () =
             (C.TSeq([C.SDo(C.EFuncAddr f)], direct))
     let legacy = makeUnit (C.TReturn [C.EBuiltin("legacy", [])]) direct
     let converted m = Js.IR.ClosureConvert.convert m
+    let returned body =
+        converted { C.Main = C.TLetRec([functionDef body], C.THalt(C.EFuncAddr f)) }
+    let simple = C.TReturn [C.EVar p]
+    let closedResult =
+        match (returned simple).Main with
+        | C.TLetRec([fn], C.TSeq([C.SLet(c, C.EMakeClosure(target, []))], C.THalt(C.EVar value))) ->
+            fn.Conv.HasEnv && fn.Params.Length = 2 && target = fn.Name && value = c
+        | _ -> false
+    let recursiveResult =
+        match (returned (C.TReturn [C.ECall(C.EFuncAddr f, [C.EVar p])])).Main with
+        | C.TLetRec([fn], _) ->
+            match fn.Body, fn.Params with
+            | C.TReturn [C.ECall(_, [C.EVar arg; C.EVar x])], [env; _] -> arg = env && x = p
+            | _ -> false
+        | _ -> false
     let rejectsLegacy =
         try converted legacy |> ignore; false
         with _ -> true
@@ -2109,6 +2124,8 @@ let private testClosureConvertClosedDirectUnit () =
          && not (obj.ReferenceEquals(opaque, converted opaque))
          && not (obj.ReferenceEquals(escape, converted escape))
          && rejectsLegacy)
+    + expect "a returned closed function gets an empty environment and returns its closure" closedResult
+    + expect "a returned recursive function passes its environment on self calls" recursiveResult
 
 // The env read in the escaping leaf belongs to it, not to the enclosing
 // direct functions. Rewriting a speculative copy at every level is exponential.

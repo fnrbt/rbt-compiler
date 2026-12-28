@@ -696,7 +696,7 @@ let mutable private completedTierCount = 0
 let mutable private compilerActive = false
 let mutable private compilerThreadStarted = false
 
-let private shouldTierSync (threshold: int) (_trace: bool) =
+let private shouldTierSync (threshold: int) =
     match Environment.GetEnvironmentVariable "JS_HOT_TIER_SYNC" with
     | "1" | "true" | "True" | "TRUE" -> true
     | "0" | "false" | "False" | "FALSE" -> false
@@ -728,10 +728,9 @@ let private preInternAllowedGlobals (allowedGlobals: Set<string>) =
                     if preInternedGlobals.Add(name) then
                         Js.Runtime.NameSymbols.internName (sprintf "%s is not defined" name) |> ignore)
 
-// Low thresholds deliberately exercise every resumable edge in trace tests.
-// For production traces keep the same one-OSR-per-function policy as normal.
-let private traceEveryEdge (pending: PendingTierSite) =
-    pending.Trace && pending.Threshold <= 20
+// Forced low thresholds exercise every resumable edge, with or without tracing.
+let private probeEveryEdge (pending: PendingTierSite) =
+    pending.Threshold <= 20
 
 // Under asyncQueueLock. Removing the current entry from a Dictionary does
 // not invalidate its enumerator on .NET Core 3+.
@@ -757,7 +756,7 @@ let private commitPublishedTier (pending: PendingTierSite) (addr: int64) : int64
         else
             inFlightBackedgeFtIdxs.Remove(pending.FtIdx) |> ignore
             committedBackedgeFtIdxs.Add(pending.FtIdx) |> ignore
-            if not (traceEveryEdge pending) then disarmSiblingSites pending)
+            if not (probeEveryEdge pending) then disarmSiblingSites pending)
     pending.Publish addr
 #if !RJS_COMPILER_WORKER
     Marshal.WriteInt64(nativeint (tierCellAddress pending.Site) + 8n, addr)
@@ -795,6 +794,10 @@ let private asyncCompilerLoop () =
             | Some outcome when Volatile.Read(&tierGeneration) = job.Generation ->
                 completedTierQueue.Enqueue({ Job = job; Outcome = outcome })
                 Volatile.Write(&completedTierCount, completedTierQueue.Count)
+                // Both a long loop and a hot caller can stay in JIT code indefinitely.
+                // The next probe drains on the main thread. The site is no longer
+                // pending, so the rendezvous can publish but cannot recompile.
+                writeTierCell (tierCellAddress job.Pending.Site) 1L
             | _ ->
                 inFlightTierSites.Remove(job.Pending.Site) |> ignore
                 if Option.isNone job.Pending.LoopSite then
@@ -864,6 +867,63 @@ let waitForIdlePageTierCompilerForTesting (timeoutMs: int) : bool =
                 let remainingMs = max 1 (int (remainingTicks * 1000L / Stopwatch.Frequency))
                 Monitor.Wait(asyncQueueLock, remainingMs) |> ignore
         asyncPendingQueue.Count = 0 && not compilerActive)
+
+#if !RJS_COMPILER_WORKER
+/// Standalone benchmark only. After warmup, switch one published target at
+/// a time without recompiling the workload or changing the heap between runs.
+let measurePageTiersForTesting (sample: unit -> int) =
+    for _ = 1 to 7 do sample () |> ignore
+    if not (waitForIdlePageTierCompilerForTesting 10000) then
+        failwith "tier compiler still busy after warmup"
+    drainCompletedPageTiers ()
+    let entries =
+        committedTierSites.ToArray()
+        |> Array.map (fun struct (site, ft, baseline) ->
+            let struct (_, id, _, loop) =
+                tierWitnesses |> Seq.find (fun struct (s, _, _, _) -> s = site)
+            let cell = nativeint (tierCellAddress site) + 8n
+            let optimized = Marshal.ReadInt64 cell
+            let toggle enabled =
+                match loop with
+                | Some _ -> Marshal.WriteInt64(cell, if enabled then optimized else 0L)
+                | None -> Js.Runtime.FuncTable.patch ft (if enabled then optimized else baseline)
+            id, loop, toggle)
+    let window () =
+        let times = Array.init 5 (fun _ -> sample ())
+        if committedTierSites.Count <> entries.Length || not (waitForIdlePageTierCompilerForTesting 0)
+           || Volatile.Read(&completedTierCount) <> 0 then
+            failwith "new tier compilation during measurement"
+        Array.sortInPlace times
+        times.[2]
+    let enableAll enabled = for _, _, toggle in entries do toggle enabled
+    // Late promotions would contaminate the isolated windows. Freeze only
+    // unspent countdowns, not entry witnesses or published OSR addresses.
+    let countdowns =
+        pendingTierSites.Keys
+        |> Seq.map (fun site ->
+            let cell = tierCellAddress site
+            cell, readTierCell cell)
+        |> Seq.toArray
+    try
+        for cell, _ in countdowns do writeTierCell cell -1L
+        let all = window ()
+        enableAll false
+        let baseline = window ()
+        let selected = ResizeArray<bool -> unit>()
+        for id, loop, toggle in entries do
+            let off = window ()
+            toggle true
+            let on = window ()
+            toggle false
+            let keep = 100L * int64 on < 97L * int64 off
+            if keep then selected.Add toggle
+            printfn "[tier-trial] %d %d %d %d %b" id (defaultArg loop -1) off on keep
+        for toggle in selected do toggle true
+        printfn "[tier-window] %d %d %d" baseline all (window ())
+    finally
+        enableAll true
+        for cell, count in countdowns do writeTierCell cell count
+#endif
 
 /// Only the generated optimized entry can mark the spent countdown -1. Thus
 /// compilation/publication without a native transfer cannot produce this line.
@@ -961,7 +1021,7 @@ let private tierCompileDelegate = TierCompileDelegate(fun site ->
             | Ok allowedGlobals ->
             let heapBase = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.HeapBase)
             let witness = if pending.Trace then Some (tierCellAddress site) else None
-            if shouldTierSync pending.Threshold pending.Trace then
+            if shouldTierSync pending.Threshold then
                 let allocSlot = int Js.Runtime.Context.ContextOffsets.AllocPtr
                 let heap = Js.Runtime.Heap.get()
                 heap.SyncWithNativeYoungState(
@@ -986,7 +1046,7 @@ let private tierCompileDelegate = TierCompileDelegate(fun site ->
                 let enqueued =
                     lock asyncQueueLock (fun () ->
                         let redundantBackedge =
-                            not (traceEveryEdge pending)
+                            not (probeEveryEdge pending)
                             && Option.isSome pending.LoopSite
                             && (inFlightCallFtIdxs.Contains pending.FtIdx
                                 || committedCallFtIdxs.Contains pending.FtIdx
@@ -1004,7 +1064,7 @@ let private tierCompileDelegate = TierCompileDelegate(fun site ->
                                 inFlightCallFtIdxs.Add(pending.FtIdx) |> ignore
                             else
                                 inFlightBackedgeFtIdxs.Add(pending.FtIdx) |> ignore
-                            if not (traceEveryEdge pending) then disarmSiblingSites pending
+                            if not (probeEveryEdge pending) then disarmSiblingSites pending
                             asyncPendingQueue.Enqueue({ Pending = pending; Generation = gen; HeapBase = heapBase; Witness = witness })
                             ensureCompilerThreadStarted ()
                             Monitor.PulseAll(asyncQueueLock)
@@ -5309,8 +5369,8 @@ let private emitResolveTypedArrayBytesBlock (buf: B4Asm) (slowPatches: System.Co
 /// Direct-mapped 8-entry cache for TypedArray element accesses.
 /// Assumes R8 = abs(obj) with heap tag 2 verified and RDI = live 32-bit receiverOffset.
 /// Preserves RSI and RDX. On success: R10 = abs(BytesBlock)+8+byteOffset, RCX = elemInfo,
-/// R8 = validByteLimit = min(viewByteLength, max(0, blockLen - byteOffset)).
-/// Cache epoch bumps on GC, Wasm memory.grow, host-chain attach, and world restore/reset.
+/// R8 = validByteLimit: full view length for fixed views, available bytes for tracking views.
+/// Cache epoch bumps on GC, backing changes (including resize/detach), and world restore/reset.
 let private emitResolveTypedArrayCached (buf: B4Asm) (slowPatches: System.Collections.Generic.List<Site>) =
     buf.Mov32(Reg.R7, Reg.R7)
     buf.Mov(Reg.R11, Reg.R7)
@@ -5338,9 +5398,12 @@ let private emitResolveTypedArrayCached (buf: B4Asm) (slowPatches: System.Collec
     buf.Load32(Reg.R0, Reg.R10, 4)        // RAX = blockLen
     slowPatches.Add(buf.Branch(C.cmpR Lt Reg.R0 Reg.R9))
     buf.SubR(Reg.R0, Reg.R9)                    // RAX = avail = blockLen - byteOffset
-    let jleUseViewLen = buf.Branch(C.cmpR Le Reg.R8 Reg.R0)
+    // A partially truncated fixed view is entirely out of bounds. Tracking
+    // views store -1; the element access checks a full width against avail.
+    slowPatches.Add(buf.Branch(C.cmpR Gt Reg.R8 Reg.R0))
+    let fixedLength = buf.Branch(C.cmpI Ge Reg.R8 0)
     buf.Mov(Reg.R8, Reg.R0)
-    buf.PatchHere(jleUseViewLen)
+    buf.PatchHere(fixedLength)
     buf.AddR(Reg.R10, Reg.R9)
     buf.Add(Reg.R10, 8)                          // R10 = abs(BytesBlock) + 8 + byteOffset
     buf.MovImm(Reg.R9, int64 (uint64 Js.Runtime.Builtins.typedArrayCacheEpochAddr))
@@ -10220,7 +10283,7 @@ and private compileFunctionBodyIntoSlot
         match layout.Tiering with
         | Some tier when tier.CallThreshold > 0 && suspend.IsNone && fn.Kind = Ordinary ->
             let maxNodes = hotTierMaxNodes ()
-            if not tier.Trace && tier.CallThreshold > 20 then
+            if tier.CallThreshold > 20 then
                 // Zero-allocation bounded pre-filter: skips ~95% of real-site functions
                 // (trivial or call-dominated loop-free bodies) before allocating a
                 // PendingTierSite, tier-site cell, or inline entry probe.
@@ -10252,7 +10315,7 @@ and private compileFunctionBodyIntoSlot
                                 | Error _ -> Set.empty, Map.empty, Map.empty
                         tier.PrepareFunction heapBase fn allowedGlobals localEnvs parentEnvs witness checkGen
                     let site =
-                        registerTierSite tier.CallThreshold fn.FuncId funcIdx None (fun () -> if bodyStartAddr <> 0L then Js.Runtime.FuncTable.patch funcIdx bodyStartAddr) false preCheck prepare (Js.Runtime.FuncTable.patch funcIdx)
+                        registerTierSite tier.CallThreshold fn.FuncId funcIdx None (fun () -> if bodyStartAddr <> 0L then Js.Runtime.FuncTable.patch funcIdx bodyStartAddr) tier.Trace preCheck prepare (Js.Runtime.FuncTable.patch funcIdx)
                     emitInlineTierEntryProbe emitter.Buffer site
                     emitter.Buffer.Position
                 else 0

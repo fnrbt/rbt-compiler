@@ -73,6 +73,9 @@ module internal InstanceLayout =
     /// Native external table function bridge (C-ABI helper).
     [<Literal>]
     let ExternalTableBridgeOffset = -144
+    /// The bound of the actual shared mapping, possibly below the import maximum.
+    [<Literal>]
+    let SharedMaxPagesOffset = -152
 
 module internal TrapReason =
     [<Literal>]
@@ -1217,7 +1220,8 @@ let private translateLeaf (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Ex
             memory.CheckedEnds <- ValueNone
             let call =
                 HL.semanticBuiltin Js.IR.SemanticDomains.WasmSemantics WasmEngine.WasmPack.sharedMemoryGrowBuiltinName
-                    [memory.Instance; delta; HL.Const (int64 memory.MaxPages); HL.Const (int64 InstanceLayout.SharedLengthPtrOffset)]
+                    [memory.Instance; delta; HL.Const (int64 InstanceLayout.SharedMaxPagesOffset)
+                     HL.Const (int64 InstanceLayout.SharedLengthPtrOffset)]
             pushEvaluated rest (unsignedI32 call)
         | Some memory when memory.HostMemory ->
             memory.CheckedEnds <- ValueNone
@@ -2060,12 +2064,13 @@ type private ModuleTypes = {
     TableLength: int
 }
 
-let private moduleTypes checkedPath (m: Wasm.Module) =
+let private moduleTypes (m: Wasm.Module) types canonical =
     let imports = importFunctionTypes m
-    let types = Array.ofList m.Types
     { Types = types; Indices = Array.ofList (imports @ m.Functions); Imports = imports.Length
-      Canonical = if checkedPath then canonicalTypeIds types else [||]
+      Canonical = canonical
       TableLength = match m.Tables with t :: _ -> t.Limits.Min | [] -> 0 }
+
+let private uncheckedTypes (m: Wasm.Module) = moduleTypes m (Array.ofList m.Types) Array.empty
 
 let private checkedParams instance depth parameters =
     HL.Params.plain (Ident.genStated "unused_entry_address" ValueKind.Int :: instance :: depth :: parameters)
@@ -2199,7 +2204,7 @@ let private translateFuncWithMemory (checkedModule: CheckedModule option) (types
      finalBody)
 
 let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) =
-    translateFuncWithMemory None (moduleTypes false m) m funcIdx func
+    translateFuncWithMemory None (uncheckedTypes m) m funcIdx func
 
 let private requireNoUnlinkedImports (m: Wasm.Module) =
     if not m.Imports.IsEmpty then invalidArg (nameof m) "Wasm imports require a linked instance"
@@ -2305,48 +2310,6 @@ let private makeValidatedUnit (validated: WasmEngine.WasmIR.Module)
         HL.Let([instance], HL.CtxPtr,
                HL.Let([args], instancePointer (HL.Var instance) InstanceLayout.ArgsOffset, body)) }
 
-/// The closed units of a checked module, one per module function index
-/// (imports and definitions share the index space). Each unit owns one closed
-/// function; only its native host entry reads CtxPtr. Translating a unit reads
-/// the validated module and the tables built here and nothing else: its fresh
-/// names come from a counter of its own, so the units can be translated in any
-/// order, any number of times and on any thread, and each comes out the same.
-/// Direct Pipeline.compile consumers must call WasmEngine.WasmPack.install()
-/// first (Compile.fs does this on every CPS entry, including cold and tier-up);
-/// translation itself never mutates backend packs.
-[<Sealed>]
-type internal ValidatedUnits(validated: WasmEngine.WasmIR.Module) =
-    let m = WasmEngine.Validation.moduleAst validated
-    let types = moduleTypes true m
-    let layout = validatedLayout validated
-    let code = Array.ofList m.Code
-    member _.Count = types.Imports + code.Length
-    /// The unit at a module function index.
-    member _.Translate(functionIndex: int) : HL.Module =
-        if functionIndex < 0 || functionIndex >= types.Imports + code.Length then
-            invalidArg (nameof functionIndex) "Invalid Wasm module function index"
-        if functionIndex < types.Imports then
-            makeValidatedUnit validated types
-                (checkedImport layout functionIndex types.Types.[types.Indices.[functionIndex]]) functionIndex
-        else
-            let i = functionIndex - types.Imports
-            makeValidatedUnit validated types
-                (translateFuncWithMemory (Some layout) types m i code.[i]) functionIndex
-    /// A cost estimate known before translation: the number of instructions
-    /// of the function's body, nested ones included (0 for an import).
-    member _.SizeEstimate(functionIndex: int) : int =
-        if functionIndex < types.Imports then 0
-        else
-            let n = ref 0
-            Wasm.iterInstrsWithDepth (fun _ _ -> n.Value <- n.Value + 1) code.[functionIndex - types.Imports].Body
-            n.Value
-
-/// One module function translated as its own closed unit, exactly as
-/// ValidatedUnits translates it, so a single hot function can be recompiled
-/// without rebuilding every unit of the module.
-let internal translateValidatedUnit (validated: WasmEngine.WasmIR.Module)
-                                    (functionIndex: int) : HL.Module =
-    ValidatedUnits(validated).Translate functionIndex
 
 // ============================================================================
 // Loop side entry (tier-up transfer)
@@ -2438,17 +2401,16 @@ type OsrEntry =
 /// Translate the side entry for one validated loop site, or decline it when
 /// the site is unreachable, not in this function, or its metadata is
 /// inconsistent. Never raises for an ordinary unsupported site.
-let internal translateOsrEntry (validated: WasmEngine.WasmIR.Module)
-                               (site: WasmEngine.WasmIR.LoopSite) (loopOrdinal: int) : OsrEntry voption =
-    let m = WasmEngine.Validation.moduleAst validated
-    let types = moduleTypes true m
+let private translateOsrEntry (validated: WasmEngine.WasmIR.Module) (types: ModuleTypes)
+                              (layout: CheckedModule) (code: Wasm.Func[])
+                              (site: WasmEngine.WasmIR.LoopSite) (loopOrdinal: int) : OsrEntry voption =
     let functionIndex = site.FunctionIndex
     if functionIndex < types.Imports || not site.Reachable then ValueNone
     else
         let definition = functionIndex - types.Imports
-        if definition >= m.Code.Length then ValueNone
+        if definition >= code.Length then ValueNone
         else
-            let func = m.Code.[definition]
+            let func = code.[definition]
             let funcType = types.Types.[func.TypeIdx]
             let localTypes = WasmEngine.Validation.functionLocalTypes validated functionIndex
             let stackTypes = WasmEngine.Validation.loopStackTypes validated site
@@ -2458,7 +2420,6 @@ let internal translateOsrEntry (validated: WasmEngine.WasmIR.Module)
                 | Wasm.Loop(_, targetBody) :: targetRest ->
                     let ancestors = resumeAncestors validated site
                     let hasResult = not funcType.Results.IsEmpty
-                    let layout = validatedLayout validated
                     let instance = Ident.genStated "instance" ValueKind.RawAddr
                     let depth = Ident.genStated "depth" ValueKind.Int
                     let cached =
@@ -2642,6 +2603,35 @@ let internal translateOsrEntry (validated: WasmEngine.WasmIR.Module)
                           Module = module' }
                 | _ -> invalidOp "Invalid WasmIR loop location"
 
+/// One immutable index for all closed units and loop side entries of a
+/// validated module. Each translation has its own fresh names, so the units
+/// can be translated in any order and on any thread. Direct Pipeline.compile
+/// consumers must install WasmPack first; translation never mutates packs.
+[<Sealed>]
+type internal ValidatedUnits(validated: WasmEngine.WasmIR.Module, signatures, canonical) =
+    let m = WasmEngine.Validation.moduleAst validated
+    let types = moduleTypes m signatures canonical
+    let layout = validatedLayout validated
+    let code = Array.ofList m.Code
+    new (validated: WasmEngine.WasmIR.Module) =
+        let signatures = Array.ofList (WasmEngine.Validation.moduleAst validated).Types
+        ValidatedUnits(validated, signatures, canonicalTypeIds signatures)
+    member _.Count = types.Imports + code.Length
+    /// Nodes, locals and expanded table targets; zero for imports.
+    member _.SizeEstimate(functionIndex: int) = validated.CompilationWork.[functionIndex]
+    member _.Translate(functionIndex: int) : HL.Module =
+        if functionIndex < 0 || functionIndex >= types.Imports + code.Length then
+            invalidArg (nameof functionIndex) "Invalid Wasm module function index"
+        if functionIndex < types.Imports then
+            makeValidatedUnit validated types
+                (checkedImport layout functionIndex types.Types.[types.Indices.[functionIndex]]) functionIndex
+        else
+            let i = functionIndex - types.Imports
+            makeValidatedUnit validated types
+                (translateFuncWithMemory (Some layout) types m i code.[i]) functionIndex
+    member _.TranslateOsrEntry(site, ordinal) =
+        translateOsrEntry validated types layout code site ordinal
+
 let translateModuleCallable (m: Wasm.Module) (memPtr: int64) (argsPtr: int64) : HL.Module =
     let readSlot i =
         HL.Load(W64, LoadKind.stated ValueKind.Int, HL.Const(argsPtr + int64 i * 8L))
@@ -2649,7 +2639,7 @@ let translateModuleCallable (m: Wasm.Module) (memPtr: int64) (argsPtr: int64) : 
         m.Exports |> List.choose (fun e -> match e.Desc with Wasm.ExportFunc i -> Some i | _ -> None)
         |> List.distinct
     requireNoUnlinkedImports m
-    let types = moduleTypes false m
+    let types = uncheckedTypes m
     let funcs = m.Code |> List.mapi (translateFuncWithMemory None types m)
     let dispatch =
         entries |> List.fold (fun otherwise index ->

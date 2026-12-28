@@ -183,13 +183,27 @@ let private seqTermParts (t: C.Term) : C.Term list =
 
 module Walk = Js.IR.CoreUniquify.Walk
 
+// Let the reducer request each operand directly on shallow trees. This avoids
+// enumerating operands twice and building a work stack for nested expressions.
+// Hand deep subtrees to the iterative walker before recursion grows unbounded.
+let private mapExpr children finish root =
+    let mutable depth = 0
+    let rec visit e =
+        if depth = 32 then Walk.mapExpr children finish e
+        else
+            depth <- depth + 1
+            let result = finish visit e
+            depth <- depth - 1
+            result
+    visit root
+
 let private collectExprNames children select root =
     // Ident equality ignores its stated kind. Keep union grouping, rather than
     // inserting into one accumulator and potentially changing the representative.
     let merge child e =
         let seed = match select e with ValueSome v -> Set.singleton v | ValueNone -> Set.empty
         List.fold (fun acc x -> Set.union acc (child x)) seed (children e)
-    Walk.mapExpr children merge root
+    mapExpr children merge root
 
 let private freeVarsExpr e =
     collectExprNames Walk.operands (function C.EVar v -> ValueSome v | _ -> ValueNone) e
@@ -452,7 +466,7 @@ let private expressionRefs tail root =
                     { noRefs with All = names; Values = names }
                 | ValueNone -> noRefs
         List.fold (fun acc x -> combineRefs acc (child x)) seed (children e)
-    Walk.mapExpr children visit root
+    mapExpr children visit root
 
 /// One postorder traversal supplies direct edges, escapes, nested references,
 /// non-tail calls and pre-existing environment dependencies for every group.
@@ -800,7 +814,7 @@ let private rewriteExpr (ctx: RewriteCtx) e =
         | C.EMakeClosure(name, caps) -> C.EMakeClosure(name, caps |> List.map re)
         | C.EAllocBox e -> C.EAllocBox(re e)
         | C.ELoadBox e -> C.ELoadBox(re e)
-    Walk.mapExpr rewriteOperands rebuild e
+    mapExpr rewriteOperands rebuild e
 
 let private rewriteStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
     match s with
@@ -883,7 +897,7 @@ let private preSibExpr (ctx: RewriteCtx) (m: Map<Ident, C.Var>) e =
         | C.ELoadBox e -> C.ELoadBox(r e)
         | C.EMakeClosure(n, c) -> C.EMakeClosure(n, List.map r c)
         | _ -> e
-    Walk.mapExpr children rebuild e
+    mapExpr children rebuild e
 
 let private preSibStmt (ctx: RewriteCtx) (m: Map<Ident, C.Var>) (s: C.Stmt) : C.Stmt =
     let r = preSibExpr ctx m
@@ -1460,7 +1474,7 @@ let private rewriteTerm ctx t =
 // Prove the small closed-unit shape before allocating any of the conversion
 // pass's analysis tables. Bindings in the entry and in the function are kept
 // separate: an entry local referenced by the function is a capture.
-let private isClosedDirectUnit (main: C.Term) =
+let private tryClosedUnit (m: C.Module) =
     let locals = System.Collections.Generic.HashSet<Ident>()
     let added = System.Collections.Generic.List<Ident>()
     let bind v =
@@ -1482,8 +1496,10 @@ let private isClosedDirectUnit (main: C.Term) =
         | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> true
         | C.EVar v -> not (isSelf self v) && locals.Contains v
         | C.EPrim(_, xs) | C.EJsPrim(_, xs) | C.ESemanticBuiltin(_, xs)
-        | C.EIntrinsic(_, xs) -> List.forall nested xs
-        | C.ELoad(_, _, p) -> nested p
+        | C.EIntrinsic(_, xs) | C.EJsNewArray xs -> List.forall nested xs
+        | C.ELoad(_, _, p) | C.EICGet(p, _, _) | C.EJsPropGet(p, _) -> nested p
+        | C.EJsPropGetDyn(p, k) -> nested p && nested k
+        | C.EJsClosureCall(callee, args) -> nested callee && List.forall nested args
         | C.ECall(C.EFuncAddr name, args) when isSelf self name -> List.forall nested args
         // In particular, never accept function addresses as values, opaque
         // callees, closure operations, or the legacy builtin representation.
@@ -1494,7 +1510,8 @@ let private isClosedDirectUnit (main: C.Term) =
         | C.SLet(v, e) -> not (isSelf self v) && check e && bind v
         | C.SSet(v, e) -> not (isSelf self v) && locals.Contains v && check e
         | C.SDo e -> check e
-        | C.SStore(_, p, v) -> check p && check v
+        | C.SStore(_, p, v) | C.SJsPropSet(p, _, v) -> check p && check v
+        | C.SJsPropSetDyn(p, k, v) -> check p && check k && check v
         | _ -> false
     let term self root =
         // A straight-line descent needs no return frame. Only a pending sibling
@@ -1562,7 +1579,19 @@ let private isClosedDirectUnit (main: C.Term) =
                 | _ -> false
             closed && not (locals.Contains f.Name) && directEntry 256 continuation
         | _ -> false
-    entryPrefix 256 main
+    match m.Main with
+    | C.TLetRec([f], C.THalt(C.EFuncAddr name)) when name = f.Name ->
+        // Returning a closed function still needs a closure and its env parameter.
+        // No self in scope: even a direct recursive call would need an env argument.
+        if f.Rest.IsNone && List.forall bind f.Params && not (locals.Contains name)
+           && term None f.Body then
+            let conv, pars = withEnvParam f
+            let closure = FreshGen().FreshCapturableRef(Ident.name name + "_clos")
+            let result = C.TSeq([C.SLet(closure, C.EMakeClosure(name, []))], C.THalt(C.EVar closure))
+            ValueSome { C.Main = C.TLetRec([{ f with Conv = conv; Params = pars }], result) }
+        else ValueNone
+    | _ when entryPrefix 256 m.Main -> ValueSome m
+    | _ -> ValueNone
 
 let private convertSlow (m: C.Module) : C.Module =
     // Both module-wide queries are membership tests. Collect them together;
@@ -1614,8 +1643,8 @@ let convert (m: C.Module) : C.Module =
         depth <- depth - 1
     let candidate =
         depth > 0 && (match cursor with C.TLetRec([_], _) -> true | _ -> false)
-    if candidate && isClosedDirectUnit m.Main then
-        m
-    else
+    match (if candidate then tryClosedUnit m else ValueNone) with
+    | ValueSome converted -> converted
+    | ValueNone ->
         try convertSlow m
         finally ConvertThread.Release()

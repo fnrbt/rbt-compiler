@@ -201,15 +201,38 @@ let private jsResult (call: HL.Expr) =
 let private builtin name args =
     jsResult (HL.javaScriptFrontendBuiltin name args)
 
-/// A branch on JS truthiness: IfTaggedBool on the value's normalization to a tagged boolean.
+/// Comparisons and logical negation already produce a tagged boolean. Keep the
+/// test adjacent to its branch so the backend can fuse them.
 let private truthyIf (cond: HL.Expr, thn: HL.Expr, els: HL.Expr) =
-    let not' value = jsResult (HL.javaScriptBuiltin "js_not" [value])
-    HL.IfTaggedBool(not' (not' cond), thn, els)
+    match cond with
+    | HL.JsOp((Js.IR.Types.JsLt | Js.IR.Types.JsLe | Js.IR.Types.JsGt | Js.IR.Types.JsGe
+              | Js.IR.Types.JsEq | Js.IR.Types.JsNe | Js.IR.Types.JsStrictEq | Js.IR.Types.JsStrictNe
+              | Js.IR.Types.JsNot), _) -> HL.IfTaggedBool(cond, thn, els)
+    | _ ->
+        let not' value = jsResult (HL.javaScriptBuiltin "js_not" [value])
+        HL.IfTaggedBool(not' (not' cond), thn, els)
 
 let private globalThis () =
     builtin "load_global_this" []
 
 let private globalRead name = HL.JsPropGet(globalThis (), name)
+
+/// Most method calls already supply an ordinary object. Avoid both abstract
+/// equality and the boxing call on that path. The runtime handles every other
+/// receiver, including nullish values, forwarded objects and primitives.
+let private sloppyReceiver incoming =
+    let raw = HL.Var incoming
+    let heapRef =
+        HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W32, Js.IR.Types.Eq),
+              [HL.Op(Js.IR.Types.IAnd Js.IR.Types.W32, [raw; HL.Const 7L]); HL.Const 0L])
+    let nonZero = HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W32, Js.IR.Types.Ne), [raw; HL.Const 0L])
+    let tag = HL.Load(Js.IR.Types.W8, Js.IR.Types.LoadKind Js.IR.Types.ValueKind.Int,
+                      HL.runtimeBuiltin "heap_abs_from_ref" [raw])
+    let ordinary =
+        HL.IfRawBool(HL.Op(Js.IR.Types.IAnd Js.IR.Types.W32, [heapRef; nonZero]),
+                     HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W32, Js.IR.Types.Eq), [tag; HL.Const 2L]),
+                     HL.Const 0L)
+    HL.IfRawBool(ordinary, raw, builtin "js_sloppy_this" [raw])
 
 /// A value held in a runtime-context heap slot (the engine's internal intrinsics live
 /// there; nothing in a slot is reachable through a page-visible binding). The load is
@@ -253,8 +276,10 @@ let private globalReadChecked name =
         HL.Let(
             [valId],
             HL.JsPropGet(HL.Var gId, name),
-            HL.IfTaggedBool(
-                HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var valId; HL.Lit HL.LUndefined]),
+            // Undefined has a unique immediate encoding. Keep the binding
+            // live, but don't emit a general string/number equality pipeline.
+            HL.IfRawBool(
+                HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W32, Js.IR.Types.Eq), [HL.Var valId; HL.Lit HL.LUndefined]),
                 HL.IfTaggedBool(
                     builtin "js_in" [HL.Lit(HL.LString name); HL.Var gId],
                     HL.Var valId,
@@ -575,6 +600,7 @@ let private emitCallWithArgs ctx calleeId thisId argExprs =
             [argsId],
             arrayOfOperands ctx argExprs,
             builtin "fn_apply" [HL.Var calleeId; HL.Var thisId; HL.Var argsId])
+
 
 /// Every name mentioned (read, assigned, declared) anywhere in `stmts`, nested
 /// function bodies included. Total over the JsIR: there is no wildcard arm, so a new
@@ -1193,11 +1219,7 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) = lower {
     let receiverParam, bodyExpr =
         if not fn.IsStrict && readsOwnReceiver fn.Body then
             let incoming = fresh "incomingThis"
-            let raw = HL.Var incoming
-            // A primitive receiver is boxed (js_sloppy_this, the baseline tier's operation).
-            let actual =
-                HL.IfTaggedBool(HL.JsOp(Js.IR.Types.JsEq, [raw; HL.Lit HL.LNull]), globalThis (), builtin "js_sloppy_this" [raw])
-            incoming, HL.Let([id "this"], actual, bodyExpr)
+            incoming, HL.Let([id "this"], sloppyReceiver incoming, bodyExpr)
         else id "this", bodyExpr
     // Every JS function takes a receiver; that is stated here, as data.
     let paramIds = HL.Params.withThis receiverParam (fn.Parameters |> List.map id)
@@ -2427,16 +2449,13 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
         let mutable abort = false
         let mutable foundLoop = false
         let mutable childNodes = 0
-        let mutable computes = false
+        let mutable arithmetic = 0
+        let mutable writes = 0
         let dominated () =
-            // A loop that just forwards indexed values to a callback still
-            // pays for the same calls in HL. Receiver, argument and postfix
-            // temporaries inflate its node count without adding numeric work.
-            requireProfitable &&
-                ((not computes && (callCount > 0 || allocCount > 0 || slowOpCount > 0))
-                 || (callCount >= 2 && callCount * 8 >= visited)
-                 || (allocCount >= 2 && allocCount * 10 >= visited)
-                 || (slowOpCount >= 2 && slowOpCount * 10 >= visited))
+            // Count useful work, not the JSIR temporaries for moving values.
+            // A constructor incurs both a call and an allocation. A single
+            // accumulator update still justifies one callback, not a chain.
+            requireProfitable && arithmetic < callCount + allocCount + slowOpCount + writes
         let bump () =
             visited <- visited + 1
             if effectiveMaxNodes > 0 && visited + childNodes > effectiveMaxNodes then abort <- true
@@ -2491,6 +2510,7 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                     visitExpr b
                     if not abort then visitKey k
                 | EWrite(b, k, v, _) ->
+                    if requireProfitable then writes <- writes + 1
                     visitExpr b
                     if not abort then visitKey k
                     if not abort then visitExpr v
@@ -2513,11 +2533,11 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                 | EAssign(EVar _, v) -> visitExpr v
                 | EAssign _ -> abort <- true
                 | EBinary(op, a, b) ->
-                    if requireProfitable && not computes then
+                    if requireProfitable then
                         match op with
                         | Js.Lang.Ast.Add | Js.Lang.Ast.Sub | Js.Lang.Ast.Mul | Js.Lang.Ast.Div | Js.Lang.Ast.Mod
                         | Js.Lang.Ast.BitAnd | Js.Lang.Ast.BitOr | Js.Lang.Ast.BitXor
-                        | Js.Lang.Ast.Shl | Js.Lang.Ast.Shr | Js.Lang.Ast.UShr -> computes <- true
+                        | Js.Lang.Ast.Shl | Js.Lang.Ast.Shr | Js.Lang.Ast.UShr -> arithmetic <- arithmetic + 1
                         | _ -> ()
                     visitExpr a
                     if not abort then visitExpr b
@@ -2536,14 +2556,16 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
             elif requireProfitable then
                 // HL compiles nested closures eagerly. Charge their code to the
                 // budget, not to the operation mix of the enclosing iteration.
-                let start, calls, allocs, slowOps, outerComputes = visited, callCount, allocCount, slowOpCount, computes
+                let start, calls, allocs, slowOps = visited, callCount, allocCount, slowOpCount
+                let outerOps, outerWrites = arithmetic, writes
                 visitStmts child.Body
                 childNodes <- childNodes + visited - start
                 visited <- start
                 callCount <- calls
                 allocCount <- allocs + 1
                 slowOpCount <- slowOps
-                computes <- outerComputes
+                arithmetic <- outerOps
+                writes <- outerWrites
         and visitStmt s =
             if bump () then
                 match s with
@@ -2613,7 +2635,7 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                     if not abort then
                         match step with Some st -> visitExpr st | None -> ()
                     // Counting to the next callback is not work in the body.
-                    computes <- false
+                    arithmetic <- 0
                     if not abort then visitStmts body
                     if dominated () then abort <- true
                     if not abort then visitStmts rest
@@ -2866,10 +2888,7 @@ let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initializ
         let receiverParam, bodyExpr =
             if normalizeThis && readsReceiver && not fn.IsStrict then
                 let incoming = fresh "incomingThis"
-                let raw = HL.Var incoming
-                let actual =
-                    HL.IfTaggedBool(HL.JsOp(Js.IR.Types.JsEq, [raw; HL.Lit HL.LNull]), globalThis (), builtin "js_sloppy_this" [raw])
-                incoming, HL.Let([receiver], actual, withEnvSetup)
+                incoming, HL.Let([receiver], sloppyReceiver incoming, withEnvSetup)
             else receiver, withEnvSetup
         let entry = genStated label Js.IR.Types.ValueKind.Value
         let pars = HL.Params.withThis receiverParam paramIdents

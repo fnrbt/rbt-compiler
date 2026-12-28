@@ -524,17 +524,18 @@ let private borrowB = Reg.R15
 
 /// Shared memory.grow: a seq-cst compare-exchange loop on the shared length
 /// word. Returns the previous page count, or -1 (u32) when the requested size
-/// passes `maxPages`.
+/// passes the bound of the instance's shared memory.
 let private emitSharedMemoryGrow (args: InlineEmitArgs) =
     match args.Args with
-    | [instance; delta; Lit maxPages; Lit displacement]
-        when maxPages >= 0L && maxPages <= 65536L && displacement >= -128L && displacement <= 127L ->
+    | [instance; delta; Lit maxOffset; Lit displacement]
+        when maxOffset = int64 (int maxOffset) && displacement >= -128L && displacement <= 127L ->
         let lengthWord = Mem.at rS1 0
         Some (seqList [
             ins (Masm.push [ borrowA; borrowB ])
             loadAtomTo args.Ctx delta borrowA
             loadAtomTo args.Ctx instance rS1
             zx32 borrowA
+            ins (Masm.load W64 false borrowB (Mem.at rS1 (int maxOffset)))
             ins (Masm.load W64 false rS1 (Mem.at rS1 (int displacement)))
             ins (Masm.atomicLoad W64 rRes lengthWord)
             local (fun a ->
@@ -545,11 +546,12 @@ let private emitSharedMemoryGrow (args: InlineEmitArgs) =
                 a.Bind retry
                 a.Emit(Masm.alu Shr W64 rS2 rRes (Imm 16L))
                 a.Emit(Masm.alu Add W64 rS2 rS2 (Rg borrowA))
-                a.Branch(CCmp(GtU, W64, rS2, Imm maxPages), fail)
+                a.Branch(CCmp(GtU, W64, rS2, Rg borrowB), fail)
                 a.Emit(Masm.alu Shl W64 rS2 rS2 (Imm 16L))
-                a.Emit(Masm.compareExchange W64 borrowB lengthWord rRes rS2)
-                a.Branch(CCmp(Eq, W64, borrowB, Rg rRes), success)
-                a.Emit(Masm.mov W64 rRes borrowB)
+                // The desired length is dead after CAS; reuse it for the observed value.
+                a.Emit(Masm.compareExchange W64 rS2 lengthWord rRes rS2)
+                a.Branch(CCmp(Eq, W64, rS2, Rg rRes), success)
+                a.Emit(Masm.mov W64 rRes rS2)
                 a.Jump retry
                 a.Bind success
                 a.Emit(Masm.alu Shr W64 rRes rRes (Imm 16L))

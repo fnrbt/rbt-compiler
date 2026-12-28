@@ -315,32 +315,18 @@ let compileCfg (cfg: CfgIR.CoreModule) : CpsProgram =
         { Functions = functions
           Main = main }
 
-    if optimizeEnabled() then
-        let optimized, stats = CpsOptimize.optimizeProgramWithStats program
-        if optimizeTraceEnabled() then
-            eprintfn
-                "[cps-opt] iter=%d admin=%d fwd=%d retarget=%d inline=%d beta=%d multiInline=%d multiBeta=%d pruneParams=%d pruneArgs=%d deadCont=%d let=%d prim=%d branch=%d nodes=%d->%d conts=%d->%d"
-                stats.FixedPointIterations
-                stats.AdminContinuationsRemoved
-                stats.ContinuationsForwarded
-                stats.ContinuationAppsRetargeted
-                stats.ContinuationsInlined
-                stats.ContinuationBetaSubstitutions
-                stats.ContinuationsMultiInlined
-                stats.ContinuationMultiBetaSubstitutions
-                stats.ContinuationParamsRemoved
-                stats.ContinuationArgsRemoved
-                stats.ContinuationsRemoved
-                stats.LetBindingsRemoved
-                stats.PrimitiveBindingsRemoved
-                stats.BranchesFolded
-                stats.Before.Nodes
-                stats.After.Nodes
-                stats.Before.Continuations
-                stats.After.Continuations
-        optimized
+    if not (optimizeEnabled()) then program
+    elif not (optimizeTraceEnabled()) then CpsOptimize.optimizeProgram program
     else
-        program
+        let optimized, stats = CpsOptimize.optimizeProgramWithStats program
+        eprintfn "%s" (
+                $"[cps-opt] iter={stats.FixedPointIterations} admin={stats.AdminContinuationsRemoved} fwd={stats.ContinuationsForwarded} "
+                + $"retarget={stats.ContinuationAppsRetargeted} inline={stats.ContinuationsInlined} beta={stats.ContinuationBetaSubstitutions} "
+                + $"multiInline={stats.ContinuationsMultiInlined} multiBeta={stats.ContinuationMultiBetaSubstitutions} "
+                + $"pruneParams={stats.ContinuationParamsRemoved} pruneArgs={stats.ContinuationArgsRemoved} deadCont={stats.ContinuationsRemoved} "
+                + $"let={stats.LetBindingsRemoved} prim={stats.PrimitiveBindingsRemoved} branch={stats.BranchesFolded} "
+                + $"nodes={stats.Before.Nodes}->{stats.After.Nodes} conts={stats.Before.Continuations}->{stats.After.Continuations}")
+        optimized
 
 /// Compile a HighLang module through the new pipeline to CpsProgram
 let compile (m: HL.Module) : CpsProgram =
