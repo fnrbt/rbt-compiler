@@ -144,50 +144,6 @@ let private isSmiImmediateTag (c: int64) =
 let private isNonHeapConst (c: int64) =
     c = 0L || (c &&& 7L) <> 0L
 
-type private FreshAggregateUsePlan = {
-    SlotUses: Map<int64, int>
-    Projections: int64
-    Lengths: int64
-}
-
-let private emptyFreshAggregateUsePlan = {
-    SlotUses = Map.empty
-    Projections = 0L
-    Lengths = 0L
-}
-
-let private addFreshAggregateSlotUse slot plan =
-    let count =
-        plan.SlotUses
-        |> Map.tryFind slot
-        |> Option.defaultValue 0
-    { plan with
-        SlotUses = Map.add slot (count + 1) plan.SlotUses
-        Projections = plan.Projections + 1L }
-
-let private addFreshAggregateLengthUse plan =
-    { plan with Lengths = plan.Lengths + 1L }
-
-let private addPlans a b =
-    let slotUses =
-        (a.SlotUses, b.SlotUses)
-        ||> Map.fold (fun acc slot count ->
-            let cur = Map.tryFind slot acc |> Option.defaultValue 0
-            Map.add slot (cur + count) acc)
-    { SlotUses = slotUses
-      Projections = a.Projections + b.Projections
-      Lengths = a.Lengths + b.Lengths }
-
-let private mergeBranchPlans a b =
-    let slotUses =
-        (a.SlotUses, b.SlotUses)
-        ||> Map.fold (fun acc slot count ->
-            let cur = Map.tryFind slot acc |> Option.defaultValue 0
-            Map.add slot (max cur count) acc)
-    { SlotUses = slotUses
-      Projections = a.Projections + b.Projections
-      Lengths = a.Lengths + b.Lengths }
-
 let private smiConst (n: int) =
     int64 ((n <<< 3) ||| 1)
 
@@ -462,32 +418,6 @@ type private IdentGen(used: System.Collections.Generic.Dictionary<Ident, Occurre
     member _.FreshLike(proto: Ident, prefix: string) =
         nextWith (fun n -> Ident.renamed proto n Ident.Gen) prefix
 
-/// Every slot the plan forwards must name an element we can substitute for it.
-/// A constant element can be substituted at any number of use sites; a variable
-/// element is substituted by name, so re-reading the same variable slot along one
-/// execution path would duplicate that name. Both are fine now that names are not
-/// linear, but keeping variable slots single-use per path preserves existing test
-/// stability while allowing mutually-exclusive branches to each read a slot once.
-let private aggregatePlanIsSubstitutable elems plan =
-    plan.SlotUses
-    |> Map.forall (fun slot count ->
-        match List.tryItem (int slot) elems with
-        | Some (LConst _) -> true
-        | Some (LVar _) -> count <= 1
-        | None -> false)
-
-/// Removing the constructor is a win as soon as it forwards a read: the
-/// elements stay bound where they already were, and any element left unread
-/// just becomes a dead binding for LowIR DCE to collect.
-let private aggregatePlanIsProfitable plan =
-    plan.Projections + plan.Lengths > 0L
-
-type private AnalyzeWork =
-    | AnalyzeExpr of aliases: Set<Ident> * expr: LExpr
-    | FinishSequential of before: FreshAggregateUsePlan
-    | FinishBranch
-    | FinishSeqPair
-    | FinishTry of count: int
 
 type private ActiveAgg = {
     Elems: LValue[]
@@ -579,7 +509,10 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
     else
         // Iterative cross-branch analysis of one constructor's uses across straight-line
         // bindings, LIfRawBool/LIfTaggedBool branches, local OneShot LLetConts, and LTry.
-        let tryAnalyzeFreshAggregate (index: System.Collections.Generic.Dictionary<Ident, Occurrences>) start (aggregate: Ident) (elems: LValue list) (expr: LExpr) : (FreshAggregateUsePlan * Set<Ident>) option =
+        // Each projection reuses an already evaluated value, not its defining
+        // expression. Repeated reads are safe: the scan rejects stores and
+        // escapes, and the rewrite snapshots any shadowed element binder.
+        let tryEliminableFreshAggregate (index: System.Collections.Generic.Dictionary<Ident, Occurrences>) start (aggregate: Ident) (elems: LValue list) (expr: LExpr) =
             let elemVars =
                 elems
                 |> List.choose (function LVar id -> Some id | LConst _ -> None)
@@ -594,19 +527,17 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                 if Set.contains v elemVars then
                     shadowedElemVars <- Set.add v shadowedElemVars
 
-            let work = System.Collections.Generic.Stack<AnalyzeWork>()
-            let results = System.Collections.Generic.Stack<FreshAggregateUsePlan>()
+            let work = System.Collections.Generic.Stack<struct (Set<Ident> * LExpr)>()
+            let mutable hasRead = false
 
             let mutable failed = false
             let runExpr initialAliases startExpr =
                 let mutable aliases: Set<Ident> = initialAliases
                 let isAlias id = aliases.Contains id
-                let mutable localPlan = emptyFreshAggregateUsePlan
                 let mutable cur = startExpr
                 let mutable walking = true
                 while walking && not failed do
                     if position >= last || Set.isEmpty aliases then
-                        results.Push localPlan
                         walking <- false
                     else
                         position <- position + 1
@@ -619,20 +550,20 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                         | LLetPrim(var, prim, args, body) ->
                             noteBinder var
                             match tryFreshAggregateProjectionSlot isAlias elems prim args with
-                            | Some(_, slot) ->
-                                localPlan <- addFreshAggregateSlotUse slot localPlan
+                            | Some _ ->
+                                hasRead <- true
                                 aliases <- Set.remove var aliases
                                 cur <- body
                             | None ->
                                 match tryFreshAggregateLengthRead isAlias prim args with
                                 | Some _ ->
-                                    localPlan <- addFreshAggregateLengthUse localPlan
+                                    hasRead <- true
                                     aliases <- Set.remove var aliases
                                     cur <- body
                                 | None ->
                                     match tryConstTagCompare isAlias prim args with
                                     | Some _ ->
-                                        localPlan <- { localPlan with Projections = localPlan.Projections + 1L }
+                                        hasRead <- true
                                         aliases <- Set.remove var aliases
                                         cur <- body
                                     | None ->
@@ -646,11 +577,8 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                             if valueUsesAny isAlias cond then
                                 failed <- true
                             else
-                                work.Push(FinishSequential localPlan)
-                                work.Push(FinishBranch)
-                                work.Push(AnalyzeExpr(aliases, els))
-                                work.Push(AnalyzeExpr(aliases, thn))
-                                walking <- false
+                                work.Push(struct (aliases, els))
+                                cur <- thn
                         | LLetCont(name, pars, kind, contBody, body) ->
                             noteBinder name
                             let aliasesForBody = Set.remove name aliases
@@ -665,29 +593,20 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                     cur <- body
                             | OneShot ->
                                 for p in pars do noteBinder p
-                                work.Push(FinishSequential localPlan)
-                                work.Push(FinishSeqPair)
-                                work.Push(AnalyzeExpr(aliasesForBody, body))
-                                work.Push(AnalyzeExpr(aliasesForCont, contBody))
-                                walking <- false
+                                work.Push(struct (aliasesForBody, body))
+                                aliases <- aliasesForCont
+                                cur <- contBody
                         | LTry(tryBody, catches, catchAll) ->
                             for (_, pars, _) in catches do
                                 for p in pars do noteBinder p
-                            let handlerCount = catches.Length + (if catchAll.IsSome then 1 else 0)
-                            work.Push(FinishSequential localPlan)
-                            work.Push(FinishTry(1 + handlerCount))
-                            Option.iter (fun h -> work.Push(AnalyzeExpr(aliases, h))) catchAll
+                            Option.iter (fun h -> work.Push(struct (aliases, h))) catchAll
                             for (_, pars, h) in List.rev catches do
                                 let hAliases = pars |> List.fold (fun acc p -> Set.remove p acc) aliases
-                                work.Push(AnalyzeExpr(hAliases, h))
-                            work.Push(AnalyzeExpr(aliases, tryBody))
-                            walking <- false
+                                work.Push(struct (hAliases, h))
+                            cur <- tryBody
                         | LAppCont _ | LThrow _ | LHalt _ ->
-                            if exprMentionsAliases aliases cur then
-                                failed <- true
-                            else
-                                results.Push localPlan
-                                walking <- false
+                            if exprMentionsAliases aliases cur then failed <- true
+                            walking <- false
                         | node ->
                             match tryChainInspect node with
                             | Some(boundOpt, uses, body) ->
@@ -702,38 +621,11 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                             | None ->
                                 failed <- true
 
-            // Seed with initial aliases and execute the iterative analysis stack.
-            work.Push(AnalyzeExpr(Set.singleton aggregate, expr))
+            runExpr (Set.singleton aggregate) expr
             while not failed && work.Count > 0 do
-                match work.Pop() with
-                | AnalyzeExpr(a, e) -> runExpr a e
-                | FinishSequential before ->
-                    let sub = results.Pop()
-                    results.Push(addPlans before sub)
-                | FinishBranch ->
-                    let elsPlan = results.Pop()
-                    let thnPlan = results.Pop()
-                    results.Push(mergeBranchPlans thnPlan elsPlan)
-                | FinishSeqPair ->
-                    let secondPlan = results.Pop()
-                    let firstPlan = results.Pop()
-                    results.Push(addPlans firstPlan secondPlan)
-                | FinishTry count ->
-                    let mutable acc = emptyFreshAggregateUsePlan
-                    for _ = 1 to count do
-                        acc <- addPlans acc (results.Pop())
-                    results.Push acc
-            if failed then None
-            else Some(results.Pop(), shadowedElemVars)
-
-        let tryEliminableFreshAggregate index position aggregate elems body =
-            match tryAnalyzeFreshAggregate index position aggregate elems body with
-            | Some(plan, shadowed) ->
-                if aggregatePlanIsSubstitutable elems plan && aggregatePlanIsProfitable plan then
-                    Some shadowed
-                else
-                    None
-            | None -> None
+                let struct (aliases, body) = work.Pop()
+                runExpr aliases body
+            if failed || not hasRead then None else Some shadowedElemVars
 
         // Cross-branch SROA pass over one function body (iterative, stack-safe).
         let optCrossBranchExpr (idGen: IdentGen) index (expr: LExpr) =

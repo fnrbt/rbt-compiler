@@ -322,9 +322,7 @@ let private testFreshFSharpAggregateReadThroughAliasAndOriginal () =
         (countPrim (LBuiltin "fsharp_array_new:gc=0") optimized.Main = 0
          && countPrim getPrim optimized.Main = 0)
 
-/// Reading the same variable-backed slot twice is not substitutable, so the
-/// aggregate must be left alone rather than partially rewritten.
-let private testFreshFSharpAggregateRepeatedVarSlotIsNotForwarded () =
+let private testFreshFSharpAggregateRepeatedVarSlotForwards () =
     let elem = Js.IR.Ident.make "elem" 14
     let arr = Js.IR.Ident.make "arr" 14
     let first = Js.IR.Ident.make "first" 14
@@ -359,8 +357,10 @@ let private testFreshFSharpAggregateRepeatedVarSlotIsNotForwarded () =
         withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram program)
 
     expect
-        "linear CPS leaves a fresh F# aggregate alone when one variable slot is read twice"
-        (countPrim ctorPrim optimized.Main = 1)
+        "linear CPS forwards repeated reads of the same variable-backed slot"
+        (countPrim ctorPrim optimized.Main = 0
+         && countPrim (LBuiltin "fsharp_array_get_index") optimized.Main = 0
+         && countPrim (LBuiltin "fsharp_array_len_smi") optimized.Main = 1)
 
 let private runtimeCpsBuiltin name =
     cpsBuiltin RuntimeSemantics name
@@ -1248,7 +1248,7 @@ let runAll () =
       testFreshFSharpPrivateUnionTagForwards
       testFreshFSharpAggregateReadTwiceForwardsBothSlots
       testFreshFSharpAggregateReadThroughAliasAndOriginal
-      testFreshFSharpAggregateRepeatedVarSlotIsNotForwarded
+      testFreshFSharpAggregateRepeatedVarSlotForwards
       testCrossBranchOptionSomeEliminated
       testCrossBranchRecordAcrossBranchesAndLocalLetCont
       testCrossBranchShadowedSourceElemSnapshots
