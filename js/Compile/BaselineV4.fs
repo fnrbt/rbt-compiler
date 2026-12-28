@@ -58,7 +58,7 @@ type JitCompiler = RjsJitCompiler
 //   targets; nothing ever pushes a single 8-byte word.
 //
 // THREADED WORDS
-//   A word is a shared code blob called from function bodies (`CallAbs`).
+//   A word is a shared code blob called from function bodies (`CallWord`).
 //   A word that calls anything (builtin, collector, native) is FRAMED: it runs
 //   `enterFrame` before calling out (on AArch64 that saves the link register)
 //   and `leaveFrame` before returning; inside it the JS frame pointer is [FP]
@@ -242,6 +242,9 @@ type private B4Asm(mode: B4FrameMode) =
     // ---- calls ----
     /// Call an absolute address (runtime word, builtin, native function), resolved at write time.
     member _.CallAbs(target: int64) = a.CallAbs target
+    /// Threaded words normally share the caller's code region. Use a direct
+    /// call; the code writer supplies a veneer for an out-of-range target.
+    member x.CallWord(target: int64) = a.AddExternal(x.Place(m.CallRel()), target)
     member _.JumpAbs(target: int64) = a.JumpAbs target
     /// d := absolute address, recorded as an external site (relocatable).
     member _.MovAddr(d: Reg, target: int64) = a.MovAddr(d, target)
@@ -1498,7 +1501,7 @@ let private emitThreadedCallUnchecked (emitter: ThreadedEmitter) (target: int64)
         // were never pushed on this control path - the next word's result
         // store would land in the frame's fixed slots.
         b.TrapUnless(CCmpMem(GeU, W64, evalSp, Mem.at Reg.FP valueStackBaseDisp))
-    emitter.Buffer.CallAbs target
+    emitter.Buffer.CallWord target
     emitter.WordCount <- emitter.WordCount + 1
 
 let private emitThreadedCallNoLiveCache (emitter: ThreadedEmitter) (target: int64) =
@@ -8663,7 +8666,7 @@ let private emitInitializeRestParameterInline emitter fixedArgCount restName =
     let pad = emitter.Buffer.CallPadFor 1
     emitter.Buffer.Push [Reg.R8]
     emitter.Buffer.AdjustSp(-pad)
-    emitter.Buffer.CallAbs(getCollectForInlineAllocationWord emitter)
+    emitter.Buffer.CallWord(getCollectForInlineAllocationWord emitter)
     emitter.Buffer.AdjustSp(pad)
     emitter.Buffer.Pop [Reg.R8]
     emitter.Buffer.Mov(Reg.R9, Reg.R8)
@@ -8976,7 +8979,7 @@ let private emitTestRaxFalsyPatches (emitter: ThreadedEmitter) =
     buf.And(Reg.R1, 7)
     let jneTruthy = buf.Branch(C.notZero Reg.R1)
     // Heap pointer: out-of-line check preserves RAX/RDX/R13 and returns ECX=1 iff falsy.
-    buf.CallAbs(getHeapIsFalsyWord emitter.Jit)
+    buf.CallWord(getHeapIsFalsyWord emitter.Jit)
     let jnzHeapFalsy = buf.Branch(C.notZero Reg.R1)
     buf.PatchHere(jneTruthy)
     [ jbeFalsy; jnzHeapFalsy ]
