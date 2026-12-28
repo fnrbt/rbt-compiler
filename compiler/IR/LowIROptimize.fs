@@ -615,41 +615,47 @@ type private SimpleDef =
     | SimpleAlias of Atom
     | SimplePrim of Primop * Atom list
 
-let private copySimpleDefs (defs: System.Collections.Generic.Dictionary<VReg, SimpleDef>) =
-    System.Collections.Generic.Dictionary<VReg, SimpleDef>(defs)
-
 let private inferMultiLabelParamRanges blocks =
     let labelParams: Map<string, VReg list> =
         blocks
         |> List.map (fun (name, pars, _) -> name, pars)
         |> Map.ofList
-    let targetLabels =
-        labelParams |> Map.toSeq |> Seq.map fst |> Set.ofSeq
-
     let protectedLabels = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
-    let incoming =
-        System.Collections.Generic.Dictionary<string, ResizeArray<System.Collections.Generic.Dictionary<VReg, SimpleDef> * Set<VReg>>>(System.StringComparer.Ordinal)
-
-    let addIncoming label defs guards assigned =
-        if Set.contains label targetLabels then
-            // Snapshot only at a jump. Straight-line bindings update their
-            // private block environment in place, rather than copying the
-            // entire live table once per binding.
-            let snapshot = copySimpleDefs defs
-            match assigned with
-            | Some (pars, args) ->
-                (pars, args) ||> List.iter2 (fun p atom -> snapshot.[p] <- SimpleAlias atom)
-            | None -> ()
-            match incoming.TryGetValue label with
-            | true, entries -> entries.Add(snapshot, guards)
-            | false, _ ->
-                let entries = ResizeArray()
-                entries.Add(snapshot, guards)
-                incoming.[label] <- entries
+    // Intersect proofs at the edge, while the block's definitions are still in
+    // scope. Keeping a snapshot per jump is quadratic on a chain of guards.
+    let proven = System.Collections.Generic.Dictionary<string, VReg list>(System.StringComparer.Ordinal)
+    let addIncoming label (defs: ScopedDictionary<VReg, SimpleDef>) guards args =
+        match Map.tryFind label labelParams with
+        | None | Some [] -> ()
+        | Some pars ->
+            let candidates =
+                match proven.TryGetValue label with
+                | true, remaining -> remaining
+                | _ -> pars
+            if not candidates.IsEmpty then
+                let mark = defs.Checkpoint()
+                match args with
+                | Some values when List.length values = pars.Length ->
+                    List.iter2 (fun p atom -> defs.Set(p, SimpleAlias atom)) pars values
+                | _ -> ()
+                let nonNegative param =
+                    let rec check seen = function
+                        | Lit n -> n >= 0L && n <= int64 System.Int32.MaxValue
+                        | Vreg v when Set.contains v seen -> false
+                        | Vreg v ->
+                            match defs.Data.TryGetValue v with
+                            | true, SimpleAlias atom -> check (Set.add v seen) atom
+                            | true, SimplePrim(LowOp(IAdd W32), [Vreg p; Lit 1L])
+                            | true, SimplePrim(LowOp(IAdd W32), [Lit 1L; Vreg p]) ->
+                                p = param && Set.contains param guards
+                            | _ -> false
+                    match defs.Data.TryGetValue param with
+                    | true, SimpleAlias atom -> check Set.empty atom
+                    | _ -> false
+                proven.[label] <- List.filter nonNegative candidates
+                defs.Rollback mark
 
     for _, _, body in blocks do
-        // Save only writes made in the then arm; the else arm inherits the
-        // original definitions. A jump still takes its own persistent snapshot.
         let defs = ScopedDictionary<VReg, SimpleDef>(fun _ _ _ -> ())
         let branches = System.Collections.Generic.Stack<struct (Expr * Set<VReg> * int)>()
         let mutable current = body
@@ -687,58 +693,18 @@ let private inferMultiLabelParamRanges blocks =
                 protectedLabels.Add handlerLabel |> ignore
                 resume()
             | Goto label ->
-                addIncoming label defs.Data guards None
+                addIncoming label defs guards None
                 resume()
             | GotoArgs(label, args) ->
-                match Map.tryFind label labelParams with
-                | Some pars when pars.Length = args.Length ->
-                    addIncoming label defs.Data guards (Some(pars, args))
-                | _ -> addIncoming label defs.Data guards None
+                addIncoming label defs guards (Some args)
                 resume()
             | _ -> resume()
 
-    let rec isNonNegativeAssignment param (defs: System.Collections.Generic.Dictionary<VReg, SimpleDef>) guards atom =
-        let rec go seen current =
-            match current with
-            | Lit n ->
-                n >= 0L && n <= int64 System.Int32.MaxValue
-            | Vreg v when Set.contains v seen ->
-                false
-            | Vreg v ->
-                match defs.TryGetValue v with
-                | true, SimpleAlias atom' ->
-                    go (Set.add v seen) atom'
-                | true, SimplePrim(LowOp(IAdd W32), [Vreg p; Lit 1L])
-                | true, SimplePrim(LowOp(IAdd W32), [Lit 1L; Vreg p]) ->
-                    p = param && Set.contains param guards
-                | _ ->
-                    false
-        go Set.empty atom
-
-    labelParams
-    |> Map.toList
-    |> List.choose (fun (label, pars) ->
-        if List.isEmpty pars || protectedLabels.Contains label then
-            None
-        else
-            match incoming.TryGetValue label with
-            | false, _ -> None
-            | true, entries when entries.Count = 0 -> None
-            | true, entries ->
-                let ranges =
-                    pars
-                    |> List.choose (fun p ->
-                        let ok =
-                            entries
-                            |> Seq.forall (fun (defs, guards) ->
-                                match defs.TryGetValue p with
-                                | true, SimpleAlias atom -> isNonNegativeAssignment p defs guards atom
-                                | _ -> false)
-                        if ok then Some(p, nonNegativeInt32Range) else None)
-                match ranges with
-                | [] -> None
-                | _ -> Some(label, Map.ofList ranges))
-    |> Map.ofList
+    proven
+    |> Seq.choose (fun entry ->
+        if entry.Value.IsEmpty || protectedLabels.Contains entry.Key then None
+        else Some(entry.Key, entry.Value |> List.map (fun p -> p, nonNegativeInt32Range) |> Map.ofList))
+    |> Map.ofSeq
 
 let private primitiveCseEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_CSE") <> "0"
@@ -1031,14 +997,17 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                 when foldSignClean
                      && shifted' = shifted
                      && signClean32IdentitySafe ranges (subst source)
-                     && not (smiFoldExprUsesVReg shifted rest) ->
+                     && subst source <> Vreg shifted ->
                 let source' = subst source
                 bind shifted
                 bind cleaned
                 stats <- { stats with SignCleansFolded = stats.SignCleansFolded + 1L }
                 addAlias cleaned source'
                 bindRange rangeState cleaned (atomRange ranges source')
-                frames.Add(fun b -> LetAtom(cleaned, source', b))
+                // Only the right shift is redundant. Leave the left shift for
+                // backwards liveness instead of scanning the suffix at every pair.
+                frames.Add(fun b ->
+                    LetPrim(shifted, LowOp(IShl W64), [source'; Lit 32L], LetAtom(cleaned, source', b)))
                 current <- rest
 
             | LetPrim(v, prim, args, body) ->

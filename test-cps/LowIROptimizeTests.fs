@@ -1294,9 +1294,9 @@ let private testSignCleanFoldKeepsLiveShift () =
     let optimized, stats = optimize body
     expect
         "LowIR keeps sign-clean shift when the shifted temp remains live"
-        (stats.SignCleansFolded = 0L
+        (stats.SignCleansFolded = 1L
          && countPrim (LowOp(IShl W64)) optimized = 1
-         && countPrim (LowOp(IShr W64)) optimized = 1)
+         && countPrim (LowOp(IShr W64)) optimized = 0)
 
 let private testSignCleanFoldOptOut () =
     let optimized, stats =
