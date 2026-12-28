@@ -42,7 +42,7 @@ type JitCompiler = RjsJitCompiler
 //   locals: [SP_body, SP_body + frameBytes). The eval stack occupies it from
 //   the bottom upward, addressed through `vsp` (R13): push = store [vsp]; vsp
 //   += 8, pop = vsp -= 8; load [vsp]. Its maximum depth is known per function
-//   (stmtListValueStackSlots, with headroom), so it never moves SP. The base
+//   (measureFrameNeeds, with headroom), so it never moves SP. The base
 //   (SP_body) is recorded in the frame at EvalBaseDisp; the GC scans
 //   [EvalBase, vsp + consumed) through the root descriptor (below), exactly as
 //   before, on both targets.
@@ -65,8 +65,8 @@ type JitCompiler = RjsJitCompiler
 //   (`B4Asm.JsFp`). Leaf words are frameless and never touch SP.
 //
 //   Function bodies and the program body share one frame layout: enterFrame,
-//   Masm.push [R12; R13; R14; R15] ([FP-8] .. [FP-32]), the frame-size
-//   reservation (a patched immediate), the B4Frame slots below.
+//   Masm.push [R12; R13; R14; R15] ([FP-8] .. [FP-32]), then a jump to
+//   the frame setup stub that reserves space and initializes B4Frame.
 //   Epilogue: SP := FP - 32, pop, leaveFrame, ret.
 //
 // NATIVE BOUNDARY
@@ -250,10 +250,6 @@ type private B4Asm(mode: B4FrameMode) =
     member _.MovAddr(d: Reg, target: int64) = a.MovAddr(d, target)
     member _.CallReg(r: Reg) = a.Emit(m.CallReg r)
     member _.JumpReg(r: Reg) = a.Emit(m.JumpReg r)
-    /// Fixed-size 64-bit immediate whose value is filled later (`PatchImm`).
-    member x.MovImmLater(d: Reg) : Site = x.Place(m.MovImm64Fixed(d, 0UL))
-    member _.PatchImm(site: Site, value: int64) =
-        m.PatchSite(a.Buffer.RawBuffer, 0, site, int64 site.Pos, value)
 
     // ---- machine stack (granule-aware, batched) ----
     member _.Push(regs: Reg list) =
@@ -546,13 +542,7 @@ type private ThreadedEmitter = {
     DeferFunctionBodies: bool
     LazyStubBatch: ResizeArray<string * int> option
     mutable StackBytes: int
-    StackSizePatches: ResizeArray<Site>
-    LocalRootTablePatches: ResizeArray<Site>
-    LocalRootCountPatches: ResizeArray<Site>
-    /// Number of rooted slots the prologue gives a defined value: the frame's own
-    /// (negative) displacements. Caller-pushed slots in the table - `this` - arrive
-    /// initialised and must not be overwritten.
-    LocalRootInitCountPatches: ResizeArray<Site>
+    FrameSetupJumps: ResizeArray<struct (Site * int)>
     LocalRootDisps: HashSet<int32>
     /// Rest elements read by constant index without materialising the rest array:
     /// index -> the rooted frame slot the prologue copies the argument into.
@@ -2255,8 +2245,9 @@ let private analyzeProgram tiering (program: Program) =
 
 /// Each operand runs above a known number of values already on the eval
 /// stack. Propagate that offset downwards and take a single global maximum.
-let private stmtListValueStackSlots (stmts: Stmt list) =
+let private measureFrameNeeds (stmts: Stmt list) =
     let mutable high = 1
+    let mutable readsThis = false
     let mutable pending : Stack<struct (int * Walk.Node)> = null
     let rec visitNode depth (n: int) (node: Walk.Node) =
         high <- max high (n + 1)
@@ -2273,7 +2264,8 @@ let private stmtListValueStackSlots (stmts: Stmt list) =
             match node with
             | Walk.Expression e ->
                 match e with
-                | EVar _ | EThis | ELiteral _ | EFunction _ | EGlobalThis | EIntrinsic _ -> ()
+                | EThis -> readsThis <- true
+                | EVar _ | ELiteral _ | EFunction _ | EGlobalThis | EIntrinsic _ -> ()
                 | ESequence vs -> for v in vs do visitNode d1 n (Walk.Expression v)
                 | EBuiltinCall(_, vs) | EArray vs -> visitArgs n vs
                 | EObject props ->
@@ -2352,7 +2344,8 @@ let private stmtListValueStackSlots (stmts: Stmt list) =
             match node with
             | Walk.Expression e ->
                 match e with
-                | EVar _ | EThis | ELiteral _ | EFunction _ | EGlobalThis | EIntrinsic _ -> ()
+                | EThis -> readsThis <- true
+                | EVar _ | ELiteral _ | EFunction _ | EGlobalThis | EIntrinsic _ -> ()
                 | ESequence vs -> List.iter (expr n) vs
                 | EBuiltinCall(_, vs) | EArray vs -> args n vs
                 | EObject props ->
@@ -2395,7 +2388,7 @@ let private stmtListValueStackSlots (stmts: Stmt list) =
                 Option.iter stmt i; Option.iter (expr 2) c; Option.iter (expr 0) step; List.iter stmt body
             | Walk.Statement(SFunctionDecl _) -> ()
             | _ -> Walk.children (fun child -> pending.Push(struct (0,child))) node
-    high
+    struct (high, readsThis)
 
 let private taggedLiteralBits = function
     | LUndefined -> Some(int64 Js.Value.Tagged.jsUndefined)
@@ -2772,7 +2765,7 @@ let private emitWordAllocationLimitCheck (buf: B4Asm) (size: int) (preserve: Reg
 /// The collection behind an INLINE bump allocation in a function body (env object,
 /// per-iteration env copy, rest array): `call` this word when the allocation does
 /// not fit, then allocate at R12. The function's prologue has run as far as
-/// emitInitializeRootMetadata, so env, the rooted locals and `this` are roots; but
+/// frame setup, so env, the rooted locals and `this` are roots; but
 /// at function entry the parameters are still only in the caller-pushed argument
 /// area, which no root table covers. An argument-area root frame (kind -2:
 /// `[prev][-2][frame pointer][argument count]`, the collector updates `this` and
@@ -8100,41 +8093,10 @@ let private emitLoadCurrentThisInline emitter =
         emitter.Buffer.Load32(Reg.R0, heapBase, globalThisDisp)
         emitBuiltinCall1Rax emitter (getBuiltinAddr "normalize_heap_value")
 
-/// Frame bytes are known only after the body is emitted: load them from a
-/// patched immediate (a multiple of 16, so SP stays granule-aligned).
-let private emitReserveStackFrame (emitter: ThreadedEmitter) =
-    emitter.StackSizePatches.Add(emitter.Buffer.MovImmLater(Reg.R11))
-    emitter.Buffer.Alu(Sub, W64, Reg.SP, Reg.SP, Rg Reg.R11)
-
-let private emitInitializeRootMetadata emitter =
-    emitter.Buffer.Mov(Reg.R11, Reg.SP)
-    emitter.Buffer.Store(Reg.FP, valueStackBaseDisp, Reg.R11)
-    emitRspCheckSave emitter.Buffer
-
-    emitter.LocalRootTablePatches.Add(emitter.Buffer.MovImmLater(Reg.R0))
-    emitter.Buffer.Store(Reg.FP, localRootTableDisp, Reg.R0)
-
-    emitter.LocalRootCountPatches.Add(emitter.Buffer.MovImmLater(Reg.R0))
-    emitter.Buffer.Store(Reg.FP, localRootCountDisp, Reg.R0)
-
-    // Every rooted frame slot is visible to the collector at a call-out
-    // (and saved in a suspended activation) whether or not the path that
-    // reached the call-out wrote it: compiler temps such as the finally completion
-    // record are written on some paths only. Give them all a defined value before
-    // the first call-out, so the collector never scans a stale stack word.
-    // RAX = number of rooted slots in the frame itself, patched together with the
-    // table. The table is sorted, so those come first; the caller-pushed slots after
-    // them (positive displacements: `this`) hold live values already.
-    emitter.LocalRootInitCountPatches.Add(emitter.Buffer.MovImmLater(Reg.R0))
-    emitter.Buffer.Load(Reg.R11, Reg.FP, localRootTableDisp)
-    emitter.Buffer.MovImm(Reg.R2, int64 ((uint64 Js.Value.Tagged.jsUndefined)))
-    let initLoopPos = emitter.Buffer.Position
-    let initDonePatch = emitter.Buffer.Branch(C.isZero Reg.R0)
-    emitter.Buffer.Sub(Reg.R0, 1)
-    emitter.Buffer.LoadX(W32, true, Reg.R1, Reg.R11, Reg.R0, 4, 0)
-    emitter.Buffer.StoreX(W64, Reg.FP, Reg.R1, 1, 0, Reg.R2)
-    emitter.Buffer.JumpTo(initLoopPos)
-    emitter.Buffer.PatchHere(initDonePatch)
+/// Emit setup after the body, when the exact frame size and roots are known.
+let private emitFrameSetupJump (emitter: ThreadedEmitter) =
+    let site = emitter.Buffer.Jump()
+    emitter.FrameSetupJumps.Add(struct (site, emitter.Buffer.Position))
 
 /// Drop the frame area: SP back to the saved R12..R15 just below FP.
 let private emitReleaseStackFrame (emitter: ThreadedEmitter) =
@@ -8150,12 +8112,14 @@ let private emitFrameReturn (emitter: ThreadedEmitter) =
     emitter.Buffer.Depth <-
         emitter.Buffer.Depth + Abi.pushSize savedFrameRegs.Length + 16 - (Abi.current ()).CallPushBytes
 
-let private patchStackFrameSize emitter =
+let private emitFrameSetupStubs emitter =
     // The static value-stack estimator models JS-visible stack effects. Reserve
     // extra proportional headroom for transient receiver/key/argument shuffles in
     // threaded helper words so large generated functions do not overlap locals.
     let valueStackBytes = max 1 emitter.ValueStackSlots * 32
-    let frameBytes = max 8192 (align8 (emitter.NextLocalDisp + valueStackBytes + 256))
+    // Calls, handler records and argument areas grow below SP, not in this
+    // reservation. Keep the helper headroom even for a one-slot expression.
+    let frameBytes = emitter.NextLocalDisp + valueStackBytes + 256
     let frameBytes = (frameBytes + 15) &&& ~~~15
     emitter.StackBytes <- frameBytes
     let localRootDisps =
@@ -8178,15 +8142,38 @@ let private patchStackFrameSize emitter =
         // The saved frame must stay a small array (b4_restore_frame reads that layout).
         if localRootCount + emitter.ValueStackSlots * 4 + 64 >= 0xFFFF then
             failwithf "B4 suspend: frame of %s is too large to save (%d rooted slots)" emitter.FunctionName localRootCount
-    for patch in emitter.StackSizePatches do
-        emitter.Buffer.PatchImm(patch, int64 frameBytes)
-    for patch in emitter.LocalRootTablePatches do
-        emitter.Buffer.PatchImm(patch, int64 localRootTable)
-    for patch in emitter.LocalRootCountPatches do
-        emitter.Buffer.PatchImm(patch, int64 localRootCount)
-    let ownRootCount = localRootDisps |> List.filter (fun disp -> disp < 0) |> List.length
-    for patch in emitter.LocalRootInitCountPatches do
-        emitter.Buffer.PatchImm(patch, int64 ownRootCount)
+    // Initialize every negative root before any call-out, including temps
+    // written on only some paths. Positive roots are live caller slots.
+    let mutable ownRootCount = 0
+    for disp in localRootDisps do
+        if disp < 0 then ownRootCount <- ownRootCount + 1
+    let buf = emitter.Buffer
+    for struct (site, continuation) in emitter.FrameSetupJumps do
+        buf.PatchHere(site)
+        // As for inline frame reservations, this multiple of 16 does not
+        // contribute to the tracked depth for call alignment.
+        buf.Emit(buf.Masm.AdjustSp(-frameBytes))
+        buf.Mov(evalSp, Reg.SP)
+        buf.Store(Reg.FP, valueStackBaseDisp, evalSp)
+        emitRspCheckSave buf
+        buf.MovImm(Reg.R0, int64 localRootTable)
+        buf.Store(Reg.FP, localRootTableDisp, Reg.R0)
+        buf.MovImm32(Reg.R1, uint32 localRootCount)
+        buf.Store(Reg.FP, localRootCountDisp, Reg.R1)
+        if ownRootCount > 0 then
+            buf.MovImm32(Reg.R2, uint32 Js.Value.Tagged.jsUndefined)
+            if ownRootCount <= 4 then
+                for disp in localRootDisps do
+                    if disp < 0 then buf.Store(Reg.FP, disp, Reg.R2)
+            else
+                // The table is sorted, with the frame's own slots first.
+                if ownRootCount <> localRootCount then buf.MovImm32(Reg.R1, uint32 ownRootCount)
+                let loopPos = buf.Position
+                buf.Sub(Reg.R1, 1)
+                buf.LoadX(W32, true, Reg.R9, Reg.R0, Reg.R1, 4, 0)
+                buf.StoreX(W64, Reg.FP, Reg.R9, 1, 0, Reg.R2)
+                buf.BranchTo(C.notZero Reg.R1, loopPos)
+        buf.JumpTo(continuation)
 
 let private emitReturnRaxWithEpilogue emitter =
     emitRestoreCurrentBaselineFtIdxInline emitter
@@ -8217,21 +8204,25 @@ let private emitLoadEnvToRDX emitter depth =
 /// (self binding, parameters, rest, then bindings as declared). Both tiers agree
 /// because the IR — not an alphabetical sort of names — defines the order.
 let private declarationOrderedLocalNames (layout: FunctionLayout) (selfBinding: string option) (parameters: string list) (restParameter: string option) (body: Stmt list) =
-    if layout.Locals.Count = 0 then []
+    if layout.Locals.Count = 0 then struct ([], false)
     else
         let seen = newNameHashSet()
         let ordered = ResizeArray<string>(layout.Locals.Count)
         let add name =
             if layout.Locals.Contains name && seen.Add name then ordered.Add name
         selfBinding |> Option.iter add
-        for name in parameters do add name
+        let mutable freshParameters = true
+        for name in parameters do
+            let before = ordered.Count
+            add name
+            if ordered.Count = before then freshParameters <- false
         restParameter |> Option.iter add
         if layout.HasBodyDecls then
             iterDeclarations false body add
         // Set-preserving safety net: any layout local the IR walk did not surface
         // still gets a slot rather than silently vanishing from the frame.
         for name in layout.Locals do add name
-        List.ofSeq ordered
+        struct (List.ofSeq ordered, freshParameters)
 
 // The register choices and context displacements are fixed at these sites.
 
@@ -8260,7 +8251,7 @@ let private emitInitLocalUndefinedDispInline (emitter: ThreadedEmitter) (disp: i
     emitter.Buffer.MovImm32(Reg.R11, (uint32 Js.Value.Tagged.jsUndefined))
     emitter.Buffer.Store(Reg.FP, disp, Reg.R11)
 
-// Allocate frame slots in declaration order. The patched root-init loop
+// Allocate frame slots in declaration order. The frame setup stub
 // already initializes every such slot to undefined before the first call.
 let private reserveStackLocals emitter =
     for name in emitter.SnapshotLocals do
@@ -9259,10 +9250,8 @@ let private emitStackLimitCheck (emitter: ThreadedEmitter) =
 let private emitFramePrologue (emitter: ThreadedEmitter) (funcIdx: int) =
     emitter.Buffer.EnterFrame()
     emitter.Buffer.Push savedFrameRegs
-    emitReserveStackFrame emitter
+    emitFrameSetupJump emitter
     emitEnterCurrentBaselineFtIdxInline emitter funcIdx
-    emitInitializeRootMetadata emitter
-    emitter.Buffer.Mov(evalSp, Reg.SP)
 
 /// Everything of a suspendable function that lives after its epilogue: the resume
 /// entry, one resume stub per site and the dispatch table. Returns the code offset
@@ -9821,7 +9810,7 @@ and private compileFunctionBodyIntoSlot
         Marshal.WriteInt32(metaCell, updatedMeta)
 #endif
     let profileEnabled = profile.IsSome
-    let valueStackSlots, _ = measureTicks profileEnabled (fun () -> stmtListValueStackSlots fn.Body)
+    let struct (valueStackSlots, readsThis), _ = measureTicks profileEnabled (fun () -> measureFrameNeeds fn.Body)
     // A generator is suspendable: one code blob, a normal entry and a resume entry
     // (its own FuncTable slot), a frame that can be saved into an activation.
     let suspend =
@@ -9847,6 +9836,8 @@ and private compileFunctionBodyIntoSlot
         else
             let names = computePlainArgumentsNames fn restFrameReadNames
             if not names.IsEmpty && childFunctionReferencesAny names fn.Body then Set.empty else names
+    let struct (snapshotLocals, freshParameters) =
+        declarationOrderedLocalNames layout fn.SelfBinding fn.Parameters fn.RestParameter fn.Body
     let emitter = {
         Jit = jit
         Buffer = B4Asm()
@@ -9856,7 +9847,7 @@ and private compileFunctionBodyIntoSlot
         FunctionIndex = Some funcIdx
         GlobalLexicals = Set.empty
         Parameters = fn.Parameters
-        SnapshotLocals = declarationOrderedLocalNames layout fn.SelfBinding fn.Parameters fn.RestParameter fn.Body
+        SnapshotLocals = snapshotLocals
         BackedgeTransfer = None
         RestFrameReadNames = restFrameReadNames
         PlainArgumentsNames = plainArgumentsNames
@@ -9866,10 +9857,7 @@ and private compileFunctionBodyIntoSlot
         DeferFunctionBodies = deferFunctionBodies
         LazyStubBatch = lazyStubBatch
         StackBytes = 0
-        StackSizePatches = ResizeArray()
-        LocalRootTablePatches = ResizeArray()
-        LocalRootCountPatches = ResizeArray()
-        LocalRootInitCountPatches = ResizeArray()
+        FrameSetupJumps = ResizeArray()
         LocalRootDisps = HashSet()
         RestFrameReads = System.Collections.Generic.SortedDictionary<int, int32>()
         RestFrameCopyJump = None
@@ -9956,18 +9944,6 @@ and private compileFunctionBodyIntoSlot
     emitFramePrologue emitter funcIdx
     emitStackLimitCheck emitter
 
-    if not fn.IsStrict then
-        emitter.Buffer.Load(Reg.R0, Reg.FP, 16)
-        let jeUndefinedThisPatch = emitter.Buffer.Branch(C.cmpI Eq Reg.R0 (int32 Js.Value.Tagged.jsUndefined))
-        let jeNullThisPatch = emitter.Buffer.Branch(C.cmpI Eq Reg.R0 (int32 Js.Value.Tagged.jsNull))
-        let keepThisPatch = emitJumpInline emitter
-        let substituteThisPos = emitter.Buffer.Position
-        emitter.Buffer.PatchTo(jeUndefinedThisPatch, substituteThisPos)
-        emitter.Buffer.PatchTo(jeNullThisPatch, substituteThisPos)
-        emitter.Buffer.Load32(Reg.R0, heapBase, globalThisDisp)
-        emitter.Buffer.Store(Reg.FP, 16, Reg.R0)
-        emitter.Buffer.PatchHere(keepThisPatch)
-
     if suspend.IsSome then
         // Nothing has allocated yet: the caller-pushed callee is current.
         emitter.Buffer.Load32(Reg.R0, Reg.FP, 32)
@@ -9989,45 +9965,58 @@ and private compileFunctionBodyIntoSlot
         emitter.Buffer.Load(Reg.R0, Reg.FP, 32)
         emitStoreRaxToBinding emitter name)
 
-    // Keep the count across stack stores only in an uncaptured frame.
-    // Binding a captured parameter may call out. Always bind absent parameters too: a
-    // duplicate formal can overwrite an earlier argument with undefined.
-    let mutable haveArgCount = false
+    // A distinct stack parameter still holds the frame's initial undefined.
+    // A duplicate formal, on the other hand, must overwrite the earlier value
+    // even if the later argument is absent.
+    let stackOnly = not emitter.Layout.NeedsEnv
+    let skipMissing = stackOnly && freshParameters && fn.CalleeBinding.IsNone
+    let buf = emitter.Buffer
     fn.Parameters
     |> List.iteri (fun i name ->
-        if not haveArgCount then emitter.Buffer.Load(Reg.R1, Reg.FP, 24)
-        emitter.Buffer.MovImm32(Reg.R0, uint32 Js.Value.Tagged.jsUndefined)
-        let missing = emitter.Buffer.Branch(C.cmpI Lt Reg.R1 (i + 2))
-        emitter.Buffer.Load(Reg.R0, Reg.FP, (40 + i * 8))
-        emitter.Buffer.PatchHere(missing)
+        if i = 0 || not stackOnly then buf.Load(Reg.R1, Reg.FP, 24)
+        if not skipMissing then buf.MovImm32(Reg.R0, uint32 Js.Value.Tagged.jsUndefined)
+        let missing = buf.Branch(C.cmpI Lt Reg.R1 (i + 2))
+        buf.Load(Reg.R0, Reg.FP, (40 + i * 8))
+        if not skipMissing then buf.PatchHere(missing)
         emitStoreRaxToBinding emitter name
-        haveArgCount <- emitter.Layout.EnvSlots.Count = 0)
+        if skipMissing then buf.PatchHere(missing))
 
-    // OrdinaryCallBindThis, the rest of it: a sloppy-mode function boxes a primitive
-    // receiver (js_sloppy_this; undefined and null became the global object above). An
-    // object (heap tag 2, 3, 4 or 6) is kept inline; the frame is complete here, so the
-    // builtin may allocate.
-    if not fn.IsStrict && not fn.IsArrow then
+    // OrdinaryCallBindThis. The argument area stays rooted across the env
+    // allocation. Do both substitutions here so the nullish case never has
+    // to reclassify the global object, and boxing sees a complete frame.
+    // An ordinary function without EThis never observes the wrapper. The
+    // activation of a suspendable function takes the receiver implicitly.
+    // Keep the slot current for the inline collection word's argument scan.
+    if not fn.IsStrict && not readsThis && suspend.IsNone then
+        if emitter.Layout.NeedsEnv then markThisRooted emitter
+    elif not fn.IsStrict then
         emitFlushStackCache emitter
-        markThisRooted emitter
-        let buf = emitter.Buffer
-        buf.Load(Reg.R0, Reg.FP, 16)
-        buf.Mov(Reg.R1, Reg.R0)
-        buf.And(Reg.R1, 7)
-        let primitivePatch = buf.Branch(C.cmpI Ne Reg.R1 0)
-        buf.Mov(Reg.R1, Reg.R0)
-        buf.AddR(Reg.R1, heapBase)
-        buf.Load32(Reg.R1, Reg.R1, 0)
-        buf.And(Reg.R1, 0xFF)
-        let keepPatches = ResizeArray<Site>()
-        for objectTag in [ 2; 3; 4; 6 ] do
-            keepPatches.Add(buf.Branch(C.cmpI Eq Reg.R1 objectTag))
-        buf.PatchHere(primitivePatch)
-        emitPushThisInline emitter
-        emitUnaryBuiltinInline emitter "js_sloppy_this"
-        emitResultInline emitter
-        buf.Store(Reg.FP, 16, Reg.R0)
-        buf.PatchAllHere(keepPatches)
+        buf.Load(Reg.R0, Reg.FP, thisFrameDisp)
+        let substitute = buf.Branch(C.cmpI Eq Reg.R0 Js.Value.Tagged.jsUndefined)
+        let keep = buf.Branch(C.cmpI Ne Reg.R0 Js.Value.Tagged.jsNull)
+        buf.PatchHere(substitute)
+        buf.Load32(Reg.R0, heapBase, globalThisDisp)
+        buf.Store(Reg.FP, thisFrameDisp, Reg.R0)
+        if fn.IsArrow then buf.PatchHere(keep)
+        else
+            let donePatch = buf.Jump()
+            buf.PatchHere(keep)
+            buf.Mov(Reg.R1, Reg.R0)
+            buf.And(Reg.R1, 7)
+            let primitivePatch = buf.Branch(C.notZero Reg.R1)
+            buf.AddR(Reg.R0, heapBase)
+            buf.Load32(Reg.R1, Reg.R0, 0)
+            buf.And(Reg.R1, 0xFF)
+            let keepPatches = ResizeArray<Site>()
+            for objectTag in [ 2; 3; 4; 6 ] do
+                keepPatches.Add(buf.Branch(C.cmpI Eq Reg.R1 objectTag))
+            buf.PatchHere(primitivePatch)
+            emitPushThisInline emitter
+            emitUnaryBuiltinInline emitter "js_sloppy_this"
+            emitResultInline emitter
+            buf.Store(Reg.FP, thisFrameDisp, Reg.R0)
+            buf.PatchAllHere(keepPatches)
+            buf.PatchHere(donePatch)
 
     match fn.RestParameter with
     | Some name when restFrameReadNames.IsEmpty ->
@@ -10069,7 +10058,7 @@ and private compileFunctionBodyIntoSlot
     let resumeEntryPos =
         suspend |> Option.map (fun state -> emitSuspendTail jit emitter state funcIdx)
     emitRestFrameCopyStub emitter
-    patchStackFrameSize emitter
+    emitFrameSetupStubs emitter
     let codeLen = emitter.Buffer.Position
     match lazyProfile with Some p -> p.Emitted <- Stopwatch.GetTimestamp(); p.CodeBytes <- codeLen | None -> ()
     let addr, writeTicks =
@@ -11437,8 +11426,9 @@ let private compileProgramWithOptionsLocked
     let lazyStubBatch = ResizeArray<string * int>()
     let globalLexicalDecls = program.ScriptLexicalDecls
     let layout, analyzeTicks = measureTicks profileEnabled (fun () -> analyzeProgram options.Tiering program)
-    let valueStackSlots, stackSlotsTicks =
-        measureTicks profileEnabled (fun () -> stmtListValueStackSlots program.Body)
+    let struct (valueStackSlots, _), stackSlotsTicks =
+        measureTicks profileEnabled (fun () -> measureFrameNeeds program.Body)
+    let struct (snapshotLocals, _) = declarationOrderedLocalNames layout None [] None program.Body
     let emitter = {
         Jit = jit
         Buffer = B4Asm()
@@ -11448,7 +11438,7 @@ let private compileProgramWithOptionsLocked
         FunctionIndex = None
         GlobalLexicals = globalLexicalDecls |> Seq.map fst |> Set.ofSeq
         Parameters = []
-        SnapshotLocals = declarationOrderedLocalNames layout None [] None program.Body
+        SnapshotLocals = snapshotLocals
         BackedgeTransfer = None
         RestFrameReadNames = Set.empty
         PlainArgumentsNames = Set.empty
@@ -11458,10 +11448,7 @@ let private compileProgramWithOptionsLocked
         DeferFunctionBodies = options.DeferFunctionBodies
         LazyStubBatch = Some lazyStubBatch
         StackBytes = 0
-        StackSizePatches = ResizeArray()
-        LocalRootTablePatches = ResizeArray()
-        LocalRootCountPatches = ResizeArray()
-        LocalRootInitCountPatches = ResizeArray()
+        FrameSetupJumps = ResizeArray()
         LocalRootDisps = HashSet()
         RestFrameReads = System.Collections.Generic.SortedDictionary<int, int32>()
         RestFrameCopyJump = None
@@ -11513,10 +11500,8 @@ let private compileProgramWithOptionsLocked
             b.Depth <- (Abi.current ()).CallPushBytes
             b.EnterFrame()
             b.Push savedFrameRegs
-            emitReserveStackFrame emitter
+            emitFrameSetupJump emitter
             emitEnterCurrentBaselineFtIdxInline emitter -1
-            emitInitializeRootMetadata emitter
-            emitter.Buffer.Mov(evalSp, Reg.SP)
             emitter.Buffer.MovImm(Reg.R0, int64 ((uint64 Js.Value.Tagged.jsUndefined)))
             emitter.Buffer.Store(Reg.FP, envFrameDisp, Reg.R0)
             emitAllocateEnvInline emitter
@@ -11602,7 +11587,7 @@ let private compileProgramWithOptionsLocked
             emitResultInline emitter
             emitter.Buffer.PatchAllHere(emitter.ReturnPatches)
             emitReturnRaxWithEpilogue emitter
-            patchStackFrameSize emitter
+            emitFrameSetupStubs emitter
             emitter.Buffer.ToArray(), emitter.Buffer.ExternalSites)
     let profile =
         match profileAcc with
