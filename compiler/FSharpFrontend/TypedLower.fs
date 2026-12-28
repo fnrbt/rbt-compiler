@@ -4784,6 +4784,12 @@ and private intDivRemChecked (width: Width) (sign: IntSign) (op: Ops.FSharpIntBi
 // note at the bottom of this file.
 // ---------------------------------------------------------------------------
 
+type private SortOrder =
+    | Ascending
+    | Descending
+    | ByKey of Applier
+    | WithComparer of Applier
+
 type private PipelineKind =
     | PipelineOption
     | PipelineList
@@ -8193,28 +8199,22 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
                   Shape = int32Shape }
         }
 
-    // `List.sortByDescending key xs`: the stable insertion sort of sortWith, comparing keys in
-    // reverse. (Reversing an ascending sort would also reverse the order of EQUAL keys.)
-    | SymbolKeys.ListSortByDescending, [ key; source ] ->
-        let keyOf = applierOf env key
+    | SymbolKeys.CollectionSortByDescending m, [ key; source ] ->
+        // Unlike sortBy, FSharp.Core's descending operation projects inside
+        // the comparer. Swap operands rather than reversing equal-key groups.
+        let project = applierOf env key
         let compare : Applier =
-            fun _ args ->
-                lowering {
-                    match args with
-                    | [ left; right ] ->
-                        let! rightKey = keyOf UnknownValue [ right ]
-                        let! leftKey = keyOf UnknownValue [ left ]
-                        return numericCompare3Way [ rightKey; leftKey ]
-                    | _ -> return bad "sortByDescending comparison"
-                }
-        Lowering.bind (fun src -> lowerSortWith compare src false) (valueOf env source)
-    | SymbolKeys.CollectionSortDescending m, [ source ] ->
-        let compare : Applier =
-            fun _ pair ->
+            fun _ pair -> lowering {
                 match pair with
-                | [ left; right ] -> pure (numericCompare3Way [ right; left ])
-                | _ -> pure (bad "sortDescending comparison")
-        Lowering.bind (fun src -> lowerSortWith compare src (m = SymbolKeys.ArrayModule)) (valueOf env source)
+                | [ left; right ] ->
+                    let! a = project UnknownValue [ right ]
+                    let! b = project UnknownValue [ left ]
+                    return { Expr = structuralCompare a.Shape a.Expr b.Expr; Shape = int32Shape }
+                | _ -> return bad "sortByDescending comparison"
+            }
+        Lowering.bind (lowerSortWith (WithComparer compare) (m = SymbolKeys.ArrayModule)) (immediateSequenceValue env source)
+    | SymbolKeys.CollectionSortDescending m, [ source ] ->
+        Lowering.bind (lowerSortWith Descending (m = SymbolKeys.ArrayModule)) (immediateSequenceValue env source)
     | SymbolKeys.SetOp FSharpSetUnion, [ left; right ] ->
         let add : Applier =
             fun _ args ->
@@ -8997,8 +8997,7 @@ and private lowerCollectionOp env (e: FSharpExpr) (colMod: SymbolKeys.Collection
                 let! src = immediateSequenceValue env source
                 return expect (tryLowerListSkipValue c src) "skip"
             | FSharpCollectionSort, [ source ] ->
-                let compare : Applier = fun _ pair -> Lowering.result (numericCompare3Way pair)
-                return! withSource (fun src -> lowerSortWith compare src wantsArray) source
+                return! withSource (lowerSortWith Ascending wantsArray) source
             | FSharpCollectionMap, [ f; source ] ->
                 return! withApplier (fun apply src ->
                     if wantsArray then lowerArrayMapValueWithResultShape apply resultElem src
@@ -9036,20 +9035,9 @@ and private lowerCollectionOp env (e: FSharpExpr) (colMod: SymbolKeys.Collection
             | FSharpCollectionCountBy, [ f; source ] ->
                 return! withApplier lowerListCountByValue f source
             | FSharpCollectionSortBy, [ f; source ] ->
-                let keyOf = applierOf env f
-                let compare : Applier =
-                    fun _ pair ->
-                        lowering {
-                            match pair with
-                            | [ left; right ] ->
-                                let! l = keyOf UnknownValue [ left ]
-                                let! r = keyOf UnknownValue [ right ]
-                                return numericCompare3Way [ l; r ]
-                            | _ -> return bad "sortBy comparison"
-                        }
-                return! withSource (fun src -> lowerSortWith compare src wantsArray) source
+                return! withSource (lowerSortWith (ByKey(applierOf env f)) wantsArray) source
             | FSharpCollectionSortWith, [ f; source ] ->
-                return! withSource (fun src -> lowerCollectionSortWithApplier env f src wantsArray) source
+                return! withSource (lowerSortWith (WithComparer(applierOf env f)) wantsArray) source
             | FSharpCollectionFind, [ f; source ] ->
                 return! withApplier (fun apply src -> lowerListFindValue apply src false) f source
             | FSharpCollectionTryFind, [ f; source ] ->
@@ -9087,6 +9075,140 @@ and private lowerCollectionOp env (e: FSharpExpr) (colMod: SymbolKeys.Collection
         | None -> return! runStandard ()
     }
 
+/// Stable bottom-up mergesort. Insertion sort small runs, then merge backwards using a
+/// single half-size buffer for right runs. A projection is a second column, evaluated in
+/// source order before sorting. Move stored slots, not decoded values (notably int64/float).
+and private lowerSortWith order returnArray (source: LoweredExpr) : Lowering<LoweredExpr> =
+    let elem = arrayElementShape source.Shape
+    let arrayShape = ArrayValue elem
+    let runLength = 16L
+    let zero, one, run = intLit 0L, intLit 1L, intLit runLength
+    let bind id value body = HL.Let([ id ], value, body)
+    let inc id = HL.Set(id, rawAdd (HL.Var id) one)
+    let dec id = HL.Set(id, rawSub (HL.Var id) one)
+    let arrayId, lenId = freshIdent "sort_items", freshIdent "sort_length"
+    let items, len = HL.Var arrayId, HL.Var lenId
+    let bounded endExpr = HL.IfRawBool(rawLt endExpr len, endExpr, len)
+    let keyId, pId = freshIdent "sort_keys", freshIdent "sort_project"
+    let p = HL.Var pId
+    lowering {
+        let! projected =
+            match order with
+            | ByKey apply ->
+                apply UnknownValue [ { Expr = arrayGetForShape arrayShape items p; Shape = elem } ]
+                |> Lowering.map Some
+            | _ -> Lowering.result None
+        let column shape id =
+            shape, id, freshIdent "sort_buffer", Ident.withKind (aggregateSlotBitsKind shape) (freshIdent "sort_saved")
+        let values = column elem arrayId
+        let columns =
+            match projected with
+            | None -> [ values ]
+            | Some key -> [ column key.Shape keyId; values ]
+        let shape, keysId, tempId, savedId = List.head columns
+        let read id i = arrayGetForShape (ArrayValue shape) (HL.Var id) i
+        let cmpId = freshOfShape "sort_compare" int32Shape
+        let! wrap =
+            match order with
+            | WithComparer apply ->
+                let a, b = freshOfShape "sort_a" shape, freshOfShape "sort_b" shape
+                apply int32Shape [ { Expr = HL.Var a; Shape = shape }; { Expr = HL.Var b; Shape = shape } ]
+                |> Lowering.map (fun cmp body ->
+                    HL.LetRec([ cmpId, HL.Params.plain [ a; b ], None, coerceIntExpr W64 cmp.Expr cmp.Shape ], body))
+            | _ -> Lowering.result id
+        let after left right =
+            let a, b = match order with Descending -> right, left | _ -> left, right
+            match order, shape with
+            | WithComparer _, _ -> rawLt zero (HL.PlainClosureCall(HL.Var cmpId, [ a; b ]))
+            | _, (IntValue _ | CharValue | EnumValue _) -> intCompareFor shape Gt a b
+            | _ -> rawLt zero (structuralCompare shape a b)
+        let write shape id i value =
+            if isFSharpByteArrayElementShape shape then fsharpArraySetRawForShape shape (HL.Var id) i value
+            else fsharpArraySetForElementShape shape (HL.Var id) i value
+        let move fromBuffer src toBuffer dst =
+            columns |> List.map (fun (s, data, buffer, _) ->
+                let value = fsharpArrayGetRaw s (HL.Var(if fromBuffer then buffer else data)) src
+                write s (if toBuffer then buffer else data) dst value) |> HL.seqList
+        let startId, stopId = freshIdent "sort_start", freshIdent "sort_stop"
+        let start, stop = HL.Var startId, HL.Var stopId
+        let iId, jId = freshIdent "sort_i", freshIdent "sort_j"
+        let i, j = HL.Var iId, HL.Var jId
+        let insert =
+            let prev = rawSub j one
+            let prevId = freshIdent "sort_prev" |> Ident.withKind (aggregateSlotBitsKind shape)
+            let load id = aggregateSlotLoadExprForShape shape (HL.Var id)
+            let shift =
+                let copy (s, data, _, _) =
+                    let value = if data = keysId then HL.Var prevId else fsharpArrayGetRaw s (HL.Var data) prev
+                    write s data j value
+                bind prevId (fsharpArrayGetRaw shape (HL.Var keysId) prev)
+                    (HL.IfRawBool(after (load prevId) (load savedId),
+                        HL.Seq(HL.seqList (List.map copy columns), dec jId), HL.Break(0, [])))
+            let restore = columns |> List.map (fun (s, data, _, saved) -> write s data j (HL.Var saved)) |> HL.seqList
+            let body =
+                bind jId i (HL.Seq(HL.rawBoolWhileLoop (rawLt start j) shift,
+                                    HL.IfRawBool(rawLt j i, restore, zero)))
+            List.foldBack (fun (s, data, _, saved) rest ->
+                bind saved (fsharpArrayGetRaw s (HL.Var data) i) rest) columns body
+        // Round i down to the beginning of its power-of-two run.
+        let makeRuns =
+            bind iId one (HL.rawBoolWhileLoop (rawLt i len)
+                (HL.seqList [ HL.Set(startId, rawAnd i (intLit -runLength)); insert; inc iId ]))
+        let widthId, midId = freshIdent "sort_width", freshIdent "sort_mid"
+        let width, mid = HL.Var widthId, HL.Var midId
+        let leftId, rightId, dstId = freshIdent "sort_left", freshIdent "sort_right", freshIdent "sort_dst"
+        let left, right, dst = HL.Var leftId, HL.Var rightId, HL.Var dstId
+        // The larger element goes last. On equal keys take the right one, retaining
+        // the left one earlier. When the buffer empties the left prefix is in place.
+        let merge =
+            let takeLeft = HL.Seq(move false left false dst, dec leftId)
+            let takeRight = HL.Seq(move true right false dst, dec rightId)
+            let choose = HL.IfRawBool(rawLt left start, zero, after (read keysId left) (read tempId right))
+            bind rightId zero (
+                HL.seqList [
+                    HL.rawBoolWhileLoop (rawLt (rawAdd mid right) stop)
+                        (HL.Seq(move false (rawAdd mid right) true right, inc rightId))
+                    dec rightId
+                    bind leftId (rawSub mid one) (
+                        bind dstId (rawSub stop one) (
+                            HL.rawBoolWhileLoop (rawGe right zero)
+                                (HL.Seq(HL.IfRawBool(choose, takeLeft, takeRight), dec dstId)))) ])
+        let pass =
+            HL.rawBoolWhileLoop (rawLt (rawAdd start width) len)
+                (bind midId (rawAdd start width)
+                    (bind stopId (bounded (rawAdd mid width))
+                        (HL.Seq(HL.IfRawBool(after (read keysId (rawSub mid one)) (read keysId mid), merge, zero),
+                            HL.Set(startId, stop)))))
+        let mergeRuns =
+            let loop = bind widthId run (HL.rawBoolWhileLoop (rawLt width len)
+                                            (HL.seqList [ HL.Set(startId, zero); pass; HL.Set(widthId, rawAdd width width) ]))
+            let half = HL.Op(IShrU W64, [ len; one ])
+            List.foldBack (fun (s, _, buffer, _) rest -> bind buffer (fsharpFixedArrayAlloc s half) rest) columns loop
+        let sort = wrap (bind startId zero (HL.Seq(makeRuns, HL.IfRawBool(rawLt run len, mergeRuns, zero))))
+        let work =
+            match projected with
+            | None -> sort
+            | Some key ->
+                let store = fsharpArraySetValueForShape key.Shape (HL.Var keyId) p key
+                // The private key column need only have enough capacity. Use the
+                // inline allocator for short inputs instead of calling the runtime.
+                let small = intLit 8L
+                let alloc = HL.IfRawBool(rawLt small len, fsharpFixedArrayAlloc key.Shape len, fsharpFixedArrayAlloc key.Shape small)
+                bind keyId alloc
+                    (HL.Seq(bind pId zero (HL.rawBoolWhileLoop (rawLt p len) (HL.Seq(store, inc pId))), sort))
+        // Conversion of a list already produces fresh storage. Array.sort* must not
+        // mutate its argument, even when the projection or comparer raises.
+        let copy =
+            match source.Shape with
+            | ArrayValue _ | JsArrayValue _ -> lowerArrayCopyValue source
+            | _ -> lowerToArrayValue source
+        let result = if returnArray then items else lowerArrayToListValue { Expr = items; Shape = arrayShape }
+        return
+            { Expr = bind arrayId copy (bind lenId (arrayLengthForShape arrayShape items)
+                                           (HL.Seq(HL.IfRawBool(rawLt one len, work, zero), result)))
+              Shape = if returnArray then arrayShape else ListValue elem }
+    }
+
 // ---------------------------------------------------------------------------
 // INSTANCE MEMBERS on .NET / BCL objects (Dictionary, ResizeArray, HashSet, Stack,
 // StringBuilder, F# Map instance members, and the System.String methods). Dispatch is by the
@@ -9095,84 +9217,6 @@ and private lowerCollectionOp env (e: FSharpExpr) (colMod: SymbolKeys.Collection
 // mirrors the legacy front-end's `tryTypedFSharpInstanceMemberSemantic`. Every arm hands off to a
 // SHARED LayoutIntrinsics emitter; there are no bodies here, only argument marshalling.
 // ---------------------------------------------------------------------------
-
-and private lowerCollectionSortWithApplier env (compareExpr: FSharpExpr) (source: LoweredExpr) (returnArray: bool) : Lowering<LoweredExpr> =
-    lowerSortWith (applierOf env compareExpr) source returnArray
-
-and private lowerSortWith (apply: Applier) (source: LoweredExpr) (returnArray: bool) : Lowering<LoweredExpr> =
-    // A direct port of the legacy `lowerCollectionSortWithArrayValue`: an insertion sort whose
-    // comparison is the (2-argument) comparer inlined at each step through the Applier. Every
-    // primitive it uses is a shared, env-free LayoutIntrinsics emitter.
-    let arrayId = freshIdent "sortwith_array"
-    let lenId = freshIdent "sortwith_len"
-    let iId = freshIdent "sortwith_i"
-    let jId = freshIdent "sortwith_j"
-    let scanningId = freshIdent "sortwith_scanning"
-    let keyValueId = freshIdent "sortwith_key_value"
-    let jValueId = freshIdent "sortwith_j_value"
-    let compareId = freshIdent "sortwith_compare"
-    let arrayValue = HL.Var arrayId
-    let i = HL.Var iId
-    let j = HL.Var jId
-    let scanning = HL.Var scanningId
-    let keyValue = HL.Var keyValueId
-    let jValue = HL.Var jValueId
-    let elemShape = arrayElementShape source.Shape
-    let arrayShape = ArrayValue elemShape
-    let get index = arrayGetForShape arrayShape arrayValue index
-    let set index value = fsharpArraySetRawForShape elemShape arrayValue index value
-    lowering {
-        let! comparison =
-            apply int32Shape [ { Expr = jValue; Shape = elemShape }; { Expr = keyValue; Shape = elemShape } ]
-        let comparisonRaw = coerceIntExpr W64 (HL.Var compareId) comparison.Shape
-        let innerBody =
-            HL.Seq(
-                HL.Set(jValueId, get j),
-                HL.Let(
-                    [ compareId ],
-                    comparison.Expr,
-                    HL.IfRawBool(
-                        HL.Op(ICmp(W64, Gt), [ comparisonRaw; intLit 0L ]),
-                        HL.Seq(
-                            set (HL.Op(IAdd W64, [ j; intLit 1L ])) jValue,
-                            HL.Set(jId, HL.Op(ISub W64, [ j; intLit 1L ]))),
-                        HL.Set(scanningId, intLit 0L))))
-        let outerBody =
-            HL.Seq(
-                HL.Set(keyValueId, get i),
-                HL.Seq(
-                    HL.Set(jId, HL.Op(ISub W64, [ i; intLit 1L ])),
-                    HL.Seq(
-                        HL.Set(scanningId, intLit 1L),
-                        HL.Seq(
-                            HL.rawBoolWhileLoop
-                                (HL.Op(IAnd W64, [ HL.Op(ICmp(W64, Ge), [ j; intLit 0L ]); scanning ]))
-                                innerBody,
-                            HL.Seq(
-                                set (HL.Op(IAdd W64, [ j; intLit 1L ])) keyValue,
-                                HL.Set(iId, HL.Op(IAdd W64, [ i; intLit 1L ])))))))
-        return
-            { Expr =
-                HL.Let(
-                    [ arrayId ], lowerToArrayValue source,
-                    HL.Let(
-                        [ lenId ], arrayLengthForShape arrayShape arrayValue,
-                        HL.Let(
-                            [ iId ], intLit 1L,
-                            HL.Let(
-                                [ jId ], intLit 0L,
-                                HL.Let(
-                                    [ scanningId ], intLit 0L,
-                                    HL.Let(
-                                        [ keyValueId ], intLit 0L,
-                                        HL.Let(
-                                            [ jValueId ], intLit 0L,
-                                            HL.Seq(
-                                                HL.rawBoolWhileLoop (HL.Op(ICmp(W64, Lt), [ i; HL.Var lenId ])) outerBody,
-                                                (if returnArray then arrayValue
-                                                 else lowerArrayToListValue { Expr = arrayValue; Shape = arrayShape })))))))))
-              Shape = if returnArray then arrayShape else ListValue elemShape }
-    }
 
 /// `Map.change key f m` - a direct port of the legacy `lowerMapChangeValue`, with the changer
 /// function `f: 'v option -> 'v option` inlined through the Applier. Every step reuses a shared

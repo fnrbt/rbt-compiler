@@ -125,7 +125,7 @@ type Intrinsic =
     | ArrayCreate
     | ArraySub                       // Array.sub (compiled name GetSubArray)
     | ArrayBlit                      // Array.blit (compiled name CopyTo)
-    | ListSortByDescending
+    | CollectionSortByDescending of CollectionModule
     | CollectionSortDescending of CollectionModule
     // `Array.init n f` / `List.init n f` (compiled name `Initialize`).
     | CollectionInit of CollectionModule
@@ -417,9 +417,9 @@ let private table : Dictionary<struct (string * string), Intrinsic> =
     add ListModuleName "Tail" ListTail
     add ListModuleName "Singleton" ListSingleton
     add SeqModuleName "Singleton" ListSingleton
-    add ListModuleName "SortByDescending" ListSortByDescending
-    add ListModuleName "SortDescending" (CollectionSortDescending ListModule)
-    add ArrayModuleName "SortDescending" (CollectionSortDescending ArrayModule)
+    for entity, m in [ ListModuleName, ListModule; ArrayModuleName, ArrayModule; SeqModuleName, SeqModule ] do
+        add entity "SortByDescending" (CollectionSortByDescending m)
+        add entity "SortDescending" (CollectionSortDescending m)
     add ArrayModuleName "CopyTo" ArrayBlit
     add ExtraTopLevel "PrintFormatToStringThenFail" OpFailWithFormat
     add ExtraTopLevel "PrintFormatLine" OpPrintLine
