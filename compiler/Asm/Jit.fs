@@ -277,6 +277,15 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list, sharedIm
     /// (size of the live byte range starting at WritePtr).
     member _.Segments : seq<DualMappedRegion> = segments :> seq<_>
 
+    /// A separate writer needs stable future code addresses while the local
+    /// compiler still emits thunks. Keep its segment out of the local bump path.
+    member _.CreateCodeSegment(size: int, preferred: int64) =
+        lock syncRoot (fun () ->
+            let seg = regionPreferring size preferred
+            segments.Add seg
+            addCodeRange (int64 seg.ExecPtr) (int64 seg.Size)
+            seg)
+
     /// The read-only code images mapped from a snapshot file.
     member _.SharedImages : SharedCodeImage[] = shared
 

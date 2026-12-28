@@ -300,18 +300,19 @@ let private helper =
 let private testNeutralCallsAndSites () =
     let h = helper.Force()
     // entry: frame; call f (R3 = 10); lea R2, g; call R2 (R3 += 100); R6 = slot(0x1234);
-    //        CallAddr helper (R0 = helper address + 1) -> R0 - helper + R3 + R6
+    //        CallAddr gives helper address + 1; CallRelative must then pass the difference (1) intact.
     let blocks =
         [| block [ M (Js.Asm.Masm.enterFrame ()); M (Js.Asm.Masm.push [ Reg.R3 ]); M (Js.Asm.Masm.movImm W64 Reg.R3 0L)
                    CCallLabel 1; CLeaLabel(Reg.R2, 2); M (Js.Asm.Masm.callReg Reg.R2)
                    CMovAddrSlot(Reg.R6, 0x1234L); CCallAddr h
                    M (Js.Asm.Masm.movImm W64 Reg.R1 h); M (Js.Asm.Masm.alu Sub W64 Reg.R0 Reg.R0 (Rg Reg.R1))
+                   CCallRelative h
                    M (Js.Asm.Masm.alu Add W64 Reg.R0 Reg.R0 (Rg Reg.R3)); M (Js.Asm.Masm.alu Add W64 ret0 Reg.R0 (Rg Reg.R6))
                    M (Js.Asm.Masm.pop [ Reg.R3 ]); M (Js.Asm.Masm.leaveFrame ()) ] [ 1; 2 ] CRet
            block [ M (Js.Asm.Masm.alu Add W64 Reg.R3 Reg.R3 (Imm 10L)) ] [] CRet
            block [ M (pad 200); M (Js.Asm.Masm.alu Add W64 Reg.R3 Reg.R3 (Imm 100L)) ] [] CRet |]
     let r, _ = runCfg blocks [ "entry", 0; "f", 1; "g", 2 ]
-    expect "neutral: CallLabel, LeaLabel, MovAddrSlot and CallAddr sites (executed)" (r = 1L + 110L + 0x1234L)
+    expect "neutral: CallRelative preserves the operand, CallAddr supplies the target" (r = 2L + 110L + 0x1234L)
 
 let private testNeutralSites () =
     let blocks =

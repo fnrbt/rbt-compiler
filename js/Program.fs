@@ -1341,7 +1341,7 @@ let runCallConventionSelfTestForTesting () =
 /// callee's convention.
 let callConventionSelfTestExpected = "R1:v|R2:v|R3:v|R4:w"
 
-let private runBits (code: string) : int64 =
+let private runBits compile (code: string) : int64 =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
     let perfMap = System.Environment.GetEnvironmentVariable("JS_PERFMAP") = "1"
@@ -1355,7 +1355,7 @@ let private runBits (code: string) : int64 =
         Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
         shapeCountBefore <- Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
     withBaselineExecutionTimeout (sprintf "run len=%d" code.Length) (fun () ->
-    let func = compileWithFunctions jit code
+    let func = compile jit code
     syncCoreGlobalsToGlobalThis ()
     // Ensure shape table has room for runtime shape allocation
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
@@ -1439,7 +1439,7 @@ let private runBits (code: string) : int64 =
 
 /// Run JavaScript code and stringify the result inside GC-mode QuoteLang.
 let runToString (code: string) : string =
-    valueBitsToString (runBits code)
+    valueBitsToString (runBits compileWithFunctions code)
 
 /// Run a JS module file (with import/export) and its dependency graph.
 /// Resolves relative imports from the filesystem.
@@ -5171,7 +5171,7 @@ let replLoop () =
             with ex ->
                 printfn "Error: %s" ex.Message
 
-let private mainInner (args: string[]) =
+let runWithScriptCompiler compile (args: string[]) =
     printfn "JavaScript Engine with Shape Caching"
     printfn "====================================\n"
 
@@ -5252,16 +5252,17 @@ let private mainInner (args: string[]) =
             else
                 let code = System.IO.File.ReadAllText(filePath)
                 let isModule = Js.Lang.Ast.classifySource (Js.Lang.Parser.parse code) = Js.Lang.Ast.Module
+                let runScript () = valueBitsToString (runBits compile code)
                 try
                     let display =
                         if isModule then runModuleToString (System.IO.Path.GetFullPath(filePath))
                         elif Array.contains "--tier-trials" args then
                             if System.Environment.GetEnvironmentVariable("JS_TIER_TRACE") <> "1" then
                                 failwith "--tier-trials requires JS_TIER_TRACE=1 and a nextSample() benchmark"
-                            runToString code |> ignore
+                            runScript () |> ignore
                             Js.Compile.BaselineV4.measurePageTiersForTesting (fun () -> runToString "nextSample();" |> int)
                             "undefined"
-                        else runToString code
+                        else runScript ()
                     Js.Compile.BaselineV4.reportEnteredPageTiers()
                     match Js.Runtime.Context.flushConsoleOutput() with
                     | Some output -> printf "%s" output
@@ -5317,4 +5318,4 @@ let private mainInner (args: string[]) =
 
 [<EntryPoint>]
 let main args =
-    mainInner args
+    runWithScriptCompiler compileWithFunctions args

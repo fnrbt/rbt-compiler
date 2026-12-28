@@ -203,14 +203,18 @@ let private builtin name args =
 
 /// Comparisons and logical negation already produce a tagged boolean. Keep the
 /// test adjacent to its branch so the backend can fuse them.
-let private truthyIf (cond: HL.Expr, thn: HL.Expr, els: HL.Expr) =
-    match cond with
+let private producesBoolean = function
     | HL.JsOp((Js.IR.Types.JsLt | Js.IR.Types.JsLe | Js.IR.Types.JsGt | Js.IR.Types.JsGe
               | Js.IR.Types.JsEq | Js.IR.Types.JsNe | Js.IR.Types.JsStrictEq | Js.IR.Types.JsStrictNe
-              | Js.IR.Types.JsNot), _) -> HL.IfTaggedBool(cond, thn, els)
-    | _ ->
-        let not' value = jsResult (HL.javaScriptBuiltin "js_not" [value])
-        HL.IfTaggedBool(not' (not' cond), thn, els)
+              | Js.IR.Types.JsNot), _) -> true
+    | _ -> false
+
+let private truthyIf (cond: HL.Expr, thn: HL.Expr, els: HL.Expr) =
+    if producesBoolean cond then HL.IfTaggedBool(cond, thn, els)
+    else
+        // Negation produces a tagged boolean. Swap the edges instead of
+        // computing a second negation just to restore polarity.
+        HL.IfTaggedBool(jsResult (HL.javaScriptBuiltin "js_not" [cond]), els, thn)
 
 let private globalThis () =
     builtin "load_global_this" []
@@ -249,20 +253,7 @@ let private runtimeContextSlotValue (slot: int64) =
               HL.Const(Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + slot * 8L) ]))
 
 let private throwMissingGlobalReferenceError name =
-    let intrinsics = runtimeContextSlotValue Js.QuoteLang.JsHeap.RuntimeContextSlot.iteratorIntrinsics
-    let proto =
-        HL.JsPropGetDyn(
-            intrinsics,
-            HL.Lit(HL.LFloat(float Js.QuoteLang.JsHeap.IteratorIntrinsic.errorReferencePrototype)))
-    let errId = fresh "refErr"
-    HL.Let(
-        [errId],
-        builtin "obj_create" [proto],
-        HL.seqList [
-            builtin "obj_define_own_data_by_name" [HL.Var errId; HL.Lit(HL.LString "name"); HL.Lit(HL.LString "ReferenceError")]
-            builtin "obj_define_own_data_by_name" [HL.Var errId; HL.Lit(HL.LString "message"); HL.Lit(HL.LString(sprintf "%s is not defined" name))]
-            HL.Throw(0, [HL.Var errId])
-        ])
+    builtin "js_throw_missing_global" [HL.Lit(HL.LString(sprintf "%s is not defined" name))]
 
 /// Read a non-lexical global outside `typeof`. Emits a plain `JsPropGet` (seeded
 /// to `ICGet` by `HlIcSeed`) and only falls back to `js_in` + `ReferenceError`
@@ -821,6 +812,25 @@ let private readsOwnReceiver body =
         true) |> ignore
     reads
 
+/// A directly invoked literal has one use. Only splice a single return
+/// expression closed over its parameters: no implicit receiver, environment,
+/// function identity, nested control transfers or arguments-object prologue.
+let private tryClosedLeaf (fn: FuncDef) =
+    match fn.Body with
+    | [SReturn(Some value)] ->
+        let parameters = Set.ofList fn.Parameters
+        let rec closed depth expr =
+            depth > 0 &&
+            match expr with
+            | ELiteral _ -> true
+            | EVar name -> Set.contains name parameters
+            | EUnary(_, x) | ERead(x, Named _, false) -> closed (depth - 1) x
+            | EBinary(_, x, y) -> closed (depth - 1) x && closed (depth - 1) y
+            | _ -> false
+        if parameters.Count = fn.Parameters.Length && closed 8 value then Some(parameters, value)
+        else None
+    | _ -> None
+
 let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = lower {
     match expr with
     | ELiteral lit -> return lowerLiteral lit
@@ -962,6 +972,28 @@ and private lowerAssignTargetValue ctx lhs valueExpr = lower {
 and private lowerCall ctx target thisArg args kind = lower {
     let! argExprs = args |> mapLower (lowerExpr ctx)
     match kind, target, thisArg with
+    | CallKind.Plain, EFunction fn, None
+        when ctx.FromBaseline && fn.Kind = Ordinary && fn.Name.IsNone && fn.CalleeBinding.IsNone
+             && fn.RestParameter.IsNone && fn.Parameters.Length = args.Length ->
+        let fn = materializeFunction fn
+        match tryClosedLeaf fn with
+        | Some(parameters, value) ->
+            let leafCtx = { ctx with ScopeNames = parameters; CellNames = Set.empty; IsStrict = fn.IsStrict }
+            let! result = lowerExpr leafCtx value
+            // Snapshot every argument in caller scope before introducing any
+            // parameter, including when a parameter shadows a caller binding.
+            return bindOperands ctx argExprs (fun operands ->
+                List.foldBack2 (fun name arg body -> HL.Let([id name], arg, body)) fn.Parameters operands result)
+        | None ->
+            // An anonymous literal has a fresh binder, so extending its scope
+            // over the arguments cannot capture any caller variable. Closure
+            // conversion supplies the environment when the body needs one.
+            let! callee = lowerFuncDef ctx fn
+            match callee with
+            | HL.LetRec(bindings, HL.Var name) ->
+                return HL.LetRec(bindings, bindOperands ctx argExprs (fun operands ->
+                    HL.JsCall(HL.Var name, HL.Lit HL.LUndefined :: operands)))
+            | _ -> return invalidOp "expected function binding"
     | CallKind.Construct, _, _ ->
         let ctorTmp = fresh "ctor"
         let argsTmp = fresh "ctorArgs"
@@ -1099,6 +1131,10 @@ and private lowerBinaryValues op l r =
     | Js.Lang.Ast.BinOp.UShr -> builtin "js_ushr" [l; r]
     // Short-circuit operators are control flow: the right operand is evaluated only
     // when the left one does not decide the result.
+    | Js.Lang.Ast.BinOp.And when producesBoolean l ->
+        HL.IfTaggedBool(l, r, HL.Lit(HL.LBool false))
+    | Js.Lang.Ast.BinOp.Or when producesBoolean l ->
+        HL.IfTaggedBool(l, HL.Lit(HL.LBool true), r)
     | Js.Lang.Ast.BinOp.And ->
         let leftId = fresh "andLeft"
         HL.Let([leftId], l, truthyIf(HL.Var leftId, r, HL.Var leftId))

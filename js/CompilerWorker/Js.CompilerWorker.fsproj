@@ -13,38 +13,15 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Pure x86-64/ARM64 assembler & encoder (NO Memory.fs, NO Jit.fs, NO LinuxIpc.fs) -->
-    <Compile Include="..\..\compiler\Asm\Target.fs" />
-    <Compile Include="..\..\compiler\Asm\Machine.fs" />
-    <Compile Include="..\..\compiler\Asm\Arm64Asm.fs" />
-    <Compile Include="..\..\compiler\Asm\Abi.fs" />
-    <Compile Include="..\..\compiler\Asm\Encoding.fs" />
-    <Compile Include="..\..\compiler\Asm\BackendInterface.fs" />
-    <Compile Include="..\..\compiler\Asm\X64Masm.fs" />
-    <Compile Include="..\..\compiler\Asm\Arm64Masm.fs" />
-    <Compile Include="..\..\compiler\Asm\Masm.fs" />
-    <Compile Include="..\..\compiler\Asm\Backend.fs" />
-    <Compile Include="..\..\compiler\Asm\AotObject.fs" />
-    <Compile Include="..\..\compiler\Asm\StructuredAsm.fs" />
-
-    <!-- Minimal shared IR/layout modules needed by BaselineV4 (NO LowCodeGen.fs) -->
-    <Compile Include="..\..\compiler\IR\CompileTarget.fs" />
-    <Compile Include="..\..\compiler\IR\Types.fs" />
-    <Compile Include="..\..\compiler\IR\StructLayout.fs" />
-    <Compile Include="..\..\compiler\IR\RuntimeContextLayout.fs" />
-    <Compile Include="..\..\compiler\QuoteLang\Val.fs" />
-    <Compile Include="..\..\compiler\QuoteLang\TypedPtr.fs" />
-    <Compile Include="..\..\compiler\CodeGen\JitConvention.fs" />
-    <Compile Include="..\..\compiler\CodeGen\HeapCodegen.fs" />
-    <Compile Include="RjsPreShims.fs" />
-    <Compile Include="..\..\compiler\QuoteLang\JsHeap.fs" />
-    <Compile Include="..\..\compiler\QuoteLang\CoroutineLayout.fs" />
+    <ProjectReference Include="..\..\compiler\Compiler.fsproj" />
+    <ProjectReference Include="..\..\compiler\JavaScript\Compiler.JavaScript.fsproj" />
 
     <!-- RJS1 flat binary ABI & pure in-memory host shims -->
+    <Compile Include="RjsPreShims.fs" />
     <Compile Include="RjsAbi.fs" />
     <Compile Include="RjsHostShims.fs" />
 
-    <!-- Pure JS frontend & BaselineV4 compiler (NO Builtins.fs, NO Compile.fs, NO Snapshot.fs) -->
+    <!-- Shared JS frontend and both tiers; no runtime bootstrap or snapshot. -->
     <Compile Include="..\Value\Tagged.fs" />
     <Compile Include="..\Value\JsTypes.fs" />
     <Compile Include="..\Object\Shape.fs" />
@@ -55,7 +32,10 @@
     <Compile Include="..\Compile\ModuleLoader.fs" />
     <Compile Include="..\Compile\JsIR.fs" />
     <Compile Include="..\Compile\JsAstToJsIR.fs" />
+    <Compile Include="..\Compile\JsIRToHL.fs" />
+    <Compile Include="..\Compile\HlIcSeed.fs" />
     <Compile Include="..\Compile\BaselineV4.fs" />
+    <Compile Include="..\Compile\PageTier.fs" />
 
     <!-- Worker entrypoint, MemPipe/OsChan IPC & CLI -->
     <Compile Include="..\..\ipc\MemPipe.fs" />

@@ -446,6 +446,9 @@ let private condTest (e: E) (c: Cond) : CC =
     | CCmpMem(cmp, w, a, m) ->
         insX1 e (wpfx w) (is64 w) (w = W8) false (if w = W8 then 0x3A else 0x3B) (ri a) (Rm.M m)
         CC.Simple(ccOfCmp cmp)
+    | CMemEq(eq, w, m, n) ->
+        aluRI e w 7 (Rm.M m) (int64 n)
+        CC.Simple(if eq then 0x4 else 0x5)
     | CTest(z, w, a, b) ->
         testOp e w a b
         CC.Simple(if z then 0x4 else 0x5)
@@ -901,10 +904,7 @@ let private jmpSite (e: E) (long: bool) =
 /// Throws when the host is x64 but lacks the instructions this backend emits.
 let private checkCpuBaseline =
     lazy
-#if RJS_COMPILER_WORKER
-        ()
-#else
-        (if System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture = System.Runtime.InteropServices.Architecture.X64 then
+        (if not (Js.Asm.Target.hasExternalRuntime ()) && Js.Asm.Target.host = Js.Asm.Target.X64 then
             let missing =
                 [ if not System.Runtime.Intrinsics.X86.Lzcnt.IsSupported then "LZCNT"
                   if not System.Runtime.Intrinsics.X86.Bmi1.IsSupported then "BMI1"
@@ -912,7 +912,6 @@ let private checkCpuBaseline =
                   if not System.Runtime.Intrinsics.X86.Sse41.IsSupported then "SSE4.1" ]
             if not missing.IsEmpty then
                 failwithf "x64 backend requires LZCNT, BMI1, POPCNT, SSE4.1; this CPU lacks %s" (String.concat ", " missing))
-#endif
 
 type X64Masm() =
     do checkCpuBaseline.Force()

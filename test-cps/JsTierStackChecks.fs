@@ -166,11 +166,20 @@ function compare(x,a,b) {
            (void 0 == x ? 4 : 0) + (x != void 0 ? 8 : 0) +
            ((a & 255) == (b & 255) ? 16 : 0) + ((a & 255) != (b & 255) ? 32 : 0);
 }
+function logical(a,b) {
+    return [(a == b) && ++calls, (a != b) || ++calls];
+}
+var calls = 0, conversions = 0;
 compare(0,0,0);
+logical(1,2);
 var obj = { valueOf: function() { throw 1; } };
+var equal = logical({valueOf:function(){ ++conversions; return '1'; }},1);
+var different = logical(-1,1);
 (compare(null,257,1) === 21 && compare(undefined,0,255) === 37 &&
  compare(obj,0,0) === 26 && compare(false,0,1) === 42 &&
- compare('',1,1) === 26 && compare(NaN,1,0) === 42) ? 1 : 0
+ compare('',1,1) === 26 && compare(NaN,1,0) === 42 &&
+ equal[0] === 1 && equal[1] === 2 && conversions === 2 &&
+ different[0] === false && different[1] === true && calls === 2) ? 1 : 0
 """
     environment ["JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"; "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"] (fun () ->
         let entry = Engine.compilePageScript jit source
@@ -3045,7 +3054,10 @@ function readProtoChain(x) {
   return s;
 }
 
+function repeatRead(x) { return x.val * 10 + x.val; }
 function runIcSuite() {
+  var counter = { n: 0, get val() { return ++this.n; } };
+  assertEq("getter runs twice", repeatRead(counter), 12);
   var poly = [s1, s2, s3, s4];
   var pSum = 0;
   for (var i = 0; i < 4; i++) {
@@ -3067,6 +3079,10 @@ runIcSuite()"""
                 ("""
 var pre = runIcSuite();
 assertEq("pre mutation", pre, 1402);
+var nullishErrors = 0;
+try { repeatRead(null); } catch (e) { if (e instanceof TypeError) nullishErrors++; }
+try { repeatRead(undefined); } catch (e) { if (e instanceof TypeError) nullishErrors++; }
+assertEq("first read still checks its receiver", nullishErrors, 2);
 // 1. Mutate grandProto.shared
 grandProto.shared = 110;
 var afterGrand = readProtoChain(inst1); // 3 * (110 + 14 + 1) = 375

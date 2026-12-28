@@ -7,6 +7,13 @@
 // byte/patch is collected for RjsCompileResponse.
 // ============================================================================
 
+namespace Js.Runtime
+
+module Builtins =
+    let mutable computedKeyWriteFlagAddr = 0L
+    let mutable typedArrayFastCacheBase = 0L
+    let mutable typedArrayCacheEpochAddr = 0L
+
 namespace Js.CompilerWorker
 
 open System
@@ -15,6 +22,10 @@ open System.Text
 open Js.CompilerWorker.RjsAbi
 
 module RjsSession =
+    do
+        Js.Asm.Target.useExternalRuntime ()
+        Js.IR.Backend.install Js.JavaScriptBackend.Pack.pack
+
     type CodeBlockRec = {
         StartVa: uint64
         Length: uint32
@@ -34,19 +45,26 @@ module RjsSession =
     let mutable codeArr = Array.zeroCreate<byte> 4096
     let mutable codeLen = 0
     let relocs = ResizeArray<RjsReloc>()
+    let private veneers = Dictionary<int64, int64>()
     let roDataBuf = ResizeArray<byte>()
     let permBuf = ResizeArray<byte>()
 
     let funcSlots = ResizeArray<RjsFuncSlotPatch>()
     let private funcAddrByIdx = Dictionary<int, int64>()
     let private funcMetaByIdx = Dictionary<int, int32 * int32 * int32 * int32>()
-    let sources = ResizeArray<string * string * string>() // text, url, importBase
+    // The module parser visits dependencies in graph order, not wire order.
+    // Associate each decoded source object with its already reserved guest ID.
+    let private sourceIds = Dictionary<string,int>(HashIdentity.Reference)
+    let private sources = Dictionary<int,string>()
+    let private sourceAddresses = Dictionary<int,uint64 * uint32>()
     let mutable nextFuncIdx = 0
     let mutable nextSourceId = 0
 
     let nameSymbolsOut = ResizeArray<RjsNameSymbolOut>()
+    let private unconfirmedNames = ResizeArray<string>()
     let private nameSymByText = Dictionary<string, struct (int32 * int32 * int64)>(StringComparer.Ordinal)
-    let private nameTextBySym = Dictionary<int32, string>()
+    let private internedNames = Dictionary<int64, string>()
+    let private numberLiterals = Dictionary<int64, int64>()
     let mutable nextSymbolId = 1
 
     let icSlots = ResizeArray<RjsIcSlotPatch>()
@@ -61,7 +79,8 @@ module RjsSession =
     let mutable nextImportSlotIdx = 0u
 
     let private builtinByName = Dictionary<string, RjsBuiltinEntry>(StringComparer.Ordinal)
-    let private wordCacheOut = ResizeArray<RjsWordCacheEntry>()
+    let wordCacheOut = ResizeArray<RjsWordCacheEntry>()
+    let installedWords () = activeReq.Value.WordCache
     let private globalIcOut = ResizeArray<RjsGlobalIcEntry>()
     let lazyStubsOut = ResizeArray<RjsLazyStubMeta>()
     let codeBlocksOut = ResizeArray<RjsCodeBlockPos>()
@@ -86,8 +105,6 @@ module RjsSession =
     let mutable typeErrorThrowVa = 0UL
     let mutable gcTrampolineVa = 0UL
     let mutable typeErrorDiagBaseVa = 0x500100000000UL
-    let mutable computedKeyWriteFlagVa = 0x500100800130UL
-    let mutable typedArrayFastCacheVa = 0x500122000000UL
     let mutable initialShapeCounter = 0UL
 
     let hashText (text: string) : int64 =
@@ -142,26 +159,53 @@ module RjsSession =
             Array.Copy(codeArr, 0, out, 0, codeLen)
         out
 
+    let bindImportSlot (key: string) : int64 =
+        let idx =
+            match importSlotByKey.TryGetValue key with
+            | true, existing -> existing
+            | false, _ ->
+                let fresh = nextImportSlotIdx
+                nextImportSlotIdx <- nextImportSlotIdx + 1u
+                importSlotByKey.[key] <- fresh
+                newImportSlots.Add { Key = key; SlotIndex = fresh }
+                fresh
+        int64 (importTableBaseVa + uint64 idx * 8UL)
+
     let beginRequest (req: RjsCompileRequest) =
         activeReq <- Some req
         codeLen <- 0
         relocs.Clear()
+        veneers.Clear()
         roDataBuf.Clear()
         permBuf.Clear()
         funcSlots.Clear()
         funcAddrByIdx.Clear()
-        funcMetaByIdx.Clear()
+        if (req.Flags &&& ReqFlagResetCaches) <> 0u then
+            funcMetaByIdx.Clear()
+            sourceAddresses.Clear()
         sources.Clear()
+        sourceIds.Clear()
         nameSymbolsOut.Clear()
-        nameSymByText.Clear()
-        nameTextBySym.Clear()
+        let delta = req.Flags &&& ReqFlagSeedDelta <> 0u
+        if delta then
+            // A speculative response may never have been installed. Only
+            // the next request's VM-supplied names are authoritative.
+            for name in unconfirmedNames do nameSymByText.Remove name |> ignore
+            for imp in newImportSlots do importSlotByKey.Remove imp.Key |> ignore
+            nextImportSlotIdx <- nextImportSlotIdx - uint32 newImportSlots.Count
+        else
+            nameSymByText.Clear()
+            importSlotByKey.Clear()
+            builtinByName.Clear()
+            nextImportSlotIdx <- 0u
+        unconfirmedNames.Clear()
+        internedNames.Clear()
+        numberLiterals.Clear()
         icSlots.Clear()
         icSlotByAddr.Clear()
         shapesOut.Clear()
         shapePropsOut.Clear()
-        importSlotByKey.Clear()
         newImportSlots.Clear()
-        builtinByName.Clear()
         wordCacheOut.Clear()
         globalIcOut.Clear()
         lazyStubsOut.Clear()
@@ -177,6 +221,7 @@ module RjsSession =
         permFreeCursor <- req.PermFreeCursor
         nextFuncIdx <- int req.NextFuncIdx
         nextSourceId <- int req.NextSourceId
+        for m in req.Modules do nextSourceId <- max nextSourceId (int m.SourceId + 1)
         nextIcSlotIndex <- int req.NextIcSlotIndex
         nextSymbolId <- max 1 (int req.NextSymbolId)
         initialShapeCounter <- req.NextShapeCounter
@@ -191,13 +236,19 @@ module RjsSession =
         typeErrorThrowVa <- req.TypeErrorThrowVa
         gcTrampolineVa <- req.GcTrampolineVa
         typeErrorDiagBaseVa <- req.TypeErrorDiagBaseVa
-        computedKeyWriteFlagVa <- req.ComputedKeyWriteFlagVa
-        typedArrayFastCacheVa <- req.TypedArrayFastCacheVa
+        Js.Runtime.Builtins.computedKeyWriteFlagAddr <- int64 req.ComputedKeyWriteFlagVa
+        Js.Runtime.Builtins.typedArrayFastCacheBase <- int64 req.TypedArrayFastCacheVa
+        Js.Runtime.Builtins.typedArrayCacheEpochAddr <- int64 req.TypedArrayFastCacheVa
+        Js.IR.LowCodeGen.configureExternalRuntime typeErrorDiagBaseVa bindImportSlot
+        Js.IR.LowCodeGen.setRuntimeContextAddress (int64 heapBaseVa - int64 Js.IR.RuntimeContextLayout.ContextSize)
+        Js.IR.LowCodeGen.setGcTrampoline (int64 gcTrampolineVa)
+        Js.IR.LowCodeGen.setICSlowPath (int64 icSlowGetVa)
+        Js.IR.LowCodeGen.setTypeErrorThrow (int64 typeErrorThrowVa)
 
         for b in req.Builtins do
             builtinByName.[b.Name] <- b
 
-        let mutable maxSlot = -1
+        let mutable maxSlot = int nextImportSlotIdx - 1
         for imp in req.ImportSlots do
             importSlotByKey.[imp.Key] <- imp.SlotIndex
             if int imp.SlotIndex > maxSlot then maxSlot <- int imp.SlotIndex
@@ -205,7 +256,6 @@ module RjsSession =
 
         for sym in req.NameSymbols do
             nameSymByText.[sym.Name] <- struct (int32 sym.SymbolId, int32 sym.StringBits, sym.Hash)
-            nameTextBySym.[int32 sym.SymbolId] <- sym.Name
             if int sym.SymbolId >= nextSymbolId then
                 nextSymbolId <- int sym.SymbolId + 1
 
@@ -271,7 +321,7 @@ module RjsSession =
             let bits = allocPermStringBits key
             let info = struct (symId, bits, h)
             nameSymByText.[key] <- info
-            nameTextBySym.[symId] <- key
+            unconfirmedNames.Add key
             nameSymbolsOut.Add {
                 SymbolId = uint32 symId
                 StringBits = uint32 bits
@@ -279,6 +329,32 @@ module RjsSession =
                 Flags = 0u
             }
             info
+
+    let allocInternedStringLiteral (text: string) =
+        let struct (_, bits, _) = internNameInfo text
+        let offset = int64 bits
+        internedNames.[offset] <- text
+        offset
+
+    let tryInternedName offset =
+        match internedNames.TryGetValue offset with
+        | true, text -> Some text
+        | _ -> None
+
+    let allocPermanentNumberLiteral (value: float) =
+        // Match Heap.AllocPermanentNumberBits, including the unaligned payload.
+        let bits = BitConverter.DoubleToInt64Bits value
+        match numberLiterals.TryGetValue bits with
+        | true, offset -> offset
+        | _ ->
+            align8List permBuf
+            let offset = int64 (int32 (permBaseVa + uint64 permFreeCursor + uint64 permBuf.Count - heapBaseVa))
+            addI32 permBuf (int32 Js.QuoteLang.TypedPtr.HeapHeader.numberHeader)
+            addI32 permBuf (int32 bits)
+            addI32 permBuf (int32 (bits >>> 32))
+            align8List permBuf
+            numberLiterals.Add(bits, offset)
+            offset
 
     let allocIcSlot () : int64 =
         let slotIdx = nextIcSlotIndex
@@ -293,7 +369,7 @@ module RjsSession =
         }
         va
 
-    let setNamedIcMeta (addr: int64) (name: string) =
+    let writeNamedIcMeta (addr: int64) (name: string) =
         let struct (_, nameStr, propHash) = internNameInfo name
         match icSlotByAddr.TryGetValue addr with
         | true, idx ->
@@ -304,24 +380,29 @@ module RjsSession =
                     NameStrBits = uint32 nameStr
                     PropHash = propHash
             }
-        | false, _ -> ()
+        | false, _ -> invalidOp "Named IC slot does not belong to this request"
+        propHash
 
-    let bindImportSlot (key: string) : int64 =
-        let idx =
-            match importSlotByKey.TryGetValue key with
-            | true, existing -> existing
-            | false, _ ->
-                let fresh = nextImportSlotIdx
-                nextImportSlotIdx <- nextImportSlotIdx + 1u
-                importSlotByKey.[key] <- fresh
-                newImportSlots.Add { Key = key; SlotIndex = fresh }
-                fresh
-        int64 (importTableBaseVa + uint64 idx * 8UL)
+    let setNamedIcMeta addr name = writeNamedIcMeta addr name |> ignore
 
     let tryGetBuiltin (name: string) : RjsBuiltinEntry option =
         match builtinByName.TryGetValue name with
         | true, b -> Some b
         | false, _ -> None
+
+    let builtinAddress name =
+        match tryGetBuiltin name with
+        | Some b -> int64 b.AddressVa
+        | None -> failwith ("Missing builtin address in RjsCompileRequest: " + name)
+
+    let configureTier () =
+        Js.IR.LowCodeGen.setFnApply (builtinAddress "fn_apply")
+        Js.IR.LowCodeGen.setToPrimStr (builtinAddress "to_primitive_string")
+        Js.IR.LowCodeGen.setToPrimNum (builtinAddress "to_primitive_number")
+        Js.IR.LowCodeGen.setOldAllocHandler (builtinAddress "gc_old_alloc")
+        Js.IR.LowCodeGen.setHeapExhaustedHandler (builtinAddress "rjs:heap_exhausted")
+        Js.IR.LowCodeGen.setExternalExecIntervals
+            (builtinAddress "rjs:exec_interval_count") (builtinAddress "rjs:exec_interval_table")
 
     let allocFuncSlot () : int =
         let idx = nextFuncIdx
@@ -340,6 +421,11 @@ module RjsSession =
     let setFuncMeta (idx: int) (formalBits: int) (sourceId: int) (sourceStart: int) (sourceEnd: int) =
         funcMetaByIdx.[idx] <- (formalBits, sourceId, sourceStart, sourceEnd)
 
+    let funcSource idx =
+        match funcMetaByIdx.TryGetValue idx with
+        | true, (_, sid, first, last) -> uint32 sid, uint32 first, uint32 last
+        | _ -> UInt32.MaxValue, 0u, 0u
+
     let updateFuncMetaSlowConstruct (idx: int) (slowConstruct: bool) =
         let metaSlowConstruct = 0x80000
         match funcMetaByIdx.TryGetValue idx with
@@ -350,34 +436,32 @@ module RjsSession =
             let f' = if slowConstruct then metaSlowConstruct else 0
             funcMetaByIdx.[idx] <- (f', -1, 0, 0)
 
-    let registerSource (text: string) : int =
-        let id = nextSourceId
-        nextSourceId <- nextSourceId + 1
-        sources.Add((if isNull text then "" else text), "", "")
-        id
+    let bindSource (m: RjsModuleEntry) (text: string) =
+        let id = int m.SourceId
+        sourceIds.[text] <- id
+        sources.[id] <- text
+        text
 
-    let setSourceMeta (sourceId: int) (url: string) (importBase: string) =
-        let rel = sourceId - (match activeReq with Some r -> int r.NextSourceId | None -> 0)
-        if rel >= 0 && rel < sources.Count then
-            let (txt, u, b) = sources.[rel]
-            sources.[rel] <- (txt, (if isNull url then u else url), (if isNull importBase then b else importBase))
+    let registerSource (text: string) : int =
+        match sourceIds.TryGetValue text with
+        | true, id -> id
+        | _ ->
+            let id = nextSourceId
+            nextSourceId <- id + 1
+            sources.[id] <- text
+            id
 
     let buildFuncSlotPatches () : RjsFuncSlotPatch[] =
-        let srcVaCache = Dictionary<int, uint64 * uint32>()
-        let baseSrcId = match activeReq with Some r -> int r.NextSourceId | None -> 0
-        let getSrcInfo (sid: int) =
-            match srcVaCache.TryGetValue sid with
-            | true, v -> v
-            | false, _ ->
-                let rel = sid - baseSrcId
-                if rel >= 0 && rel < sources.Count then
-                    let (txt, _, _) = sources.[rel]
-                    let va = allocRoDataUtf16 txt
-                    let v = (va, uint32 txt.Length)
-                    srcVaCache.[sid] <- v
-                    v
-                else
-                    (0UL, 0u)
+        let getSrcInfo sid =
+            match sourceAddresses.TryGetValue sid with
+            | true, info -> info
+            | _ ->
+                match sources.TryGetValue sid with
+                | true, txt ->
+                    let info = allocRoDataUtf16 txt, uint32 txt.Length
+                    sourceAddresses.[sid] <- info
+                    info
+                | _ -> 0UL, 0u
         let out = ResizeArray<RjsFuncSlotPatch>()
         let keys = funcAddrByIdx.Keys |> Seq.sort
         for idx in keys do
@@ -401,90 +485,76 @@ module RjsSession =
             }
         out.ToArray()
 
-    let emitCodeWithSites (code: byte[]) (length: int) (sites: IReadOnlyList<Js.Asm.Masm.ExternalSite>) : nativeint =
+    let private appendCode (code: byte[]) length =
         align16Code ()
-        let blockOff = codeLen
-        let blockVa = codeVaCursor + uint64 blockOff
-        ensureCodeCap (blockOff + length)
-        if length > 0 then
-            Array.Copy(code, 0, codeArr, blockOff, length)
-        if not (isNull sites) && sites.Count > 0 then
-            let asm = Js.Asm.Masm.current ()
-            for i = 0 to sites.Count - 1 do
-                let ext = sites.[i]
-                let site = ext.Site
-                let siteAddr = int64 blockVa + int64 site.Pos
-                asm.PatchSite(codeArr, blockOff, site, siteAddr, ext.Target)
-                let sk =
-                    match site.Kind with
-                    | Js.Asm.BackendInterface.ShortBranch -> 0uy
-                    | Js.Asm.BackendInterface.LongBranch -> 1uy
-                    | Js.Asm.BackendInterface.AddressOf -> 2uy
-                    | Js.Asm.BackendInterface.Imm64 -> 3uy
-                relocs.Add {
-                    SiteKind = sk
-                    TargetKind = 3uy // AbsoluteVa
-                    CodeOffset = uint32 (blockOff + site.Pos)
-                    TargetValue = uint64 ext.Target
-                }
-        codeLen <- blockOff + length
-        nativeint blockVa
+        let offset = codeLen
+        ensureCodeCap (offset + length)
+        Array.Copy(code, 0, codeArr, offset, length)
+        codeLen <- offset + length
+        offset
 
-// ---- Shim namespaces matching exact references from BaselineV4/Parser/JsIR ----
+    let private patchSite offset (site: Js.Asm.BackendInterface.Site) target =
+        let pos = offset + site.Pos
+        let siteAddr = int64 codeVaCursor + int64 pos
+        (Js.Asm.Masm.current ()).PatchSite(codeArr, offset, site, siteAddr, target)
+        let kind =
+            match site.Kind with
+            | Js.Asm.BackendInterface.ShortBranch -> 0uy
+            | Js.Asm.BackendInterface.LongBranch -> 1uy
+            | Js.Asm.BackendInterface.AddressOf -> 2uy
+            | Js.Asm.BackendInterface.Imm64 -> 3uy
+        relocs.Add {
+            SiteKind = kind
+            TargetKind = 3uy // AbsoluteVa
+            CodeOffset = uint32 pos
+            TargetValue = uint64 target
+        }
 
-namespace Js.Asm.Memory
+    // A guest code range may be outside direct-call reach of the runtime image.
+    // Keep both the branch and the absolute jump in the response's relocations.
+    let private patchExternal offset (ext: Js.Asm.Masm.ExternalSite) =
+        let site = ext.Site
+        let addr = int64 codeVaCursor + int64 (offset + site.Pos)
+        let asm = Js.Asm.Masm.current ()
+        let target =
+            if site.Kind <> Js.Asm.BackendInterface.LongBranch || asm.SiteReaches(site, addr, ext.Target) then
+                ext.Target
+            else
+                match veneers.TryGetValue ext.Target with
+                | true, va when asm.SiteReaches(site, addr, va) -> va
+                | _ ->
+                    let bytes, jump = asm.JumpAbs()
+                    let pos = appendCode bytes bytes.Length
+                    patchSite pos jump ext.Target
+                    let va = int64 codeVaCursor + int64 pos
+                    veneers.[ext.Target] <- va
+                    va
+        patchSite offset site target
 
-module ImportSlots =
-    [<Literal>]
-    let TableBase = 0x530000400000L
+    let emitCodeWithSites (code: byte[]) (length: int) (sites: IReadOnlyList<Js.Asm.Masm.ExternalSite>) : nativeint =
+        let offset = appendCode code length
+        if not (isNull sites) then
+            for i = 0 to sites.Count - 1 do patchExternal offset sites.[i]
+        nativeint (codeVaCursor + uint64 offset)
 
-    let bind (key: string) (_target: int64) : int64 =
-        Js.CompilerWorker.RjsSession.bindImportSlot key
+    let emitCodeWithSiteList (code: byte[]) (sites: Js.Asm.Masm.ExternalSite list) =
+        let offset = appendCode code code.Length
+        for site in sites do patchExternal offset site
+        nativeint (codeVaCursor + uint64 offset)
 
-namespace Js.Asm.Jit
-
-open System.Collections.Generic
-
-type JitCompiler() =
+/// Writes into the response, never into an executable mapping in the worker.
+type RjsJitCompiler() =
     member _.WriteCode(code: byte[]) : nativeint =
-        Js.CompilerWorker.RjsSession.emitCodeWithSites code code.Length (ResizeArray<Js.Asm.Masm.ExternalSite>())
+        RjsSession.emitCodeWithSites code code.Length null
 
     member _.WriteCodeSliceWithSites(code: byte[], length: int, sites: IReadOnlyList<Js.Asm.Masm.ExternalSite>) : nativeint =
-        Js.CompilerWorker.RjsSession.emitCodeWithSites code length sites
+        RjsSession.emitCodeWithSites code length sites
 
     member _.WriteCodeSliceWithSitesInPlace(code: byte[], length: int, sites: IReadOnlyList<Js.Asm.Masm.ExternalSite>) : nativeint =
-        Js.CompilerWorker.RjsSession.emitCodeWithSites code length sites
+        RjsSession.emitCodeWithSites code length sites
 
-    member this.WriteCodeWithSites(code: byte[], sites: Js.Asm.Masm.ExternalSite list) : nativeint =
-        this.WriteCodeSliceWithSites(code, code.Length, ResizeArray<Js.Asm.Masm.ExternalSite>(sites))
-
-namespace Js.QuoteLang.Compile
-
-type BuiltinMode =
-    | Normal
-    | LowLevelNoGc
-
-namespace Js.IR
-
-module LowCodeGen =
-    module State =
-        let dummy = 0
-
-    let typeErrorDiagPropHashAddr : uint64 =
-        Js.CompilerWorker.RjsSession.typeErrorDiagBaseVa + 8UL
-    let typeErrorDiagReasonAddr : uint64 =
-        Js.CompilerWorker.RjsSession.typeErrorDiagBaseVa + 16UL
-    let typeErrorDiagAuxAddr : uint64 =
-        Js.CompilerWorker.RjsSession.typeErrorDiagBaseVa + 24UL
-    let typeErrorDiagCallSiteAddr : uint64 =
-        Js.CompilerWorker.RjsSession.typeErrorDiagBaseVa + 40UL
-
-    let getTypeErrorThrow () : int64 =
-        int64 Js.CompilerWorker.RjsSession.typeErrorThrowVa
-    let getICSlowPath () : int64 =
-        int64 Js.CompilerWorker.RjsSession.icSlowGetVa
-    let getGcTrampoline () : int64 =
-        int64 Js.CompilerWorker.RjsSession.gcTrampolineVa
+    member _.WriteCodeWithSites(code: byte[], sites: Js.Asm.Masm.ExternalSite list) : nativeint =
+        RjsSession.emitCodeWithSiteList code sites
 
 namespace Js.Runtime
 
@@ -651,7 +721,6 @@ module FuncTable =
     let metaNoPrototype = 0x10000
     let metaSloppyOrdinary = 0x20000
     let metaPresent = 0x40000
-    let metaBaseAddress : int64 = int64 Js.CompilerWorker.RjsSession.funcMetaBaseVa
 
     let baseAddress () : nativeint =
         nativeint Js.CompilerWorker.RjsSession.funcTableBaseVa
@@ -665,6 +734,11 @@ module FuncTable =
     let patch (idx: int) (codeAddr: int64) =
         Js.CompilerWorker.RjsSession.patchFuncSlot idx codeAddr
 
+    let register (codeAddr: int64) =
+        let idx = allocSlot ()
+        patch idx codeAddr
+        idx
+
     let lookup (idx: int) : int64 =
         Js.CompilerWorker.RjsSession.lookupFuncSlot idx
 
@@ -677,11 +751,10 @@ module FuncTable =
     let registerSource (text: string) : int =
         Js.CompilerWorker.RjsSession.registerSource text
 
-    let setSourceUrl (sourceId: int) (url: string) =
-        Js.CompilerWorker.RjsSession.setSourceMeta sourceId url null
-
-    let setSourceImportBase (sourceId: int) (baseUrl: string) =
-        Js.CompilerWorker.RjsSession.setSourceMeta sourceId null baseUrl
+    // URL and import base are installed from the host's module graph, not
+    // from the parser's traversal order.
+    let setSourceUrl (_sourceId: int) (_url: string) = ()
+    let setSourceImportBase (_sourceId: int) (_baseUrl: string) = ()
 
     let setMeta (funcIdx: int) (formalBits: int) (sourceId: int) (sourceStart: int) (sourceEnd: int) =
         Js.CompilerWorker.RjsSession.setFuncMeta funcIdx formalBits sourceId sourceStart sourceEnd
@@ -730,10 +803,17 @@ module BuiltinRegistry =
         Mode: Js.QuoteLang.Compile.BuiltinMode option
     }
 
-    let getAddress (name: string) : int64 =
-        match Js.CompilerWorker.RjsSession.tryGetBuiltin name with
-        | Some b -> int64 b.AddressVa
-        | None -> failwith ("Missing builtin address in RjsCompileRequest: " + name)
+    let getAddress = Js.CompilerWorker.RjsSession.builtinAddress
+
+    let backend : Js.IR.Types.BuiltinRegistry =
+        { TryGetAddress = fun name ->
+            Js.CompilerWorker.RjsSession.tryGetBuiltin name
+            |> Option.map (fun b -> int64 b.AddressVa)
+          TryGetEffect = fun name ->
+            Js.CompilerWorker.RjsSession.tryGetBuiltin name
+            |> Option.map (fun b ->
+                if b.Flags &&& 1u <> 0u then Js.IR.Types.BuiltinCallEffect.NoSafepoint
+                else Js.IR.Types.BuiltinCallEffect.MaySafepoint) }
 
     let tryGet (name: string) : BuiltinEntry option =
         match Js.CompilerWorker.RjsSession.tryGetBuiltin name with
@@ -741,17 +821,9 @@ module BuiltinRegistry =
             Some {
                 Name = b.Name
                 Address = int64 b.AddressVa
-                Mode = Some (if (b.Flags &&& 1u) <> 0u then Js.QuoteLang.Compile.LowLevelNoGc else Js.QuoteLang.Compile.Normal)
+                Mode = Some (if (b.Flags &&& 1u) <> 0u then Js.QuoteLang.Compile.LowLevelNoGc else Js.QuoteLang.Compile.RuntimeGc)
             }
         | None -> None
-
-module Builtins =
-    let computedKeyWriteFlagAddr : int64 =
-        int64 Js.CompilerWorker.RjsSession.computedKeyWriteFlagVa
-    let typedArrayFastCacheBase : int64 =
-        int64 Js.CompilerWorker.RjsSession.typedArrayFastCacheVa
-    let typedArrayCacheEpochAddr : int64 =
-        int64 Js.CompilerWorker.RjsSession.typedArrayFastCacheVa
 
 namespace Js.Compile
 
@@ -760,14 +832,3 @@ module IcSlots =
         nativeint (Js.CompilerWorker.RjsSession.allocIcSlot ())
 
     let invalidateAllICSlots () : unit = ()
-
-module JsIRToHL =
-    let isTierLoopWorthProbing _maxNodes _threshold _siteId _fn = false
-    let canExtractTierLoopTail _siteId _body = false
-    let checkTierLoopPreEligibilityWithEnvs _maxNodes _allowed _local _parent _fn _loop _names : Result<unit, string> =
-        Error "tier disabled in worker"
-    let isTierLoopPreEligibleWithEnvs _maxNodes _allowed _local _parent _fn _loop _names = false
-    let isTierCallWorthProbing _maxNodes _threshold _fn = false
-    let checkTierFunctionPreEligibilityForThresholdWithEnvs _maxNodes _threshold _allowed _local _parent _fn : Result<unit, string> =
-        Error "tier disabled in worker"
-    let isTierFunctionPreEligibleForThresholdWithEnvs _maxNodes _threshold _allowed _local _parent _fn = false

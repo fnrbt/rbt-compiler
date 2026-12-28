@@ -46,6 +46,7 @@ let mutable private mapBase = 0n
 let mutable private mapCapacity = 0
 let mutable private mapUsed = 0
 let mutable private heapBaseForTable = 0n
+let mutable private generation = 0L
 let private retiredMapBases = ResizeArray<nativeint>()
 let private internCache = Dictionary<string, struct(int32 * int32 * int64)>(StringComparer.Ordinal)
 
@@ -96,6 +97,7 @@ let private zeroTablePrefixUnsafe (entriesToClear: int) =
         System.Span<byte>(tableBase.ToPointer(), byteCount).Clear()
 
 let private resetForHeapUnsafe () =
+    generation <- generation + 1L
     internCache.Clear()
     ensureTableAllocatedUnsafe ()
     zeroTablePrefixUnsafe (max count capacity)
@@ -249,8 +251,30 @@ let private ensureMapCapacityForInsertUnsafe () =
     if (mapUsed + 1) * 4 >= mapCapacity * 3 then
         rehashMapUnsafe (mapCapacity * 2) false
 
+/// A runtime-image restore can reuse the same addresses and counts for different
+/// names and shapes. External compilers must discard their previous world's seed.
+let worldGeneration () = lock nameSymbolsLock (fun () -> generation)
+
+/// Make room before an external installer writes entries into the live tables.
+let reserveForInstall (nextSymbol: int) =
+    lock nameSymbolsLock (fun () ->
+        ensureCapacityUnsafe nextSymbol
+        let mutable needed = mapCapacity
+        while (mapUsed + nextSymbol - count) * 4 >= needed * 3 do
+            needed <- needed * 2
+        if needed > mapCapacity then rehashMapUnsafe needed false
+        else writeContextUnsafe ())
+
+/// The installer has already filled both tables and published the new count.
+let adoptInstalled () =
+    lock nameSymbolsLock (fun () ->
+        let next = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.NameTableCount))
+        mapUsed <- mapUsed + next - count
+        count <- next)
+
 let restore (image: Snapshot) =
     lock nameSymbolsLock (fun () ->
+        generation <- generation + 1L
         internCache.Clear()
         ensureTableAllocatedUnsafe ()
         zeroTablePrefixUnsafe (max count capacity)

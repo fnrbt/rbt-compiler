@@ -4,6 +4,7 @@ open System
 open System.Collections.Generic
 open System.Text
 open Js.CompilerWorker.RjsAbi
+open Js.Compile
 
 // Pure extracted ES module graph lowering from js/Compile/Compile.fs:4427-4559
 // (NativeAOT-clean: zero sprintf/failwithf reflection).
@@ -185,12 +186,8 @@ let private decodeModuleSource (req: RjsCompileRequest) (srcShmBase: nativeint) 
     else
         Encoding.UTF8.GetString m.SourceUtf8
 
-let private compileRequestCore (req: RjsCompileRequest) (srcShmBase: nativeint) (srcShmBytes: int) (codeInShm: bool) : RjsCompileResponse =
-    if (req.Flags &&& ReqFlagResetCaches) <> 0u || lastCodeVaEnd = 0UL || req.CodeVaCursor < lastCodeVaEnd then
-        Js.Compile.BaselineV4.resetProcessLocalCachesForTesting ()
-    RjsSession.beginRequest req
-    let jit = Js.Asm.Jit.JitCompiler()
-    let deferBodies = (req.Flags &&& ReqFlagDeferFunctionBodies) <> 0u
+let private parseRequest (req: RjsCompileRequest) srcShmBase srcShmBytes =
+    let decode m = decodeModuleSource req srcShmBase srcShmBytes m |> RjsSession.bindSource m
     let cacheEntry = (req.Flags &&& ReqFlagCacheEntry) <> 0u
 
     let ast : Js.Lang.Ast.Program =
@@ -208,7 +205,7 @@ let private compileRequestCore (req: RjsCompileRequest) (srcShmBase: nativeint) 
             let entryMod = req.Modules.[int req.EntryModuleIndex]
             let entryUrl = entryMod.Url
             let entryBase = if String.IsNullOrEmpty entryMod.BaseUrl then entryUrl else entryMod.BaseUrl
-            let entrySrc = decodeModuleSource req srcShmBase srcShmBytes entryMod
+            let entrySrc = decode entryMod
             let resolveSpec (fromPath: string) (spec: string) =
                 match edgeMap.TryGetValue((fromPath, spec)) with
                 | true, tgt -> tgt
@@ -216,7 +213,7 @@ let private compileRequestCore (req: RjsCompileRequest) (srcShmBase: nativeint) 
                     if byUrl.ContainsKey spec then spec
                     else failwith ("Unresolved module import '" + spec + "' from '" + fromPath + "'")
             let readSrc (path: string) =
-                decodeModuleSource req srcShmBase srcShmBytes byUrl.[path]
+                decode byUrl.[path]
             let resolved = Js.Compile.ModuleLoader.resolveModulesFromUrl resolveSpec entryUrl entryBase entrySrc readSrc
             for i = 0 to resolved.Length - 1 do
                 let m = resolved.[i]
@@ -231,20 +228,61 @@ let private compileRequestCore (req: RjsCompileRequest) (srcShmBase: nativeint) 
             if req.Modules.Length = 0 then
                 failwith "No script source provided in RjsCompileRequest"
             let m = req.Modules.[0]
-            let src = decodeModuleSource req srcShmBase srcShmBytes m
-            Js.Lang.Parser.parse src
+            Js.Lang.Parser.parsePage (req.Flags &&& ReqFlagDeferFunctionBodies <> 0u) (decode m)
+    ast
+
+let private tiering flags : BaselineV4.TieringOptions option =
+    if flags &&& ReqFlagTierProbes = 0u then None
+    else
+        let calls, loops = BaselineV4.pageTierThresholds ()
+        if calls = 0 && loops = 0 then None
+        else
+            Some {
+                CallThreshold = calls; BackedgeThreshold = loops
+                Trace = Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1"
+                PrepareFunction = fun heap fn globals locals parents witness valid ->
+                    PageTier.prepareWorker (RjsJitCompiler()) heap fn.Parameters.Length witness valid (fun () ->
+                        JsIRToHL.tryCompileTierFunctionWithEnvs globals locals parents fn)
+                PrepareLoop = fun (heap, fn, loop, names, globals, locals, parents, witness, valid) ->
+                    let arity = names.Length + (if locals.IsEmpty then 0 else 1)
+                    PageTier.prepareWorker (RjsJitCompiler()) heap arity witness valid (fun () ->
+                        JsIRToHL.tryCompileTierLoopWithEnvs globals locals parents fn loop names)
+            }
+
+let private compileRequestCore (req: RjsCompileRequest) (srcShmBase: nativeint) (srcShmBytes: int) (codeInShm: bool) : RjsCompileResponse =
+    // Tier requests can be speculative. A concurrent baseline request may
+    // overtake one; never rewind the session or cache speculative addresses.
+    let speculative = req.Kind = KindTierSite
+    if not speculative && ((req.Flags &&& ReqFlagResetCaches) <> 0u || lastCodeVaEnd = 0UL || req.CodeVaCursor < lastCodeVaEnd) then
+        BaselineV4.resetProcessLocalCachesForTesting ()
+        PageTier.resetWorkerRoutines ()
+    RjsSession.beginRequest req
+    let jit = RjsJitCompiler()
 
     let shapeReg = Js.Object.Shape.ShapeRegistry()
     shapeReg.SyncCounter(int64 req.NextShapeCounter)
-    let opts = {
-        Js.Compile.BaselineV4.defaultCompileOptions with
-            ShapeRegistry = Some shapeReg
-            DeferFunctionBodies = deferBodies
-    }
-    let ir = Js.Compile.JsAstToJsIR.compileProgram ast
-    let result = Js.Compile.BaselineV4.compileProgramWithOptions jit opts ir
-    let entryPtr = jit.WriteCodeWithSites(result.Code, result.Sites)
-    let entryVa = uint64 entryPtr
+    Js.Object.Shape.registry <- shapeReg
+    let entryVa, unsupported, words =
+        match req.Kind with
+        | KindLazyFunctionBody ->
+            uint64 (BaselineV4.compileWorkerLazyBody jit shapeReg (int req.EntryModuleIndex)), 0u, 0u
+        | KindTierSite ->
+            match BaselineV4.prepareWorkerTier (int req.EntryModuleIndex) with
+            | Ok publish -> uint64 (publish ()), 0u, 0u
+            | Error reason -> failwith reason
+        | KindClassicScript | KindPageScript | KindEsModuleGraph ->
+            let opts = {
+                BaselineV4.defaultCompileOptions with
+                    ShapeRegistry = Some shapeReg
+                    DeferFunctionBodies = req.Flags &&& ReqFlagDeferFunctionBodies <> 0u
+                    Tiering = tiering req.Flags
+            }
+            let ir = JsAstToJsIR.compileProgram (parseRequest req srcShmBase srcShmBytes)
+            let result = BaselineV4.compileProgramWithOptions jit opts ir
+            let addr = jit.WriteCodeWithSites(result.Code, result.Sites)
+            Js.Runtime.FuncTable.registerCodePositions (int64 addr) result.Code.Length "" (ResizeArray result.Positions)
+            uint64 addr, uint32 result.UnsupportedCount, uint32 result.WordCount
+        | kind -> failwithf "unknown compiler request kind %d" kind
     let entryOff =
         if entryVa >= RjsSession.codeVaCursor then uint32 (entryVa - RjsSession.codeVaCursor)
         else 0u
@@ -261,7 +299,7 @@ let private compileRequestCore (req: RjsCompileRequest) (srcShmBase: nativeint) 
         RjsSession.shapesOut.Add {
             ShapeId = sh.Id
             TableIndex = uint32 (sh.Id >>> 8)
-            Flags = if sh.HasProto then 1u else 0u
+            Flags = (if sh.HasProto then 1u else 0u) ||| (if sh.IsProxy then 2u else 0u)
             SlotCount = uint32 sh.SlotCount
             PropCount = uint32 sh.PropertyMap.Count
             FirstPropIdx = firstPropIdx
@@ -269,13 +307,13 @@ let private compileRequestCore (req: RjsCompileRequest) (srcShmBase: nativeint) 
         }
     let funcPatches = RjsSession.buildFuncSlotPatches ()
     let totalCodeLen = RjsSession.codeLen
-    lastCodeVaEnd <- req.CodeVaCursor + uint64 totalCodeLen
+    if not speculative then lastCodeVaEnd <- req.CodeVaCursor + uint64 totalCodeLen
     let useShmCode = codeInShm && totalCodeLen > 0
     {
         Status = StatusOk
         ErrorMessage = ""
-        UnsupportedCount = uint32 result.UnsupportedCount
-        WordCount = uint32 result.WordCount
+        UnsupportedCount = unsupported
+        WordCount = words
         EntryVa = entryVa
         EntryCodeOffset = entryOff
         NewPermFreeCursor = RjsSession.permFreeCursor + uint32 RjsSession.permBuf.Count
@@ -296,7 +334,7 @@ let private compileRequestCore (req: RjsCompileRequest) (srcShmBase: nativeint) 
         Shapes = RjsSession.shapesOut.ToArray()
         ShapeProps = RjsSession.shapePropsOut.ToArray()
         ImportSlots = RjsSession.newImportSlots.ToArray()
-        WordCache = Array.empty
+        WordCache = RjsSession.wordCacheOut.ToArray()
         GlobalIcs = Array.empty
         LazyStubs = RjsSession.lazyStubsOut.ToArray()
         CodeBlocks = RjsSession.codeBlocksOut.ToArray()

@@ -253,6 +253,7 @@ let pack : Backend.LanguagePack =
               "js_increment", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
               "js_decrement", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
               "js_sloppy_this", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              "js_throw_missing_global", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
               // A script's `var` / function name on the global object, non-configurable
               // (Builtins, the global-declaration group); the HL tier calls it too.
               "baseline_global_var_create", bigIntBuiltin [0] BuiltinMetadata.ResultIsNonRoot

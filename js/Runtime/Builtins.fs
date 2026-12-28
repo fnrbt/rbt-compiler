@@ -15448,6 +15448,16 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 js_throw_integrity_error 1L |> ignore
             callIndirect1 arrShiftOrig (int64 arr)
 
+        // Resolve the intrinsic from the current realm only on failure. A
+        // script may replace the public constructor, and each throw is fresh.
+        let js_throw_missing_global (message: Js.QuoteLang.JsHeap.Value) =
+            let realm = Js.QuoteLang.JsHeap.runtimeContextGet Js.QuoteLang.JsHeap.RuntimeContextSlot.iteratorIntrinsics
+            let proto = Js.QuoteLang.JsHeap.arrayGet realm Js.QuoteLang.JsHeap.IteratorIntrinsic.errorReferencePrototype
+            let error = Js.QuoteLang.JsHeap.newObjectWithPrototype proto
+            Js.QuoteLang.JsHeap.defineOwnData error (Js.QuoteLang.JsHeap.nameLiteral "name") (Js.QuoteLang.JsHeap.stringLiteral "ReferenceError") |> ignore
+            Js.QuoteLang.JsHeap.defineOwnData error (Js.QuoteLang.JsHeap.nameLiteral "message") message |> ignore
+            Js.QuoteLang.JsHeap.throwValue error
+
         let descriptor_type_error (message: Js.QuoteLang.JsHeap.Value) =
             let error = Js.QuoteLang.JsHeap.newObjectWithPrototype
                             (Js.QuoteLang.JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype)

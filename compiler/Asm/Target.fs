@@ -29,6 +29,12 @@ let private parseArch (s: string) =
 /// The architecture of the running process.
 let host = processArch
 
+/// Set once before loading the backend in a compiler-only process. The
+/// execution host, not this process, validates its instruction set.
+let mutable private externalRuntime = false
+let useExternalRuntime () = externalRuntime <- true
+let hasExternalRuntime () = externalRuntime
+
 /// The architecture code is encoded for. Mutable only so tests can encode
 /// for the other target; never switch it while code is being emitted.
 let mutable current =

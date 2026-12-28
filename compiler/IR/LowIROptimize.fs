@@ -1686,8 +1686,8 @@ let private compareBranchExposureEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_EXPOSE_COMPARE_BRANCH") <> "0"
 
 let private isDirectBranchComparePrim = function
-    | LowOp(ICmp(W64, _))
-    | LowOp(ICmpU(W64, _)) -> true
+    | LowOp(ICmp((W32 | W64), _))
+    | LowOp(ICmpU((W32 | W64), _)) -> true
     | _ -> false
 
 let private literalOperand (facts: Map<VReg, int64>) = function
@@ -1802,10 +1802,31 @@ let private rewriteKnownLiterals (labelRefs: System.Collections.Generic.HashSet<
                     rebuildLiteralNode facts results node
                 else node
             results.RemoveRange(start, results.Count - start)
-            results.Add result
+            // After moving a comparison into the entry, bring its mask
+            // along too, unless another edge or sibling needs the binding.
+            match result with
+            | LetPrim(m, (LowOp(IAnd _) as op), args,
+                      MultiLabel((entry, [], (LetPrim(_, LowOp(ICmp _), [Vreg x; Lit 0L], _) as test)) :: rest))
+                when expose && m = x && not (labelRefs.Value.Contains entry)
+                     && not (rest |> List.exists (fun (_, ps, b) -> List.contains m ps || exprUsesVReg m b)) ->
+                revision <- revision + 1
+                results.Add(MultiLabel((entry, [], LetPrim(m, op, args, test)) :: rest))
+            | _ -> results.Add result
         | VisitLiterals(node, facts) ->
             match node with
             | _ when not expose && facts.IsEmpty -> results.Add node
+            // Keep both comparisons adjacent to the branch across an
+            // unreferenced entry. Do not move definitions used by siblings.
+            | LetPrim(a, p, args, LetPrim(b, q, args2, LetPrim(c, (LowOp(IAnd _) as mask),
+                  ([Vreg x; Vreg y] as ops), MultiLabel((entry, [], (CaseRawBool(Vreg z, _, _) as branch)) :: rest))))
+                when expose && a = x && b = y && c = z && isDirectBranchComparePrim p && isDirectBranchComparePrim q
+                     && not (labelRefs.Value.Contains entry)
+                     && not (rest |> List.exists (fun (_, ps, body) ->
+                         List.contains a ps || List.contains b ps || List.contains c ps ||
+                         exprUsesVReg a body || exprUsesVReg b body || exprUsesVReg c body)) ->
+                let moved = LetPrim(a, p, args, LetPrim(b, q, args2, LetPrim(c, mask, ops, branch)))
+                revision <- revision + 1
+                visit facts (MultiLabel((entry, [], moved) :: rest))
             | LetPrim(v, prim, _, (CaseRawBool(Vreg cond, thn, els) as branch))
                 when expose && cond = v && isDirectBranchComparePrim prim ->
                 exposed <- exposed + 1L
@@ -1813,8 +1834,12 @@ let private rewriteKnownLiterals (labelRefs: System.Collections.Generic.HashSet<
                 finish Map.empty branch  // the branch still tests the compare register
                 visit (Map.add v 1L facts) thn
                 visit (Map.add v 0L facts) els
-            | LetPrim(v, prim, args, MultiLabel((entry, pars, (CaseRawBool(Vreg cond, thn, els) as branch)) :: rest))
-                when expose && cond = v && isDirectBranchComparePrim prim
+            | LetPrim(v, prim, args, MultiLabel((entry, pars,
+                        ((CaseRawBool(Vreg cond, thn, els) | CaseTaggedBool(Vreg cond, thn, els)) as branch)) :: rest))
+                when expose && cond = v
+                     && (match branch with
+                         | CaseTaggedBool _ -> List.isEmpty pars
+                         | _ -> isDirectBranchComparePrim prim)
                      && not (labelRefs.Value.Contains entry)
                      && not (List.contains v pars)
                      && not (exprUsesVReg v thn || exprUsesVReg v els)
@@ -1822,6 +1847,9 @@ let private rewriteKnownLiterals (labelRefs: System.Collections.Generic.HashSet<
                 // Evaluate compare operands in their original scope. Its binder
                 // shadows any outer fact about v in every block, not just entry.
                 let moved = LetPrim(v, prim, withLiterals facts args, branch)
+                // No re-entry or parameter binding: even a coercing predicate
+                // executes exactly once. Only raw results get 0/1 facts above.
+                match branch with CaseTaggedBool _ -> exposed <- exposed + 1L | _ -> ()
                 revision <- revision + 1
                 visit (shadow facts v) (MultiLabel((entry, pars, moved) :: rest))
             | CaseTaggedBool(cond, thn, els) | CaseRawBool(cond, thn, els) when expose ->
@@ -2050,6 +2078,9 @@ type private BoolLabelSpec = {
     TrueLabel: string
     FalseLabel: string
     Raw: bool
+    ThenBody: Expr
+    ElseBody: Expr
+    Continuations: (string * VReg list * Expr) list
 }
 
 let private specializeBoolLabelParams enabled expr =
@@ -2084,26 +2115,33 @@ let private specializeBoolLabelParams enabled expr =
                     else
                         Some(trueName, falseName)
 
+                // A continuation can itself start a label group. Its entry
+                // is transparent only if no jump or unwind can re-enter it.
+                // Keep the remaining blocks once, shared by the two arms.
+                let selector p name body =
+                    let branch, rest =
+                        match body with
+                        | MultiLabel ((entry, [], (CaseRawBool _ | CaseTaggedBool _ as test)) :: tail)
+                            when not (protectedLabels.Contains entry)
+                                 && not ((getIndex()).Positions.ContainsKey entry) -> test, tail
+                        | _ -> body, []
+                    match branch with
+                    | CaseTaggedBool(Vreg cond, thn, els) | CaseRawBool(Vreg cond, thn, els)
+                        when cond = p && not (exprUsesVReg p thn || exprUsesVReg p els)
+                             && not (rest |> List.exists (fun (_, ps, b) -> List.contains p ps || exprUsesVReg p b)) ->
+                        tryFreshPair name
+                        |> Option.map (fun (t, f) ->
+                            name, { Param = p; TrueLabel = t; FalseLabel = f
+                                    Raw = (match branch with CaseRawBool _ -> true | _ -> false)
+                                    ThenBody = thn; ElseBody = els; Continuations = rest })
+                    | _ -> None
+
                 let candidates =
                     blocks
-                    |> List.choose (fun (name, pars, body) ->
-                        match pars, body, tryFreshPair name with
-                        | [p], CaseTaggedBool(Vreg cond, thn, els), Some(trueName, falseName)
-                            when cond = p
-                                 && name <> entryName
-                                 && not (protectedLabels.Contains name)
-                                 && not (exprUsesVReg p thn)
-                                 && not (exprUsesVReg p els) ->
-                            Some(name, { Param = p; TrueLabel = trueName; FalseLabel = falseName; Raw = false })
-                        | [p], CaseRawBool(Vreg cond, thn, els), Some(trueName, falseName)
-                            when cond = p
-                                 && name <> entryName
-                                 && not (protectedLabels.Contains name)
-                                 && not (exprUsesVReg p thn)
-                                 && not (exprUsesVReg p els) ->
-                            Some(name, { Param = p; TrueLabel = trueName; FalseLabel = falseName; Raw = true })
-                        | _ ->
-                            None)
+                    |> List.choose (function
+                        | name, [p], body when name <> entryName && not (protectedLabels.Contains name) ->
+                            selector p name body
+                        | _ -> None)
                     |> Map.ofList
 
                 if candidates.IsEmpty then
@@ -2158,16 +2196,10 @@ let private specializeBoolLabelParams enabled expr =
                             |> List.collect (fun (name, pars, body) ->
                                 match Map.tryFind name specs with
                                 | Some spec ->
-                                    match body with
-                                    | CaseTaggedBool(Vreg _, thn, els)
-                                    | CaseRawBool(Vreg _, thn, els) ->
-                                        specialized <- specialized + 1L
-                                        [
-                                            spec.TrueLabel, [], rewriteSites thn
-                                            spec.FalseLabel, [], rewriteSites els
-                                        ]
-                                    | _ ->
-                                        [name, pars, rewriteSites body]
+                                    specialized <- specialized + 1L
+                                    (spec.TrueLabel, [], rewriteSites spec.ThenBody) ::
+                                    (spec.FalseLabel, [], rewriteSites spec.ElseBody) ::
+                                    (spec.Continuations |> List.map (fun (n, ps, b) -> n, ps, rewriteSites b))
                                 | None ->
                                     [name, pars, rewriteSites body])
                         MultiLabel blocks'
@@ -2943,12 +2975,15 @@ let private optimizeProgramOnce (switches: BodyPassSwitches) (previous: Program 
         remaining <- remaining.Tail
     let main, mainStats = optimize (previous |> Option.map (fun p -> p.Main)) program.Main
     if profile then
-        eprintfn "[lowir-opt-profile] bodyVisits=%d bodyRewrites=%d functionRebuilds=%d bodyReuses=%d" visited rewritten functionRebuilds reused
+        System.Console.Error.WriteLine($"[lowir-opt-profile] bodyVisits={visited} bodyRewrites={rewritten} functionRebuilds={functionRebuilds} bodyReuses={reused}")
     (if isNull functions && obj.ReferenceEquals(main, program.Main) then program
      else { Functions = (if isNull functions then program.Functions else List.ofSeq functions); Main = main }),
     addStats funStats mainStats
 
-let optimizeProgramWithContractAndStats (contract: ProgramOptimizationContract) (program: Program) : Program * OptimizeStats =
+/// Latency-sensitive compilations can omit the repeat sweep. This never
+/// suppresses cleanup of newly inlined bodies.
+type OptimizationBudget = SingleSweep | Full
+let optimizeWithBudget budget (contract: ProgramOptimizationContract) (program: Program) : Program * OptimizeStats =
     let switches0 = readBodyPassSwitches ()
     let canInline =
         System.Environment.GetEnvironmentVariable("JS_LOWIR_INLINE_DIRECT") <> "0"
@@ -2973,7 +3008,7 @@ let optimizeProgramWithContractAndStats (contract: ProgramOptimizationContract) 
         else
             pass1, emptyStats
     let totalStats = addStats inlineStats0 (addStats stats1 inlineStats1)
-    if obj.ReferenceEquals(inlined1, inlined0) then
+    if obj.ReferenceEquals(inlined1, inlined0) || (budget = SingleSweep && not canInline) then
         inlined1, totalStats
     else
         let prevForPass2 =
@@ -2983,6 +3018,9 @@ let optimizeProgramWithContractAndStats (contract: ProgramOptimizationContract) 
         let switches2 = { switches0 with DevirtClosureTargets = devirtTargets inlined1 }
         let pass2, stats2 = optimizeProgramOnce switches2 prevForPass2 inlined1
         pass2, addStats totalStats stats2
+
+let optimizeProgramWithContractAndStats contract program =
+    optimizeWithBudget Full contract program
 
 let optimizeProgramWithStats (program: Program) : Program * OptimizeStats =
     optimizeProgramWithContractAndStats ProgramOptimizationContract.openWorld program

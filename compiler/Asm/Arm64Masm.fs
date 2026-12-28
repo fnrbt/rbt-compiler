@@ -274,6 +274,15 @@ let private emitFlags (c: Code) (cond: Cond) : AC =
         ldst c A.LdSt.Load acc X16 am   // x16 may be the address base: fine for a plain load
         c.E(A.cmpReg is64 ra X16)
         cmpCode cmp
+    | CMemEq(eq, w, m, n) ->
+        let acc = Width.bytes w
+        ldst c A.LdSt.Load acc X16 (address c acc m)
+        let value = match w with W8 -> n &&& 255 | W16 -> n &&& 65535 | _ -> n
+        if value >= 0 && value <= 4095 then c.E(A.cmpImm (w = W64) X16 value)
+        else
+            c.EA(A.movImm (w = W64) X17 (uint64 (int64 value)))
+            c.E(A.cmpReg (w = W64) X16 X17)
+        if eq then AC.EQ else AC.NE
     | CTest(zero, w, a, b) ->
         let ra = gp a
         match w with

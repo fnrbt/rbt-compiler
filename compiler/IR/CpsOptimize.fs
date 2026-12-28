@@ -1549,8 +1549,8 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
         let result = apply()
         match sw with
         | Some timer ->
-            eprintfn "[cps-opt-pass] iter=%d pass=%s ms=%d alloc_kb=%d %s" iteration name timer.ElapsedMilliseconds
-                ((System.GC.GetAllocatedBytesForCurrentThread() - allocated) / 1024L) (describe result)
+            let kb = (System.GC.GetAllocatedBytesForCurrentThread() - allocated) / 1024L
+            System.Console.Error.WriteLine($"[cps-opt-pass] iter={iteration} pass={name} ms={timer.ElapsedMilliseconds} alloc_kb={kb} {describe result}")
         | None -> ()
         result
 
@@ -1568,7 +1568,7 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
             runPass
                 "forward"
                 (fun () -> forwardJumpContinuations factsFor current)
-                (fun (_, forwarded, retargeted) -> sprintf "forwarded=%d retargeted=%d" forwarded retargeted)
+                (fun (_, forwarded, retargeted) -> $"forwarded={forwarded} retargeted={retargeted}")
         current <- optimized
         stats <- addPassStats stats { emptyPassStats with ContinuationsForwarded = forwarded; ContinuationAppsRetargeted = retargeted }
 
@@ -1577,7 +1577,7 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
             runPass
                 "inline"
                 (fun () -> inlineSingleUseContinuations factsFor options.MaxInlineNodes current)
-                (fun (_, inlined, substitutions) -> sprintf "inlined=%d substitutions=%d" inlined substitutions)
+                (fun (_, inlined, substitutions) -> $"inlined={inlined} substitutions={substitutions}")
         current <- optimized
         stats <- addPassStats stats { emptyPassStats with ContinuationsInlined = inlined; ContinuationBetaSubstitutions = substitutions }
 
@@ -1591,7 +1591,7 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
                         options.MaxMultiInlineTotalNodes
                         options.MaxMultiInlineUses
                         current)
-                (fun (_, inlined, substitutions) -> sprintf "inlined=%d substitutions=%d" inlined substitutions)
+                (fun (_, inlined, substitutions) -> $"inlined={inlined} substitutions={substitutions}")
         current <- optimized
         stats <- addPassStats stats { emptyPassStats with ContinuationsMultiInlined = inlined; ContinuationMultiBetaSubstitutions = substitutions }
 
@@ -1600,7 +1600,7 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
             runPass
                 "prune"
                 (fun () -> pruneContinuationParams factsFor current)
-                (fun (_, prunedParams, prunedArgs) -> sprintf "params=%d args=%d" prunedParams prunedArgs)
+                (fun (_, prunedParams, prunedArgs) -> $"params={prunedParams} args={prunedArgs}")
         current <- optimized
         stats <- addPassStats stats { emptyPassStats with ContinuationParamsRemoved = prunedParams; ContinuationArgsRemoved = prunedArgs }
 
@@ -1610,7 +1610,7 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
                 "cleanup"
                 (fun () -> cleanupFor current)
                 (fun (_, letsRemoved, primsRemoved, branchesFolded, visits) ->
-                    sprintf "lets=%d prims=%d branches=%d visits=%d" letsRemoved primsRemoved branchesFolded visits)
+                    $"lets={letsRemoved} prims={primsRemoved} branches={branchesFolded} visits={visits}")
         current <- optimized
         stats <- addPassStats stats {
             emptyPassStats with
@@ -1685,11 +1685,7 @@ let private runPasses (options: OptimizeOptions) (program: CpsProgram) =
             totalStats <- addPassStats totalStats iterationStats
             keepGoing <- shouldContinueIteration minResidualProgress iterationStats
             if trace && passStatsChanged iterationStats && not keepGoing && iterations < maxIterations then
-                eprintfn
-                    "[cps-opt] stopping after iter=%d residualProgress=%d minResidualProgress=%d"
-                    iterations
-                    (residualCleanupProgress iterationStats)
-                    minResidualProgress
+                System.Console.Error.WriteLine($"[cps-opt] stopping after iter={iterations} residualProgress={residualCleanupProgress iterationStats} minResidualProgress={minResidualProgress}")
 
     if profile then
         eprintfn "[cps-opt-profile] visits=%d rewrites=%d rebuilds=%d reused=%d" cleanupVisits cleanupRewrites cleanupRebuilds cleanupReuses

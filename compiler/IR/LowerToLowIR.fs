@@ -535,14 +535,13 @@ let lowerValues (ctx: LowerCtx) (vs: LValue list) : Low.Atom list =
 /// (`?.`) chains are desugared to an explicit
 /// nullish guard before the read reaches here, so they never throw.
 ///
-/// The six scratch vregs are allocated eagerly (call time, matching the other
+/// The scratch vregs are allocated eagerly (call time, matching the other
 /// linear lowerings) and captured by the returned wrapper, which the frame
 /// machinery invokes with the fully-lowered continuation.
 let private coercibleReadWrapper (ctx: LowerCtx) (objAtom: Low.Atom) : (Low.Expr -> Low.Expr) =
-    let tagReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
     let maskedReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
     let isNullishReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
-    let isNullReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
+    let lowBit = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
     let errNullReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Value)
     let errUndefReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Value)
     // The runtime context lives just below the heap base: field f is at
@@ -551,18 +550,18 @@ let private coercibleReadWrapper (ctx: LowerCtx) (objAtom: Low.Atom) : (Low.Expr
     // emits [R14 + d], so d is the field offset minus ContextSize.
     let ctxDisp (fieldOffset: int64) = fieldOffset - int64 RuntimeContextLayout.ContextSize
     fun getThenBody ->
-        // tag = objAtom & 7; (tag & 6) == 2 iff tag is null (010) or undefined (011).
+        // Bits 1..2 identify the nullish pair. Inspect bit 0 only on the
+        // throwing edge, so no separate tag has to survive the branch.
         let throwBranch =
-            Low.LetPrim(isNullReg, Low.LowOp(ICmp(W64, Eq)), [Low.Vreg tagReg; Low.Lit Tag.Null],
-                Low.CaseRawBool(Low.Vreg isNullReg,
-                    Low.LetHeapLoad(errNullReg, W64, Low.Lit 0L, ctxDisp typeErrorNullValueOffset,
-                        Low.ThrowWithUnwind(Low.Lit 0L, Low.Vreg errNullReg)),
+            Low.LetPrim(lowBit, Low.LowOp(IAnd W64), [objAtom; Low.Lit 1L],
+                Low.CaseRawBool(Low.Vreg lowBit,
                     Low.LetHeapLoad(errUndefReg, W64, Low.Lit 0L, ctxDisp typeErrorUndefinedValueOffset,
-                        Low.ThrowWithUnwind(Low.Lit 0L, Low.Vreg errUndefReg))))
-        Low.LetPrim(tagReg, Low.LowOp(IAnd W64), [objAtom; Low.Lit 7L],
-            Low.LetPrim(maskedReg, Low.LowOp(IAnd W64), [Low.Vreg tagReg; Low.Lit 6L],
-                Low.LetPrim(isNullishReg, Low.LowOp(ICmp(W64, Eq)), [Low.Vreg maskedReg; Low.Lit Tag.Null],
-                    Low.CaseRawBool(Low.Vreg isNullishReg, throwBranch, getThenBody))))
+                        Low.ThrowWithUnwind(Low.Lit 0L, Low.Vreg errUndefReg)),
+                    Low.LetHeapLoad(errNullReg, W64, Low.Lit 0L, ctxDisp typeErrorNullValueOffset,
+                        Low.ThrowWithUnwind(Low.Lit 0L, Low.Vreg errNullReg))))
+        Low.LetPrim(maskedReg, Low.LowOp(IAnd W64), [objAtom; Low.Lit 6L],
+            Low.LetPrim(isNullishReg, Low.LowOp(ICmp(W64, Eq)), [Low.Vreg maskedReg; Low.Lit Tag.Null],
+                Low.CaseRawBool(Low.Vreg isNullishReg, throwBranch, getThenBody)))
 
 let private bindContArgsAsLets (pars: Ident list) (args: LValue list) (body: LExpr) : LExpr =
     if pars.Length <> args.Length then
@@ -1403,7 +1402,8 @@ let resetProcessLocalStateForTesting () =
     preseedIndices <- []
 
 /// Lower a linear program to LowIR
-let lowerProgramWithOptimizationContract
+let lowerProgramWithBudget
+    (budget: LowIROptimize.OptimizationBudget)
     (optimizationContract: ProgramOptimizationContract)
     (prog: LProgram)
     (jsCallConvention: bool)
@@ -1621,7 +1621,7 @@ let lowerProgramWithOptimizationContract
           Low.Main = loweredMain }
 
     if LowIROptimize.optionsEnabled() then
-        let optimized, stats = LowIROptimize.optimizeProgramWithContractAndStats optimizationContract program
+        let optimized, stats = LowIROptimize.optimizeWithBudget budget optimizationContract program
         if LowIROptimize.traceEnabled() then
             eprintfn "%s" (
                 $"[lowir-opt] letAtom={stats.LetAtomsRemoved} litAtom={stats.LiteralBindingsForwarded} alias={stats.AliasBindingsForwarded} "
@@ -1634,6 +1634,9 @@ let lowerProgramWithOptimizationContract
         optimized
     else
         program
+
+let lowerProgramWithOptimizationContract contract prog jsCallConvention forceOneShotLabels =
+    lowerProgramWithBudget LowIROptimize.Full contract prog jsCallConvention forceOneShotLabels
 
 let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: bool) : Low.Program =
     lowerProgramWithOptimizationContract ProgramOptimizationContract.openWorld prog jsCallConvention forceOneShotLabels

@@ -5,6 +5,12 @@ open System.Runtime.InteropServices
 open Js.IR.Ident
 module HL = Js.IR.HighLang
 
+#if RJS_COMPILER_WORKER
+let allocNamedICSlot (name: string) =
+    let addr = Js.CompilerWorker.RjsSession.allocIcSlot ()
+    let hash = Js.CompilerWorker.RjsSession.writeNamedIcMeta addr name
+    hash, addr
+#else
 let private icNameMagic = 0x344E4943
 
 let private writeICMetadata (name: string) (addr: int64) =
@@ -20,6 +26,7 @@ let allocNamedICSlot (name: string) =
     let addr = int64 (Js.Compile.IcSlots.allocICSlot())
     let propHash = writeICMetadata name addr
     propHash, addr
+#endif
 
 let private registerShape (shapeRegistry: Js.Object.Shape.ShapeRegistry) (names: string list) =
     if not names.IsEmpty then
@@ -77,7 +84,9 @@ let private seedModuleCore (seedAll: bool) (shapeRegistry: Js.Object.Shape.Shape
                     tryRegisterStaticObjectSeq shapeRegistry objId body
                     original, false
                 | HL.JsPropGet(obj, name) when allow && inLoop ->
+#if !RJS_COMPILER_WORKER
                     Js.Runtime.StructuredClone.registerPropertyName name
+#endif
                     let hash, addr = allocNamedICSlot name
                     HL.ICGet(obj, hash, addr), true
                 | _ -> original, false

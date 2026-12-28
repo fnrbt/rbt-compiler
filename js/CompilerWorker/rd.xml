@@ -1,5 +1,14 @@
 <Directives xmlns="http://schemas.microsoft.com/netfx/2013/01/metadata">
   <Application>
+    <!-- Semantic-domain tags are enumerated at startup; codegen resolves these
+         layout fields by name when computing displacements for the target. -->
+    <Assembly Name="Compiler">
+      <Type Name="Js.IR.SemanticDomains+SemanticDomain" Dynamic="Required All" />
+      <Type Name="Js.IR.LowCodeGen+TypeErrorDiagRecord" Dynamic="Required All" />
+      <Type Name="Js.QuoteLang.TypedPtr+JsDynMapHeader" Dynamic="Required All" />
+      <Type Name="Js.QuoteLang.TypedPtr+JsLargeArrayHeader" Dynamic="Required All" />
+      <Type Name="Js.QuoteLang.TypedPtr+FSharpAggregateHeader" Dynamic="Required All" />
+    </Assembly>
     <Assembly Name="FSharp.Core">
       <Type Name="Microsoft.FSharp.Core.PrintfImpl+Specializations`3[[Microsoft.FSharp.Core.Unit, FSharp.Core],[System.String, System.Private.CoreLib],[System.String, System.Private.CoreLib]]" Dynamic="Required All">
         <Method Name="CaptureFinal1" Dynamic="Required All">
@@ -15,6 +24,9 @@
           <GenericArgument Name="System.Boolean, System.Private.CoreLib" />
         </Method>
         <Method Name="CaptureFinal1" Dynamic="Required All">
+          <GenericArgument Name="System.UInt64, System.Private.CoreLib" />
+        </Method>
+        <Method Name="CaptureFinal1" Dynamic="Required All">
           <GenericArgument Name="System.Object, System.Private.CoreLib" />
         </Method>
         <Method Name="OneStepWithArg" Dynamic="Required All">
@@ -28,6 +40,9 @@
         </Method>
         <Method Name="OneStepWithArg" Dynamic="Required All">
           <GenericArgument Name="System.Boolean, System.Private.CoreLib" />
+        </Method>
+        <Method Name="OneStepWithArg" Dynamic="Required All">
+          <GenericArgument Name="System.UInt64, System.Private.CoreLib" />
         </Method>
         <Method Name="OneStepWithArg" Dynamic="Required All">
           <GenericArgument Name="System.Object, System.Private.CoreLib" />

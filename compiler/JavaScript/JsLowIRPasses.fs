@@ -247,6 +247,7 @@ type private ValFact =
     | ConstVal of lit: int64
     | KnownSmi
     | KnownBool
+    | NonNullish
 
 let private factOfAtom (facts: ScopedMap<int, ValFact>) (atom: Atom) : ValFact voption =
     match atom with
@@ -554,6 +555,9 @@ let private inferJsPrimResultFact (facts: ScopedMap<int, ValFact>) (prim: Primop
         | Some "js_bitnot", [a] when isKnownSmiAtom facts a ->
             ValueSome KnownSmi
         // Note: js_shl and js_ushr can overflow 29-bit signed Smi range -> NOT marked KnownSmi.
+        // These operations return the realm's global object or a boxed
+        // receiver. The binding survives calls, not its shape or fields.
+        | Some "load_global_this", [] | Some "js_sloppy_this", [_] -> ValueSome NonNullish
         | Some "toBoolean", _ ->
             ValueSome KnownBool
         | _ ->
@@ -656,6 +660,34 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
                         aliases.Set(v.Id, canonicalVReg aliases src)
                 pushChildren e 1
                 work.Push(FoldVisit body)
+
+            // RequireObjectCoercible tests the tag, not the object's shape.
+            // On the false edge the same value stays non-nullish even across
+            // user calls. Never reuse the result of a getter or a shape test.
+            | LetPrim(mask, LowOp(IAnd W64), [Vreg obj; Lit 6L],
+                      (LetPrim(test, LowOp(ICmp(W64, Eq)), [Vreg m; Lit tag],
+                               (CaseRawBool(Vreg cond, bad, good) as branch)) as compare))
+                when tag = Tag.Null && m = mask && test = cond && obj.Kind = ValueKind.Value
+                     && mask <> obj && test <> obj && mask <> test ->
+                let fm = facts.Checkpoint()
+                let am = aliases.Checkpoint()
+                work.Push(FoldPopScope(fm, am))
+                removeAliasesPointingTo mask.Id
+                removeAliasesPointingTo test.Id
+                bindReset mask
+                bindReset test
+                // Keep both definitions until DCE: either may have other users.
+                pushChildren e 1
+                pushChildren compare 1
+                match facts.TryGet obj.Id with
+                | ValueSome NonNullish | ValueSome KnownSmi | ValueSome KnownBool ->
+                    branchFolds <- branchFolds + 1L
+                    work.Push(FoldVisit good)
+                | fact ->
+                    pushChildren branch 2
+                    let refined = if fact.IsNone then ValueSome NonNullish else fact
+                    work.Push(FoldEnterBranch(good, obj.Id, refined))
+                    work.Push(FoldEnterPlain bad)
 
             | LetPrim(v, prim, args, body) ->
                 let fm = facts.Checkpoint()
@@ -1415,6 +1447,8 @@ let private counterTest pars op args body =
         match body with
         | CaseTaggedBool(Vreg c, yes, no) ->
             ValueSome(i, cmp, limit, c, [], yes, no)
+        | LetPrim(a, p, [Vreg c], CaseTaggedBool(Vreg x, no, yes)) when isNot p && x = a ->
+            ValueSome(i, cmp, limit, c, [a], yes, no)
         | LetPrim(a, p, [Vreg c], LetPrim(b, q, [Vreg x], CaseTaggedBool(Vreg y, yes, no)))
             when isNot p && isNot q && x = a && y = b ->
             ValueSome(i, cmp, limit, c, [a; b], yes, no)

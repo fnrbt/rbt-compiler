@@ -75,7 +75,7 @@ let private baselineV4Enabled () =
 let private baselineCompilerEnabled () =
     useBaselineJIT || baselineV4Enabled()
 
-let private baselineV4DeferBodiesForSourceLength (sourceLength: int) =
+let baselineV4DeferBodiesForSourceLength (sourceLength: int) =
     let defaultThreshold = 8 * 1024
     match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES") with
     | "1" -> true
@@ -941,42 +941,26 @@ let private compileIRToCode optimizationContract (backend: IBackend) jsCallConve
     let code, sites, labelOffsets = compileProgramToBytesWithSites backend (getBuiltinRegistry()) lowProg jsCallConvention
     code, sites, labelOffsets, t1, t2, t3
 
-let private configureCommonJsLowering (heapBase: int64) =
-    Js.IR.LowCodeGen.setProxyShapeId (int64 Js.Object.Shape.registry.ProxyShape.Id)
-    LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
-    LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
-    LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
-    LowerToLowIR.funcTableSetMeta <- Js.Compile.JsIR.setFunctionMeta
-    LowerToLowIR.heapBaseAddr <- heapBase
-    LowerToLowIR.allocPermanentString <- allocInternedStringLiteral
-    Js.IR.CpsEmit.allocPermanentString <- allocInternedStringLiteral
-    Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
+let private pageRuntime : Js.Compile.PageTier.Runtime = {
+    GetBuiltins = getBuiltinRegistry
+    ContextBase = fun _ -> int64 contextPtr
+    InternString = allocInternedStringLiteral
+    AllocNumber = allocPermanentNumberLiteral
+    TryNamedWriteSlot = tryAllocNamedWriteICSlotByOffset
+    WriteCode = writeCodeWithSites
+    RegisterBlock = fun addr size labels sourceLabel offset ->
+        registerCodeBlock addr size labels
+        registerExternalPerfMapCodeBlock addr size (Map.ofList [sourceLabel, offset])
+}
 
 let private configureJsLowering jit =
     configureIndirectCallSafety jit
     // Snapshot/prelude code must remain process-relocatable; keep process-local IC/FuncTable fast paths off here.
-    Js.IR.LowCodeGen.clearAllocCallICSlot ()
     Js.IR.LowCodeGen.setFuncTableBase 0L
     Js.IR.LowCodeGen.clearTypeofStrings ()
     LowerToLowIR.allocNamedWriteICSlot <- None
     LowerToLowIR.allocNamedWriteICSlotByOffset <- None
-    configureCommonJsLowering (readCtx64 (int ContextOffsets.HeapBase))
-
-let private configureJsLoweringForPageTier (heapBase: int64) =
-    Js.IR.LowCodeGen.setAllocCallICSlot (fun () -> int64 (Js.Compile.IcSlots.allocICSlot()))
-    Js.IR.LowCodeGen.setFuncTableBase (int64 (Js.Runtime.FuncTable.baseAddress()))
-    Js.IR.LowCodeGen.setTypeofStrings {
-        Undefined = allocInternedStringLiteral "undefined"
-        Object = allocInternedStringLiteral "object"
-        Boolean = allocInternedStringLiteral "boolean"
-        Number = allocInternedStringLiteral "number"
-        String = allocInternedStringLiteral "string"
-        Function = allocInternedStringLiteral "function"
-        Symbol = allocInternedStringLiteral "symbol"
-    }
-    LowerToLowIR.allocNamedWriteICSlot <- Some Js.Compile.HlIcSeed.allocNamedICSlot
-    LowerToLowIR.allocNamedWriteICSlotByOffset <- Some tryAllocNamedWriteICSlotByOffset
-    configureCommonJsLowering heapBase
+    Js.Compile.PageTier.configureCommonJsLowering pageRuntime (readCtx64 (int ContextOffsets.HeapBase))
 
 let compileIRToMachineCodeWithOptimizationContractAndConvention
     (optimizationContract: ProgramOptimizationContract)
@@ -3142,245 +3126,12 @@ let private measureCompileUnitTicks enabled (work: unit -> unit) =
         work()
         0L
 
-let private scanMaxRegAndReturns (f: Low.FunDef) =
-    let mutable maxReg =
-        if List.isEmpty f.Params then 0
-        else (List.maxBy (fun (r: Low.VReg) -> r.Id) f.Params).Id
-    let mutable returns = 0
-    let work = System.Collections.Generic.Stack<Low.Expr>()
-    let note (r: Low.VReg) = maxReg <- max maxReg r.Id
-    work.Push f.Body
-    while work.Count <> 0 do
-        let node = work.Pop()
-        Low.nodeRegisters node note
-        match node with
-        | Low.Return _ -> returns <- returns + 1
-        | _ -> for child in snd (Low.exprStep node) do work.Push child
-    maxReg, returns
-
-let private wrapReturnAllocPtr (lastReg: int) (allocSlot: Low.Atom) (body: Low.Expr) =
-    // Some page callers (Function.prototype.call, B4 threaded words) reload R12
-    // from context at return. Other internal JIT callers consume live R12. Keep
-    // both current without copying the JS arguments into a wrapper frame.
-    let mutable last = lastReg
-    Low.rewriteBottomUp (fun changed child node ->
-        match node with
-        | Low.Return _ ->
-            let ptr = Low.VReg.stated last ValueKind.RawAddr
-            last <- last - 1
-            Low.LetAllocPtr(ptr, Low.Store(Js.IR.Types.W64, allocSlot, Low.Vreg ptr, node))
-        | _ when changed -> Low.mapChildren child node
-        | _ -> node) body
-
-/// B4 closures always supply themselves at [rbp+32], even when the closed
-/// optimized function doesn't capture anything. State the extra slot on the
-/// function, not the closure: JS metadata and every existing callee stay intact.
-/// The generic JS prologue handles missing and surplus arguments from argc.
-let private baselineCallableEntry witness (f: Low.FunDef) =
-    let maxReg, returns = scanMaxRegAndReturns f
-    // Closure conversion can already have inserted an unused env parameter
-    // in an escaping, capture-free function. In that case the original B4
-    // callee slot is exactly that parameter; inserting another shifts all args.
-    let parameters =
-        if f.EnvParam then f.Params
-        else f.Params.Head :: Low.VReg.stated (maxReg + 1) ValueKind.Value :: f.Params.Tail
-    let envParam = parameters.[1]
-    let allocSlot = Low.Lit (int64 contextPtr + int64 ContextOffsets.AllocPtr)
-    let isEnvSlotBuiltin prim =
-        match Low.primopBuiltinName prim with
-        | Some ("baseline_env_slot_get" | "baseline_env_slot_set") -> true
-        | _ -> false
-    let isClosureEnvBuiltin prim =
-        match Low.primopBuiltinName prim with
-        | Some "baseline_closure_env" -> true
-        | _ -> false
-    let bodyWithEnv =
-        Low.rewriteBottomUp (fun changed child node ->
-            match node with
-            | Low.LetPrim(dst, prim, _, cont) when isClosureEnvBuiltin prim ->
-                Low.LetAtom(dst, Low.Vreg envParam, child cont)
-            | Low.LetPrim(dst, prim, Low.Lit 0L :: restArgs, cont) when isEnvSlotBuiltin prim ->
-                Low.LetPrim(dst, prim, Low.Vreg envParam :: restArgs, child cont)
-            | Low.LetPrim(_, prim, args, _) when isEnvSlotBuiltin prim ->
-                failwithf "baselineCallableEntry: expected placeholder 0L first arg for env builtin, got %A" args
-            | _ when changed -> Low.mapChildren child node
-            | _ -> node) f.Body
-    // rewriteBottomUp visits siblings right-to-left. Number its returns
-    // backwards so the leftmost still receives the first fresh register.
-    let last = maxReg + (if f.EnvParam then 0 else 1) + returns
-    let body = wrapReturnAllocPtr last allocSlot bodyWithEnv
-    let witnessed =
-        match witness with
-        | Some address -> Low.Store(Js.IR.Types.W64, Low.Lit address, Low.Lit -1L, body)
-        | None -> body
-    { f with EnvParam = true; Params = parameters; Body = witnessed }
-
-/// Escaping pure child closures created inside a tiered function keep their
-/// ClosureConvert-derived ABI (matching their CallMeta), but must still sync
-/// AllocPtr before returning in case a BaselineV4 word called them directly.
-let private wrapEscapingChildEntry (f: Low.FunDef) =
-    let maxReg, returns = scanMaxRegAndReturns f
-    let allocSlot = Low.Lit (int64 contextPtr + int64 ContextOffsets.AllocPtr)
-    { f with Body = wrapReturnAllocPtr (maxReg + returns) allocSlot f.Body }
-
-// A JIT owns its code for its entire lifetime. Only the serialized page
-// compiler populates this table; helpers contain no world-specific JS values.
-let private pageRoutines =
-    System.Runtime.CompilerServices.ConditionalWeakTable<JitCompiler, Collections.Generic.Dictionary<SharedRoutine,int64>>()
-
-let private internPageRoutine (jit: JitCompiler) trace =
-    let cache = pageRoutines.GetOrCreateValue jit
-    fun key build ->
-        match cache.TryGetValue key with
-        | true, addr -> addr
-        | _ ->
-            // Only the outer group is a function. Inner labels must fall
-            // through to the epilogue, not receive implicit returns.
-            let body = Js.Asm.StructuredAsm.LabelBlock ["entry", build ()]
-            let cfg = Js.Asm.StructuredAsm.lowerToCfg "page_helper" Map.empty body
-            let bytes, sites, _ = Js.Asm.StructuredAsm.emitWithSites (Js.Asm.Backend.current ()) cfg
-            let addr = int64 (writeCodeWithSites jit bytes sites)
-            cache.Add(key, addr)
-            if trace then eprintfn "[tier-helper] bytes=%d %A" bytes.Length key
-            addr
-
-/// Compile only the selected FuncDef/continuation, never its containing script.
-/// The isolated module returns its single entry as an escaping closure. Its
-/// main is not executed; publish the native JS entry, not the module trampoline.
-/// Runs off-thread-safe HL/IC/CPS/Linearity/Lower/codegen under `hlCompileLock`
-/// (independent of BaselineV4's `compileLock`) and returns a main-thread publisher
-/// that writes executable code and registers blocks.
-let private preparePageTierCode
-    (jit: JitCompiler)
-    (heapBase: int64)
-    (arity: int)
-    (witness: int64 option)
-    (checkGeneration: unit -> bool)
-    (produce: unit -> Result<HL.Module * string, string>)
-    : Result<Js.Compile.BaselineV4.PreparedTierPublish, string> =
-    lock Js.Compile.BaselineV4.hlCompileLock (fun () ->
-        if not (checkGeneration ()) then
-            Error "stale tier generation"
-        else
-            let stamp () = if witness.IsSome then System.Diagnostics.Stopwatch.GetTimestamp() else 0L
-            // Attribute only this compiler thread, not concurrent page or worker activity.
-            let jitStart = if witness.IsSome then System.Runtime.JitInfo.GetCompilationTime(true) else TimeSpan.Zero
-            let allocStart = if witness.IsSome then GC.GetAllocatedBytesForCurrentThread() else 0L
-            let start = stamp ()
-            match produce () with
-            | Error reason -> Error reason
-            | Ok (prog, sourceLabel) ->
-                if not (checkGeneration ()) then
-                    Error "stale tier generation"
-                else
-                    // Use a local scratch ShapeRegistry so background compilation never mutates
-                    // Js.Object.Shape.registry or races with native Context ShapeCount updates.
-                    let scratchShapes = Js.Object.Shape.ShapeRegistry()
-                    let prog = Js.Compile.HlIcSeed.seedHotModule scratchShapes prog
-                    if not (checkGeneration ()) then
-                        Error "stale tier generation"
-                    else
-                        Js.Compile.JsIRToHL.ensureTierEnvBuiltinFacts ()
-                        configureJsLoweringForPageTier heapBase
-                        let contract = ProgramOptimizationContract.openWorld
-                        let prepared = stamp ()
-                        let cfg = Pipeline.compileToCfg prog
-                        let builtCfg = stamp ()
-                        let cps = Pipeline.compileCfg cfg
-                        let builtCps = stamp ()
-                        let linear = Linearity.linearizeProgramWithOptimizationContract contract cps
-                        let linearized = stamp ()
-                        let low, slots =
-                            LowerToLowIR.isolatedProgramTables (fun () ->
-                                let lowered = LowerToLowIR.lowerProgramWithOptimizationContract contract linear true false
-                                lowered, LowerToLowIR.getLinearityFuncTableIndices())
-                        let lowered = stamp ()
-                        if not (checkGeneration ()) then
-                            Error "stale tier generation"
-                        else
-                            let hasEnvBuiltin (body: Low.Expr) =
-                                let mutable found = false
-                                let work = System.Collections.Generic.Stack<Low.Expr>()
-                                work.Push body
-                                while not found && work.Count > 0 do
-                                    let node = work.Pop()
-                                    match node with
-                                    | Low.LetPrim(_, prim, _, _) ->
-                                        match Low.primopBuiltinName prim with
-                                        | Some ("baseline_env_slot_get" | "baseline_env_slot_set" | "baseline_closure_env") -> found <- true
-                                        | _ -> ()
-                                    | _ -> ()
-                                    if not found then Low.iterExprSteps work.Push node
-                                found
-                            let entryLabelOpt =
-                                if Map.containsKey sourceLabel slots then Some sourceLabel
-                                elif slots.Count = 1 then slots |> Map.toSeq |> Seq.tryHead |> Option.map fst
-                                else None
-                            match entryLabelOpt with
-                            | Some entryLabel ->
-                                let entry = low.Functions |> List.find (fun f -> f.Name = entryLabel)
-                                let frame = sprintf "this=%b env=%b direct=%b params=%d args=%d"
-                                                entry.ThisParam entry.EnvParam entry.DirectCallAbi entry.Params.Length arity
-                                let expected = arity + 1 + (if entry.EnvParam then 1 else 0)
-                                let mutable readsEnv = false
-                                if entry.EnvParam && entry.ThisParam && entry.Params.Length = expected then
-                                    let env = entry.Params.[1]
-                                    Low.iterRegisters (fun r -> if r = env then readsEnv <- true) entry.Body
-                                if readsEnv || entry.DirectCallAbi || not entry.ThisParam || entry.Params.Length <> expected then
-                                    Error (sprintf "%s: incompatible lowered closure frame (%s readsEnv=%b)" sourceLabel frame readsEnv)
-                                elif low.Functions |> List.exists (fun f -> f.Name <> entryLabel && hasEnvBuiltin f.Body) then
-                                    Error (sprintf "%s: env slot builtin escaped tier entry" sourceLabel)
-                                else
-                                    let functions =
-                                        low.Functions |> List.map (fun f ->
-                                            if f.Name = entryLabel then baselineCallableEntry witness f
-                                            elif Map.containsKey f.Name slots then wrapEscapingChildEntry f
-                                            else f)
-                                    let program = { low with Functions = functions }
-                                    let bytes, patches, labels =
-                                        withSharedRoutines (internPageRoutine jit witness.IsSome) (fun () ->
-                                            compileProgramToBytesWithSites (Js.Asm.Backend.current ()) (getBuiltinRegistry()) program true)
-                                    if not (checkGeneration ()) then
-                                        Error "stale tier generation"
-                                    else
-                                        let offset = Map.find entryLabel labels
-                                        if witness.IsSome then
-                                            let finished = stamp ()
-                                            let us a b = (b - a) * 1000000L / System.Diagnostics.Stopwatch.Frequency
-                                            let allocated = GC.GetAllocatedBytesForCurrentThread() - allocStart
-                                            let clrUs = (System.Runtime.JitInfo.GetCompilationTime(true) - jitStart).Ticks / 10L
-                                            eprintfn "[tier-compile] %s prepare=%dus cfg=%dus cps=%dus linear=%dus lower=%dus codegen=%dus total=%dus bytes=%d clr=%dus alloc=%d"
-                                                sourceLabel (us start prepared) (us prepared builtCfg) (us builtCfg builtCps)
-                                                (us builtCps linearized) (us linearized lowered) (us lowered finished)
-                                                (us start finished) bytes.Length clrUs allocated
-                                        Ok (fun () ->
-                                            if witness.IsSome then eprintfn "[tier-frame] %s %s" sourceLabel frame
-                                            let addr = int64 (writeCodeWithSites jit bytes patches)
-                                            registerCodeBlock addr bytes.Length labels
-                                            registerExternalPerfMapCodeBlock addr bytes.Length (Map.ofList [sourceLabel, offset])
-                                            for KeyValue(lbl, ftIdx) in slots do
-                                                match Map.tryFind lbl labels with
-                                                | Some lblOffset -> Js.Runtime.FuncTable.patch ftIdx (addr + int64 lblOffset)
-                                                | None -> ()
-                                            addr + int64 offset)
-                            | None -> Error (sprintf "%s: missing escaping tier entry in %d slots" sourceLabel slots.Count))
-
 let mutable private suppressPageTieringDepth = 0
 
 let withPageTieringSuppressed (f: unit -> 'T) : 'T =
     suppressPageTieringDepth <- suppressPageTieringDepth + 1
     try f ()
     finally suppressPageTieringDepth <- suppressPageTieringDepth - 1
-
-let private pageTieringDisabledByKillswitch () =
-    match Environment.GetEnvironmentVariable "JS_HOT_TIER" with
-    | "0" | "false" | "False" | "FALSE" -> true
-    | _ -> false
-
-let private pageTieringOptIn () =
-    match Environment.GetEnvironmentVariable "JS_HOT_TIER" with
-    | "1" | "true" | "True" | "TRUE" -> true
-    | _ -> false
 
 let private isBootstrapOrSnapshotContext () =
     suppressPageTieringDepth > 0
@@ -3396,20 +3147,10 @@ let private preInternJsIrToHlFixedStrings () =
         Js.Runtime.NameSymbols.internName s |> ignore
 
 let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
-    if pageTieringDisabledByKillswitch () || isBootstrapOrSnapshotContext () then
+    if isBootstrapOrSnapshotContext () then
         None
     else
-        let threshold name defaultValue =
-            match Environment.GetEnvironmentVariable name with
-            | null | "" -> defaultValue
-            | raw ->
-                match Int32.TryParse raw with
-                | true, n when n > 0 -> n
-                | true, _ -> 0
-                | false, _ -> defaultValue
-        // Avoid compiling short initialization bursts that finish before publication.
-        let defaultCall, defaultBackedge = if pageTieringOptIn () then 8000, 32000 else 0, 0
-        let calls, backedges = threshold "JS_HOT_CALL" defaultCall, threshold "JS_HOT_BACKEDGE" defaultBackedge
+        let calls, backedges = Js.Compile.BaselineV4.pageTierThresholds ()
         if calls = 0 && backedges = 0 then None
         else
             configureIndirectCallSafety jit
@@ -3417,10 +3158,10 @@ let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
             Some { CallThreshold = calls; BackedgeThreshold = backedges
                    Trace = Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1"
                    PrepareFunction = fun heapBase fn allowedGlobals localEnvs parentEnvs witness checkGen ->
-                        preparePageTierCode jit heapBase fn.Parameters.Length witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunctionWithEnvs allowedGlobals localEnvs parentEnvs fn)
-                   PrepareLoop = fun heapBase fn loop locals allowedGlobals localEnvs parentEnvs witness checkGen ->
+                        Js.Compile.PageTier.preparePageTierCode pageRuntime jit heapBase fn.Parameters.Length witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunctionWithEnvs allowedGlobals localEnvs parentEnvs fn)
+                   PrepareLoop = fun (heapBase, fn, loop, locals, allowedGlobals, localEnvs, parentEnvs, witness, checkGen) ->
                         let arity = locals.Length + (if Map.isEmpty localEnvs then 0 else 1)
-                        preparePageTierCode jit heapBase arity witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoopWithEnvs allowedGlobals localEnvs parentEnvs fn loop locals) }
+                        Js.Compile.PageTier.preparePageTierCode pageRuntime jit heapBase arity witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoopWithEnvs allowedGlobals localEnvs parentEnvs fn loop locals) }
 
 let private compileBaselineV4
     (jit: JitCompiler)

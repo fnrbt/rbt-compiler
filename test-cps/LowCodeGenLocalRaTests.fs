@@ -173,6 +173,59 @@ let private testDirectCompareBranchW32Outcomes () =
         "direct-cmp-w32-branch-outcomes"
         cases.Length
 
+let private testCompoundCompare () =
+    // Swapping the literal on the left must retain unsigned W32 semantics.
+    // The second comparison uses a constant that cannot be sign-extended.
+    let branch x y rhs yes no =
+        LetAtom(ri 1, Lit x, LetAtom(ri 2, Lit y,
+            LetPrim(ri 3, LowOp(ICmpU(W32, Lt)), [Lit 0x80000000L; Vreg (ri 1)],
+                LetPrim(ri 4, LowOp(ICmp(W64, Eq)), [rhs; Lit 0x100000001L],
+                    LetPrim(ri 5, LowOp(IAnd W32), [Vreg (ri 3); Vreg (ri 4)],
+                        CaseRawBool(Vreg (ri 5), yes, no))))))
+    for ra in [false; true] do
+        for x, y, expected in [0xffffffffL, 0x100000001L, 1L; 0L, 0x100000001L, 0L; 0xffffffffL, 1L, 0L] do
+            let code = branch x y (Vreg (ri 2)) (Return(Lit 1L)) (Return(Lit 0L))
+            requireEq "compound comparison" expected (runLow "compound" ra code).Result
+        let live = branch 0L 0x100000001L (Vreg (ri 2)) (Return(Lit 9L)) (Return(Vreg (ri 4)))
+        requireEq "live right predicate" 1L (runLow "compound-live" ra live).Result
+        let dependent = branch 0xffffffffL 0L (Vreg (ri 3)) (Return(Lit 9L)) (Return(Lit 3L))
+        requireEq "dependent predicate" 3L (runLow "compound-dependent" ra dependent).Result
+
+let private testFusedPredicates () =
+    let branch id = CaseRawBool(Vreg (ri id), Return(Lit 1L), Return(Lit 0L))
+    let check code expected = requireEq "fused predicate" expected (runLow "fused" true code).Result
+    for cmp, expected in [Eq, 1L; Ne, 0L] do
+        let main =
+            LetJsNewArray(r 0, [Lit 1L],
+                LetPrim(ra 1, LowBuiltin "heap_abs_from_ref", [Vreg (r 0)],
+                    LetLoad(ri 2, W8, Vreg (ra 1),
+                        LetPrim(ri 3, LowOp(ICmp(W32, cmp)), [Vreg (ri 2); Lit 4L], branch 3))))
+        check main expected
+        requireEq "stack header test" expected (runLow "header" false main).Result
+    let liveAddress =
+        LetJsNewArray(r 0, [Lit 1L],
+            LetPrim(ra 1, LowBuiltin "heap_abs_from_ref", [Vreg (r 0)],
+                LetLoad(ri 2, W8, Vreg (ra 1),
+                    LetPrim(ri 3, LowOp(ICmp(W32, Eq)), [Vreg (ri 2); Lit 4L],
+                        CaseRawBool(Vreg (ri 3), LetLoad(ri 4, W8, Vreg (ra 1), Return(Vreg (ri 4))), Return(Lit 0L))))))
+    check liveAddress 4L
+    let address = System.Runtime.InteropServices.Marshal.AllocHGlobal 8
+    try
+        System.Runtime.InteropServices.Marshal.WriteInt64(address, -1L)
+        for w, n, expected in [W8, 255L, 1L; W8, -1L, 0L; W16, 65535L, 1L; W32, -1L, 0L; W64, -1L, 1L] do
+            check (LetLoad(ri 1, w, Lit(int64 address),
+                       LetPrim(ri 2, LowOp(ICmp(W64, Eq)), [Vreg (ri 1); Lit n], branch 2))) expected
+    finally
+        System.Runtime.InteropServices.Marshal.FreeHGlobal address
+    for x, lo, hi, expected in [0L, 1L, 3L, 0L; 1L, 1L, 3L, 1L; 3L, 1L, 3L, 0L;
+                               -2L, 1L, 0xffffffffL, 1L; 2L, 2L, 2L, 0L; 5L, 4L, 2L, 0L] do
+        check (LetPrim(ri 1, LowOp(ICmpU(W32, Ge)), [Lit x; Lit lo],
+                   LetPrim(ri 2, LowOp(ICmpU(W32, Lt)), [Lit x; Lit hi],
+                       LetPrim(ri 3, LowOp(IAnd W32), [Vreg (ri 1); Vreg (ri 2)], branch 3)))) expected
+    for w, bits, expected in [W32, 0x100000000L, 0L; W64, 0x100000000L, 1L; W64, -1L, 1L] do
+        check (LetPrim(ri 1, LowOp(IAnd w), [Lit 0x100000000L; Lit bits],
+                   LetPrim(ri 2, LowOp(ICmp(w, Ne)), [Vreg (ri 1); Lit 0L], branch 2))) expected
+
 let private materializedCmp width unsignedCmp cmp left right =
     let op = if unsignedCmp then ICmpU(width, cmp) else ICmp(width, cmp)
     LetAtom(ri 1, Lit right,
@@ -821,10 +874,14 @@ let private testColoredJoinSpills () =
                                 LetPrim(r 3005, LowBuiltin "arr_get_index", [Vreg rootInStack; Lit 0L],
                                     LetPrim(ri 3011, LowOp(IAdd W64), [Vreg (r 3004); Vreg (r 3005)],
                                         LetPrim(ri 3012, LowOp(IAdd W64), [Vreg (ri 3011); Vreg (ri 2003)], result)))))))))
+    // The two live arrays must survive both the short-lived tagged spills
+    // and the collection in consume. Each temporary feeds the next allocation.
+    let mutable churn = GotoArgs(label 0, List.init width (fun j -> Lit (int64 j + 1L)))
+    for i = 95 downto 0 do
+        let item = if i = 0 then Vreg rootInStack else Vreg (r (4000 + i - 1))
+        churn <- LetJsNewArray(r (4000 + i), [item], churn)
     let blocks =
-        [ yield ("start", [],
-                 LetJsNewArray(rootInStack, [Lit (smi 23L)],
-                     GotoArgs(label 0, List.init width (fun j -> Lit (int64 j + 1L)))))
+        [ yield ("start", [], LetJsNewArray(rootInStack, [Lit (smi 23L)], churn))
           // Emit the consumer before its predecessor: its safepoints and
           // loads still need the exact home the producer will assign.
           yield "consume", [], yieldResult
@@ -1033,6 +1090,8 @@ let runAll () =
         testDirectTemporaryConsumers ()
         testDirectCompareBranchOutcomes ()
         testDirectCompareBranchW32Outcomes ()
+        testCompoundCompare ()
+        testFusedPredicates ()
         testMaterializedUnsignedCompareOutcomes ()
         testDirectCompareBranchShrinks ()
         testDirectPrimBranchShrinks ()

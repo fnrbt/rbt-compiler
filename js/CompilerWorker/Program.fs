@@ -350,6 +350,14 @@ let private runOsChanLoop (chanCap: uint64) : int =
 #endif
 
 let private runMemPipeLoop (fd: int) : int =
+    // Linux MemPipe is shared memory: it has no kernel EOF when a browser
+    // crashes. The parent's redirected stdin is a lifetime signal only.
+    if Environment.GetEnvironmentVariable("RBT_RJS_PARENT_PIPE") = "1" then
+        let watch = Threading.Thread(fun () ->
+            use input = Console.OpenStandardInput()
+            if input.ReadByte() = -1 then Environment.Exit 0)
+        watch.IsBackground <- true
+        watch.Start()
     match Rbt.Ipc.LinuxMemPipe.attachFd fd true true with
     | Error e ->
         Console.Error.WriteLine("[RJS-WORKER] MemPipe attach failed: " + e)

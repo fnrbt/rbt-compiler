@@ -1874,6 +1874,29 @@ let private testBoolLabelParamSplitRewritesGotoArgsAfterPrim () =
          && falseBlockExists
          && desugars)
 
+let private testNestedPredicateJoin () =
+    let body after =
+        MultiLabel [
+            "entry", [], CaseRawBool(Vreg (r 0),
+                LetPrim(r 1, LowOp(ICmpU(W32, Lt)), [Vreg (r 2); Lit 3L],
+                    LetAtom(r 3, Vreg (r 1), GotoArgs("join", [Vreg (r 3)]))),
+                GotoArgs("join", [Lit 0L]))
+            "join", rs [10], MultiLabel [
+                "test", [], CaseRawBool(Vreg (r 10), GotoArgs("end", [Lit 7L]), GotoArgs("end", [Lit 9L]))
+                "end", rs [11], after
+            ]
+        ]
+    let optimized, stats = optimize (body (Return(Vreg (r 11))))
+    let protectedJoin after =
+        let _, s = optimize (body after)
+        s.LabelBoolParamsSpecialized = 0L
+    expect "LowIR threads copied 32-bit predicates through nested joins, preserving re-entry and live values"
+        (stats.CompareBranchesExposed > 0L && stats.LabelBoolParamsSpecialized = 1L
+         && countGoto "join" optimized = 0
+         && (tryFindMultiLabelBlock "end" optimized |> Option.isSome)
+         && protectedJoin (Return(Vreg (r 10)))
+         && protectedJoin (Goto "test"))
+
 let private testBoolLabelParamSplitMixedLiterals () =
     let body =
         MultiLabel [
@@ -3323,6 +3346,7 @@ let runAll () =
       testConstantLabelParamPreservesProtectedCatchLabel
       testBoolLabelParamSplitCompareSelector
       testBoolLabelParamSplitRewritesGotoArgsAfterPrim
+      testNestedPredicateJoin
       testBoolLabelParamSplitMixedLiterals
       testBoolLabelParamSplitKeepsTaggedJsFalseTruthiness
       testBoolLabelParamPreservesProtectedCatchLabel

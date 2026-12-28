@@ -210,17 +210,9 @@ let private compileFunctionBlocks (name: Ident) (params: Var list) (conv: FunCon
     let tEmit = mark ()
     let threshold = cpsPhaseTraceThresholdMs ()
     if cpsPhaseTraceEnabled () && tEmit >= threshold then
-        eprintfn
-            "[cps-phase] '%s' blocks=%d cfg=%dms box=%dms dom=%dms df=%dms ssa=%dms emit=%dms total=%dms"
-            (Ident.toLabel name)
-            (List.length blocks)
-            tCfg
-            (tBox - tCfg)
-            (tDom - tBox)
-            (tDf - tDom)
-            (tSsa - tDf)
-            (tEmit - tSsa)
-            tEmit
+        System.Console.Error.WriteLine(
+            $"[cps-phase] '{Ident.toLabel name}' blocks={blocks.Length} cfg={tCfg}ms box={tBox - tCfg}ms dom={tDom - tBox}ms "
+            + $"df={tDf - tDom}ms ssa={tSsa - tDf}ms emit={tEmit - tSsa}ms total={tEmit}ms")
     result
 
 /// Compile main blocks (not wrapped in a function)
@@ -240,16 +232,9 @@ let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExp
     let tEmit = mark ()
     let threshold = cpsPhaseTraceThresholdMs ()
     if cpsPhaseTraceEnabled () && tEmit >= threshold then
-        eprintfn
-            "[cps-phase] '<main>' blocks=%d cfg=%dms box=%dms dom=%dms df=%dms ssa=%dms emit=%dms total=%dms"
-            (List.length blocks)
-            tCfg
-            (tBox - tCfg)
-            (tDom - tBox)
-            (tDf - tDom)
-            (tSsa - tDf)
-            (tEmit - tSsa)
-            tEmit
+        System.Console.Error.WriteLine(
+            $"[cps-phase] '<main>' blocks={blocks.Length} cfg={tCfg}ms box={tBox - tCfg}ms dom={tDom - tBox}ms "
+            + $"df={tDf - tDom}ms ssa={tSsa - tDf}ms emit={tEmit - tSsa}ms total={tEmit}ms")
     result
 
 // ============================================================================

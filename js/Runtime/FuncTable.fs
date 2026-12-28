@@ -57,6 +57,8 @@ type Snapshot =
 /// Get the base address of the function table (stable — never reallocated)
 let baseAddress () : nativeint = tablePtr
 
+let slotCount () = lock tableLock (fun () -> count)
+
 /// Allocate a slot (placeholder), return its index. Address set later via patch.
 let allocSlot () : int =
     lock tableLock (fun () ->
@@ -151,6 +153,15 @@ let registerSource (text: string) : int =
     lock sourcesLock (fun () ->
         sources.Add({ Text = text; Native = 0n; Length = text.Length })
         sources.Count - 1)
+
+/// Worker function metadata points into the installed read-only data. Only
+/// reserve the source ids here so concurrent parser jobs cannot reuse them.
+let reserveSourceIds (length: int) =
+    lock sourcesLock (fun () ->
+        let first = sources.Count
+        for _ = 1 to length do
+            sources.Add({ Text = ""; Native = 0n; Length = 0 })
+        first)
 
 let private materializeSource (entry: SourceEntry) =
     if entry.Native = 0n then

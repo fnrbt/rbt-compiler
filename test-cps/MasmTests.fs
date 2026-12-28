@@ -485,6 +485,14 @@ let condCases =
             |> List.map (fun x -> { x with Mem = [ 8, vb ] })
           for big in [ 0x123456789AL; MIN ] do
             yield! condConsumers (sprintf "CCmp %A W64 big imm 0x%X" c big) (CCmp(c, W64, Reg.R1, Imm big)) [ Reg.R1, 0x1234L ] [] (cmpRef c W64 0x1234L big) [] Reg.R0
+      for w in [ W8; W16; W32; W64 ] do
+        for n in [ 0; 255; 65535; -1; Int32.MinValue ] do
+          for equal in [true; false] do
+            let value = int64 n ^^^ (if w = W64 then 0L else 0x100000000L)
+            let expected = (mask w value = mask w (int64 n)) = equal
+            yield! condConsumers (sprintf "CMemEq %A %d %b" w n equal) (CMemEq(equal, w, Mem.at Reg.R3 8, n))
+                       [ Reg.R3, scratchAddr ] [] expected [] Reg.R0
+            |> List.map (fun x -> { x with Mem = [ 8, value ] })
       // condition operand aliasing the destination
       for (va, vb) in cmpVals do
         yield case (sprintf "setCond dst=operand LeU 0x%X imm 0x%X" va vb) [ Reg.R1, va ] (fun m -> m.Emit(setCond (CCmp(LeU, W64, Reg.R1, Imm vb)) Reg.R1)) [ Reg.R1, (if cmpRef LeU W64 va vb then 1L else 0L) ]

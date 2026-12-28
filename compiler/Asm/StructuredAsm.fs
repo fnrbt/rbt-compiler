@@ -26,7 +26,8 @@ type S =
     | CallSym of string
     | CallLabel of string  // Call internal function by label
     | CallLeaf of byte[]   // Shared, position-independent leaf body (without its ret)
-    | CallAddr of int64    // Direct call to absolute address
+    | CallAddr of int64    // Load the target into R0 and call through it
+    | CallRelative of int64  // PC-relative external call; linker supplies a veneer if needed
     | MovAddrSlot of Reg * int64  // Fixed-size movabs slot, optionally rewritten to RIP-relative LEA
     | LeaLabel of Reg * string  // Load address of label into register (LEA with RIP-relative)
     | CallExternalSym of string
@@ -59,7 +60,8 @@ type CInstr =
     | CRaw of byte[]
     | CCallSym of string
     | CCallLabel of int     // Call internal function by block index (resolved during lowering)
-    | CCallAddr of int64    // Direct call to absolute address
+    | CCallAddr of int64
+    | CCallRelative of int64
     | CMovAddrSlot of Reg * int64  // Fixed-size movabs slot, optionally rewritten to RIP-relative LEA
     | CLeaLabel of Reg * int  // LEA reg, [rip + block] (resolved during lowering)
     | CCallExternalSym of string
@@ -247,6 +249,7 @@ let private lowerStmt (ctx: LowerCtx) (stmt: S) (cur: int) : int =
             | CallLabel label -> appendInstr ctx c (CCallLabel (resolveLabel ctx label))
             | CallLeaf body -> appendInstr ctx c (ctx.Leaves.Call(ctx.Blocks, body))
             | CallAddr addr -> appendInstr ctx c (CCallAddr addr)
+            | CallRelative addr -> appendInstr ctx c (CCallRelative addr)
             | MovAddrSlot(reg, addr) -> appendInstr ctx c (CMovAddrSlot(reg, addr))
             | LeaLabel(reg, label) -> appendInstr ctx c (CLeaLabel(reg, resolveLabel ctx label))
             | CallExternalSym sym -> appendInstr ctx c (CCallExternalSym sym)
@@ -304,7 +307,7 @@ let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : 
     while countStack.Count > 0 do
         sNodeCount <- sNodeCount + 1
         match countStack.Pop() with
-        | Nil | Instr _ | SpillLoad _ | SpillStore _ | Goto _ | Ret | CallSym _ | CallLabel _ | CallLeaf _ | CallAddr _ | MovAddrSlot _ | LeaLabel _
+        | Nil | Instr _ | SpillLoad _ | SpillStore _ | Goto _ | Ret | CallSym _ | CallLabel _ | CallLeaf _ | CallAddr _ | CallRelative _ | MovAddrSlot _ | LeaLabel _
         | CallExternalSym _ | LeaExternalSym _ | MovSymAddr _ | SafepointMark _ -> ()
         | Br _ -> ()
         | Seq(a, b) -> countStack.Push(a); countStack.Push(b)
@@ -409,6 +412,10 @@ type private BlockOrder = {
 }
 
 let private blockPlacement (func: CFunc) (isRoot: bool[]) : BlockOrder =
+    let calls index =
+        func.Blocks.[index].Insns.Exists(function
+            | CCallAddr _ | CCallLabel _ | CCallRelative _ | CCallExternalSym _ | CCallSym _ | CSafepointMark _ -> true
+            | _ -> false)
     // Iterative DFS ordering from entry
     let n = func.Blocks.Length
     let visited = Array.zeroCreate<bool> n
@@ -431,6 +438,12 @@ let private blockPlacement (func: CFunc) (isRoot: bool[]) : BlockOrder =
 
                 match func.Blocks.[idx].Term with
                 | Some (CJmp tgt) -> succs.Add(tgt)
+                | Some (CJcc(((CCmp _ | CMemEq _ | CTest _) as cond), t, f))
+                    when not visited.[t] && not isRoot.[t] && calls f && not (calls t) ->
+                    // Keep a call-free path contiguous past a slow call.
+                    func.Blocks.[idx].Term <- Some(CJcc(Cond.negate cond, f, t))
+                    succs.Add(t)
+                    succs.Add(f)
                 | Some (CJcc(_, t, f)) ->
                     // Prefer the false arm next so conditional branches can
                     // fall through on the common miss path in test chains.
@@ -507,7 +520,7 @@ let private instrSize (masm: IMasm) instr =
     match instr with
     | CRaw bytes -> bytes.Length
     | CCallSym _ -> masm.InstrAlign
-    | CCallLabel _ -> (fst (masm.CallRel())).Length
+    | CCallLabel _ | CCallRelative _ -> (fst (masm.CallRel())).Length
     | CCallAddr _ -> (fst (masm.MovImm64Fixed(callAddrReg, 0UL))).Length + (masm.CallReg callAddrReg).Length
     | CMovAddrSlot(reg, _) -> (fst (masm.MovImm64Fixed(reg, 0UL))).Length
     | CLeaLabel(reg, _) -> (fst (masm.LeaRel reg)).Length
@@ -698,6 +711,7 @@ let private emitCore (backend: IBackend) (func: CFunc) : byte[] * ResizeArray<Ma
                 // Unresolved symbol call: placeholder padding.
                 appendBytes (masm.Nops masm.InstrAlign) |> ignore
             | CCallLabel blockIdx -> placeTo (masm.CallRel()) blockIdx
+            | CCallRelative addr -> placeExternal (masm.CallRel()) addr |> ignore
             | CCallAddr addr ->
                 // Fixed-size slot: callAddrReg := addr (patchable); call callAddrReg.
                 placeExternal (masm.MovImm64Fixed(callAddrReg, uint64 addr)) addr |> ignore

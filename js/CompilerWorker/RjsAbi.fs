@@ -35,6 +35,12 @@ let KindPageScript = 1u
 let KindEsModuleGraph = 2u
 [<Literal>]
 let KindLazyFunctionBody = 3u
+[<Literal>]
+let KindTierSite = 4u
+[<Literal>]
+let ReqFlagTierProbes = 256u
+[<Literal>]
+let ReqFlagSeedDelta = 512u
 
 // Request flags
 [<Literal>]
@@ -262,6 +268,13 @@ type RjsLazyStubMeta = {
     StubCodeOffset: uint32
 }
 
+/// RJS1 deferred compilation records: flags=0 denotes a lazy body. Tier
+/// probes (bit 0) carry site, function and loop IDs instead of a source span.
+/// Bit 1 selects OSR, bit 2 requests an execution witness.
+let tierDescriptor (site:int) (funcId:int) (ftIdx:int) (loop:int option) (threshold:int) trace : RjsLazyStubMeta =
+    { FtIdx = uint32 ftIdx; SourceId = uint32 site; SourceStart = uint32 funcId
+      SourceEnd = uint32 (defaultArg loop 0); Name = ""; StubCodeOffset = uint32 threshold
+      Flags = 1u ||| (if loop.IsSome then 2u else 0u) ||| (if trace then 4u else 0u) }
 type RjsCodeBlockPos = {
     StartVa: uint64
     Length: uint32

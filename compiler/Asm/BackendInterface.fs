@@ -19,6 +19,8 @@ type Cond =
     /// abstract register (A64 loads into backend scratch). For hot leaves with
     /// no free register, e.g. comparing against RuntimeContext fields.
     | CCmpMem of Cmp * Width * Reg * Mem
+    /// Compare memory to a sign-extended immediate at the given width.
+    | CMemEq of equal: bool * Width * Mem * int32
     /// (a AND b) == 0 when `zero`, else (a AND b) != 0.
     | CTest of zero: bool * Width * Reg * Operand
     /// Float comparison (see FCmp for NaN semantics).
@@ -87,6 +89,7 @@ module Cond =
         match normalize c with
         | CCmp(cmp, w, a, b) -> CCmp(Cmp.negate cmp, w, a, b)
         | CCmpMem(cmp, w, a, m) -> CCmpMem(Cmp.negate cmp, w, a, m)
+        | CMemEq(eq, w, m, n) -> CMemEq(not eq, w, m, n)
         | CTest(z, w, a, b) -> CTest(not z, w, a, b)
         | CFloat(f, p, a, b) -> CFloat(FCmp.negate f, p, a, b)
         | CAddOverflows _ | CSubOverflows _ | CMulOverflows _ ->

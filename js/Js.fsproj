@@ -59,6 +59,7 @@
     <Compile Include="Compile\IcSlots.fs" />
     <Compile Include="Compile\HlIcSeed.fs" />
     <Compile Include="Compile\BaselineV4.fs" />
+    <Compile Include="Compile\PageTier.fs" />
     <Compile Include="Compile\Compile.fs" />
     <Compile Include="Compile\BridgeClass.fs" />
     <Compile Include="Runtime\ObjectDef.fs" />

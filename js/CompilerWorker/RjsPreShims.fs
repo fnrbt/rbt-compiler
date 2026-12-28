@@ -1,18 +1,4 @@
-// ============================================================================
-// Pure zero-reflection pre-shims needed before JsHeap.fs / Parser.fs / JsIR.fs
-// in Js.CompilerWorker (RJS_COMPILER_WORKER).
-// ============================================================================
-
 namespace Js.QuoteLang
-
-open System
-
-module QuoteLang =
-    [<AttributeUsage(AttributeTargets.Method, Inherited = false)>]
-    type QuoteBuiltinAttribute() = inherit Attribute()
-
-    [<AttributeUsage(AttributeTargets.Parameter, Inherited = false)>]
-    type JsCallableAttribute() = inherit Attribute()
 
 module LangIntrinsicsRuntime =
     // Exact mirror of js/QuoteRuntime/LangIntrinsicsRuntime.fs constants.
