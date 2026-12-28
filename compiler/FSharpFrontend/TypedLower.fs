@@ -7855,7 +7855,7 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
 
 /// An intrinsic's result, in the representation its TYPE says it has. Everything downstream reads
 /// a value's shape off the checker's type, but a shared emitter returns whatever collection it
-/// happened to build: `List.distinct` hands back the resize array it accumulated into, and
+/// happened to build: an emitter may hand back the resize array it accumulated into, and
 /// reading that as the cons list its type promises is reading garbage. The emitter's own shape
 /// says what was built; convert when the two disagree about the collection kind.
 and private conformToResultShape (resultShape: ValueShape) (lowered: LoweredExpr) : HL.Expr =
@@ -8973,7 +8973,7 @@ and private lowerCollectionOp env (e: FSharpExpr) (colMod: SymbolKeys.Collection
             | FSharpCollectionRev, [ source ] ->
                 return! immediate (fun src -> expect (tryLowerCollectionRevValue src) "rev") source
             | FSharpCollectionDistinct, [ source ] ->
-                return! immediate (fun src -> expect (tryLowerCollectionDistinctValue src) "distinct") source
+                return! withSource (lowerOrderedKeys None wantsArray) source
             | FSharpCollectionContains, [ item; source ] ->
                 let! itemValue = valueOf env item
                 let! src = immediateSequenceValue env source
@@ -9033,7 +9033,7 @@ and private lowerCollectionOp env (e: FSharpExpr) (colMod: SymbolKeys.Collection
             | FSharpCollectionCollect, [ f; source ] ->
                 return! withApplier lowerListCollectValue f source
             | FSharpCollectionCountBy, [ f; source ] ->
-                return! withApplier lowerListCountByValue f source
+                return! withSource (lowerOrderedKeys (Some(applierOf env f)) wantsArray) source
             | FSharpCollectionSortBy, [ f; source ] ->
                 return! withSource (lowerSortWith (ByKey(applierOf env f)) wantsArray) source
             | FSharpCollectionSortWith, [ f; source ] ->
@@ -9073,6 +9073,62 @@ and private lowerCollectionOp env (e: FSharpExpr) (colMod: SymbolKeys.Collection
             | Some lowered -> return lowered
             | None -> return! runStandard ()
         | None -> return! runStandard ()
+    }
+
+/// Distinct and countBy never delete: the table's entries are dense, in first-seen order.
+/// Keep the original key on a hit. Once counting stops, entries are immutable (key,count)
+/// tuples and can be returned directly, without copying the keys or rebuilding prefixes.
+and private lowerOrderedKeys (projection: Applier option) wantsArray (source: LoweredExpr) : Lowering<LoweredExpr> =
+    let srcId, curId = freshIdent "keys_source", freshIdent "keys_cursor"
+    let cursor = sourceCursor source srcId curId
+    let itemId, keyId = freshIdent "keys_item", freshIdent "keys_key"
+    let tableId, hashId, foundId = freshIdent "keys_table", freshIdent "keys_hash", freshIdent "keys_found"
+    let item = { Expr = HL.Var itemId; Shape = arrayElementShape source.Shape }
+    let table, key, hash, found = HL.Var tableId, HL.Var keyId, HL.Var hashId, HL.Var foundId
+    lowering {
+        let! projected =
+            match projection with
+            | Some apply -> apply UnknownValue [ item ]
+            | None -> Lowering.result item
+        let shape = projected.Shape
+        let fns = hashTableFnsOf shape int32Shape
+        let find = HL.PlainClosureCall(HL.Var fns.FindHashed, [ table; key; hash ])
+        let lookup =
+            match shape with
+            | FloatValue | RawFloat64Value ->
+                // F# structural equality, unlike Dictionary's default comparer, separates NaNs.
+                HL.IfRawBool(structuralEq shape key key, find, intLit 0L)
+            | _ -> find
+        let hit =
+            match projection with
+            | None -> intLit 0L
+            | Some _ ->
+                let count = hashValueOfEntry shape int32Shape found
+                hashEntrySetInt found (int64 (compactRecordFieldSlotCount shape)) (rawAdd count (intLit 1L))
+        let add = HL.PlainClosureCall(HL.Var fns.AddNew, [ table; key; intLit 1L; hash ])
+        let step =
+            HL.Let([ itemId ], cursor.Item,
+                HL.Let([ keyId ], projected.Expr,
+                    HL.Let([ hashId ], tableKeyHash shape key,
+                        HL.Let([ foundId ], lookup,
+                            HL.Seq(HL.IfRawBool(rawNonZero found, hit, emitIgnored add (intLit 0L)), cursor.Advance)))))
+        let! output =
+            if wantsArray then
+                let readEntry _ (args: LoweredExpr list) =
+                    let entry = args.Head.Expr
+                    match projection with
+                    | None -> Lowering.result { Expr = slottedTupleGet [shape] entry 0; Shape = shape }
+                    | Some _ -> Lowering.result { Expr = entry; Shape = TupleValue [shape; int32Shape] }
+                lowerArrayMapValueWithResultShape readEntry UnknownValue { Expr = hashTableEntries table; Shape = hashTableEntriesShape }
+            else
+                let kind = if projection.IsSome then DictionaryValue(shape, int32Shape) else HashSetValue shape
+                Lowering.result (hashTableToListValue { Expr = table; Shape = kind })
+        let body =
+            HL.Let([ srcId ], cursor.Source,
+                HL.Let([ tableId ], hashTableNew (),
+                    HL.Let([ curId ], cursor.Start,
+                        HL.Seq(HL.rawBoolWhileLoop cursor.HasMore step, output.Expr))))
+        return { output with Expr = body }
     }
 
 /// Stable bottom-up mergesort. Insertion sort small runs, then merge backwards using a

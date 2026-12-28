@@ -101,6 +101,58 @@ let private cases : (string * string list * string list * int64 * int64) list =
         "    if same a { A = x; B = 42 } && same nan nan && not (same x 0)"
         "       && not (same [| x |] [| x |]) then 1 else 0" ],
       1L, 1L
+      "ordered keys: projection effects, equal arrays and first representative",
+      [],
+      [ "let main (x: int) ="
+        "    let mutable visits = 0"
+        "    let project i = visits <- visits * 10 + i; [| i % 3 |]"
+        "    let keys = [| [| x |]; [| 1 |]; [| x |] |]"
+        "    let unique = Array.distinct keys"
+        "    let counts = List.countBy project [2; 1; 5; 3; 4]"
+        "    keys.[0].[0] <- 7"
+        "    if unique = [| [| 7 |]; [| 1 |] |] && counts = [([| 2 |],2); ([| 1 |],2); ([| 0 |],1)]"
+        "    then visits else -1" ],
+      2L, 21534L
+      "ordered keys: wide hash collisions, float NaNs and signed zero",
+      [],
+      [ "let main (x: int) ="
+        "    let a = int64 x"
+        "    let b = a + 4294967297L"
+        "    let keys = [| b; a; b; b; a |]"
+        "    let floats = [nan; 0.; nan; -0.]"
+        "    if Array.distinct keys = [| b; a |] && List.countBy id (Array.toList keys) = [(b,3); (a,2)]"
+        "       && List.length (List.distinct floats) = 3"
+        "       && (Array.countBy id (List.toArray floats) |> Array.map snd) = [| 1; 2; 1 |]"
+        "    then 1 else 0" ],
+      2L, 1L
+      "ordered keys: colliding custom equality keeps the first key",
+      [],
+      [ "[<CustomEquality; NoComparison>]"
+        "type Key ="
+        "    { Id: int; Index: int }"
+        "    override a.GetHashCode() = 5"
+        "    override a.Equals(b:obj) = match b with | :? Key as k -> a.Id = k.Id | _ -> false"
+        "let main (x: int) ="
+        "    let keys = Array.init (3*x) (fun i -> { Id = i % x; Index = i })"
+        "    let distinct = Array.distinct keys"
+        "    let counts = List.countBy id (Array.toList keys)"
+        "    let mutable i = 0"
+        "    for (key,count) in counts do"
+        "        if key.Index = i && distinct.[i].Index = i && count = 3 then i <- i + 1"
+        "    i" ],
+      23L, 23L
+      "ordered keys: rehash and collect while projecting record keys",
+      [],
+      [ "type Key = { Value: int; Prefix: string }"
+        "let main (x: int) ="
+        "    let project i = { Value = i % x; Prefix = System.String(Array.create 100 'k') }"
+        "    let items = Array.init (x * 40) id |> Array.toList"
+        "    let counts = List.countBy project items"
+        "    let mutable i = 0"
+        "    for (key,count) in counts do"
+        "        if key.Value = i && count = 40 && key.Prefix.Length = 100 then i <- i + 1"
+        "    i" ],
+      257L, 257L
       "unit callback property is invoked and reads constructor globals",
       [],
       [ "let seed = ref 7"
