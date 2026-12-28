@@ -1397,8 +1397,8 @@ let private wordGlobalDeclarationAddrs = Array.zeroCreate<int64> 6
 let mutable private wordGlobalLexicalInitAddr = 0L
 let mutable private wordGlobalBindingDeleteAddr = 0L
 let mutable private wordSemanticCallAddr = 0L
-let mutable private wordCallFromStackAddr = 0L
-let mutable private wordCallNoThisFromStackAddr = 0L
+let private wordCallFromStack = Array.zeroCreate<int64> 3
+let private wordCallNoThisFromStack = Array.zeroCreate<int64> 3
 let mutable private wordConstructNoThisFromStackAddr = 0L
 let mutable private wordSemanticObjectAddr = 0L
 let mutable private wordSemanticArrayAddr = 0L
@@ -2562,8 +2562,8 @@ let resetProcessLocalCachesForTesting () =
         wordGlobalLexicalInitAddr <- 0L
         wordGlobalBindingDeleteAddr <- 0L
         wordSemanticCallAddr <- 0L
-        wordCallFromStackAddr <- 0L
-        wordCallNoThisFromStackAddr <- 0L
+        Array.Clear wordCallFromStack
+        Array.Clear wordCallNoThisFromStack
         wordConstructNoThisFromStackAddr <- 0L
         wordSemanticObjectAddr <- 0L
         wordSemanticArrayAddr <- 0L
@@ -3615,8 +3615,8 @@ let private emitNamedReadReceiver (buf: B4Asm) =
     buf.Load32(Reg.R1, Reg.R8, 0)
     nonHeap, ordinary
 
-/// Named-read IC word. R0 = symbol, R9 = per-site slot (including the
-/// propHash used by ic_slow_get). R7 = receiver, R0 returns the value.
+/// Named-read IC word. R6 = symbol, R9 = per-site slot (including the
+/// propHash used by ic_slow_get). R0 carries the receiver and returns the value.
 /// Keep the receiver in its stack home for every collecting path, including
 /// getter calls. The result replaces it in the caller's stack cache.
 let private compileNamedReadICWord (jit: JitCompiler) =
@@ -3634,10 +3634,11 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     if icSlowGetAddr = 0L then
         failwith "BaselineV4 IC: ic_slow_get not yet compiled"
 
-    // --- Inputs: RAX = symbol_idx, R9 = ic_slot_addr ---
     // Ordinary-object monomorphic hits never need `currentNameSymbolDisp` stored
     // upfront; it is populated only on non-ordinary receivers or IC/dynmap slow paths.
 
+    buf.Mov(Reg.R7, Reg.R0)
+    buf.Mov(Reg.R0, Reg.R6)
     buf.Store(evalSp, -8, Reg.R7)
     let jneNonHeapPatch, jeOrdinaryObjectFastPatch = emitNamedReadReceiver buf
 
@@ -3705,8 +3706,27 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Load32(Reg.R2, Reg.R9, (int32 icSlotEntryCountOffset))
     icMissPatches.Add(buf.Branch(C.isZero Reg.R2))
 
+    // The first own-slot hit falls through. Keep the symbol and receiver
+    // intact for a deleted slot (hole 7), which requires a semantic lookup.
+    let emitOwnShapeEntryHit entry =
+        buf.Load32(Reg.R2, Reg.R9, (entryByteOffset entry))
+        buf.Load32(Reg.R11, Reg.R8, 8)
+        buf.AddR(Reg.R11, heapBase)
+        buf.LoadX(W32, false, Reg.R11, Reg.R11, Reg.R2, 1, -4)
+        icMissPatches.Add(buf.Branch(C.cmpI Eq Reg.R11 7))
+        buf.Mov(Reg.R0, Reg.R11)
+        buf.Return()
+
+    let emitShapeHit entry =
+        buf.Load32(Reg.R2, Reg.R9, (entryProtoOffset entry))
+        let guarded = buf.Branch(C.notZero Reg.R2)
+        emitOwnShapeEntryHit entry
+        guarded
+
     buf.Load32(Reg.R11, Reg.R9, (entryShapeOffset 0))
-    let jeEntry0Patch = buf.Branch(C.cmpR32 Eq Reg.R1 Reg.R11)
+    let shapeMiss = buf.Branch(C.cmpR32 Ne Reg.R1 Reg.R11)
+    let guardedFirst = emitShapeHit 0
+    buf.PatchHere(shapeMiss)
     buf.Load32(Reg.R11, Reg.R9, (entryProtoOffset 0))
     let jeEntry0DynMapShapeMissPatch = buf.Branch(C.cmpI Eq Reg.R11 ownDynMapICGuardId)
 
@@ -3731,19 +3751,6 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Load32(Reg.R11, Reg.R9, (entryProtoOffset 3))
     let jeEntry3DynMapShapeMissPatch = buf.Branch(C.cmpI Eq Reg.R11 ownDynMapICGuardId)
     icMissPatches.Add(buf.Jump())
-
-    // A deleted property leaves the hole marker (7) in its slot while the object keeps
-    // its shape, so a shape hit can land on a hole: that is a miss, and the slow path
-    // decides (absent, or found further up the chain). The value is loaded through R11
-    // so RAX (symbol index) and RDI (receiver) stay intact for the slow path.
-    let emitOwnShapeEntryHit entry =
-        buf.Load32(Reg.R2, Reg.R9, (entryByteOffset entry))
-        buf.Load32(Reg.R11, Reg.R8, 8)
-        buf.AddR(Reg.R11, heapBase)
-        buf.LoadX(W32, false, Reg.R11, Reg.R11, Reg.R2, 1, -4)
-        icMissPatches.Add(buf.Branch(C.cmpI Eq Reg.R11 7))
-        buf.Mov(Reg.R0, Reg.R11)
-        buf.Return()
 
     let dynMapContinueSearchPos entry =
         match entry with
@@ -3858,9 +3865,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
             icMissPatches.Add(buf.Jump())
 
     let emitEntryHit entry =
-        buf.Load32(Reg.R2, Reg.R9, (entryProtoOffset entry))
-        let guarded = buf.Branch(C.notZero Reg.R2)
-        emitOwnShapeEntryHit entry
+        let guarded = if entry = 0 then guardedFirst else emitShapeHit entry
         buf.PatchHere(guarded)
         let jInheritedPatch = buf.Branch(C.testINZ32 Reg.R2 inheritedEntryFlag)
         let jeDynMapPatch = buf.Branch(C.cmpI Eq Reg.R2 ownDynMapICGuardId)
@@ -3883,8 +3888,6 @@ let private compileNamedReadICWord (jit: JitCompiler) =
             inheritedAccessorJumpPatches
             buf.Return
 
-    let entry0Pos = buf.Position
-    buf.PatchTo(jeEntry0Patch, entry0Pos)
     emitEntryHit 0
 
     let entry1Pos = buf.Position
@@ -4629,19 +4632,17 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
         buf.MovImm(Reg.R0, int64 ((uint64 Js.Runtime.Builtins.computedKeyWriteFlagAddr)))
         buf.Store(Reg.R0, 0, Reg.R1)
 
-    // --- Inputs: RAX = symbol_idx, R9 = ic_slot_addr ---
-    // Keep RAX intact along all guard/bailout paths until after all fast-path
-    // checks pass or slowPos runs.
+    // R2/R0 = receiver/value, R6 = symbol, R9 = IC. Own-slot hits
+    // consume and return cached values without touching their stack homes.
+    buf.Sub(evalSp, 8)
+    buf.Mov(Reg.R7, Reg.R2)
+    buf.Mov(Reg.R2, Reg.R0)
+    buf.Mov(Reg.R0, Reg.R6)
+    let spillOperands () =
+        buf.Store(evalSp, -8, Reg.R7)
+        buf.Store(evalSp, 0, Reg.R2)
 
-    // --- Pop obj and value from the value stack. ---
-    buf.Sub(evalSp, 16)
-    buf.Load(Reg.R7, evalSp, 0)           // obj
-    buf.Load(Reg.R2, evalSp, 8)           // value
-
-    // --- Tag check: only heap objects ---
-    buf.Mov(Reg.R1, Reg.R7)
-    buf.And(Reg.R1, 7)
-    let jneNonHeapPatch = buf.Branch(C.notZero Reg.R1)
+    let jneNonHeapPatch = buf.Branch(C.testINZ Reg.R7 7)
 
     // --- Convert to abs, follow forwarding headers (tag 7), then ensure this is an ordinary object.
     buf.Mov(Reg.R8, Reg.R7)
@@ -4720,25 +4721,19 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
     let ownShapeHitPos = buf.Position
     for p in jmpOwnShapeStorePatches do
         buf.PatchTo(p, ownShapeHitPos)
-    buf.Load32(Reg.R10, Reg.R8, 8)          // Props ref
-    missOrdinaryPatches.Add(buf.Branch(C.isZero Reg.R10))
-    buf.AddR(Reg.R10, heapBase)             // props abs
-    buf.Mov(Reg.R11, Reg.R6)                // old object byteOffset = 8 + slot*4
-    buf.Sub(Reg.R11, 4)                     // props slot offset = 4 + slot*4
-    buf.LoadX(W32, false, Reg.R10, Reg.R10, Reg.R11, 1, 0)
+    // Keep the checked slot address across invalidation (no safepoint).
+    // IC byte offsets start at 8, props slots at 4.
+    buf.Load32(Reg.R7, Reg.R8, 8)
+    missOrdinaryPatches.Add(buf.Branch(C.isZero Reg.R7))
+    buf.AddR(Reg.R7, heapBase)
+    buf.LeaX(Reg.R7, Reg.R7, Reg.R6, 1, -4)
+    buf.Load32(Reg.R10, Reg.R7, 0)
     missOrdinaryPatches.Add(buf.Branch(C.cmpI Eq Reg.R10 7))
     emitInvalidateShapeValidityCell buf
-    buf.Load32(Reg.R0, Reg.R8, 8)          // Props ref
-    buf.AddR(Reg.R0, heapBase)               // props abs
-    buf.Mov(Reg.R11, Reg.R6)               // old object byteOffset = 8 + slot*4
-    buf.Sub(Reg.R11, 4)                      // props slot offset = 4 + slot*4
     let ownShapeStoreTailPos = buf.Position
-    buf.StoreX(W32, Reg.R0, Reg.R11, 1, 0, Reg.R2)
-    buf.AddR(Reg.R0, Reg.R11)
-    Js.IR.HeapCodegen.Barrier.emit buf.Asm Reg.R0 Reg.R2 Reg.R11
-    // Push value as the assignment result.
-    buf.Store(evalSp, 0, Reg.R2)
-    buf.Add(evalSp, 8)
+    buf.Store32(Reg.R7, 0, Reg.R2)
+    Js.IR.HeapCodegen.Barrier.emit buf.Asm Reg.R7 Reg.R2 Reg.R11
+    buf.Mov(Reg.R0, Reg.R2)
     buf.Return()
 
     // --- Adding-property WriteTransition fast path (Entry 0) ---
@@ -4777,10 +4772,8 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
     emitInvalidateShapeValidityCell buf
     buf.Load32(Reg.R0, Reg.R9, 12)         // upper 32 bits of Entry0.ShapeId = newShapeId
     buf.Store32(Reg.R8, 4, Reg.R0)          // gc-store: shapeId (non-ref)
-    buf.Mov(Reg.R0, Reg.R7)                    // RAX = propsAbs
     buf.Load32(Reg.R11, Reg.R9, (entryByteOffset 0)) // slotIdx
-    buf.Shl(Reg.R11, 2)
-    buf.Add(Reg.R11, 4)                           // props slot offset = 4 + slotIdx * 4
+    buf.LeaX(Reg.R7, Reg.R7, Reg.R11, 4, 4)
     buf.JumpTo(ownShapeStoreTailPos)
 
     // --- Own dynamic-map hit: validate the cached bucket and descriptor flags,
@@ -4790,18 +4783,17 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
     buf.PatchTo(jeOwnDynMapPatch, ownDynMapHitPos)
     buf.Load32(Reg.R1, Reg.R8, (int Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef))
     let jeDynMapZeroSkipPatch = buf.Branch(C.isZero Reg.R1)
+    spillOperands ()
     buf.AdjustSp(-16)
     buf.Store(Reg.SP, 0, Reg.R9)
     buf.Store(Reg.SP, 8, Reg.R0)
     buf.Mov(Reg.R6, Reg.R9)
     buf.Store(heapBase, allocPtrDisp, allocPtr)
-    emitRootedRawBuiltinCall buf 16 3 "ic_try_set_own_dynmap"
+    emitRootedRawBuiltinCall buf 8 3 "ic_try_set_own_dynmap"
     buf.Load(allocPtr, heapBase, allocPtrDisp)
     let jeDynMapMissPatch = buf.Branch(C.isZero Reg.R0)
     buf.AdjustSp(16)
-    buf.Load(Reg.R0, evalSp, 8)
-    buf.Store(evalSp, 0, Reg.R0)
-    buf.Add(evalSp, 8)
+    buf.Load(Reg.R0, evalSp, 0)
     buf.Return()
 
     let dynMapMissPos = buf.Position
@@ -4809,6 +4801,8 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
     buf.Load(Reg.R9, Reg.SP, 0)
     buf.Load(Reg.R0, Reg.SP, 8)
     buf.AdjustSp(16)
+    buf.Load(Reg.R7, evalSp, -8)
+    buf.Load(Reg.R2, evalSp, 0)
     buf.Zero(Reg.R10)
     let jmpDynMapMissSlowPatch = buf.Jump()
 
@@ -4824,14 +4818,14 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
     let slowOrdinaryPos = buf.Position
     buf.PatchAllTo(missOrdinaryPatches, slowOrdinaryPos)
     buf.Mov(Reg.R10, Reg.R1)                    // oldShapeId
+    // Own-slot and transition guards reuse R7, but R8
+    // remains the live receiver address until the final guard succeeds.
+    buf.Mov(Reg.R7, Reg.R8)
+    buf.SubR(Reg.R7, heapBase)
 
-    let slowCallSetupPos = buf.Position
-    buf.PatchTo(jmpSlowCallSetupFromNonOrd, slowCallSetupPos)
-    buf.PatchTo(jmpDynMapMissSlowPatch, slowCallSetupPos)
-
-    // Reload receiver & value cleanly (WriteTransition checks may clobber RDI/RSI)
-    buf.Load(Reg.R7, evalSp, 0)
-    buf.Load(Reg.R2, evalSp, 8)
+    buf.PatchHere(jmpSlowCallSetupFromNonOrd)
+    spillOperands ()
+    buf.PatchHere(jmpDynMapMissSlowPatch)
 
     // Load name_str from name table for the builtin call.
     buf.Store(heapBase, currentNameSymbolDisp, Reg.R0)
@@ -4849,25 +4843,25 @@ let private compileNamedWriteICWord (jit: JitCompiler) (strict: bool) =
     buf.Store(Reg.R0, 0, Reg.R1)
 
     buf.Store(heapBase, allocPtrDisp, allocPtr)
-    emitRootedRawBuiltinCall buf 16 3 setBuiltin
+    // Both calls trace the same range. Keep it linked, but reload the
+    // receiver after the setter: arbitrary JS and a collection may have run.
+    emitPushValueStackRootFrame buf 8
+    let args = [ Reg.R7; Reg.R6; Reg.R2 ]
+    emitCallWithStackArgs buf args (fun () -> emitRawCall buf setBuiltin)
     buf.Load(allocPtr, heapBase, allocPtrDisp)
     emitClearComputedWriteState()
 
-    // Populate write IC when state < 3 (uninit / mono / poly; 3 = locked/mega).
-    buf.Load(Reg.R9, Reg.SP, 0)
-    buf.Load32(Reg.R11, Reg.R9, (int32 icSlotStateOffset))
-    let jgeSkipPopulatePatch = buf.Branch(C.cmpI Ge Reg.R11 3)
-    buf.Load(Reg.R7, evalSp, 0)
-    buf.Mov(Reg.R6, Reg.R9)
-    buf.Load(Reg.R2, Reg.SP, 8)
-    emitRootedRawBuiltinCall buf 16 3 "ic_populate_own_data"
-    let skipPopulatePos = buf.Position
-    buf.PatchTo(jgeSkipPopulatePatch, skipPopulatePos)
+    buf.Load(Reg.R6, Reg.SP, rootDescriptorBytes)
+    buf.Load32(Reg.R11, Reg.R6, (int32 icSlotStateOffset))
+    let skipPopulate = buf.Branch(C.cmpI Ge Reg.R11 3)
+    buf.Load(Reg.R7, evalSp, -8)
+    buf.Load(Reg.R2, Reg.SP, rootDescriptorBytes + 8)
+    emitCallWithStackArgs buf args (fun () -> emitRawCall buf "ic_populate_own_data")
+    buf.Load(allocPtr, heapBase, allocPtrDisp)
+    buf.PatchHere(skipPopulate)
+    emitPopRootDescriptor buf
     buf.AdjustSp(16)
-
-    buf.Load(Reg.R0, evalSp, 8)
-    buf.Store(evalSp, 0, Reg.R0)
-    buf.Add(evalSp, 8)
+    buf.Load(Reg.R0, evalSp, 0)
     buf.Return()
 
     writePerfMappedBuffer jit "b4_compileNamedWriteICWord" buf
@@ -6015,9 +6009,16 @@ let private emitPolyKeyPopulate4 (buf: B4Asm) (icSlotReg: Reg) (keyReg: Reg) (va
     buf.Store32(scratch1, int32 icSlotProtoValidityOffset, scratch2)
     buf.PatchAllHere(donePatches)
 
-let private compileCallFromStackWord (jit: JitCompiler) hasReceiver =
-    // Input: R8 = actual JS argument count.
-    let buf = B4Asm.Word(true)
+let private compileCallFromStackWord (jit: JitCompiler) hasReceiver (entries: int64[]) =
+    // Three entry points share the same call word. Fall through the stores
+    // for exactly the cached operands before publishing the caller's frame.
+    let buf = B4Asm.Word(false)
+    buf.Store(evalSp, -16, Reg.R2)
+    let one = buf.Position
+    buf.Store(evalSp, -8, Reg.R0)
+    let empty = buf.Position
+    buf.EnterFrame()
+    buf.Mode <- FramedWord
     buf.AdjustSp(-16)
     buf.Asm.Emit(buf.Masm.Store(W64, Mem.at Reg.FP -8, Reg.R15))
     buf.Mov(Reg.R7, Reg.R8)
@@ -6082,7 +6083,10 @@ let private compileCallFromStackWord (jit: JitCompiler) hasReceiver =
     buf.Load(allocPtr, heapBase, allocPtrDisp)
     buf.Add(evalSp, 8)
     buf.Return()
-    writePerfMappedBuffer jit (if hasReceiver then "b4_compileCallFromStackWord" else "b4_compileCallNoThisFromStackWord") buf
+    let addr = writePerfMappedBuffer jit (if hasReceiver then "b4_compileCallFromStackWord" else "b4_compileCallNoThisFromStackWord") buf
+    entries.[2] <- addr
+    entries.[1] <- addr + int64 one
+    entries.[0] <- addr + int64 empty
 
 let private metaSlowConstruct = 0x80000
 
@@ -7841,11 +7845,9 @@ let private getSemanticNamedReadICWord jit =
 let private emitNamedLookup (jit: JitCompiler) (emitter: ThreadedEmitter) (symbolOperand: int32) (icSlotAddr: int64) =
     if emitter.StackCacheDepth >= 2 then
         emitter.Buffer.Store(evalSp, -16, Reg.R2)
-    if emitter.StackCacheDepth > 0 then
-        emitter.Buffer.Mov(Reg.R7, Reg.R0)
-    else
-        emitter.Buffer.Load(Reg.R7, evalSp, -8)
-    emitter.Buffer.MovImm32(Reg.R0, (uint32 symbolOperand))
+    if emitter.StackCacheDepth = 0 then
+        emitter.Buffer.Load(Reg.R0, evalSp, -8)
+    emitter.Buffer.MovImm32(Reg.R6, (uint32 symbolOperand))
     emitter.Buffer.MovImm(Reg.R9, int64 (uint64 icSlotAddr))
     emitThreadedCallStackCacheAware emitter (getSemanticNamedReadICWord jit)
 
@@ -7895,17 +7897,25 @@ let private getStrictNamedWriteICWord jit =
     if wordSemanticNamedWriteICStrictAddr = 0L then wordSemanticNamedWriteICStrictAddr <- compileNamedWriteICWord jit true
     wordSemanticNamedWriteICStrictAddr
 
+let private emitNamedWriteIC (emitter: ThreadedEmitter) strict name =
+    let addr = allocNamedWriteICSlot name
+    if emitter.StackCacheDepth < 2 then emitter.Buffer.Load(Reg.R2, evalSp, -16)
+    if emitter.StackCacheDepth = 0 then emitter.Buffer.Load(Reg.R0, evalSp, -8)
+    emitter.Buffer.MovImm32(Reg.R6, uint32 (getNameSymbol name))
+    emitter.Buffer.MovImm(Reg.R9, addr)
+    let word = if strict then getStrictNamedWriteICWord emitter.Jit else getSemanticNamedWriteICWord emitter.Jit
+    emitThreadedCallStackCacheAware emitter word
+    if stackCacheActive emitter then emitter.StackCacheDepth <- 1
+    else emitter.Buffer.Store(evalSp, -8, Reg.R0)
+
 let private getSemanticGlobalNamedWriteICWord jit =
     if wordSemanticGlobalNamedWriteICAddr = 0L then wordSemanticGlobalNamedWriteICAddr <- compileGlobalNamedWriteICWord jit
     wordSemanticGlobalNamedWriteICAddr
 
-let private getCallFromStackWord jit =
-    if wordCallFromStackAddr = 0L then wordCallFromStackAddr <- compileCallFromStackWord jit true
-    wordCallFromStackAddr
-
-let private getCallNoThisFromStackWord jit =
-    if wordCallNoThisFromStackAddr = 0L then wordCallNoThisFromStackAddr <- compileCallFromStackWord jit false
-    wordCallNoThisFromStackAddr
+let private getCallFromStackWord (emitter: ThreadedEmitter) hasReceiver =
+    let entries = if hasReceiver then wordCallFromStack else wordCallNoThisFromStack
+    if entries.[0] = 0L then compileCallFromStackWord emitter.Jit hasReceiver entries
+    entries.[emitter.StackCacheDepth]
 
 let private getConstructNoThisFromStackWord jit =
     if wordConstructNoThisFromStackAddr = 0L then wordConstructNoThisFromStackAddr <- compileConstructNoThisFromStackWord jit
@@ -8439,23 +8449,26 @@ let private emitCountedCallInlineCore emitter count fixedSlots word (icSlotAddrO
         emitter.Buffer.Sub(evalSp, ((count + fixedSlots) * 8))
         emitNullaryBuiltinInline emitter "js_throw_range_error"
     else
-        emitThreadedCallWithValueStackEffect emitter word (-((count + fixedSlots - 1) * 8)) (fun () ->
-            emitter.Buffer.MovImm32(Reg.R8, (uint32 count))
-            match icSlotAddrOpt with
-            | Some addr -> emitter.Buffer.MovImm(Reg.R2, int64 (uint64 addr))
-            | None -> ())
-        // Ordinary call words return in R0. Constructors materialize their own result.
-        if icSlotAddrOpt.IsNone then
+        emitValueStackEffectSave emitter
+        emitter.Buffer.MovImm32(Reg.R8, uint32 count)
+        match icSlotAddrOpt with
+        | Some addr ->
+            emitFlushStackCache emitter
+            emitter.Buffer.MovImm(Reg.R2, addr)
+            emitThreadedCallNoLiveCache emitter word
+        | None ->
+            emitThreadedCallStackCacheAware emitter word
             if stackCacheActive emitter then emitter.StackCacheDepth <- 1
             else emitter.Buffer.Store(evalSp, -8, Reg.R0)
+        emitValueStackEffectCheck emitter (-((count + fixedSlots - 1) * 8))
 
 let private emitCallFromStackInline emitter count =
-    emitCountedCallInlineCore emitter count 2 (getCallFromStackWord emitter.Jit) None
+    emitCountedCallInlineCore emitter count 2 (getCallFromStackWord emitter true) None
 
 let private emitCallNoThisFromStackInline emitter count kind =
     match kind with
     | Construct -> emitCountedCallInlineCore emitter count 1 (getConstructNoThisFromStackWord emitter.Jit) (Some (allocCallICSlot()))
-    | _ -> emitCountedCallInlineCore emitter count 1 (getCallNoThisFromStackWord emitter.Jit) None
+    | _ -> emitCountedCallInlineCore emitter count 1 (getCallFromStackWord emitter false) None
 
 let private emitObjectLiteralStaticInline emitter descriptorAddr =
     emitFlushStackCache emitter
@@ -10704,12 +10717,7 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
         match key with
         | Computed _ ->
             emitComputedWriteInlineStrictness jit emitter key isStrict
-        | Named name ->
-            let icSlotAddr = allocNamedWriteICSlot name
-            emitFlushStackCache emitter
-            emitter.Buffer.MovImm32(Reg.R0, (uint32 (propertyKeyOperand key)))
-            emitter.Buffer.MovImm(Reg.R9, int64 (uint64 icSlotAddr))
-            emitThreadedCallNoLiveCache emitter (if isStrict then getStrictNamedWriteICWord jit else getSemanticNamedWriteICWord jit)
+        | Named name -> emitNamedWriteIC emitter isStrict name
         | _ ->
             emitFlushStackCache emitter
             emitter.Buffer.MovImm32(Reg.R0, (uint32 (propertyKeyOperand key)))
@@ -10892,12 +10900,7 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
         match key with
         | Computed _ ->
             emitComputedWriteInline jit emitter key
-        | Named name ->
-            let icSlotAddr = allocNamedWriteICSlot name
-            emitFlushStackCache emitter
-            emitter.Buffer.MovImm32(Reg.R0, (uint32 (propertyKeyOperand key)))
-            emitter.Buffer.MovImm(Reg.R9, int64 (uint64 icSlotAddr))
-            emitThreadedCallNoLiveCache emitter (getSemanticNamedWriteICWord jit)
+        | Named name -> emitNamedWriteIC emitter false name
         | _ ->
             emitFlushStackCache emitter
             emitter.Buffer.MovImm32(Reg.R0, (uint32 (propertyKeyOperand key)))
