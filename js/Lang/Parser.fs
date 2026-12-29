@@ -115,8 +115,8 @@ type ParserState = {
     mutable UsesImportMeta: bool
     /// Lazily computed matching ')' token index for each '(' token; -1 if unmatched.
     mutable MatchingParens: int array
-    /// Token positions that may synthesize an `arguments` reference, built on demand.
-    mutable ArgumentsTokens: int array
+    /// Most recent token that may synthesize an `arguments` reference.
+    mutable LastArgumentsToken: int
     LazyPreparse: bool
     mutable Scope: ParseScope
     mutable Header: ParameterHeader
@@ -286,7 +286,7 @@ let private parseProduction = parseTask
 
 let private createState tokens baseOffset limit input lazyPreparse =
     { Tokens = tokens; BaseOffset = baseOffset; Limit = limit; Pos = baseOffset; OriginalInput = input; SourceId = -1
-      ModuleUrl = ValueNone; UsesImportMeta = false; MatchingParens = null; ArgumentsTokens = null
+      ModuleUrl = ValueNone; UsesImportMeta = false; MatchingParens = null; LastArgumentsToken = -1
       LazyPreparse = lazyPreparse; Scope = null; Header = null; Children = ResizeArray(); SavedChildren = Array.empty; SavedChildCursor = 0
       Declarations = DeclarationRegion(null,null,false)
       Strict = false; HasDirectEval = false; UsesThis = false; HasAwait = false; FunctionDepth = 0; TopLevelAwait = false; ProbablyIife = false; DeferredBodies = 0; DeferredBodyUnits = 0
@@ -299,11 +299,15 @@ let createWithInputArray (tokens: TokenInfo array) (input: string) =
     createState tokens 0 tokens.Length input false
 
 /// The arrow probe only needs the close of its opening parenthesis. Cache all
-/// pairs on first use so a run of nested groups never rescans the same prefix.
+/// pairs on the first nontrivial probe so nested groups never rescan a prefix.
 /// Match the original probe's token-level parentheses (including those inside
 /// defaults); parameter grammar still validates brackets, braces, and contents.
 let private matchingParen state opening =
-    if isNull state.MatchingParens then
+    // The common () and (name) probes need no token-array scan or index.
+    if opening + 1 < state.Limit && state.Tokens.[opening + 1].Token = TRParen then opening + 1
+    elif opening + 2 < state.Limit && state.Tokens.[opening + 2].Token = TRParen &&
+         (match state.Tokens.[opening + 1].Token with TIdent _ -> true | _ -> false) then opening + 2
+    elif isNull state.MatchingParens then
         let len = max 0 (state.Limit - state.BaseOffset)
         let matches = Array.create len -1
         let opens = System.Collections.Generic.Stack<int>()
@@ -324,37 +328,8 @@ let private matchingParen state opening =
                 | _ -> ()
                 i <- i + 1
         state.MatchingParens <- matches
-    let rel = opening - state.BaseOffset
-    if rel < 0 || rel >= state.MatchingParens.Length then -1
-    else state.MatchingParens.[rel]
-
-/// A negative token witness avoids traversing a function AST. The index is
-/// shared by overlapping nested functions and defaults.
-let private mayUseArguments state start =
-    if isNull state.ArgumentsTokens then
-        let positions = ResizeArray<int>()
-        let children = state.SavedChildren
-        let mutable childIdx = 0
-        let mutable i = state.BaseOffset
-        while i < state.Limit do
-            while childIdx < children.Length && children.[childIdx].StartToken < i do
-                childIdx <- childIdx + 1
-            if childIdx < children.Length && children.[childIdx].StartToken = i then
-                let child = children.[childIdx]
-                if child.UsesArguments || child.HasDirectEval then
-                    positions.Add i
-                i <- child.EndToken
-                childIdx <- childIdx + 1
-            else
-                match state.Tokens.[i].Token with
-                | TIdent "arguments" | TIdent "eval" -> positions.Add i
-                | _ -> ()
-                i <- i + 1
-        state.ArgumentsTokens <- positions.ToArray()
-    let positions = state.ArgumentsTokens
-    let mutable index = System.Array.BinarySearch(positions, start)
-    if index < 0 then index <- ~~~index
-    index < positions.Length && positions.[index] < state.Pos
+        matches.[opening - state.BaseOffset]
+    else state.MatchingParens.[opening - state.BaseOffset]
 
 [<AbstractClass; Sealed>]
 type private ParserThreadState =
@@ -434,6 +409,11 @@ let private failAt state message =
 
 let private advance state =
     let tok = peek state
+    // Parsing moves forward and injectArguments queries only ranges ending
+    // at the current position. One witness covers every enclosing function.
+    match tok with
+    | TIdent name when name = "arguments" || name = "eval" -> state.LastArgumentsToken <- state.Pos
+    | _ -> ()
     state.Pos <- state.Pos + 1
     tok
 
@@ -2804,6 +2784,7 @@ and private parseFunctionBody state expressionBody = parseTask {
         else ValueNone
     match savedChild with
     | ValueSome child ->
+        if child.UsesArguments || child.HasDirectEval then state.LastArgumentsToken <- state.Pos
         state.Pos <- child.EndToken
         ParserThreadState.PrivateScopeCounter <- child.PrivateFinish
         return [SDeferredBody child]
@@ -3299,7 +3280,7 @@ and private injectArguments state start (parameters: string list) (body: Stmt li
         | _ -> false
     let usesArguments =
         not (List.exists (fun p -> p = "arguments" || p = "...arguments") parameters)
-        && mayUseArguments state start
+        && state.LastArgumentsToken >= start
         && astContains ArgumentsQuery (QueryStmts body)
         // A direct body declaration owns the binding; replacing the formals
         // with ...arguments here could make their initializers read the

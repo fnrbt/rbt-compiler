@@ -1005,7 +1005,9 @@ let private nextAfterTrivia state : TokenInfo =
         { Token = token; Line = line; Column = column; Offset = offset; EndOffset = state.Pos }
 
 let nextToken state =
-    skipWhitespace state
+    if state.Pos < state.Limit then
+        let c = state.Input.[state.Pos]
+        if c <= ' ' || c = '/' || c > '\127' then skipWhitespace state
     nextAfterTrivia state
 
 // A brace in a non-Unicode pattern can be literal. Only a complete
@@ -1087,28 +1089,25 @@ let private tokenizeRange input start finish line column : TokenInfo array =
     let identCache = identPool.Rent identCacheSize
     state.IdentCache <- identCache
     let mutable count = 0
-    let add item =
-        if count = buffer.Length then
-            let larger = pool.Rent(count * 2)
-            Array.Copy(buffer, larger, count)
-            pool.Return(buffer, clearArray = true)
-            buffer <- larger
-        buffer.[count] <- item
-        count <- count + 1
     let mutable keepGoing = true
-    let consume (tok:TokenInfo) =
-        match tok.Token with
-        | TEof -> add tok; keepGoing <- false
-        | (TSlash | TSlashAssign) as slash when not (isDivisionContext prevToken) ->
-            if slash = TSlashAssign then state.Pos <- state.Pos - 1
-            let regex = readRegexBody state
-            add { tok with Token = regex; EndOffset = state.Pos }
-            prevToken <- regex
-        | other ->
-            prevToken <- other
-            add tok
     try
-        while keepGoing do consume (nextToken state)
+        while keepGoing do
+            if count = buffer.Length then
+                let larger = pool.Rent(count * 2)
+                Array.Copy(buffer, larger, count)
+                pool.Return(buffer, clearArray = true)
+                buffer <- larger
+            let tok = nextToken state
+            let item =
+                match tok.Token with
+                | TEof -> keepGoing <- false; tok
+                | (TSlash | TSlashAssign) as slash when not (isDivisionContext prevToken) ->
+                    if slash = TSlashAssign then state.Pos <- state.Pos - 1
+                    { tok with Token = readRegexBody state; EndOffset = state.Pos }
+                | _ -> tok
+            prevToken <- item.Token
+            buffer.[count] <- item
+            count <- count + 1
         Array.sub buffer 0 count
     finally
         state.IdentCache <- null
