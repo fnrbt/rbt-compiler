@@ -2024,6 +2024,21 @@ let private testConstantLabelParamPreservesProtectedCatchLabel () =
          && countLetAtomBinding 10 optimized = 1
          && handlerStillHasParam)
 
+let private testRawPredicateRetest () =
+    let retest = LowOp(ICmp(W32, Ne))
+    let branch input =
+        LetPrim(ri 3, retest, [input; Lit 0L],
+            CaseRawBool(Vreg (ri 3), Return(input), Return(Lit 7L)))
+    let cmp = LowOp(ICmpU(W64, Lt))
+    let args = [Vreg (ri 0); Vreg (ri 1)]
+    let fused, _ = optimize (LetPrim(ri 2, cmp, args, branch (Vreg (ri 2))))
+    // An arbitrary i64 can have only its upper half set. Its i32 test
+    // must still truncate, even when a full-width branch would be true.
+    let unknown, _ = optimize (branch (Vreg (ri 0)))
+    expect "LowIR fuses a raw predicate retest but preserves i32 truncation"
+        (fused = LetPrim(ri 2, cmp, args, CaseRawBool(Vreg (ri 2), Return(Lit 1L), Return(Lit 7L)))
+         && countPrim retest unknown = 1)
+
 let private testCompareBranchExposedThroughEntryMultiLabel () =
     let cmp = LowOp(ICmp(W64, Eq))
     let body =
@@ -3391,6 +3406,7 @@ let runAll () =
       testBoolLabelParamSplitMixedLiterals
       testBoolLabelParamSplitKeepsTaggedJsFalseTruthiness
       testBoolLabelParamPreservesProtectedCatchLabel
+      testRawPredicateRetest
       testCompareBranchExposedThroughEntryMultiLabel
       testReferencedEntryCompareBranchNotExposed
       testCompareBranchSubstitutesDominatedConditionUses

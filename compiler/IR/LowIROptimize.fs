@@ -540,8 +540,11 @@ let private tryInferBuiltinIntegerResultRange name =
     | _ ->
         None
 
+let private comparisonRange = Some { Min = 0L; Max = 1L }
+
 let private tryInferRange ranges prim args =
     match prim with
+    | LowOp(ICmp _ | ICmpU _) -> comparisonRange
     | LowOp op -> tryInferLowOpRange ranges op args
     | _ ->
         match primopBuiltinName prim with
@@ -1050,8 +1053,15 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                     bindRange rangeState v (atomRange ranges replacement)
                     frames.Add(fun b -> LetAtom(v, replacement, b))
                     current <- body
-                let tryRedundantBitmaskForward () =
+                let tryRangeIdentity () =
                     match prim, args' with
+                    // A raw predicate already is 0 or 1. Forward it so the
+                    // branch can consume the original comparison directly.
+                    | LowOp(ICmp((W32 | W64), Ne) | ICmpU((W32 | W64), Ne)),
+                      ([x; Lit 0L] | [Lit 0L; x]) ->
+                        match atomRange ranges x with
+                        | Some r when rangeIsWithin 0L 2L r -> Some x
+                        | _ -> None
                     | LowOp(IAnd width), ([x; Lit mask] | [Lit mask; x])
                         when mask >= 0L
                              && (mask &&& (mask + 1L)) = 0L
@@ -1060,7 +1070,7 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                         | Some r when r.Min >= 0L && r.Max <= mask -> Some x
                         | _ -> None
                     | _ -> None
-                match tryRedundantBitmaskForward () with
+                match tryRangeIdentity () with
                 | Some x ->
                     forwardAtom x (fun s -> { s with PrimitiveBindingsRemoved = s.PrimitiveBindingsRemoved + 1L })
                 | None ->
