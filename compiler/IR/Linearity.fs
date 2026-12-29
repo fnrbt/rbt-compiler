@@ -648,7 +648,8 @@ let linearizeProgramWithOptimizationContract (optimizationContract: ProgramOptim
         let body = linearize ctx f.Body
         let t = sw.ElapsedMilliseconds
         if t > 200L then
-            eprintfn "[linearity-func] '%s' linearized in %dms" (Ident.toLabel f.Name) t
+            System.Console.Error.WriteLine("[linearity-func] '" + (Ident.toLabel f.Name) + "' linearized in "
+                + string t + "ms")
         let conv, pars = resolveEnvParam f.Conv f.Params body
         { Name = f.Name
           Params = pars

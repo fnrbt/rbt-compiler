@@ -1575,12 +1575,14 @@ let lowerProgramWithBudget
         prog.Functions
         |> List.mapi (fun i f ->
             if totalFuncs > 200 && i > 0 && i % 100 = 0 then
-                eprintfn "[lower] funcs %d/%d (%dms)" i totalFuncs sw.ElapsedMilliseconds
+                System.Console.Error.WriteLine("[lower] funcs " + string i + "/" + string totalFuncs + " ("
+                    + string sw.ElapsedMilliseconds + "ms)")
             let sfn = System.Diagnostics.Stopwatch.StartNew()
             let result = lowerFun f
             let tfn = sfn.ElapsedMilliseconds
             if tfn > 200L then
-                eprintfn "[lower-func] '%s' lowered in %dms" (Ident.toLabel f.Name) tfn
+                System.Console.Error.WriteLine("[lower-func] '" + (Ident.toLabel f.Name) + "' lowered in "
+                    + string tfn + "ms")
             result)
     preRegisterHandlerConts mainCtx prog.Main
     if prog.Functions.Length > 200 then

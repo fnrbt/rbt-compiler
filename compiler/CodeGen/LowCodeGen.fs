@@ -10538,10 +10538,11 @@ let mutable private kindCheckSummaryHooked = false
 let private kindCheckSummaryGate = obj()
 
 let private printKindCheckSummary () =
-    eprintfn "[gc-kind-check] summary functions=%d verify-errors=%d use-errors=%d"
-        kindCheckFunctions kindVerifyErrors kindUseErrors
-    eprintfn "[gc-kind-check] stack-maps=%d root-slots=%d max-root-slots=%d bitmap-words=%d"
-        diagGcStackMapsBuilt diagGcStackMapRootSlots diagGcStackMapMaxRootSlots diagGcStackMapBitmapWords
+    System.Console.Error.WriteLine("[gc-kind-check] summary functions=" + string kindCheckFunctions
+        + " verify-errors=" + string kindVerifyErrors + " use-errors=" + string kindUseErrors)
+    System.Console.Error.WriteLine("[gc-kind-check] stack-maps=" + string diagGcStackMapsBuilt
+        + " root-slots=" + string diagGcStackMapRootSlots + " max-root-slots=" + string diagGcStackMapMaxRootSlots
+        + " bitmap-words=" + string diagGcStackMapBitmapWords)
 
 let private hookKindCheckSummary () =
     if not kindCheckSummaryHooked then
@@ -10985,7 +10986,8 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         let totalFuncs = prog.Functions.Length
         for i = 0 to totalFuncs - 1 do
             if i > 0 && i % 100 = 0 then
-                eprintfn "[codegen-funcs] %d/%d (%dms)" i totalFuncs swFuncs.ElapsedMilliseconds
+                System.Console.Error.WriteLine("[codegen-funcs] " + string i + "/" + string totalFuncs + " ("
+                    + string swFuncs.ElapsedMilliseconds + "ms)")
             let func = prog.Functions.[i]
             let initialStackOffset = Frame.firstInternalSpillSlot
             let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
@@ -12879,7 +12881,8 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     let totalFuncs = dedupedFuncs.Length
     for fi = 0 to totalFuncs - 1 do
         if fi > 0 && fi % 100 = 0 then
-            eprintfn "[jit-codegen-funcs] %d/%d (%dms)" fi totalFuncs swFuncs.ElapsedMilliseconds
+            System.Console.Error.WriteLine("[jit-codegen-funcs] " + string fi + "/" + string totalFuncs + " ("
+                + string swFuncs.ElapsedMilliseconds + "ms)")
         let func = dedupedFuncs.[fi]
         let swFuncTotal = System.Diagnostics.Stopwatch.StartNew()
         let markFunc () = swFuncTotal.ElapsedMilliseconds
@@ -13009,9 +13012,18 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         let icCount = CodegenThread.IcGetCounter - icBefore
         let blocksCreated = cfg.Blocks.Count - blocksBefore
         if tFunc > 500L then
-            eprintfn "[jit-codegen-func] '%s' compiled in %dms (frame=%d blocks=%d)" func.Name tFunc (computeFrameSize ctx initialStackOffset) blocksCreated
-            eprintfn "  icgets=%d heapload=%d heapstore=%d allocptr=%d callind=%d jscallind=%d" icCount (CodegenThread.DiagLetHeapLoad-hlBefore) (CodegenThread.DiagHeapStore-hsBefore) (CodegenThread.DiagLetAllocPtr-apBefore) (CodegenThread.DiagCallIndirect-ciBefore) (CodegenThread.DiagJsCallIndirect-jcBefore)
-            eprintfn "  flattenS calls=%d fallbacks=%d" (CodegenThread.DiagFlattenSCalls-flatBefore) (CodegenThread.DiagFlattenSFallback-flatFallBefore)
+            System.Console.Error.WriteLine("[jit-codegen-func] '" + func.Name + "' compiled in "
+                + string tFunc + "ms (frame=" + string (computeFrameSize ctx initialStackOffset) + " blocks="
+                + string blocksCreated + ")")
+            System.Console.Error.WriteLine("  icgets=" + string icCount + " heapload="
+                + string (CodegenThread.DiagLetHeapLoad-hlBefore) + " heapstore="
+                + string (CodegenThread.DiagHeapStore-hsBefore) + " allocptr="
+                + string (CodegenThread.DiagLetAllocPtr-apBefore) + " callind="
+                + string (CodegenThread.DiagCallIndirect-ciBefore) + " jscallind="
+                + string (CodegenThread.DiagJsCallIndirect-jcBefore))
+            System.Console.Error.WriteLine("  flattenS calls="
+                + string (CodegenThread.DiagFlattenSCalls-flatBefore) + " fallbacks="
+                + string (CodegenThread.DiagFlattenSFallback-flatFallBefore))
         // Step 3: allocate callee-saved register slots, then compute frame size
         for reg in calleeSavedAllocatableRegs do
             if ctx.UsedCalleeSaved.Contains reg then
@@ -13081,7 +13093,8 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
 
     let tFuncs = swFuncs.ElapsedMilliseconds
     if tFuncs > 100L then
-        eprintfn "[jit-codegen] %d functions compiled in %dms" totalFuncs tFuncs
+        System.Console.Error.WriteLine("[jit-codegen] " + string totalFuncs + " functions compiled in "
+            + string tFuncs + "ms")
 
     let finish () =
         let placementRoots =
@@ -13181,7 +13194,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             eprintfn "  %O -> %A" vr loc
     | _ -> ()
     if tMainCompile > 100L then
-        eprintfn "[jit-codegen] main body compiled in %dms" tMainCompile
+        System.Console.Error.WriteLine("[jit-codegen] main body compiled in " + string tMainCompile + "ms")
     let mainPrologue = seqList [
         (Frame.enter ())
         (Frame.saveManagedPreserved ())
@@ -13220,7 +13233,9 @@ let compileProgramToBytesWithSitesAndFrameSizes (backend: IBackend) (builtins: B
     let (code, sites, labelOffsets) = Js.Asm.StructuredAsm.emitWithSites backend cfunc
     let tTotal = swTotal.ElapsedMilliseconds
     if tTotal > 200L then
-        eprintfn "[jit-codegen] total=%dms (compile=%dms emit=%dms) blocks=%d codeSize=%d" tTotal tBuild (tTotal-tBuild) cfunc.Blocks.Length code.Length
+        System.Console.Error.WriteLine("[jit-codegen] total=" + string tTotal + "ms (compile="
+            + string tBuild + "ms emit=" + string (tTotal-tBuild) + "ms) blocks="
+            + string cfunc.Blocks.Length + " codeSize=" + string code.Length)
     (code, sites, labelOffsets)
 
 let compileProgramToBytesWithSites (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] * Js.Asm.Masm.ExternalSite list * Map<string, int> =

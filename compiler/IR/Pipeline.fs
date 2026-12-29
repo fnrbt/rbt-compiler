@@ -257,23 +257,21 @@ let compileToCfg (m: HL.Module) : CfgIR.CoreModule =
     // all source binders are uniquely identified before Core.
     let core = CoreUniquify.convert core
     let t1b = sw.ElapsedMilliseconds
-    if trace then eprintfn "[cps] hlToCore done in %dms, coreUniquify done in %dms, closureConvert start..." t1 (t1b-t1)
+    if trace then System.Console.Error.WriteLine("[cps] hlToCore done in " + string t1 + "ms, coreUniquify done in "
+        + string (t1b-t1) + "ms, closureConvert start...")
     let core = ClosureConvert.convert core
     let t2 = sw.ElapsedMilliseconds
-    if trace then eprintfn "[cps] closureConvert done in %dms, coreToCfg start..." (t2-t1b)
+    if trace then System.Console.Error.WriteLine("[cps] closureConvert done in "
+        + string (t2-t1b) + "ms, coreToCfg start...")
     let cfg = CoreToCFG.convert core
     let t3 = sw.ElapsedMilliseconds
     if t3 > 500L || precfgTimingSetting.Value then
-        eprintfn
-            "[cps-precfg] hlToCore=%dms coreUniquify=%dms closureConvert=%dms coreToCfg=%dms total=%dms functions=%d mainBlocks=%d"
-            t1
-            (t1b - t1)
-            (t2 - t1b)
-            (t3 - t2)
-            t3
-            cfg.Functions.Length
-            cfg.MainBlocks.Length
-    if trace then eprintfn "[cps] coreToCfg done in %dms, %d functions to compile..." (t3-t2) cfg.Functions.Length
+        System.Console.Error.WriteLine("[cps-precfg] hlToCore=" + string t1 + "ms coreUniquify="
+            + string (t1b - t1) + "ms closureConvert=" + string (t2 - t1b) + "ms coreToCfg="
+            + string (t3 - t2) + "ms total=" + string t3 + "ms functions="
+            + string cfg.Functions.Length + " mainBlocks=" + string cfg.MainBlocks.Length)
+    if trace then System.Console.Error.WriteLine("[cps] coreToCfg done in " + string (t3-t2) + "ms, "
+        + string cfg.Functions.Length + " functions to compile...")
     cfg
 
 let compileCfg (cfg: CfgIR.CoreModule) : CpsProgram =
@@ -285,7 +283,8 @@ let compileCfg (cfg: CfgIR.CoreModule) : CpsProgram =
         let result = compileFunctionBlocks f.Name f.Params f.Conv f.Entry f.Blocks
         let tfn = sfn.ElapsedMilliseconds
         if tfn > 100L then
-            eprintfn "[cps-func] '%s' compiled in %dms (blocks=%d)" (Ident.toLabel f.Name) tfn (List.length f.Blocks)
+            System.Console.Error.WriteLine("[cps-func] '" + (Ident.toLabel f.Name) + "' compiled in "
+                + string tfn + "ms (blocks=" + string (List.length f.Blocks) + ")")
         result)
     let t4 = sw.ElapsedMilliseconds
 
@@ -294,7 +293,8 @@ let compileCfg (cfg: CfgIR.CoreModule) : CpsProgram =
     let t5 = sw.ElapsedMilliseconds
 
     if t5 > 500L then
-        eprintfn "[cps-pipeline] cfg-functions=%dms main=%dms total=%dms" t4 (t5-t4) t5
+        System.Console.Error.WriteLine("[cps-pipeline] cfg-functions=" + string t4 + "ms main="
+            + string (t5-t4) + "ms total=" + string t5 + "ms")
 
     let program =
         { Functions = functions
