@@ -822,8 +822,7 @@ let private compileCpsUnit (unit: HL.Module) (entryLabel: string voption) (sideE
 /// Both hooks bound translation before building IR. This is compiler work,
 /// not the execution charge debited on function entry.
 let private canPromote (units: ValidatedUnits) index =
-    let work = units.SizeEstimate index
-    work > 0 && work <= TierUp.MaxSpeculativeWork
+    TierUp.canPromote (units.SizeEstimate index)
 
 let private compileCallUnit (units: ValidatedUnits) (index: int) : struct (byte[] * int * int) voption =
     if not (canPromote units index) then ValueNone
@@ -2287,7 +2286,7 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
             | ValueSome options when options.BackedgeEnabled ->
                 let mutable reserve = 1
                 for site in sites do
-                    if site.Reachable then
+                    if site.Reachable && TierUp.canPromote validated.CompilationWork.[site.FunctionIndex] then
                         let locals = WasmEngine.Validation.loopLocalTypes validated site
                         reserve <- max reserve (2 + locals.Length + site.StackHeight)
                 reserve

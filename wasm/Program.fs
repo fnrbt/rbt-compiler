@@ -3010,8 +3010,8 @@ let private hotCallPromotionBody () =
     for index, expected, eligible in [ 0, 17L, false; 1, 29L, true ] do
         for _ in 1 .. 2 do
             assertEqual "hot switch result" expected (switchInstance.Invoke(index, [| 3L |]))
-        assertEqual "switch call attempted" true (switchModule.TierCallAttempted index)
-        assertEqual "switch OSR attempted" true (switchModule.TierBackedgeAttempted index)
+        assertEqual "only eligible switches attempt call promotion" eligible (switchModule.TierCallAttempted index)
+        assertEqual "only eligible switches attempt OSR" eligible (switchModule.TierBackedgeAttempted index)
         assertEqual "switch call expansion budget" eligible (switchModule.TierCallPublished index)
         assertEqual "switch OSR expansion budget" eligible (switchModule.TierBackedgePublished index)
 

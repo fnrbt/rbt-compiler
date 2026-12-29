@@ -1738,8 +1738,11 @@ let private compileUnitsCore (hot: WasmEngine.TierUp.HotOptions voption) (valida
     let loopOrdinals =
         if hotEnabled then
             let ordinals = Dictionary<struct (int * int), int>()
-            for ordinal, site in Array.indexed (WasmEngine.Validation.loopSites validated) do
-                ordinals.[struct (site.FunctionIndex, site.SiteId)] <- ordinal
+            // Omit unusable probes without renumbering later tier records.
+            WasmEngine.Validation.loopSites validated
+            |> Array.iteri (fun ordinal site ->
+                if WasmEngine.TierUp.canPromote validated.CompilationWork.[site.FunctionIndex] then
+                    ordinals.[struct (site.FunctionIndex, site.SiteId)] <- ordinal)
             ordinals
         else Dictionary<struct (int * int), int>()
     // A direct call names its target by module function index, where imports
@@ -1802,7 +1805,7 @@ let private compileUnitsCore (hot: WasmEngine.TierUp.HotOptions voption) (valida
         let analysis = analyzeBody paramCount declared sites calls shape globals hasMemory result func.Body
         let hotFor =
             match hot with
-            | ValueSome options when hotEnabled ->
+            | ValueSome options when hotEnabled && WasmEngine.TierUp.canPromote validated.CompilationWork.[moduleIndex] ->
                 ValueSome
                     { Options = options
                       FunctionIndex = moduleIndex

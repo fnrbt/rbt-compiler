@@ -1,4 +1,4 @@
-/// Opt-in Wasm tier-up contract shared by the baseline emitter, the checked
+/// Wasm tier-up contract shared by the baseline emitter, the checked
 /// (CPS) compiler and the managed runtime.
 ///
 /// The tier table is a single native array owned by one `CompiledCode` and
@@ -96,3 +96,5 @@ let tableBytes (functionCount: int) (loopCount: int) = tableWords functionCount 
 /// optimizing compile on a document thread.
 [<Literal>]
 let MaxSpeculativeWork = 512
+
+let internal canPromote work = work > 0 && work <= MaxSpeculativeWork
