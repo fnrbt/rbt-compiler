@@ -524,6 +524,9 @@ let private tryFoldJsPrim
 
         | _ -> ValueNone
 
+let private isJsNot prim =
+    prim = LowJsOp JsNot || primopBuiltinName prim = Some "js_not"
+
 let private inferJsPrimResultFact (facts: ScopedMap<int, ValFact>) (prim: Primop) (args: Atom list) : ValFact voption =
     match prim, args with
     | LowJsOp(JsLt | JsLe | JsGt | JsGe | JsStrictEq | JsStrictNe | JsEq | JsNe | JsNot), _ ->
@@ -552,7 +555,7 @@ let private inferJsPrimResultFact (facts: ScopedMap<int, ValFact>) (prim: Primop
         // These operations return the realm's global object or a boxed
         // receiver. The binding survives calls, not its shape or fields.
         | Some "load_global_this", [] | Some "js_sloppy_this", [_] -> ValueSome NonNullish
-        | Some "toBoolean", _ ->
+        | Some ("toBoolean" | "js_not"), _ ->
             ValueSome KnownBool
         | _ ->
             ValueNone
@@ -563,9 +566,90 @@ let private recordFact (facts: ScopedMap<int, ValFact>) (aliases: ScopedMap<int,
     | ValueSome f -> facts.Set(v.Id, f)
     | ValueNone -> facts.Remove v.Id
 
+/// The part of an atom's fact that says it is exactly Tag.True or Tag.False.
+let private taggedBoolFact (facts: ScopedMap<int, ValFact>) (atom: Atom) : ValFact voption =
+    match factOfAtom facts atom with
+    | ValueSome KnownBool as fact -> fact
+    | ValueSome(ConstVal v) as fact when isTaggedBoolLit v -> fact
+    | _ -> ValueNone
+
+/// What holds on both of two edges, given their taggedBoolFacts.
+let private joinTaggedBoolFacts (a: ValFact voption) (b: ValFact voption) : ValFact voption =
+    match a, b with
+    | ValueSome(ConstVal x), ValueSome(ConstVal y) when x = y -> a
+    | ValueSome _, ValueSome _ -> ValueSome KnownBool
+    | _ -> ValueNone
+
+/// Parameterized blocks entered only by GotoArgs edges that all precede the
+/// block in source order. foldJsExpr visits in that order, so it has seen every
+/// edge it keeps by the time it enters such a block. Excluded: loop headers,
+/// group entries (implicit edge), handlers, targets of an argument-less jump,
+/// and labels defined twice.
+let private collectForwardJoins (expr: Expr) : HashSet<string> =
+    let labelSet () = HashSet<string>(System.StringComparer.Ordinal)
+    let joins, defined, entered, excluded = labelSet (), labelSet (), labelSet (), labelSet ()
+    let exclude label = excluded.Add label |> ignore
+    let work = Stack<struct (string voption * Expr)>()
+    let push e = work.Push(struct (ValueNone, e))
+    push expr
+    while work.Count > 0 do
+        let struct (block, e) = work.Pop()
+        match block with
+        | ValueSome name -> entered.Add name |> ignore
+        | ValueNone -> ()
+        match e with
+        | MultiLabel blocks ->
+            blocks |> List.iteri (fun i (name, pars, _) ->
+                if not (defined.Add name) || i = 0 then exclude name
+                if not (List.isEmpty pars) then joins.Add name |> ignore)
+            for name, _, body in List.rev blocks do
+                work.Push(struct (ValueSome name, body))
+        | GotoArgs(label, _) ->
+            if entered.Contains label then exclude label
+        | Goto label | Throw(label, _) -> exclude label
+        | Label(label, body) ->
+            exclude label
+            push body
+        | PushCatch(handler, body) ->
+            exclude handler
+            push body
+        | PushCatchFrame(_, handler, first, second) ->
+            exclude handler
+            push second
+            push first
+        | CaseTaggedBool(_, first, second) | CaseRawBool(_, first, second)
+        | Loop(_, _, _, first, second) ->
+            push second
+            push first
+        | _ ->
+            match exprSingleStep e with
+            | ValueSome body -> push body
+            | ValueNone -> ()
+    joins.ExceptWith excluded
+    joins
+
+/// Given that `neg` is the negation of the tagged boolean `src`, the body with
+/// its first branch testing `src` and the edges swapped. The branch may sit in
+/// the entry of nested label groups. A group that binds `src` could re-enter
+/// that entry with another value, so it is left alone.
+let private tryBranchOnOperand (src: VReg) (neg: VReg) body : Expr voption =
+    let rec go groups e =
+        match e with
+        | CaseTaggedBool(Vreg cond, yes, no) when cond.Id = neg.Id ->
+            let branch = CaseTaggedBool(Vreg src, no, yes)
+            ValueSome(groups |> List.fold (fun inner (label, rest) ->
+                MultiLabel((label, [], inner) :: rest)) branch)
+        | MultiLabel((label, [], entry) :: rest) -> go ((label, rest) :: groups) entry
+        | _ -> ValueNone
+    match go [] body, body with
+    | ValueSome _, MultiLabel blocks when (collectMultiLabelBinders blocks).ContainsKey src.Id -> ValueNone
+    | rewritten, _ -> rewritten
+
 [<NoEquality; NoComparison>]
 type private FoldFrame =
+    | FoldDropNegation of neg: VReg * src: VReg
     | FoldVisit of expr: Expr
+    | FoldEnterBlock of label: string * pars: VReg list * body: Expr
     | FoldPopScope of fMark: int * aMark: int
     | FoldRebuild of orig: Expr * childCount: int * beforePrim: int64 * beforeBranch: int64
     | FoldEnterBranch of expr: Expr * condVReg: int * condFact: ValFact voption
@@ -579,6 +663,47 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
     let mutable primFolds = 0L
     let mutable seedsForwarded = 0L
     let mutable branchFolds = 0L
+
+    // Per forward join, what the edges visited so far prove of each argument.
+    // An edge in an arm folded away is never visited, and never emitted.
+    // The shared empty array marks a label with nothing left to prove. The
+    // first edge decides that without the prepass if it proves no argument,
+    // so an unknown edge still counts when a proven one follows it.
+    let forwardJoins = lazy (collectForwardJoins expr)
+    let unproven: ValFact voption[] = Array.empty
+    let incoming = Dictionary<string, ValFact voption[]>(System.StringComparer.Ordinal)
+    let isTaggedBool atom = (taggedBoolFact facts atom).IsSome
+    let recordEdge label (args: Atom list) =
+        if not args.IsEmpty then
+            match incoming.TryGetValue label with
+            | true, known when known.Length = args.Length ->
+                let mutable i = 0
+                for arg in args do
+                    if known.[i].IsSome then
+                        known.[i] <- joinTaggedBoolFacts known.[i] (taggedBoolFact facts arg)
+                    i <- i + 1
+            | true, known ->
+                if known.Length > 0 then incoming.[label] <- unproven
+            | false, _ ->
+                if List.exists isTaggedBool args && forwardJoins.Value.Contains label then
+                    let known = Array.create args.Length ValueNone
+                    let mutable i = 0
+                    for arg in args do
+                        known.[i] <- taggedBoolFact facts arg
+                        i <- i + 1
+                    incoming.[label] <- known
+                else
+                    incoming.[label] <- unproven
+
+    // Occurrences of each register in the input, binders included. The fold
+    // never adds one for a negation, so a count of two is its binder and one use.
+    let occurrences = lazy (
+        let counts = Dictionary<int, int>()
+        iterRegisters (fun v ->
+            match counts.TryGetValue v.Id with
+            | true, n -> counts.[v.Id] <- n + 1
+            | false, _ -> counts.[v.Id] <- 1) expr
+        counts)
 
     let pushChildren e count =
         work.Push(FoldRebuild(e, count, primFolds + seedsForwarded, branchFolds))
@@ -597,6 +722,19 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
             facts.Rollback fm
             aliases.Rollback am
 
+        // Runs on the rebuilt binding. Swapping the edges on the way down would
+        // visit the arms out of the order collectForwardJoins relies on.
+        | FoldDropNegation(neg, src) ->
+            let last = results.Count - 1
+            match results.[last] with
+            | LetPrim(_, _, _, body) ->
+                match tryBranchOnOperand src neg body with
+                | ValueSome branch when occurrences.Value.[neg.Id] = 2 ->
+                    primFolds <- primFolds + 1L
+                    results.[last] <- branch
+                | _ -> ()
+            | _ -> ()
+
         | FoldEnterBranch(arm, condId, condFact) ->
             let fm = facts.Checkpoint()
             let am = aliases.Checkpoint()
@@ -611,6 +749,21 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
             let am = aliases.Checkpoint()
             work.Push(FoldPopScope(fm, am))
             work.Push(FoldVisit arm)
+
+        | FoldEnterBlock(label, pars, body) ->
+            let fm = facts.Checkpoint()
+            let am = aliases.Checkpoint()
+            work.Push(FoldPopScope(fm, am))
+            match incoming.TryGetValue label with
+            | true, known when known.Length = pars.Length ->
+                pars |> List.iteri (fun i p ->
+                    // A join of tagged literals only is an Int register.
+                    if p.Kind = ValueKind.Value || p.Kind = ValueKind.Int then
+                        match known.[i] with
+                        | ValueSome fact -> facts.Set(p.Id, fact)
+                        | ValueNone -> ())
+            | _ -> ()
+            work.Push(FoldVisit body)
 
         | FoldRebuild(orig, count, bp, bb) ->
             if count = 0 then
@@ -694,6 +847,10 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
                     pushChildren rewritten 1
                     work.Push(FoldVisit body)
                 | ValueNone ->
+                    match args with
+                    | [Vreg src as operand] when isJsNot prim && src.Id <> v.Id && isKnownBoolAtom facts operand ->
+                        work.Push(FoldDropNegation(v, src))
+                    | _ -> ()
                     let resFact = inferJsPrimResultFact facts prim args
                     recordFact facts aliases v resFact
                     pushChildren e 1
@@ -739,9 +896,10 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
                 aliases.RemoveWhere(fun kv -> binders.ContainsKey kv.Key || binders.ContainsKey kv.Value.Id)
                 pushChildren e blocks.Length
                 work.Push(FoldPopScope(fm, am))
-                for _, _, body in List.rev blocks do work.Push(FoldEnterPlain body)
+                for label, pars, body in List.rev blocks do work.Push(FoldEnterBlock(label, pars, body))
 
             | GotoArgs(dst, args) ->
+                recordEdge dst args
                 // Pass exact tagged facts on any continuation edge, including
                 // seeds of recursive parameters. Don't rebuild unchanged jumps.
                 let literal = function
@@ -1327,16 +1485,15 @@ let private counterTest pars op args body =
         | JsGt, [a; b] -> relation Gt Lt a b
         | JsGe, [a; b] -> relation Ge Le a b
         | _ -> ValueNone
-    let isNot p = p = LowJsOp JsNot || primopBuiltinName p = Some "js_not"
     match rel with
     | ValueSome(i, cmp, limit) when i.Kind = ValueKind.Value ->
         match body with
         | CaseTaggedBool(Vreg c, yes, no) ->
             ValueSome(i, cmp, limit, c, [], yes, no)
-        | LetPrim(a, p, [Vreg c], CaseTaggedBool(Vreg x, no, yes)) when isNot p && x = a ->
+        | LetPrim(a, p, [Vreg c], CaseTaggedBool(Vreg x, no, yes)) when isJsNot p && x = a ->
             ValueSome(i, cmp, limit, c, [a], yes, no)
         | LetPrim(a, p, [Vreg c], LetPrim(b, q, [Vreg x], CaseTaggedBool(Vreg y, yes, no)))
-            when isNot p && isNot q && x = a && y = b ->
+            when isJsNot p && isJsNot q && x = a && y = b ->
             ValueSome(i, cmp, limit, c, [a; b], yes, no)
         | _ -> ValueNone
     | _ -> ValueNone

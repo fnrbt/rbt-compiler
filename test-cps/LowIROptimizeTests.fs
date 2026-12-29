@@ -2866,6 +2866,90 @@ let private testJsFoldCaseTaggedBoolAndOptOut () =
          && returnsLiteral 22L bOut && bStats.BranchesFolded = 1L && bStats.PrimitiveBindingsRemoved = 1L
          && countPrim (LowJsOp JsAdd) disabledOut = 1 && disabledStats.PrimitiveBindingsRemoved = 0L)
 
+let private testJsFoldForwardJoinTaggedBools () =
+    let toBoolean = LowBuiltin "toBoolean"
+    let param, cond = rv 10, rv 11
+    let unknown = Vreg (rv 1)
+    let branch = CaseTaggedBool(Vreg cond, Return(Lit 7L), Return(Lit 9L))
+    let test = LetPrim(cond, toBoolean, [Vreg param], branch)
+    let jump atom = GotoArgs("join", [atom])
+    let compare = LetPrim(rv 4, LowJsOp JsLt, [Vreg (rv 2); Vreg (rv 3)], jump (Vreg (rv 4)))
+    let joinOf yes no body =
+        MultiLabel [
+            "entry", [], CaseTaggedBool(Vreg (rv 0), yes, no)
+            "join", [param], body
+        ]
+    let folds yes no expectedBody expectedBranches =
+        let out, stats = runJsFold (joinOf yes no test)
+        out = joinOf yes no expectedBody
+        && stats.PrimitiveBindingsRemoved = 1L
+        && stats.BranchesFolded = expectedBranches
+        && List.isEmpty (verifyKinds "jsFoldJoin" [rv 0; rv 1; rv 2; rv 3] out)
+    let unchanged e =
+        let out, stats = runJsFold e
+        out = e && stats.PrimitiveBindingsRemoved = 0L && stats.BranchesFolded = 0L
+
+    let yes, no = jump (Lit Tag.True), jump (Lit Tag.False)
+    // Differing booleans prove the type only: the conversion goes, the branch stays.
+    let isBool = LetAtom(cond, Vreg param, branch)
+    // The header is visited before its backedge, so a boolean seed proves nothing.
+    let backedge atom = GotoArgs("head", [atom])
+    let loop back rest =
+        let head =
+            LetPrim(cond, toBoolean, [Vreg param],
+                CaseTaggedBool(Vreg cond, back, Return(Vreg param)))
+        MultiLabel(("entry", [], GotoArgs("head", [Lit Tag.True])) :: ("head", [param], head) :: rest)
+    expect "JS LowIR fold drops toBoolean at a forward join of tagged booleans, and the branch when all edges agree"
+        (folds yes no isBool 0L
+         && folds compare no isBool 0L
+         && folds yes compare isBool 0L
+         && folds yes yes (LetAtom(cond, Lit Tag.True, Return(Lit 7L))) 1L
+         && folds no no (LetAtom(cond, Lit Tag.False, Return(Lit 9L))) 1L)
+    + expect "JS LowIR fold keeps toBoolean at a forward join with any unproven edge, whatever the edge order"
+        (unchanged (joinOf (jump unknown) yes test)
+         && unchanged (joinOf yes (jump unknown) test)
+         && unchanged (joinOf (jump unknown) compare test)
+         && unchanged (joinOf compare (jump unknown) test)
+         // Boolean edges after an unknown one must not restore the fact.
+         && unchanged (joinOf (jump unknown) (CaseTaggedBool(Vreg (rv 2), yes, no)) test)
+         && unchanged (joinOf (jump (Lit Tag.Null)) yes test)
+         && unchanged (joinOf yes (jump (Lit (jsMkSmi 0))) test))
+    + expect "JS LowIR fold keeps toBoolean at a loop header with a nonboolean backedge"
+        (unchanged (loop (backedge (Lit (jsMkSmi 0))) [])
+         && unchanged (loop (backedge unknown) [])
+         && unchanged (loop (Goto "latch") ["latch", [], backedge unknown]))
+
+let private testJsFoldBranchOnNegatedBool () =
+    let jsNot = javaScriptLowBuiltin "js_not"
+    let param, neg = rv 10, rv 11
+    let seven, nine = Return(Lit 7L), Return(Lit 9L)
+    let negated body = LetPrim(neg, jsNot, [Vreg param], body)
+    let jump atom = GotoArgs("join", [atom])
+    let joinOf no body =
+        MultiLabel [
+            "entry", [], CaseTaggedBool(Vreg (rv 0), jump (Lit Tag.True), jump no)
+            "join", [param], body
+        ]
+    let bools = joinOf (Lit Tag.False)
+    let folds body expected =
+        let out, stats = runJsFold (bools body)
+        out = bools expected
+        && stats.PrimitiveBindingsRemoved = 1L
+        && List.isEmpty (verifyKinds "jsFoldNegation" [rv 0; rv 1] out)
+    let unchanged e = fst (runJsFold e) = e
+    let onNeg = CaseTaggedBool(Vreg neg, nine, seven)
+    let onParam = CaseTaggedBool(Vreg param, seven, nine)
+    let grouped test tail = MultiLabel ["test", [], test; "tail", [], tail]
+    let rebinds = LetAtom(param, Vreg (rv 1), Goto "test")
+    expect "JS LowIR fold branches on a proven boolean instead of its negation, also across a label entry"
+        (folds (negated onNeg) onParam
+         && folds (negated (grouped onNeg nine)) (grouped onParam nine))
+    + expect "JS LowIR fold keeps a negation of an unproven operand, with another use, or whose operand is rebound"
+        (unchanged (joinOf (Vreg (rv 1)) (negated onNeg))
+         && unchanged (bools (negated (CaseTaggedBool(Vreg neg, Return(Vreg neg), seven))))
+         && unchanged (bools (negated (grouped onNeg (Return(Vreg neg)))))
+         && unchanged (bools (negated (grouped onNeg rebinds))))
+
 let private testJsLicmStringLengthCseAndHoist () =
     let strLen = LowBuiltin "js_string_length_value"
     let s = rv 0
@@ -3458,6 +3542,8 @@ let runAll () =
       testJsFoldArithmeticIdentities
       testJsFoldKnownSmiBitwiseAndStrictEqSelf
       testJsFoldCaseTaggedBoolAndOptOut
+      testJsFoldForwardJoinTaggedBools
+      testJsFoldBranchOnNegatedBool
       testJsLicmStringLengthCseAndHoist
       testJsLicmEnvSlotGetSafetyAndHoist
       testJsLicmDisjointEnvWrites
