@@ -7,15 +7,47 @@ open System
 open System.Collections.Generic
 open System.Diagnostics
 
+/// Most scope summaries have zero or one name in each set. Keep the first
+/// inline and preserve encounter order when exporting a deferred body.
+type internal ScopeNames() =
+    let mutable first: string = null
+    let mutable others: HashSet<string> = null
+
+    member _.Add(name: string) =
+        if isNull first then first <- name
+        elif first <> name then
+            if isNull others then others <- HashSet<string>(StringComparer.Ordinal)
+            others.Add name |> ignore
+
+    member _.Contains(name: string) = first = name || (not (isNull others) && others.Contains name)
+
+    member _.ForwardFree(bound: ScopeNames, target: ScopeNames) =
+        if not (isNull first) && not (bound.Contains first) then target.Add first
+        if not (isNull others) then
+            for name in others do
+                if not (bound.Contains name) then target.Add name
+
+    member _.ToList() =
+        if isNull first then []
+        elif isNull others then [first]
+        else first :: List.ofSeq others
+
+    member _.DrainFree(bound: ScopeNames) =
+        let tail =
+            if isNull others then []
+            else
+                others.RemoveWhere(fun name -> bound.Contains name) |> ignore
+                List.ofSeq others
+        if isNull first || bound.Contains first then tail else first :: tail
+
 [<AllowNullLiteral>]
 type ParseScope(parent: ParseScope, isFunction: bool) =
     member _.Parent = parent
     member _.IsFunction = isFunction
-    member val Bound = HashSet<string>(StringComparer.Ordinal)
-    member val Vars = HashSet<string>(StringComparer.Ordinal)
+    member val internal Bound = ScopeNames()
     member val DeclaresArgumentsFunction = false with get, set
-    member val References = HashSet<string>(StringComparer.Ordinal)
-    member val Assigned = HashSet<string>(StringComparer.Ordinal)
+    member val internal References = ScopeNames()
+    member val internal Assigned = ScopeNames()
     member val HasPatternAssign = false with get, set
 
 /// The directive prologue decides whether an otherwise sloppy signature is
@@ -580,19 +612,18 @@ let private traceDeferredBody event (span: DeferredBody) =
 
 let private summarizing state = not (isNull state.Scope)
 let private noteReference state name =
-    if summarizing state then state.Scope.References.Add name |> ignore
+    if summarizing state then state.Scope.References.Add name
 let private noteAssign state name =
-    if summarizing state then state.Scope.Assigned.Add name |> ignore
+    if summarizing state then state.Scope.Assigned.Add name
 let private notePatternAssign state =
     if summarizing state then state.Scope.HasPatternAssign <- true
 let private bindName state name =
-    if summarizing state then state.Scope.Bound.Add name |> ignore
+    if summarizing state then state.Scope.Bound.Add name
 let private bindVar state name =
     if summarizing state then
         let mutable scope = state.Scope
         while not scope.IsFunction do scope <- scope.Parent
-        scope.Bound.Add name |> ignore
-        scope.Vars.Add name |> ignore
+        scope.Bound.Add name
 
 let private declarationConflict state name =
     failAt state (sprintf "SyntaxError: identifier '%s' has already been declared" name)
@@ -617,13 +648,13 @@ let private registerVar state name =
         | ValueNone | ValueSome SimpleCatch -> region <- region.Parent
         | _ -> declarationConflict state name
 let private pushScope state isFunction = state.Scope <- ParseScope(state.Scope, isFunction)
-let private scopeNames state = List.ofSeq state.Scope.Bound
-let private popScope state =
+let private finishLexicalScope state =
     let scope = state.Scope
-    state.Scope <- scope.Parent
-    scope.References.ExceptWith scope.Bound
-    scope.Assigned.ExceptWith scope.Bound
-    struct (List.ofSeq scope.References, List.ofSeq scope.Assigned, scope.HasPatternAssign)
+    let parent = scope.Parent
+    state.Scope <- parent
+    scope.References.ForwardFree(scope.Bound, parent.References)
+    scope.Assigned.ForwardFree(scope.Bound, parent.Assigned)
+    if scope.HasPatternAssign then parent.HasPatternAssign <- true
 
 let private bindParameter state name =
     state.Header.Bind name
@@ -663,10 +694,7 @@ let private parseFunctionHeaderScope state name isArrow parse = parseTask {
     state.FunctionDepth <- state.FunctionDepth - 1
     state.Header <- outerHeader
     if lightweight then
-        let struct (refs, assigned, hasPat) = popScope state
-        for name in refs do noteReference state name
-        for name in assigned do noteAssign state name
-        if hasPat then notePatternAssign state
+        finishLexicalScope state
         state.UsesThis <- outerThis || (isArrow && state.UsesThis)
         state.HasAwait <- outerAwait || (isArrow && state.HasAwait)
     return result
@@ -2368,7 +2396,7 @@ and private parseAssignment state =
         else Completed(finish expr)
     match parseTernary state with
     | Completed expr -> afterLeft expr
-    | _ as pending -> parseTask.Bind(pending, afterLeft)
+    | _ as pending -> parseTask.Bind(pending, fun expr -> afterLeft expr)
 
 /// An element of an array or object literal: a shorthand initializer in it may still
 /// become part of a pattern.
@@ -2654,12 +2682,6 @@ and private parseExport state = parseTask {
 // Statement parsing
 // ============================================================================
 
-and private finishLexicalScope state =
-    let struct (refs, assigned, hasPat) = popScope state
-    for name in refs do noteReference state name
-    for name in assigned do noteAssign state name
-    if hasPat then notePatternAssign state
-
 and private scopedBlock<'T> (state: ParserState) (parse: unit -> Parse<'T>) : Parse<'T> = parseTask {
     let outer = state.Declarations
     state.Declarations <- DeclarationRegion(outer,null,false)
@@ -2806,13 +2828,17 @@ and private parseFunctionBody state expressionBody = parseTask {
             validateParameterHeader state strictDirective
             let strict = state.Strict
             state.Strict <- enclosingStrict
-            let lexical = scopeNames state
+            let lexical = state.Scope.Bound.ToList()
             let usesArguments =
                 state.Scope.References.Contains "arguments" && not (state.Scope.Bound.Contains "arguments")
                 && not state.Scope.DeclaresArgumentsFunction
             finishLexicalScope state
-            let vars = scopeNames state
-            let struct (references, assigned, hasPat) = popScope state
+            let scope = state.Scope
+            state.Scope <- scope.Parent
+            let vars = scope.Bound.ToList()
+            let references = scope.References.DrainFree scope.Bound
+            let assigned = scope.Assigned.DrainFree scope.Bound
+            let hasPat = scope.HasPatternAssign
             if state.SourceId < 0 then state.SourceId <- Js.Runtime.FuncTable.registerSource state.OriginalInput
             let endTokenIndex = state.Pos
             let last = state.Tokens.[endTokenIndex - 1]
@@ -2908,9 +2934,13 @@ and private parseStmtInner state : Parse<Stmt option> =
     | TIdent "with" when checkAt state 1 TLParen -> parseStmtNested state
     | TIdent _ when checkAt state 1 TColon -> parseStmtNested state
     | _ ->
-        parseTask.Bind(parseExpr state, fun expr ->
+        let finish expr =
             matchTok state TSemi |> ignore
-            Completed(emitStmt state (fun () -> expressionStatement state (tree expr))))
+            if summarizing state then Completed None
+            else Completed(Some(expressionStatement state (tree expr)))
+        match parseExpr state with
+        | Completed expr -> finish expr
+        | pending -> parseTask.Bind(pending, fun expr -> finish expr)
 
 and private parseStmtNested state : Parse<Stmt option> = parseProduction {
     match peek state with
@@ -4396,6 +4426,7 @@ let private parseSource defaultDefer inheritedStrict moduleUrl importBaseUrl (in
     let start = if profile then Stopwatch.GetTimestamp() else 0L
     let tokens = Lexer.tokenizeArray input
     let tokenizeDone = if profile then Stopwatch.GetTimestamp() else 0L
+    let allocated = if profile then GC.GetAllocatedBytesForCurrentThread() else 0L
     let lazyPreparse =
         match Environment.GetEnvironmentVariable("JS_LAZY_PREPARSE") with
         | "1" -> true
@@ -4412,15 +4443,13 @@ let private parseSource defaultDefer inheritedStrict moduleUrl importBaseUrl (in
         Js.Runtime.FuncTable.setSourceImportBase state.SourceId importBaseUrl
     if profile then
         let parseDone = Stopwatch.GetTimestamp()
-        let toUs ticks = ticks * 1000000L / Stopwatch.Frequency
-        eprintfn
-            "[parser-profile] len=%d tokens=%d tokenize=%dus ast=%dus total=%dus stmts=%d"
-            input.Length
-            tokens.Length
-            (toUs (tokenizeDone - start))
-            (toUs (parseDone - tokenizeDone))
-            (toUs (parseDone - start))
-            program.Length
+        let astBytes = GC.GetAllocatedBytesForCurrentThread() - allocated
+        let toUs ticks = string (ticks * 1000000L / Stopwatch.Frequency) + "us"
+        Console.Error.WriteLine(
+            "[parser-profile] len=" + string input.Length + " tokens=" + string tokens.Length
+            + " tokenize=" + toUs (tokenizeDone - start) + " ast=" + toUs (parseDone - tokenizeDone)
+            + " total=" + toUs (parseDone - start) + " stmts=" + string program.Length
+            + " astBytes=" + string astBytes)
     if lazyPreparse && traceDeferredBodies then
         eprintfn "[lazy-preparse] sourceUtf16=%d deferred=%d deferredUtf16=%d"
             input.Length state.DeferredBodies state.DeferredBodyUnits
