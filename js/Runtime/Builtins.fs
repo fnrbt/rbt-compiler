@@ -8190,6 +8190,7 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
     let perfEnabledAddr = builtinPerfEnabledAddr
     let dynMapGetFlagsProtoSetterCounterAddr = dynMapGetFlagsProtoSetterAddr
     let objGetByNameCell = Js.QuoteLang.JsHeap.objGetByNameCellAddress
+    let inheritedSetCell = Js.QuoteLang.JsHeap.inheritedSetCellAddress
     let shapeFindDescChain = emitShapeFindDescriptorQ ctxAddr
     let quot = <@
         fun (obj: Val) (nameStr: Val) (value: Val) ->
@@ -8279,6 +8280,12 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
                         let isObjectProto = objProtoOff <> 0L && (objProtoOff &&& 7L) = 0L && (nextAbs - hb) = objProtoOff
                         if nextHT <> heapTagObject then
                             protoWalking <- 0L
+                            // A function or an array keeps its named properties outside the shape
+                            // this walk reads: obj_set_inherited (through its cell, as it is
+                            // compiled later) redoes the lookup from the receiver.
+                            let inheritedSetFn = load64i inheritedSetCell
+                            if inheritedSetFn <> 0L && (nextHT = 3L || nextHT = 4L) then
+                                setterFound <- callIndirect3 inheritedSetFn (int64 liveObjOff) (int64 nameStr) (int64 value)
                         elif not isObjectProto && int64 (load32int (nextAbs + 16L)) <> 0L && typed_array_key_state (toOffset nextAbs) nameStr = -2L then
                             // A typed array up the chain and a canonical numeric key that is no
                             // valid index of it: its [[Set]] answers true and stores nothing.
@@ -8345,46 +8352,8 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
                                             setterFound <- -1L
                                     pj <- pj + 1L
                                     pi <- pi + 1L
-                                if (setterFound = 0x7L || setterFound = 3L) && skippedWritableProto then
-                                    // An earlier skipped proto had no non-writable/accessor props, so if it
-                                    // actually had this property as a writable data prop it shadows nextAbs.
-                                    let mutable chkAbs = rawAbsPtr
-                                    let mutable chkDA = curDescHdr
-                                    let mutable shadowed = false
-                                    let mutable walkingShadow = true
-                                    while walkingShadow do
-                                        let cFlags = int64 (Shape.flagsPtr chkDA |> deref)
-                                        if (cFlags &&& 1L) <> 1L then walkingShadow <- false
-                                        else
-                                            let cNextRaw = int64 (load32i(int64 (load32i(chkAbs + 8L)) + QMarkers.heapBase() + 4L))
-                                            if (cNextRaw &&& 7L) <> 0L || cNextRaw = 0L then walkingShadow <- false
-                                            else
-                                                let mutable cNextAbs = cNextRaw + QMarkers.heapBase()
-                                                while load8i cNextAbs = 7L do
-                                                    cNextAbs <- int64 (load32i(cNextAbs + 4L)) + QMarkers.heapBase()
-                                                if cNextAbs = nextAbs then walkingShadow <- false
-                                                elif load8i cNextAbs <> heapTagObject then walkingShadow <- false
-                                                else
-                                                    let cNextDA = Shape.header (shapeTableBase + ((int64 (load32i(cNextAbs + 4L)) >>> 8) * shapeDescSize))
-                                                    let cNextPC = int64 (Shape.propCountPtr cNextDA |> deref)
-                                                    let mutable cpb = cNextDA
-                                                    let mutable cpj = 0L
-                                                    let mutable cpi = 0L
-                                                    while cpi < cNextPC && not shadowed do
-                                                        if cpj >= int64 Sizes.ShapePropsPerBlock then
-                                                            cpb <- Shape.nextBlockPtr cpb |> deref |> Shape.header
-                                                            cpj <- 0L
-                                                        let cpd = Shape.propPtr cpb cpj
-                                                        if ShapeProp.nameHashPtr cpd |> deref = hTarget then
-                                                            shadowed <- true
-                                                        cpj <- cpj + 1L
-                                                        cpi <- cpi + 1L
-                                                    chkAbs <- cNextAbs
-                                                    chkDA <- cNextDA
-                                                    if shadowed then walkingShadow <- false
-                                    if shadowed then
-                                        setterFound <- -1L
-                            else
+                            let skippedBefore = skippedWritableProto
+                            if not needShapeScan then
                                 skippedWritableProto <- true
                             if setterFound = 0L then
                                 let protoObj = toOffset nextAbs
@@ -8409,6 +8378,55 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
                                         setterFound <- 0x7L
                                     elif dynFlags >= 0L then
                                         setterFound <- if (dynFlags &&& 8L) <> 0L || (dynFlags &&& 1L) = 0L then 3L else -1L
+                            if (setterFound = 0x7L || setterFound = 3L) && skippedBefore then
+                                // An earlier skipped proto had no non-writable/accessor props, so if it
+                                // actually had this property as a writable data prop it shadows nextAbs
+                                // (whose own property is in its shape or its dynamic map).
+                                if not hashReady then
+                                    let mutable hashI = 0L
+                                    let mutable h = ~~~0x340d631b7bdddcdaL
+                                    while hashI < strLen do
+                                        h <- (h ^^^ (Str.get s hashI)) * 0x100000001b3L
+                                        hashI <- hashI + 1L
+                                    hash <- h
+                                    hashReady <- true
+                                let hShadow = hash
+                                let mutable chkAbs = rawAbsPtr
+                                let mutable chkDA = curDescHdr
+                                let mutable shadowed = false
+                                let mutable walkingShadow = true
+                                while walkingShadow do
+                                    let cFlags = int64 (Shape.flagsPtr chkDA |> deref)
+                                    if (cFlags &&& 1L) <> 1L then walkingShadow <- false
+                                    else
+                                        let cNextRaw = int64 (load32i(int64 (load32i(chkAbs + 8L)) + QMarkers.heapBase() + 4L))
+                                        if (cNextRaw &&& 7L) <> 0L || cNextRaw = 0L then walkingShadow <- false
+                                        else
+                                            let mutable cNextAbs = cNextRaw + QMarkers.heapBase()
+                                            while load8i cNextAbs = 7L do
+                                                cNextAbs <- int64 (load32i(cNextAbs + 4L)) + QMarkers.heapBase()
+                                            if cNextAbs = nextAbs then walkingShadow <- false
+                                            elif load8i cNextAbs <> heapTagObject then walkingShadow <- false
+                                            else
+                                                let cNextDA = Shape.header (shapeTableBase + ((int64 (load32i(cNextAbs + 4L)) >>> 8) * shapeDescSize))
+                                                let cNextPC = int64 (Shape.propCountPtr cNextDA |> deref)
+                                                let mutable cpb = cNextDA
+                                                let mutable cpj = 0L
+                                                let mutable cpi = 0L
+                                                while cpi < cNextPC && not shadowed do
+                                                    if cpj >= int64 Sizes.ShapePropsPerBlock then
+                                                        cpb <- Shape.nextBlockPtr cpb |> deref |> Shape.header
+                                                        cpj <- 0L
+                                                    let cpd = Shape.propPtr cpb cpj
+                                                    if ShapeProp.nameHashPtr cpd |> deref = hShadow then
+                                                        shadowed <- true
+                                                    cpj <- cpj + 1L
+                                                    cpi <- cpi + 1L
+                                                chkAbs <- cNextAbs
+                                                chkDA <- cNextDA
+                                                if shadowed then walkingShadow <- false
+                                if shadowed then
+                                    setterFound <- -1L
                             if setterFound = 0L then
                                 protoAbs <- nextAbs
                                 protoDA <- nextDescA
@@ -17775,6 +17793,17 @@ let createObjSetInheritedBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) : Bu
                 let mutable result = -1L
                 let mutable walking = true
                 let mutable depth = 0L
+                let mutable skippedProto = false
+                // Whether an object below `holder` has the property: the walk skips a plain
+                // prototype without looking the name up, and a writable data property there
+                // shadows what `holder` has.
+                let shadowedBelow (holder: Val) =
+                    let mutable chk = Val (int32 (callIndirect1 getPrototypeAddr (int64 receiver)))
+                    let mutable shadowed = false
+                    while chk <> holder && (int64 chk &&& 7L) = 0L && int32 chk <> 0 && not shadowed do
+                        if obj_get_prop_flags chk nameStr <> absentSmi then shadowed <- true
+                        else chk <- Val (int32 (callIndirect1 getPrototypeAddr (int64 chk)))
+                    shadowed
                 let mutable proto = Val (int32 (callIndirect1 getPrototypeAddr (int64 receiver)))
                 while walking do
                     if (int64 proto &&& 7L) <> 0L || int32 proto = 0 || depth > 100000L then
@@ -17789,6 +17818,7 @@ let createObjSetInheritedBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) : Bu
                         if isProxy then
                             walking <- false
                         elif canSkipFlagsCheck protoAbs then
+                            skippedProto <- true
                             proto <- Val (int32 (callIndirect1 getPrototypeAddr (int64 proto)))
                             depth <- depth + 1L
                         else
@@ -17796,7 +17826,10 @@ let createObjSetInheritedBuiltin (ctxAddr: int64) (getPrototypeAddr: int64) : Bu
                             if flagsSmi <> absentSmi then
                                 let flags = flagsSmi >>> 3
                                 walking <- false
-                                if (flags &&& 16L) <> 0L then
+                                let blocks = (flags &&& 0x18L) <> 0L || (flags &&& 1L) = 0L
+                                if blocks && skippedProto && shadowedBelow proto then
+                                    result <- -1L
+                                elif (flags &&& 16L) <> 0L then
                                     let setterFn = obj_get_accessor_setter proto nameStr
                                     store64i(ctxAddr + accessorSetterFnOffset) (int64 setterFn) |> ignore
                                     store64i(ctxAddr + accessorSetterThisObjOffset) (int64 receiver) |> ignore

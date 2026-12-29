@@ -11057,6 +11057,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if oldCellIdx > 0L then
                     let vcBase = load64i(contextBase() + validityCellBaseOffset2)
                     store32i(vcBase + oldCellIdx) 0 |> ignore
+                // 0x400: the shape has a read-only or accessor property. The write paths skip a
+                // prototype without it, so a frozen data property must set it (as
+                // obj_set_prop_flags does).
+                let mutable restrictedFlag = 0L
                 let mutable srcBlk = curHdr
                 let mutable srcJ = 0L
                 let mutable dstBlk = newHdr
@@ -11105,12 +11109,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     (writBit ||| enumBit ||| accessorBits ||| 0x80L) <<< 16
                             si ||| patchedFlags
                         else rawSI
+                    if patchMode = 1L && ((newSI >>> 16) &&& 0x81L) = 0x80L && (ShapeProp.nameHashPtr srcDesc |> deref) <> protoHash2 then
+                        restrictedFlag <- 0x400L
                     ShapeProp.nameHashPtr dstDesc *<- (ShapeProp.nameHashPtr srcDesc |> deref)
                     ShapeProp.slotIndexPtr dstDesc *<- int32 newSI
                     ShapeProp.nameStrPtr dstDesc *<- nameStrV
                     srcJ <- srcJ + 1L
                     dstJ <- dstJ + 1L
                     i <- i + 1L
+                if restrictedFlag <> 0L then
+                    Shape.flagsPtr newHdr *<- int32 (oldFlags ||| 4L ||| restrictedFlag)
                 store32i(absPtr + 4L) (int32 newShapeId) |> ignore
                 dynMapIntegrity absPtr patchMode false |> ignore
 

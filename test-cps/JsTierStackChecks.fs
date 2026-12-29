@@ -4576,6 +4576,130 @@ guarded(7, 3, 4, false)"""
     finally
         Js.Program.resetForNavigation()
 
+// An inherited read-only property blocks assignment even though the receiver
+// itself is extensible. Receivers with equal layouts can have different
+// prototypes, so an add-property transition warmed elsewhere must not hit here.
+let private inheritedFrozenWrites _depth =
+    // The write kernels come first so that they own FuncIds 1-4.
+    let source = """
+function sloppyNamed(o, k, v) { return o.x = v; }
+function sloppyComputed(o, k, v) { return o[k] = v; }
+function strictNamed(o, k, v) { "use strict"; return o.x = v; }
+function strictComputed(o, k, v) { "use strict"; return o[k] = v; }
+function readNamed(o) { return o.x; }
+function must(label, ok) { if (!ok) throw new Error(label); }
+function own(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+function pad(o, n) { for (var i = 0; i < n; ++i) o["p" + i] = i; return o; }
+function defineX(o, v) {
+  Object.defineProperty(o, "x", { value: v, writable: true, enumerable: true, configurable: true });
+  return o;
+}
+var frozen = Object.freeze({ x: 7 });
+var middle = Object.create(frozen);
+middle.tag = 1;
+var frozenShadow = Object.freeze(defineX(Object.create({ x: 1 }), 7));
+var frozenArray = [];
+frozenArray.x = 7;
+Object.freeze(frozenArray);
+function frozenFunction() {}
+frozenFunction.x = 7;
+Object.freeze(frozenFunction);
+var setterCalls = 0, setterThis = null;
+var accessors = Object.freeze({
+  get x() { return this.slot; },
+  set x(v) { ++setterCalls; setterThis = this; this.slot = v; }
+});
+
+function checkBlocked(label, write, k, strict) {
+  var protos = [Object.freeze({ x: 7 }), frozen, middle, Object.create(middle), frozenShadow,
+                frozenArray, frozenFunction];
+  for (var i = 0; i < protos.length; ++i) {
+    for (var n = 0; n < 3; ++n) {
+      // Always a fresh receiver: an own x left by an earlier bad write would
+      // make a later strict assignment legal and hide the missing TypeError.
+      var o = pad(Object.create(protos[i]), n), got = 0, error = null;
+      try { got = write(o, k, 99); } catch (e) { error = e; }
+      var where = label + " proto " + i + " pad " + n;
+      if (strict) must(where + " TypeError", error instanceof TypeError);
+      else must(where + " returns RHS", error === null && got === 99);
+      must(where + " own x", !own(o, "x"));
+      must(where + " read", readNamed(o) === 7 && o[k] === 7);
+      must(where + " prototype", protos[i].x === 7 && frozen.x === 7);
+      must(where + " middle own x", !own(middle, "x"));
+    }
+  }
+}
+function checkAllowed(label, write, k) {
+  var shadow = defineX(Object.create(frozen), 20), child = Object.create(shadow);
+  must(label + " inherited shadow RHS", write(child, k, 21) === 21);
+  must(label + " inherited shadow", own(child, "x") && readNamed(child) === 21 && shadow.x === 20);
+  must(label + " own shadow RHS", write(shadow, k, 22) === 22);
+  must(label + " own shadow", readNamed(shadow) === 22 && child.x === 21 && frozen.x === 7);
+
+  var targets = [Object.create(accessors), Object.create(Object.create(accessors))];
+  for (var i = 0; i < targets.length; ++i) {
+    var target = targets[i];
+    setterCalls = 0; setterThis = null;
+    must(label + " setter RHS", write(target, k, 31 + i) === 31 + i);
+    must(label + " setter call", setterCalls === 1 && setterThis === target);
+    must(label + " setter storage", !own(target, "x") && own(target, "slot") && !own(accessors, "slot"));
+    must(label + " getter", readNamed(target) === 31 + i);
+  }
+
+  var base = Object.freeze({ y: 1 }), missing = Object.create(base);
+  must(label + " missing RHS", write(missing, k, 41) === 41);
+  must(label + " missing key", own(missing, "x") && readNamed(missing) === 41 && !("x" in base));
+}
+function warm(label, write, k) {
+  for (var i = 0; i < 4; ++i) {
+    // The last two have the empty layout that blocked receivers start with.
+    var shapes = [{ x: 0 }, { a: 1, x: 0 }, Object.create({ x: 1 }), Object.create({})];
+    for (var j = 0; j < shapes.length; ++j) {
+      must(label + " warm RHS", write(shapes[j], k, 10 + i) === 10 + i);
+      must(label + " warm own", own(shapes[j], "x") && readNamed(shapes[j]) === 10 + i);
+    }
+  }
+}
+function warmAll() {
+  warm("sloppy named", sloppyNamed, "x");
+  warm("sloppy computed", sloppyComputed, "x");
+  warm("strict named", strictNamed, "x");
+  warm("strict computed", strictComputed, "x");
+}
+function checkAll() {
+  checkBlocked("sloppy named", sloppyNamed, "x", false);
+  checkBlocked("sloppy computed", sloppyComputed, "x", false);
+  checkBlocked("strict named", strictNamed, "x", true);
+  checkBlocked("strict computed", strictComputed, "x", true);
+  checkAllowed("sloppy named", sloppyNamed, "x");
+  checkAllowed("sloppy computed", sloppyComputed, "x");
+  checkAllowed("strict named", strictNamed, "x");
+  checkAllowed("strict computed", strictComputed, "x");
+}
+"""
+    let run tiered order calls =
+        let label = sprintf "js-tier-inherited-frozen %s %s" (if tiered then "tiered" else "baseline") order
+        let hot = if tiered then "1" else "0"
+        let options =
+            [ "JS_BASELINE_V4","1"; "JS_HOT_TIER",hot; "JS_HOT_TIER_SYNC","1"
+              "JS_HOT_CALL",hot; "JS_HOT_BACKEDGE","0"
+              "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0" ]
+        try
+            let actual, trace = runTieredPageScript label options (source + calls)
+            expectNumber label 1 actual
+            if tiered then
+                for id = 1 to 4 do
+                    expect (sprintf "%s: write kernel %d never entered Tier 2" label id)
+                        (trace.Contains(sprintf "[tier-enter] call FuncId=%d " id, StringComparison.Ordinal))
+            else
+                expect (label + ": unexpected tier entry")
+                    (not (trace.Contains("[tier-enter]", StringComparison.Ordinal)))
+        finally
+            Js.Program.resetForNavigation()
+    for tiered in [ false; true ] do
+        run tiered "cold" "checkAll(); warmAll(); checkAll(); 1"
+        run tiered "warmed" "warmAll(); checkAll(); checkAll(); 1"
+
 let cases : (string * (int -> unit)) list =
     [ "gc-pushcatch-handler-phi", gcPushCatchHandlerPhiCase
       "js-idb-proxy-rest-spread", idbProxyRestAndSpreadTier
@@ -4604,6 +4728,7 @@ let cases : (string * (int -> unit)) list =
       "js-tier-wide-operands",wideTier; "js-tier-enter-call",promoted false
       "js-tier-receiver",promotedReceiver
       "js-tier-equality",promotedEquality
+      "js-tier-inherited-frozen",inheritedFrozenWrites
       "js-tier-enter-backedge",promoted true; "js-tier-eobject-operands",objectTierOperands
       "js-tier-multi-navigation",multiNavigation; "js-baseline-suspend-finally",suspended
       "js-tier-switch",switchTier; "js-tier-try-finally",tryCatchFinallyTier
