@@ -106,6 +106,7 @@ type ExternalSite = { Site: Site; Target: int64 }
 ///   a.Bind slow
 type Asm(buf: Encoding.CodeBuffer) =
     let masm = current ()
+    let direct = masm :? X64Masm.X64Masm
     let mutable nextId = 0
     let mutable unresolvedCount = 0
     let unresolvedLabels = System.Collections.Generic.List<Label>()
@@ -137,6 +138,29 @@ type Asm(buf: Encoding.CodeBuffer) =
     member _.Masm = masm
     member _.Position = buf.Position
     member _.Emit(bytes: byte[]) = buf.Emit bytes
+
+    // Avoid a temporary instruction array when the backend can append to buf.
+    member _.Mov(w, dst, src) =
+        if direct then X64Masm.emitMov buf w dst src
+        else buf.Emit(masm.Mov(w, dst, src))
+    member _.MovImm(w, dst, imm) =
+        if direct then X64Masm.emitMovImm buf w dst imm
+        else buf.Emit(masm.MovImm(w, dst, imm))
+    member _.Load(w, signed, dst, mem) =
+        if direct then X64Masm.emitLoad buf w signed dst mem
+        else buf.Emit(masm.Load(w, signed, dst, mem))
+    member _.Store(w, mem, src) =
+        if direct then X64Masm.emitStore buf w mem src
+        else buf.Emit(masm.Store(w, mem, src))
+    member _.StoreImm(w, mem, imm) =
+        if direct then X64Masm.emitStoreImm buf w mem imm
+        else buf.Emit(masm.StoreImm(w, mem, imm))
+    member _.Lea(dst, mem) =
+        if direct then X64Masm.emitLea buf dst mem
+        else buf.Emit(masm.Lea(dst, mem))
+    member _.Alu(op, w, dst, a, b) =
+        if direct then X64Masm.emitAlu buf op w dst a b
+        else buf.Emit(masm.Alu(op, w, dst, a, b))
 
     member _.NewLabel() =
         nextId <- nextId + 1

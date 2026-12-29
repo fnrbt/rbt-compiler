@@ -376,7 +376,21 @@ let memWord = 0x8091A2B3C4D5E6F7L
 
 let memCases =
     let bases = [ Reg.R3; Reg.R12; Reg.R13; Reg.R0; Reg.R9 ]
-    [ for b in bases do
+    [ // Mix direct instructions with a retained encoding across buffer growth.
+      yield { case "buffer growth with indexed stores and signed load" [ Reg.R13, scratchAddr ]
+                  (fun a ->
+                      let saved = movImm W64 Reg.R2 7L
+                      a.MovImm(W64, Reg.R12, 1L)
+                      a.Lea(Reg.R9, Mem.idx Reg.R13 Reg.R12 8 128)
+                      a.StoreImm(W64, Mem.at Reg.R9 0, 0x1234_5678_9ABC_DEF0L)
+                      a.Load(W8, true, Reg.R6, Mem.at Reg.R9 0)
+                      a.Mov(W64, Reg.R7, Reg.R6)
+                      for _ = 1 to 96 do a.Alu(Add, W64, Reg.R7, Reg.R7, Imm 1L)
+                      a.Store(W64, Mem.at Reg.R9 8, Reg.R7)
+                      a.Emit(saved))
+                  [ Reg.R12, 1L; Reg.R9, scratchAddr + 136L; Reg.R6, -16L; Reg.R7, 80L; Reg.R2, 7L ]
+              with MemOut = [ 136, 0x1234_5678_9ABC_DEF0L; 144, 80L ] }
+      for b in bases do
         for disp in [ 0; 8; 120; 1024 ] do
           for w in [ W8; W16; W32; W64 ] do
             for signed in [ false; true ] do

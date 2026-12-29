@@ -139,15 +139,15 @@ type private B4Asm(mode: B4FrameMode, a: MAsm) =
     // ---- moves ----
     /// In a framed word, Mov from FP reads the JS frame pointer ([FP]).
     member _.Mov(d: Reg, s: Reg) =
-        if s = Reg.FP && frameMode = FramedWord then a.Emit(m.Load(W64, false, d, Mem.at Reg.FP 0))
-        elif d <> s then a.Emit(m.Mov(W64, d, s))
+        if s = Reg.FP && frameMode = FramedWord then a.Load(W64, false, d, Mem.at Reg.FP 0)
+        elif d <> s then a.Mov(W64, d, s)
     /// d := zero-extended low 32 bits of s.
-    member _.Mov32(d: Reg, s: Reg) = a.Emit(m.Mov(W32, d, s))
+    member _.Mov32(d: Reg, s: Reg) = a.Mov(W32, d, s)
     /// d := sign-extended low 32 bits of s.
     member _.Sext32(d: Reg, s: Reg) = a.Emit(m.Extend(true, W32, d, s))
-    member _.MovImm(d: Reg, imm: int64) = a.Emit(m.MovImm(W64, d, imm))
-    member _.MovImm32(d: Reg, imm: uint32) = a.Emit(m.MovImm(W32, d, int64 imm))
-    member _.Zero(d: Reg) = a.Emit(m.MovImm(W32, d, 0L))
+    member _.MovImm(d: Reg, imm: int64) = a.MovImm(W64, d, imm)
+    member _.MovImm32(d: Reg, imm: uint32) = a.MovImm(W32, d, int64 imm)
+    member _.Zero(d: Reg) = a.MovImm(W32, d, 0L)
 
     // ---- memory ----
     // In a FRAMED word an FP base denotes the JS function frame, whose pointer
@@ -155,31 +155,31 @@ type private B4Asm(mode: B4FrameMode, a: MAsm) =
     member private _.Base(b: Reg, usesR11: bool) =
         if b = Reg.FP && frameMode = FramedWord then
             if usesR11 then failwith "B4Asm: R11 used with a JS-frame operand in a framed word"
-            a.Emit(m.Load(W64, false, Reg.R11, Mem.at Reg.FP 0))
+            a.Load(W64, false, Reg.R11, Mem.at Reg.FP 0)
             Reg.R11
         else b
-    member x.Load(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W64, false, d, Mem.at (x.Base(b, false)) disp))
-    member x.Load32(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W32, false, d, Mem.at (x.Base(b, false)) disp))
-    member x.Load32s(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W32, true, d, Mem.at (x.Base(b, false)) disp))
-    member x.Load16(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W16, false, d, Mem.at (x.Base(b, false)) disp))
-    member x.Load8(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W8, false, d, Mem.at (x.Base(b, false)) disp))
-    member x.Load8s(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W8, true, d, Mem.at (x.Base(b, false)) disp))
+    member x.Load(d: Reg, b: Reg, disp: int) = a.Load(W64, false, d, Mem.at (x.Base(b, false)) disp)
+    member x.Load32(d: Reg, b: Reg, disp: int) = a.Load(W32, false, d, Mem.at (x.Base(b, false)) disp)
+    member x.Load32s(d: Reg, b: Reg, disp: int) = a.Load(W32, true, d, Mem.at (x.Base(b, false)) disp)
+    member x.Load16(d: Reg, b: Reg, disp: int) = a.Load(W16, false, d, Mem.at (x.Base(b, false)) disp)
+    member x.Load8(d: Reg, b: Reg, disp: int) = a.Load(W8, false, d, Mem.at (x.Base(b, false)) disp)
+    member x.Load8s(d: Reg, b: Reg, disp: int) = a.Load(W8, true, d, Mem.at (x.Base(b, false)) disp)
     member x.LoadX(w: Width, signed: bool, d: Reg, b: Reg, i: Reg, scale: int, disp: int) =
-        a.Emit(m.Load(w, signed, d, Mem.idx (x.Base(b, (i = Reg.R11))) i scale disp))
-    member x.Store(b: Reg, disp: int, s: Reg) = a.Emit(m.Store(W64, Mem.at (x.Base(b, (s = Reg.R11))) disp, s))
-    member x.Store32(b: Reg, disp: int, s: Reg) = a.Emit(m.Store(W32, Mem.at (x.Base(b, (s = Reg.R11))) disp, s))
-    member x.Store16(b: Reg, disp: int, s: Reg) = a.Emit(m.Store(W16, Mem.at (x.Base(b, (s = Reg.R11))) disp, s))
-    member x.Store8(b: Reg, disp: int, s: Reg) = a.Emit(m.Store(W8, Mem.at (x.Base(b, (s = Reg.R11))) disp, s))
+        a.Load(w, signed, d, Mem.idx (x.Base(b, (i = Reg.R11))) i scale disp)
+    member x.Store(b: Reg, disp: int, s: Reg) = a.Store(W64, Mem.at (x.Base(b, (s = Reg.R11))) disp, s)
+    member x.Store32(b: Reg, disp: int, s: Reg) = a.Store(W32, Mem.at (x.Base(b, (s = Reg.R11))) disp, s)
+    member x.Store16(b: Reg, disp: int, s: Reg) = a.Store(W16, Mem.at (x.Base(b, (s = Reg.R11))) disp, s)
+    member x.Store8(b: Reg, disp: int, s: Reg) = a.Store(W8, Mem.at (x.Base(b, (s = Reg.R11))) disp, s)
     member x.StoreX(w: Width, b: Reg, i: Reg, scale: int, disp: int, s: Reg) =
-        a.Emit(m.Store(w, Mem.idx (x.Base(b, (i = Reg.R11 || s = Reg.R11))) i scale disp, s))
-    member x.StoreImm(w: Width, b: Reg, disp: int, imm: int64) = a.Emit(m.StoreImm(w, Mem.at (x.Base(b, false)) disp, imm))
-    member x.Lea(d: Reg, b: Reg, disp: int) = a.Emit(m.Lea(d, Mem.at (x.Base(b, false)) disp))
-    member x.LeaX(d: Reg, b: Reg, i: Reg, scale: int, disp: int) = a.Emit(m.Lea(d, Mem.idx (x.Base(b, (i = Reg.R11))) i scale disp))
+        a.Store(w, Mem.idx (x.Base(b, (i = Reg.R11 || s = Reg.R11))) i scale disp, s)
+    member x.StoreImm(w: Width, b: Reg, disp: int, imm: int64) = a.StoreImm(w, Mem.at (x.Base(b, false)) disp, imm)
+    member x.Lea(d: Reg, b: Reg, disp: int) = a.Lea(d, Mem.at (x.Base(b, false)) disp)
+    member x.LeaX(d: Reg, b: Reg, i: Reg, scale: int, disp: int) = a.Lea(d, Mem.idx (x.Base(b, (i = Reg.R11))) i scale disp)
     member x.FLoad(f: FReg, b: Reg, disp: int) = a.Emit(m.FLoad(Double, f, Mem.at (x.Base(b, false)) disp))
     member x.FStore(b: Reg, disp: int, f: FReg) = a.Emit(m.FStore(Double, Mem.at (x.Base(b, false)) disp, f))
 
     // ---- integer arithmetic (two-address conveniences; W64 unless suffixed 32) ----
-    member _.Alu(op: AluOp, w: Width, d: Reg, x: Reg, y: Operand) = a.Emit(m.Alu(op, w, d, x, y))
+    member _.Alu(op: AluOp, w: Width, d: Reg, x: Reg, y: Operand) = a.Alu(op, w, d, x, y)
     member x.Add(d: Reg, imm: int) = if imm <> 0 then x.Alu(Add, W64, d, d, Imm(int64 imm))
     member x.Sub(d: Reg, imm: int) = if imm <> 0 then x.Alu(Sub, W64, d, d, Imm(int64 imm))
     member x.And(d: Reg, imm: int) = x.Alu(And, W64, d, d, Imm(int64 imm))
@@ -280,7 +280,7 @@ type private B4Asm(mode: B4FrameMode, a: MAsm) =
     /// dst := the JS function frame pointer.
     member x.JsFp(dst: Reg) =
         match frameMode with
-        | FramedWord -> a.Emit(m.Load(W64, false, dst, Mem.at Reg.FP 0))
+        | FramedWord -> a.Load(W64, false, dst, Mem.at Reg.FP 0)
         | _ -> x.Mov(dst, Reg.FP)
 
     /// Return from the code being emitted (a framed word leaves its frame first).
@@ -5948,7 +5948,7 @@ let private compileCallFromStackWord (jit: JitCompiler) hasReceiver (entries: in
     buf.EnterFrame()
     buf.Mode <- FramedWord
     buf.AdjustSp(-16)
-    buf.Asm.Emit(buf.Masm.Store(W64, Mem.at Reg.FP -8, Reg.R15))
+    buf.Asm.Store(W64, Mem.at Reg.FP -8, Reg.R15)
     buf.Mov(Reg.R7, Reg.R8)
     let fixedSlots = if hasReceiver then 2 else 1
     emitValueStackDepthCheckCountedSlots buf fixedSlots Reg.R7
@@ -5961,7 +5961,7 @@ let private compileCallFromStackWord (jit: JitCompiler) hasReceiver (entries: in
     buf.Shl(Reg.R8, 3)
     buf.SubR(evalSp, Reg.R8)
     buf.Sub(evalSp, (fixedSlots * 8)) // result replaces the callee
-    buf.Asm.Emit(buf.Masm.Store(W64, Mem.at Reg.FP -16, evalSp))
+    buf.Asm.Store(W64, Mem.at Reg.FP -16, evalSp)
     buf.Load32(Reg.R10, evalSp, 0)   // fn (32-bit compressed ref)
     if hasReceiver then buf.Load(Reg.R1, evalSp, 8)
     else buf.MovImm(Reg.R1, int64 ((uint64 Js.Value.Tagged.jsUndefined)))
@@ -5993,7 +5993,7 @@ let private compileCallFromStackWord (jit: JitCompiler) hasReceiver (entries: in
     buf.PatchHere(copyDone)
     buf.CallReg(Reg.R6)
     buf.Mov32(Reg.R0, Reg.R0)
-    buf.Asm.Emit(buf.Masm.Lea(Reg.R11, Mem.at Reg.FP -(16 + rootDescriptorBytes)))
+    buf.Asm.Lea(Reg.R11, Mem.at Reg.FP -(16 + rootDescriptorBytes))
     buf.Mov(Reg.SP, Reg.R11)
     let jmpDone = buf.Jump()
 
@@ -6005,8 +6005,8 @@ let private compileCallFromStackWord (jit: JitCompiler) hasReceiver (entries: in
 
     buf.PatchHere(jmpDone)
     emitPopRootDescriptor buf
-    buf.Asm.Emit(buf.Masm.Load(W64, false, evalSp, Mem.at Reg.FP -16))
-    buf.Asm.Emit(buf.Masm.Load(W64, false, Reg.R15, Mem.at Reg.FP -8))
+    buf.Asm.Load(W64, false, evalSp, Mem.at Reg.FP -16)
+    buf.Asm.Load(W64, false, Reg.R15, Mem.at Reg.FP -8)
     buf.AdjustSp(16)
     buf.Load(allocPtr, heapBase, allocPtrDisp)
     buf.Add(evalSp, 8)
@@ -6034,7 +6034,7 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     emitValueStackDepthCheckCountedSlots buf 1 Reg.R8
 
     buf.AdjustSp(-16)
-    buf.Asm.Emit(buf.Masm.Store(W64, Mem.at Reg.FP -8, Reg.R15))
+    buf.Asm.Store(W64, Mem.at Reg.FP -8, Reg.R15)
     buf.Mov(Reg.R7, Reg.R8)
     emitPushValueStackRootFrame buf 0
     buf.Mov(Reg.R9, evalSp)
@@ -6042,7 +6042,7 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     buf.Shl(Reg.R0, 3)
     buf.SubR(evalSp, Reg.R0)
     buf.Sub(evalSp, 8)
-    buf.Asm.Emit(buf.Masm.Store(W64, Mem.at Reg.FP -16, evalSp))
+    buf.Asm.Store(W64, Mem.at Reg.FP -16, evalSp)
     buf.Store(heapBase, allocPtrDisp, allocPtr)
 
     // Ensure room for the 96-byte thisObj before resolving heap pointers or reading
@@ -6052,7 +6052,7 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     let allocRoomOk = buf.Branch(C.cmpR Le Reg.R0 Reg.R11)
     buf.Load(evalSp, Reg.SP, 24)
     emitWordAllocationSlowPath buf [ Reg.R7; Reg.R2 ]
-    buf.Asm.Emit(buf.Masm.Load(W64, false, evalSp, Mem.at Reg.FP -16))
+    buf.Asm.Load(W64, false, evalSp, Mem.at Reg.FP -16)
     buf.Load(Reg.R9, Reg.SP, 24)
     buf.PatchHere(allocRoomOk)
 
@@ -6279,7 +6279,7 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     buf.PatchHere(copyDone)
     buf.CallReg(Reg.R6)
     buf.Mov32(Reg.R0, Reg.R0)
-    buf.Asm.Emit(buf.Masm.Lea(Reg.R11, Mem.at Reg.FP -(16 + rootDescriptorBytes)))
+    buf.Asm.Lea(Reg.R11, Mem.at Reg.FP -(16 + rootDescriptorBytes))
     buf.Mov(Reg.SP, Reg.R11)
 
     // Return R0 if isObjectLike(R0), else return the rooted thisObj.
@@ -6307,8 +6307,8 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
 
     buf.PatchHere(jmpRetDone)
     emitPopRootDescriptor buf
-    buf.Asm.Emit(buf.Masm.Load(W64, false, evalSp, Mem.at Reg.FP -16))
-    buf.Asm.Emit(buf.Masm.Load(W64, false, Reg.R15, Mem.at Reg.FP -8))
+    buf.Asm.Load(W64, false, evalSp, Mem.at Reg.FP -16)
+    buf.Asm.Load(W64, false, Reg.R15, Mem.at Reg.FP -8)
     buf.AdjustSp(16)
     buf.Load(allocPtr, heapBase, allocPtrDisp)
     buf.Store(evalSp, 0, Reg.R0)
@@ -6321,7 +6321,7 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     buf.Load(evalSp, Reg.SP, 24)
     buf.Mov(Reg.R8, Reg.R7)
     emitPopRootDescriptor buf
-    buf.Asm.Emit(buf.Masm.Load(W64, false, Reg.R15, Mem.at Reg.FP -8))
+    buf.Asm.Load(W64, false, Reg.R15, Mem.at Reg.FP -8)
     buf.AdjustSp(16)
     buf.Load(allocPtr, heapBase, allocPtrDisp)
 

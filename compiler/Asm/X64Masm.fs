@@ -74,15 +74,19 @@ type private E() =
         b.Add 0xEBuy
         fixes.Add(struct (b.Count, l))
         b.Add 0uy
-    member _.ToArray() =
-        let arr = b.ToArray()
+    member private _.Resolve() =
         for struct (pos, l) in fixes do
             let target = labels.[l]
             if target < 0 then failwith "X64Masm: unbound internal label"
             let rel = target - (pos + 1)
             if rel < -128 || rel > 127 then failwithf "X64Masm: internal rel8 out of range (%d)" rel
-            arr.[pos] <- byte (sbyte rel)
-        arr
+            b.[pos] <- byte (sbyte rel)
+    member e.ToArray() =
+        e.Resolve()
+        b.ToArray()
+    member e.AppendTo(buf: Js.Asm.Encoding.CodeBuffer) =
+        e.Resolve()
+        buf.EmitSpan(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(b))
 
 // ============================================================================
 // Generic encoder
@@ -874,6 +878,29 @@ let private reaches (site: Site) (siteAddr: int64) (targetAddr: int64) =
     | Imm64 -> true
 
 // Inline the callback so each instruction doesn't allocate a capture object.
+let private mov e w dst src =
+    if (dst = RSP || src = RSP) && w <> W64 then invalidArg "w" "X64Masm.Mov: SP moves are W64"
+    match w with
+    | W64 | W32 -> movRR e w dst src
+    | W16 -> ins2 e 0 false 0x0F 0xB7 (ri dst) (Rm.R(ri src))
+    | W8 -> insX2 e 0 false false true 0x0F 0xB6 (ri dst) (Rm.R(ri src))
+
+let private lea e dst mem = ins1 e 0 true 0x8D (ri dst) (Rm.M mem)
+
+// Asm can consume a complete sequence before the next instruction reuses E.
+let inline private append buf (f: E -> unit) =
+    let e = E.Scratch()
+    f e
+    e.AppendTo buf
+
+let internal emitMov buf w dst src = append buf (fun e -> mov e w dst src)
+let internal emitMovImm buf w dst imm = append buf (fun e -> movImm e w dst imm)
+let internal emitLoad buf w signed dst mem = append buf (fun e -> load e w signed dst mem)
+let internal emitStore buf w mem src = append buf (fun e -> store e w mem src)
+let internal emitStoreImm buf w mem imm = append buf (fun e -> storeImm e w mem imm)
+let internal emitLea buf dst mem = append buf (fun e -> lea e dst mem)
+let internal emitAlu buf op w dst a b = append buf (fun e -> alu e false op w dst a b)
+
 let inline private bytesOf (f: E -> unit) =
     let e = E.Scratch()
     f e
@@ -920,13 +947,7 @@ type X64Masm() =
         member _.Name = "x64"
 
         // ---- moves ----
-        member _.Mov(w, dst, src) =
-            bytesOf (fun e ->
-                if (dst = RSP || src = RSP) && w <> W64 then invalidArg "w" "X64Masm.Mov: SP moves are W64"
-                match w with
-                | W64 | W32 -> movRR e w dst src
-                | W16 -> ins2 e 0 false 0x0F 0xB7 (ri dst) (Rm.R(ri src))
-                | W8 -> insX2 e 0 false false true 0x0F 0xB6 (ri dst) (Rm.R(ri src)))
+        member _.Mov(w, dst, src) = bytesOf (fun e -> mov e w dst src)
         member _.MovImm(w, dst, imm) = bytesOf (fun e -> movImm e w dst imm)
         member _.MovImm64Fixed(dst, imm) =
             let bs = bytesOf (fun e -> movabs e dst imm)
@@ -936,7 +957,7 @@ type X64Masm() =
         member _.Load(w, signed, dst, mem) = bytesOf (fun e -> load e w signed dst mem)
         member _.Store(w, mem, src) = bytesOf (fun e -> store e w mem src)
         member _.StoreImm(w, mem, imm) = bytesOf (fun e -> storeImm e w mem imm)
-        member _.Lea(dst, mem) = bytesOf (fun e -> ins1 e 0 true 0x8D (ri dst) (Rm.M mem))
+        member _.Lea(dst, mem) = bytesOf (fun e -> lea e dst mem)
         member _.AluMem(op, w, mem, b) =
             bytesOf (fun e ->
                 let opc, ext = aluOpInfo op

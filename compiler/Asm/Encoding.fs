@@ -46,6 +46,10 @@ type CodeBuffer(?capacity: int, ?pooled: bool) =
         ensureCapacity bytes.Length
         System.Array.Copy(bytes, 0, buffer, position, bytes.Length)
         position <- position + bytes.Length
+    member internal _.EmitSpan(bytes: Span<byte>) =
+        ensureCapacity bytes.Length
+        bytes.CopyTo(buffer.AsSpan(position))
+        position <- position + bytes.Length
     member _.EmitByte(b: byte) =
         ensureCapacity 1
         buffer.[position] <- b
