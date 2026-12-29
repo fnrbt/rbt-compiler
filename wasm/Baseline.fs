@@ -1008,7 +1008,7 @@ let private emitHotBackedge (state: EmitState) (hot: HotEmit) (ordinal: int) (bo
                             (floor: int) (floorTypes: ValType[]) =
     let chunk = state.Ctx.Chunk
     let record = hotLoopBase hot ordinal
-    let count = newLabel state "hotback_count"
+    let transfer = newLabel state "hotback_transfer"
     // Pay this iteration's loop charge exactly once, before any decision or
     // transfer. Every path below resumes at the post-charge body label.
     emitFuelGuard chunk
@@ -1016,11 +1016,8 @@ let private emitHotBackedge (state: EmitState) (hot: HotEmit) (ordinal: int) (bo
     chunk.Emit(Masm.load W64 false scratch3 (inst WasmEngine.ToIR.InstanceLayout.HotOffset))
     chunk.Branch(CTest(true, W64, scratch3, Rg scratch3), bodyLabel)
     chunk.Emit(Masm.atomicLoad W64 scratch1 (Mem.at scratch3 (record + 8)))
-    chunk.Branch(CTest(true, W64, scratch1, Rg scratch1), count)
-    emitHotSnapshot state hot ordinal floor floorTypes
-    emitHotTransferTail chunk state.CacheMem state.FrameBytes
+    chunk.Branch(CTest(false, W64, scratch1, Rg scratch1), transfer)
     // Not published yet: count this taken edge. scratch3 still holds the table.
-    chunk.Label count
     chunk.Emit(Masm.load W64 false result (Mem.at scratch3 record))
     chunk.Branch(CCmp(Lt, W64, result, Imm 0L), bodyLabel)
     chunk.Emit(Masm.alu Sub W64 result result (Imm 1L))
@@ -1033,6 +1030,7 @@ let private emitHotBackedge (state: EmitState) (hot: HotEmit) (ordinal: int) (bo
     chunk.Branch(CTest(true, W64, scratch3, Rg scratch3), bodyLabel)
     chunk.Emit(Masm.atomicLoad W64 scratch1 (Mem.at scratch3 (record + 8)))
     chunk.Branch(CTest(true, W64, scratch1, Rg scratch1), bodyLabel)
+    chunk.Label transfer
     emitHotSnapshot state hot ordinal floor floorTypes
     emitHotTransferTail chunk state.CacheMem state.FrameBytes
 
