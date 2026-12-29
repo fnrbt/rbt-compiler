@@ -784,6 +784,87 @@ let private emitAsciiClass name =
 // Emitters
 // ============================================================================
 
+/// F# `compare` on strings returns String.CompareOrdinal's actual difference, not its sign.
+/// Keep the scan in a shared, non-allocating leaf; dereference each string just once.
+let private stringCompareOrdinalLeaf =
+    perTargetLeaf (fun () ->
+        HC.asmBytes (fun a ->
+            let equal, less, greater = a.NewLabel(), a.NewLabel(), a.NewLabel()
+            let scan, diff, prefix, lengths = a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
+            let restore, doneLabel = a.NewLabel(), a.NewLabel()
+            let left, right = t1, t2
+            a.Branch(CCmp(Eq, W64, left, Rg right), equal)
+            a.Branch(CCmp(Eq, W64, left, Imm HC.Value.nullBits), less)
+            a.Branch(CCmp(Eq, W64, right, Imm HC.Value.nullBits), greater)
+
+            let saved = List.take 4 callerSavedAllocatableRegs
+            let lenA, lenB, i, ch = saved[0], saved[1], saved[2], saved[3]
+            a.Emit(Masm.push saved)
+            // Like checked string length, a non-reference other than null has zero length.
+            let deref ptr len =
+                let skip = a.NewLabel()
+                a.Emit(HC.Mc.zero len)
+                HC.Value.branchUnlessHeapRefShort a ptr skip
+                a.Emit(HC.Obj.absFromRef ptr ptr)
+                a.Emit(HC.Str.loadLength len ptr)
+                a.Bind skip
+            deref left lenA
+            deref right lenB
+            a.Emit(HC.Mc.zero i)
+            a.Branch(CZero lenA, prefix)
+            a.Branch(CZero lenB, prefix)
+            a.Bind scan
+            a.Emit(Masm.load W16 false res (HC.Str.charAt left i))
+            a.Emit(Masm.load W16 false ch (HC.Str.charAt right i))
+            a.Bind diff
+            a.Emit(Masm.alu Sub W64 res res (Rg ch))
+            a.Branch(CCmp(Ne, W64, res, Imm 0L), restore)
+            a.Emit(Masm.alu Add W64 i i (Imm 1L))
+            a.Branch(CCmp(GeU, W64, i, Rg lenA), prefix)
+            a.Branch(CCmp(LtU, W64, i, Rg lenB), scan)
+            a.Bind prefix
+            // .NET compares UTF-16 units in pairs, at least one pair even for an empty
+            // string. An odd-length prefix compares its terminator with the next unit
+            // ("abc" vs "abcd" gives -100). Never read padding from the heap.
+            let pad = a.NewLabel()
+            a.Branch(CCmp(Eq, W64, lenA, Rg lenB), lengths)
+            a.Branch(CZero i, pad)
+            a.Branch(CTest(true, W64, i, Imm 1L), lengths)
+            a.Bind pad
+            let paddedUnit dst ptr len =
+                let skip = a.NewLabel()
+                a.Emit(HC.Mc.zero dst)
+                a.Branch(CCmp(GeU, W64, i, Rg len), skip, false)
+                a.Emit(Masm.load W16 false dst (HC.Str.charAt ptr i))
+                a.Bind skip
+            paddedUnit res left lenA
+            paddedUnit ch right lenB
+            a.Jump(diff, true)
+            a.Bind lengths
+            a.Emit(Masm.alu Sub W64 res lenA (Rg lenB))
+            a.Bind restore
+            a.Emit(Masm.pop saved)
+            a.Jump(doneLabel, false)
+            a.Bind less
+            a.Emit(movImmBytes res -1L)
+            a.Jump(doneLabel, false)
+            a.Bind greater
+            a.Emit(movImmBytes res 1L)
+            a.Jump(doneLabel, false)
+            a.Bind equal
+            a.Emit(HC.Mc.zero res)
+            a.Bind doneLabel))
+
+let private emit_fsharp_string_compare_ordinal (a: InlineEmitArgs) : S option =
+    match a.Args with
+    | [left; right] ->
+        Some(seqList [
+            loadAtomTo a.Ctx left t1
+            loadAtomTo a.Ctx right t2
+            CallLeaf(stringCompareOrdinalLeaf ())
+        ])
+    | _ -> None
+
 let private stringLengthLeaf =
     perTargetLeaf (fun () ->
         HC.asmBytes (fun a ->
@@ -1368,6 +1449,10 @@ let private inlineBuiltin name : InlineBuiltin =
 
 let inlineBuiltins : InlineBuiltin list =
     [
+      { inlineBuiltin "fsharp_string_compare_ordinal" with
+          Emit = emit_fsharp_string_compare_ordinal
+          IsInlineOnly = (function [_; _] -> true | _ -> false)
+      }
       { inlineBuiltin "fsharp_string_length_value" with
           Emit = emit_fsharp_string_length_value
           IsInlineOnly = (function [_] -> true | _ -> false)

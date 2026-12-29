@@ -1615,7 +1615,7 @@ let private lowerArrayClear (elemShape: ValueShape) (arrExpr: HL.Expr) (countExp
 // What F# says, and what is done:
 //   int / char / enum / bool   by value, at the type's width and signedness
 //   float                      `=` is IEEE (nan <> nan); `compare` orders nan below everything
-//   string                     ordinal (String.CompareOrdinal); the result is -1 / 0 / 1
+//   string                     ordinal (String.CompareOrdinal), including the magnitude
 //   tuple, record              field by field, in declaration order
 //   union                      case index first, then the case's fields in order
 //   option                     None < Some
@@ -1689,7 +1689,6 @@ type private StructuralState =
       TreeFns: Dictionary<ValueShape * ValueShape, AvlFns>
       /// The function behind `PhysicalHash` (see HASHING), minted on first use.
       mutable PhysicalHashFn: Ident.Ident option
-      mutable StringCompareFn: Ident.Ident option
       /// The text helpers behind `sprintf` (see PRINTF), by name.
       TextFns: Dictionary<string, Ident.Ident>
       ApplyFns: Dictionary<ApplySignature, Ident.Ident>
@@ -1703,7 +1702,6 @@ let private newStructuralState () =
       IdentityTableFns = None
       TreeFns = Dictionary<_, _>(shapePairComparer)
       PhysicalHashFn = None
-      StringCompareFn = None
       TextFns = Dictionary<_, _>()
       ApplyFns = Dictionary<_, _>()
       Defs = ResizeArray<_>() }
@@ -2147,75 +2145,6 @@ let private lexicographicLowering (steps: (unit -> Lowering<HL.Expr>) list) =
         return tail
     }
 
-/// String.CompareOrdinal, which is what F# `compare` is on strings - its VALUE, not just its sign:
-/// the difference of the first differing UTF-16 units, else the difference of the lengths. As in
-/// .NET, an empty string's "first unit" is 0 (`compare "" "x"` is -120, not -1).
-let private stringCompareFn () : Ident.Ident =
-    match structural.StringCompareFn with
-    | Some id -> id
-    | None ->
-        let id = freshOfShape "string_cmp_fn" int32Shape
-        structural.StringCompareFn <- Some id
-        let aId, bId = freshOfShape "str_a" StringValue, freshOfShape "str_b" StringValue
-        let lenAId, lenBId = freshIdent "str_len_a", freshIdent "str_len_b"
-        let iId, resultId = freshIdent "str_i", freshIdent "str_result"
-        let caId, cbId = freshIdent "str_ca", freshIdent "str_cb"
-        let a, b, lenA, lenB = HL.Var aId, HL.Var bId, HL.Var lenAId, HL.Var lenBId
-        let i, result, ca, cb = HL.Var iId, HL.Var resultId, HL.Var caId, HL.Var cbId
-        let lt x y = HL.Op(ICmp(W64, Lt), [ x; y ])
-        let step =
-            HL.Let(
-                [ caId ],
-                lowerStringCharCodeAtValue a i,
-                HL.Let(
-                    [ cbId ],
-                    lowerStringCharCodeAtValue b i,
-                    HL.IfRawBool(
-                        rawSame ca cb,
-                        HL.Set(iId, HL.Op(IAdd W64, [ i; intLit 1L ])),
-                        HL.Set(resultId, HL.Op(ISub W64, [ ca; cb ])))))
-        let body =
-            HL.Let(
-                [ lenAId ],
-                fsharpStringLengthValue a,
-                HL.Let(
-                    [ lenBId ],
-                    fsharpStringLengthValue b,
-                    HL.Let(
-                        [ iId ],
-                        intLit 0L,
-                        HL.Let(
-                            [ resultId ],
-                            intLit 0L,
-                            HL.Seq(
-                                HL.rawBoolWhileLoop (rawAnd (rawAnd (lt i lenA) (lt i lenB)) (rawIsZero result)) step,
-                                HL.IfRawBool(
-                                    rawNonZero result,
-                                    result,
-                                    // Equal over the common prefix. With one side empty, .NET
-                                    // compares the other's first unit with 0 first.
-                                    HL.IfRawBool(
-                                        rawAnd (rawIsZero lenA) (rawNonZero lenB),
-                                        HL.Let([ cbId ], lowerStringCharCodeAtValue b (intLit 0L),
-                                            HL.IfRawBool(rawNonZero cb, HL.Op(ISub W64, [ intLit 0L; cb ]), HL.Op(ISub W64, [ lenA; lenB ]))),
-                                        HL.IfRawBool(
-                                            rawAnd (rawIsZero lenB) (rawNonZero lenA),
-                                            HL.Let([ caId ], lowerStringCharCodeAtValue a (intLit 0L),
-                                                HL.IfRawBool(rawNonZero ca, ca, HL.Op(ISub W64, [ lenA; lenB ]))),
-                                            HL.Op(ISub W64, [ lenA; lenB ])))))))))
-        // A null string sorts before every string (String.CompareOrdinal): -1 or 1, and 0 for
-        // two nulls. The length reads above must not see one.
-        let body =
-            HL.IfRawBool(
-                rawSame a b,
-                intLit 0L,
-                HL.IfRawBool(
-                    rawSame a dwJsNullLit,
-                    intLit -1L,
-                    HL.IfRawBool(rawSame b dwJsNullLit, intLit 1L, body)))
-        structural.Defs.Add(id, HL.Params.plain [ aId; bId ], None, body)
-        id
-
 /// String equality: one generated function. The same reference, a null, or a different length
 /// answer without the runtime call, which is what most comparisons of unequal strings need.
 let private stringEqFn () : Ident.Ident =
@@ -2280,7 +2209,7 @@ let rec private structuralCompareLowering (shape: ValueShape) (a: HL.Expr) (b: H
                     HL.IfRawBool(test Gt 2L a b, intLit 1L,
                         HL.IfRawBool(eq a b, intLit 0L,
                             HL.IfRawBool(eq b b, intLit -1L, HL.IfRawBool(eq a a, intLit 1L, intLit 0L))))))
-        | StringValue -> return HL.PlainClosureCall(HL.Var(stringCompareFn ()), [ a; b ])
+        | StringValue -> return call "fsharp_string_compare_ordinal" [ a; b ]
         | _ when isCompositeShape shape ->
             let! id = cmpFnLowering shape
             return HL.PlainClosureCall(HL.Var id, [ a; b ])

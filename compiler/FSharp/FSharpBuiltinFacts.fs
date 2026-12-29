@@ -227,6 +227,7 @@ let facts : (string * PackBuiltinFacts) list =
           "fsharp_string_contains"
           "fsharp_string_index_of" ]
       group { fsharp with RootArgs = RootArgsAt [0; 1]; Result = ResultIsNonRoot; LinearCse = true; LowIrCse = true } [
+          "fsharp_string_compare_ordinal"
           "fsharp_string_ends_with"
           "fsharp_string_starts_with" ]
       // String.Split as .NET does it: the string, the separators (a string or a string[]); a JS
