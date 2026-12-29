@@ -1,6 +1,6 @@
 /// F#-front-end pass over the linear IR: scalar replacement of fresh F#
 /// aggregates (tuples / records / union cases / list cells / arrays whose
-/// constructor result is only ever projected, never escapes).
+/// constructor result never escapes).
 ///
 /// Supplied to the generic pipeline through the F# language pack
 /// (FSharpPack.fs); the JS engine does not run it.
@@ -116,10 +116,14 @@ let private shouldTraceLinearFSharpAggregateOptimize () =
 let private isFSharpAggregateConstructorName name =
     HeapRecords.isLinearAggregateConstructorName name
 
-let private isFSharpAggregateConstructorPrim prim =
-    match lprimBuiltinName prim with
-    | Some name -> isFSharpAggregateConstructorName name
-    | None -> false
+// A reference slot stores its value unchanged. Raw setters can truncate the
+// input to 32 bits and require a separate proof about the subsequent load.
+[<return: Struct>]
+let private (|SetReferenceSlot|_|) = function
+    | LLetPrim(result, BuiltinName "fsharp_private_field_set_unchecked",
+               [LVar target; LConst slot; LVar value], body) ->
+        ValueSome(struct (result, target, slot, value, body))
+    | _ -> ValueNone
 
 let private isUnionConstructorName (name: string) =
     name.StartsWith("fsharp_union_new:", System.StringComparison.Ordinal)
@@ -510,9 +514,8 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
         // Iterative cross-branch analysis of one constructor's uses across straight-line
         // bindings, LIfRawBool/LIfTaggedBool branches, local OneShot LLetConts, and LTry.
         // Each projection reuses an already evaluated value, not its defining
-        // expression. Repeated reads are safe: the scan rejects stores and
-        // escapes, and the rewrite snapshots any shadowed element binder.
-        let tryEliminableFreshAggregate (index: System.Collections.Generic.Dictionary<Ident, Occurrences>) start (aggregate: Ident) (elems: LValue list) (expr: LExpr) =
+        // expression. Reject escapes and snapshot shadowed element binders.
+        let tryEliminableFreshAggregate (index: System.Collections.Generic.Dictionary<Ident, Occurrences>) start (ctorName: string) (aggregate: Ident) (elems: LValue list) (expr: LExpr) =
             let elemVars =
                 elems
                 |> List.choose (function LVar id -> Some id | LConst _ -> None)
@@ -529,6 +532,9 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
 
             let work = System.Collections.Generic.Stack<struct (Set<Ident> * LExpr)>()
             let mutable hasRead = false
+            // All accepted stores must dominate the remaining reads. Stop at
+            // the first control split, even a local continuation (loop backedge).
+            let mutable straightLine = true
 
             let mutable failed = false
             let runExpr initialAliases startExpr =
@@ -547,6 +553,18 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                             last <- max last index.[alias].LastUse
                             aliases <- Set.add alias aliases
                             cur <- body
+                        | SetReferenceSlot(struct (result, target, slot, value, body)) when isAlias target ->
+                            if straightLine && not (isAlias value)
+                               && index.[value].LastBinding < position
+                               && index.[aggregate].LastBinding = start
+                               && slot >= 0L && slot < int64 elems.Length
+                               && ctorName.StartsWith("fsharp_record_new:", System.StringComparison.Ordinal)
+                               && slotIsGcRootFromCtor ctorName elems.Length slot then
+                                noteBinder result
+                                aliases <- Set.remove result aliases
+                                cur <- body
+                            else
+                                failed <- true
                         | LLetPrim(var, prim, args, body) ->
                             noteBinder var
                             match tryFreshAggregateProjectionSlot isAlias elems prim args with
@@ -574,12 +592,14 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                             cur <- body
                         | LIfTaggedBool(cond, thn, els)
                         | LIfRawBool(cond, thn, els) ->
+                            straightLine <- false
                             if valueUsesAny isAlias cond then
                                 failed <- true
                             else
                                 work.Push(struct (aliases, els))
                                 cur <- thn
                         | LLetCont(name, pars, kind, contBody, body) ->
+                            straightLine <- false
                             noteBinder name
                             let aliasesForBody = Set.remove name aliases
                             let aliasesForCont =
@@ -597,6 +617,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                 aliases <- aliasesForCont
                                 cur <- contBody
                         | LTry(tryBody, catches, catchAll) ->
+                            straightLine <- false
                             for (_, pars, _) in catches do
                                 for p in pars do noteBinder p
                             Option.iter (fun h -> work.Push(struct (aliases, h))) catchAll
@@ -674,6 +695,12 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                             let root = Map.find source env.Aliases
                             env <- { env with Aliases = Map.add alias root env.Aliases }
                             cur <- body
+                        | SetReferenceSlot(struct (result, target, slot, value, body)) when isAlias target ->
+                            // The scan allows writes only before any fork of this
+                            // environment. Earlier reads already hold the old value.
+                            env.Roots.[env.Aliases.[target]].Elems.[int slot] <- LVar value
+                            env <- removeAlias result env
+                            keep (LLetVal(result, LConst Tag.Undefined, body)) body
                         | LLetPrim(var, prim, args, body) ->
                             // Look up matching projection against the referenced aggregate's elems
                             let matchedProj =
@@ -708,8 +735,9 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                         env <- removeAlias var env
                                         keep (LLetVal(var, LConst constResult, body)) body
                                     | None ->
-                                        if isFSharpAggregateConstructorPrim prim then
-                                            match tryEliminableFreshAggregate index position var args body with
+                                        match lprimBuiltinName prim with
+                                        | Some name when isFSharpAggregateConstructorName name ->
+                                            match tryEliminableFreshAggregate index position name var args body with
                                             | Some shadowedElemVars ->
                                                 constructors <- constructors + 1L
                                                 let snapMap =
@@ -732,7 +760,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                             | None ->
                                                 env <- removeAlias var env
                                                 keep cur body
-                                        else
+                                        | _ ->
                                             env <- removeAlias var env
                                             keep cur body
                         | LLetCont(name, pars, kind, contBody, body) ->

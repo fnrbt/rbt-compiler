@@ -406,6 +406,53 @@ let private forceNextGcCps (body: CPS.CpsExpr) : CPS.CpsExpr =
                 [CPS.CpsVar ctx; CPS.CpsConst Js.IR.RuntimeContextLayout.AllocEnd],
                 CPS.CpsStore(W64, CPS.CpsVar endAddr, CPS.CpsVar ap, body))))
 
+let private testLocalRecordReferenceStore () =
+    let ctor = "fsharp_record_new:Cell:gc=1"
+    let setter = "fsharp_private_field_set_unchecked"
+    let cell = genStated "cell" ValueKind.Ref
+    let alias = genStated "alias" ValueKind.Ref
+    let replacement = genStated "replacement" ValueKind.Ref
+    let before = genStated "before" ValueKind.Value
+    let after = genStated "after" ValueKind.Value
+    let loaded = genStated "loaded" ValueKind.Value
+    let result = genStated "result" ValueKind.Int
+    let ignored = genStated "ignored" ValueKind.Int
+    let bind v name args body = CPS.CpsLetPrim(v, fsharpCpsBuiltin name, args, body)
+    let read v = bind v "fsharp_private_immutable_field_get" [CPS.CpsVar cell; CPS.CpsConst 0L]
+    let write v = bind ignored setter [CPS.CpsVar alias; CPS.CpsConst 0L; CPS.CpsVar v]
+    let program body : CPS.CpsProgram =
+        { Functions = []
+          Main =
+            CPS.CpsLetAllocBox(replacement, CPS.CpsConst (smiLit 35L),
+                bind cell ctor [CPS.CpsConst (smiLit 7L)] (
+                    CPS.CpsLetVal(alias, CPS.CpsVar cell, read before body))) }
+    let gcBox = genStated "gcBox" ValueKind.Ref
+    let old = genStated "old" ValueKind.Value
+    let body =
+        CPS.CpsHalt(CPS.CpsVar result)
+        |> fun rest -> CPS.CpsLetPrim(result, CPS.CpsOp(IAdd W64), [CPS.CpsVar old; CPS.CpsVar loaded], rest)
+        |> fun rest -> CPS.CpsLetLoadBox(loaded, CPS.CpsVar after, rest)
+        |> read after
+        |> fun rest -> CPS.CpsLetLoadBox(old, CPS.CpsVar gcBox, rest)
+        |> fun rest -> CPS.CpsLetAllocBox(gcBox, CPS.CpsVar before, rest)
+        |> forceNextGcCps
+        |> write replacement
+    let opt, _, value, collections = runCpsJitWithGc "local-store" (program body)
+    let k = gen "join"
+    let joined =
+        CPS.CpsLetCont(k, [], CPS.OneShot, read after (CPS.CpsHalt(CPS.CpsVar after)),
+                       write replacement (CPS.CpsAppCont(k, [])))
+    let retained expr =
+        let opt = withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram (program expr))
+        countPrim (LBuiltin ctor) opt.Main = 1 && countPrim (LBuiltin setter) opt.Main = 1
+    expect "local reference store preserves earlier reads and the replacement across collection"
+        (value = smiLit 7L + smiLit 35L && collections > 0L
+         && countPrim (LBuiltin ctor) opt.Main = 0 && countPrim (LBuiltin setter) opt.Main = 0)
+    + expect "stores across joins, through self references or into escaping records stay observable"
+        (retained joined
+         && retained (write cell (read after (CPS.CpsHalt(CPS.CpsVar after))))
+         && retained (write replacement (CPS.CpsHalt(CPS.CpsVar cell))))
+
 let private testCrossBranchOptionSomeEliminated () =
     let buildProg condVal =
         let opt = Js.IR.Ident.genStated "opt" ValueKind.Ref
@@ -1249,6 +1296,7 @@ let runAll () =
       testFreshFSharpAggregateReadTwiceForwardsBothSlots
       testFreshFSharpAggregateReadThroughAliasAndOriginal
       testFreshFSharpAggregateRepeatedVarSlotForwards
+      testLocalRecordReferenceStore
       testCrossBranchOptionSomeEliminated
       testCrossBranchRecordAcrossBranchesAndLocalLetCont
       testCrossBranchShadowedSourceElemSnapshots
