@@ -873,12 +873,13 @@ let private reaches (site: Site) (siteAddr: int64) (targetAddr: int64) =
     | LongBranch | AddressOf -> fits32 rel
     | Imm64 -> true
 
-let private bytesOf (f: E -> unit) =
+// Inline the callback so each instruction doesn't allocate a capture object.
+let inline private bytesOf (f: E -> unit) =
     let e = E.Scratch()
     f e
     e.ToArray()
 
-let private withSite (kind: SiteKind) (fieldLen: int) (f: E -> unit) =
+let inline private withSite (kind: SiteKind) (fieldLen: int) (f: E -> unit) =
     let e = E.Scratch()
     f e
     let bs = e.ToArray()

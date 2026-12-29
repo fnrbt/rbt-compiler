@@ -104,8 +104,7 @@ type private B4FrameMode =
 /// member emits target-neutral Masm operations; positions are buffer offsets
 /// and branch sites are patched by the backend (`IMasm.PatchSite`).
 [<AllowNullLiteral>]
-type private B4Asm(mode: B4FrameMode) =
-    let a = MAsm()
+type private B4Asm(mode: B4FrameMode, a: MAsm) =
     let m = Js.Asm.Masm.current ()
     /// Bytes the machine stack holds below the caller's call-aligned SP (every
     /// B4 buffer starts at a called entry: a function body, an entry stub or a
@@ -115,12 +114,15 @@ type private B4Asm(mode: B4FrameMode) =
     let mutable depth = (Abi.current ()).CallPushBytes
     let mutable frameMode = mode
 
-    new() = B4Asm(BodyFrame)
+    new() = B4Asm(BodyFrame, MAsm())
+
+    static member FunctionBody() =
+        B4Asm(BodyFrame, MAsm(new Js.Asm.Encoding.CodeBuffer(pooled = true)))
 
     /// A threaded word's buffer. `callsOut`: the word calls something, so it is
     /// framed (enterFrame here, leaveFrame at every `Return`).
     static member Word(callsOut: bool) =
-        let x = B4Asm(if callsOut then FramedWord else LeafWord)
+        let x = B4Asm((if callsOut then FramedWord else LeafWord), MAsm())
         if callsOut then x.EnterFrame()
         x
 
@@ -150,31 +152,31 @@ type private B4Asm(mode: B4FrameMode) =
     // ---- memory ----
     // In a FRAMED word an FP base denotes the JS function frame, whose pointer
     // is [FP]: it is loaded into R11 first (R11 must then not be an operand).
-    member private _.Base(b: Reg, users: Reg list) =
+    member private _.Base(b: Reg, usesR11: bool) =
         if b = Reg.FP && frameMode = FramedWord then
-            if List.contains Reg.R11 users then failwith "B4Asm: R11 used with a JS-frame operand in a framed word"
+            if usesR11 then failwith "B4Asm: R11 used with a JS-frame operand in a framed word"
             a.Emit(m.Load(W64, false, Reg.R11, Mem.at Reg.FP 0))
             Reg.R11
         else b
-    member x.Load(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W64, false, d, Mem.at (x.Base(b, [])) disp))
-    member x.Load32(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W32, false, d, Mem.at (x.Base(b, [])) disp))
-    member x.Load32s(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W32, true, d, Mem.at (x.Base(b, [])) disp))
-    member x.Load16(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W16, false, d, Mem.at (x.Base(b, [])) disp))
-    member x.Load8(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W8, false, d, Mem.at (x.Base(b, [])) disp))
-    member x.Load8s(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W8, true, d, Mem.at (x.Base(b, [])) disp))
+    member x.Load(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W64, false, d, Mem.at (x.Base(b, false)) disp))
+    member x.Load32(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W32, false, d, Mem.at (x.Base(b, false)) disp))
+    member x.Load32s(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W32, true, d, Mem.at (x.Base(b, false)) disp))
+    member x.Load16(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W16, false, d, Mem.at (x.Base(b, false)) disp))
+    member x.Load8(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W8, false, d, Mem.at (x.Base(b, false)) disp))
+    member x.Load8s(d: Reg, b: Reg, disp: int) = a.Emit(m.Load(W8, true, d, Mem.at (x.Base(b, false)) disp))
     member x.LoadX(w: Width, signed: bool, d: Reg, b: Reg, i: Reg, scale: int, disp: int) =
-        a.Emit(m.Load(w, signed, d, Mem.idx (x.Base(b, [ i ])) i scale disp))
-    member x.Store(b: Reg, disp: int, s: Reg) = a.Emit(m.Store(W64, Mem.at (x.Base(b, [ s ])) disp, s))
-    member x.Store32(b: Reg, disp: int, s: Reg) = a.Emit(m.Store(W32, Mem.at (x.Base(b, [ s ])) disp, s))
-    member x.Store16(b: Reg, disp: int, s: Reg) = a.Emit(m.Store(W16, Mem.at (x.Base(b, [ s ])) disp, s))
-    member x.Store8(b: Reg, disp: int, s: Reg) = a.Emit(m.Store(W8, Mem.at (x.Base(b, [ s ])) disp, s))
+        a.Emit(m.Load(w, signed, d, Mem.idx (x.Base(b, (i = Reg.R11))) i scale disp))
+    member x.Store(b: Reg, disp: int, s: Reg) = a.Emit(m.Store(W64, Mem.at (x.Base(b, (s = Reg.R11))) disp, s))
+    member x.Store32(b: Reg, disp: int, s: Reg) = a.Emit(m.Store(W32, Mem.at (x.Base(b, (s = Reg.R11))) disp, s))
+    member x.Store16(b: Reg, disp: int, s: Reg) = a.Emit(m.Store(W16, Mem.at (x.Base(b, (s = Reg.R11))) disp, s))
+    member x.Store8(b: Reg, disp: int, s: Reg) = a.Emit(m.Store(W8, Mem.at (x.Base(b, (s = Reg.R11))) disp, s))
     member x.StoreX(w: Width, b: Reg, i: Reg, scale: int, disp: int, s: Reg) =
-        a.Emit(m.Store(w, Mem.idx (x.Base(b, [ i; s ])) i scale disp, s))
-    member x.StoreImm(w: Width, b: Reg, disp: int, imm: int64) = a.Emit(m.StoreImm(w, Mem.at (x.Base(b, [])) disp, imm))
-    member x.Lea(d: Reg, b: Reg, disp: int) = a.Emit(m.Lea(d, Mem.at (x.Base(b, [])) disp))
-    member x.LeaX(d: Reg, b: Reg, i: Reg, scale: int, disp: int) = a.Emit(m.Lea(d, Mem.idx (x.Base(b, [ i ])) i scale disp))
-    member x.FLoad(f: FReg, b: Reg, disp: int) = a.Emit(m.FLoad(Double, f, Mem.at (x.Base(b, [])) disp))
-    member x.FStore(b: Reg, disp: int, f: FReg) = a.Emit(m.FStore(Double, Mem.at (x.Base(b, [])) disp, f))
+        a.Emit(m.Store(w, Mem.idx (x.Base(b, (i = Reg.R11 || s = Reg.R11))) i scale disp, s))
+    member x.StoreImm(w: Width, b: Reg, disp: int, imm: int64) = a.Emit(m.StoreImm(w, Mem.at (x.Base(b, false)) disp, imm))
+    member x.Lea(d: Reg, b: Reg, disp: int) = a.Emit(m.Lea(d, Mem.at (x.Base(b, false)) disp))
+    member x.LeaX(d: Reg, b: Reg, i: Reg, scale: int, disp: int) = a.Emit(m.Lea(d, Mem.idx (x.Base(b, (i = Reg.R11))) i scale disp))
+    member x.FLoad(f: FReg, b: Reg, disp: int) = a.Emit(m.FLoad(Double, f, Mem.at (x.Base(b, false)) disp))
+    member x.FStore(b: Reg, disp: int, f: FReg) = a.Emit(m.FStore(Double, Mem.at (x.Base(b, false)) disp, f))
 
     // ---- integer arithmetic (two-address conveniences; W64 unless suffixed 32) ----
     member _.Alu(op: AluOp, w: Width, d: Reg, x: Reg, y: Operand) = a.Emit(m.Alu(op, w, d, x, y))
@@ -9772,8 +9774,8 @@ and private registerDeferredFunctionBody
 
 and private writePooledCodeAndDispose (jit: JitCompiler) (emitter: ThreadedEmitter) =
     let codeLen = emitter.Buffer.Position
-    let rawBuf = emitter.Buffer.Asm.Buffer.RawBuffer
-    int64 (jit.WriteCodeSliceWithSitesInPlace(rawBuf, codeLen, emitter.Buffer.ExternalSitesList))
+    use buffer = emitter.Buffer.Asm.Buffer
+    int64 (jit.WriteCodeSliceWithSitesInPlace(buffer.RawBuffer, codeLen, emitter.Buffer.ExternalSitesList))
 
 and private compileFunctionBodyIntoSlot
     (jit: JitCompiler)
