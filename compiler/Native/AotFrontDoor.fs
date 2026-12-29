@@ -287,6 +287,17 @@ let verifyNoAlloc (low: LowIR.Program) : unit =
                 diags |> List.map (fun d -> sprintf "  %s: %s (via %s)" d.Function d.Message (String.concat " -> " d.CallChain))
             failwithf "[<NoAlloc>] violated:\n%s" (String.concat "\n" lines)
 
+/// The LowIR name of front-end function `label`: itself, or `label` with a `$<digits>` suffix.
+let tryResolveLabel (names: Set<string>) (label: string) : string option =
+    if names.Contains label then Some label
+    else
+        names
+        |> Seq.tryFind (fun name ->
+            let i = name.LastIndexOf '$'
+            i > 0
+            && name.Substring(0, i) = label
+            && name.Substring(i + 1) |> Seq.forall System.Char.IsDigit)
+
 /// Resolve `[<NoAllocSysV>]` internal labels against `low.Functions` (exact or `$<digits>` suffix).
 /// Fails hard if any `[<NoAllocSysV>]` export was dropped before LowIR verification.
 let private resolveSysVSpecs (low: LowIR.Program) : Js.Asm.AotObject.NoAllocSysVSpec list =
@@ -295,16 +306,7 @@ let private resolveSysVSpecs (low: LowIR.Program) : Js.Asm.AotObject.NoAllocSysV
     else
         let names = low.Functions |> List.map (fun f -> f.Name) |> Set.ofList
         specs |> List.map (fun spec ->
-            let matched =
-                if names.Contains spec.InternalLabel then Some spec.InternalLabel
-                else
-                    names
-                    |> Seq.tryFind (fun label ->
-                        let i = label.LastIndexOf '$'
-                        i > 0
-                        && label.Substring(0, i) = spec.InternalLabel
-                        && label.Substring(i + 1) |> Seq.forall System.Char.IsDigit)
-            match matched with
+            match tryResolveLabel names spec.InternalLabel with
             | Some actual -> { spec with InternalLabel = actual }
             | None ->
                 failwithf "[<NoAllocSysV>] export '%s' (internal label '%s') is missing from LowIR" spec.ExportName spec.InternalLabel)
@@ -391,7 +393,9 @@ let private partitionInitializers main =
     | _ -> main
 
 /// Front end -> HighLang -> CPS -> LowIR, with the symbolic function table and the literal pool.
-let lowerSources (opts: Options) : Lowered =
+/// `buildMain` builds the entry program from the entry name and arguments (`TL.buildEntryMain`, or
+/// `TL.buildSharedEntryMain` for a shared library).
+let lowerSourcesWith (buildMain: string -> HL.Expr list -> HL.Expr) (opts: Options) : Lowered =
     installPacks ()
     TL.setSourcePaths opts.Sources
     let savedDefines = Rbt.Compiler.FSharpFrontend.TypedFrontend.defines
@@ -405,7 +409,7 @@ let lowerSources (opts: Options) : Lowered =
     let savedPublish = TL.publishModuleRecord
     TL.publishModuleRecord <- not opts.DynamicRbo
     let main =
-        try TL.buildEntryMain opts.Entry (opts.EntryArgs |> List.map (fun n -> HL.Lit(HL.LInt n))) |> partitionInitializers
+        try buildMain opts.Entry (opts.EntryArgs |> List.map (fun n -> HL.Lit(HL.LInt n))) |> partitionInitializers
         finally
             Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- savedDefines
             TL.staticScalarGlobals <- savedStatics
@@ -464,6 +468,10 @@ let lowerSources (opts: Options) : Lowered =
       Literals = litBytes
       Statics = statics
       Roots = roots }
+
+/// `lowerSourcesWith` the ordinary entry program.
+let lowerSources (opts: Options) : Lowered =
+    lowerSourcesWith TL.buildEntryMain opts
 
 /// Append the heap-literal blob and its size to `.rodata` (both symbols, even when the blob is empty,
 /// so the runtime links the same way for every program).
@@ -624,14 +632,20 @@ let cryptoRoutinesFor (m: AotModule) : AotModule option =
 
 /// The runtime builtins `mods` call (their undefined symbols an installed runtime pack defines:
 /// the F# runtime, and the native-host runtime with the collector), with their callees, as one module
-/// to be linked next to them; None when they call none.
-let runtimeBuiltinsForAll (opts: Options) (mods: AotModule list) : AotModule option =
+/// to be linked next to them, together with the builtins `extraRoots`; None when there are none.
+let runtimeBuiltinsForAllWithRoots (opts: Options) (extraRoots: string list) (mods: AotModule list) : AotModule option =
     installPacks ()
     let defined = mods |> Seq.collect (fun m -> m.Symbols) |> Seq.map (fun s -> s.Name) |> Set.ofSeq
-    match mods |> List.collect undefinedSymbols |> List.distinct
-                |> List.filter (fun s -> not (defined.Contains s) && Js.Runtime.NativeBuiltins.isDefined s) with
+    let called =
+        mods |> List.collect undefinedSymbols
+        |> List.filter (fun s -> not (defined.Contains s) && Js.Runtime.NativeBuiltins.isDefined s)
+    match extraRoots @ called with
     | [] -> None
     | roots -> Some (Js.Runtime.NativeBuiltins.compileAotRoots (Set.ofList roots) "fsharp-runtime" (aotOptions opts))
+
+/// `runtimeBuiltinsForAllWithRoots` without extra roots.
+let runtimeBuiltinsForAll (opts: Options) (mods: AotModule list) : AotModule option =
+    runtimeBuiltinsForAllWithRoots opts [] mods
 
 /// `runtimeBuiltinsForAll` of one module.
 let runtimeBuiltinsFor (opts: Options) (m: AotModule) : AotModule option =

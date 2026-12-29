@@ -1,7 +1,13 @@
-/// rbtc: compile freestanding F# sources to a relocatable module file (RBTAOTM1, `.rbo`).
+/// rbtc: compile freestanding F# sources to a relocatable module file (RBTAOTM1, `.rbo`) or a native
+/// shared library.
 ///
 ///   rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--sources-from LIST] FILE...
 ///   rbtc --run [--buffer BYTES] [--dump WORDS] [--entry NAME] [--arg N]... [--define SYM]... FILE...
+///   rbtc --shared --target x86_64-linux|x86_64-windows [--abi sysv|win64] -o OUT.so|OUT.dll [--define SYM]... [--sources-from LIST] FILE...
+///
+/// --shared links the program, its runtime and its [<NativeExport>] functions into a self-contained
+/// ELF or PE library. --abi is the calling convention of entries that do not state one (default: the
+/// target's own). There is no entry function, and the options of the other modes are rejected.
 ///
 /// --run executes the entry in this process with F# builtins but no kernel runtime
 /// and prints "result N". --buffer allocates BYTES of zeroed host
@@ -25,7 +31,22 @@ open Js.Native
 let private usage () =
     eprintfn "usage: rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--dynamic-rbo] [--export NAME]... [--sources-from LISTFILE] FILE..."
     eprintfn "       rbtc --run [--buffer BYTES] [--dump WORDS] [--entry NAME] [--arg N]... [--define SYM]... FILE..."
+    eprintfn "       rbtc --shared --target x86_64-linux|x86_64-windows [--abi sysv|win64] -o OUT.so|OUT.dll [--define SYM]... [--sources-from LISTFILE] FILE..."
     2
+
+/// Options of the other modes, which --shared rejects.
+let private nonSharedOptions =
+    set [ "--entry"; "--arg"; "--kernel"; "--preempt-poll"; "--dynamic-rbo"; "--export"; "--run"; "--buffer"; "--dump" ]
+
+let private compileShared (opts: AotFrontDoor.Options) (windows: bool) (abi: string) (outPath: string) =
+    try
+        let sw = Diagnostics.Stopwatch.StartNew()
+        let exports = SharedLibrary.compile opts windows abi outPath
+        printfn "rbtc: %s: exports=%s (%d ms)" outPath (String.concat "," exports) sw.ElapsedMilliseconds
+        0
+    with ex ->
+        eprintfn "rbtc: error: %s" ex.Message
+        1
 
 [<EntryPoint>]
 let main argv =
@@ -42,11 +63,16 @@ let main argv =
     let mutable run = false
     let mutable buffer = 0
     let mutable dump = 0
+    let mutable shared = false
+    let mutable target = None
+    let mutable abi = None
+    let mutable nonShared = false
     let mutable i = 0
     let next () =
         i <- i + 1
         if i < argv.Length then argv.[i] else (bad <- true; "")
     while i < argv.Length do
+        if nonSharedOptions.Contains argv.[i] then nonShared <- true
         match argv.[i] with
         | "-o" -> out <- Some (next ())
         | "--entry" -> entry <- next ()
@@ -60,6 +86,9 @@ let main argv =
         | "--dynamic-rbo" -> dynamicRbo <- true
         | "--export" -> extraExports.Add(next ())
         | "--run" -> run <- true
+        | "--shared" -> shared <- true
+        | "--target" -> target <- Some (next ())
+        | "--abi" -> abi <- Some (next ())
         | "--buffer" ->
             match Int32.TryParse(next ()) with
             | true, n when n >= 0 -> buffer <- n
@@ -80,6 +109,18 @@ let main argv =
         i <- i + 1
     match out with
     | _ when bad || files.Count = 0 -> usage ()
+    | _ when shared ->
+        let windows =
+            match target with
+            | Some "x86_64-linux" -> Some false
+            | Some "x86_64-windows" -> Some true
+            | _ -> None
+        match out, windows, abi with
+        | Some outPath, Some windows, (None | Some ("sysv" | "win64")) when outPath <> "" && not nonShared ->
+            let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) "" with Defines = List.ofSeq defines }
+            compileShared opts windows (defaultArg abi (if windows then "win64" else "sysv")) outPath
+        | _ -> usage ()
+    | _ when target.IsSome || abi.IsSome -> usage ()
     | _ when run && (kernel || dump * 8 > buffer) -> usage ()
     | _ when run ->
         let mem = if buffer > 0 then Runtime.InteropServices.NativeMemory.AllocZeroed(unativeint buffer) else NativeInterop.NativePtr.nullPtr<byte> |> NativeInterop.NativePtr.toVoidPtr

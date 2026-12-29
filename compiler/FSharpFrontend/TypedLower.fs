@@ -320,7 +320,7 @@ let mutable noAllocSysVAttributeNames : Set<string> = Set.ofList [ "NoAllocSysVA
 let private noAllocNames = HashSet<string>()
 let private noPreemptNames = HashSet<string>()
 let private sharedContinuations = HashSet<string>()
-let private sysVInternalNames = HashSet<string>()
+let private exportInternalNames = HashSet<string>()
 let private noAllocSysVSpecs = ResizeArray<Js.Asm.AotObject.NoAllocSysVSpec>()
 let mutable private noAllocActive = false
 let mutable private noPreemptActive = false
@@ -360,6 +360,76 @@ let private classifySysVScalar (context: string) (allowVoid: bool) (ty: FSharpTy
     | "System.Boolean" | "System.IntPtr" | "System.UIntPtr" -> Js.Asm.AotObject.SysVInt64
     | "Microsoft.FSharp.Core.Unit" when allowVoid -> Js.Asm.AotObject.SysVVoid
     | _ -> failwithf "typed-lower: [<NoAllocSysV>] %s has unsupported non-scalar type '%s'" context fullName
+
+/// Shared-library entries use ordinary RBT functions (including allocation), with a
+/// target ABI adapter at the boundary. Private adapters can be taken as callbacks.
+type NativeExportSpec =
+    { InternalLabel: string
+      ExportName: string
+      Public: bool
+      Abi: string
+      ParamKinds: string list
+      RetKind: string }
+
+let private nativeSpecs = ResizeArray<NativeExportSpec>()
+let nativeExports () : NativeExportSpec list = List.ofSeq nativeSpecs
+
+let private nativeKind (owner: string) (ty: FSharpType) =
+    let t = ty.StripAbbreviations()
+    let unsupported () =
+        failwithf "typed-lower: native entry '%s' has unsupported ABI type '%s'" owner (typeKey t)
+    if not t.HasTypeDefinition then unsupported () else
+    let name = t.TypeDefinition.TryFullName |> Option.defaultValue t.TypeDefinition.CompiledName
+    match measureAnnotatedPrimitive name |> Option.defaultValue name with
+    | "System.SByte" -> "i8"
+    | "System.Boolean" | "System.Byte" -> "u8"
+    | "System.Int16" -> "i16"
+    | "System.UInt16" | "System.Char" -> "u16"
+    | "System.Int32" -> "i32"
+    | "System.UInt32" -> "u32"
+    | "System.Int64" | "System.IntPtr" -> "i64"
+    | "System.UInt64" | "System.UIntPtr" -> "u64"
+    // Both are raw double bits internally. The adapter converts Single at the boundary.
+    | "System.Single" -> "f32"
+    | "System.Double" -> "f64"
+    | "Microsoft.FSharp.Core.Unit" | "System.Void" -> "unit"
+    | _ -> unsupported ()
+
+let private nativeAttribute (mfv: FSharpMemberOrFunctionOrValue) =
+    let invalid reason = failwithf "typed-lower: native entry '%s': %s" mfv.DisplayName reason
+    let abi = function
+        | ("sysv" | "win64") as name -> name
+        | _ -> invalid "ABI must be 'sysv' or 'win64'"
+    let publicName (name: string) =
+        if String.IsNullOrEmpty name || Char.IsAsciiDigit name[0]
+           || not (name |> Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_'))
+           || name.StartsWith("__rbt_", StringComparison.Ordinal) then
+            invalid "expected a C identifier for the export name (the __rbt_ prefix is reserved)"
+        Some name
+    let mutable entry = None
+    let register name convention =
+        if entry.IsSome then invalid "multiple native entry attributes"
+        entry <- Some(name, convention)
+    for attr in mfv.Attributes do
+        match attr.AttributeType.CompiledName with
+        | "NativeExportAttribute" | "NativeCallableAttribute" as kind ->
+            if attr.NamedArguments.Count <> 0 then invalid "expected positional arguments"
+            let args = attr.ConstructorArguments |> Seq.map snd |> List.ofSeq
+            match kind, args with
+            | "NativeExportAttribute", [] -> register (publicName mfv.CompiledName) ""
+            | "NativeExportAttribute", [ (:? string as name) ] -> register (publicName name) ""
+            | "NativeExportAttribute", [ (:? string as name); (:? string as convention) ] ->
+                register (publicName name) (abi convention)
+            | "NativeCallableAttribute", [] -> register None ""
+            | "NativeCallableAttribute", [ (:? string as convention) ] -> register None (abi convention)
+            | _ -> invalid "expected NativeExport(name[, abi]) or NativeCallable([abi])"
+        | "UnmanagedCallersOnlyAttribute" when attr.AttributeType.FullName = "System.Runtime.InteropServices.UnmanagedCallersOnlyAttribute" ->
+            match List.ofSeq attr.NamedArguments with
+            | [] -> register None ""
+            | [ (_, "EntryPoint", _, (:? string as name)) ] -> register (publicName name) ""
+            | _ -> invalid "UnmanagedCallersOnly accepts only EntryPoint; use NativeExport for an explicit ABI"
+        | _ -> ()
+    entry
 
 /// Attribute names that mark a function-typed PARAMETER NoAllocArg: what is passed there runs
 /// where it must not allocate (an ISR handler, a raw entry). The argument at each call site must
@@ -521,6 +591,8 @@ type private Env =
       /// The module record: one slot per live module-level value (see MODULE-LEVEL VALUES in
       /// `buildEntryMain`). `TopValues` maps a value to its slot.
       Globals: Ident.Ident
+      /// Only shared-library builds expose private ABI adapters and load globals via the context.
+      NativeCallbacks: Dictionary<TopKey, string> option
       /// Top-level corpus FUNCTIONS. The declaration, not yet specialized.
       TopFunctions: Dictionary<TopKey, FSharpMemberOrFunctionOrValue list list * FSharpExpr>
       /// The specializations minted so far, keyed by (binding, instantiation key).
@@ -4189,6 +4261,29 @@ let rec stripWrappers (e: FSharpExpr) =
     | TypeLambda(_, inner) -> stripWrappers inner
     | _ -> e
 
+/// FCS eta-expands function values, also inserting projections for tupled arguments.
+/// Accept only a direct reference: no partial application, captures or argument rewriting.
+let private callbackTarget (arg: FSharpExpr) =
+    let rec peel revParams expr =
+        match stripWrappers expr with
+        | Value fn when List.isEmpty revParams -> Some fn
+        | Lambda(p, body) ->
+            let ty = p.FullType.StripAbbreviations()
+            if not ty.IsTupleType then peel (p :: revParams) body else
+            let rec unpack i revParams expr =
+                if i = ty.GenericArguments.Count then peel revParams expr else
+                match stripWrappers expr with
+                | Let((v, TupleGet(_, j, Value tuple), _), rest) when i = j && tuple = p ->
+                    unpack (i + 1) (v :: revParams) rest
+                | _ -> None
+            unpack 0 revParams body
+        | Call(None, fn, _, _, args) when not revParams.IsEmpty && args.Length = revParams.Length ->
+            if List.forall2 (fun p a -> match stripWrappers a with Value v -> p = v | _ -> false) (List.rev revParams) args then
+                Some fn
+            else None
+        | _ -> None
+    peel [] arg
+
 /// A type-only application - `Application(f, typeArgs, [])` with NO value arguments - is how FCS
 /// represents INSTANTIATING a generic value: a polymorphic `let rec loop` that refers to itself
 /// as `loop<'a>` produces `Application(Value loop, [ 'a ], [])`. It changes nothing at this
@@ -6458,15 +6553,24 @@ and private closureCaptures (env: Env) (groupIds: Ident.Ident list) (fns: (Ident
                 HL.Let([ recordId ], cellNew "__FSharpCaptures" shapes (scalars |> List.map (fun (origId, _) -> HL.Var origId)), inner)
             wrap, List.map2 (fun (_, body) freeHere -> restore freeHere body) fns frees
 
+/// An ABI entry has no closure environment. Reload the published record so all
+/// entries see the same state, including after a moving collection.
+and private moduleRecord (env: Env) =
+    match env.NativeCallbacks with
+    | None -> HL.Var env.Globals
+    | Some _ ->
+        let slot = HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit Js.IR.RuntimeContextLayout.EmbedderModuleRoot ])
+        HL.Load(W32, LoadKind.stated ValueKind.Value, slot)
+
 /// Slot `slot` of the module record. The record is built empty and filled as the module's values
 /// are initialised, so its slots are read with the getter that is right for a MUTABLE reference
 /// field (an "immutable" read in the block that built the record would be forwarded to the
 /// constructor's zero).
 and private moduleSlotGet (env: Env) (slot: int) : HL.Expr =
-    FieldOps.fieldGet FieldOps.FSharpCompactFieldGet (HL.Var env.Globals) (intLit (int64 slot))
+    FieldOps.fieldGet FieldOps.FSharpCompactFieldGet (moduleRecord env) (intLit (int64 slot))
 
 and private moduleSlotSet (env: Env) (slot: int) (value: HL.Expr) : HL.Expr =
-    FieldOps.fieldSet FieldOps.FSharpPrivateFieldSetUnchecked (HL.Var env.Globals) (intLit (int64 slot)) value
+    FieldOps.fieldSet FieldOps.FSharpPrivateFieldSetUnchecked (moduleRecord env) (intLit (int64 slot)) value
 
 /// Read a module-level value: its slot of the module record, and - for a scalar - the one-field
 /// cell that slot holds (see CAPTURES).
@@ -7554,6 +7658,16 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
         | Some lowered -> return lowered.Expr
         | None ->
           match tryIntrinsicBuiltin mfv with
+          | Some "nativeFunctionPointer" when env.NativeCallbacks.IsSome ->
+                match args, shapeOf env e with
+                | [ arg ], IntValue(W64, _) ->
+                    match callbackTarget arg with
+                    | Some fn when env.NativeCallbacks.Value.ContainsKey(topKey fn) ->
+                        return HL.Intrinsic(SymbolAddress env.NativeCallbacks.Value[topKey fn], [])
+                    | _ ->
+                        return failwithf "typed-lower: %s(%d): nativeFunctionPointer requires a direct [<NativeCallable>] function reference"
+                            e.Range.FileName e.Range.StartLine
+                | _ -> return failwith "typed-lower: nativeFunctionPointer expects one function and returns a native-sized integer"
           | Some "heap_entry_slots" ->
                 match args |> List.map stripWrappers with
                 | [ Value p ] when hiddenOfParam.ContainsKey p -> return HL.Var hiddenOfParam[p]
@@ -10889,6 +11003,7 @@ let private newEntryEnv () : Env =
       TopValues = Dictionary<_, _>(HashIdentity.Structural)
       // The module record: a heap record (built here or kept in the world).
       Globals = freshIdent "module_values" |> Ident.withKind ValueKind.Value
+      NativeCallbacks = None
       TopFunctions = Dictionary<_, _>(HashIdentity.Structural)
       Specializations = Dictionary<_, _>(HashIdentity.Structural)
       Pending = Queue<_>()
@@ -10974,20 +11089,24 @@ let private interfaceDispatch (slot: InterfaceCall) =
         ||> List.foldBack (fun (key, invoke) next -> HL.IfRawBool(rawEq tag (intLit key), invoke, next))
     slot.Name, HL.Params.plain slot.Args, None, body
 
-let private buildEntryMainCore (persistentModule: bool) (entryName: string) (args: HL.Expr list) : HL.Expr =
+let private buildEntryMainCore shared (persistentModule: bool) (entryName: string) (args: HL.Expr list) : HL.Expr =
     let results, adjacent = TypedFrontend.parseAndCheckWithApplications (getSourcePaths ())
     setSharedRecordTypes results
     // Entry-local shape metadata and generated functions are owned by buildEntryMain.
-    let env = { newEntryEnv () with AdjacentArguments = Some adjacent }
+    let env =
+        { newEntryEnv () with
+            AdjacentArguments = Some adjacent
+            NativeCallbacks = if shared then Some(Dictionary(HashIdentity.Structural)) else None }
     noAllocNames.Clear()
     noPreemptNames.Clear()
     sharedContinuations.Clear()
-    sysVInternalNames.Clear()
+    exportInternalNames.Clear()
     noAllocSysVSpecs.Clear()
     // [<NoAlloc>] / [<NoPreempt>] functions stay out of line, so checks see each body as its own function.
     HighLangOptimize.keepOutOfLine <- fun id ->
         noAllocNames.Contains id.Name || noPreemptNames.Contains id.Name || sharedContinuations.Contains id.Name
-    HighLangOptimize.keepLive <- fun id -> sysVInternalNames.Contains id.Name
+        || (shared && exportInternalNames.Contains id.Name)
+    HighLangOptimize.keepLive <- fun id -> exportInternalNames.Contains id.Name
     noAllocActive <- false
     noPreemptActive <- false
     noAllocLambdas.Clear()
@@ -11150,6 +11269,37 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
             sysVRoots.Add(mfv, body)
             visit (topKey mfv)
         | None -> ()
+
+    // Root exports before file-trigger analysis: their dependencies may be the only
+    // uses of a module's initialisers. Unlike NoAllocSysV, these can use the heap.
+    let nativeRoots = ResizeArray<FSharpMemberOrFunctionOrValue * FSharpExpr * string * bool * string * string list * string>()
+    if shared then
+        let callbacks = env.NativeCallbacks.Value
+        for (mfv, ps, body) in tops do
+            match nativeAttribute mfv with
+            | None -> ()
+            | Some(name, abi) ->
+                let key = topKey mfv
+                if mfv.IsInstanceMember || mfv.IsConstructor || isValueBinding (mfv, ps, body) || mfv.IsPropertyGetterMethod || mfv.IsPropertySetterMethod then
+                    failwithf "typed-lower: native entry '%s' must be a module function or static method" mfv.DisplayName
+                if mfv.GenericParameters.Count <> 0 then
+                    failwithf "typed-lower: native entry '%s' cannot be generic" mfv.DisplayName
+                if sysVByKey.ContainsKey key || (tryIntrinsicBuiltin mfv).IsSome then
+                    failwithf "typed-lower: native entry '%s' cannot also be NoAllocSysV or an intrinsic" mfv.DisplayName
+                let label =
+                    match name with
+                    | Some label ->
+                        if not (sysVExportNames.Add label) then failwithf "typed-lower: duplicate native export name '%s'" label
+                        label
+                    | None ->
+                        let label = "__rbt_callback_" + string callbacks.Count
+                        callbacks.Add(key, label)
+                        label
+                let kinds = ps |> List.collect id |> List.map (fun p -> nativeKind mfv.DisplayName p.FullType)
+                if kinds.Length > 1 && List.contains "unit" kinds then
+                    failwithf "typed-lower: native entry '%s' may use unit only as its sole parameter" mfv.DisplayName
+                nativeRoots.Add(mfv, body, label, name.IsSome, abi, kinds, nativeKind mfv.DisplayName body.Type)
+                visit key
 
     // MODULE INITIALISATION (FILE TRIGGERS). The corpus is a library, and .NET initialises a
     // library file as a whole - every value binding and every `do` of the file, in source order -
@@ -11553,12 +11703,23 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         let id = specializationIdent env body mfv []
         let exportName, paramKinds, retKind = sysVByKey[topKey mfv]
         noAllocNames.Add id.Name |> ignore
-        sysVInternalNames.Add id.Name |> ignore
+        exportInternalNames.Add id.Name |> ignore
         noAllocSysVSpecs.Add
             { InternalLabel = id.Name
               ExportName = exportName
               ParamKinds = paramKinds
               RetKind = retKind }
+
+    for (mfv, body, label, isPublic, abi, kinds, result) in nativeRoots do
+        let id = specializationIdent env body mfv []
+        exportInternalNames.Add id.Name |> ignore
+        nativeSpecs.Add
+            { InternalLabel = id.Name
+              ExportName = label
+              Public = isPublic
+              Abi = abi
+              ParamKinds = kinds
+              RetKind = result }
 
     let loweredFns = ResizeArray<Specialization * (Ident.Ident * HL.Params * 'a option * HL.Expr)>()
     while env.Pending.Count > 0 do
@@ -11657,7 +11818,7 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         // the runtime finds it (rt_copy_graph's moduleRec 0) and the collector traces it.
         let body = HL.LetRec(fns, tableInit (initialiseThen entryCall))
         let body =
-            if publishModuleRecord then
+            if shared || publishModuleRecord then
                 let rootSlot = HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit Js.IR.RuntimeContextLayout.EmbedderModuleRoot ])
                 HL.Seq(HL.Store(W64, rootSlot, HL.Var env.Globals), body)
             else body
@@ -11744,16 +11905,10 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
                     | ValueSome kind -> statedAs kind (HL.PlainClosureCall(HL.Var savedEntryId, args))
                     | ValueNone -> HL.PlainClosureCall(HL.Var savedEntryId, args)))))
 
-/// Entry point used by Program.fs `buildHighLangEntry`. Generated functions, FCS type
-/// metadata, and custom-method dispatch are only needed while building the returned HL tree.
-/// The shared emitter hooks restore themselves in withStructuralHooks, even on failure.
-let rec buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
-    buildEntryMainWith false entryName args
-
-/// `buildEntryMain`, with the module's values kept in the world across calls when
-/// `persistentModule` (see PERSISTENT MODULE STATE): the module initialisers run at the world's
-/// first call, as .NET runs them once per process.
-and buildEntryMainWith (persistentModule: bool) (entryName: string) (args: HL.Expr list) : HL.Expr =
+/// Generated functions, FCS type metadata, and custom-method dispatch are only
+/// needed while building the returned HL tree.
+let private buildEntry shared persistentModule entryName args =
+    nativeSpecs.Clear()
     jsInteropUsed <- false
     nominalTypes.Clear()
     topConstantBodies.Clear()
@@ -11766,7 +11921,7 @@ and buildEntryMainWith (persistentModule: bool) (entryName: string) (args: HL.Ex
     structural <- newStructuralState ()
     customEqualityCall <- equalityOutsideLowering
     customHashCall <- hashOutsideLowering
-    try withStructuralHooks (fun () -> buildEntryMainCore persistentModule entryName args)
+    try withStructuralHooks (fun () -> buildEntryMainCore shared persistentModule entryName args)
     finally
         customEqualityCall <- equalityOutsideLowering
         customHashCall <- hashOutsideLowering
@@ -11776,6 +11931,15 @@ and buildEntryMainWith (persistentModule: bool) (entryName: string) (args: HL.Ex
         structural <- newStructuralState ()
 
 // ---------------------------------------------------------------------------
+/// Entry point used by Program.fs `buildHighLangEntry`.
+let buildEntryMain entryName args = buildEntry false false entryName args
+
+/// Keep the module's values in the world across calls when `persistentModule`.
+let buildEntryMainWith persistentModule entryName args = buildEntry false persistentModule entryName args
+
+/// Shared-library initializer plus independently callable ABI roots.
+let buildSharedEntryMain entryName args = buildEntry true false entryName args
+
 // The whole-file harness (Program.fs WHOLE-FILE PATHS) needs two facts about the corpus besides
 // the entry's code: which entry a file has, and its display-list constants.
 // ---------------------------------------------------------------------------

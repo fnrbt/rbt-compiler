@@ -12,6 +12,10 @@
 
   <ItemGroup>
     <Compile Include="AotFrontDoor.fs" />
+    <Compile Include="SharedObject.fs" />
+    <Compile Include="SharedRuntime.fs" />
+    <Compile Include="SharedExports.fs" />
+    <Compile Include="SharedLibrary.fs" />
   </ItemGroup>
 
   <ItemGroup>
