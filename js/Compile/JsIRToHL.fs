@@ -258,19 +258,27 @@ let private globalRead name = HL.JsPropGet(globalThis (), name)
 /// Most method calls already supply an ordinary object. Avoid both abstract
 /// equality and the boxing call on that path. The runtime handles every other
 /// receiver, including nullish values, forwarded objects and primitives.
+///
+/// The tag is read without following a forwarding pointer: a forwarding tag fails
+/// the test and takes the runtime path. As in the baseline prologue, the low bits
+/// alone admit the read, since no JS value is the null reference.
 let private sloppyReceiver incoming =
     let raw = HL.Var incoming
     let heapRef =
         HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W32, Js.IR.Types.Eq),
               [HL.Op(Js.IR.Types.IAnd Js.IR.Types.W32, [raw; HL.Const 7L]); HL.Const 0L])
-    let nonZero = HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W32, Js.IR.Types.Ne), [raw; HL.Const 0L])
+    // The low three bits are zero here, so the mask only clears the high word.
+    // It fits a sign-extended byte; a W64 mask of the low word needs a register.
+    let offset = HL.Op(Js.IR.Types.IAnd Js.IR.Types.W32, [raw; HL.Const -8L])
     let tag = HL.Load(Js.IR.Types.W8, Js.IR.Types.LoadKind Js.IR.Types.ValueKind.Int,
-                      HL.runtimeBuiltin "heap_abs_from_ref" [raw])
-    let ordinary =
-        HL.IfRawBool(HL.Op(Js.IR.Types.IAnd Js.IR.Types.W32, [heapRef; nonZero]),
-                     HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W32, Js.IR.Types.Eq), [tag; HL.Const 2L]),
-                     HL.Const 0L)
-    HL.IfRawBool(ordinary, raw, builtin "js_sloppy_this" [raw])
+                      HL.Op(Js.IR.Types.IAdd Js.IR.Types.W64, [offset; HL.HeapBase]))
+    let isObject =
+        HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W32, Js.IR.Types.Eq),
+              [tag; HL.Const Js.IR.Types.HeapTag.Object])
+    HL.IfRawBool(
+        HL.IfRawBool(heapRef, isObject, HL.Const 0L),
+        raw,
+        builtin "js_sloppy_this" [raw])
 
 /// A value held in a runtime-context heap slot (the engine's internal intrinsics live
 /// there; nothing in a slot is reachable through a page-visible binding). The load is
