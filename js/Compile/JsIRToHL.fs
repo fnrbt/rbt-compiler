@@ -233,7 +233,11 @@ let private builtin name args =
 
 /// Comparisons and logical negation already produce a tagged boolean. Keep the
 /// test adjacent to its branch so the backend can fuse them.
-let private producesBoolean = function
+let rec private producesBoolean = function
+    // Saving an operand before an effectful RHS does not change the
+    // representation of the result. Keep the binding and its effects.
+    | HL.Let(_, _, result) | HL.Seq(_, result) -> producesBoolean result
+    | HL.Lit(HL.LBool _) -> true
     | HL.JsOp((Js.IR.Types.JsLt | Js.IR.Types.JsLe | Js.IR.Types.JsGt | Js.IR.Types.JsGe
               | Js.IR.Types.JsEq | Js.IR.Types.JsNe | Js.IR.Types.JsStrictEq | Js.IR.Types.JsStrictNe
               | Js.IR.Types.JsNot), _) -> true

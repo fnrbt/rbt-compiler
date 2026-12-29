@@ -169,8 +169,15 @@ function compare(x,a,b) {
 function logical(a,b) {
     return [(a == b) && ++calls, (a != b) || ++calls];
 }
+function ordered(o) {
+    var before = o.x;
+    return [(o.x < o.next) && 'taken', (o.x < o.next) || 'other',
+            (o.next, o.x === before + 3) ? o.x : -1];
+}
 var calls = 0, conversions = 0;
 compare(0,0,0);
+ordered({x:0, next:1});
+var observed = ordered({x:5, get next(){ return ++this.x; }});
 logical(1,2);
 var obj = { valueOf: function() { throw 1; } };
 var equal = logical({valueOf:function(){ ++conversions; return '1'; }},1);
@@ -179,12 +186,15 @@ var different = logical(-1,1);
  compare(obj,0,0) === 26 && compare(false,0,1) === 42 &&
  compare('',1,1) === 26 && compare(NaN,1,0) === 42 &&
  equal[0] === 1 && equal[1] === 2 && conversions === 2 &&
- different[0] === false && different[1] === true && calls === 2) ? 1 : 0
+ different[0] === false && different[1] === true && calls === 2 &&
+ observed[0] === 'taken' && observed[1] === true && observed[2] === 8) ? 1 : 0
 """
     environment ["JS_HOT_CALL","1"; "JS_HOT_BACKEDGE","0"; "JS_TIER_TRACE","1"; "JS_BASELINE_V4_DEFER_BODIES","0"] (fun () ->
         let entry = Engine.compilePageScript jit source
         let result = Engine.runWithHeapNamedWithoutCheckpoint "tier-equality" entry
-        expect "comparison did not tier up" ((captureTierTrace ()).Contains("[tier-enter] call FuncId=1 ", StringComparison.Ordinal))
+        let trace = captureTierTrace ()
+        expect "comparison did not tier up" (trace.Contains("[tier-enter] call FuncId=1 ", StringComparison.Ordinal))
+        expect "ordered comparison did not tier up" (trace.Contains("[tier-enter] call FuncId=3 ", StringComparison.Ordinal))
         expectNumber "nullish equality without coercion and masked integer comparisons" 1 result)
 
 let private promotedReceiver _depth =
