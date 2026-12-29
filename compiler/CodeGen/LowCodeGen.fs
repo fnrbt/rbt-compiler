@@ -7957,7 +7957,7 @@ let rec private genPrimopWithCallerSaved
                 asm.Emit(Masm.intToFloat true Machine.W64 Machine.Double FReg.F1 Reg.R1)
                 asm.Emit(Masm.fBin FDiv Machine.Double FReg.F0 FReg.F0 FReg.F1)
                 asm.Emit(Masm.fBitsToReg Machine.Double Reg.R0 FReg.F0)
-                asm.Emit(Mc.zero Reg.R2)
+                asm.Emit(movImmBest Reg.R2 Js.QuoteLang.TypedPtr.HeapHeader.numberHeader)
                 asm.Emit(Mc.st32 allocPtrReg 0 Reg.R2)
                 asm.Emit(Masm.store Machine.W64 (Mem.at allocPtrReg 4) Reg.R0)
                 asm.Emit(Masm.alu Sub Machine.W64 Reg.R0 allocPtrReg (Rg heapBaseReg))
