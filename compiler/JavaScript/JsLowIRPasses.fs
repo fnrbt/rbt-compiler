@@ -847,14 +847,15 @@ let private envKeyUsesId (id: int) (EnvGetKey args) =
 /// cannot allocate, and cannot throw/trap.
 let private isEnvSafePrim = function
     | LowOp op -> Op.isTotal op
-    | LowBuiltin name ->
+    // These test already evaluated operands. Even the heap paths for
+    // strict equality and truthiness only inspect values, never coerce.
+    | LowJsOp (JsStrictEq | JsStrictNe | JsNot | JsAnd | JsOr | JsNullCoalesce) -> true
+    | LowBuiltin name
+    | LowSemanticBuiltin { Name = name } ->
         name = "js_string_length_value"
         || name = "js_string_char_code_at"
         || name = "baseline_env_slot_get"
-    | LowSemanticBuiltin b ->
-        b.Name = "js_string_length_value"
-        || b.Name = "js_string_char_code_at"
-        || b.Name = "baseline_env_slot_get"
+        || name = "js_not"
     | LowIntrinsic _
     | LowJsOp _ -> false
 
@@ -966,7 +967,7 @@ let private findHoistCandidates
     (groupBinders: Dictionary<int, int>)
     (outerStrLen: IReadOnlyDictionary<AtomKey, VReg>)
     (outerEnvGet: IReadOnlyDictionary<EnvGetKey, VReg>)
-    (outerBinders: HashSet<int>)
+    (outerBinders: IReadOnlyDictionary<int, unit>)
     (outerFreeRefs: HashSet<int>)
     : HoistCandidate list =
     let hoisted = ResizeArray<HoistCandidate>()
@@ -978,7 +979,7 @@ let private findHoistCandidates
         | Lit _ -> true
         | Vreg v -> not (groupBinders.ContainsKey v.Id)
     let isSafeBinder (v: VReg) =
-        not (outerBinders.Contains v.Id)
+        not (outerBinders.ContainsKey v.Id)
         && not (outerFreeRefs.Contains v.Id)
         && not (hoistedBinderIds.Contains v.Id)
         && match groupBinders.TryGetValue v.Id with
@@ -1036,7 +1037,7 @@ let private findHoistCandidates
 [<NoEquality; NoComparison>]
 type private LicmFrame =
     | LicmVisit of expr: Expr
-    | LicmPopScope of sMark: int * eMark: int * boundId: int
+    | LicmPopScope of sMark: int * eMark: int * binderMark: int
     | LicmEnterBranch of expr: Expr
     | LicmEnterGroup of excluded: Dictionary<int, int> * writes: Set<int64> voption * moved: HoistCandidate list
     | LicmRebuild of orig: Expr * childCount: int * beforeReuses: int64 * wrapHoisted: HoistCandidate list
@@ -1044,8 +1045,7 @@ type private LicmFrame =
 let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
     let strLen = ScopedMap<AtomKey, VReg>()
     let envGet = ScopedMap<EnvGetKey, VReg>()
-    let outerBinders = HashSet<int>()
-    let outerBinderDepth = Dictionary<int, int>()
+    let outerBinders = ScopedMap<int, unit>()
     let work = Stack<LicmFrame>()
     let results = ResizeArray<Expr>()
     let hoistedToDrop = HashSet<Expr>(HashIdentity.Reference)
@@ -1054,24 +1054,16 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
     let mutable removedSets = 0L
 
     let invalidateId (id: int) =
-        strLen.RemoveWhere(fun kv -> atomKeyUsesId id kv.Key || kv.Value.Id = id)
-        envGet.RemoveWhere(fun kv -> envKeyUsesId id kv.Key || kv.Value.Id = id)
+        if strLen.Entries.Count <> 0 then
+            strLen.RemoveWhere(fun kv -> atomKeyUsesId id kv.Key || kv.Value.Id = id)
+        if envGet.Entries.Count <> 0 then
+            envGet.RemoveWhere(fun kv -> envKeyUsesId id kv.Key || kv.Value.Id = id)
 
-    let pushOuterBinder (id: int) =
-        outerBinders.Add id |> ignore
-        match outerBinderDepth.TryGetValue id with
-        | true, c -> outerBinderDepth.[id] <- c + 1
-        | false, _ -> outerBinderDepth.[id] <- 1
-
-    let popOuterBinder (id: int) =
-        if id >= 0 then
-            match outerBinderDepth.TryGetValue id with
-            | true, 1 ->
-                outerBinderDepth.Remove id |> ignore
-                outerBinders.Remove id |> ignore
-            | true, c ->
-                outerBinderDepth.[id] <- c - 1
-            | false, _ -> ()
+    // A linear continuation has no sibling to restore facts for. Only
+    // checkpoint at forks, rolling back the whole arm in one go.
+    let bind id =
+        outerBinders.Set(id, ())
+        invalidateId id
 
     let pushChildren e count wrap =
         work.Push(LicmRebuild(e, count, cseReuses + deadStores, wrap))
@@ -1081,15 +1073,15 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
         ||> List.foldBack (fun h acc -> mapChildren (fun _ -> acc) h.Node)
 
     let pushScope () =
-        work.Push(LicmPopScope(strLen.Checkpoint(), envGet.Checkpoint(), -1))
+        work.Push(LicmPopScope(strLen.Checkpoint(), envGet.Checkpoint(), outerBinders.Checkpoint()))
 
     work.Push(LicmVisit expr)
     while work.Count > 0 do
         match work.Pop() with
-        | LicmPopScope(sm, em, boundId) ->
+        | LicmPopScope(sm, em, bm) ->
             strLen.Rollback sm
             envGet.Rollback em
-            popOuterBinder boundId
+            outerBinders.Rollback bm
 
         | LicmEnterGroup(excluded, writes, moved) ->
             // Every continuation starts with the same lexical environment.
@@ -1106,9 +1098,7 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                 | HeapField -> ()
 
         | LicmEnterBranch arm ->
-            let sm = strLen.Checkpoint()
-            let em = envGet.Checkpoint()
-            work.Push(LicmPopScope(sm, em, -1))
+            pushScope ()
             work.Push(LicmVisit arm)
 
         | LicmRebuild(orig, count, br, wrap) ->
@@ -1142,20 +1132,12 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                         match strLen.TryGet sk with
                         | ValueSome cached when cached.Kind = v.Kind ->
                             cseReuses <- cseReuses + 1L
-                            let sm = strLen.Checkpoint()
-                            let em = envGet.Checkpoint()
-                            work.Push(LicmPopScope(sm, em, v.Id))
-                            pushOuterBinder v.Id
-                            invalidateId v.Id
+                            bind v.Id
                             let rewritten = LetAtom(v, Vreg cached, body)
                             pushChildren rewritten 1 []
                             work.Push(LicmVisit body)
                         | _ ->
-                            let sm = strLen.Checkpoint()
-                            let em = envGet.Checkpoint()
-                            work.Push(LicmPopScope(sm, em, v.Id))
-                            pushOuterBinder v.Id
-                            invalidateId v.Id
+                            bind v.Id
                             if not (atomKeyUsesId v.Id sk) then
                                 strLen.Set(sk, v)
                             pushChildren e 1 []
@@ -1169,11 +1151,7 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                             removedSets <- removedSets + 1L
                             work.Push(LicmVisit(LetAtom(v, value, body)))
                         else
-                            let sm = strLen.Checkpoint()
-                            let em = envGet.Checkpoint()
-                            work.Push(LicmPopScope(sm, em, v.Id))
-                            pushOuterBinder v.Id
-                            invalidateId v.Id
+                            bind v.Id
                             envGet.RemoveWhere(fun kv ->
                                 match staticSlot kv.Key with
                                 | ValueSome index -> index = slot
@@ -1186,31 +1164,19 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                         match envGet.TryGet ek with
                         | ValueSome cached when cached.Kind = v.Kind ->
                             cseReuses <- cseReuses + 1L
-                            let sm = strLen.Checkpoint()
-                            let em = envGet.Checkpoint()
-                            work.Push(LicmPopScope(sm, em, v.Id))
-                            pushOuterBinder v.Id
-                            invalidateId v.Id
+                            bind v.Id
                             let rewritten = LetAtom(v, Vreg cached, body)
                             pushChildren rewritten 1 []
                             work.Push(LicmVisit body)
                         | _ ->
-                            let sm = strLen.Checkpoint()
-                            let em = envGet.Checkpoint()
-                            work.Push(LicmPopScope(sm, em, v.Id))
-                            pushOuterBinder v.Id
-                            invalidateId v.Id
+                            bind v.Id
                             if not (envKeyUsesId v.Id ek) then
                                 envGet.Set(ek, v)
                             pushChildren e 1 []
                             work.Push(LicmVisit body)
 
                     | _ ->
-                        let sm = strLen.Checkpoint()
-                        let em = envGet.Checkpoint()
-                        work.Push(LicmPopScope(sm, em, v.Id))
-                        pushOuterBinder v.Id
-                        invalidateId v.Id
+                        bind v.Id
                         if not (isEnvSafePrim prim) then
                             envGet.Clear()
                         pushChildren e 1 []
@@ -1233,18 +1199,11 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
             | LetFuncAddr(v, _, body)
             | LetArgCount(v, body)
             | LetArgsBase(v, body) ->
-                let sm = strLen.Checkpoint()
-                let em = envGet.Checkpoint()
-                work.Push(LicmPopScope(sm, em, v.Id))
-                pushOuterBinder v.Id
-                invalidateId v.Id
+                bind v.Id
                 pushChildren e 1 []
                 work.Push(LicmVisit body)
 
             | Label(_, body) ->
-                let sm = strLen.Checkpoint()
-                let em = envGet.Checkpoint()
-                work.Push(LicmPopScope(sm, em, -1))
                 strLen.Clear()
                 envGet.Clear()
                 pushChildren e 1 []
@@ -1260,11 +1219,7 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
             | LetAllocPtr(v, body)
             | LetJsNewArray(v, _, body)
             | LetHeapRecord(v, _, _, body) ->
-                let sm = strLen.Checkpoint()
-                let em = envGet.Checkpoint()
-                work.Push(LicmPopScope(sm, em, v.Id))
-                pushOuterBinder v.Id
-                invalidateId v.Id
+                bind v.Id
                 envGet.Clear()
                 pushChildren e 1 []
                 work.Push(LicmVisit body)
@@ -1274,9 +1229,6 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
             | SetAllocPtr(_, body)
             | PushCatch(_, body)
             | PopCatch body ->
-                let sm = strLen.Checkpoint()
-                let em = envGet.Checkpoint()
-                work.Push(LicmPopScope(sm, em, -1))
                 envGet.Clear()
                 pushChildren e 1 []
                 work.Push(LicmVisit body)
@@ -1321,7 +1273,7 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                             for a in args do
                                 match a with VregKey id -> outerRefs.Add id |> ignore | LitKey _ -> ()
                             outerRefs.Add kv.Value.Id |> ignore
-                        let cs = findHoistCandidates blocks writes groupBinders outerStr outerEnv outerBinders outerRefs
+                        let cs = findHoistCandidates blocks writes groupBinders outerStr outerEnv outerBinders.Entries outerRefs
                         for h in cs do hoistedToDrop.Add h.Node |> ignore
                         cs
                     else []

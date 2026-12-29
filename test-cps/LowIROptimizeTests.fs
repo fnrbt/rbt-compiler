@@ -2997,6 +2997,35 @@ let private testJsLicmDisjointEnvWrites () =
          && blocked (Vreg (rv 5)) (Lit 3L)
          && countPrim get (fst (runJsLicm reentry)) = 2)
 
+let private testJsLicmGuardedReads () =
+    let get = javaScriptLowBuiltin "baseline_env_slot_get"
+    let read id body = LetPrim(rv id, get, [Lit 0L; Lit 1L; Lit 2L], body)
+    let test op body = LetPrim(rv 2, LowJsOp op, [Vreg (rv 1); Vreg (rv 0)], body)
+    let reload = read 3 (Return(Vreg (rv 3)))
+    let forward = LetAtom(rv 3, Vreg (rv 1), Return(Vreg (rv 3)))
+    let write body =
+        LetPrim(rv 4, javaScriptLowBuiltin "baseline_env_slot_set",
+                [Lit 0L; Lit 0L; Lit 2L; Vreg (rv 0)], body)
+    let opt e = fst (runJsLicm e)
+    let guarded op yes no = read 1 (test op (CaseTaggedBool(Vreg (rv 2), yes, no)))
+    let branch = opt (guarded JsStrictEq (write reload) reload)
+    let loop body = MultiLabel ["entry", [], Goto "head"; "head", [], body]
+    let check back =
+        LetPrim(rv 2, javaScriptLowBuiltin "js_not", [Vreg (rv 1)],
+                CaseTaggedBool(Vreg (rv 2), back, Return(Vreg (rv 1))))
+    let back = Goto "head"
+    let kept e = opt e = e
+    expect "JS LowIR reuses captured values across non-coercing guards, isolating effects and shadowing to their arms"
+        (branch = guarded JsStrictEq (write reload) forward
+         && List.isEmpty (verifyKinds "guarded-read" [rv 0] branch)
+         && opt (guarded JsStrictNe (LetAtom(rv 1, Lit Tag.Null, reload)) reload)
+            = guarded JsStrictNe (LetAtom(rv 1, Lit Tag.Null, reload)) forward
+         && kept (guarded JsEq reload reload)
+         && kept (guarded JsLt reload reload)
+         && opt (loop (read 1 (check back))) = read 1 (loop (check back))
+         && kept (loop (read 1 (check (write back))))
+         && kept (loop (read 1 (check (Call(rv 4, "effect", [], back))))))
+
 let private testJsLicmMandatoryHeapLoad () =
     let ptr = Vreg (rv 0)
     let load p body = LetHeapLoad(rv 2, W32, p, 4L, body)
@@ -3432,6 +3461,7 @@ let runAll () =
       testJsLicmStringLengthCseAndHoist
       testJsLicmEnvSlotGetSafetyAndHoist
       testJsLicmDisjointEnvWrites
+      testJsLicmGuardedReads
       testJsLicmMandatoryHeapLoad
       testJsDeadStores
       testJsTaggedCounter
