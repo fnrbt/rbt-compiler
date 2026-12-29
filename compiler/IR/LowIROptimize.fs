@@ -297,23 +297,7 @@ let private atomsUse atoms =
         | Vreg v -> if acc.Contains v.Id then acc else acc.Add v.Id) Set.empty
 
 let private purePrimitiveCanDrop = function
-    | LowOp op ->
-        match op with
-        | IAdd _
-        | ISub _
-        | IMul _
-        | IAnd _
-        | IOr _
-        | IXor _
-        | IShl _
-        | IShr _
-        | IShrU _
-        | ICmp _
-        | ICmpU _ -> true
-        | IDiv _
-        | IDivU _
-        | IRem _
-        | IRemU _ -> false
+    | LowOp op -> Op.isTotal op
     | LowIntrinsic(IClz _ | ICtz _ | IPopcnt _ | IRotl _ | IRotr _) -> true
     | _ ->
         false
@@ -1047,7 +1031,10 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                             | false, _ -> ()
                             frames.Add(fun b -> LetAtom(v, Vreg existing, b))
                         | false, _ ->
-                            addCse key v
+                            // The expression reads the old binding. After an
+                            // in-place update its key would name the new one.
+                            if not (List.exists (function Vreg arg -> arg = v | _ -> false) args'') then
+                                addCse key v
                             recordDispatchPrim v prim' args''
                             frames.Add(fun b -> LetPrim(v, prim', args'', b))
                     else

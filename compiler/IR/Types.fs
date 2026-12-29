@@ -25,6 +25,12 @@ type Op =
     | ICmp of Width * CmpOp    // Signed comparison
     | ICmpU of Width * CmpOp   // Unsigned comparison
 
+module Op =
+    /// May be speculated or erased without an exceptional edge.
+    let isTotal = function
+        | IAdd _ | ISub _ | IMul _ | IAnd _ | IOr _ | IXor _
+        | IShl _ | IShr _ | IShrU _ | ICmp _ | ICmpU _ -> true
+        | IDiv _ | IDivU _ | IRem _ | IRemU _ -> false
 /// CPU-level intrinsics (emitted inline as special instructions)
 /// This is a closed set - only specific CPU operations
 /// Note: Load/Store are first-class IR nodes, not intrinsics

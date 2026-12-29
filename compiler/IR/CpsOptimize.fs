@@ -1036,25 +1036,6 @@ let private removeSubst name subst =
 let private removeManySubst names subst =
     names |> List.fold (fun acc name -> removeSubst name acc) subst
 
-let private collectValueUseCounts (program: CpsProgram) =
-    let counts = System.Collections.Generic.Dictionary<Ident, int64>()
-    // One hash lookup per use.
-    let addIdent name =
-        let mutable exists = false
-        let count = &System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(counts, name, &exists)
-        count <- count + 1L
-    let inline addValue value =
-        match value with
-        | CpsConst _ -> ()
-        | CpsVar v -> addIdent v
-    iterProgram (fun node -> visitOperands addValue ignore node) program
-    counts
-
-let private valueUseCount (counts: System.Collections.Generic.Dictionary<Ident, int64>) name =
-    match counts.TryGetValue name with
-    | true, count -> count
-    | false, _ -> 0L
-
 let private instantiateForwardArgs pars callArgs targetArgs =
     match tryBuildSubstitution pars callArgs with
     | Some subst -> Some(targetArgs |> List.map (substituteValue subst))
@@ -1124,23 +1105,7 @@ let private removeUnusedContinuations factsFor (program: CpsProgram) =
     result, removed
 
 let private purePrimitiveCanDrop = function
-    | CpsOp op ->
-        match op with
-        | IAdd _
-        | ISub _
-        | IMul _
-        | IAnd _
-        | IOr _
-        | IXor _
-        | IShl _
-        | IShr _
-        | IShrU _
-        | ICmp _
-        | ICmpU _ -> true
-        | IDiv _
-        | IDivU _
-        | IRem _
-        | IRemU _ -> false
+    | CpsOp op -> Op.isTotal op
     | _ ->
         false
 
@@ -1153,7 +1118,14 @@ let private purePrimitiveCanDrop = function
 // children's results start; a removed binding or a folded branch is not a frame, its
 // successor takes its place. A node whose operands and children come back unchanged is
 // the result itself: unchanged subtrees are shared with the input, not copied.
-let private rewriteValues canRemoveLetValue canDropPrimitive foldBranches substitutionOnly initialSubst body =
+let private rewriteValues purePrimDce foldBranches substitutionOnly initialSubst body =
+    // Demand flows out of the surviving children. Don't count the operands
+    // of a dropped binding or a folded-away branch. A shadowed name in a
+    // sibling can conservatively retain a binding, never delete a live one.
+    let demand = if substitutionOnly then null else System.Collections.Generic.HashSet<Ident>()
+    let recordUses term =
+        if not substitutionOnly then
+            visitOperands (function CpsVar v -> demand.Add v |> ignore | _ -> ()) ignore term
     let mutable letsRemoved = 0L
     let mutable primsRemoved = 0L
     let mutable branchesFolded = 0L
@@ -1181,22 +1153,15 @@ let private rewriteValues canRemoveLetValue canDropPrimitive foldBranches substi
             | CpsLetVal(v, value, body) ->
                 let value' = sv value
                 let substForBody = removeSubst v subst
-                if canRemoveLetValue v value' then
+                match value' with
+                | CpsVar x when not substitutionOnly && x <> v ->
                     letsRemoved <- letsRemoved + 1L
-                    next <-
-                        match value' with
-                        | CpsVar _ -> Map.add v value' substForBody
-                        | CpsConst _ -> substForBody
+                    next <- Map.add v value' substForBody
                     e <- body
                     again <- true
-                else
+                | _ ->
                     enter e subst
                     visit body substForBody
-            | CpsLetPrim(v, prim, _, body) when canDropPrimitive v prim ->
-                primsRemoved <- primsRemoved + 1L
-                next <- removeSubst v subst
-                e <- body
-                again <- true
             | CpsLetPrim(v, _, _, body)
             | CpsLetLoad(v, _, _, _, body)
             | CpsLetAllocBox(v, _, body)
@@ -1291,6 +1256,12 @@ let private rewriteValues canRemoveLetValue canDropPrimitive foldBranches substi
             if same && eq b body then e else rebuild b
         let result =
             match e with
+            | CpsLetVal(v, CpsConst _, _) when not substitutionOnly && not (demand.Contains v) ->
+                letsRemoved <- letsRemoved + 1L
+                child 0
+            | CpsLetPrim(v, prim, _, _) when purePrimDce && purePrimitiveCanDrop prim && not (demand.Contains v) ->
+                primsRemoved <- primsRemoved + 1L
+                child 0
             | CpsLetVal(v, value, body) ->
                 let value' = sv value
                 one (eq value' value) body (fun b -> CpsLetVal(v, value', b))
@@ -1380,13 +1351,18 @@ let private rewriteValues canRemoveLetValue canDropPrimitive foldBranches substi
             | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _
             | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppCont _ | CpsThrow _ | CpsHalt _ ->
                 invalidOp "CPS rewrite: a leaf has no frame"
+        if not (eq result (child 0)) then recordUses result
         results.Truncate first
         results.Push result
 
     work.Push(struct (body, initialSubst, -1))
     while work.Count <> 0 do
         let struct (e, subst, first) = work.Pop()
-        if first < 0 then step e subst else build e subst first
+        if first < 0 then
+            let n = results.Count
+            step e subst
+            if results.Count > n then recordUses results.[n]
+        else build e subst first
     let result = results.[0]
     ExprStack.Return results
     Pooled<_>.Return work
@@ -1395,20 +1371,13 @@ let private rewriteValues canRemoveLetValue canDropPrimitive foldBranches substi
 let private substituteExpr subst expr =
     if Map.isEmpty subst then expr
     else
-        let neverDrop _ _ = false
-        let struct (result, _, _, _) = rewriteValues neverDrop neverDrop false true subst expr
+        let struct (result, _, _, _) = rewriteValues false false true subst expr
         result
 
 let private cleanupExprs profile foldBranches purePrimDce (program: CpsProgram) =
-    let counts = collectValueUseCounts program
-    let canRemoveLetValue v value =
-        not (valueUses v value)
-        && (match value with CpsVar _ -> true | CpsConst _ -> valueUseCount counts v = 0L)
-    let canDropPrimitive v prim =
-        purePrimDce && valueUseCount counts v = 0L && purePrimitiveCanDrop prim
     let candidate = function
-        | CpsLetVal(v, value, _) -> canRemoveLetValue v value
-        | CpsLetPrim(v, prim, _, _) -> canDropPrimitive v prim
+        | CpsLetVal(v, value, _) -> not (valueUses v value)
+        | CpsLetPrim(_, prim, _, _) -> purePrimDce && purePrimitiveCanDrop prim
         | CpsIfTaggedBool(CpsConst n, _, _) -> foldBranches && (tryTaggedBoolLiteral n).IsSome
         | CpsIfRawBool(CpsConst n, _, _) -> foldBranches && (tryRawBoolLiteral n).IsSome
         | _ -> false
@@ -1422,7 +1391,7 @@ let private cleanupExprs profile foldBranches purePrimDce (program: CpsProgram) 
                 candidate node) body
         if not found then body
         else
-            let struct (result, l, p, b) = rewriteValues canRemoveLetValue canDropPrimitive foldBranches false Map.empty body
+            let struct (result, l, p, b) = rewriteValues purePrimDce foldBranches false Map.empty body
             lets <- lets + l
             prims <- prims + p
             branches <- branches + b

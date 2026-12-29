@@ -815,6 +815,14 @@ let private testPurePrimitiveCse () =
         "duplicate pure LowIR primitive is value-numbered"
         (stats.PrimitiveCseReuses >= 1L && countPrim add optimized = 1)
 
+let private testUpdatedOperandCse () =
+    let a, b = ri 0, ri 1
+    let add = LowOp(IAdd W64)
+    let increment dst rest = LetPrim(dst, add, [Vreg a; Lit 3L], rest)
+    let result, _ = optimize (increment a (increment b (Return(Vreg b))))
+    expect "An in-place increment changes the operand of a subsequent increment"
+        (countPrim add result = 2)
+
 let private testEffectBoundary () =
     let add = LowOp(IAdd W64)
     let body =
@@ -3320,6 +3328,7 @@ let runAll () =
       testSemanticDomainValidationTraversalOrder
       testLinearSemanticBuiltinMismatchRejectedBeforeLowIR
       testPurePrimitiveCse
+      testUpdatedOperandCse
       testEffectBoundary
       testImmutableFieldAndLengthValueNumbering
       testImmutableReadValueNumberingStopsAtEffectBoundary

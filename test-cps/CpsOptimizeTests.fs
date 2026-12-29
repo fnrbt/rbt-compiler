@@ -112,6 +112,22 @@ let private testCleanupRespectsBinderShadowing () =
         (optimized = CpsLetVal(x, CpsConst 7L, CpsHalt(CpsVar x))
          && stats.LetBindingsRemoved = 1L)
 
+let private testDemandCascade () =
+    let a, b, c = src "a", src "b", src "c"
+    let compute op =
+        let tree =
+            CpsLetVal(a, CpsConst 7L,
+                CpsLetPrim(b, CpsOp (IAdd W64), [CpsVar a; CpsConst 1L],
+                    CpsLetPrim(c, CpsOp op, [CpsVar b; CpsConst 0L],
+                        CpsIfRawBool(CpsConst 0L, CpsHalt(CpsVar c), intHalt 3L))))
+        let result, _ = optimizeProgramWithOptions { cleanupOnlyOptions with PurePrimitiveDce = true } { Functions = []; Main = tree }
+        result.Main
+    expect "One cleanup eliminates the unused dependency chain but retains a trapping operand and its inputs"
+        (compute (IMul W64) = intHalt 3L &&
+         match compute (IDiv W64) with
+         | CpsLetVal(_, _, CpsLetPrim(_, _, _, CpsLetPrim(_, CpsOp (IDiv W64), _, CpsHalt(CpsConst 3L)))) -> true
+         | _ -> false)
+
 let private testDeepSelfUseAfterShadowedBranch () =
     let k, p, x = src "again", src "parameter", src "tmp"
     // Shadowing in the first arm must not hide the recursive call in its sibling.
@@ -180,6 +196,7 @@ let runAll () =
       testConstantRawBoolIfFoldsOnlyCanonicalLiterals
       testCleanupCollapsesAliasChains
       testCleanupRespectsBinderShadowing
+      testDemandCascade
       testDeepSelfUseAfterShadowedBranch
       testDeepUnchangedProgram
       testDeepAdminCascade

@@ -842,18 +842,11 @@ type private EnvGetKey =
 let private envKeyUsesId (id: int) (EnvGetKey args) =
     args |> List.exists (atomKeyUsesId id)
 
-let private isNonTrappingPureLowOp = function
-    | IAdd _ | ISub _ | IMul _
-    | IAnd _ | IOr _ | IXor _
-    | IShl _ | IShr _ | IShrU _
-    | ICmp _ | ICmpU _ -> true
-    | IDiv _ | IDivU _ | IRem _ | IRemU _ -> false
-
 /// Strictly conservative allowlist of primops that cannot mutate a captured
 /// baseline env slot, cannot run arbitrary JS (getters/setters/proxies/coercions),
 /// cannot allocate, and cannot throw/trap.
 let private isEnvSafePrim = function
-    | LowOp op -> isNonTrappingPureLowOp op
+    | LowOp op -> Op.isTotal op
     | LowBuiltin name ->
         name = "js_string_length_value"
         || name = "js_string_char_code_at"
@@ -941,7 +934,7 @@ let rec private nextEffect baseReg expr =
     match expr with
     | LetAtom(v, _, rest) | LetPtrAdd(v, _, _, rest) when ValueSome v <> baseReg ->
         nextEffect baseReg rest
-    | LetPrim(v, LowOp op, _, rest) when ValueSome v <> baseReg && isNonTrappingPureLowOp op ->
+    | LetPrim(v, LowOp op, _, rest) when ValueSome v <> baseReg && Op.isTotal op ->
         nextEffect baseReg rest
     | _ -> expr
 
@@ -1013,7 +1006,7 @@ let private findHoistCandidates
             | LetAtom(_, _, rest) | LetPtrAdd(_, _, _, rest) ->
                 nodeRegisters node note
                 prefix rest
-            | LetPrim(_, LowOp op, _, rest) when isNonTrappingPureLowOp op ->
+            | LetPrim(_, LowOp op, _, rest) when Op.isTotal op ->
                 nodeRegisters node note
                 prefix rest
             | _ -> ()
