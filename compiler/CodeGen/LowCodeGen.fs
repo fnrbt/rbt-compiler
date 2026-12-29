@@ -9653,9 +9653,9 @@ let private icGetFastLeaf (pShapeId: int64) : byte[] =
                     let getter = a.NewLabel()
                     let ownGetter = a.NewLabel()
                     let hit = a.NewLabel()
-                    let fin = a.NewLabel()
                     let inhSlow = a.NewLabel()
                     let inherited = a.NewLabel()
+                    let inhDyn = a.NewLabel()
                     let validDyn = a.NewLabel()
                     let ownDyn = a.NewLabel()
                     let nonObject = a.NewLabel()
@@ -9674,8 +9674,7 @@ let private icGetFastLeaf (pShapeId: int64) : byte[] =
                     a.Emit(Mc.add Reg.R0 heapBaseReg)
                     let header = a.NewLabel()
                     a.Bind header
-                    a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
-                    a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R2, Imm 2L), otherKind, false)
+                    a.Branch(CMemEq(false, Machine.W8, Mem.at Reg.R0 0, 2), otherKind, false)
                     // R2 holds the receiver shape across the proxy guard and all shape
                     // misses. All four shape words are in the fixed slot, but even a
                     // matching word can be stale: check count before using its payload.
@@ -9684,9 +9683,9 @@ let private icGetFastLeaf (pShapeId: int64) : byte[] =
                         a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm psid), earlyMiss, false)
                     for entry in 0 .. 3 do
                         let nonOwnLbl = a.NewLabel()
-                        let inhLbl = a.NewLabel()
+                        let ownOther = a.NewLabel()
                         let nextLbl = if entry < 3 then entryLabels.[entry + 1] else slow
-                        let inhNextLbl = if entry < 3 then a.NewLabel() else inhSlow
+                        let inhNextLbl = if entry < 3 then a.NewLabel() else slow
                         a.Bind entryLabels.[entry]
                         a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset entry)), nextLbl)
                         if entry = 0 then
@@ -9708,54 +9707,57 @@ let private icGetFastLeaf (pShapeId: int64) : byte[] =
                             a.Jump(nonObject)
                         else
                             a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R0, Imm 7L), slow)
-                            a.Jump(fin)
+                            a.Emit(Masm.ret ())
                         a.Bind nonOwnLbl
+                        // Inherited guards are negative, both own guard ids positive.
+                        a.Branch(CCmp(Machine.Ge, Machine.W32, Reg.R2, Imm 0L), ownOther)
+                        // R1 stays the IC slot, so a prototype miss needs no stack.
+                        a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objSlots)
+                        a.Branch(CZero Reg.R2, inhNextLbl)
+                        a.Emit(Mc.add Reg.R2 heapBaseReg)
+                        a.Emit(Mc.ld32 Reg.R2 Reg.R2 4)
+                        a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryProto32Offset entry)), inhNextLbl)
+                        // An empty cached prototype never matches.
+                        a.Branch(CZero Reg.R2, inhNextLbl)
+                        // Only the prototype comparison can resume probing.
+                        // Later entries bias the slot once and share the remaining
+                        // checks, which entry 0 falls into.
+                        if entry > 0 then
+                            a.Emit(Mc.addImm Reg.R1 (entry * IcLayout.entrySize))
+                            a.Jump(inherited)
+                        else
+                            a.Bind inherited
+                            a.Branch(CMemEq(false, Machine.W32, Mem.at Reg.R0 IcLayout.objDynMapRef, 0), inhDyn)
+                            a.Bind validDyn
+                            a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset 0))
+                            a.Emit(Mc.andImm Reg.R2 IcLayout.inheritedCellMask)
+                            a.Branch(CZero Reg.R2, slow)
+                            a.Emit(Context.loadFieldBytes Reg.R0 IcLayout.validityCellBaseOffset)
+                            a.Branch(CMemEq(true, Machine.W32, Mem.idx Reg.R0 Reg.R2 1 0, 0), slow)
+                            a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset 0))
+                            a.Emit(Mc.ld32 Reg.R0 Reg.R1 (IcLayout.entryByteOffset 0))
+                            a.Branch(CTest(false, Machine.W32, Reg.R2, Imm(int64 IcLayout.inheritedAccessorFlag)), getter)
+                            a.Emit(Mc.zero Reg.R2)
+                            a.Emit(Masm.ret ())
+                        a.Bind ownOther
                         if entry = 0 then
                             a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm(int64 IcLayout.ownDynMapGuardId)), ownDyn)
-                        a.Branch(CCmp(Machine.Lt, Machine.W32, Reg.R2, Imm 0L), inhLbl)
                         a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R2, Imm(int64 IcLayout.ownAccessorGuardId)), slow)
                         a.Emit(Mc.ld32 Reg.R1 Reg.R1 (IcLayout.entryByteOffset entry))
                         a.Jump(ownGetter)
-                        a.Bind inhLbl
-                        a.Emit(Mc.push [Reg.R1])
-                        a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProto32Offset entry))
-                        a.Branch(CZero Reg.R2, inhNextLbl)
-                        a.Emit(Mc.ld32 Reg.R1 Reg.R0 IcLayout.objSlots)
-                        a.Branch(CZero Reg.R1, inhNextLbl)
-                        a.Emit(Mc.add Reg.R1 heapBaseReg)
-                        a.Emit(Mc.ld32 Reg.R1 Reg.R1 4)
-                        a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R1, Rg Reg.R2), inhNextLbl)
-                        // Only the prototype comparison can resume probing.
-                        // Bias the slot once and share the remaining checks.
-                        a.Emit(Mc.pop [Reg.R1])
-                        if entry > 0 then a.Emit(Mc.addImm Reg.R1 (entry * IcLayout.entrySize))
-                        a.Jump(inherited)
                         if entry < 3 then
-                            // A shape match with a different prototype consumed both
-                            // scratch registers. Resume probing with the original shape.
+                            // A shape match with a different prototype consumed R2.
+                            // Resume probing with the original shape.
                             a.Bind inhNextLbl
-                            a.Emit(Mc.pop [Reg.R1])
                             a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
-                    a.Bind inherited
+                    // An inherited hit tolerates a dynamic map only while it is empty.
+                    a.Bind inhDyn
                     a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objDynMapRef)
-                    a.Branch(CZero Reg.R0, validDyn)
                     a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), slow)
                     a.Emit(Mc.add Reg.R0 heapBaseReg)
-                    a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
-                    a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm(int64 IcLayout.dynMapTag)), slow)
-                    a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.dynMapLiveCountSmiDisp)
-                    a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 1L), slow)
-                    a.Bind validDyn
-                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset 0))
-                    a.Emit(Mc.andImm Reg.R2 IcLayout.inheritedCellMask)
-                    a.Branch(CZero Reg.R2, slow)
-                    a.Emit(Context.loadFieldBytes Reg.R0 IcLayout.validityCellBaseOffset)
-                    a.Emit(Masm.load Machine.W32 false Reg.R0 (Mem.idx Reg.R0 Reg.R2 1 0))
-                    a.Branch(CZero Reg.R0, slow)
-                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset 0))
-                    a.Emit(Mc.ld32 Reg.R0 Reg.R1 (IcLayout.entryByteOffset 0))
-                    a.Branch(CTest(false, Machine.W32, Reg.R2, Imm(int64 IcLayout.inheritedAccessorFlag)), getter)
-                    a.Jump(hit)
+                    a.Branch(CMemEq(false, Machine.W8, Mem.at Reg.R0 0, IcLayout.dynMapTag), slow)
+                    a.Branch(CMemEq(false, Machine.W32, Mem.at Reg.R0 IcLayout.dynMapLiveCountSmiDisp, 1), slow)
+                    a.Jump(validDyn)
                     // A dynamic entry is installed at the front. The shape alone
                     // cannot guard its contents: recheck the live pair and flags
                     // after growth, deletion, or a change to an accessor.
@@ -9807,7 +9809,7 @@ let private icGetFastLeaf (pShapeId: int64) : byte[] =
                     a.Jump(inhSlow)
                     a.Bind hit
                     a.Emit(Mc.zero Reg.R2)
-                    a.Jump(fin)
+                    a.Emit(Masm.ret ())
                     a.Bind ownGetter
                     loadSlot ()
                     a.Bind getter
@@ -9815,10 +9817,11 @@ let private icGetFastLeaf (pShapeId: int64) : byte[] =
                     a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), slow)
                     a.Emit(Mc.mov Reg.R1 Reg.R0)
                     a.Emit(movImmBest Reg.R2 1L)
-                    a.Jump(fin)
+                    a.Emit(Masm.ret ())
                     // The runtime installs this guard only on an intrinsic array
                     // size read. Always load the current size, including after growth.
                     a.Bind nonObject
+                    a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
                     // A growing array leaves a forwarding header even without GC.
                     let array = a.NewLabel()
                     a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R2, Imm 7L), array)
@@ -9845,8 +9848,8 @@ let private icGetFastLeaf (pShapeId: int64) : byte[] =
                     a.Emit(Mc.adjustSp (Js.Asm.Abi.pushSize 1))
                     a.Bind slow
                     a.Emit(Mc.zero Reg.R1)
-                    a.Emit(movImmBest Reg.R2 1L)
-                    a.Bind fin))).Value
+                    // The slow exit falls into the return its caller appends.
+                    a.Emit(movImmBest Reg.R2 1L)))).Value
 
 /// Route proxies and non-ordinary named reads to the runtime's generic
 /// named getter. Property-specific behavior belongs to that getter.
@@ -10004,10 +10007,8 @@ let private icSetFastLeaf (pShapeId: int64) (hasDynMap: bool) : byte[] =
                     a.Branch(CZero Reg.R0, slow)
                     a.Branch(CTest(false, Machine.W64, Reg.R0, Imm 7L), slow)
                     a.Emit(Mc.add Reg.R0 heapBaseReg)
-                    a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
-                    a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm 2L), slow)
-                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
-                    a.Branch(CZero Reg.R2, slow)
+                    a.Branch(CMemEq(false, Machine.W8, Mem.at Reg.R0 0, 2), slow)
+                    a.Branch(CMemEq(true, Machine.W32, Mem.at Reg.R1 IcLayout.entryCount, 0), slow)
                     for entry in 0 .. 3 do
                         let kindLbl = a.NewLabel()
                         let ownLbl = a.NewLabel()
@@ -10021,8 +10022,8 @@ let private icSetFastLeaf (pShapeId: int64) (hasDynMap: bool) : byte[] =
                         if entry = 0 && psid <> 0L then
                             a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm psid), slow)
                         a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset entry)), missShapeLbl)
-                        a.Jump(kindLbl)
                         if entry = 0 then
+                            a.Jump(kindLbl)
                             a.Bind missShapeLbl
                             a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset 0))
                             a.Branch(CTest(true, Machine.W32, Reg.R2, Imm(int64 IcLayout.writeTransitionFlag)), entryLabels.[1])
@@ -10052,8 +10053,7 @@ let private icSetFastLeaf (pShapeId: int64) (hasDynMap: bool) : byte[] =
                     a.Emit(Mc.add Reg.R1 heapBaseReg)
                     a.Emit(Mc.add Reg.R1 Reg.R2)
                     a.Emit(Mc.subImm Reg.R1 4)
-                    a.Emit(Mc.ld32 Reg.R2 Reg.R1 0)
-                    a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 7L), slow)
+                    a.Branch(CMemEq(true, Machine.W32, Mem.at Reg.R1 0, 7), slow)
                     a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objShape)
                     a.Emit(Mc.shrImm Reg.R0 8)
                     a.Emit(Mc.shlImm Reg.R0 IcLayout.shapeDescriptorLog2)
