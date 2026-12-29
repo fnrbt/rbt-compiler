@@ -132,6 +132,46 @@ let emit (windows: bool) (modules: Js.Asm.AotObject.AotModule list) : string =
         section ".data" m.Data
     b.ToString()
 
+/// Bridges from the compiler's stack-only calling convention to linked Win64 C functions, one per
+/// symbol TypedLower.tryWin64Call recognises. The C functions stay undefined for the linker. They
+/// preserve every register the compiler expects a callee to (RBP, R12-R15); RBT code saves the
+/// volatile ones it uses around each call.
+let emitWin64Calls (bridges: string list) : string =
+    let argRegs = [| "rcx"; "rdx"; "r8"; "r9" |]
+    let b = StringBuilder()
+    let line (s: string) = b.AppendLine s |> ignore
+    if not bridges.IsEmpty then line ".text"
+    for bridge in bridges do
+        match Rbt.Compiler.FSharpFrontend.TypedLower.tryWin64Call bridge with
+        | None -> failwithf "shared: '%s' is not a Win64 bridge symbol" bridge
+        | Some(arity, target) ->
+            let label = symbol bridge
+            // The 32-byte home area and the stack arguments. RSP is 16-byte aligned at the internal
+            // call, and so again once RBP is pushed.
+            let frameSize = (max 4 arity + 1) / 2 * 16
+            line ".p2align 4"
+            line (".seh_proc " + label)
+            line (label + ":")
+            line " pushq %rbp"
+            line " .seh_pushreg %rbp"
+            line " movq %rsp, %rbp"
+            line (sprintf " subq $%d, %%rsp" frameSize)
+            line (sprintf " .seh_stackalloc %d" frameSize)
+            line " .seh_endprologue"
+            // Internal arguments start above the saved RBP and return address.
+            for i in 0 .. arity - 1 do
+                let source = sprintf "%d(%%rbp)" (16 + 8 * i)
+                if i < argRegs.Length then line (sprintf " movq %s, %%%s" source argRegs[i])
+                else
+                    line (sprintf " movq %s, %%rax" source)
+                    line (sprintf " movq %%rax, %d(%%rsp)" (8 * i))
+            line (" callq " + target)
+            line (sprintf " addq $%d, %%rsp" frameSize)
+            line " popq %rbp"
+            line " retq"
+            line ".seh_endproc"
+    b.ToString()
+
 let private run (tool: string) (args: string list) =
     let psi = ProcessStartInfo(tool, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
     for arg in args do psi.ArgumentList.Add arg
@@ -145,24 +185,40 @@ let private run (tool: string) (args: string list) =
     if proc.ExitCode <> 0 then
         failwithf "shared: %s failed (exit %d)\n%s%s" tool proc.ExitCode stdout.Result stderr
 
-let link (windows: bool) (output: string) (exports: string list) (assembly: string) : unit =
+let private checkExports (exports: string list) =
     if List.isEmpty exports then failwith "shared: no native exports"
     for name in exports do
         if String.IsNullOrEmpty name || Char.IsAsciiDigit name[0] ||
            not (String.forall (fun c -> c = '_' || Char.IsAsciiLetterOrDigit c) name) then
             failwithf "shared: invalid native export name '%s' (expected a C identifier)" name
+
+let private assemble (windows: bool) (dir: string) (obj: string) (assembly: string) =
+    let source = Path.Combine(dir, "library.s")
+    File.WriteAllText(source, assembly)
+    let triple = if windows then "x86_64-pc-windows-msvc" else "x86_64-unknown-linux-gnu"
+    run "clang" [ "-target"; triple; "-integrated-as"; "-c"; source; "-o"; obj ]
+
+/// Assemble to the COFF object `output` without linking. The public wrappers are global symbols with
+/// no export directives, and native imports stay undefined: the user's own link supplies both.
+let emitObject (output: string) (exports: string list) (assembly: string) : unit =
+    checkExports exports
+    let dir = Directory.CreateTempSubdirectory("rbtc-shared-")
+    try assemble true dir.FullName (Path.GetFullPath output) assembly
+    finally dir.Delete true
+
+/// `linkObjects` (Windows only) are further COFF objects and libraries to link in.
+let link (windows: bool) (linkObjects: string list) (output: string) (exports: string list) (assembly: string) : unit =
+    checkExports exports
     let outputPath = Path.GetFullPath output
     let dir = Directory.CreateTempSubdirectory("rbtc-shared-")
     try
-        let source = Path.Combine(dir.FullName, "library.s")
         let obj = Path.Combine(dir.FullName, if windows then "library.obj" else "library.o")
-        File.WriteAllText(source, assembly)
-        let triple = if windows then "x86_64-pc-windows-msvc" else "x86_64-unknown-linux-gnu"
-        run "clang" [ "-target"; triple; "-integrated-as"; "-c"; source; "-o"; obj ]
+        assemble windows dir.FullName obj assembly
         if windows then
             run "lld-link"
                 [ "/dll"; "/machine:x64"; "/noentry"; "/nodefaultlib"; "/noimplib"; "/dynamicbase"; "/fixed:no"; "/nxcompat"
                   "/out:" + outputPath; obj
+                  for path in linkObjects do Path.GetFullPath path
                   for name in exports do "/export:" + name ]
         else
             let script = Path.Combine(dir.FullName, "exports.map")

@@ -15,6 +15,7 @@
     <Compile Include="SharedObject.fs" />
     <Compile Include="SharedRuntime.fs" />
     <Compile Include="SharedExports.fs" />
+    <Compile Include="SharedNoHeap.fs" />
     <Compile Include="SharedLibrary.fs" />
   </ItemGroup>
 

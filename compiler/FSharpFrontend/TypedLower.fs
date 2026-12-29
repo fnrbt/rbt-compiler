@@ -395,15 +395,19 @@ let private nativeKind (owner: string) (ty: FSharpType) =
     | "Microsoft.FSharp.Core.Unit" | "System.Void" -> "unit"
     | _ -> unsupported ()
 
+/// A C identifier outside the runtime's reserved names.
+let private isNativeSymbol (name: string) =
+    not (String.IsNullOrEmpty name || Char.IsAsciiDigit name[0])
+    && name |> Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_')
+    && not (name.StartsWith("__rbt_", StringComparison.Ordinal))
+
 let private nativeAttribute (mfv: FSharpMemberOrFunctionOrValue) =
     let invalid reason = failwithf "typed-lower: native entry '%s': %s" mfv.DisplayName reason
     let abi = function
         | ("sysv" | "win64") as name -> name
         | _ -> invalid "ABI must be 'sysv' or 'win64'"
     let publicName (name: string) =
-        if String.IsNullOrEmpty name || Char.IsAsciiDigit name[0]
-           || not (name |> Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_'))
-           || name.StartsWith("__rbt_", StringComparison.Ordinal) then
+        if not (isNativeSymbol name) then
             invalid "expected a C identifier for the export name (the __rbt_ prefix is reserved)"
         Some name
     let mutable entry = None
@@ -4535,6 +4539,40 @@ let tryIntrinsicBuiltin (mfv: FSharpMemberOrFunctionOrValue) : string option =
             else None)
     with _ -> None
 
+[<Literal>]
+let private Win64IntrinsicPrefix = "win64:"
+
+/// Reserved symbols `__rbt_win64_<arity>_<C symbol>`: bridges from the internal calling convention to
+/// linked Win64 C functions, which a shared library defines (Js.Native.SharedObject.emitWin64Calls).
+[<Literal>]
+let private Win64CallPrefix = "__rbt_win64_"
+
+/// The arity and C symbol of a Win64 bridge symbol.
+let tryWin64Call (symbol: string) : (int * string) option =
+    if not (symbol.StartsWith(Win64CallPrefix, StringComparison.Ordinal)) then None
+    else
+        let arityEnd = symbol.IndexOf('_', Win64CallPrefix.Length)
+        Some(int (symbol.Substring(Win64CallPrefix.Length, arityEnd - Win64CallPrefix.Length)), symbol.Substring(arityEnd + 1))
+
+/// The bridge symbol a stub `[<CompilerIntrinsic("win64:<C symbol>")>]` calls. The C function takes
+/// integers (or unit) and returns int64 or unit.
+let private win64CallSymbol (mfv: FSharpMemberOrFunctionOrValue) (intrinsic: string) : string =
+    let invalid reason = failwithf "typed-lower: intrinsic '%s' ('%s'): %s" mfv.DisplayName intrinsic reason
+    let target = intrinsic.Substring Win64IntrinsicPrefix.Length
+    if not (isNativeSymbol target) then
+        invalid "expected a C identifier after 'win64:' (the __rbt_ prefix is reserved)"
+    if mfv.IsInstanceMember || mfv.GenericParameters.Count <> 0 || mfv.CurriedParameterGroups.Count = 0 then
+        invalid "expected a non-generic module function or static method"
+    let types = mfv.CurriedParameterGroups |> Seq.collect id |> Seq.map (fun p -> p.Type) |> List.ofSeq
+    let types = match types with [ ty ] when isUnitType ty -> [] | _ -> types
+    for ty in types do
+        if (intShapeOf (typeDefinitionName ty)).IsNone then
+            invalid (sprintf "unsupported parameter type '%s' (expected an integer)" (typeKey ty))
+    let result = mfv.ReturnParameter.Type
+    if not (isUnitType result) && typeDefinitionName result <> "System.Int64" then
+        invalid (sprintf "unsupported result type '%s' (expected int64 or unit)" (typeKey result))
+    Win64CallPrefix + string types.Length + "_" + target
+
 /// The overlay constructor (`structAt<'T> addr`): an intrinsic stub named in
 /// `RawOverlay.constructorIntrinsics`. Lowered by the front end itself (to its address), so it
 /// needs no language pack.
@@ -7688,6 +7726,17 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
                 | _ ->
                     return failwithf "typed-lower: %s(%d): str_char_unchecked takes (string, int)"
                         e.Range.FileName e.Range.StartLine
+          | Some intrinsic when intrinsic.StartsWith(Win64IntrinsicPrefix, StringComparison.Ordinal) ->
+                if env.NativeCallbacks.IsNone then
+                    failwithf "typed-lower: %s(%d): intrinsic '%s' is available only in a shared library (rbtc --shared --target x86_64-windows)"
+                        e.Range.FileName e.Range.StartLine intrinsic
+                let bridge = HL.Intrinsic(SymbolAddress(win64CallSymbol mfv intrinsic), [])
+                let! values = args |> List.filter (isUnitExpr >> not) |> Lowering.mapList (valueOf env)
+                // The result is an integer, never a heap reference the collector could move.
+                let call =
+                    HL.RuntimeCall(bridge, values |> List.map (fun v -> coerceIntExpr W64 v.Expr v.Shape))
+                    |> statedAs ValueKind.Int
+                return if isUnitType e.Type then HL.Seq(call, unitLit) else call
           | Some builtin -> return! lowerIntrinsicCall env e builtin (Option.toList objOpt @ args)
           | None ->
             match tryUnicodeUcdBuiltin mfv with
@@ -11089,7 +11138,7 @@ let private interfaceDispatch (slot: InterfaceCall) =
         ||> List.foldBack (fun (key, invoke) next -> HL.IfRawBool(rawEq tag (intLit key), invoke, next))
     slot.Name, HL.Params.plain slot.Args, None, body
 
-let private buildEntryMainCore shared (persistentModule: bool) (entryName: string) (args: HL.Expr list) : HL.Expr =
+let private buildEntryMainCore shared stateless (persistentModule: bool) (entryName: string) (args: HL.Expr list) : HL.Expr =
     let results, adjacent = TypedFrontend.parseAndCheckWithApplications (getSourcePaths ())
     setSharedRecordTypes results
     // Entry-local shape metadata and generated functions are owned by buildEntryMain.
@@ -11391,6 +11440,26 @@ let private buildEntryMainCore shared (persistentModule: bool) (entryName: strin
             | Const(value, ty) -> not (isNull value) && isRawIntegerShape (shapeOfFSharpType ty)
             | _ -> false)
     let constantValues, liveValues = liveValues |> List.partition isLiteralConstant
+    // A library without a heap has no module record and never runs initialisers. Report every one with
+    // an effect, even in a file nothing triggers, instead of leaving it out.
+    if stateless then
+        let at (r: FSharp.Compiler.Text.range) = sprintf "%s:%d" (System.IO.Path.GetFileName r.FileName) r.StartLine
+        let stored = HashSet<TopKey>(liveValues |> Seq.map (fun (mfv, _, _) -> topKey mfv), HashIdentity.Structural)
+        let errors =
+            initOrder
+            |> Seq.choose (fun (_, item) ->
+                match item with
+                | InitDo e when initialiserIsPure e -> None
+                | InitDo e -> Some(sprintf "  module initialiser 'do' at %s" (at e.Range))
+                | InitValue mfv ->
+                    match valueByKey.TryGetValue(topKey mfv) with
+                    | true, (_, _, body) when stored.Contains(topKey mfv) || not (initialiserIsPure body) ->
+                        Some(sprintf "  module value '%s' at %s" mfv.DisplayName (at mfv.DeclarationLocation))
+                    | _ -> None)
+            |> List.ofSeq
+        if not errors.IsEmpty then
+            failwithf "typed-lower: --no-heap: module state and initialisers need a heap; use a function, or [<Literal>] for a constant:\n%s"
+                (String.concat "\n" errors)
     // The slot-to-body map is reset at the entry boundary, including after a failed lowering.
     constantValues
     |> List.iteri (fun i (mfv, _, body) ->
@@ -11907,7 +11976,7 @@ let private buildEntryMainCore shared (persistentModule: bool) (entryName: strin
 
 /// Generated functions, FCS type metadata, and custom-method dispatch are only
 /// needed while building the returned HL tree.
-let private buildEntry shared persistentModule entryName args =
+let private buildEntry shared stateless persistentModule entryName args =
     nativeSpecs.Clear()
     jsInteropUsed <- false
     nominalTypes.Clear()
@@ -11921,7 +11990,7 @@ let private buildEntry shared persistentModule entryName args =
     structural <- newStructuralState ()
     customEqualityCall <- equalityOutsideLowering
     customHashCall <- hashOutsideLowering
-    try withStructuralHooks (fun () -> buildEntryMainCore shared persistentModule entryName args)
+    try withStructuralHooks (fun () -> buildEntryMainCore shared stateless persistentModule entryName args)
     finally
         customEqualityCall <- equalityOutsideLowering
         customHashCall <- hashOutsideLowering
@@ -11932,13 +12001,16 @@ let private buildEntry shared persistentModule entryName args =
 
 // ---------------------------------------------------------------------------
 /// Entry point used by Program.fs `buildHighLangEntry`.
-let buildEntryMain entryName args = buildEntry false false entryName args
+let buildEntryMain entryName args = buildEntry false false false entryName args
 
 /// Keep the module's values in the world across calls when `persistentModule`.
-let buildEntryMainWith persistentModule entryName args = buildEntry false persistentModule entryName args
+let buildEntryMainWith persistentModule entryName args = buildEntry false false persistentModule entryName args
 
 /// Shared-library initializer plus independently callable ABI roots.
-let buildSharedEntryMain entryName args = buildEntry true false entryName args
+let buildSharedEntryMain entryName args = buildEntry true false false entryName args
+
+/// `buildSharedEntryMain` for a library without a heap: module state and initialisers are errors.
+let buildStatelessSharedEntryMain entryName args = buildEntry true true false entryName args
 
 // The whole-file harness (Program.fs WHOLE-FILE PATHS) needs two facts about the corpus besides
 // the entry's code: which entry a file has, and its display-list constants.

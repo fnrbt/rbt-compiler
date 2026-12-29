@@ -9,7 +9,18 @@ let private winArgs = [| "rcx"; "rdx"; "r8"; "r9" |]
 let private sysvSaved = [| "rbx"; "r12"; "r13"; "r14"; "r15" |]
 let private winSaved = Array.append sysvSaved [| "rsi"; "rdi" |]
 
-let emit (windows: bool) (defaultAbi: string) (specs: NativeExportSpec list) : string =
+/// What an entry sets up for the code it calls.
+[<RequireQualifiedAccess>]
+type EntrySetup =
+    /// Acquire and release the library's heap (SharedRuntime).
+    | Heap
+    /// The code uses no runtime context.
+    | Bare
+    /// The code reads a context but has no heap (SharedNoHeap): R14 selects a shared one that is all
+    /// zero and read-only, so a write would fault rather than race.
+    | ZeroContext
+
+let emit (windows: bool) (setup: EntrySetup) (defaultAbi: string) (specs: NativeExportSpec list) : string =
     let code = StringBuilder()
     let asm fmt = Printf.kprintf (fun s -> code.AppendLine(s) |> ignore) fmt
     // Narrow C arguments have unspecified high bits. RBT uses a full word per scalar.
@@ -23,6 +34,11 @@ let emit (windows: bool) (defaultAbi: string) (specs: NativeExportSpec list) : s
         | "i64" | "u64" -> ()
         | kind -> failwithf "Unsupported native integer kind '%s'" kind
 
+    if setup = EntrySetup.ZeroContext then
+        asm "%s" (if windows then ".section .rdata,\"dr\"" else ".section .rodata,\"a\",@progbits")
+        asm ".p2align 3"
+        asm ".Lrbt_zero_context:"
+        asm " .zero %d" Js.IR.JitConvention.Context.size
     asm ".text"
     for spec in specs do
         let name = if spec.Public then spec.ExportName else SharedObject.symbol spec.ExportName
@@ -94,12 +110,17 @@ let emit (windows: bool) (defaultAbi: string) (specs: NativeExportSpec list) : s
                 asm " movq %%rax, %d(%%rsp)" dst
             dst <- dst + 8
 
-        // All three calls use internal conventions, without Win64 shadow space.
-        asm " callq __rbt_enter"
+        // These calls use internal conventions, without Win64 shadow space.
+        match setup with
+        | EntrySetup.Heap -> asm " callq __rbt_enter"
+        | EntrySetup.Bare -> ()
+        // The heap base is the end of the context.
+        | EntrySetup.ZeroContext -> asm " leaq .Lrbt_zero_context+%d(%%rip), %%r14" Js.IR.JitConvention.Context.size
         asm " callq %s" (SharedObject.symbol spec.InternalLabel)
-        if spec.RetKind <> "unit" then asm " movq %%rax, (%%rsp)"
-        asm " callq __rbt_leave"
-        if spec.RetKind <> "unit" then asm " movq (%%rsp), %%rax"
+        if setup = EntrySetup.Heap then
+            if spec.RetKind <> "unit" then asm " movq %%rax, (%%rsp)"
+            asm " callq __rbt_leave"
+            if spec.RetKind <> "unit" then asm " movq (%%rsp), %%rax"
         match spec.RetKind with
         | "unit" -> ()
         | "f32" ->

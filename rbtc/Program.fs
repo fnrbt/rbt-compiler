@@ -3,11 +3,22 @@
 ///
 ///   rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--sources-from LIST] FILE...
 ///   rbtc --run [--buffer BYTES] [--dump WORDS] [--entry NAME] [--arg N]... [--define SYM]... FILE...
-///   rbtc --shared --target x86_64-linux|x86_64-windows [--abi sysv|win64] -o OUT.so|OUT.dll [--define SYM]... [--sources-from LIST] FILE...
+///   rbtc --shared [--no-heap] --target x86_64-linux|x86_64-windows [--abi sysv|win64] [--link-object FILE.obj|FILE.lib]... -o OUT.so|OUT.dll [--define SYM]... [--sources-from LIST] FILE...
+///   rbtc --shared [--no-heap] --target x86_64-windows --emit-obj [--abi sysv|win64] -o OUT.obj [--define SYM]... [--sources-from LIST] FILE...
 ///
 /// --shared links the program, its runtime and its [<NativeExport>] functions into a self-contained
 /// ELF or PE library. --abi is the calling convention of entries that do not state one (default: the
 /// target's own). There is no entry function, and the options of the other modes are rejected.
+///
+/// --no-heap (with --shared) leaves out the heap and its runtime, and the lock around them: entries may
+/// run concurrently and reenter each other. A program that allocates, uses the runtime or has module
+/// state or initialisers is an error.
+///
+/// --link-object FILE.obj|FILE.lib (repeatable, x86_64-windows only) links native code into the DLL. The
+/// program calls its Win64 functions through [<CompilerIntrinsic("win64:NAME")>] stubs.
+///
+/// --emit-obj writes the COFF object instead of linking a DLL. The native entries are global symbols
+/// without export directives and native imports stay undefined, for an external link with its own .def.
 ///
 /// --run executes the entry in this process with F# builtins but no kernel runtime
 /// and prints "result N". --buffer allocates BYTES of zeroed host
@@ -31,17 +42,18 @@ open Js.Native
 let private usage () =
     eprintfn "usage: rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--dynamic-rbo] [--export NAME]... [--sources-from LISTFILE] FILE..."
     eprintfn "       rbtc --run [--buffer BYTES] [--dump WORDS] [--entry NAME] [--arg N]... [--define SYM]... FILE..."
-    eprintfn "       rbtc --shared --target x86_64-linux|x86_64-windows [--abi sysv|win64] -o OUT.so|OUT.dll [--define SYM]... [--sources-from LISTFILE] FILE..."
+    eprintfn "       rbtc --shared [--no-heap] --target x86_64-linux|x86_64-windows [--abi sysv|win64] [--link-object FILE.obj|FILE.lib]... -o OUT.so|OUT.dll [--define SYM]... [--sources-from LISTFILE] FILE..."
+    eprintfn "       rbtc --shared [--no-heap] --target x86_64-windows --emit-obj [--abi sysv|win64] -o OUT.obj [--define SYM]... [--sources-from LISTFILE] FILE..."
     2
 
 /// Options of the other modes, which --shared rejects.
 let private nonSharedOptions =
     set [ "--entry"; "--arg"; "--kernel"; "--preempt-poll"; "--dynamic-rbo"; "--export"; "--run"; "--buffer"; "--dump" ]
 
-let private compileShared (opts: AotFrontDoor.Options) (windows: bool) (abi: string) (outPath: string) =
+let private compileShared (opts: AotFrontDoor.Options) (windows: bool) (noHeap: bool) (abi: string) (linkObjects: string list) (emitObj: bool) (outPath: string) =
     try
         let sw = Diagnostics.Stopwatch.StartNew()
-        let exports = SharedLibrary.compile opts windows abi outPath
+        let exports = SharedLibrary.compile opts windows noHeap abi linkObjects emitObj outPath
         printfn "rbtc: %s: exports=%s (%d ms)" outPath (String.concat "," exports) sw.ElapsedMilliseconds
         0
     with ex ->
@@ -64,8 +76,11 @@ let main argv =
     let mutable buffer = 0
     let mutable dump = 0
     let mutable shared = false
+    let mutable noHeap = false
     let mutable target = None
     let mutable abi = None
+    let linkObjects = ResizeArray<string>()
+    let mutable emitObj = false
     let mutable nonShared = false
     let mutable i = 0
     let next () =
@@ -87,6 +102,13 @@ let main argv =
         | "--export" -> extraExports.Add(next ())
         | "--run" -> run <- true
         | "--shared" -> shared <- true
+        | "--no-heap" -> noHeap <- true
+        | "--link-object" ->
+            let path = next ()
+            match Path.GetExtension(path).ToLowerInvariant() with
+            | ".obj" | ".lib" -> linkObjects.Add path
+            | _ -> bad <- true
+        | "--emit-obj" -> emitObj <- true
         | "--target" -> target <- Some (next ())
         | "--abi" -> abi <- Some (next ())
         | "--buffer" ->
@@ -107,6 +129,8 @@ let main argv =
         | f when f.StartsWith "-" -> bad <- true
         | f -> files.Add f
         i <- i + 1
+    // An unlinked object has no link step to add objects to.
+    if emitObj && Array.contains "--link-object" argv then bad <- true
     match out with
     | _ when bad || files.Count = 0 -> usage ()
     | _ when shared ->
@@ -116,11 +140,11 @@ let main argv =
             | Some "x86_64-windows" -> Some true
             | _ -> None
         match out, windows, abi with
-        | Some outPath, Some windows, (None | Some ("sysv" | "win64")) when outPath <> "" && not nonShared ->
+        | Some outPath, Some windows, (None | Some ("sysv" | "win64")) when outPath <> "" && not nonShared && (windows || not (emitObj || linkObjects.Count > 0)) ->
             let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) "" with Defines = List.ofSeq defines }
-            compileShared opts windows (defaultArg abi (if windows then "win64" else "sysv")) outPath
+            compileShared opts windows noHeap (defaultArg abi (if windows then "win64" else "sysv")) (List.ofSeq linkObjects) emitObj outPath
         | _ -> usage ()
-    | _ when target.IsSome || abi.IsSome -> usage ()
+    | _ when target.IsSome || abi.IsSome || noHeap || emitObj || linkObjects.Count > 0 -> usage ()
     | _ when run && (kernel || dump * 8 > buffer) -> usage ()
     | _ when run ->
         let mem = if buffer > 0 then Runtime.InteropServices.NativeMemory.AllocZeroed(unativeint buffer) else NativeInterop.NativePtr.nullPtr<byte> |> NativeInterop.NativePtr.toVoidPtr

@@ -1,6 +1,6 @@
 /// Sources -> one self-contained native shared library (ELF DSO or PE DLL): the program, the runtime
 /// it needs and an ABI adapter per native entry (TypedLower.NativeExportSpec). The first call into the
-/// library runs the module initialisers.
+/// library runs the module initialisers. Without a heap there are neither runtime nor initialisers.
 module Js.Native.SharedLibrary
 
 open System.IO
@@ -17,12 +17,12 @@ let private InitEntry = "__rbt_shared_init"
 
 /// A library has no user entry, so lower a synthetic one after the sources. It goes last because the
 /// front end takes its project options from the first file.
-let private lower (opts: AotFrontDoor.Options) : AotFrontDoor.Lowered =
+let private lower (opts: AotFrontDoor.Options) (noHeap: bool) : AotFrontDoor.Lowered =
     let dir = Directory.CreateTempSubdirectory "rbtc-shared-"
     try
         let init = Path.Combine(dir.FullName, "SharedInit.fs")
         File.WriteAllText(init, "module __RbtSharedInit\nlet " + InitEntry + " (x:int) = 0\n")
-        AotFrontDoor.lowerSourcesWith TL.buildSharedEntryMain
+        AotFrontDoor.lowerSourcesWith (if noHeap then TL.buildStatelessSharedEntryMain else TL.buildSharedEntryMain)
             { opts with Sources = opts.Sources @ [ init ]; Entry = InitEntry; EntryArgs = [ 0L ] }
     finally
         dir.Delete true
@@ -48,8 +48,8 @@ let private resolveExports (low: LowIR.Program) : TL.NativeExportSpec list =
 
 /// The program and the runtime it reaches. The modules must be emitted whole, not through
 /// `linkStatic`: branches to a module's own helpers are already patched and have no relocation, so its
-/// code cannot be reordered. Only the adapters of private callbacks may be left undefined: the program
-/// takes their addresses, never those of the public exports.
+/// code cannot be reordered. Only the adapters of private callbacks and the Win64 call bridges may be
+/// left undefined: the program takes their addresses, never those of the public exports.
 let private compileModules (opts: AotFrontDoor.Options) (lowered: AotFrontDoor.Lowered) (specs: TL.NativeExportSpec list) : AotModule list =
     let labels = specs |> List.map (fun spec -> spec.InternalLabel)
     let program = AotFrontDoor.compileLowered { opts with ExtraExports = labels } lowered
@@ -70,7 +70,7 @@ let private compileModules (opts: AotFrontDoor.Options) (lowered: AotFrontDoor.L
     let missing =
         modules
         |> List.collect AotFrontDoor.undefinedSymbols
-        |> List.filter (fun s -> not (exported.Contains s || callbacks.Contains s))
+        |> List.filter (fun s -> not (exported.Contains s || callbacks.Contains s || (TL.tryWin64Call s).IsSome))
         |> List.distinct
     if not missing.IsEmpty then
         failwithf "shared library has undefined symbols: %s" (String.concat ", " missing)
@@ -78,17 +78,35 @@ let private compileModules (opts: AotFrontDoor.Options) (lowered: AotFrontDoor.L
 
 /// Compile `opts.Sources` to the library `output`. `defaultAbi` ("sysv" or "win64") applies to entries
 /// that do not state one. Entry, EntryArgs and ExtraExports are ignored. Returns the exported names.
+/// `noHeap` leaves out the heap and its runtime; a program that needs them is an error (`SharedNoHeap`).
+/// `linkObjects` (Windows only) are linked in; they define the C functions of `win64:` intrinsics.
+/// `emitObj` (Windows only) writes the unlinked COFF object instead (`SharedObject.emitObject`).
 /// The library is always x86_64, whatever the compiler's own architecture or RBT_TARGET_ARCH.
-let compile (opts: AotFrontDoor.Options) (windows: bool) (defaultAbi: string) (output: string) : string list =
+let compile (opts: AotFrontDoor.Options) (windows: bool) (noHeap: bool) (defaultAbi: string) (linkObjects: string list) (emitObj: bool) (output: string) : string list =
     Js.Asm.Target.withTarget Js.Asm.Target.X64 (fun () ->
-        let lowered = lower opts
+        let lowered = lower opts noHeap
         let specs = resolveExports lowered.Program
-        let modules = compileModules opts lowered specs
+        let modules =
+            if noHeap then [ SharedNoHeap.compile opts lowered.Program specs ]
+            else compileModules opts lowered specs
+        let win64Calls =
+            modules
+            |> List.collect AotFrontDoor.undefinedSymbols
+            |> List.filter (fun s -> (TL.tryWin64Call s).IsSome)
+            |> List.distinct
+        if not windows && not win64Calls.IsEmpty then
+            failwith "win64: intrinsics need --target x86_64-windows"
+        let setup =
+            if not noHeap then SharedExports.EntrySetup.Heap
+            elif win64Calls.IsEmpty then SharedExports.EntrySetup.Bare
+            else SharedExports.EntrySetup.ZeroContext
         let assembly =
             [ SharedObject.emit windows modules
-              SharedRuntime.emit windows HeapBytesPerSemispace lowered.Literals.Length
-              SharedExports.emit windows defaultAbi specs ]
+              SharedObject.emitWin64Calls win64Calls
+              if not noHeap then SharedRuntime.emit windows HeapBytesPerSemispace lowered.Literals.Length
+              SharedExports.emit windows setup defaultAbi specs ]
             |> String.concat "\n"
         let exports = specs |> List.filter (fun spec -> spec.Public) |> List.map (fun spec -> spec.ExportName)
-        SharedObject.link windows output exports assembly
+        if emitObj then SharedObject.emitObject output exports assembly
+        else SharedObject.link windows linkObjects output exports assembly
         exports)
