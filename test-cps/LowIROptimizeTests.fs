@@ -3358,6 +3358,31 @@ let private testJsInvariantCounterLimit () =
                      jsMkSmi 3, Tag.Undefined, jsMkSmi 3]
              && run down [0L, jsMkSmi -3, jsMkSmi -3; 0L, Tag.False, jsMkSmi 0])
 
+        // [a; b; i] <- [b; i; i + 1]: a trails i by two iterations, so it
+        // returns the uncoerced start. The bound is limit + 1, which can be
+        // coerced, NaN, or a boxed number that i reaches by leaving Smi range.
+        let carries =
+            LetPrim(rv 8, LowJsOp JsAdd, [limit; smi 1],
+                MultiLabel [
+                    "entry", [], GotoArgs("loop", [Lit Tag.Null; Vreg (rv 0); Vreg (rv 0)])
+                    "loop", [rv 6; rv 7; rv 1],
+                        LetPrim(rv 2, LowJsOp JsGt, [Vreg (rv 8); Vreg (rv 1)],
+                            CaseTaggedBool(Vreg (rv 2),
+                                LetPrim(rv 3, LowJsOp JsAdd, [Vreg (rv 1); smi 1],
+                                    GotoArgs("loop", [Vreg (rv 7); Vreg (rv 1); Vreg (rv 3)])),
+                                Return(Vreg (rv 6))))
+                ])
+        let carryFailures =
+          expect "JS counter guards keep every carried value in both modes, for coerced, NaN and boxed inputs"
+            (run carries [jsMkSmi 0, jsMkSmi 2, jsMkSmi 1
+                          int64 (uint32 (jsMkSmi -2)), jsMkSmi 0, jsMkSmi -1
+                          Tag.True, jsMkSmi 2, Tag.True
+                          Tag.False, jsMkSmi 2, jsMkSmi 1
+                          jsMkSmi 0, Tag.True, jsMkSmi 0
+                          jsMkSmi 0, Tag.Undefined, Tag.Null
+                          Tag.Undefined, jsMkSmi 2, Tag.Null
+                          jsMkSmi 268435453, jsMkSmi 268435455, jsMkSmi 268435454])
+
         // Cross the Smi boundary partway through the loop. Replaying a
         // completed iteration or skipping the overflowing one changes the sum.
         let reduction =
@@ -3378,7 +3403,7 @@ let private testJsInvariantCounterLimit () =
         let sum bound =
             Marshal.WriteInt64(cell, bound)
             Js.Compile.Compile.runWithHeapNamed "js-iv-sum" code |> int32 |> Js.Value.Tagged.toNumber
-        counterFailures +
+        counterFailures + carryFailures +
           expect "JS runtime-bound reduction resumes at the overflowing iteration"
             (List.isEmpty (verifyKinds "js-iv-sum" [] lowered)
              && countPrim (LowOp(IAdd W32)) lowered >= 2
@@ -3424,6 +3449,109 @@ let private testJsCounterFallbacks () =
          && unchanged (loop (CaseTaggedBool(Vreg (rv 0), step, bypass)) exit)
          && unchanged (loop step (Return(Vreg (rv 2))))
          && unchanged (loop (LetAtom(rv 1, Vreg (rv 0), step)) exit))
+
+let private testJsIntegerPrefix () =
+    let smi n = Lit(jsMkSmi n)
+    let r n = Vreg (rv n)
+    let mul, add, sub, band = LowJsOp JsMul, LowJsOp JsAdd, LowJsOp JsSub, LowBuiltin "js_bitand"
+    let chain ops tail =
+        List.foldBack (fun (v, op, a, b) rest -> LetPrim(rv v, op, [a; b], rest)) ops tail
+    // [i; x; y; acc], starting from the unknown x = v20 and y = v21. JsMod is
+    // not a prefix operation, so it stands for an arbitrary shared tail.
+    let loop ops nextX nextY observed =
+        let tail =
+            chain [ 16, LowJsOp JsMod, observed, smi 1009
+                    17, add, r 4, r 16
+                    18, add, r 1, smi 1 ]
+                (GotoArgs("loop", [r 18; nextX; nextY; r 17]))
+        MultiLabel [
+            "entry", [], GotoArgs("loop", [smi 0; r 20; r 21; smi 0])
+            "loop", [rv 1; rv 2; rv 3; rv 4],
+                LetPrim(rv 5, LowJsOp JsLt, [r 1; smi 3],
+                    CaseTaggedBool(r 5, chain ops tail, Return(r 4)))
+        ]
+    let recurrence =
+        [ 6, mul, r 2, smi 109
+          7, add, r 6, smi 89
+          8, band, r 7, smi 8191
+          9, mul, r 3, smi 173
+          10, add, r 9, r 8
+          11, add, r 10, smi 37
+          12, band, smi 8191, r 11
+          13, mul, r 8, r 8
+          14, mul, r 12, r 12
+          15, add, r 13, r 14 ]
+    let compute = loop recurrence (r 8) (r 12) (r 15)
+    let expected x0 y0 =
+        let mask (n: float) = if System.Double.IsNaN n then 0. else float (int64 n &&& 8191L)
+        let mutable x, y, acc = x0, y0, 0
+        for _ in 1 .. 3 do
+            x <- mask (x * 109. + 89.)
+            y <- mask (y * 173. + x + 37.)
+            acc <- acc + int (x * x + y * y) % 1009
+        jsMkSmi acc
+    let rawMuls e = countPrim (LowOp(IMul W32)) (runJsIv e)
+
+    let cell = Marshal.AllocHGlobal(16)
+    try
+        let run divisor =
+            let load v offset body = LetLoad(rv v, W64, Lit(int64 cell + offset), body)
+            let input =
+                match divisor with
+                | Some n -> load 22 0L (LetPrim(rv 20, LowJsOp JsDiv, [r 22; smi n], load 21 8L compute))
+                | None -> load 20 0L (load 21 8L compute)
+            let lowered = runJsIv input
+            let code, _ =
+                Js.Compile.Compile.compileLowProgramForTesting (Js.Program.ensureJitInitialized())
+                    { Functions = []; Main = lowered }
+            let check (x: int64) (y: int64) x0 y0 =
+                Marshal.WriteInt64(cell, x)
+                Marshal.WriteInt64(cell, 8, y)
+                let actual = Js.Compile.Compile.runWithHeapNamed "js-integer-prefix" code
+                uint32 actual = uint32 (expected x0 y0)
+            List.isEmpty (verifyKinds "js-integer-prefix" [] lowered), lowered, check
+        let kindsOk, lowered, check = run None
+        let halfKindsOk, _, checkHalf = run (Some 2)
+        let results =
+            expect "JS integer prefixes agree with doubles for wrapping Smis and for every fallback input"
+                (kindsOk && halfKindsOk
+                 && check (jsMkSmi 1) (jsMkSmi 7) 1. 7.
+                 && check (jsMkSmi 268435455) (jsMkSmi -268435456) 268435455. -268435456.
+                 && check (int64 (uint32 (jsMkSmi -3))) (jsMkSmi 0) -3. 0.
+                 && check Tag.True (jsMkSmi 7) 1. 7.
+                 && check (jsMkSmi 5) Tag.Undefined 5. nan
+                 && check Tag.Null Tag.False 0. 0.
+                 && checkHalf (jsMkSmi 3) (jsMkSmi 7) 1.5 7.
+                 && checkHalf (jsMkSmi -5) (jsMkSmi -7) -2.5 -7.)
+        // Each input is tested once, and only the prefix has a second copy.
+        let shape =
+            expect "JS integer prefixes copy neither the tail nor the comparison"
+                (countPrim (LowOp(IMul W32)) lowered = 4
+                 && countPrim mul lowered = 4
+                 && countPrim band lowered = 2
+                 && countPrim (LowJsOp JsMod) lowered = 1
+                 && countPrim (LowOp(ICmp(W32, Lt))) lowered = 1
+                 && countPrim (LowOp(ICmpU(W64, Le))) lowered = 2)
+        let bounded = [ 6, band, r 2, smi 7; 7, band, r 3, smi 7 ]
+        // (x & 7) - (y & 7) can be negative while x & 7 is 0.
+        let negativeZero = bounded @ [ 8, sub, r 6, r 7; 9, mul, r 8, r 6; 10, mul, r 9, smi 3 ]
+        let outsideSmi =
+            [ 6, mul, r 2, smi 3; 7, band, r 6, smi 268435455; 8, band, r 3, smi 7
+              9, add, r 7, r 8; 10, mul, r 9, smi 5 ]
+        let inexact =
+            [ 6, mul, r 2, r 3; 7, band, r 6, smi 7; 8, band, r 3, smi 7
+              9, mul, r 7, r 8; 10, add, r 9, smi 1 ]
+        let oneMask =
+            [ 6, mul, r 2, smi 3; 7, band, r 6, smi 7; 8, mul, r 7, r 7
+              9, add, r 8, smi 1; 10, add, r 9, r 7 ]
+        let provenInputs = bounded @ [ 8, mul, r 6, r 7; 9, add, r 8, r 6; 10, add, r 9, r 7 ]
+        let declined ops = rawMuls (loop ops (r 7) (r 8) (r 10)) = 0
+        let declines =
+            expect "JS integer prefixes decline -0, large or inexact results and unprofitable chains"
+                (List.forall declined [negativeZero; outsideSmi; inexact; oneMask; provenInputs])
+        results + shape + declines
+    finally
+        Marshal.FreeHGlobal(cell)
 
 let private testJsPackLowIRPassesWired () =
     Js.Program.ensureJitInitialized () |> ignore
@@ -3555,5 +3683,6 @@ let runAll () =
       testJsInvariantCounterLimit
       testJsBackedgeCounter
       testJsCounterFallbacks
+      testJsIntegerPrefix
       testJsPackLowIRPassesWired ]
     |> List.sumBy (fun test -> test ())

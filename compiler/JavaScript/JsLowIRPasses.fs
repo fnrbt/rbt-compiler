@@ -1794,6 +1794,181 @@ let private tryUnboxReduction freshInt freshLike guardSmi (entry, header, (pars:
         | _ -> ValueNone
     | _ -> ValueNone
 
+/// What is known about an exact integer result of a speculated prefix.
+[<Struct>]
+type private PrefixFact =
+    { Magnitude: int64 // inclusive bound on the absolute value
+      NonNegative: bool
+      MayBeNegativeZero: bool }
+
+/// Run the arithmetic at the start of a taken arm on raw 32-bit registers when
+/// all its loop inputs are Smis. Otherwise run the original operations in
+/// order, on the original values. Both paths join at the *same* tail, whose
+/// live inputs keep their registers, so nothing after the prefix is copied.
+///
+/// Every speculated result is an integer of magnitude at most 2^53, thus an
+/// exact double. Raw operations may wrap: +, - and * agree modulo 2^32, which
+/// is all that a mask observes. A result can leave the prefix only if it
+/// is certainly a Smi and not -0; then its raw register did not wrap either.
+let private speculateIntegerPrefix freshInt freshLike freshLabel testSmi
+                                   (pars: VReg list) (counts: Dictionary<int, int>) arm =
+    let minOps, maxOps, maxCrossing = 5, 32, 4
+    let maxExact = 1L <<< 53
+    let facts = Dictionary<VReg, PrefixFact>()
+    let isInput (v: VReg) = v.Kind = ValueKind.Value && List.contains v pars
+    let operand = function
+        | Lit n ->
+            tryDecodeSmi n |> ValueOption.map (fun k ->
+                { Magnitude = abs k; NonNegative = k >= 0L; MayBeNegativeZero = false })
+        | Vreg v ->
+            match facts.TryGetValue v with
+            | true, f -> ValueSome f
+            | _ when isInput v ->
+                ValueSome { Magnitude = -smiMin; NonNegative = false; MayBeNegativeZero = false }
+            | _ -> ValueNone
+    let mask = function
+        | Lit n ->
+            match tryDecodeSmi n with
+            | ValueSome k when k >= 0L -> ValueSome k
+            | _ -> ValueNone
+        | Vreg _ -> ValueNone
+    let transfer prim a b =
+        match operand a, operand b with
+        | ValueSome x, ValueSome y ->
+            let result op magnitude nonNegative negativeZero =
+                if magnitude > maxExact then ValueNone
+                else
+                    ValueSome(struct (op, { Magnitude = magnitude
+                                            NonNegative = nonNegative
+                                            MayBeNegativeZero = negativeZero }))
+            match normalizeSemanticPrimop prim with
+            | LowJsOp JsAdd ->
+                // Only -0 + -0 is -0.
+                result (IAdd W32) (x.Magnitude + y.Magnitude) (x.NonNegative && y.NonNegative)
+                    (x.MayBeNegativeZero && y.MayBeNegativeZero)
+            | LowJsOp JsSub ->
+                // Only -0 - +0 is -0.
+                result (ISub W32) (x.Magnitude + y.Magnitude) false x.MayBeNegativeZero
+            | LowJsOp JsMul when y.Magnitude = 0L || x.Magnitude <= maxExact / y.Magnitude ->
+                let nonNegative = x.NonNegative && y.NonNegative
+                result (IMul W32) (x.Magnitude * y.Magnitude) nonNegative
+                    (not nonNegative || x.MayBeNegativeZero || y.MayBeNegativeZero)
+            | LowBuiltin "js_bitand" ->
+                match mask a, mask b with
+                | ValueSome m, _
+                | _, ValueSome m -> result (IAnd W32) m true false
+                | _ -> ValueNone
+            | _ -> ValueNone
+        | _ -> ValueNone
+
+    let ops = ResizeArray<struct (VReg * Primop * Atom * Atom * Op * Expr)>()
+    let rec scan node =
+        match node with
+        | LetPrim(v, prim, [a; b], rest) when ops.Count < maxOps && v.Kind = ValueKind.Value ->
+            match transfer prim a b with
+            | ValueSome(struct (op, fact)) ->
+                facts.[v] <- fact
+                ops.Add(struct (v, prim, a, b, op, rest))
+                scan rest
+            | ValueNone -> ()
+        | _ -> ()
+    scan arm
+
+    // The original occurrence counts cover the whole loop. Any occurrence
+    // besides the binding and the uses inside the prefix belongs to the tail.
+    let boundary length =
+        let uses = Dictionary<VReg, int>()
+        let useAtom = function
+            | Vreg v ->
+                match uses.TryGetValue v with
+                | true, n -> uses.[v] <- n + 1
+                | _ -> uses.[v] <- 1
+            | Lit _ -> ()
+        for i in 0 .. length - 1 do
+            let struct (_, _, a, b, _, _) = ops.[i]
+            useAtom a
+            useAtom b
+        let live =
+            [ for i in 0 .. length - 1 do
+                let struct (v, _, _, _, _, _) = ops.[i]
+                let inside = match uses.TryGetValue v with | true, n -> n | _ -> 0
+                if counts.[v.Id] > inside + 1 then v ]
+        let inputs = pars |> List.filter (fun p -> uses.ContainsKey p)
+        struct (inputs, live)
+    let leavesAsSmi v =
+        let fact = facts.[v]
+        fact.Magnitude <= smiMax && not fact.MayBeNegativeZero
+    // Drop trailing operations until all values crossing the join are safe.
+    let rec choose length =
+        if length < minOps then ValueNone
+        else
+            let struct (inputs, live) = boundary length
+            if not live.IsEmpty && live.Length <= maxCrossing && List.forall leavesAsSmi live then
+                ValueSome(struct (length, inputs, live))
+            else choose (length - 1)
+    // One mask, or arithmetic on already bounded values only, does not pay for
+    // a second path: the code generator can prove the latter by itself.
+    let worthwhile length (inputs: VReg list) =
+        let mutable masks = 0
+        let mutable onInput = false
+        for i in 0 .. length - 1 do
+            let struct (_, _, a, b, op, _) = ops.[i]
+            if op = IAnd W32 then masks <- masks + 1
+            else
+                let loopInput = function Vreg v -> isInput v | Lit _ -> false
+                if loopInput a || loopInput b then onInput <- true
+        masks >= 2 && onInput && inputs.Length <= maxCrossing
+
+    match choose ops.Count with
+    | ValueSome(struct (length, inputs, live)) when worthwhile length inputs ->
+        let raws = Dictionary<VReg, VReg>()
+        for v in inputs do raws.[v] <- freshInt()
+        for i in 0 .. length - 1 do
+            let struct (v, _, _, _, _, _) = ops.[i]
+            raws.[v] <- freshInt()
+        let raw = function
+            | Lit n -> Lit(int64 (int32 n >>> smiShift)) // checked by operand
+            | Vreg v -> Vreg raws.[v]
+        // The slow path cannot rebind the join's parameters.
+        let copies = Dictionary<VReg, VReg>()
+        for v in live do copies.[v] <- freshLike v
+        let copy v = match copies.TryGetValue v with | true, c -> c | _ -> v
+        let copyAtom = function Vreg v -> Vreg(copy v) | Lit _ as a -> a
+
+        let dispatch, join = freshLabel(), freshLabel()
+        let tagged = live |> List.map (fun v -> struct (v, freshInt(), freshLike v))
+        let mutable fast = GotoArgs(join, tagged |> List.map (fun (struct (_, _, t)) -> Vreg t))
+        for struct (v, shifted, t) in tagged do
+            fast <-
+                LetPrim(shifted, LowOp(IShl W32), [Vreg raws.[v]; Lit(int64 smiShift)],
+                    LetPrim(t, LowOp(IOr W32), [Vreg shifted; Lit Tag.Smi], fast))
+        let mutable slow = GotoArgs(join, live |> List.map (fun v -> Vreg copies.[v]))
+        for i in length - 1 .. -1 .. 0 do
+            let struct (v, prim, a, b, op, _) = ops.[i]
+            fast <- LetPrim(raws.[v], LowOp op, [raw a; raw b], fast)
+            slow <- LetPrim(copy v, prim, [copyAtom a; copyAtom b], slow)
+        for v in inputs do
+            fast <- LetPrim(raws.[v], LowOp(IShr W32), [Vreg v; Lit(int64 smiShift)], fast)
+
+        let struct (_, _, _, _, _, tail) = ops.[length - 1]
+        let fastPath, slowPath = fast, slow
+        let split ok =
+            MultiLabel [
+                dispatch, [], CaseRawBool(Vreg ok, fastPath, slowPath)
+                join, live, tail
+            ]
+        let rec guard ok rest =
+            match rest with
+            | [] -> split ok
+            | v :: others ->
+                testSmi (Vreg v) (fun next ->
+                    let both = freshInt()
+                    LetPrim(both, LowOp(IAnd W64), [Vreg ok; Vreg next], guard both others))
+        if traceEnabled() then
+            eprintfn "[js-iv] integer prefix ops=%d inputs=%d live=%d" length inputs.Length live.Length
+        testSmi (Vreg inputs.Head) (fun ok -> guard ok inputs.Tail)
+    | _ -> arm
+
 let private specializeJsCounters expr =
     let mutable nextId = -1
     let freshId () =
@@ -1823,7 +1998,7 @@ let private specializeJsCounters expr =
         label
     // Backedge entry receives ordinary JS values. Accept both signed and
     // zero-extended tagged words, just as tryDecodeSmi does.
-    let guardSmi value enter fallback =
+    let testSmi value body =
         let mask, tagOk, biased, fits, ok = freshInt(), freshInt(), freshInt(), freshInt(), freshInt()
         let lo = int64 System.Int32.MinValue
         let hi = int64 System.UInt32.MaxValue
@@ -1831,18 +2006,9 @@ let private specializeJsCounters expr =
             LetPrim(tagOk, LowOp(ICmp(W64, Eq)), [Vreg mask; Lit Tag.Smi],
                 LetPrim(biased, LowOp(ISub W64), [value; Lit lo],
                     LetPrim(fits, LowOp(ICmpU(W64, Le)), [Vreg biased; Lit(hi - lo)],
-                        LetPrim(ok, LowOp(IAnd W64), [Vreg tagOk; Vreg fits],
-                            CaseRawBool(Vreg ok, enter, fallback))))))
-    let guardInputs start bound initial fast slow =
-        let fallback = GotoArgs(slow, initial)
-        let enter = GotoArgs(fast, initial)
-        let checkStart =
-            match start with
-            | Lit _ -> enter
-            | Vreg _ -> guardSmi start enter fallback
-        match bound with
-        | Lit _ -> checkStart
-        | Vreg _ -> guardSmi bound checkStart fallback
+                        LetPrim(ok, LowOp(IAnd W64), [Vreg tagOk; Vreg fits], body ok)))))
+    let guardSmi value enter fallback =
+        testSmi value (fun ok -> CaseRawBool(Vreg ok, enter, fallback))
     let mutable removed = 0L
     let mutable branches = 0L
     let rec seed iv slot pars args =
@@ -1907,7 +2073,7 @@ let private specializeJsCounters expr =
                         let cond, step = freshInt(), freshLike iv
                         let fast = if needsGuard then freshLabel header else header
                         let passed = List.updateAt slot (Vreg step) edge
-                        let latch = LetPrim(step, LowOp(IAdd W32), [Vreg iv; Lit(delta <<< smiShift)], GotoArgs(fast, passed))
+                        let latch = LetPrim(step, LowOp(IAdd W32), [Vreg iv; Lit(delta <<< smiShift)], GotoArgs(header, passed))
                         let replaceLatch replacement =
                             if obj.ReferenceEquals(yes, target) then replacement
                             else
@@ -1915,6 +2081,9 @@ let private specializeJsCounters expr =
                                     if obj.ReferenceEquals(node, target) then replacement
                                     elif changed then mapChildren child node
                                     else node) yes
+                        let takenArm replacement =
+                            speculateIntegerPrefix freshInt freshLike (fun () -> freshLabel header) testSmi
+                                pars counts (replaceLatch replacement)
                         let rec reductionPrefix fallback rev node =
                             if obj.ReferenceEquals(node, target) then
                                 tryUnboxReduction freshInt freshLike guardSmi (entry, fast, pars, initial)
@@ -1937,35 +2106,43 @@ let private specializeJsCounters expr =
                             branches <- branches + folded
                             let branch =
                                 LetPrim(cond, LowOp(ICmp(W32, cmp)), [Vreg iv; taggedBound],
-                                    CaseRawBool(Vreg cond, replaceLatch latch, no))
+                                    CaseRawBool(Vreg cond, takenArm latch, no))
                             if traceEnabled() then eprintfn "[js-iv] tagged %A %A step=%d" cmp bound delta
                             MultiLabel [entry, [], GotoArgs(header, initial); header, pars, branch]
                         | ValueNone ->
                                 // Version only the test and update, not calls, ICs, throwing
-                                // branches or the exit. The common body sees the original
-                                // tagged parameters plus a mode bit. A generic update goes
-                                // back to the original JS test, even if its type changes.
-                                let shared = freshLabel header
-                                let fastPars = List.map freshLike pars
-                                let slowPars = List.map freshLike pars
-                                let fastIv, slowIv = fastPars.[slot], slowPars.[slot]
-                                let fastTest, slowTest, isFast = freshInt(), freshInt(), freshInt()
-                                let fastBody =
-                                    LetPrim(fastTest, LowOp(ICmp(W32, cmp)), [Vreg fastIv; taggedBound],
-                                        GotoArgs(shared, Lit 1L :: Vreg fastTest :: List.map Vreg fastPars))
-                                let slowBody =
-                                    let operands = args |> List.map (function Vreg v when v = iv -> Vreg slowIv | a -> a)
-                                    LetPrim(test, LowJsOp op, operands,
-                                        LetPrim(slowTest, LowOp(ICmp(W64, Eq)), [Vreg test; Lit Tag.True],
-                                            GotoArgs(shared, Lit 0L :: Vreg slowTest :: List.map Vreg slowPars)))
-                                let update = CaseRawBool(Vreg isFast, latch, target)
+                                // branches or the exit. The mode is fixed before the loop: a
+                                // Smi counter stays one, and a generic update goes back to the
+                                // original JS test, even if its type changes. Both modes keep
+                                // the original parameters, so no edge copies them twice.
+                                let dispatch, shared = freshLabel header, freshLabel header
+                                let fastTest, slowTest = freshInt(), freshInt()
+                                let loop isFast =
+                                    let fastBody =
+                                        LetPrim(fastTest, LowOp(ICmp(W32, cmp)), [Vreg iv; taggedBound],
+                                            GotoArgs(shared, [Vreg fastTest]))
+                                    let slowBody =
+                                        LetPrim(test, LowJsOp op, args,
+                                            LetPrim(slowTest, LowOp(ICmp(W64, Eq)), [Vreg test; Lit Tag.True],
+                                                GotoArgs(shared, [Vreg slowTest])))
+                                    let update = CaseRawBool(Vreg isFast, latch, target)
+                                    MultiLabel [
+                                        entry, [], GotoArgs(header, initial)
+                                        header, pars,
+                                            MultiLabel [
+                                                dispatch, [], CaseRawBool(Vreg isFast, fastBody, slowBody)
+                                                shared, [cond], CaseRawBool(Vreg cond, takenArm update, no)
+                                            ]
+                                    ]
                                 if traceEnabled() then eprintfn "[js-iv] guarded %A %A step=%d" cmp bound delta
-                                MultiLabel [
-                                    entry, [], guardInputs start bound initial fast header
-                                    fast, fastPars, fastBody
-                                    header, slowPars, slowBody
-                                    shared, isFast :: cond :: pars, CaseRawBool(Vreg cond, replaceLatch update, no)
-                                ]
+                                match start, bound with
+                                | Vreg _, Vreg _ ->
+                                    testSmi bound (fun boundOk ->
+                                        testSmi start (fun startOk ->
+                                            let isFast = freshInt()
+                                            LetPrim(isFast, LowOp(IAnd W64), [Vreg boundOk; Vreg startOk], loop isFast)))
+                                | Vreg _, _ -> testSmi start loop
+                                | _ -> testSmi bound loop
                     | _ -> e
             | _ -> e
         | _ -> e
