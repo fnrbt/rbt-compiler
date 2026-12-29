@@ -4294,6 +4294,41 @@ let private parameterTypeNames (mfv: FSharpMemberOrFunctionOrValue) : string lis
 let private isNumberStylesExpr (e: FSharpExpr) =
     typeDefinitionName e.Type = "System.Globalization.NumberStyles"
 
+let private integerParseRadix (styles: LoweredExpr list) =
+    let hex = int64 System.Globalization.NumberStyles.AllowHexSpecifier
+    match styles with
+    | [] -> None
+    | [{ Expr = HL.Lit(HL.LInt n) }] ->
+        if n &&& hex = 0L then None else Some(intLit 16L)
+    | style :: _ ->
+        let bits = HL.Op(IAnd W64, [style.Expr; intLit hex])
+        Some(HL.IfRawBool(HL.Op(ICmp(W64, Ne), [bits; intLit 0L]), intLit 16L, intLit 10L))
+
+// Both tuple and byref TryParse consume the same input and style once, in order.
+let private lowerNumericTryParse text styles shape finish =
+    match shape with
+    | FloatValue | RawFloat64Value ->
+        lowerFloatTryParseValue text (floatParseStylesOf styles) shape finish
+    | _ ->
+        let sourceId = freshIdent "try_parse_source"
+        let source = HL.Var sourceId
+        let parse radix =
+            let parsedId, okId = freshIdent "try_parse_value", freshIdent "try_parse_ok"
+            let parsed, ok = HL.Var parsedId, HL.Var okId
+            let valid = fsharpIntegerParseOkRawExpr shape source radix
+            let success, failure = tryParsePayloadExprs false shape parsed
+            HL.Let([parsedId], fsharpIntegerParseRawExpr source radix,
+                HL.Let([okId], tryParseOkRawExpr (Some valid) false shape parsed,
+                    finish ok (HL.IfRawBool(ok, success, failure))))
+        let body =
+            match integerParseRadix styles with
+            | Some (HL.Lit _) as radix -> parse radix
+            | Some expr ->
+                let id = freshIdent "try_parse_radix"
+                HL.Let([id], expr, parse (Some(HL.Var id)))
+            | None -> parse None
+        HL.Let([sourceId], text, body)
+
 let private isUnitType (ty: FSharpType) =
     let ty = ty.StripAbbreviations()
     (not ty.IsGenericParameter)
@@ -9842,42 +9877,12 @@ and private tryLowerByrefOutParamCall env (objOpt: FSharpExpr option) (name: str
                                     HL.Seq(HL.Set(outId, zeroValueForShape valueShape), intLit 0L)))
                           Shape = int32Shape }
                 | _ -> return None
-            | "TryParse", None, (strExpr :: rest) when outShape = FloatValue || outShape = RawFloat64Value ->
+            | "TryParse", None, (strExpr :: rest) ->
                 let! strArg = valueOf env strExpr
-                let! styleArgs = Lowering.mapList (valueOf env) (rest |> List.filter isNumberStylesExpr)
-                let styles = floatParseStylesOf styleArgs
+                let! styles = Lowering.mapList (valueOf env) (rest |> List.filter isNumberStylesExpr)
                 return Some
-                    { Expr =
-                        lowerFloatTryParseValue strArg.Expr styles outShape (fun ok value ->
-                            HL.Seq(HL.Set(outId, value), ok))
-                      Shape = int32Shape }
-            | "TryParse", None, (strExpr :: _) ->
-                let! strArg = valueOf env strExpr
-                let isFloat = (outShape = FloatValue || outShape = RawFloat64Value)
-                let radix = if (not isFloat) && plainArgs.Length >= 3 then Some(intLit 16L) else None
-                let parsedValue =
-                    if isFloat then
-                        let raw = fsharpValueToRawFloat64BitsExpr strArg.Expr
-                        if outShape = RawFloat64Value then raw else boxRawFloat64Bits raw
-                    else fsharpIntegerParseRawExpr strArg.Expr radix
-                let explicitOk =
-                    if isFloat then Some(fsharpFloatParseOkRawExpr strArg.Expr)
-                    else Some(fsharpIntegerParseOkRawExpr outShape strArg.Expr radix)
-                let parsedId = freshIdent "try_parse_value"
-                let okId = freshIdent "try_parse_ok"
-                let parsed = HL.Var parsedId
-                let ok = HL.Var okId
-                let okExpr = tryParseOkRawExpr explicitOk isFloat outShape parsed
-                let valueOnSuccess, valueOnFailure = tryParsePayloadExprs isFloat outShape parsed
-                return Some
-                    { Expr =
-                        HL.Let(
-                            [ parsedId ], parsedValue,
-                            HL.Let(
-                                [ okId ], okExpr,
-                                HL.Seq(
-                                    HL.Set(outId, HL.IfRawBool(ok, valueOnSuccess, valueOnFailure)),
-                                    ok)))
+                    { Expr = lowerNumericTryParse strArg.Expr styles outShape (fun ok value ->
+                          HL.Seq(HL.Set(outId, value), ok))
                       Shape = int32Shape }
             | _ -> return None
     }
@@ -10005,10 +10010,6 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (resul
                      | [] -> true
                      | [ { Expr = HL.Lit(HL.LInt _); Shape = EnumValue "System.Globalization.NumberStyles" } ] -> true
                      | _ -> false) ->
-            let styles =
-                match styleArgs with
-                | [ { Expr = HL.Lit(HL.LInt n) } ] -> n
-                | _ -> 0L
             let target =
                 match entity with
                 | "System.Byte" -> IntValue(W8, Unsigned)
@@ -10019,7 +10020,7 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (resul
                 | "System.Int64" -> IntValue(W64, Signed)
                 | "System.UInt64" -> IntValue(W64, Unsigned)
                 | _ -> int32Shape
-            let radix = if styles &&& 512L <> 0L then Some(intLit 16L) else None
+            let radix = integerParseRadix styleArgs
             Some { Expr = lowerIntegerParseValue target text.Expr radix; Shape = target }
         | "System.Int32", "Parse", [ text ] when text.Shape = StringValue ->
             Some { Expr = lowerIntegerParseValue int32Shape text.Expr None; Shape = int32Shape }
@@ -10766,43 +10767,12 @@ and private tryLowerTypedNumericTryParse env (e: FSharpExpr) (name: string) (arg
             match shapeOf env e with
             | TupleValue [ okShape; valueShape ] when okShape = int32Shape ->
                 match args |> List.filter (isUnitExpr >> not) with
-                | strExpr :: rest when valueShape = FloatValue || valueShape = RawFloat64Value ->
+                | strExpr :: rest ->
                     let! strArg = valueOf env strExpr
-                    let! styleArgs = Lowering.mapList (valueOf env) (rest |> List.filter isNumberStylesExpr)
-                    let styles = floatParseStylesOf styleArgs
+                    let! styles = Lowering.mapList (valueOf env) (rest |> List.filter isNumberStylesExpr)
                     return Some
-                        { Expr =
-                            lowerFloatTryParseValue strArg.Expr styles valueShape (fun ok value ->
-                                slottedTupleNew [ int32Shape; valueShape ] [ ok; value ])
-                          Shape = TupleValue [ int32Shape; valueShape ] }
-                | (strExpr :: _) as realArgs ->
-                    let! strArg = valueOf env strExpr
-                    let isFloat = (valueShape = FloatValue || valueShape = RawFloat64Value)
-                    // A 3-argument integer TryParse (value, NumberStyles, culture) is base 16.
-                    let radix = if (not isFloat) && realArgs.Length >= 3 then Some(intLit 16L) else None
-                    let parsedValue =
-                        if isFloat then
-                            let raw = fsharpValueToRawFloat64BitsExpr strArg.Expr
-                            if valueShape = RawFloat64Value then raw else boxRawFloat64Bits raw
-                        else fsharpIntegerParseRawExpr strArg.Expr radix
-                    let explicitOk =
-                        if isFloat then Some(fsharpFloatParseOkRawExpr strArg.Expr)
-                        else Some(fsharpIntegerParseOkRawExpr valueShape strArg.Expr radix)
-                    let parsedId = freshIdent "try_parse_value"
-                    let okId = freshIdent "try_parse_ok"
-                    let parsed = HL.Var parsedId
-                    let ok = HL.Var okId
-                    let okExpr = tryParseOkRawExpr explicitOk isFloat valueShape parsed
-                    let valueOnSuccess, valueOnFailure = tryParsePayloadExprs isFloat valueShape parsed
-                    return Some
-                        { Expr =
-                            HL.Let(
-                                [ parsedId ], parsedValue,
-                                HL.Let(
-                                    [ okId ], okExpr,
-                                    slottedTupleNew
-                                        [ int32Shape; valueShape ]
-                                        [ ok; HL.IfRawBool(ok, valueOnSuccess, valueOnFailure) ]))
+                        { Expr = lowerNumericTryParse strArg.Expr styles valueShape (fun ok value ->
+                              slottedTupleNew [ int32Shape; valueShape ] [ ok; value ])
                           Shape = TupleValue [ int32Shape; valueShape ] }
                 | [] -> return None
             | _ -> return None
