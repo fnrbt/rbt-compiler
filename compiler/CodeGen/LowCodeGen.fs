@@ -3452,14 +3452,14 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
         for KeyValue(node, live) in ctx.FreeVRegsCache do
             peak <- max peak (LiveBits.count live)
             match node with
+            | LetICGet(v, _, _, _, body)
             | LetICSet(v, _, _, _, _, _, _, body)
             | LetPrim(v, LowJsOp _, _, body) when globalHomes ->
                 // These miss paths publish only live-through values in the
                 // caller's bitmap. Don't force dying inputs into stack homes.
                 let except = ctx.LiveRegisters.Dense v.Id
                 LiveBits.iter (fun d -> if d <> except then markPublished d) (freeVRegsCached ctx body)
-            | Call _ | CallDirect _ | CallIndirect _ | JsCall _ | JsCallIndirect _
-            | LetICGet _ when globalHomes ->
+            | Call _ | CallDirect _ | CallIndirect _ | JsCall _ | JsCallIndirect _ when globalHomes ->
                 LiveBits.iter markPublished live
             | PushCatch(handler, _) ->
                 // The handler can run from a call in a different block. Keep
@@ -3861,8 +3861,10 @@ let private callRootFrameBytes (mapOpt: GcStackMap option) =
 // ---------------------------------------------------------------------------
 type private JsSlowFrame = { Roots: GcStackMap option; Saves: Reg list }
 
-let private jsSlowFrame ctx bound body kind extra =
-    let roots = tryBuildCallRootFrame ctx true kind bound body extra
+/// Publishes only what is live after the operation. The miss path reads its
+/// operands before it can collect; the callee or a counted frame roots them.
+let private jsSlowFrame ctx bound body kind =
+    let roots = tryBuildCallRootFrame ctx true kind bound body []
     // The bitmap already restores relocated references. Only other live
     // caller saves need pushes; R2 is scratch padding for odd-sized lists.
     let saves = callerSavedRegsForCallWithRootFrame ctx roots.IsSome bound body
@@ -3924,7 +3926,7 @@ let private withJsOpSlowPathRootFrame (ctx: AllocCtx) (bound: VReg) (primop: Pri
         let saved = JsOpSlowPathThread.Frame
         // Slow calls already publish the operands in a counted frame.
         // Only values live after the operator need a second, reloadable home.
-        JsOpSlowPathThread.Frame <- Some (jsSlowFrame ctx bound body "jsop" [])
+        JsOpSlowPathThread.Frame <- Some (jsSlowFrame ctx bound body "jsop")
         try emit ()
         finally JsOpSlowPathThread.Frame <- saved
     | _ -> emit ()
@@ -10546,14 +10548,14 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
             // A property value is a JS value. (Every other node sets its result's kind
             // here; this one did not, so the result of a property read was in no stack
             // map at any later safepoint.)
-            let icRootFrame = jsSlowFrame ctx vr body "ic-get" [obj]
+            let icRootFrame = jsSlowFrame ctx vr body "ic-get"
             let il = freshGuardLabel "ic_get"
             push body (fun code ->
                 acc.Add(icGetViaSlowPathS ctx builtins icRootFrame loc obj propHash icDataAddr (fun name -> il + "_" + name) code))
 
         | LetICSet(vr, obj, keyStr, value, propHash, icDataAddr, isStrict, body) ->
             let loc = allocate ctx vr
-            let icRootFrame = jsSlowFrame ctx vr body "ic-set" []
+            let icRootFrame = jsSlowFrame ctx vr body "ic-set"
             let il = freshGuardLabel "ic_set"
             push body (fun code ->
                 acc.Add(icSetViaSlowPathS ctx builtins icRootFrame loc obj keyStr value propHash icDataAddr isStrict (fun name -> il + "_" + name) code))
@@ -12897,14 +12899,14 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     CodegenThread.IcGetCounter <- CodegenThread.IcGetCounter + 1
                     lock icPropHashes (fun () -> icPropHashes.[icDataAddr] <- propHash)
                     let loc = allocate ctx vr
-                    let icRootFrame = jsSlowFrame ctx vr body "ic-get" [obj]
+                    let icRootFrame = jsSlowFrame ctx vr body "ic-get"
                     let icDoneBlock = jitCompileICGet ctx builtins cfg curBlock icRootFrame loc obj propHash icDataAddr
                     iterBlock <- icDoneBlock
                     iterExpr <- body
 
                 | TerminalExpr(LetICSet(vr, obj, keyStr, value, propHash, icDataAddr, isStrict, body)) ->
                     let loc = allocate ctx vr
-                    let icRootFrame = jsSlowFrame ctx vr body "ic-set" []
+                    let icRootFrame = jsSlowFrame ctx vr body "ic-set"
                     let icDoneBlock = jitCompileICSet ctx builtins cfg curBlock icRootFrame loc obj keyStr value propHash icDataAddr isStrict
                     iterBlock <- icDoneBlock
                     iterExpr <- body
@@ -12926,6 +12928,93 @@ let private reportSpillColors enabled name (ctx: AllocCtx) frameSize =
             $"[jit-frame-slots] '{name}' peak-live={plan.PeakLive} colored-vregs={plan.Colors.Count} used-colors={usedColors} "
             + $"reserved-slots={reserved} gc-homes={ctx.GcHomes.Count} aligned-frame={frameSize}")
     | _ -> ()
+
+/// Trace-only attribution of one function, read back from its finished blocks.
+/// Call before the blocks are compacted, which merges the raw instructions.
+/// All counts are static sites, cold paths included, in blocks reachable from
+/// `entry` without entering another root (function or per-program helper):
+///   branches      two-way block ends, before branch folding
+///   heap_accesses heap load/store nodes; most hold an inline tag guard, which
+///                 is raw code and so not in `branches`
+///   direct, indirect, shared, leaf, runtime
+///                 calls to: program functions, checked computed targets,
+///                 routines shared across units, leaves of this unit, and
+///                 absolute or external addresses
+///   allocs        inline allocation checks (calls to the collector); a
+///                 coalesced group is one, allocation inside a callee is none
+///   spill_loads, spill_stores
+///                 whole instructions moving a register from/to a frame slot,
+///                 so root homes and callee saves count, elided accesses do not
+///   root_maps, root_slots
+///                 nonempty root maps built and the slots they name. A map is
+///                 built per safepoint, even if its slow path is not emitted
+///   raw_bytes     encoded bytes except calls, address slots and block ends
+/// Calls and branches encoded inside raw instructions are not visible here.
+let private reportCodeCounts (cfg: JitCfg) (roots: System.Collections.Generic.HashSet<int>) (name: string) (ctx: AllocCtx) (entry: int) (heapAccesses: int) =
+    // Helpers are created on demand, so later functions may add more.
+    for helper in [ cfg.GcTrampolineHelper; cfg.IndirectCallHelper; cfg.HeapExhaustedHelper
+                    cfg.ThrowWithUnwindHelper; cfg.ThrowWithUnwindRestoreHelper ] do
+        match helper with
+        | Some block -> roots.Add block |> ignore
+        | None -> ()
+    // Every encoding of a frame-slot access this function could emit; true is a load.
+    let spills = System.Collections.Generic.Dictionary<byte[], bool>(HashIdentity.Structural)
+    let mutable offset = ctx.InitialStackOffset
+    while offset > ctx.StackOffset do
+        for reg in Reg.R0 :: Reg.R1 :: Reg.R2 :: allocatableRegs do
+            spills.[spillLoadBytes reg offset] <- true
+            spills.[spillStoreBytes offset reg] <- false
+        offset <- offset - 8
+    let gcSymbol = CodegenThread.AotState |> Option.bind (fun a -> a.Options.GcTrampolineSymbol)
+    let mutable branches = 0
+    let mutable direct = 0
+    let mutable indirect = 0
+    let mutable shared = 0
+    let mutable leaf = 0
+    let mutable runtime = 0
+    let mutable allocs = 0
+    let mutable spillLoads = 0
+    let mutable spillStores = 0
+    let mutable rawBytes = 0
+    let seen = System.Collections.Generic.HashSet<int>()
+    let work = System.Collections.Generic.Stack<int>()
+    let visit block =
+        if (block = entry || not (roots.Contains block)) && seen.Add block then work.Push block
+    visit entry
+    while work.Count > 0 do
+        let block = cfg.Blocks.[work.Pop()]
+        for instr in block.Insns do
+            match instr with
+            | CRaw bytes ->
+                rawBytes <- rawBytes + bytes.Length
+                match spills.TryGetValue bytes with
+                | true, true -> spillLoads <- spillLoads + 1
+                | true, false -> spillStores <- spillStores + 1
+                | false, _ -> ()
+            | CCallLabel target when Some target = cfg.GcTrampolineHelper -> allocs <- allocs + 1
+            | CCallLabel target when Some target = cfg.IndirectCallHelper -> indirect <- indirect + 1
+            | CCallLabel target when Some target = cfg.HeapExhaustedHelper -> runtime <- runtime + 1
+            | CCallLabel target when roots.Contains target -> direct <- direct + 1
+            | CCallLabel _ -> leaf <- leaf + 1
+            | CCallAddr addr when addr = gcTrampolineAddr -> allocs <- allocs + 1
+            | CCallExternalSym sym when Some sym = gcSymbol -> allocs <- allocs + 1
+            | CCallAddr _ | CCallExternalSym _ | CCallSym _ -> runtime <- runtime + 1
+            | CCallRelative _ -> shared <- shared + 1
+            // An exception handler is reached only through its address.
+            | CLeaLabel(_, target) -> visit target
+            | CMovAddrSlot _ | CLeaExternalSym _ | CMovSymAddr _ | CSafepointMark _ -> ()
+        match block.Term with
+        | Some(CJmp target) -> visit target
+        | Some(CJcc(_, t, f)) ->
+            branches <- branches + 1
+            visit t
+            visit f
+        | Some CRet | None -> ()
+    // The name comes last: it may contain anything.
+    System.Console.Error.WriteLine(
+        $"[jit-codegen-counts] branches={branches} heap_accesses={heapAccesses} direct={direct} indirect={indirect} "
+        + $"shared={shared} leaf={leaf} runtime={runtime} allocs={allocs} spill_loads={spillLoads} spill_stores={spillStores} "
+        + $"root_maps={ctx.GcStackMapCount} root_slots={ctx.GcStackMapRootSlots} raw_bytes={rawBytes} func={name}")
 
 // Count the return address, saved frame pointer and (at the managed entry)
 // the registers pushed by the prologue. Outgoing call areas are separate.
@@ -13065,6 +13154,12 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
 
     for struct (func, _) in dedupedFuncs do
         jitRootLabel cfg func.Name |> ignore
+
+    // Entry blocks for reportCodeCounts.
+    let traceRoots: System.Collections.Generic.HashSet<int> =
+        if codegenPhaseTrace then
+            System.Collections.Generic.HashSet<int>(cfg.RootLabels |> Seq.map (fun name -> cfg.Labels.[name]))
+        else null
 
     // Compile each function
     let swFuncs = System.Diagnostics.Stopwatch.StartNew()
@@ -13264,6 +13359,12 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         let afterParams = jitLowerS cfg afterPrologue loadParams
         if cfg.Blocks.[afterParams].Term.IsNone then
             jitTerm cfg afterParams (CJmp bodyStartBlock)
+        if codegenPhaseTrace && markFunc () >= codegenPhaseTraceThresholdMs then
+            // Keep the attribution itself out of the phase times below.
+            swFuncTotal.Stop()
+            reportCodeCounts cfg traceRoots func.Name ctx funcEntryBlock
+                (CodegenThread.DiagLetHeapLoad - hlBefore + CodegenThread.DiagHeapStore - hsBefore)
+            swFuncTotal.Start()
         // Discard the per-instruction byte arrays as each function finishes,
         // rather than retaining them for the entire program until emission.
         // Entry blocks were preallocated; the other blocks belong to this
@@ -13359,6 +13460,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     let argReg = entryContextReg
     let mainBodyStartBlock = jitNewBlock cfg
     let swMain = System.Diagnostics.Stopwatch.StartNew()
+    let mainHeapBefore = CodegenThread.DiagLetHeapLoad + CodegenThread.DiagHeapStore
     CodegenThread.CurrentRootTraceFilter <- rootTraceFuncSetting () |> Option.ofObj
     CodegenThread.CurrentCompileFuncName <- "<main>"
     jitCompile mainCtx builtins cfg mainBodyStartBlock prog.Main |> ignore
@@ -13399,6 +13501,9 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     let afterMainPrologue = jitFlattenS cfg mainEntryBlock mainPrologue
     if cfg.Blocks.[afterMainPrologue].Term.IsNone then
         jitTerm cfg afterMainPrologue (CJmp mainBodyStartBlock)
+    if codegenPhaseTrace && tMainCompile >= codegenPhaseTraceThresholdMs then
+        reportCodeCounts cfg traceRoots "<main>" mainCtx mainEntryBlock
+            (CodegenThread.DiagLetHeapLoad + CodegenThread.DiagHeapStore - mainHeapBefore)
     if cfg.Blocks.[mainEntryBlock].Insns.Count > 1 then
         compactBlockInstructions cfg.Blocks.[mainEntryBlock]
     for blockIdx = mainBodyStartBlock to cfg.Blocks.Count - 1 do
