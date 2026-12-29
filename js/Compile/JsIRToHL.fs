@@ -623,6 +623,10 @@ let private emitCallWithArgs ctx calleeId thisId argExprs =
 
 module T = Js.IR.Types
 
+/// Only unconditional own-data reads may extend the guard. Conditional
+/// paths can reuse its bindings until an operation might run user code.
+type private FieldScope = Extend | Reuse | Killed
+
 /// Inline a bounded, closed JsIR region. Parameters and initialized locals
 /// reference caller operands or fresh lets, never the caller's lexical scope.
 /// A failed speculation calls the saved target with the saved operands.
@@ -641,8 +645,27 @@ let private trialMethod binary ctx target calleeId thisId args =
             let savedCost = remaining
             charge 240
             let mutable calls = 0
-            let mutable prefix = Feedback.shareFields
+            let mutable scope = if Feedback.shareFields then Extend else Killed
             let mutable fields = []
+            let restrict () =
+                if scope = Extend then scope <- Reuse
+            let (|GuardedField|_|) node =
+                match node with
+                | ERead(EThis,Named key,false) when scope <> Killed ->
+                    match fields |> List.tryFind (fun (name,_,_) -> name = key) with
+                    | Some(_,value,_) -> Some value
+                    | None when scope = Extend ->
+                        match Feedback.fields.TryGetValue node with
+                        | true,slot ->
+                            // Cap the guard at two probes, not two uses.
+                            if not fields.IsEmpty then restrict ()
+                            charge (if fields.IsEmpty then 48 else 100)
+                            let value = fresh "inlineField"
+                            fields <- (key,value,slot) :: fields
+                            Some value
+                        | _ -> None
+                    | None -> None
+                | _ -> None
             let rec expr env node =
                 if remaining < 0 then None else
                 match node with
@@ -650,21 +673,11 @@ let private trialMethod binary ctx target calleeId thisId args =
                 | EVar name -> Map.tryFind name env
                 | ELiteral LHole -> None
                 | ELiteral lit -> Some(lowerLiteral lit)
-                | ERead(EThis,Named key,false) when prefix && Feedback.fields.ContainsKey node ->
-                    // Only an unconditional prefix of own-data hits can be
-                    // replayed by a single fallback. Stop at the first effect.
-                    match fields |> List.tryFind (fun (name,_,_) -> name = key) with
-                    | Some(_,value,_) -> Some(HL.Var value)
-                    | None ->
-                        prefix <- fields.IsEmpty
-                        charge (if fields.IsEmpty then 48 else 100)
-                        let value = fresh "inlineField"
-                        fields <- (key,value,Feedback.fields.[node]) :: fields
-                        Some(HL.Var value)
+                | GuardedField value -> Some(HL.Var value)
                 | ERead(baseObj,key,false) ->
                     charge (match key with Computed _ -> 220 | _ -> 144)
                     expr env baseObj |> Option.bind (fun obj ->
-                        prefix <- false
+                        scope <- Killed
                         match key with
                         | Named name -> Some(HL.JsPropGet(obj,name))
                         | Computed k -> expr env k |> Option.map (fun key -> withOperand ctx obj (fun v -> HL.JsPropGetDyn(v,key)))
@@ -673,10 +686,14 @@ let private trialMethod binary ctx target calleeId thisId args =
                     charge 180
                     expr env a |> Option.bind (fun l ->
                         match op with
-                        | Js.Lang.Ast.And | Js.Lang.Ast.Or | Js.Lang.Ast.NullCoalesce -> prefix <- false
+                        | Js.Lang.Ast.And | Js.Lang.Ast.Or | Js.Lang.Ast.NullCoalesce -> restrict ()
                         | _ -> ()
                         expr env b |> Option.map (fun r ->
-                            prefix <- false
+                            // Truthiness and strict comparisons never coerce objects.
+                            match op with
+                            | Js.Lang.Ast.And | Js.Lang.Ast.Or | Js.Lang.Ast.NullCoalesce
+                            | Js.Lang.Ast.StrictEq | Js.Lang.Ast.StrictNe -> ()
+                            | _ -> scope <- Killed
                             withOperand ctx l (fun v -> binary op v r)))
                 | EConditional(test,t,f) -> branch env test (fun () -> expr env t) (fun () -> expr env f)
                 | ECall((ERead(obj,Named name,false) as nested),Some r,operands,Method,false)
@@ -684,7 +701,7 @@ let private trialMethod binary ctx target calleeId thisId args =
                     calls <- calls + 1
                     charge 144
                     expr env obj |> Option.bind (fun value ->
-                        prefix <- false
+                        scope <- Killed
                         let arguments =
                             match operands with
                             | [] -> Some []
@@ -698,8 +715,16 @@ let private trialMethod binary ctx target calleeId thisId args =
             and branch env test thn els =
                 charge 100
                 expr env test |> Option.bind (fun cond ->
-                    prefix <- false
-                    thn () |> Option.bind (fun t -> els () |> Option.map (fun f -> truthyIf(cond,t,f))))
+                    // Both arms inherit the test's facts. A fact survives
+                    // the join only when neither path invalidated it.
+                    restrict ()
+                    let inherited = scope
+                    thn () |> Option.bind (fun t ->
+                        let afterTrue = scope
+                        scope <- inherited
+                        els () |> Option.map (fun f ->
+                            if afterTrue = Killed then scope <- Killed
+                            truthyIf(cond,t,f))))
             let rec body env statements =
                 match statements with
                 | [SReturn(Some value)] -> expr env value
