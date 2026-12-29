@@ -3029,6 +3029,46 @@ let private hotCallPromotionBody () =
     assertEqual "zero threshold disables" "off" disabled.TierUpMode
     printfn "PASS hot-call promotion (export|direct|indirect|wrapper|siblings|decline|config)"
 
+let private testPagePromotion () =
+    withEnvSettings
+        [ "WASM_TIER", None; "WASM_HOT_CALL", None; "WASM_HOT_BACKEDGE", None ]
+        (fun () ->
+            for route in ["direct"; "indirect"] do
+                let source = validatedOrFail route (hotCallRouteModule route)
+                let page () = new WasmCompile.CompiledModule(source, WasmCompile.EntryPolicy.Page)
+                use automatic = page ()
+                use plain = withTier "baseline" page
+                use checkedCode = withTier "cps" page
+                let run (code: WasmCompile.CompiledModule) =
+                    use instance = code.Instantiate()
+                    let result = instance.Invoke(1, [|25000L|])
+                    result, instance.Invoke(2, [||])
+                let expected = run plain
+                assertEqual (route + " forced CPS") expected (run checkedCode)
+                assertEqual (route + " automatic state and result") expected (run automatic)
+                assertEqual (route + " exact effects") 25000L (snd expected)
+                assertEqual (route + " call entered") true (automatic.TierCallEntryCount 0 > 0L)
+                assertEqual (route + " OSR entered once") 1L (automatic.TierBackedgeEntryCount 0)
+                assertEqual (route + " forced baseline publishes nothing") 0 plain.TierPublicationCount
+
+            // The function fits once, but not twice (entry plus OSR).
+            let body =
+                [ Loop(BlockEmpty, [ LocalGet 0; I32Const 1; I32Sub; LocalTee 0; BrIf 0 ])
+                  Block(BlockEmpty, [ LocalGet 0; BrTable(List.replicate 300 0, 0) ])
+                  I32Const 17 ]
+            let large =
+                { emptyModule with
+                    Types = [ { Params = [ I32 ]; Results = [ I32 ] } ]
+                    Functions = [ 0 ]
+                    Code = [ { TypeIdx = 0; Locals = []; Body = body } ]
+                    Exports = [ { Name = "run"; Desc = ExportFunc 0 } ] }
+                |> WasmEngine.Gen.generate |> validatedOrFail "aggregate work"
+            use code = new WasmCompile.CompiledModule(large, WasmCompile.EntryPolicy.Page)
+            use instance = code.Instantiate()
+            assertEqual "large page result" 17L (instance.Invoke(0, [|25000L|]))
+            assertEqual "over-budget page stays baseline" false (code.TierBackedgeAttempted 0))
+    printfn "PASS automatic page promotion (call and backedge together, direct and indirect)"
+
 let testHotCallPromotion () =
     withEnvSettings
         [ "WASM_TIER", None; "WASM_HOT_CALL", None
@@ -3407,6 +3447,7 @@ let testTierContract () =
     testDynamicTableDifferential()
     testStateDifferential()
     testHotCallPromotion()
+    testPagePromotion()
     testBackedgeTransfer()
     testBackedgeFuelExhaustion()
     testImportDifferential()

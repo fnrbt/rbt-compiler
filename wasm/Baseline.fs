@@ -1822,7 +1822,7 @@ let private compileUnitsCore (hot: WasmEngine.TierUp.HotOptions voption) (valida
     struct (total, largestFrame)
 
 /// Compile every function (imports first, then defined bodies) as one checked
-/// unit with symbolic external call sites. `hot` selects the opt-in tiering
+/// unit with symbolic external call sites. `hot` selects the tiering
 /// hooks; `ValueNone` is the ordinary, byte-identical baseline emission. The
 /// returned tuples are (native bytes, body entry offset, host entry offset,
 /// patches), matching the checked unit shape plus relocations. A module with

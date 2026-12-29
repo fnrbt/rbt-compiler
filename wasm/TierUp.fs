@@ -58,8 +58,8 @@ type HotOptions =
 
 /// Unset, empty and "0" disable one mechanism. A negative or non-numeric
 /// value is a configuration error, never a silent fallback.
-let private threshold (name: string) =
-    match Environment.GetEnvironmentVariable name with
+let private threshold name value =
+    match value with
     | null | "" -> 0
     | text ->
         match Int32.TryParse text with
@@ -67,11 +67,14 @@ let private threshold (name: string) =
         | true, value when value > 0 -> value
         | _ -> invalidOp (sprintf "Unsupported %s value '%s' (expected a non-negative integer)" name text)
 
-/// Read once per compilation. Whether the flags are *honored* is decided by
-/// the caller: they require a freshly compiled forced baseline module.
-let readOptions () =
-    let call = threshold "WASM_HOT_CALL"
-    let backedge = threshold "WASM_HOT_BACKEDGE"
+// Explicit thresholds select exactly those mechanisms, so call-only and
+// loop-only runs remain independent controls. Unforced pages use both.
+let readOptions automatic =
+    let calls = Environment.GetEnvironmentVariable "WASM_HOT_CALL"
+    let loops = Environment.GetEnvironmentVariable "WASM_HOT_BACKEDGE"
+    let call, backedge =
+        if automatic && isNull calls && isNull loops then 2000, 20000
+        else threshold "WASM_HOT_CALL" calls, threshold "WASM_HOT_BACKEDGE" loops
     { HotCall = call > 0
       HotBackedge = backedge > 0
       CallThreshold = call

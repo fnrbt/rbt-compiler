@@ -1210,7 +1210,7 @@ type internal CompiledCode(region: Js.Asm.Memory.DualMappedRegion option,
     member _.StartFunction = startFunction
 
     // ========================================================================
-    // Opt-in tier-up: shared table, speculative publication and witnesses
+    // Tier-up: shared table, speculative publication and witnesses
     // ========================================================================
 
     member _.HotEnabled = hotEnabled
@@ -2189,6 +2189,19 @@ type private PreparedUnits =
       Chunks: struct (byte[] * int * int)[]
       Size: int }
 
+// Every hot entry and OSR site can synchronously translate the containing
+// function. Bound aggregate speculative work before emitting probes: even
+// probes that never fire cost code and a countdown on every taken edge.
+let private withinPageTierBudget (validated: WasmIR.Module) =
+    let work = validated.CompilationWork
+    let mutable remaining = int64 TierUp.MaxSpeculativeWork
+    let mutable i = 0
+    while i < work.Length && remaining >= 0L do
+        let entries = 1L + int64 validated.LoopSitesByFunction.[i].Length
+        remaining <- remaining - int64 work.[i] * entries
+        i <- i + 1
+    remaining >= 0L
+
 let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUnits option) (policy: EntryPolicy) =
         if isNull (box validated) then nullArg (nameof validated)
         let module' = WasmEngine.Validation.moduleAst validated
@@ -2243,11 +2256,9 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
         // as engines do (a module compiles in a tenth of the time and runs
         // within about a fifth of the CPS code; see docs/WASM-ROADMAP.md), and
         // the bounded policy keeps the CPS default of the engine tests.
-        let tier =
-            match WasmEngine.Baseline.forcedTier (), policy with
-            | ValueSome forced, _ -> ValueSome forced
-            | ValueNone, EntryPolicy.Page when prepared.IsNone -> ValueSome WasmEngine.Baseline.Tier.Baseline
-            | ValueNone, _ -> ValueNone
+        let forced = WasmEngine.Baseline.forcedTier ()
+        let automatic = forced.IsNone && policy = EntryPolicy.Page && prepared.IsNone
+        let tier = if automatic then ValueSome WasmEngine.Baseline.Tier.Baseline else forced
         let expectedTier = artifactTier tier
         let tierLabel = tierName tier
         match prepared with
@@ -2258,10 +2269,9 @@ let private createCompiledCode (validated: WasmIR.Module) (prepared: PreparedUni
         if Environment.GetEnvironmentVariable "WASM_TIER_TRACE" = "1" then
             eprintfn "[wasm-tier] selected=%s functions=%d source=%s"
                 tierLabel typeIds.Length (if prepared.IsSome then "prepared" else "compiled")
-        // Tier-up is process-local and opt-in. It needs the baseline tier as
-        // its base and a freshly compiled module: a prepared artifact is pure
-        // baseline by construction and never promotes.
-        let requestedHot = TierUp.readOptions()
+        // An explicit baseline is a diagnostic control. Prepared artifacts
+        // contain no probes and must not be linked as if they did.
+        let requestedHot = TierUp.readOptions (automatic && withinPageTierBudget validated)
         let hot =
             if not requestedHot.Enabled then ValueNone
             elif prepared.IsSome then ValueNone
