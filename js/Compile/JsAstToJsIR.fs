@@ -32,10 +32,9 @@ let private splitParameters (parameters: string list) =
     let rest =
         parameters
         |> List.tryPick (fun p -> if p.StartsWith("...") then Some(p.Substring(3)) else None)
-    let positional =
-        parameters
-        |> List.choose (fun p -> if p.StartsWith("...") then None else Some p)
-    positional, rest
+    match rest with
+    | None -> struct(parameters, None)
+    | Some _ -> struct(List.filter (fun (p: string) -> not (p.StartsWith("..."))) parameters, rest)
 
 let private stripRestPrefix (p: string) =
     if p.StartsWith("...") then p.Substring(3) else p
@@ -126,7 +125,7 @@ let private boundChild parent parameters additional body known =
         GlobalScript = false
     }
 
-let private withLexicalBindings (names: seq<string>) (scope: LowerScope) =
+let private withLexicalBindings (names: string list) (scope: LowerScope) =
     let mutable lexical = scope.Lexical
     let mutable additional = []
     for name in names do
@@ -505,8 +504,13 @@ let private bodyNeedsArrowThisCapture body =
 
 // SSeq is transparent at a statement-list boundary (unlike SBlock).
 // The cursor is shared by scope scans and lowering, without an iterator for
-// every lowered statement list. Allocate its pending stack only for SSeq.
-type private StmtCursor(stmts: AST.Stmt list) =
+// every lowered statement list. Only declaration scans look through iterator guards.
+let private transparentChildren declarations = function
+    | AST.SSeq body -> ValueSome body
+    | AST.SIteratorGuard(body,_) when declarations -> ValueSome body
+    | _ -> ValueNone
+
+type private StmtCursor(stmts: AST.Stmt list, declarations: bool) =
     let mutable current = stmts
     let mutable pending: Stack<AST.Stmt list> = null
     member _.Next() =
@@ -517,26 +521,27 @@ type private StmtCursor(stmts: AST.Stmt list) =
             | [] ->
                 if isNull pending || pending.Count = 0 then scanning <- false
                 else current <- pending.Pop()
-            | AST.SSeq b :: rest ->
-                if not (List.isEmpty rest) then
-                    if isNull pending then pending <- Stack<AST.Stmt list>()
-                    pending.Push rest
-                current <- b
             | h :: rest ->
-                current <- rest
-                result <- ValueSome h
-                scanning <- false
+                match transparentChildren declarations h with
+                | ValueSome b ->
+                    if not (List.isEmpty rest) then
+                        if isNull pending then pending <- Stack<AST.Stmt list>()
+                        pending.Push rest
+                    current <- b
+                | ValueNone ->
+                    current <- rest
+                    result <- ValueSome h
+                    scanning <- false
         result
 
 /// The statements a statement list declares in its own scope: SSeq and SIteratorGuard
 /// are transparent.
 let private declarationLeaves stmts = seq {
-    let pending = Stack<AST.Stmt>()
-    for stmt in List.rev stmts do pending.Push stmt
-    while pending.Count > 0 do
-        match pending.Pop() with
-        | AST.SSeq b | AST.SIteratorGuard(b,_) -> for stmt in List.rev b do pending.Push stmt
-        | stmt -> yield stmt
+    let cursor = StmtCursor(stmts, declarations=true)
+    let mutable next = cursor.Next()
+    while next.IsSome do
+        yield next.Value
+        next <- cursor.Next()
 }
 
 let private isBlockScopedFunctionStmt (isStrict: bool) (stmt: AST.Stmt) =
@@ -629,7 +634,11 @@ let private scriptLexicalDecls stmts =
     |> Seq.toList
 
 let private syntheticNamesInStmtList stmts =
-    declarationLeaves stmts |> Seq.choose (function AST.SSyntheticDecl(n,_) -> Some n | _ -> None) |> Seq.distinct
+    [ for stmt in declarationLeaves stmts do
+          match stmt with
+          | AST.SSyntheticDecl(n,_) -> yield n
+          | _ -> () ]
+    |> List.distinct
 
 let private collectFunctionScopedNamesInBody (isStrict: bool) (stmts: AST.Stmt list) : Set<string> =
     let names = ResizeArray<string>()
@@ -841,6 +850,7 @@ type private LowerRequest =
     | Named of LowerScope * string * AST.Expr
     | Statement of LowerScope * AST.Stmt
     | Statements of LowerScope * AST.Stmt list
+    | FinishSingleton
     | ContinueStatements of LowerScope * StmtCursor * ResizeArray<JIR.Stmt>
     | Function of LowerScope * JIR.FuncKind * bool * string option * string option * string list * AST.Stmt list
     | FinishValues of LowerScope * int
@@ -1487,7 +1497,7 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
     let prologueLength = AST.FunctionInfo.parameterPrologueLength body
     let isMethod = AST.FunctionInfo.isMethod body
     let (formalLength, sourceId, sourceStart, sourceEnd, body) = AST.FunctionInfo.extract body
-    let positional, rest = splitParameters parameters
+    let struct(positional, rest) = splitParameters parameters
     let inheritedLexical = enclosingScope.Lexical
     let needFunctionNames = selfBinding.IsSome || not (Map.isEmpty inheritedLexical)
     let paramNames =
@@ -1960,9 +1970,13 @@ let rec private runLowering initial : LowerResults =
         | Statements(sc,body) ->
             let holes = sc.Holes.Value
             if not holes.IsEmpty then sc.Holes.Value <- []
-            if List.isEmpty body then r.Body <- []
-            else
-                let cursor = StmtCursor body
+            match body with
+            | [] -> r.Body <- []
+            | [stmt] when holes.IsEmpty && (transparentChildren false stmt).IsNone ->
+                push FinishSingleton
+                pushPositioned sc stmt
+            | _ ->
+                let cursor = StmtCursor(body, declarations=false)
                 let lowered = ResizeArray<JIR.Stmt>()
                 for name in holes do lowered.Add(holeDecl name)
                 match cursor.Next() with
@@ -1970,6 +1984,7 @@ let rec private runLowering initial : LowerResults =
                     push (ContinueStatements(sc,cursor,lowered))
                     pushPositioned sc next
                 | ValueNone -> r.Body <- []
+        | FinishSingleton -> r.Body <- [r.S]
         | ContinueStatements(sc,cursor,lowered) ->
             lowered.Add r.S
             match cursor.Next() with
@@ -2030,7 +2045,7 @@ let rec private runLowering initial : LowerResults =
                 // and private slots that have no declaration token in source.
                 let newBindings =
                     syntheticNamesInStmtList stmts
-                    |> Seq.filter (fun name -> not (List.contains name span.LexicalNames))
+                    |> List.filter (fun name -> not (List.contains name span.LexicalNames))
                 let concreteScope = withLexicalBindings newBindings saved |> markPending stmts
                 let lowered = (runLowering (Statements(concreteScope,stmts))).Body
                 prependSyntheticVarDecls saved.Synthetics lowered)
@@ -2083,6 +2098,7 @@ let compileProgram (program: AST.Program) : JIR.Program =
         if bodyNeedsArrowThisCapture program then Some(ids.Synthetic "arrowThis")
         else None
     let syntheticVars = ResizeArray<string>()
+    let syntheticNames = syntheticNamesInStmtList program
     let topScope =
         {
             Bound =
@@ -2112,7 +2128,7 @@ let compileProgram (program: AST.Program) : JIR.Program =
         // nested lexical scopes retain their independent renamed bindings.
         |> fun scope ->
             match sourceType with
-            | AST.SourceType.Script -> withLexicalBindings (syntheticNamesInStmtList program) scope
+            | AST.SourceType.Script -> withLexicalBindings syntheticNames scope
             | AST.SourceType.Module -> withLexicalBindings (lexicalNamesInStmtList program) scope
     let loweredBody = (runLowering (Statements(topScope,program))).Body
     let loweredBody =
@@ -2132,7 +2148,7 @@ let compileProgram (program: AST.Program) : JIR.Program =
             | AST.SourceType.Script -> scriptLexicalDecls program
             | AST.SourceType.Module -> []
         SyntheticLocals =
-            [ yield! syntheticNamesInStmtList program |> Seq.map (bindName topScope)
+            [ yield! syntheticNames |> Seq.map (bindName topScope)
               yield! syntheticVars
               match thisAlias with
               | Some name -> yield name
