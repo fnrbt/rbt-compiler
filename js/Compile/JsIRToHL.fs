@@ -17,12 +17,14 @@ module internal Feedback =
     let mutable enabled = false
     let targets = Dictionary<int,FuncDef>()
     let fields = Dictionary<Expr,int64>(HashIdentity.Reference)
+    let captures = Dictionary<Expr,struct (int * int)>(HashIdentity.Reference)
     let sites = Dictionary<Expr,int>(HashIdentity.Reference)
     let snapshot = Dictionary<int,int>()
     let reset supported =
         enabled <- supported && (mode = "calls" || shareFields)
         targets.Clear()
         fields.Clear()
+        captures.Clear()
         sites.Clear()
         snapshot.Clear()
     let lookup target =
@@ -390,6 +392,13 @@ let private writeB4EnvSlot (b4EnvVar: Ident) (depth: int) (slot: int) (valueExpr
     let addr = b4EnvSlotAddr (HL.Var b4EnvVar) depth slot
     HL.Let([valId], valueExpr, HL.Seq(HL.Store(Js.IR.Types.W32, addr, HL.Var valId), HL.Var valId))
 
+let private closureParent calleeId =
+    let calleeAbs = HL.runtimeBuiltin "heap_abs_from_ref" [HL.Var calleeId]
+    HL.Load(
+        Js.IR.Types.W32,
+        Js.IR.Types.LoadKind Js.IR.Types.ValueKind.Value,
+        HL.Op(Js.IR.Types.IAdd Js.IR.Types.W64, [calleeAbs; HL.Lit(HL.LInt 16L)]))
+
 /// Allocate a BaselineV4 `b4Env` heap record `[header][parentEnv][slot 0..slotCount-1]`
 /// on call entry and bind it to `b4EnvId` (a rooted `ValueKind.Value` identifier).
 let private allocateB4Env (calleeFnExpr: HL.Expr) (slotCount: int) (b4EnvId: Ident) (body: HL.Expr) : HL.Expr =
@@ -399,12 +408,7 @@ let private allocateB4Env (calleeFnExpr: HL.Expr) (slotCount: int) (b4EnvId: Ide
     let objectSlots = 1 + slotCount
     let objectSize = (8 + slotCount * 4 + 7) &&& ~~~7
     let headerBits = 2L ||| (0x43L <<< 8) ||| (int64 objectSlots <<< 16)
-    let calleeAbs = HL.runtimeBuiltin "heap_abs_from_ref" [HL.Var calleeId]
-    let parentLoad =
-        HL.Load(
-            Js.IR.Types.W32,
-            Js.IR.Types.LoadKind Js.IR.Types.ValueKind.Value,
-            HL.Op(Js.IR.Types.IAdd Js.IR.Types.W64, [calleeAbs; HL.Lit(HL.LInt 16L)]))
+    let parentLoad = closureParent calleeId
     let initStores =
         [ yield HL.Store(Js.IR.Types.W32, HL.Var addrId, HL.Lit(HL.LInt headerBits))
           yield HL.Store(
@@ -627,7 +631,7 @@ module T = Js.IR.Types
 /// paths can reuse its bindings until an operation might run user code.
 type private FieldScope = Extend | Reuse | Killed
 
-/// Inline a bounded, closed JsIR region. Parameters and initialized locals
+/// Inline a bounded JsIR region. Parameters and initialized locals
 /// reference caller operands or fresh lets, never the caller's lexical scope.
 /// A failed speculation calls the saved target with the saved operands.
 let private trialMethod binary ctx target calleeId thisId args =
@@ -647,6 +651,7 @@ let private trialMethod binary ctx target calleeId thisId args =
             let mutable calls = 0
             let mutable scope = if Feedback.shareFields then Extend else Killed
             let mutable fields = []
+            let mutable parent = None
             let restrict () =
                 if scope = Extend then scope <- Reuse
             let (|GuardedField|_|) node =
@@ -670,7 +675,24 @@ let private trialMethod binary ctx target calleeId thisId args =
                 if remaining < 0 then None else
                 match node with
                 | EThis -> Some receiver
-                | EVar name -> Map.tryFind name env
+                | EVar name ->
+                    match Map.tryFind name env with
+                    | Some _ as value -> value
+                    | None ->
+                        match Feedback.captures.TryGetValue node with
+                        | true, struct (hops,slot) ->
+                            // Only the parent pointer is invariant. A getter or
+                            // coercion between two reads can change the cell.
+                            charge (100 + 24 * hops)
+                            let envId =
+                                match parent with
+                                | Some id -> id
+                                | None ->
+                                    let id = fresh "inlineParent"
+                                    parent <- Some id
+                                    id
+                            Some(readB4EnvSlot envId hops slot)
+                        | _ -> None
                 | ELiteral LHole -> None
                 | ELiteral lit -> Some(lowerLiteral lit)
                 | GuardedField value -> Some(HL.Var value)
@@ -739,6 +761,12 @@ let private trialMethod binary ctx target calleeId thisId args =
                 | _ -> None
             match body (Map.ofList (List.zip fn.Parameters args)) fn.Body with
             | Some hot when remaining >= 0 ->
+                // The guard proves function identity by table index, not by
+                // closure instance. Use the actual callee's rooted environment.
+                let hot =
+                    match parent with
+                    | None -> hot
+                    | Some id -> HL.Let([id], closureParent calleeId, hot)
                 if Feedback.trace then System.Console.Error.WriteLine($"[inline] id={fn.FuncId} index={index} depth={depth}")
                 let operands = [HL.Var calleeId;receiver;HL.Const (int64 index * 8L + 1L)]
                 // A miss must perform the normal JS call, but does not need
@@ -3064,13 +3092,7 @@ let private compileValidatedTierEntry (fn: FuncDef, label, parameters, initializ
             | None -> withSelf
         let bindParentEnvFromCallee (b4EnvId: Ident) (inner: HL.Expr) =
             let calleeId = fresh "parentCalleeFn"
-            let calleeAbs = HL.runtimeBuiltin "heap_abs_from_ref" [HL.Var calleeId]
-            let parentLoad =
-                HL.Load(
-                    Js.IR.Types.W32,
-                    Js.IR.Types.LoadKind Js.IR.Types.ValueKind.Value,
-                    HL.Op(Js.IR.Types.IAdd Js.IR.Types.W64, [calleeAbs; HL.Lit(HL.LInt 16L)]))
-            HL.Let([calleeId], builtin "baseline_closure_env" [HL.Lit(HL.LInt 0L)], HL.Let([b4EnvId], parentLoad, inner))
+            HL.Let([calleeId], builtin "baseline_closure_env" [HL.Lit(HL.LInt 0L)], HL.Let([b4EnvId], closureParent calleeId, inner))
         let paramIdents, withEnvSetup =
             match b4EnvIdentOpt with
             | None ->

@@ -8352,7 +8352,7 @@ let private emitGlobalBindingReadInline jit emitter name =
         emitter.Buffer.MovImm32(Reg.R0, (uint32 (getNameSymbol name)))
         emitter.Buffer.MovImm(Reg.R9, int64 icSlotAddr))
 
-let private emitLoadNameInline jit emitter name =
+let private emitLoadNameInline jit emitter expr name =
     match bindingRef emitter name with
     | StackLocal ->
         let disp = localRootDisp emitter name
@@ -8361,6 +8361,10 @@ let private emitLoadNameInline jit emitter name =
     | LocalEnv slot ->
         emitLoadEnvSlotInline emitter 0 slot
     | ParentEnv(depth, slot) ->
+        if JsIRToHL.Feedback.enabled then
+            // Inline reads start at the closure's parent, not a callee frame.
+            let hops = if emitter.Layout.NeedsEnv then depth - 1 else depth
+            JsIRToHL.Feedback.captures.[expr] <- struct (hops, slot)
         emitLoadEnvSlotInline emitter depth slot
     | Global ->
         emitGlobalBindingReadInline jit emitter name
@@ -9483,7 +9487,7 @@ let private emitLeaf (emitter: ThreadedEmitter) expr =
             emitThreadedCallNoLiveCache emitter (getPushNumberWord jit)
         | _, None ->
             emitPushUndefinedInline emitter
-    | EVar name -> emitLoadNameInline jit emitter name
+    | EVar name -> emitLoadNameInline jit emitter expr name
     | EThis -> emitPushThisInline emitter
     | EGlobalThis -> emitPushGlobalThisInline emitter
     | EIntrinsic intrinsic -> emitPushRuntimeContextSlotInline emitter (intrinsicSlot intrinsic)
