@@ -1493,15 +1493,19 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
     let paramNames =
         if needFunctionNames then parameters |> List.map stripRestPrefix |> Set.ofList
         else Set.empty
-    let functionIsStrict = enclosingScope.IsStrict || hasUseStrict body
-    let functionScopedNames =
-        if needFunctionNames then ValueSome(collectFunctionScopedNamesInBody functionIsStrict body)
-        else ValueNone
-    let directLexicalList = lexicalNamesInStmtList body
+    // A lone deferred body already has distinct declarations and capture facts.
+    // Parameter prologues and other mixed bodies still need the full scans.
+    let struct(deferred, functionIsStrict, functionScopedNames, directLexicalList, captureThis) =
+        match body with
+        | [AST.SDeferredBody span] ->
+            let vars = if needFunctionNames then ValueSome(Set.ofList span.VarNames) else ValueNone
+            struct(true, enclosingScope.IsStrict || span.IsStrict, vars, span.LexicalNames, not isArrow && span.UsesThis)
+        | _ ->
+            let strict = enclosingScope.IsStrict || hasUseStrict body
+            let vars = if needFunctionNames then ValueSome(collectFunctionScopedNamesInBody strict body) else ValueNone
+            struct(false, strict, vars, lexicalNamesInStmtList body, not isArrow && bodyNeedsArrowThisCapture body)
     let thisAlias =
-        if isArrow then None
-        elif bodyNeedsArrowThisCapture body then Some(enclosingScope.Ids.Synthetic "arrowThis")
-        else None
+        if captureThis then Some(enclosingScope.Ids.Synthetic "arrowThis") else None
     let selfBinding =
         selfBinding
         |> Option.filter (fun selfName ->
@@ -1521,9 +1525,9 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
     // The parser's makeArguments statement passes the function itself as `callee`:
     // that binding (Ast.CalleeBindingName) is the function object, set at entry.
     let calleeBinding =
-        if body |> List.exists (function
+        if not deferred && (body |> List.exists (function
             | AST.SExpr(AST.ECall(AST.EIntrinsic AST.MakeArguments, [_; AST.EVar n; _])) -> n = AST.CalleeBindingName
-            | _ -> false)
+            | _ -> false))
         then Some AST.CalleeBindingName
         else None
     let syntheticVars = ResizeArray<string>()
@@ -1536,7 +1540,7 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
             Lexical = lexical
             ThisAlias = if isArrow then enclosingScope.ThisAlias else thisAlias
             InArrow = isArrow
-            IsStrict = enclosingScope.IsStrict || hasUseStrict body
+            IsStrict = functionIsStrict
             Ids = enclosingScope.Ids
             Synthetics = syntheticVars
             Pending = System.Collections.Generic.HashSet<string>()
@@ -1549,7 +1553,8 @@ let private lowerFunction r enclosingScope kind isArrow name (selfBinding: strin
             PerIteration = Set.empty
         }
         |> withLexicalBindings directLexicalList
-        |> markPending body
+        // Deferred declarations are marked when the concrete statements are lowered.
+        |> fun scope -> if deferred then scope else markPending body scope
     // A generator's parameter-binding statements are lowered on their own so that the
     // number of statements they become is known (FuncDef.PrologueLength).
     let splitPrologue = (kind = JIR.FuncKind.Generator || kind = JIR.FuncKind.AsyncGenerator) && prologueLength > 0 && prologueLength <= List.length body
@@ -2014,7 +2019,7 @@ let rec private runLowering initial : LowerResults =
                     Some snapshot, Set.toList outward
                 else None, span.References
             let refs =
-                let names = List.map (bindName sc) references
+                let names = if Map.isEmpty sc.Lexical then references else List.map (bindName sc) references
                 match span.UsesThis, sc.ThisAlias with
                 | true, Some alias -> alias :: names
                 | _ -> names
