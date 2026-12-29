@@ -1130,162 +1130,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 if bitsA = bitsB then 5
                                 elif (bitsA ||| bitsB) &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5
                                 else 4
-                            // String vs Smi: parse string to number
-                            elif htA = 1L && tagB2 = 1 then
-                                let s = toAbsolute a2
-                                let len = Str.length s
-                                let mutable result = 0L
-                                let mutable i = 0L
-                                let mutable neg = 0L
-                                while i < len do
-                                    let ws = Str.get s i
-                                    if ws = 32L || ws = 9L || ws = 10L || ws = 13L then i <- i + 1L
-                                    else i <- i + len + 1L
-                                if i > len then i <- i - len - 1L
-                                if i >= len then
-                                    if Val 1 = b2 then 5 else 4  // "" → 0, compare Smi(0)=1 with b2
-                                else
-                                    if Str.get s i = 45L then neg <- 1L; i <- i + 1L
-                                    elif Str.get s i = 43L then i <- i + 1L
-                                    let mutable valid = 0L
-                                    while i < len do
-                                        let c = Str.get s i
-                                        if c >= 48L && c <= 57L then
-                                            result <- result * 10L + (c - 48L)
-                                            valid <- 1L
-                                        else i <- i + len + 1L
-                                        i <- i + 1L
-                                    let mutable trailOk = 1L
-                                    if i > len then
-                                        let actualEnd = i - len - 1L
-                                        let mutable ti = actualEnd
-                                        while ti < len do
-                                            let tc = Str.get s ti
-                                            if tc = 32L || tc = 9L || tc = 10L || tc = 13L then ti <- ti + 1L
-                                            else trailOk <- 0L; ti <- len
-                                    if valid = 1L && trailOk = 1L then
-                                        let numA = mkSmi (int32 (if neg = 1L then -result else result))
-                                        if numA = b2 then 5 else 4
-                                    else 4
-                            // Smi vs String: parse string to number
-                            elif tagA2 = 1 && htB = 1L then
-                                let s = toAbsolute b2
-                                let len = Str.length s
-                                let mutable result = 0L
-                                let mutable i = 0L
-                                let mutable neg = 0L
-                                while i < len do
-                                    let ws = Str.get s i
-                                    if ws = 32L || ws = 9L || ws = 10L || ws = 13L then i <- i + 1L
-                                    else i <- i + len + 1L
-                                if i > len then i <- i - len - 1L
-                                if i >= len then
-                                    if a2 = Val 1 then 5 else 4  // "" → 0
-                                else
-                                    if Str.get s i = 45L then neg <- 1L; i <- i + 1L
-                                    elif Str.get s i = 43L then i <- i + 1L
-                                    let mutable valid = 0L
-                                    while i < len do
-                                        let c = Str.get s i
-                                        if c >= 48L && c <= 57L then
-                                            result <- result * 10L + (c - 48L)
-                                            valid <- 1L
-                                        else i <- i + len + 1L
-                                        i <- i + 1L
-                                    let mutable trailOk = 1L
-                                    if i > len then
-                                        let actualEnd = i - len - 1L
-                                        let mutable ti = actualEnd
-                                        while ti < len do
-                                            let tc = Str.get s ti
-                                            if tc = 32L || tc = 9L || tc = 10L || tc = 13L then ti <- ti + 1L
-                                            else trailOk <- 0L; ti <- len
-                                    if valid = 1L && trailOk = 1L then
-                                        let numB = mkSmi (int32 (if neg = 1L then -result else result))
-                                        if a2 = numB then 5 else 4
-                                    else 4
-                            // String vs HeapNum: parse string, compare as float
-                            elif htA = 1L && htB = 0L then
-                                let s = toAbsolute a2
-                                let len = Str.length s
-                                let mutable result = 0L
-                                let mutable i = 0L
-                                let mutable neg = 0L
-                                while i < len do
-                                    let ws = Str.get s i
-                                    if ws = 32L || ws = 9L || ws = 10L || ws = 13L then i <- i + 1L
-                                    else i <- i + len + 1L
-                                if i > len then i <- i - len - 1L
-                                if i >= len then
-                                    let bitsB = Num.bits (toAbsolute b2)
-                                    if bitsB &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5 else 4
-                                else
-                                    if Str.get s i = 45L then neg <- 1L; i <- i + 1L
-                                    elif Str.get s i = 43L then i <- i + 1L
-                                    let mutable valid = 0L
-                                    while i < len do
-                                        let c = Str.get s i
-                                        if c >= 48L && c <= 57L then
-                                            result <- result * 10L + (c - 48L)
-                                            valid <- 1L
-                                        else i <- i + len + 1L
-                                        i <- i + 1L
-                                    let mutable trailOk = 1L
-                                    if i > len then
-                                        let actualEnd = i - len - 1L
-                                        let mutable ti = actualEnd
-                                        while ti < len do
-                                            let tc = Str.get s ti
-                                            if tc = 32L || tc = 9L || tc = 10L || tc = 13L then ti <- ti + 1L
-                                            else trailOk <- 0L; ti <- len
-                                    if valid = 1L && trailOk = 1L then
-                                        let bitsA = FloatI.fromInt (if neg = 1L then -result else result)
-                                        let bitsB = Num.bits (toAbsolute b2)
-                                        if bitsA = bitsB then 5
-                                        elif (bitsA ||| bitsB) &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5
-                                        else 4
-                                    else 4
-                            // HeapNum vs String: parse string, compare as float
-                            elif htA = 0L && htB = 1L then
-                                let s = toAbsolute b2
-                                let len = Str.length s
-                                let mutable result = 0L
-                                let mutable i = 0L
-                                let mutable neg = 0L
-                                while i < len do
-                                    let ws = Str.get s i
-                                    if ws = 32L || ws = 9L || ws = 10L || ws = 13L then i <- i + 1L
-                                    else i <- i + len + 1L
-                                if i > len then i <- i - len - 1L
-                                if i >= len then
-                                    let bitsA = Num.bits (toAbsolute a2)
-                                    if bitsA &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5 else 4
-                                else
-                                    if Str.get s i = 45L then neg <- 1L; i <- i + 1L
-                                    elif Str.get s i = 43L then i <- i + 1L
-                                    let mutable valid = 0L
-                                    while i < len do
-                                        let c = Str.get s i
-                                        if c >= 48L && c <= 57L then
-                                            result <- result * 10L + (c - 48L)
-                                            valid <- 1L
-                                        else i <- i + len + 1L
-                                        i <- i + 1L
-                                    let mutable trailOk = 1L
-                                    if i > len then
-                                        let actualEnd = i - len - 1L
-                                        let mutable ti = actualEnd
-                                        while ti < len do
-                                            let tc = Str.get s ti
-                                            if tc = 32L || tc = 9L || tc = 10L || tc = 13L then ti <- ti + 1L
-                                            else trailOk <- 0L; ti <- len
-                                    if valid = 1L && trailOk = 1L then
-                                        let bitsB = FloatI.fromInt (if neg = 1L then -result else result)
-                                        let bitsA = Num.bits (toAbsolute a2)
-                                        if bitsA = bitsB then 5
-                                        elif (bitsA ||| bitsB) &&& 0x7FFFFFFFFFFFFFFFL = 0L then 5
-                                        else 4
-                                    else 4
+                            // String vs number never gets here: coerce_equal (Builtins.fs), the only
+                            // caller, converts the string with to_number first.
                             // String vs String: compare content
                             elif htA = 1L && htB = 1L then
                                 let sA = toAbsolute a2
@@ -4963,18 +4809,28 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if ht = 1L then  // HeapTag.String
                     // String: parse as number (with whitespace trimming)
                     let s = abs
-                    let len = Str.length s
+                    let mutable len = Str.length s
                     let mutable result = 0L
                     let mutable i = 0L
                     let mutable neg = 0L
-                    // Skip leading whitespace
+                    // Skip leading whitespace (WhiteSpace and LineTerminator, as bi_space)
                     while i < len do
                         let ws = Str.get s i
-                        if ws = 32L || ws = 9L || ws = 10L || ws = 13L || ws = 12L || ws = 11L then
+                        if (ws >= 9L && ws <= 13L) || ws = 32L || ws = 160L || ws = 5760L || (ws >= 8192L && ws <= 8202L)
+                           || ws = 8232L || ws = 8233L || ws = 8239L || ws = 8287L || ws = 12288L || ws = 65279L then
                             i <- i + 1L
                         else
                             i <- i + len + 1L
                     if i > len then i <- i - len - 1L
+                    // Drop trailing whitespace: from here on every character up to `len` must parse.
+                    let mutable trimming = 1L
+                    while trimming = 1L && len > i do
+                        let ws = Str.get s (len - 1L)
+                        if (ws >= 9L && ws <= 13L) || ws = 32L || ws = 160L || ws = 5760L || (ws >= 8192L && ws <= 8202L)
+                           || ws = 8232L || ws = 8233L || ws = 8239L || ws = 8287L || ws = 12288L || ws = 65279L then
+                            len <- len - 1L
+                        else
+                            trimming <- 0L
                     // Check for empty string (or all whitespace)
                     if i >= len then Val 1  // Smi(0)
                     else
@@ -4985,17 +4841,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             i <- i + 1L
                         // Check for "Infinity"
                         let mutable isInf = 0L
-                        if i + 7L < len && Str.get s i = 73L && Str.get s (i+1L) = 110L && Str.get s (i+2L) = 102L
+                        if i + 8L = len && Str.get s i = 73L && Str.get s (i+1L) = 110L && Str.get s (i+2L) = 102L
                             && Str.get s (i+3L) = 105L && Str.get s (i+4L) = 110L && Str.get s (i+5L) = 105L
                             && Str.get s (i+6L) = 116L && Str.get s (i+7L) = 121L then
-                            // Check remaining is only whitespace
-                            let mutable infOk = 1L
-                            let mutable ti = i + 8L
-                            while ti < len do
-                                let tc = Str.get s ti
-                                if tc = 32L || tc = 9L || tc = 10L || tc = 13L then ti <- ti + 1L
-                                else infOk <- 0L; ti <- len
-                            if infOk = 1L then isInf <- 1L
+                            isInf <- 1L
                         if isInf = 1L then
                             if neg = 1L then Num.create 0xFFF0000000000000L  // -Infinity
                             else Num.create 0x7FF0000000000000L  // +Infinity
@@ -5011,10 +4860,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             elif nx = 111L || nx = 79L then radixMode <- 8L; i <- i + 2L      // 'o'/'O'
                         let mutable valid = 0L
                         let mutable hasDot = 0L
-                        let mutable fracDiv = 1L
-                        let mutable fracPart = 0L
+                        let one = FloatI.fromInt 1L
+                        let ten = FloatI.fromInt 10L
+                        let start = i              // a decimal's first character after the sign
+                        let mutable truncated = 0L // 1 = a nonzero digit is missing from result
+                        let mutable scale = 0L     // a decimal's magnitude is result * 10^scale
                         let mutable hasE = 0L
-                        let mutable eSign = 1L
+                        let mutable eSign = 0L     // 0 = no sign seen
+                        let mutable eDigits = 0L
                         let mutable eVal = 0L
                         if radixMode = 16L then
                             while i < len do
@@ -5041,16 +4894,21 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let c = Str.get s i
                                 if hasE = 1L then
                                     if c >= 48L && c <= 57L then
-                                        eVal <- eVal * 10L + (c - 48L)
-                                    elif c = 43L then eSign <- 1L  // '+'
-                                    elif c = 45L then eSign <- -1L // '-'
+                                        // Saturates: any exponent this large is clamped below.
+                                        if eVal < 1000000000L then eVal <- eVal * 10L + (c - 48L)
+                                        eDigits <- 1L
+                                    elif c = 43L && eSign = 0L && eDigits = 0L then eSign <- 1L  // '+'
+                                    elif c = 45L && eSign = 0L && eDigits = 0L then eSign <- -1L // '-'
                                     else i <- i + len + 1L  // break
                                 elif c >= 48L && c <= 57L then
-                                    if hasDot = 1L then
-                                        fracPart <- fracPart * 10L + (c - 48L)
-                                        fracDiv <- fracDiv * 10L
-                                    else
+                                    // A digit that would overflow the int64 accumulator is past
+                                    // double precision: its place value is kept, and whether it was nonzero.
+                                    if result < 922337203685477580L then
                                         result <- result * 10L + (c - 48L)
+                                        if hasDot = 1L then scale <- scale - 1L
+                                    else
+                                        if c <> 48L then truncated <- 1L
+                                        if hasDot = 0L then scale <- scale + 1L
                                     valid <- 1L
                                 elif c = 46L && hasDot = 0L then  // '.'
                                     hasDot <- 1L
@@ -5059,41 +4917,117 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 else
                                     i <- i + len + 1L  // sentinel break
                                 i <- i + 1L
-                        // Check trailing chars are only whitespace
-                        let mutable trailOk = 1L
-                        if i > len then
-                            let actualEnd = i - len - 1L
-                            let mutable ti = actualEnd
-                            while ti < len do
-                                let tc = Str.get s ti
-                                if tc = 32L || tc = 9L || tc = 10L || tc = 13L then
-                                    ti <- ti + 1L
-                                else
-                                    trailOk <- 0L
-                                    ti <- len
-                        if valid = 1L && trailOk = 1L then
-                            if hasDot = 1L || hasE = 1L then
-                                // Float result: use float arithmetic
+                            if hasE = 1L && eDigits = 0L then valid <- 0L
+                        // i = len: every character was consumed (a sentinel break leaves i > len)
+                        if valid = 1L && i = len then
+                            if hasDot = 1L || hasE = 1L || scale > 0L then
+                                // Float result: up to 2^53 the significand is an exact double, and
+                                // so is 10^22, so one multiply or divide rounds correctly.
+                                let mutable ep = (if eSign = -1L then -eVal else eVal) + scale
+                                while result > 9007199254740992L && result % 10L = 0L do
+                                    result <- result / 10L
+                                    ep <- ep + 1L
+                                if result = 0L then ep <- 0L
                                 let mutable fval = FloatI.fromInt result
-                                if hasDot = 1L then
-                                    let frac = FloatI.div (FloatI.fromInt fracPart) (FloatI.fromInt fracDiv)
-                                    fval <- FloatI.add fval frac
+                                if truncated = 0L && result <= 9007199254740992L && ep >= -22L && ep <= 22L then
+                                    let mutable mul = one
+                                    let mutable steps = if ep < 0L then -ep else ep
+                                    while steps > 0L do
+                                        mul <- FloatI.mul mul ten
+                                        steps <- steps - 1L
+                                    if ep < 0L then fval <- FloatI.div fval mul
+                                    else fval <- FloatI.mul fval mul
+                                else
+                                    // Exact decimal arithmetic. The magnitude is 0.d1d2d3... * 10^point *
+                                    // 2^exponent, its digits at [head, tail) of a scratch string. A halfway
+                                    // case has at most 768 digits, so 800 and a sticky flag decide every
+                                    // rounding. Scaling adds fewer than 700 digits in front: 800 are free.
+                                    let room = if len - start < 800L then len - start else 800L
+                                    let digits = Str.open_ (Str.finish (Str.create (800L + room)))
+                                    // Str.create can trigger GC, so reopen from the tagged root before reading.
+                                    let text = Str.open_ value
+                                    let mutable head = 800L
+                                    let mutable tail = 800L
+                                    let mutable point = 0L
+                                    let mutable sticky = 0L
+                                    let mutable at = start
+                                    hasDot <- 0L
+                                    while at < len do
+                                        let c = Str.get text at
+                                        if c = 46L then hasDot <- 1L
+                                        elif c = 101L || c = 69L then at <- len
+                                        elif c <> 48L || tail > head then
+                                            if tail < 800L + room then
+                                                Str.set digits tail (c - 48L)
+                                                tail <- tail + 1L
+                                            elif c <> 48L then sticky <- 1L
+                                            if hasDot = 0L then point <- point + 1L
+                                        elif hasDot = 1L then point <- point - 1L
+                                        at <- at + 1L
+                                    point <- point + (if eSign = -1L then -eVal else eVal)
+                                    if point > 309L then fval <- 0x7FF0000000000000L
+                                    elif point < -323L then fval <- 0L
+                                    else
+                                        // Scale by powers of two until the integer part has 53 bits, or
+                                        // fewer at the subnormal exponent. No step passes the target.
+                                        let mutable exponent = 0L
+                                        let mutable whole = 0L
+                                        let mutable scaling = 1L
+                                        while scaling > 0L do
+                                            while tail - head > 800L || Str.get digits (tail - 1L) = 0L do
+                                                if Str.get digits (tail - 1L) <> 0L then sticky <- 1L
+                                                tail <- tail - 1L
+                                            whole <- 0L
+                                            if point <= 16L then
+                                                at <- head
+                                                while at < head + point do
+                                                    whole <- whole * 10L + (if at < tail then Str.get digits at else 0L)
+                                                    at <- at + 1L
+                                            scaling <- 0L
+                                            let mutable factor = 2L
+                                            if point > 16L || whole >= 9007199254740992L then
+                                                // Divide by 2^scaling: multiply by 5^scaling, move the point.
+                                                factor <- 5L
+                                                scaling <- 3L * (point - 17L) + 1L
+                                                if scaling < 1L then scaling <- 1L
+                                                if scaling > 25L then scaling <- 25L
+                                                exponent <- exponent + scaling
+                                                point <- point - scaling
+                                            elif whole < 4503599627370496L && exponent > -1074L then
+                                                scaling <- 3L * (16L - point)
+                                                if scaling < 1L then scaling <- 1L
+                                                if scaling > 59L then scaling <- 59L
+                                                if scaling > exponent + 1074L then scaling <- exponent + 1074L
+                                                exponent <- exponent - scaling
+                                            if scaling > 0L then
+                                                // 5^25 and 2^59 keep digit * multiplier + carry within int64.
+                                                let mutable multiplier = 1L
+                                                let mutable steps = scaling
+                                                while steps > 0L do
+                                                    multiplier <- multiplier * factor
+                                                    steps <- steps - 1L
+                                                let mutable carry = 0L
+                                                at <- tail
+                                                while at > head do
+                                                    at <- at - 1L
+                                                    carry <- carry + Str.get digits at * multiplier
+                                                    Str.set digits at (carry % 10L)
+                                                    carry <- carry / 10L
+                                                while carry > 0L do
+                                                    head <- head - 1L
+                                                    Str.set digits head (carry % 10L)
+                                                    carry <- carry / 10L
+                                                    point <- point + 1L
+                                        // Round to nearest, ties to even (the last kept digit is not zero).
+                                        let next = head + point
+                                        let digit = if next < tail then Str.get digits next else 0L
+                                        if digit > 5L || (digit = 5L && (sticky = 1L || tail > next + 1L || whole % 2L = 1L)) then
+                                            whole <- whole + 1L
+                                        // Adding `whole` with its leading bit carries into the exponent field.
+                                        if exponent > 971L then fval <- 0x7FF0000000000000L
+                                        else fval <- ((exponent + 1074L) <<< 52) + whole
                                 if neg = 1L then
                                     fval <- fval ^^^ 0x8000000000000000L  // flip the sign bit (keeps -0)
-                                if hasE = 1L then
-                                    let mutable ep = eVal * eSign
-                                    let mutable mul = FloatI.fromInt 1L
-                                    let ten = FloatI.fromInt 10L
-                                    if ep > 0L then
-                                        while ep > 0L do
-                                            mul <- FloatI.mul mul ten
-                                            ep <- ep - 1L
-                                        fval <- FloatI.mul fval mul
-                                    elif ep < 0L then
-                                        while ep < 0L do
-                                            mul <- FloatI.mul mul ten
-                                            ep <- ep + 1L
-                                        fval <- FloatI.div fval mul
                                 Num.create fval
                             else
                                 let v = if neg = 1L then -result else result

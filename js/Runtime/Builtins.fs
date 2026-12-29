@@ -14865,7 +14865,19 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
         let coerce_equal (a: Val) (b: Val) =
             if coerce_isBigInt a || coerce_isBigInt b then
                 if int32 a <> 2 && int32 b <> 2 && coerce_bigCmp a b = 0L then 5L else 4L
-            else callIndirect2 looseEqOrig (int64 a) (int64 b)
+            else
+                // A string against a number or boolean compares as ToNumber(string).
+                let kindA = coerce_heapTag (int64 a)
+                let kindB = coerce_heapTag (int64 b)
+                let immA = (int64 a) &&& 7L
+                let immB = (int64 b) &&& 7L
+                if kindA = 1L && (kindB = 0L || immB = 1L || immB = 4L || immB = 5L) then
+                    let na = Val (int32 (callIndirect1 toNumberOrig (int64 a)))
+                    callIndirect2 looseEqOrig (int64 na) (int64 b)
+                elif kindB = 1L && (kindA = 0L || immA = 1L || immA = 4L || immA = 5L) then
+                    let nb = Val (int32 (callIndirect1 toNumberOrig (int64 b)))
+                    callIndirect2 looseEqOrig (int64 a) (int64 nb)
+                else callIndirect2 looseEqOrig (int64 a) (int64 b)
 
         /// Object, function, array or regexp: a value ToPrimitive has to convert.
         let coerce_isObject (value: int64) =
@@ -15043,7 +15055,10 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             else
                 let objA = coerce_isObject (int64 a)
                 let objB = coerce_isObject (int64 b)
-                if objA && not objB && (int64 b) <> int64 jsNull && (int64 b) <> int64 jsUndefined then
+                if objA && objB then
+                    // Growth forwards an object: two different words can name the same one.
+                    if coerce_liveBits (int64 a) = coerce_liveBits (int64 b) then 5L else 4L
+                elif objA && not objB && (int64 b) <> int64 jsNull && (int64 b) <> int64 jsUndefined then
                     let pa = coerce_toPrimitive a 0L
                     coerce_equal pa b
                 elif objB && not objA && (int64 a) <> int64 jsNull && (int64 a) <> int64 jsUndefined then

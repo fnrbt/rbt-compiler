@@ -182,7 +182,59 @@ logical(1,2);
 var obj = { valueOf: function() { throw 1; } };
 var equal = logical({valueOf:function(){ ++conversions; return '1'; }},1);
 var different = logical(-1,1);
-(compare(null,257,1) === 21 && compare(undefined,0,255) === 37 &&
+// 3 = equal, 0 = unequal, in value and branch position; -1 = the two disagree.
+function loose(a,b) {
+    var eq = a == b, ne = a != b, taken = 0;
+    if (a == b) taken += 1;
+    if (a != b) taken += 0; else taken += 2;
+    return eq === !ne && taken === (eq ? 3 : 0) ? taken : -1;
+}
+function both(a,b,want) { return loose(a,b) === want && loose(b,a) === want; }
+function allPairs(pairs,want) {
+    for (var i = 0; i < pairs.length; i++)
+        if (!both(pairs[i][0], pairs[i][1], want)) return false;
+    return true;
+}
+function numericStrings() {
+    var zeros = '';
+    for (var i = 0; i < 350; i++) zeros += '0';
+    return allPairs([[1.14,'1.14'], [-1.14,'-1.14'], [1.14,'114e-2'], [1.14,'1.1400000000000000000'],
+                     [0.015,'.015'], [0.14,'.14'], [1.4142135623730951,'1.4142135623730951'],
+                     [1,'0.' + zeros + '1e351'], [1.5,'0.' + zeros + '15e351'],
+                     [0,'1e-324'], [5e-324,'5e-324'], [0,'-0.0'],
+                     [1.7976931348623157e308,'1.7976931348623157e308'], [-1.7976931348623157e308,'-1.7976931348623157e308'],
+                     [Infinity,'1.7976931348623159e308'], [-Infinity,'-1e309'], [1e23,'1e23'],
+                     [5e-324,'3e-324'], [0,'2e-324'], [2.225073858507201e-308,'2.225073858507201e-308'],
+                     [2.2250738585072014e-308,'2.2250738585072014e-308'],
+                     [9007199254740992,'9007199254740993.' + zeros], [9007199254740996,'9007199254740995.' + zeros],
+                     [9007199254740994,'9007199254740993.' + zeros + zeros + zeros + '1']], 3) &&
+           allPairs([[1.7976931348623157e308,'1.7976931348623155e308'], [1.7976931348623157e308,'1.7976931348623159e308'],
+                     [5e-324,'2e-324']], 0) &&
+           allPairs([[1.14,'1.15'], [1,'(1)'], [0,'5e-324'], [1,'0.' + zeros + '1e350']], 0) &&
+           allPairs([[1.5,'1.5'], [1,'1'], [-7,' -7\n'], [0,''], [0,' \t '], [-0,'0'], [0,'-0'],
+                     [0.5,'.5'], [5,'5.'], [100,'1e2'], [100,'1E+2'], [0.015,'1.5e-2'], [16,'0x10'],
+                     [2.5,'\u00a02.5\u00a0'], [0,'0e9999'], [0,'1e-99999999999999999999'],
+                     [Infinity,'1e99999999999999999999'], [-Infinity,'-Infinity '],
+                     [1e20,'100000000000000000000'], [true,'1.0'], [false,'0']], 3) &&
+           allPairs([[1.5,'1.25'], [1,'1.5'], [1,'1x'], [1.5,'1.5x'], [1.5,'1.5.'], [1,'1 2'],
+                     [1,'1e'], [1,'1e+'], [10,'1e+-1'], [10,'1e1+'], [1,'--1'], [0,'.'], [0,'+'],
+                     [16,'0x10g'], [Infinity,'Infinityx'], [NaN,'NaN'], [NaN,'1'], [true,'2'],
+                     ['1.5','1.50'], [null,'0'], [undefined,'']], 0);
+}
+function grownAliases() {
+    var a = [], twin = [], holder = {ref:a}, list = [a], captured = a;
+    var read = function() { return captured; };
+    var o = {valueOf:function(){ throw 1; }}, objectHolder = {ref:o};
+    for (var i = 0; i < 40; i++) {
+        a.push(i); twin.push(i); o['p' + i] = i;
+        if (!both(a, holder.ref, 3) || !both(list[0], a, 3) || !both(read(), a, 3) ||
+            !both(o, objectHolder.ref, 3) || !both(a, twin, 0) || !both(o, a, 0)) return false;
+    }
+    return both(a, holder.ref, 3) && both(list[0], a, 3) && both(read(), holder.ref, 3) &&
+           both(read(), list[0], 3) && both(o, objectHolder.ref, 3) &&
+           both(a, twin, 0) && both(holder.ref, twin, 0) && both(o, a, 0) && both(holder.ref, null, 0);
+}
+(numericStrings() && grownAliases() && compare(null,257,1) === 21 && compare(undefined,0,255) === 37 &&
  compare(obj,0,0) === 26 && compare(false,0,1) === 42 &&
  compare('',1,1) === 26 && compare(NaN,1,0) === 42 &&
  equal[0] === 1 && equal[1] === 2 && conversions === 2 &&
