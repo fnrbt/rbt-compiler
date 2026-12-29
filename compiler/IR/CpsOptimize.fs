@@ -737,6 +737,7 @@ type private ContinuationDef = {
     Kind: LambdaKind
     Params: Ident list
     Body: CpsExpr
+    Entry: CpsExpr
 }
 
 type private ContinuationFacts = {
@@ -750,8 +751,9 @@ let private collectContinuationFacts (program: CpsProgram) =
     let unsafe = System.Collections.Generic.HashSet<Ident>()
     let directCalls = System.Collections.Generic.Dictionary<Ident, int>()
 
-    let addDef name kind pars contBody =
-        defs.[name] <- { Kind = kind; Params = pars; Body = contBody }
+    let addDef name kind pars contBody entry =
+        if not (defs.TryAdd(name, { Kind = kind; Params = pars; Body = contBody; Entry = entry })) then
+            unsafe.Add name |> ignore
         match kind with
         | OneShot -> ()
         | Escaping -> unsafe.Add name |> ignore
@@ -766,7 +768,7 @@ let private collectContinuationFacts (program: CpsProgram) =
     let operandNames = Pooled<Ident>.Rent()
     iterProgram (fun node ->
         match node with
-        | CpsLetCont(name, pars, kind, contBody, _) -> addDef name kind pars contBody
+        | CpsLetCont(name, pars, kind, contBody, entry) -> addDef name kind pars contBody entry
         | CpsAppCont(name, _) -> addDirectCall name
         | _ -> ()
         visitOperands (function CpsVar v -> operandNames.Push v | CpsConst _ -> ()) operandNames.Push node) program
@@ -791,16 +793,26 @@ let private safeOneShotContinuation facts name kind =
 type private ContParamInfo = {
     Params: Ident list
     Keep: bool list
+    Constants: Map<Ident, CpsValue>
 }
 
-/// Which of `pars` the continuation body `expr` uses: for each parameter what
-/// recExprUsesContOrValue reports, from one walk for all of them instead of one
-/// walk per parameter. A bit of `active` is cleared below a binder of that
-/// parameter's name, exactly where that walk stops for it; the walk ends when
-/// every parameter is found. Parameters are compared by name directly: a
-/// continuation has a handful of them, and the walk hashes nothing.
-let private paramsUsedIn (pars: Ident list) (expr: CpsExpr) =
-    let names = List.toArray pars
+/// In k(p) = ... k(p), forwarding p to its own slot is not a demand.
+/// For a single entry k(literal), it also preserves the entry fact. Every
+/// recursive edge must agree, including edges below shadowing binders.
+let private parameterFacts facts name (def: ContinuationDef) =
+    let names = List.toArray def.Params
+    let mutable invariant = 0UL
+    let initial =
+        match def.Entry with
+        | CpsAppCont(k, args) when k = name && directCallCount facts name > 1 && args.Length = names.Length ->
+            let mutable i = 0
+            for arg in args do
+                match arg with
+                | CpsConst _ -> invariant <- invariant ||| (1UL <<< i)
+                | _ -> ()
+                i <- i + 1
+            args
+        | _ -> []
     let all = (1UL <<< names.Length) - 1UL
     let mutable found = 0UL
     let pending = System.Collections.Generic.Stack<struct (CpsExpr * uint64)>()
@@ -810,8 +822,15 @@ let private paramsUsedIn (pars: Ident list) (expr: CpsExpr) =
             if names.[i].Ns = v.Ns && System.String.Equals(names.[i].Name, v.Name) then bits <- bits ||| (1UL <<< i)
         bits
     let mutable active = 0UL
-    let inline useIdent v = found <- found ||| (bitOf v &&& active)
-    let inline useValue value = match value with CpsVar v -> useIdent v | CpsConst _ -> ()
+    let inline useIdent v =
+        // Direct callees and labels cannot be replaced by a value literal.
+        let bits = bitOf v &&& active
+        found <- found ||| bits
+        invariant <- invariant &&& ~~~bits
+    let inline useValue value =
+        match value with
+        | CpsVar v -> found <- found ||| (bitOf v &&& active)
+        | CpsConst _ -> ()
     let rec useValues values =
         match values with
         | [] -> ()
@@ -819,16 +838,16 @@ let private paramsUsedIn (pars: Ident list) (expr: CpsExpr) =
             useValue v
             useValues rest
     let shadowMany (vs: Ident list) mask = vs |> List.fold (fun m v -> m &&& ~~~(bitOf v)) mask
-    let defer tree mask = if mask &&& ~~~found <> 0UL then pending.Push(struct (tree, mask))
-    pending.Push(struct (expr, all))
-    while found <> all && pending.Count <> 0 do
+    let defer tree mask =
+        if invariant <> 0UL || mask &&& ~~~found <> 0UL then pending.Push(struct (tree, mask))
+    pending.Push(struct (def.Body, all))
+    while (invariant <> 0UL || found <> all) && pending.Count <> 0 do
         let struct (tree, mask) = pending.Pop()
         let mutable current = tree
         active <- mask
         let mutable running = true
         while running do
-            // Below this point no parameter still searched for is in scope.
-            if active &&& ~~~found = 0UL then running <- false
+            if invariant = 0UL && active &&& ~~~found = 0UL then running <- false
             else
             match current with
             | CpsLetVal(v, value, body) ->
@@ -907,6 +926,18 @@ let private paramsUsedIn (pars: Ident list) (expr: CpsExpr) =
                 active <- active &&& ~~~(bitOf k)
                 defer contBody (shadowMany contPars active)
                 current <- body
+            | CpsAppCont(k, args) when k = name && args.Length = names.Length ->
+                let mutable i = 0
+                for arg in args do
+                    let bit = 1UL <<< i
+                    match arg with
+                    | CpsVar p when active &&& bit <> 0UL && p = names.[i] -> ()
+                    | CpsConst _ when invariant &&& bit <> 0UL && arg = initial.[i] -> ()
+                    | _ ->
+                        useValue arg
+                        invariant <- invariant &&& ~~~bit
+                    i <- i + 1
+                running <- false
             | CpsAppCont(k, args) ->
                 useIdent k
                 useValues args
@@ -946,22 +977,36 @@ let private paramsUsedIn (pars: Ident list) (expr: CpsExpr) =
             | CpsHalt v ->
                 useValue v
                 running <- false
-    List.init names.Length (fun i -> found &&& (1UL <<< i) <> 0UL)
+    let constants =
+        if invariant &&& found = 0UL then Map.empty else
+        let mutable values = Map.empty
+        let mutable i = 0
+        for arg in initial do
+            if invariant &&& found &&& (1UL <<< i) <> 0UL then
+                values <- Map.add names.[i] arg values
+            i <- i + 1
+        values
+    let live = found &&& ~~~invariant
+    if live = all then ValueNone
+    else
+        ValueSome { Params = def.Params; Constants = constants
+                    Keep = List.init names.Length (fun i -> live &&& (1UL <<< i) <> 0UL) }
 
 let private collectContinuationParamInfo (facts: ContinuationFacts) =
     let result = System.Collections.Generic.Dictionary<Ident, ContParamInfo>()
     for KeyValue(name, def) in facts.Defs do
-        if safeOneShotContinuation facts name def.Kind then
-            let keep =
-                match def.Params with
-                | [] -> []
-                | pars when List.length pars < 64 -> paramsUsedIn pars def.Body
-                | pars -> pars |> List.map (fun p -> recExprUsesContOrValue p def.Body)
-            if List.length keep = List.length def.Params && List.exists not keep then
-                result.[name] <- { Params = def.Params; Keep = keep }
+        if not def.Params.IsEmpty && safeOneShotContinuation facts name def.Kind then
+            if def.Params.Length < 64 then
+                match parameterFacts facts name def with
+                | ValueSome info -> result.[name] <- info
+                | ValueNone -> ()
+            else
+                let keep = def.Params |> List.map (fun p -> recExprUsesContOrValue p def.Body)
+                if List.exists not keep then
+                    result.[name] <- { Params = def.Params; Keep = keep; Constants = Map.empty }
     result
 
-let private pruneContinuationParams factsFor (program: CpsProgram) =
+let private pruneContinuationParams substitute factsFor (program: CpsProgram) =
     // Most generated continuations have no parameters. Do not build use counts
     // and scan every continuation body when there is nothing to prune.
     let hasParams body =
@@ -973,12 +1018,17 @@ let private pruneContinuationParams factsFor (program: CpsProgram) =
     let mutable paramsRemoved = 0L
     let mutable argsRemoved = 0L
 
+    let project (keep: bool list) values =
+        let mutable rest = keep
+        values |> List.filter (fun _ ->
+            let take = rest.Head
+            rest <- rest.Tail
+            take)
+
     let filterArgs (name: Ident) (args: CpsValue list) =
         match info.TryGetValue name with
         | true, pinfo when pinfo.Keep.Length = args.Length ->
-            let kept =
-                List.zip pinfo.Keep args
-                |> List.choose (fun (keep, arg) -> if keep then Some arg else None)
+            let kept = project pinfo.Keep args
             argsRemoved <- argsRemoved + int64 (args.Length - kept.Length)
             kept
         | _ -> args
@@ -988,11 +1038,9 @@ let private pruneContinuationParams factsFor (program: CpsProgram) =
         | CpsLetCont(name, pars, kind, contBody, body) ->
             match info.TryGetValue name with
             | true, pinfo when pinfo.Params.Length = pars.Length ->
-                let kept =
-                    List.zip pinfo.Keep pars
-                    |> List.choose (fun (keep, p) -> if keep then Some p else None)
+                let kept = project pinfo.Keep pars
                 paramsRemoved <- paramsRemoved + int64 (pars.Length - kept.Length)
-                CpsLetCont(name, kept, kind, contBody, body)
+                CpsLetCont(name, kept, kind, substitute pinfo.Constants contBody, body)
             | _ -> e
         | CpsAppCont(name, args) ->
             let kept = filterArgs name args
@@ -1568,7 +1616,7 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
         let optimized, prunedParams, prunedArgs =
             runPass
                 "prune"
-                (fun () -> pruneContinuationParams factsFor current)
+                (fun () -> pruneContinuationParams substituteExpr factsFor current)
                 (fun (_, prunedParams, prunedArgs) -> $"params={prunedParams} args={prunedArgs}")
         current <- optimized
         stats <- addPassStats stats { emptyPassStats with ContinuationParamsRemoved = prunedParams; ContinuationArgsRemoved = prunedArgs }

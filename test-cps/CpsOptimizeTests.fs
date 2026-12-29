@@ -128,6 +128,38 @@ let private testDemandCascade () =
          | CpsLetVal(_, _, CpsLetPrim(_, _, _, CpsLetPrim(_, CpsOp (IDiv W64), _, CpsHalt(CpsConst 3L)))) -> true
          | _ -> false)
 
+let private testRecursiveArguments () =
+    let k, flag, x, unused = src "loop", src "flag", src "x", src "unused"
+    let entry = CpsAppCont(k, [CpsConst 1L; CpsVar(src "start"); CpsVar(src "seed")])
+    let recur value = CpsAppCont(k, [value; CpsVar(src "next"); CpsVar unused])
+    let loop kind back =
+        let body =
+            CpsIfRawBool(CpsVar flag,
+                CpsIfRawBool(CpsVar x, back, CpsHalt(CpsVar x)), intHalt 99L)
+        CpsLetCont(k, [flag; x; unused], kind, body, entry)
+    let run expr =
+        let result, _ =
+            optimizeProgramWithOptions { cleanupOnlyOptions with PruneContinuationParams = true }
+                { Functions = []; Main = expr }
+        result.Main
+    let expected =
+        CpsLetCont(k, [x], OneShot,
+            CpsIfRawBool(CpsVar x, CpsAppCont(k, [CpsVar(src "next")]), CpsHalt(CpsVar x)),
+            CpsAppCont(k, [CpsVar(src "start")]))
+    let keepsFlag back =
+        match run (loop OneShot back) with
+        | CpsLetCont(_, [p; q], _, CpsIfRawBool(CpsVar f, _, _), CpsAppCont(_, [CpsConst 1L; _])) ->
+            p = flag && q = x && f = flag
+        | _ -> false
+    let same = recur (CpsVar flag)
+    let escaping = loop Escaping same
+    expect "Recursive CPS drops forwarded-only parameters and folds invariant entry facts"
+        (run (loop OneShot same) = expected && run (loop OneShot (recur (CpsConst 1L))) = expected)
+    + expect "Recursive CPS respects changed, shadowed and escaping arguments"
+        (keepsFlag (CpsIfRawBool(CpsVar x, same, recur (CpsConst 0L)))
+         && keepsFlag (CpsLetVal(flag, CpsConst 0L, same))
+         && run escaping = escaping)
+
 let private testDeepSelfUseAfterShadowedBranch () =
     let k, p, x = src "again", src "parameter", src "tmp"
     // Shadowing in the first arm must not hide the recursive call in its sibling.
@@ -197,6 +229,7 @@ let runAll () =
       testCleanupCollapsesAliasChains
       testCleanupRespectsBinderShadowing
       testDemandCascade
+      testRecursiveArguments
       testDeepSelfUseAfterShadowedBranch
       testDeepUnchangedProgram
       testDeepAdminCascade
