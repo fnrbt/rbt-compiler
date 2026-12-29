@@ -1615,18 +1615,18 @@ let private gcBitmapFrameBytes (map: GcStackMap) =
     else gcBitmapOnlyFrameBytes map + (if map.ArgsArea then gcArgsAreaFrameBytes else 0)
 
 let private storeRootHomes (map: GcStackMap) =
-    map.RootHomes
-    |> Array.map (fun (loc, home) ->
+    // Stack roots are normally their own homes and need no code. Build the
+    // list backwards so that they cost no allocation either.
+    let homes = map.RootHomes
+    let mutable stores = []
+    for i = homes.Length - 1 downto 0 do
+        let loc, home = homes.[i]
         match loc with
-        | InReg reg -> storeRegToStackSlot home reg
-        | Stack offset when offset = home -> Nil
+        | InReg reg -> stores <- storeRegToStackSlot home reg :: stores
+        | Stack offset when offset = home -> ()
         | Stack offset ->
-            seqList [
-                loadStackSlotToReg offset Reg.R2
-                storeRegToStackSlot home Reg.R2
-            ])
-    |> Array.toList
-    |> seqList
+            stores <- loadStackSlotToReg offset Reg.R2 :: storeRegToStackSlot home Reg.R2 :: stores
+    if stores.IsEmpty then Nil else seqList stores
 
 let private reloadRootHomesExcept resultLoc (map: GcStackMap) =
     seqList [
@@ -3502,8 +3502,9 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
             System.Array.Sort(values, System.Comparison(fun a b ->
                 let byLength = if a.Join <> b.Join then compare a.Join b.Join else compare b.Points a.Points
                 if byLength <> 0 then byLength else compare a.VReg.Id b.VReg.Id))
-            // A 64-color window uses one word per point, independent of the
-            // total number of colors. There is no quadratic interference graph.
+            // A window (64 registers, or 32 homes per class) uses one word per
+            // point, independent of the total number of colors. There is no
+            // quadratic interference graph.
             let occupied = Array.zeroCreate<uint64> (point + 1)
             let colors = System.Collections.Generic.Dictionary<VReg, int>(values.Length)
             let conflictsAt (v: SpillLifetime) =
@@ -3557,28 +3558,33 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
                         else ctx.UsedCalleeSaved.Add reg |> ignore
                 pending <- values.Length - start
                 System.Array.Clear occupied
+            // Never overlay a tagged slot with an untraced word: the low color
+            // bit is the class. Classes can't share a home, so they don't
+            // interfere either. Each has half of every point's word: raw values
+            // the low 32 bits, roots the high 32.
             let mutable baseColor = 0
             let mutable count = 0
             while pending > 0 do
                 let mutable deferred = 0
                 for i = start to start + pending - 1 do
                     let v = values.[i]
-                    let conflicts = conflictsAt v
-                    if conflicts = System.UInt64.MaxValue then
+                    let cls = if isRootReg v.VReg then 1 else 0
+                    let shift = 32 * cls
+                    let available = ~~~(uint32 (conflictsAt v >>> shift))
+                    if available = 0u then
                         values.[deferred] <- v
                         deferred <- deferred + 1
                     else
-                        let bit = System.Numerics.BitOperations.TrailingZeroCount(~~~conflicts)
-                        // Never overlay a tagged slot with an untraced word.
-                        let color = 2 * (baseColor + bit) + (if isRootReg v.VReg then 1 else 0)
+                        let bit = System.Numerics.BitOperations.TrailingZeroCount available
+                        let color = 2 * (baseColor + bit) + cls
                         colors.Add(v.VReg, color)
                         count <- max count (color + 1)
-                        reserve v bit
+                        reserve v (shift + bit)
                 pending <- deferred
                 start <- 0
                 if deferred > 0 then
                     System.Array.Clear occupied
-                    baseColor <- baseColor + 64
+                    baseColor <- baseColor + 32
             ctx.SpillColors <-
                 Some { Colors = colors; Offsets = Array.zeroCreate count
                        RegisterBindings = System.Collections.Generic.HashSet(); PeakLive = peak }
@@ -6967,14 +6973,6 @@ let private negateTaggedBool negate =
         seqList [Instr(movImmBest Reg.R2 1L); Instr(Mc.xorR Reg.R0 Reg.R2)]
     else Nil
 
-let private looseEqualityMiss ctx builtins a b negate =
-    seqList [
-        loadAtomTo ctx a Reg.R0
-        loadAtomTo ctx b Reg.R1
-        binaryMiss (BuiltinRegistry.getAddress builtins "loose_eq")
-        negateTaggedBool negate
-    ]
-
 /// Shared leaf: loose equality of R0 and R1 where no coercion, number or string
 /// comparison is needed. R2 = 1 and R0 = tagged a == b on a hit; R2 = 0 with
 /// R0/R1 intact on a miss. Clobbers nothing else, and cannot allocate or collect.
@@ -6983,6 +6981,7 @@ let private looseEqualityLeaf =
         asmBytes (fun asm ->
             let differ = asm.NewLabel()
             let aNullish = asm.NewLabel()
+            let aTagged = asm.NewLabel()
             let retEqual = asm.NewLabel()
             let retUnequal = asm.NewLabel()
             let slow = asm.NewLabel()
@@ -6993,9 +6992,9 @@ let private looseEqualityLeaf =
             // Object(2), Function(3), Array(4) and RegExp(6) compare by identity.
             // A Symbol(5) can equal its wrapper object; a forwarded reference (7)
             // can name the same object as a different word.
-            let requireObject reg =
+            let requireObject reg tagged =
                 asm.Branch(CZero reg, slow)
-                asm.Branch(CTest(false, Machine.W64, reg, Imm Value.tagMask), slow)
+                asm.Branch(CTest(false, Machine.W64, reg, Imm Value.tagMask), tagged)
                 asm.Emit(Mc.ld8x Reg.R2 heapBaseReg reg 1 0)
                 asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 5L), slow)
                 asm.Emit(Mc.subImm Reg.R2 2)
@@ -7014,8 +7013,16 @@ let private looseEqualityLeaf =
             // Null and undefined equal each other and nothing else.
             branchNullish Reg.R0 aNullish
             branchNullish Reg.R1 retUnequal
-            requireObject Reg.R0
-            requireObject Reg.R1
+            requireObject Reg.R0 aTagged
+            requireObject Reg.R1 slow
+            asm.Jump(retUnequal)
+            // Different words are unequal if both are Smis. Test the whole tag:
+            // true is odd too, and coerces to a number. Only operands that would
+            // otherwise miss get here, so object comparisons do not pay for it.
+            asm.Bind aTagged
+            for reg in [Reg.R0; Reg.R1] do
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 reg (Imm Value.tagMask))
+                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R2, Imm Value.smiTag), slow)
             asm.Jump(retUnequal)
             asm.Bind aNullish
             branchNullish Reg.R1 retEqual
@@ -7031,18 +7038,21 @@ let private looseEqualityLeaf =
             asm.Emit(Mc.zero Reg.R2)
             asm.Bind fin))
 
-/// The non-Smi arm of a fused loose-equality branch. Roots are published only
-/// when the leaf misses; a hit touches only the scratch registers R0-R2.
-let private looseEqualityFallback ctx builtins a b negate =
+/// Loose equality as a tagged boolean in R0: a materialized result, or the
+/// non-Smi arm of a fused branch. Roots are published only when the leaf
+/// misses; a hit touches only the scratch registers R0-R2. `loaded` asserts
+/// that every entry already has a in R0 and b in R1.
+let private looseEqualityFallback ctx builtins a b negate loaded =
     let p = freshGuardLabel "loose_eq"
     let slowLabel = p + "_slow"
     let doneLabel = p + "_done"
     LabelBlock [
         (p + "_fast", seqList [
-            loadAtomTo ctx a Reg.R0
-            loadAtomTo ctx b Reg.R1
-            sharedProbe LooseEqualityProbe (looseEqualityLeaf ())
-            Br(Cond.CZero Reg.R2, slowLabel, doneLabel)
+            if not loaded then
+                yield loadAtomTo ctx a Reg.R0
+                yield loadAtomTo ctx b Reg.R1
+            yield sharedProbe LooseEqualityProbe (looseEqualityLeaf ())
+            yield Br(Cond.CZero Reg.R2, slowLabel, doneLabel)
         ])
         (slowLabel, seqList [
             binaryMiss (BuiltinRegistry.getAddress builtins "loose_eq")
@@ -8302,69 +8312,7 @@ let rec private genPrimopWithCallerSaved
     | LowJsOp((JsEq | JsNe) as op), [a; b] when knownSmi ctx a && knownSmi ctx b ->
         smiComparisonValue ctx a b (if op = JsEq then Machine.Eq else Machine.Ne)
     | LowJsOp((JsEq | JsNe) as op), [a; b] ->
-        // Loose equality / inequality: collapsed into a single asmBytes fast path.
-        let yes, no = (match op with JsNe -> 4L, 5L | _ -> 5L, 4L)
-        let fastBytes =
-            asmBytes (fun asm ->
-                let differ = asm.NewLabel()
-                let nanTest = asm.NewLabel()
-                let nulB = asm.NewLabel()
-                let retTrue = asm.NewLabel()
-                let retFalse = asm.NewLabel()
-                let slow = asm.NewLabel()
-                let fin = asm.NewLabel()
-                asm.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R0, Rg Reg.R1), differ)
-                // Bit-equal: only a heap number can be NaN.
-                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm 7L))
-                asm.Branch(CNotZero Reg.R2, retTrue)
-                asm.Branch(CZero Reg.R0, retTrue)
-                asm.Emit(Mc.ld8x Reg.R2 heapBaseReg Reg.R0 1 0)
-                asm.Branch(CNotZero Reg.R2, retTrue)
-                asm.Bind nanTest
-                asm.Emit(Masm.alu Add Machine.W64 Reg.R2 Reg.R0 (Rg heapBaseReg))
-                asm.Emit(Masm.fLoad Machine.Double FReg.F0 (Mem.at Reg.R2 4))
-                asm.Emit(Mc.setCond (CFloat(FUnordered, Machine.Double, FReg.F0, FReg.F0)) Reg.R2)
-                asm.Branch(CNotZero Reg.R2, retFalse)
-                asm.Jump(retTrue)
-                asm.Bind differ
-                // Both Smi (or either odd tag): slow path handles mixed/string/bigint/ToPrimitive.
-                asm.Emit(Masm.alu Or Machine.W64 Reg.R2 Reg.R0 (Rg Reg.R1))
-                asm.Emit(Mc.andImm Reg.R2 1)
-                asm.Branch(CNotZero Reg.R2, slow)
-                // Check if a is null(2) or undefined(3)
-                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm -2L))
-                asm.Emit(Mc.subImm Reg.R2 2)
-                asm.Branch(CNotZero Reg.R2, slow)
-                asm.Bind nulB
-                asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R1 (Imm -2L))
-                asm.Emit(Mc.subImm Reg.R2 2)
-                asm.Branch(CNotZero Reg.R2, retFalse)
-                asm.Bind retTrue
-                asm.Emit(movImmBest Reg.R0 yes)
-                asm.Emit(movImmBest Reg.R2 1L)
-                asm.Jump(fin)
-                asm.Bind retFalse
-                asm.Emit(movImmBest Reg.R0 no)
-                asm.Emit(movImmBest Reg.R2 1L)
-                asm.Jump(fin)
-                asm.Bind slow
-                asm.Emit(Mc.zero Reg.R2)
-                asm.Bind fin)
-        seqList [
-            loadAtomTo ctx a Reg.R0
-            loadAtomTo ctx b Reg.R1
-            LabelBlock [
-                ("eq_fast", seqList [
-                    Instr(fastBytes)
-                    Br(Cond.CZero Reg.R2, "eq_slow", "eq_done")
-                ])
-                ("eq_slow", seqList [
-                    looseEqualityMiss ctx builtins a b (op = JsNe)
-                    Goto "eq_done"
-                ])
-                ("eq_done", Nil)
-            ]
-        ]
+        looseEqualityFallback ctx builtins a b (op = JsNe) false
 
     | LowJsOp(JsLt), [a; b] -> genJsRelationalCore ctx builtins a b Machine.Lt false
     | LowJsOp(JsLe), [a; b] -> genJsRelationalCore ctx builtins a b Machine.Le false
@@ -8810,7 +8758,11 @@ let private tryDirectJsCmpBranch (ctx: AllocCtx) (builtins: BuiltinRegistry) (vr
             | Lit k, other | other, Lit k when k = Value.nullBits || k = Value.undefinedBits ->
                 let load = seqList [loadAtom ctx other; Instr(Mc.andImm Reg.R0 -2)]
                 Some(BranchPackPredicate(load, CCmp(cc, Machine.W32, Reg.R0, Imm Value.nullBits)))
-            | _ -> make cc (fun () -> looseEqualityFallback ctx builtins a b (cc = Machine.Ne))
+            | _ ->
+                // For two vregs smiComparison loads a into R0 and b into R1, and
+                // the tag guards of BranchJsCmp write only R2 before the fallback.
+                let loaded = match a, b with Vreg _, Vreg _ -> true | _ -> false
+                make cc (fun () -> looseEqualityFallback ctx builtins a b (cc = Machine.Ne) loaded)
         | _ -> None
     | _ -> None
 
