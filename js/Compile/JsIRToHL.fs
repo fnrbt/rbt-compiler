@@ -2665,11 +2665,21 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
         let mutable childNodes = 0
         let mutable arithmetic = 0
         let mutable writes = 0
-        let dominated () =
+        let mutable namedReads = 0
+        let dominated condition =
+            // Null-terminated traversals often have no arithmetic. Count the
+            // named reads (including the test) that can use guarded ICs, but
+            // don't let them offset allocations, deletes or excess calls.
+            let traversal =
+                match condition with
+                | Some (EBinary((Js.Lang.Ast.Ne | Js.Lang.Ast.StrictNe), ELiteral LNull, _))
+                | Some (EBinary((Js.Lang.Ast.Ne | Js.Lang.Ast.StrictNe), _, ELiteral LNull)) ->
+                    allocCount = 0 && slowOpCount = 0 && namedReads >= callCount + writes
+                | _ -> false
             // Count useful work, not the JSIR temporaries for moving values.
             // A constructor incurs both a call and an allocation. A single
             // accumulator update still justifies one callback, not a chain.
-            requireProfitable && arithmetic < callCount + allocCount + slowOpCount + writes
+            requireProfitable && arithmetic < callCount + allocCount + slowOpCount + writes && not traversal
         let bump () =
             visited <- visited + 1
             if effectiveMaxNodes > 0 && visited + childNodes > effectiveMaxNodes then abort <- true
@@ -2717,6 +2727,7 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                     if not (Set.contains n safeRealmIntrinsicIndices) then abort <- true
                 | ERead(_, _, true) -> abort <- true
                 | ERead(b, k, false) ->
+                    match k with Named _ -> namedReads <- namedReads + 1 | _ -> ()
                     visitExpr b
                     if not abort then visitKey k
                 | EDelete(b, k) ->
@@ -2851,7 +2862,7 @@ let isTierLoopWorthProbing (maxNodes: int) (backedgeThreshold: int) (siteId: int
                     // Counting to the next callback is not work in the body.
                     arithmetic <- 0
                     if not abort then visitStmts body
-                    if dominated () then abort <- true
+                    if dominated cond then abort <- true
                     if not abort then visitStmts rest
             | SLoop(s, _, _, _, _, _) :: _ when s = siteId ->
                 abort <- true
