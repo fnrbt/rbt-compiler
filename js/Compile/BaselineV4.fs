@@ -58,7 +58,7 @@ type JitCompiler = RjsJitCompiler
 //   targets; nothing ever pushes a single 8-byte word.
 //
 // THREADED WORDS
-//   A word is a shared code blob called from function bodies (`CallWord`).
+//   A word is a shared code blob called from function bodies (`CallAbs`).
 //   A word that calls anything (builtin, collector, native) is FRAMED: it runs
 //   `enterFrame` before calling out (on AArch64 that saves the link register)
 //   and `leaveFrame` before returning; inside it the JS frame pointer is [FP]
@@ -5949,6 +5949,13 @@ let private compileCallFromStackWord (jit: JitCompiler) hasReceiver (entries: in
     buf.Mode <- FramedWord
     buf.AdjustSp(-16)
     buf.Asm.Store(W64, Mem.at Reg.FP -8, Reg.R15)
+    // The low 16 bits already cover maxCallArgumentCount. Keep the site
+    // index in the same immediate, zero when this call has no profile.
+    let record = hasReceiver && JsIRToHL.Feedback.enabled
+    if record then
+        buf.Mov(Reg.R9,Reg.R8)
+        buf.Shr(Reg.R9,16)
+        buf.And32(Reg.R8,65535)
     buf.Mov(Reg.R7, Reg.R8)
     let fixedSlots = if hasReceiver then 2 else 1
     emitValueStackDepthCheckCountedSlots buf fixedSlots Reg.R7
@@ -5969,6 +5976,19 @@ let private compileCallFromStackWord (jit: JitCompiler) hasReceiver (entries: in
 
     let slowPatches = ResizeArray<Site>()
     emitDirectCallTarget buf slowPatches
+    if record then
+        let skip = buf.Branch(C.isZero Reg.R9)
+        buf.Shl(Reg.R9,4)
+        buf.MovImm(Reg.R11,Js.Runtime.FuncTable.tierSiteAddress 0)
+        buf.AddR(Reg.R9,Reg.R11)
+        buf.Load(Reg.R11,Reg.R9,0)
+        let same = buf.Branch(C.cmpR Eq Reg.R11 Reg.R8)
+        let first = buf.Branch(C.isZero Reg.R11)
+        buf.MovImm(Reg.R8,-1L)
+        buf.PatchHere first
+        buf.Store(Reg.R9,0,Reg.R8)
+        buf.PatchHere same
+        buf.PatchHere skip
 
     // [SP] this, [SP+8] argCount, [SP+16] [closure], args...
     buf.LeaX(Reg.R11, Reg.R7, Reg.R2, 1, 0)
@@ -8365,7 +8385,7 @@ let private emitCreateArrayFromStackInline emitter count =
     emitter.Buffer.MovImm32(Reg.R8, (uint32 count))
     emitThreadedCallNoLiveCache emitter (getArrayFromStackWord emitter.Jit)
 
-let private emitCountedCallInlineCore emitter count fixedSlots word (icSlotAddrOpt: int64 option) =
+let private emitCountedCallInlineCore emitter count fixedSlots word (icSlotAddrOpt: int64 option) site =
     if count > maxCallArgumentCount then
         // The target, receiver, and all argument expressions have already run.
         // Do not truncate the count, allocate a malformed array, or enter the callee.
@@ -8374,7 +8394,9 @@ let private emitCountedCallInlineCore emitter count fixedSlots word (icSlotAddrO
         emitNullaryBuiltinInline emitter "js_throw_range_error"
     else
         emitValueStackEffectSave emitter
-        emitter.Buffer.MovImm32(Reg.R8, uint32 count)
+        let packed = (int64 site <<< 16) ||| int64 count
+        if site <= 65535 then emitter.Buffer.MovImm32(Reg.R8,uint32 packed)
+        else emitter.Buffer.MovImm(Reg.R8,packed)
         match icSlotAddrOpt with
         | Some addr ->
             emitFlushStackCache emitter
@@ -8387,12 +8409,12 @@ let private emitCountedCallInlineCore emitter count fixedSlots word (icSlotAddrO
         emitValueStackEffectCheck emitter (-((count + fixedSlots - 1) * 8))
 
 let private emitCallFromStackInline emitter count =
-    emitCountedCallInlineCore emitter count 2 (getCallFromStackWord emitter true) None
+    emitCountedCallInlineCore emitter count 2 (getCallFromStackWord emitter true) None 0
 
 let private emitCallNoThisFromStackInline emitter count kind =
     match kind with
-    | Construct -> emitCountedCallInlineCore emitter count 1 (getConstructNoThisFromStackWord emitter.Jit) (Some (allocCallICSlot()))
-    | _ -> emitCountedCallInlineCore emitter count 1 (getCallFromStackWord emitter false) None
+    | Construct -> emitCountedCallInlineCore emitter count 1 (getConstructNoThisFromStackWord emitter.Jit) (Some (allocCallICSlot())) 0
+    | _ -> emitCountedCallInlineCore emitter count 1 (getCallFromStackWord emitter false) None 0
 
 let private emitObjectLiteralStaticInline emitter descriptorAddr =
     emitFlushStackCache emitter
@@ -9799,6 +9821,8 @@ and private compileFunctionBodyIntoSlot
             analyzeFunctionTree (Some concrete) layout.Locals concrete.Body
             |> buildFunctionLayouts layout.Tiering layout.GlobalLexicals layout.ParentEnvs
     let fn = concrete
+    if JsIRToHL.Feedback.enabled && layout.Tiering.IsSome then
+        JsIRToHL.Feedback.targets.[funcIdx] <- fn
     let slowConstruct = fn.Kind <> Ordinary || fn.IsArrow || fn.IsMethod || fnUsesNewTarget fn
 #if RJS_COMPILER_WORKER
     Js.Runtime.FuncTable.updateMetaSlowConstruct funcIdx slowConstruct
@@ -10576,6 +10600,8 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
             match key with
             | Named name ->
                 let icSlotAddr = allocNamedReadICSlot name
+                if JsIRToHL.Feedback.enabled && JsIRToHL.Feedback.shareFields then
+                    JsIRToHL.Feedback.fields.[expr] <- icSlotAddr
                 emitNamedReadIC jit emitter (propertyKeyOperand key) icSlotAddr
             | Computed(ELiteral(LString name)) ->
                 let icSlotAddr = allocNamedReadICSlot name
@@ -10607,7 +10633,7 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
         | Computed keyExpr -> yield emitExpr jit emitter keyExpr
         | _ -> emitPushBits jit emitter (propertyKeyBits key)
         emitThreadedCall emitter (getPropertyDeleteKeyWord jit)
-    | ECall(ERead(baseExpr, key, false), Some _, args, Method, _isOptional) ->
+    | ECall((ERead(baseExpr, key, false) as target), Some _, args, Method, _isOptional) ->
         yield emitExpr jit emitter baseExpr
         match key with
         | Named name ->
@@ -10624,7 +10650,19 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
             emitMethodValueReadInline emitter
         for arg in args do
             yield emitExpr jit emitter arg
+#if RJS_COMPILER_WORKER
+        match emitter.FunctionIndex with
+        | Some caller when JsIRToHL.Feedback.enabled && args.Length <= 1 && JsIRToHL.Feedback.targets.ContainsKey caller ->
+            let site = Js.Runtime.FuncTable.allocTierSite 0L
+            JsIRToHL.Feedback.sites.[target] <- site
+            RjsSession.lazyStubsOut.Add {
+                FtIdx = uint32 caller; Flags = RjsAbi.CallFeedbackDescriptor; Name = ""
+                SourceId = uint32 site; SourceStart = 0u; SourceEnd = 0u; StubCodeOffset = 0u }
+            emitCountedCallInlineCore emitter args.Length 2 (getCallFromStackWord emitter true) None site
+        | _ -> emitCallFromStackInline emitter args.Length
+#else
         emitCallFromStackInline emitter args.Length
+#endif
     | ECall(target, thisArg, args, kind, _isOptional) ->
         match target with
         | EFunction fn ->

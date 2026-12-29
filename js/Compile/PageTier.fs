@@ -89,12 +89,121 @@ let private wrapReturnAllocPtr (lastReg: int) (allocSlot: Low.Atom) (body: Low.E
         | _ when changed -> Low.mapChildren child node
         | _ -> node) body
 
+/// An unused postfix result needs only one ToNumeric, performed by
+/// js_increment/decrement on the slow arm. After IV specialization and
+/// jump cleanup, merge the Smi and overflow checks for remaining updates.
+let private foldUpdate uses freshInt node =
+    match node with
+    | Low.LetPrim(old, convert, [Low.Vreg src],
+        Low.LetPrim(mask, Low.LowOp(IAnd W64), [Low.Vreg a; Low.Lit Tag.Mask],
+         Low.LetPrim(test, Low.LowOp(ICmp(W64, Eq)), [Low.Vreg m; Low.Lit Tag.Smi],
+          Low.CaseRawBool(Low.Vreg t,
+           Low.LetPrim(next, Low.LowJsOp op, [Low.Vreg b; Low.Lit 9L], fast),
+           Low.LetPrim(result, slowOp, [Low.Vreg c], slow)))))
+        when Low.primopBuiltinName convert = Some "to_numeric" && src.Kind = ValueKind.Value
+             && old = a && old = b && old = c && mask = m && test = t
+             && uses old = 4 && uses mask = 2 && uses test = 2 ->
+        match op, Low.primopBuiltinName slowOp with
+        | JsAdd, Some "js_increment" | JsSub, Some "js_decrement" ->
+            let limit, delta = if op = JsAdd then 0x7ffffff9L, 8L else 0x80000001L, -8L
+            let fits, both = freshInt (), freshInt ()
+            let value = Low.Vreg src
+            let step = Low.LetPrim(next, Low.LowOp(IAdd W32), [value; Low.Lit delta], fast)
+            let fallback = Low.LetPrim(result, slowOp, [value], slow)
+            Low.LetPrim(mask, Low.LowOp(IAnd W32), [value; Low.Lit Tag.Mask],
+                Low.LetPrim(test, Low.LowOp(ICmp(W32, Eq)), [Low.Vreg mask; Low.Lit Tag.Smi],
+                    Low.LetPrim(fits, Low.LowOp(ICmp(W32, Ne)), [value; Low.Lit limit],
+                        Low.LetPrim(both, Low.LowOp(IAnd W32), [Low.Vreg test; Low.Vreg fits],
+                            Low.CaseRawBool(Low.Vreg both, step, fallback)))))
+        | _ -> node
+    | _ -> node
+
+/// Version straight-line arithmetic leaves ending in ToInt32. Keep low words
+/// through add/sub/mul only while every mathematical result is exactly
+/// representable in a double. Bit operations see that same low word, including
+/// for -0. Any non-Smi input or wide result replays the original, untouched JS.
+let private integerLeaf (f: Low.FunDef) maxReg returns =
+    let unchanged = f, maxReg, returns
+    match f.Body with
+    | Low.LetPrim(_,_,[_;_],Low.LetPrim(_,_,[_;_],Low.LetPrim(_,_,[_;_],_))) ->
+        let mutable next = maxReg
+        let fresh kind =
+            next <- next + 1
+            Low.VReg.stated next kind
+        let raw () = fresh ValueKind.Int
+        let facts = Collections.Generic.Dictionary<Low.VReg,struct (Low.Atom * int)>()
+        let mutable inputs = []
+        let mutable ops = []
+        let bind op x y =
+            let v = raw()
+            ops <- (v,op,[x;y]) :: ops
+            Low.Vreg v
+        // Each fact is a raw operand and a strict upper bound of 2^bits
+        // on its magnitude. The product uses the sum of the bit counts.
+        let lookup a =
+            match a with
+            | Low.Lit n when n &&& Tag.Mask = Tag.Smi && (n = int64 (int32 n) || n = int64 (uint32 n)) ->
+                let x = int64 (int32 n >>> 3)
+                ValueSome(struct (Low.Lit x, int (Numerics.BitOperations.Log2(uint64 (abs x))) + 1))
+            | Low.Vreg v ->
+                match facts.TryGetValue v with
+                | true,x -> ValueSome x
+                | _ when v.Kind = ValueKind.Value && List.contains v f.Params ->
+                    inputs <- a :: inputs
+                    let x = struct (bind (IShr W32) a (Low.Lit 3L), 29)
+                    facts.[v] <- x
+                    ValueSome x
+                | _ -> ValueNone
+            | _ -> ValueNone
+        let rec walk count last bitwise node =
+            match node with
+            | Low.LetPrim(v,prim,[a;b],tail) when count < 64 && v.Kind = ValueKind.Value ->
+                match lookup a, lookup b with
+                | ValueSome(struct (x,m)), ValueSome(struct (y,n)) ->
+                    let emit op bits bitwise =
+                        if bits > 53 then unchanged else
+                        let result = bind op x y
+                        facts.[v] <- struct (result,bits)
+                        walk (count+1) v bitwise tail
+                    match Low.normalizeSemanticPrimop prim,y with
+                    | Low.LowJsOp JsAdd,_ -> emit (IAdd W32) (max m n + 1) false
+                    | Low.LowJsOp JsSub,_ -> emit (ISub W32) (max m n + 1) false
+                    | Low.LowJsOp JsMul,_ -> emit (IMul W32) (m+n) false
+                    | Low.LowBuiltin "js_shr",Low.Lit k when k >= 0L && k < 32L -> emit (IShr W32) (32 - int k) true
+                    | Low.LowBuiltin "js_shl",Low.Lit k when k >= 0L && k < 32L -> emit (IShl W32) 32 true
+                    | Low.LowBuiltin "js_bitand",Low.Lit k when k >= 0L -> emit (IAnd W32) n true
+                    | Low.LowBuiltin "js_bitand",_ -> emit (IAnd W32) 32 true
+                    | Low.LowBuiltin "js_bitor",_ -> emit (IOr W32) 32 true
+                    | Low.LowBuiltin "js_bitxor",_ -> emit (IXor W32) 32 true
+                    | _ -> unchanged
+                | _ -> unchanged
+            | Low.Return(Low.Vreg v) when bitwise && last = v && count >= 2 * inputs.Length ->
+                let struct (answer,_) = facts.[v]
+                let slow = Low.Goto "integer_miss"
+                let biased = bind (ISub W32) answer (Low.Lit -268435456L)
+                let fits = bind (ICmpU(W32,Le)) biased (Low.Lit 536870911L)
+                let scaled = bind (IShl W32) answer (Low.Lit 3L)
+                let result = fresh ValueKind.Value
+                let mutable fast =
+                    Low.CaseRawBool(fits,Low.LetPrim(result,Low.LowOp(IOr W32),[scaled;Low.Lit Tag.Smi],Low.Return(Low.Vreg result)),slow)
+                for reg,op,args in ops do fast <- Low.LetPrim(reg,Low.LowOp op,args,fast)
+                for a in inputs do
+                    let mask,ok = raw(),raw()
+                    fast <- Low.LetPrim(mask,Low.LowOp(IAnd W32),[a;Low.Lit Tag.Mask],
+                                Low.LetPrim(ok,Low.LowOp(ICmp(W32,Eq)),[Low.Vreg mask;Low.Lit Tag.Smi],
+                                    Low.CaseRawBool(Low.Vreg ok,fast,slow)))
+                { f with Body = Low.MultiLabel ["integer_entry",[],fast; "integer_miss",[],f.Body] }, next, returns + 1
+            | _ -> unchanged
+        walk 0 f.Params.Head false f.Body
+    | _ -> unchanged
+
 /// B4 closures always supply themselves at [rbp+32], even when the closed
 /// optimized function doesn't capture anything. State the extra slot on the
 /// function, not the closure: JS metadata and every existing callee stay intact.
 /// The generic JS prologue handles missing and surplus arguments from argc.
 let private baselineCallableEntry allocSlot witness (f: Low.FunDef) =
     let maxReg, returns = scanMaxRegAndReturns f
+    let f, maxReg, returns = integerLeaf f maxReg returns
     // Closure conversion can already have inserted an unused env parameter
     // in an escaping, capture-free function. In that case the original B4
     // callee slot is exactly that parameter; inserting another shifts all args.
@@ -110,6 +219,14 @@ let private baselineCallableEntry allocSlot witness (f: Low.FunDef) =
         match Low.primopBuiltinName prim with
         | Some "baseline_closure_env" -> true
         | _ -> false
+    let occurrences = lazy (
+        let counts = Array.zeroCreate (maxReg + 1)
+        Low.iterRegisters (fun v -> counts.[v.Id] <- counts.[v.Id] + 1) f.Body
+        counts)
+    let mutable highest = maxReg + (if f.EnvParam then 0 else 1)
+    let freshInt () =
+        highest <- highest + 1
+        Low.VReg.stated highest ValueKind.Int
     let bodyWithEnv =
         Low.rewriteBottomUp (fun changed child node ->
             match node with
@@ -119,11 +236,14 @@ let private baselineCallableEntry allocSlot witness (f: Low.FunDef) =
                 Low.LetPrim(dst, prim, Low.Vreg envParam :: restArgs, child cont)
             | Low.LetPrim(_, prim, args, _) when isEnvSlotBuiltin prim ->
                 failwithf "baselineCallableEntry: expected placeholder 0L first arg for env builtin, got %A" args
+            | Low.LetPrim(_, prim, _, _) when Low.primopBuiltinName prim = Some "to_numeric" ->
+                foldUpdate (fun (v: Low.VReg) -> occurrences.Value.[v.Id]) freshInt
+                    (if changed then Low.mapChildren child node else node)
             | _ when changed -> Low.mapChildren child node
             | _ -> node) f.Body
     // rewriteBottomUp visits siblings right-to-left. Number its returns
     // backwards so the leftmost still receives the first fresh register.
-    let last = maxReg + (if f.EnvParam then 0 else 1) + returns
+    let last = highest + returns
     let body = wrapReturnAllocPtr last allocSlot bodyWithEnv
     let witnessed =
         match witness with

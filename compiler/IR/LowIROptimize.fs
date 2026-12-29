@@ -1856,11 +1856,19 @@ let private rewriteKnownLiterals (labelRefs: System.Collections.Generic.HashSet<
 // The original jump positions bound nested groups. A newly rewritten group
 // has no interval and falls back to an exact scan.
 type private LabelEdgeIndex = {
+    Defined: System.Collections.Generic.HashSet<string>
+    Protected: System.Collections.Generic.HashSet<string>
     Intervals: System.Collections.Generic.Dictionary<Expr, struct (int * int)>
     Positions: System.Collections.Generic.Dictionary<string, ResizeArray<int>>
 }
 
 let private indexLabelEdges expr =
+    let defined = System.Collections.Generic.HashSet<string>()
+    let protectedLabels = System.Collections.Generic.HashSet<string>()
+    // The index is keyed by label, not scope. A shadowed name cannot
+    // participate in a projection across groups, nor can an unwind target.
+    let define name =
+        if not (defined.Add name) then protectedLabels.Add name |> ignore
     let intervals =
         System.Collections.Generic.Dictionary<Expr, struct (int * int)>(HashIdentity.Reference)
     let positions = System.Collections.Generic.Dictionary<string, ResizeArray<int>>(System.StringComparer.Ordinal)
@@ -1873,8 +1881,12 @@ let private indexLabelEdges expr =
             intervals.[node] <- struct (start, position)
         else
             match node with
-            | MultiLabel _ ->
+            | MultiLabel blocks ->
+                for name, _, _ in blocks do define name
                 work.Push(struct (node, position))
+            | Label(name, _) -> define name
+            | PushCatch(name, _) | PushCatchFrame(_, name, _, _) | Throw(name, _) ->
+                protectedLabels.Add name |> ignore
             | Goto label | GotoArgs(label, _) ->
                 match positions.TryGetValue label with
                 | true, entries -> entries.Add position
@@ -1885,7 +1897,7 @@ let private indexLabelEdges expr =
                 position <- position + 1
             | _ -> ()
             iterExprSteps (fun child -> work.Push(struct (child, -1))) node
-    { Intervals = intervals; Positions = positions }
+    { Intervals = intervals; Positions = positions; Defined = defined; Protected = protectedLabels }
 
 let private edgeIndexMayTarget (index: LabelEdgeIndex) (paramsByLabel: Map<string, VReg list>) nested =
     match index.Intervals.TryGetValue nested with
@@ -1903,10 +1915,9 @@ let private edgeIndexMayTarget (index: LabelEdgeIndex) (paramsByLabel: Map<strin
                     else hi <- mid
                 lo < positions.Count && positions.[lo] < last)
 
-// Only consecutive LetAtoms immediately before a jump are implicit argument
-// assignments. Explicit GotoArgs are assigned afterwards (in parallel).
-// Return assignments newest first so boolean selectors need only the head.
-let private iterLabelEdges getIndex (blockParams: Map<string, VReg list>) (blocks: (string * VReg list * Expr) list) visit =
+// Keep applications as ordered arguments. Only a bare jump can rely on
+// implicit assignments in the consecutive LetAtoms immediately before it.
+let private iterLabelEdges index (blockParams: Map<string, VReg list>) (blocks: (string * VReg list * Expr) list) visit =
     let work = System.Collections.Generic.Stack<Expr>()
     for _, _, body in blocks do work.Push body
     while work.Count > 0 do
@@ -1920,130 +1931,45 @@ let private iterLabelEdges getIndex (blockParams: Map<string, VReg list>) (block
                 node <- body
             | _ -> scanning <- false
         match node with
-        | Goto label when Map.containsKey label blockParams -> visit label assignmentsRev
-        | GotoArgs(label, args) ->
-            match Map.tryFind label blockParams with
-            | Some pars when pars.Length = args.Length ->
-                visit label (List.fold2 (fun acc p arg -> (p, arg) :: acc) assignmentsRev pars args)
-            | Some _ -> visit label assignmentsRev
-            | None -> ()
-        | MultiLabel _ when not (edgeIndexMayTarget (getIndex()) blockParams node) -> ()
+        | Goto label when Map.containsKey label blockParams -> visit label None assignmentsRev
+        | GotoArgs(label, args) when Map.containsKey label blockParams -> visit label (Some args) assignmentsRev
+        | MultiLabel _ when not (edgeIndexMayTarget index blockParams node) -> ()
         | _ -> iterExprSteps (fun child -> work.Push child) node
 
-let private specializeConstantLabelParams expr =
-    let protectedLabels = collectReferencedLabels false expr
-    let mutable specialized = 0L
-    let mutable edgeIndex : LabelEdgeIndex option = None
-    let getIndex () =
-        match edgeIndex with
-        | Some index -> index
-        | None ->
-            let index = indexLabelEdges expr
-            edgeIndex <- Some index
-            index
+// Facts are universal over applications: a constant survives only if
+// every call supplies it. Bare jumps cannot project a multi-value payload.
+type private ApplicationFacts = { Constants: Map<VReg, int64>; CanSplit: bool }
 
-    let specializeMultiLabel group blocks =
-        let blockParams =
-            blocks
-            |> List.choose (fun (name, pars, _) ->
-                if List.isEmpty pars || protectedLabels.Contains name then None else Some(name, pars))
-            |> Map.ofList
-        let sites = System.Collections.Generic.Dictionary<string, ResizeArray<Map<VReg, Atom>>>(System.StringComparer.Ordinal)
-        if not blockParams.IsEmpty then
-            iterLabelEdges getIndex blockParams blocks (fun label assignmentsRev ->
-                let map = Map.ofList (List.rev assignmentsRev)
-                match sites.TryGetValue label with
-                | true, entries -> entries.Add map
-                | false, _ ->
-                    let entries = ResizeArray()
-                    entries.Add map
-                    sites.[label] <- entries)
-
-        let labelSpecs =
-            blocks
-            |> List.choose (fun (name, pars, _) ->
-                if pars.IsEmpty || protectedLabels.Contains name then
-                    None
-                else
-                    match sites.TryGetValue name with
-                    | false, _ -> None
-                    | true, entries when entries.Count = 0 -> None
-                    | true, entries ->
-                        let specs =
-                            pars
-                            |> List.choose (fun p ->
-                                let mutable value: int64 option = None
-                                let mutable ok = true
-                                let mutable i = 0
-                                while ok && i < entries.Count do
-                                    match Map.tryFind p entries.[i] with
-                                    | Some(Lit lit) ->
-                                        match value with
-                                        | None -> value <- Some lit
-                                        | Some existing when existing = lit -> ()
-                                        | Some _ -> ok <- false
-                                    | _ ->
-                                        ok <- false
-                                    i <- i + 1
-                                if ok then value |> Option.map (fun lit -> p, lit) else None)
-                        match specs with
-                        | [] -> None
-                        | _ -> Some(name, Map.ofList specs))
-            |> Map.ofList
-
-        if labelSpecs.IsEmpty then
-            group
-        else
-            let rewriteSites body =
-                // In postorder a LetAtom's immediately preceding result is
-                // its body. A non-LetAtom ends the implicit assignment chain;
-                // no fact from another block or branch can escape it.
-                let mutable implicitSpecs = Map.empty
-                rewriteBottomUp (fun changed child node ->
-                    match node with
-                    | Goto label ->
-                        implicitSpecs <- Map.tryFind label labelSpecs |> Option.defaultValue Map.empty
-                        node
-                    | LetAtom(v, atom, body) when not implicitSpecs.IsEmpty ->
-                        if Map.containsKey v implicitSpecs then child body
-                        elif changed || literalOperand implicitSpecs atom then
-                            LetAtom(v, withLiteral implicitSpecs atom, child body)
-                        else node
-                    | _ ->
-                        implicitSpecs <- Map.empty
-                        match node with
-                        | GotoArgs(label, args) ->
-                            match Map.tryFind label labelSpecs, Map.tryFind label blockParams with
-                            | Some specs, Some pars when pars.Length = args.Length ->
-                                let args' =
-                                    List.zip pars args
-                                    |> List.choose (fun (p, atom) ->
-                                        if Map.containsKey p specs then None else Some(withLiteral specs atom))
-                                GotoArgs(label, args')
-                            | Some specs, _ -> GotoArgs(label, withLiterals specs args)
-                            | _ -> node
-                        | _ -> if changed then mapChildren child node else node) body
-
-            let blocks' =
-                blocks
-                |> List.map (fun (name, pars, body) ->
-                    match Map.tryFind name labelSpecs with
-                    | Some specs ->
-                        specialized <- specialized + int64 specs.Count
-                        let struct (body', _, _) = rewriteKnownLiterals None specs body
-                        let pars' = pars |> List.filter (fun p -> not (Map.containsKey p specs))
-                        name, pars', rewriteSites body'
-                    | None ->
-                        name, pars, rewriteSites body)
-            MultiLabel blocks'
-
-    rewriteLabelGroups specializeMultiLabel expr, { emptyStats with LabelConstParamsSpecialized = specialized }
+let private applicationFacts index formals blocks =
+    let facts = System.Collections.Generic.Dictionary<string, ApplicationFacts>()
+    iterLabelEdges index formals blocks (fun name args assignments ->
+        let pars = formals.[name]
+        let seen, prior = facts.TryGetValue name
+        let literal known p arg =
+            match arg with
+            | Lit n when not seen || Map.tryFind p prior.Constants = Some n -> Map.add p n known
+            | _ -> known
+        let constants, canSplit =
+            match args with
+            | Some actuals when actuals.Length = pars.Length ->
+                List.fold2 literal Map.empty pars actuals, true
+            | Some _ -> Map.empty, false
+            | None ->
+                let known = pars |> List.fold (fun acc p ->
+                    match List.tryFind (fun (v, _) -> v = p) assignments with
+                    | Some (_, arg) -> literal acc p arg
+                    | None -> acc) Map.empty
+                match pars, assignments with
+                | [p], (v, arg) :: _ when v = p && arg <> Vreg p -> known, true
+                | _ -> known, false
+        facts.[name] <- { Constants = constants; CanSplit = canSplit && (not seen || prior.CanSplit) })
+    facts
 
 let private labelBoolParamSpecializationEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_BOOL_LABEL_PARAMS") <> "0"
 
-type private BoolLabelSpec = {
-    Param: VReg
+type private Selector = {
+    Slot: int
     TrueLabel: string
     FalseLabel: string
     Raw: bool
@@ -2052,128 +1978,134 @@ type private BoolLabelSpec = {
     Continuations: (string * VReg list * Expr) list
 }
 
-let private specializeBoolLabelParams enabled expr =
-    if not enabled then
-        expr, emptyStats
-    else
-        let protectedLabels = collectReferencedLabels false expr
-        let mutable specialized = 0L
-        let mutable edgeIndex : LabelEdgeIndex option = None
-        let getIndex () =
-            match edgeIndex with
-            | Some index -> index
-            | None ->
-                let index = indexLabelEdges expr
-                edgeIndex <- Some index
-                index
+// k(..., b, ...) = if b then t else f. Replace each application with
+// a branch to kt(payload) or kf(payload). All operands are already atoms.
+let private branchToSelector spec atom payload =
+    let jump label = if List.isEmpty payload then Goto label else GotoArgs(label, payload)
+    let known =
+        match atom with
+        | Lit n -> if spec.Raw then tryRawBoolLiteral n else tryTaggedBoolLiteral n
+        | Vreg _ -> None
+    match known with
+    | Some take -> jump (if take then spec.TrueLabel else spec.FalseLabel)
+    | None -> rebuildCase spec.Raw atom (jump spec.TrueLabel) (jump spec.FalseLabel)
 
-        let specializeMultiLabel group blocks =
+let private specializeLabelParams split functionParams expr =
+    let mutable constants = 0L
+    let mutable selectors = 0L
+    let index = lazy (indexLabelEdges expr)
+    let mutable lastId = -1
+    let fresh (p: VReg) =
+        if lastId < 0 then
+            lastId <- List.fold (fun n (v: VReg) -> max n v.Id) (exprMaxVReg expr) functionParams
+        lastId <- lastId + 1
+        VReg.like lastId p
+
+    let specializeGroup group blocks =
+        let formals =
+            blocks |> List.choose (function
+                | name, (_ :: _ as pars), _ when not (index.Value.Protected.Contains name) -> Some(name, pars)
+                | _ -> None) |> Map.ofList
+        if formals.IsEmpty then group else
+        let facts = applicationFacts index.Value formals blocks
+        let literals =
+            facts |> Seq.choose (fun kv ->
+                if kv.Value.Constants.IsEmpty then None else Some(kv.Key, kv.Value.Constants)) |> Map.ofSeq
+        let known name = Map.tryFind name literals |> Option.defaultValue Map.empty
+        let remaining name pars =
+            let values = known name
+            if values.IsEmpty then pars else List.filter (fun p -> not (Map.containsKey p values)) pars
+        let choose (name, pars, body) =
+            match facts.TryGetValue name with
+            | true, info when info.CanSplit ->
+                // A nested entry is transparent only if it cannot be re-entered.
+                // Do not lift sibling continuations across payload binders.
+                let branch, rest =
+                    match body with
+                    | MultiLabel ((entry, [], (CaseRawBool _ | CaseTaggedBool _ as test)) :: tail)
+                        when List.length pars = 1 && not (index.Value.Protected.Contains entry)
+                             && not (index.Value.Positions.ContainsKey entry) -> test, tail
+                    | _ -> body, []
+                match branch with
+                | CaseTaggedBool(Vreg p, t, f) | CaseRawBool(Vreg p, t, f)
+                    when not (Map.containsKey p info.Constants) && List.contains p pars
+                         && not (exprUsesVReg p t || exprUsesVReg p f)
+                         && not (rest |> List.exists (fun (_, ps, b) -> List.contains p ps || exprUsesVReg p b)) ->
+                    let yes, no = name + "$bool_true", name + "$bool_false"
+                    if index.Value.Defined.Contains yes || index.Value.Defined.Contains no
+                       || index.Value.Protected.Contains yes || index.Value.Protected.Contains no then None
+                    else
+                        Some(name, { Slot = remaining name pars |> List.findIndex ((=) p)
+                                     TrueLabel = yes; FalseLabel = no
+                                     Raw = (match branch with CaseRawBool _ -> true | _ -> false)
+                                     ThenBody = t; ElseBody = f; Continuations = rest })
+                | _ -> None
+            | _ -> None
+        let splits =
             match blocks with
-            | [] -> group
-            | (entryName, _, _) :: _ ->
-                let blockNames =
-                    blocks
-                    |> List.map (fun (name, _, _) -> name)
-                    |> Set.ofList
+            | _ :: targets when split && facts.Count > 0 -> targets |> List.choose choose |> Map.ofList
+            | _ -> Map.empty
+        if literals.IsEmpty && splits.IsEmpty then group else
+        // Rewrite the applications and definitions from the same projections.
+        // A bare jump's implicit assignments are consecutive in postorder.
+        let rewriteSites body =
+            let mutable implicitValues = Map.empty
+            rewriteBottomUp (fun changed child node ->
+                match node with
+                | Goto label ->
+                    implicitValues <- known label
+                    node
+                | LetAtom(v, atom, tail) when not implicitValues.IsEmpty ->
+                    if Map.containsKey v implicitValues then child tail
+                    elif changed || literalOperand implicitValues atom then
+                        LetAtom(v, withLiteral implicitValues atom, child tail)
+                    else node
+                | _ ->
+                    implicitValues <- Map.empty
+                    match node with
+                    | LetAtom(v, atom, Goto label) ->
+                        match Map.tryFind label splits with
+                        | Some spec when formals.[label] = [v] -> branchToSelector spec atom []
+                        | _ -> node
+                    | GotoArgs(label, args) ->
+                        let values = known label
+                        let actuals =
+                            if values.IsEmpty then args else
+                            List.zip formals.[label] args
+                            |> List.choose (fun (p, a) -> if Map.containsKey p values then None else Some a)
+                        match Map.tryFind label splits with
+                        | Some spec -> branchToSelector spec actuals.[spec.Slot] (List.removeAt spec.Slot actuals)
+                        | None when values.IsEmpty -> node
+                        | None -> GotoArgs(label, actuals)
+                    | _ -> if changed then mapChildren child node else node) body
+        let specialize (name, pars, body) =
+            let values = known name
+            let pars = remaining name pars
+            let rewrite b =
+                if values.IsEmpty then rewriteSites b else
+                let struct (b', _, _) = rewriteKnownLiterals None values b
+                rewriteSites b'
+            constants <- constants + int64 values.Count
+            match Map.tryFind name splits with
+            | None -> [name, pars, rewrite body]
+            | Some spec ->
+                selectors <- selectors + 1L
+                let payload = List.removeAt spec.Slot pars
+                // The two arms must not share SSA binders or GC identities.
+                let other = List.map fresh payload
+                let otherwise = rewrite spec.ElseBody
+                let renamed =
+                    if payload.IsEmpty then otherwise else
+                    let names = List.zip payload other |> Map.ofList
+                    let rename v = Map.tryFind v names |> Option.defaultValue v
+                    rewriteBottomUp (fun _ child -> mapNode rename child) otherwise
+                (spec.TrueLabel, payload, rewrite spec.ThenBody) ::
+                (spec.FalseLabel, other, renamed) ::
+                (spec.Continuations |> List.map (fun (n, ps, b) -> n, ps, rewriteSites b))
+        MultiLabel(List.collect specialize blocks)
 
-                let tryFreshPair name =
-                    let trueName = name + "$bool_true"
-                    let falseName = name + "$bool_false"
-                    if Set.contains trueName blockNames || Set.contains falseName blockNames then
-                        None
-                    else
-                        Some(trueName, falseName)
-
-                // A continuation can itself start a label group. Its entry
-                // is transparent only if no jump or unwind can re-enter it.
-                // Keep the remaining blocks once, shared by the two arms.
-                let selector p name body =
-                    let branch, rest =
-                        match body with
-                        | MultiLabel ((entry, [], (CaseRawBool _ | CaseTaggedBool _ as test)) :: tail)
-                            when not (protectedLabels.Contains entry)
-                                 && not ((getIndex()).Positions.ContainsKey entry) -> test, tail
-                        | _ -> body, []
-                    match branch with
-                    | CaseTaggedBool(Vreg cond, thn, els) | CaseRawBool(Vreg cond, thn, els)
-                        when cond = p && not (exprUsesVReg p thn || exprUsesVReg p els)
-                             && not (rest |> List.exists (fun (_, ps, b) -> List.contains p ps || exprUsesVReg p b)) ->
-                        tryFreshPair name
-                        |> Option.map (fun (t, f) ->
-                            name, { Param = p; TrueLabel = t; FalseLabel = f
-                                    Raw = (match branch with CaseRawBool _ -> true | _ -> false)
-                                    ThenBody = thn; ElseBody = els; Continuations = rest })
-                    | _ -> None
-
-                let candidates =
-                    blocks
-                    |> List.choose (function
-                        | name, [p], body when name <> entryName && not (protectedLabels.Contains name) ->
-                            selector p name body
-                        | _ -> None)
-                    |> Map.ofList
-
-                if candidates.IsEmpty then
-                    group
-                else
-                    let bad = System.Collections.Generic.HashSet<string>()
-                    let seen = System.Collections.Generic.HashSet<string>()
-                    let blockParams =
-                        blocks
-                        |> List.choose (fun (name, pars, _) ->
-                            if Map.containsKey name candidates then Some(name, pars) else None)
-                        |> Map.ofList
-
-                    iterLabelEdges getIndex blockParams blocks (fun label assignmentsRev ->
-                        seen.Add label |> ignore
-                        let param = candidates.[label].Param
-                        match assignmentsRev with
-                        | (v, atom) :: _ when v = param && atom <> Vreg param -> ()
-                        | _ -> bad.Add label |> ignore)
-
-                    let specs = candidates |> Map.filter (fun label _ -> seen.Contains label && not (bad.Contains label))
-
-                    if specs.IsEmpty then
-                        group
-                    else
-                        let branchToSpec spec atom =
-                            match atom with
-                            | Lit lit ->
-                                let literalBool =
-                                    if spec.Raw then tryRawBoolLiteral lit else tryTaggedBoolLiteral lit
-                                match literalBool with
-                                | Some true -> Goto spec.TrueLabel
-                                | Some false -> Goto spec.FalseLabel
-                                | None -> rebuildCase spec.Raw atom (Goto spec.TrueLabel) (Goto spec.FalseLabel)
-                            | Vreg _ ->
-                                rebuildCase spec.Raw atom (Goto spec.TrueLabel) (Goto spec.FalseLabel)
-
-                        let rewriteSites = rewriteNodes (fun node ->
-                            match node with
-                            | LetAtom(v, atom, Goto label) ->
-                                match Map.tryFind label specs with
-                                | Some spec when v = spec.Param && atom <> Vreg v -> branchToSpec spec atom
-                                | _ -> node
-                            | GotoArgs(label, [arg]) ->
-                                match Map.tryFind label specs with
-                                | Some spec -> branchToSpec spec arg
-                                | None -> node
-                            | _ -> node)
-
-                        let blocks' =
-                            blocks
-                            |> List.collect (fun (name, pars, body) ->
-                                match Map.tryFind name specs with
-                                | Some spec ->
-                                    specialized <- specialized + 1L
-                                    (spec.TrueLabel, [], rewriteSites spec.ThenBody) ::
-                                    (spec.FalseLabel, [], rewriteSites spec.ElseBody) ::
-                                    (spec.Continuations |> List.map (fun (n, ps, b) -> n, ps, rewriteSites b))
-                                | None ->
-                                    [name, pars, rewriteSites body])
-                        MultiLabel blocks'
-
-        rewriteLabelGroups specializeMultiLabel expr, { emptyStats with LabelBoolParamsSpecialized = specialized }
+    let body = rewriteLabelGroups specializeGroup expr
+    body, { emptyStats with LabelConstParamsSpecialized = constants; LabelBoolParamsSpecialized = selectors }
 
 /// Expose raw comparisons to codegen and propagate their results in the
 /// dominated arms. The pass can be run independently of CSE and label cleanup.
@@ -2881,7 +2813,7 @@ let private readBodyPassSwitches () =
       CompareBranchExposure = compareBranchExposureEnabled()
       JumpLabelCleanup = jumpLabelCleanupEnabled() }
 
-let private optimizeBodyOnce (switches: BodyPassSwitches) body =
+let private optimizeBodyOnce (switches: BodyPassSwitches) pars body =
     let preCseBody, preCseStats = runPackPasses packPassesBeforeCse body
     let cseBody, cseStats =
         if switches.PrimitiveCse then
@@ -2889,9 +2821,8 @@ let private optimizeBodyOnce (switches: BodyPassSwitches) body =
         else
             preCseBody, emptyStats
     let postCseBody, postCseStats = runPackPasses packPassesAfterCse cseBody
-    let constParamBody, constParamStats = specializeConstantLabelParams postCseBody
-    let boolParamBody, boolParamStats = specializeBoolLabelParams switches.BoolLabelParams constParamBody
-    let body0, bodyStats = optimizeExpr switches.FoldBranches switches.PurePrimDce switches.LiteralAtoms boolParamBody
+    let specialized, labelStats = specializeLabelParams switches.BoolLabelParams pars postCseBody
+    let body0, bodyStats = optimizeExpr switches.FoldBranches switches.PurePrimDce switches.LiteralAtoms specialized
     let body1, exposeStats = exposeCompareBranchesWith switches.CompareBranchExposure body0
     let body', jumpStats =
         if switches.JumpLabelCleanup then
@@ -2899,20 +2830,20 @@ let private optimizeBodyOnce (switches: BodyPassSwitches) body =
         else
             body1, emptyStats
     body',
-    addStats preCseStats (addStats cseStats (addStats postCseStats (addStats constParamStats (addStats boolParamStats (addStats bodyStats (addStats exposeStats jumpStats))))))
+    addStats preCseStats (addStats cseStats (addStats postCseStats (addStats labelStats (addStats bodyStats (addStats exposeStats jumpStats)))))
 
 let private optimizeProgramOnce (switches: BodyPassSwitches) (previous: Program option) (program: Program) : Program * OptimizeStats =
     let profile = profileSetting.Value
     let mutable visited = 0L
     let mutable rewritten = 0L
     let mutable reused = 0L
-    let optimize old body =
+    let optimize pars old body =
         if old |> Option.exists (fun prior -> obj.ReferenceEquals(prior, body)) then
             reused <- reused + 1L
             body, emptyStats
         else
             visited <- visited + 1L
-            let result, stats = optimizeBodyOnce switches body
+            let result, stats = optimizeBodyOnce switches pars body
             if obj.ReferenceEquals(result, body) then reused <- reused + 1L
             else rewritten <- rewritten + 1L
             result, stats
@@ -2929,7 +2860,7 @@ let private optimizeProgramOnce (switches: BodyPassSwitches) (previous: Program 
                 prior <- Some rest
                 Some p.Body
             | _ -> None
-        let body, stats = optimize old f.Body
+        let body, stats = optimize f.Params old f.Body
         if not (obj.ReferenceEquals(body, f.Body)) then
             functionRebuilds <- functionRebuilds + 1L
             if isNull functions then
@@ -2942,7 +2873,7 @@ let private optimizeProgramOnce (switches: BodyPassSwitches) (previous: Program 
         elif not (isNull functions) then functions.Add f
         funStats <- addStats funStats stats
         remaining <- remaining.Tail
-    let main, mainStats = optimize (previous |> Option.map (fun p -> p.Main)) program.Main
+    let main, mainStats = optimize [] (previous |> Option.map (fun p -> p.Main)) program.Main
     if profile then
         System.Console.Error.WriteLine($"[lowir-opt-profile] bodyVisits={visited} bodyRewrites={rewritten} functionRebuilds={functionRebuilds} bodyReuses={reused}")
     (if isNull functions && obj.ReferenceEquals(main, program.Main) then program

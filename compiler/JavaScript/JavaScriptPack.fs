@@ -189,16 +189,97 @@ let private sharedFactsAsJavaScript (name: string) =
         LowIrCse = BuiltinMetadata.isLowIrCseBuiltinName name
         DummyResult = BuiltinMetadata.hasOnlyDummyResult name }
 
+module private Guard =
+    open Js.Asm
+    open Js.Asm.StructuredAsm
+    open Js.Asm.BackendInterface
+    open Js.Asm.Machine
+    open Js.IR.JitConvention
+    open Js.IR.LowCodeGen
+    module H = Js.IR.HeapCodegen
+
+    let emit next (a:InlineEmitArgs) =
+        let res,f,r = inlineResult,inlineScratch1,inlineScratch2
+        let probe input receiver (target: int64 option) field =
+            let bytes = H.asmBytes (fun code ->
+                let miss = code.NewLabel()
+                let finish = code.NewLabel()
+                match target with
+                | Some bits ->
+                    H.Value.branchUnlessHeapRefShort code f miss
+                    code.Emit(H.Obj.absFromRef f f)
+                    code.Branch(CMemEq(false,W8,Mem.at f 0,3),miss,false)
+                    code.Branch(CMemEq(false,W32,Mem.at f 4,int bits),miss,false)
+                    H.Value.branchUnlessHeapRefShort code r miss
+                    code.Emit(H.Obj.absFromRef r r)
+                    code.Branch(CMemEq(false,W8,Mem.at r 0,2),miss,false)
+                | None ->
+                    // Only a non-hole predecessor proves the receiver was
+                    // an ordinary object. On miss it may even be a primitive.
+                    code.Branch(CCmp(Eq,W32,f,Imm 7L),miss,false)
+                    code.Emit(H.Obj.absFromRef r r)
+                match field with
+                | Some slot ->
+                    // Reuse the live IC, never freeze its contents. Only
+                    // first-entry own data can hit. Holes also return 7.
+                    code.Emit(H.Mc.movImm f slot)
+                    code.Emit(H.Mc.ld32 res r 4)
+                    code.Branch(CCmpMem(Ne,W32,res,Mem.at f 8),miss,false)
+                    code.Branch(CMemEq(true,W32,Mem.at f 0,0),miss,false)
+                    code.Branch(CMemEq(false,W32,Mem.at f 20,0),miss,false)
+                    code.Emit(H.Mc.ld32 r r 8)
+                    code.Emit(H.Obj.absFromRef r r)
+                    code.Emit(H.Mc.ld32 f f 16)
+                    code.Emit(H.Mc.ld32x res r f 1 -4)
+                    code.Jump(finish,false)
+                    code.Bind miss
+                    code.Emit(H.Mc.movImm res 7L)
+                | _ ->
+                    code.Emit(H.Mc.movImm res 1L)
+                    code.Jump(finish,false)
+                    code.Bind miss
+                    code.Emit(H.Mc.zero res)
+                code.Bind finish)
+            Some(seqList [loadAtomTo a.Ctx input f; loadAtomTo a.Ctx receiver r; Instr bytes])
+        match a.Args with
+        | [previous;receiver;LowIR.Lit slot] when next -> probe previous receiver None (Some slot)
+        | [callee;receiver;LowIR.Lit bits] -> probe callee receiver (Some bits) None
+        | [callee;receiver;LowIR.Lit bits;LowIR.Lit slot] -> probe callee receiver (Some bits) (Some slot)
+        | _ -> None
+
+    let guard : InlineBuiltin =
+        { Name = "tier_guard_call"; IsPrefix = false; Emit = emit false
+          EmitEffectOnly = fun _ -> Some Nil
+          EmitBranch = fun _ _ -> None
+          IsInlineOnly = function [_;_;LowIR.Lit _] -> true | _ -> false
+          ReturnsScalarBool = true; NeverSafepoints = true; Allocates = false
+          AsciiPredicate = None; StringLitPredicate = None
+          CallSafepoint = fun _ _ -> Some false }
+
+    let field =
+        { guard with Name = "tier_guard_field"
+                     ReturnsScalarBool = false
+                     IsInlineOnly = function [_;_;LowIR.Lit _;LowIR.Lit _] -> true | _ -> false }
+
+    let nextField =
+        { field with Name = "tier_next_field"
+                     Emit = emit true
+                     IsInlineOnly = guard.IsInlineOnly }
+
 let pack : Backend.LanguagePack =
     { Backend.generic with
         Name = "javascript"
+        InlineBuiltins = [Guard.guard; Guard.field; Guard.nextField]
         SourceInputs = [ "compiler/JavaScript" ]
         LowIrPassesBeforeCse = LowIRPasses.beforeCse
         LowIrPassesAfterCse = LowIRPasses.afterCse
         BuiltinFacts =
             // Shared-derived facts first: an explicit fact below replaces one.
             (javaScriptRuntimeBuiltinNames |> List.map sharedFactsAsJavaScript) @
-            [ "baseline_indexed_get",
+            [ "tier_guard_call", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsNonRoot
+              "tier_guard_field", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
+              "tier_next_field", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
+              "baseline_indexed_get",
               { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
                   RootArgs = BuiltinMetadata.RootArgsAt [ 0; 1 ]
                   Result = BuiltinMetadata.ResultIsRoot }
@@ -299,6 +380,8 @@ let pack : Backend.LanguagePack =
               "js_throw_invalid_string_length", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
               "js_throw_out_of_memory", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
               "js_throw_stack_overflow", BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics
+              "tier_miss0", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
+              "tier_miss1", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
               "fn_call0", bigIntBuiltin [0;1] BuiltinMetadata.ResultIsRoot
               "fn_call1", bigIntBuiltin [0;1;2] BuiltinMetadata.ResultIsRoot
               "fn_call2", bigIntBuiltin [0;1;2;3] BuiltinMetadata.ResultIsRoot

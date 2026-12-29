@@ -8,6 +8,34 @@ module IterationSlots = Js.QuoteLang.CoroutineLayout.ContextSlot
 
 exception UnsupportedJsIrToHl of string
 
+/// Worker-owned IR is keyed by the function table, not per-script FuncIds.
+module internal Feedback =
+    open System.Collections.Generic
+    let private mode = System.Environment.GetEnvironmentVariable "JS_TIER_INLINE"
+    let shareFields = mode = "fields"
+    let trace = System.Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1"
+    let mutable enabled = false
+    let targets = Dictionary<int,FuncDef>()
+    let fields = Dictionary<Expr,int64>(HashIdentity.Reference)
+    let sites = Dictionary<Expr,int>(HashIdentity.Reference)
+    let snapshot = Dictionary<int,int>()
+    let reset supported =
+        enabled <- supported && (mode = "calls" || shareFields)
+        targets.Clear()
+        fields.Clear()
+        sites.Clear()
+        snapshot.Clear()
+    let lookup target =
+        match sites.TryGetValue target with
+        | true,cell ->
+            match snapshot.TryGetValue cell with
+            | true,index ->
+                match targets.TryGetValue index with
+                | true,fn -> Some(index,fn)
+                | _ -> None
+            | _ -> None
+        | _ -> None
+
 let private unsupported fmt =
     Printf.ksprintf (UnsupportedJsIrToHl >> raise) fmt
 
@@ -593,6 +621,131 @@ let private emitCallWithArgs ctx calleeId thisId argExprs =
             builtin "fn_apply" [HL.Var calleeId; HL.Var thisId; HL.Var argsId])
 
 
+module T = Js.IR.Types
+
+/// Inline a bounded, closed JsIR region. Parameters and initialized locals
+/// reference caller operands or fresh lets, never the caller's lexical scope.
+/// A failed speculation calls the saved target with the saved operands.
+let private trialMethod binary ctx target calleeId thisId args =
+    // Approximate native bytes, shared across nested inlines. Reserve the
+    // guard and miss call even for a trivial body. IC probes, arithmetic
+    // slow paths and branches dominate; local aliases are usually free.
+    let mutable remaining = 1792
+    let charge bytes = remaining <- remaining - bytes
+    let rec emit depth target calleeId thisId args =
+        let fallback () = emitCallWithArgs ctx calleeId thisId args
+        match Feedback.lookup target with
+        | Some(index,fn) when depth < 2 && fn.Kind = Ordinary && not fn.IsArrow && fn.RestParameter.IsNone
+                              && fn.Parameters.Length = args.Length && args.Length <= 1 ->
+            let receiver = HL.Var thisId
+            let savedCost = remaining
+            charge 240
+            let mutable calls = 0
+            let mutable prefix = Feedback.shareFields
+            let mutable fields = []
+            let rec expr env node =
+                if remaining < 0 then None else
+                match node with
+                | EThis -> Some receiver
+                | EVar name -> Map.tryFind name env
+                | ELiteral LHole -> None
+                | ELiteral lit -> Some(lowerLiteral lit)
+                | ERead(EThis,Named key,false) when prefix && Feedback.fields.ContainsKey node ->
+                    // Only an unconditional prefix of own-data hits can be
+                    // replayed by a single fallback. Stop at the first effect.
+                    match fields |> List.tryFind (fun (name,_,_) -> name = key) with
+                    | Some(_,value,_) -> Some(HL.Var value)
+                    | None ->
+                        prefix <- fields.IsEmpty
+                        charge (if fields.IsEmpty then 48 else 100)
+                        let value = fresh "inlineField"
+                        fields <- (key,value,Feedback.fields.[node]) :: fields
+                        Some(HL.Var value)
+                | ERead(baseObj,key,false) ->
+                    charge (match key with Computed _ -> 220 | _ -> 144)
+                    expr env baseObj |> Option.bind (fun obj ->
+                        prefix <- false
+                        match key with
+                        | Named name -> Some(HL.JsPropGet(obj,name))
+                        | Computed k -> expr env k |> Option.map (fun key -> withOperand ctx obj (fun v -> HL.JsPropGetDyn(v,key)))
+                        | Private _ -> None)
+                | EBinary(op,a,b) ->
+                    charge 180
+                    expr env a |> Option.bind (fun l ->
+                        match op with
+                        | Js.Lang.Ast.And | Js.Lang.Ast.Or | Js.Lang.Ast.NullCoalesce -> prefix <- false
+                        | _ -> ()
+                        expr env b |> Option.map (fun r ->
+                            prefix <- false
+                            withOperand ctx l (fun v -> binary op v r)))
+                | EConditional(test,t,f) -> branch env test (fun () -> expr env t) (fun () -> expr env f)
+                | ECall((ERead(obj,Named name,false) as nested),Some r,operands,Method,false)
+                    when calls = 0 && depth = 0 && System.Object.ReferenceEquals(obj,r) ->
+                    calls <- calls + 1
+                    charge 144
+                    expr env obj |> Option.bind (fun value ->
+                        prefix <- false
+                        let arguments =
+                            match operands with
+                            | [] -> Some []
+                            | [arg] -> expr env arg |> Option.map List.singleton
+                            | _ -> None
+                        arguments |> Option.map (fun values ->
+                            let recv,callee = fresh "nestedReceiver",fresh "nestedCallee"
+                            let call = bindOperands ctx values (emit (depth+1) nested callee recv)
+                            HL.Let([recv],value,HL.Let([callee],HL.JsPropGet(HL.Var recv,name),call))))
+                | _ -> None
+            and branch env test thn els =
+                charge 100
+                expr env test |> Option.bind (fun cond ->
+                    prefix <- false
+                    thn () |> Option.bind (fun t -> els () |> Option.map (fun f -> truthyIf(cond,t,f))))
+            let rec body env statements =
+                match statements with
+                | [SReturn(Some value)] -> expr env value
+                | SVarDecl [{Name=n;Value=Some init}] :: rest when not (Map.containsKey n env) ->
+                    charge 16
+                    expr env init |> Option.bind (fun value ->
+                        let local = fresh "inlineLocal"
+                        body (Map.add n (HL.Var local) env) rest |> Option.map (fun tail -> HL.Let([local],value,tail)))
+                | [SIf(test,t,Some f)] -> branch env test (fun () -> body env t) (fun () -> body env f)
+                | SIf(test,[SReturn(Some value)],None) :: rest ->
+                    branch env test (fun () -> expr env value) (fun () -> body env rest)
+                | _ -> None
+            match body (Map.ofList (List.zip fn.Parameters args)) fn.Body with
+            | Some hot when remaining >= 0 ->
+                if Feedback.trace then System.Console.Error.WriteLine($"[inline] id={fn.FuncId} index={index} depth={depth}")
+                let operands = [HL.Var calleeId;receiver;HL.Const (int64 index * 8L + 1L)]
+                // A miss must perform the normal JS call, but does not need
+                // another speculative call dispatch at every guard.
+                let fallback () =
+                    builtin (if args.IsEmpty then "tier_miss0" else "tier_miss1") (HL.Var calleeId :: receiver :: args)
+                let hit value = HL.Op(T.ICmp(T.W32,T.Ne),[HL.Var value;HL.Const 7L])
+                let rec reads previous = function
+                    | [] -> HL.IfRawBool(hit previous,hot,fallback ())
+                    | (_,value,slot) :: rest ->
+                        // Thread the miss sentinel through the probe, not a
+                        // control-flow join. No user code or GC between reads.
+                        let read = HL.javaScriptBuiltin "tier_next_field" [HL.Var previous;receiver;HL.Const slot]
+                        HL.Let([value],read,reads value rest)
+                match List.rev fields with
+                | (_,value,slot) :: more ->
+                    let read = HL.javaScriptBuiltin "tier_guard_field" (operands @ [HL.Const slot])
+                    HL.Let([value],read,reads value more)
+                | [] ->
+                    let flag = genStated (sprintf "inlineGuard%d" (ThreadTmpCounter.Next())) T.ValueKind.Int
+                    let guard = HL.Let([flag],HL.javaScriptBuiltin "tier_guard_call" operands,HL.Var flag)
+                    HL.IfRawBool(guard,hot,fallback ())
+            | _ ->
+                remaining <- savedCost
+                charge 160
+                fallback ()
+        | _ ->
+            charge 160
+            fallback ()
+    if not Feedback.enabled || not ctx.FromBaseline then emitCallWithArgs ctx calleeId thisId args
+    else bindOperands ctx args (emit 0 target calleeId thisId)
+
 /// Every name mentioned (read, assigned, declared) anywhere in `stmts`, nested
 /// function bodies included. Total over the JsIR: there is no wildcard arm, so a new
 /// node kind cannot be silently skipped.
@@ -1023,7 +1176,7 @@ and private lowerCall ctx target thisArg args kind = lower {
             HL.Let(
                 [calleeId],
                 calleeExpr,
-                emitCallWithArgs ctx calleeId thisId argExprs))
+                trialMethod lowerBinaryValues ctx target calleeId thisId argExprs))
     | _ ->
         let calleeId = fresh "callee"
         let thisId = fresh "thisArg"

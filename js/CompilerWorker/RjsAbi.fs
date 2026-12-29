@@ -41,6 +41,10 @@ let KindTierSite = 4u
 let ReqFlagTierProbes = 256u
 [<Literal>]
 let ReqFlagSeedDelta = 512u
+[<Literal>]
+let ReqFlagCallFeedback = 1024u
+[<Literal>]
+let CallFeedbackDescriptor = 8u
 
 // Request flags
 [<Literal>]
@@ -607,6 +611,16 @@ let encodeRequest (req: RjsCompileRequest) : byte[] =
     if strBytes.Length > 0 then
         Buffer.BlockCopy(strBytes, 0, buf, int stringsOff, strBytes.Length)
     buf
+
+let readFeedback (buf:byte[]) add =
+    let count = readU32 buf 0x10c
+    if count > 128u then invalidArg "buf" "too many call observations"
+    match checkSection (int (readU32 buf 8)) RequestHeaderSize (readU32 buf 0x108) count 8 "feedback" with
+    | Error msg -> invalidArg "buf" msg
+    | Ok (struct (start,n)) ->
+        for i = 0 to n-1 do
+            let p = start + 8*i
+            add (int (readU32 buf p)) (int (readU32 buf (p+4)))
 
 let decodeRequest (buf: byte[]) : Result<RjsCompileRequest, string> =
     if isNull buf || buf.Length < RequestHeaderSize then

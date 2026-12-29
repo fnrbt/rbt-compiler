@@ -1874,6 +1874,37 @@ let private testBoolLabelParamSplitRewritesGotoArgsAfterPrim () =
          && falseBlockExists
          && desugars)
 
+let private testSelectorWithPayload () =
+    let body edge otherwise =
+        MultiLabel [
+            "entry", [], LetPrim(ri 1, LowOp(ICmp(W32, Lt)), [Vreg (ri 2); Lit 8L], edge)
+            "join", [r 3; ri 8; ri 4; r 5], CaseRawBool(Vreg (ri 4), Return(Vreg (r 3)), otherwise)
+        ]
+    let call = GotoArgs("join", [Vreg (r 6); Lit 42L; Vreg (ri 1); Vreg (r 7)])
+    let optimized, stats = optimize (body call (Return(Vreg (r 5))))
+    // The predicates choose different payloads. DCE must project both
+    // applications in the same order as their respective formals.
+    let selects label source =
+        match tryFindMultiLabelBlock label optimized with
+        | Some (_, [p], Return(Vreg v)) when p = v && p.Kind = ValueKind.Value ->
+            match tryFindMultiLabelBlock "entry" optimized with
+            | Some (_, [], LetPrim(_, _, _, CaseRawBool(_, yes, no))) ->
+                (if source = 6 then yes else no) = GotoArgs(label, [Vreg (r source)])
+            | _ -> false
+        | _ -> false
+    let _, live = optimize (body call (Return(Vreg (ri 4))))
+    let _, implicit = optimize (body (Goto "join") (Return(Vreg (r 5))))
+    // Neither the arguments of a nested homonym nor its binders belong
+    // to the outer application, even when their arities differ.
+    let nested = MultiLabel ["inner", [], GotoArgs("join", [Vreg (r 9)])
+                             "join", [r 10], Return(Vreg (r 10))]
+    let _, shadowed = optimize (body call nested)
+    expect "LowIR selector splitting preserves each arm's payload and rejects implicit or live predicates"
+        (stats.LabelConstParamsSpecialized = 1L && stats.LabelBoolParamsSpecialized = 1L
+         && selects "join$bool_true" 6 && selects "join$bool_false" 7
+         && live.LabelBoolParamsSpecialized = 0L && implicit.LabelBoolParamsSpecialized = 0L
+         && shadowed.LabelBoolParamsSpecialized = 0L)
+
 let private testNestedPredicateJoin () =
     let body after =
         MultiLabel [
@@ -3346,6 +3377,7 @@ let runAll () =
       testConstantLabelParamPreservesProtectedCatchLabel
       testBoolLabelParamSplitCompareSelector
       testBoolLabelParamSplitRewritesGotoArgsAfterPrim
+      testSelectorWithPayload
       testNestedPredicateJoin
       testBoolLabelParamSplitMixedLiterals
       testBoolLabelParamSplitKeepsTaggedJsFalseTruthiness

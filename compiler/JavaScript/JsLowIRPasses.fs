@@ -145,13 +145,7 @@ type private ScopedMap<'K, 'V when 'K: equality>() =
         log.RemoveRange(mark, log.Count - mark)
         depth <- depth - 1
 
-    member _.Snapshot() =
-        Dictionary<'K, 'V>(data)
-
-    member _.LoadFrom(snapshot: Dictionary<'K, 'V>) =
-        if depth > 0 then
-            log.Add(Reset data)
-        data <- Dictionary<'K, 'V>(snapshot)
+    member _.Entries = data :> IReadOnlyDictionary<'K, 'V>
 
 // ============================================================================
 // Common CFG / binder helpers (iterative, stack-safe on deep Expr chains)
@@ -576,7 +570,6 @@ type private FoldFrame =
     | FoldRebuild of orig: Expr * childCount: int * beforePrim: int64 * beforeBranch: int64
     | FoldEnterBranch of expr: Expr * condVReg: int * condFact: ValFact voption
     | FoldEnterPlain of expr: Expr
-    | FoldRestoreMap of factsSnap: Dictionary<int, ValFact> * aliasesSnap: Dictionary<int, VReg>
 
 let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
     let facts = ScopedMap<int, ValFact>()
@@ -603,10 +596,6 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
         | FoldPopScope(fm, am) ->
             facts.Rollback fm
             aliases.Rollback am
-
-        | FoldRestoreMap(fs, als) ->
-            facts.LoadFrom fs
-            aliases.LoadFrom als
 
         | FoldEnterBranch(arm, condId, condFact) ->
             let fm = facts.Checkpoint()
@@ -745,59 +734,38 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
                 // A backedge can reassign a register in any block, not just
                 // via a label parameter. Do not import its pre-loop value.
                 let binders = collectMultiLabelBinders blocks
-                let outerFacts = facts.Snapshot()
-                let outerAliases = aliases.Snapshot()
-                let cleanedFacts = Dictionary<int, ValFact>(outerFacts)
-                let cleanedAliases = Dictionary<int, VReg>(outerAliases)
-                for pid in binders.Keys do
-                    cleanedFacts.Remove pid |> ignore
-                    cleanedAliases.Remove pid |> ignore
-                let badAliasTargets = ResizeArray<int>()
-                for kv in cleanedAliases do
-                    if binders.ContainsKey kv.Value.Id then badAliasTargets.Add kv.Key
-                for k in badAliasTargets do cleanedAliases.Remove k |> ignore
+                let fm, am = facts.Checkpoint(), aliases.Checkpoint()
+                facts.RemoveWhere(fun kv -> binders.ContainsKey kv.Key)
+                aliases.RemoveWhere(fun kv -> binders.ContainsKey kv.Key || binders.ContainsKey kv.Value.Id)
                 pushChildren e blocks.Length
-                // Expose literal reduction seeds before the IV pass chooses
-                // a guarded loop. Use only facts surviving the binder check.
-                let blocks =
-                    match blocks with
-                    | [(entry, [], GotoArgs(dst, [a; b])); ((header, _, _) as loop)] when dst = header ->
-                        let seed = function
-                            | Vreg v as arg when v.Kind = ValueKind.Value ->
-                                match cleanedFacts.TryGetValue v.Id with
-                                | true, ConstVal n when (tryDecodeSmi n).IsSome -> Lit n
-                                | _ -> arg
-                            | arg -> arg
-                        let x, y = seed a, seed b
-                        if x = a && y = b then blocks
-                        else
-                            seedsForwarded <- seedsForwarded + (if x = a || y = b then 1L else 2L)
-                            [entry, [], GotoArgs(dst, [x; y]); loop]
-                    | _ -> blocks
-                work.Push(FoldRestoreMap(outerFacts, outerAliases))
-                for (_, _, body) in List.rev blocks do
-                    work.Push(FoldVisit body)
-                    work.Push(FoldRestoreMap(cleanedFacts, cleanedAliases))
+                work.Push(FoldPopScope(fm, am))
+                for _, _, body in List.rev blocks do work.Push(FoldEnterPlain body)
+
+            | GotoArgs(dst, args) ->
+                // Pass exact tagged facts on any continuation edge, including
+                // seeds of recursive parameters. Don't rebuild unchanged jumps.
+                let literal = function
+                    | Vreg v when v.Kind = ValueKind.Value ->
+                        match facts.TryGet v.Id with
+                        | ValueSome(ConstVal n) when (tryDecodeSmi n).IsSome -> ValueSome n
+                        | _ -> ValueNone
+                    | _ -> ValueNone
+                if List.exists (fun a -> (literal a).IsSome) args then
+                    let forward a =
+                        match literal a with
+                        | ValueSome n -> seedsForwarded <- seedsForwarded + 1L; Lit n
+                        | _ -> a
+                    results.Add(GotoArgs(dst, List.map forward args))
+                else results.Add e
 
             | Loop(vars, _, _, body, after) ->
+                let fm, am = facts.Checkpoint(), aliases.Checkpoint()
+                for v in vars do bindReset v
+                aliases.RemoveWhere(fun kv -> List.contains kv.Value vars)
                 pushChildren e 2
-                let outerFacts = facts.Snapshot()
-                let outerAliases = aliases.Snapshot()
-                work.Push(FoldRestoreMap(outerFacts, outerAliases))
-                let loopFacts = Dictionary<int, ValFact>(outerFacts)
-                let loopAliases = Dictionary<int, VReg>(outerAliases)
-                for v in vars do
-                    loopFacts.Remove v.Id |> ignore
-                    loopAliases.Remove v.Id |> ignore
-                let badAliasTargets = ResizeArray<int>()
-                for kv in loopAliases do
-                    if vars |> List.exists (fun v -> v.Id = kv.Value.Id) then
-                        badAliasTargets.Add kv.Key
-                for k in badAliasTargets do loopAliases.Remove k |> ignore
-                work.Push(FoldVisit after)
-                work.Push(FoldRestoreMap(loopFacts, loopAliases))
-                work.Push(FoldVisit body)
-                work.Push(FoldRestoreMap(loopFacts, loopAliases))
+                work.Push(FoldPopScope(fm, am))
+                work.Push(FoldEnterPlain after)
+                work.Push(FoldEnterPlain body)
 
             | Label(_, body) ->
                 let fm = facts.Checkpoint()
@@ -813,7 +781,7 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
                 work.Push(FoldEnterPlain afterBody)
                 work.Push(FoldEnterPlain body)
 
-            | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
+            | Return _ | Goto _ | Throw _ | ThrowWithUnwind _ ->
                 results.Add e
 
             | _ ->
@@ -1003,8 +971,8 @@ let private findHoistCandidates
     (blocks: (string * VReg list * Expr) list)
     (writes: Set<int64> voption)
     (groupBinders: Dictionary<int, int>)
-    (outerStrLen: Dictionary<AtomKey, VReg>)
-    (outerEnvGet: Dictionary<EnvGetKey, VReg>)
+    (outerStrLen: IReadOnlyDictionary<AtomKey, VReg>)
+    (outerEnvGet: IReadOnlyDictionary<EnvGetKey, VReg>)
     (outerBinders: HashSet<int>)
     (outerFreeRefs: HashSet<int>)
     : HoistCandidate list =
@@ -1077,7 +1045,7 @@ type private LicmFrame =
     | LicmVisit of expr: Expr
     | LicmPopScope of sMark: int * eMark: int * boundId: int
     | LicmEnterBranch of expr: Expr
-    | LicmRestore of strSnap: Dictionary<AtomKey, VReg> * envSnap: Dictionary<EnvGetKey, VReg>
+    | LicmEnterGroup of excluded: Dictionary<int, int> * writes: Set<int64> voption * moved: HoistCandidate list
     | LicmRebuild of orig: Expr * childCount: int * beforeReuses: int64 * wrapHoisted: HoistCandidate list
 
 let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
@@ -1087,7 +1055,7 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
     let outerBinderDepth = Dictionary<int, int>()
     let work = Stack<LicmFrame>()
     let results = ResizeArray<Expr>()
-    let hoistedToDrop = HashSet<int>()
+    let hoistedToDrop = HashSet<Expr>(HashIdentity.Reference)
     let mutable cseReuses = 0L
     let mutable deadStores = 0L
     let mutable removedSets = 0L
@@ -1119,11 +1087,8 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
         (hoisted, inner)
         ||> List.foldBack (fun h acc -> mapChildren (fun _ -> acc) h.Node)
 
-    let cacheHoist (strings: Dictionary<AtomKey, VReg>) (slots: Dictionary<EnvGetKey, VReg>) h =
-        match h.Key with
-        | StringLength key -> strings.[key] <- h.Binder
-        | EnvSlot key -> slots.[key] <- h.Binder
-        | HeapField -> ()
+    let pushScope () =
+        work.Push(LicmPopScope(strLen.Checkpoint(), envGet.Checkpoint(), -1))
 
     work.Push(LicmVisit expr)
     while work.Count > 0 do
@@ -1133,9 +1098,19 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
             envGet.Rollback em
             popOuterBinder boundId
 
-        | LicmRestore(ss, es) ->
-            strLen.LoadFrom ss
-            envGet.LoadFrom es
+        | LicmEnterGroup(excluded, writes, moved) ->
+            // Every continuation starts with the same lexical environment.
+            // Kill values rebound by any arm and reads clobbered on any edge.
+            let local = function VregKey id -> excluded.ContainsKey id | LitKey _ -> false
+            strLen.RemoveWhere(fun kv -> local kv.Key || excluded.ContainsKey kv.Value.Id)
+            envGet.RemoveWhere(fun kv ->
+                let (EnvGetKey args) = kv.Key
+                excluded.ContainsKey kv.Value.Id || List.exists local args || not (slotUnchanged writes kv.Key))
+            for h in moved do
+                match h.Key with
+                | StringLength key -> strLen.Set(key, h.Binder)
+                | EnvSlot key -> envGet.Set(key, h.Binder)
+                | HeapField -> ()
 
         | LicmEnterBranch arm ->
             let sm = strLen.Checkpoint()
@@ -1163,7 +1138,7 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
         | LicmVisit e ->
             match e with
             | LetPrim(v, prim, args, body) ->
-                if hoistedToDrop.Remove v.Id then
+                if hoistedToDrop.Remove e then
                     // This exact binding was hoisted above its enclosing MultiLabel loop.
                     cseReuses <- cseReuses + 1L
                     work.Push(LicmVisit body)
@@ -1248,7 +1223,7 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                         pushChildren e 1 []
                         work.Push(LicmVisit body)
 
-            | LetHeapLoad(v, _, _, _, body) when hoistedToDrop.Remove v.Id ->
+            | LetHeapLoad(_, _, _, _, body) when hoistedToDrop.Remove e ->
                 cseReuses <- cseReuses + 1L
                 work.Push(LicmVisit body)
 
@@ -1320,42 +1295,24 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                 work.Push(LicmEnterBranch thn)
 
             | PushCatchFrame(_, _, body, afterBody) ->
-                let outerStr = strLen.Snapshot()
-                let outerEnv = envGet.Snapshot()
                 pushChildren e 2 []
-                work.Push(LicmRestore(outerStr, outerEnv))
-                let clearedEnv = Dictionary<EnvGetKey, VReg>()
-                work.Push(LicmVisit afterBody)
-                work.Push(LicmRestore(outerStr, clearedEnv))
-                work.Push(LicmVisit body)
-                work.Push(LicmRestore(outerStr, clearedEnv))
+                pushScope ()
+                envGet.Clear()
+                work.Push(LicmEnterBranch afterBody)
+                work.Push(LicmEnterBranch body)
 
             | Loop(vars, _, _, body, after) ->
-                let outerStr = strLen.Snapshot()
-                let outerEnv = envGet.Snapshot()
-                let loopStr = Dictionary<AtomKey, VReg>(outerStr)
-                for v in vars do
-                    let bad = ResizeArray<AtomKey>()
-                    for kv in loopStr do
-                        if atomKeyUsesId v.Id kv.Key || kv.Value.Id = v.Id then bad.Add kv.Key
-                    for k in bad do loopStr.Remove k |> ignore
-                let loopEnv = Dictionary<EnvGetKey, VReg>()
-                if outerEnv.Count > 0 then
-                    let writes = envWrites body
-                    for kv in outerEnv do
-                        if slotUnchanged writes kv.Key
-                           && not (vars |> List.exists (fun v -> envKeyUsesId v.Id kv.Key || kv.Value.Id = v.Id)) then
-                            loopEnv.[kv.Key] <- kv.Value
                 pushChildren e 2 []
-                work.Push(LicmRestore(outerStr, outerEnv))
-                work.Push(LicmVisit after)
-                work.Push(LicmRestore(loopStr, loopEnv))
-                work.Push(LicmVisit body)
-                work.Push(LicmRestore(loopStr, loopEnv))
+                pushScope ()
+                for v in vars do invalidateId v.Id
+                if envGet.Entries.Count <> 0 then
+                    let writes = envWrites body
+                    envGet.RemoveWhere(fun kv -> not (slotUnchanged writes kv.Key))
+                work.Push(LicmEnterBranch after)
+                work.Push(LicmEnterBranch body)
 
             | MultiLabel blocks ->
-                let outerStr = strLen.Snapshot()
-                let outerEnv = envGet.Snapshot()
+                let outerStr, outerEnv = strLen.Entries, envGet.Entries
                 let isLoop = hasMultiLabelCycle blocks
                 let groupBinders = collectMultiLabelBinders blocks
                 let writes = if isLoop || outerEnv.Count > 0 then envWrites e else ValueNone
@@ -1372,38 +1329,22 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                                 match a with VregKey id -> outerRefs.Add id |> ignore | LitKey _ -> ()
                             outerRefs.Add kv.Value.Id |> ignore
                         let cs = findHoistCandidates blocks writes groupBinders outerStr outerEnv outerBinders outerRefs
-                        for h in cs do hoistedToDrop.Add h.Binder.Id |> ignore
+                        for h in cs do hoistedToDrop.Add h.Node |> ignore
                         cs
-                    else
-                        []
+                    else []
 
-                // Filter facts to entries invariant across the entire MultiLabel.
-                let invStr = Dictionary<AtomKey, VReg>()
-                for kv in outerStr do
-                    let keyOk = match kv.Key with LitKey _ -> true | VregKey id -> not (groupBinders.ContainsKey id)
-                    if keyOk && not (groupBinders.ContainsKey kv.Value.Id) then
-                        invStr.[kv.Key] <- kv.Value
-                let invEnv = Dictionary<EnvGetKey, VReg>()
-                for kv in outerEnv do
-                    let (EnvGetKey args) = kv.Key
-                    let keyOk = args |> List.forall (function LitKey _ -> true | VregKey id -> not (groupBinders.ContainsKey id))
-                    if keyOk && not (groupBinders.ContainsKey kv.Value.Id) && slotUnchanged writes kv.Key then
-                        invEnv.[kv.Key] <- kv.Value
-                for h in hoisted do cacheHoist invStr invEnv h
-
-                // An entry reached by a backedge must not reuse pre-loop reads.
                 pushChildren e blocks.Length hoisted
-                work.Push(LicmRestore(outerStr, outerEnv))
-                let revBlocks = List.rev blocks
-                let lastIdx = blocks.Length - 1
-                revBlocks
-                |> List.iteri (fun revIdx (_, pars, body) ->
-                    let isEntry = not isLoop && revIdx = lastIdx && List.isEmpty pars
-                    work.Push(LicmVisit body)
-                    if isEntry then
-                        work.Push(LicmRestore(outerStr, outerEnv))
-                    else
-                        work.Push(LicmRestore(invStr, invEnv)))
+                pushScope ()
+                // Only a nonrecursive entry can see pre-group reads.
+                let enter = LicmEnterGroup(groupBinders, writes, hoisted)
+                match blocks with
+                | (_, [], first) :: rest when not isLoop ->
+                    for _, _, body in List.rev rest do work.Push(LicmEnterBranch body)
+                    work.Push enter
+                    work.Push(LicmEnterBranch first)
+                | _ ->
+                    for _, _, body in List.rev blocks do work.Push(LicmEnterBranch body)
+                    work.Push enter
 
             | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
                 results.Add e
@@ -1469,113 +1410,120 @@ let private safeCounterStep cmp limit delta =
     | Gt, Vreg _ -> delta = -1L
     | _ -> false
 
-/// For ++/-- the frontend tests the Smi tag, then merges fast/slow results
-/// at a join (or jumps from both arms directly to the loop header). Under
-/// the induction hypothesis only the fast arm can reach that join.
-let private counterLatch (iv: VReg) header slot arity singleUse allowPrefix body =
-    let mutable prefix = []
-    let copies = HashSet<VReg>()
-    copies.Add iv |> ignore
-    let mutable mask = ValueNone
-    let mutable guard = ValueNone
-    let mutable guarded = false
-    let mutable merge = ValueNone
-    let mutable removed = 0L
-    let rec walk e =
-        match e with
-        | MultiLabel [entry, [], first; join, [p], GotoArgs(dst, args)]
-            when merge.IsNone && entry <> join && join <> header && entry <> header
-                 && dst = header && args.Length = arity && args.[slot] = Vreg p && singleUse p ->
-            merge <- ValueSome(join, args)
-            walk first
-        | LetPrim(next, LowJsOp op, args, GotoArgs(dst, passed))
-            when mask.IsNone && guard.IsNone && singleUse next ->
-            let backedge =
-                match merge with
-                | ValueNone when dst = header && passed.Length = arity && passed.[slot] = Vreg next ->
-                    ValueSome passed
-                | ValueSome(join, outer) when dst = join && passed = [Vreg next] ->
-                    ValueSome outer
-                | _ -> ValueNone
-            match backedge, op, args with
-            | ValueSome edge, JsAdd, [Vreg src; Lit k]
-            | ValueSome edge, JsAdd, [Lit k; Vreg src]
-            | ValueSome edge, JsSub, [Vreg src; Lit k] when copies.Contains src ->
-                match tryDecodeSmi k with
-                | ValueSome n -> ValueSome(prefix, edge, (if op = JsAdd then n else -n), copies, removed, guarded)
-                | _ -> ValueNone
-            | _ -> ValueNone
-        | LetPrim(v, op, [Vreg src], rest)
-            when primopBuiltinName op = Some "to_numeric" && copies.Contains src && v.Kind = ValueKind.Value ->
-            copies.Add v |> ignore
-            removed <- removed + 1L
-            walk rest
-        | LetPrim(v, LowOp(IAnd W64), [Vreg src; Lit m], rest)
-            when mask.IsNone && guard.IsNone && not guarded && copies.Contains src && m = Tag.Mask && singleUse v ->
-            mask <- ValueSome v
-            removed <- removed + 1L
-            walk rest
-        | LetPrim(v, LowOp(ICmp(W64, Eq)), [Vreg src; Lit tag], rest)
-            when mask = ValueSome src && tag = Tag.Smi && singleUse v ->
-            mask <- ValueNone
-            guard <- ValueSome v
-            removed <- removed + 1L
-            walk rest
-        | CaseRawBool(Vreg c, fast, _) when guard = ValueSome c ->
-            guard <- ValueNone
-            guarded <- true
-            walk fast
-        | Label _ | MultiLabel _ | PushCatch _ | PopCatch _ -> ValueNone
-        | _ when allowPrefix ->
-            match exprSingleStep e with
-            | ValueSome rest ->
-                prefix <- e :: prefix
-                walk rest
-            | ValueNone -> ValueNone
-        | _ -> ValueNone
-    walk body
+/// Interpret a pure tail call under the hypothesis that the parameter is
+/// a Smi. Facts are local to this path. A local join takes its argument's
+/// fact, not the union of facts on syntactically present (dead) edges.
+[<Struct>]
+type private ParameterFact =
+    | Parameter
+    | Increment of delta: int64
+    | SmiTag
+    | IsSmi
 
-/// A computed read or IC can have throwing arms, and the callee can
-/// itself be a join. Keep all of that control flow *outside* the update.
-/// Every edge back must be accounted for by the same recognized latch.
-let private findCounterLatch iv entry header slot arity singleUse needsGuard body =
-    let work = Stack<Expr>()
+let private proveTail iv header slot arity singleUse root =
+    let facts = Dictionary<VReg, ParameterFact>()
+    facts.Add(iv, Parameter)
+    let lookup = function
+        | Vreg v ->
+            match facts.TryGetValue v with
+            | true, f -> ValueSome f
+            | _ -> ValueNone
+        | Lit _ -> ValueNone
+    let transfer op args =
+        match op, args with
+        | LowOp(IAnd W64), [a; Lit Tag.Mask] when lookup a = ValueSome Parameter -> ValueSome SmiTag
+        | LowOp(ICmp(W64, Eq)), [a; Lit Tag.Smi] when lookup a = ValueSome SmiTag -> ValueSome IsSmi
+        | _, [a] when primopBuiltinName op = Some "to_numeric" && lookup a = ValueSome Parameter ->
+            ValueSome Parameter
+        | LowJsOp JsAdd, [a; Lit k]
+        | LowJsOp JsAdd, [Lit k; a]
+        | LowJsOp JsSub, [a; Lit k] when lookup a = ValueSome Parameter ->
+            tryDecodeSmi k |> ValueOption.map (fun n -> Increment(if op = LowJsOp JsAdd then n else -n))
+        | _ -> ValueNone
+    let mutable removed = 0L
+    let mutable folded = 0L
+    let rec follow joins e =
+        match e with
+        | LetPrim(v, op, args, rest) ->
+            match transfer op args with
+            | ValueSome Parameter when v.Kind = ValueKind.Value ->
+                facts.Add(v, Parameter)
+                removed <- removed + 1L
+                follow joins rest
+            | ValueSome f when f <> Parameter && singleUse v ->
+                facts.Add(v, f)
+                match f with Increment _ -> () | _ -> removed <- removed + 1L
+                follow joins rest
+            | _ -> ValueNone
+        | CaseRawBool(c, yes, _) when lookup c = ValueSome IsSmi ->
+            folded <- folded + 1L
+            follow joins yes
+        | MultiLabel [first, [], body; join, [p], tail]
+            when first <> join && first <> header && join <> header && singleUse p ->
+            // Only a continuation installed on this path may be applied.
+            // Pop it on application: a recursive or sibling edge fails.
+            follow ((join, p, tail) :: joins) body
+        | GotoArgs(dst, args) when dst = header && args.Length = arity ->
+            match lookup args.[slot] with
+            | ValueSome(Increment delta) ->
+                let mutable escapes = false
+                let actual i a =
+                    match lookup a with
+                    | ValueSome Parameter -> Vreg iv
+                    | ValueSome _ when i <> slot -> escapes <- true; a
+                    | _ -> a
+                let edge = List.mapi actual args
+                if escapes then ValueNone else ValueSome(edge, delta, removed, folded)
+            | _ -> ValueNone
+        | GotoArgs(dst, [a]) ->
+            match joins, lookup a with
+            | (join, p, tail) :: rest, ValueSome f when dst = join ->
+                facts.Add(p, f)
+                follow rest tail
+            | _ -> ValueNone
+        | _ -> ValueNone
+    follow [] root
+
+/// Discharge *every* recursive call, including those in nested continuations
+/// and the exit. Only the taken arm has the bound. An effectful prefix stays
+/// in place, outside the proof and outside the fast/slow split.
+let private recursiveEdge iv entry header slot arity singleUse yes no =
+    let work = Stack<struct (bool * Expr)>()
     let mutable valid = true
     let mutable found = ValueNone
-    work.Push body
+    work.Push(struct (false, no))
+    work.Push(struct (true, yes))
     while valid && work.Count > 0 do
-        let node = work.Pop()
+        let struct (bounded, node) = work.Pop()
         let candidate =
-            match node with
-            // Try the straight-line form only once. A shared dynamic body
-            // splits immediately before the update, never before its effects.
-            | _ when not needsGuard && obj.ReferenceEquals(node, body) ->
-                counterLatch iv header slot arity singleUse true node
-            | LetPrim(_, LowJsOp (JsAdd | JsSub), [Vreg src; Lit _], GotoArgs _)
-            | LetPrim(_, LowJsOp JsAdd, [Lit _; Vreg src], GotoArgs _)
-            | LetPrim(_, LowOp(IAnd W64), [Vreg src; Lit Tag.Mask], _) when src = iv ->
-                counterLatch iv header slot arity singleUse false node
-            | LetPrim(_, op, [Vreg src], _) when src = iv && primopBuiltinName op = Some "to_numeric" ->
-                counterLatch iv header slot arity singleUse false node
-            | MultiLabel [_, [], _; _, [_], GotoArgs(dst, _)] when dst = header ->
-                counterLatch iv header slot arity singleUse false node
-            | _ -> ValueNone
+            if not bounded || found.IsSome then ValueNone
+            else
+                match node with
+                | LetPrim(_, LowJsOp (JsAdd | JsSub), [Vreg src; Lit _], _)
+                | LetPrim(_, LowJsOp JsAdd, [Lit _; Vreg src], _)
+                | LetPrim(_, LowOp(IAnd W64), [Vreg src; Lit Tag.Mask], _) when src = iv ->
+                    proveTail iv header slot arity singleUse node
+                | LetPrim(_, op, [Vreg src], _) when src = iv && primopBuiltinName op = Some "to_numeric" ->
+                    proveTail iv header slot arity singleUse node
+                | MultiLabel [_, [], _; _, [_], GotoArgs(dst, _)] when dst = header ->
+                    proveTail iv header slot arity singleUse node
+                | _ -> ValueNone
         match candidate with
-        | ValueSome latch ->
-            if found.IsSome then valid <- false
-            else found <- ValueSome(node, latch)
+        | ValueSome proof -> found <- ValueSome(node, proof)
         | ValueNone ->
             match node with
-            | Goto t | GotoArgs(t, _) | Throw(t, _) when t = header || t = entry -> valid <- false
-            | Label _ | PushCatch _ | PopCatch _ | PushCatchFrame _ | Loop _ -> valid <- false
-            | _ -> iterExprSteps work.Push node
+            | Goto t | GotoArgs(t, _) | Throw(t, _) | PushCatch(t, _) | PushCatchFrame(_, t, _, _)
+                when t = header || t = entry -> valid <- false
+            | Label _ | PushCatch _ | PopCatch _ | PushCatchFrame _ | Loop _ when bounded -> valid <- false
+            | _ -> iterExprSteps (fun child -> work.Push(struct (bounded, child))) node
     if valid then found else ValueNone
 
 /// Keep a straight-line reduction and its counter in raw 32-bit registers.
 /// The entry seeds and every carried result must fit a Smi. Interior integer
 /// operations need only fit int32: an explicit mask may narrow them again.
 let private tryUnboxReduction freshInt freshLike guardSmi (entry, header, (pars: VReg list), (initial: Atom list))
-                              (slot, cmp, bound, delta) (prefix, (edge: Atom list), exit) fallback =
+                              (slot, cmp, bound, delta) (prefix, (edge: Atom list), exit) fallback
+                              setup (binders: Dictionary<int, int>) =
     let decode = function Lit v -> tryDecodeSmi v | _ -> ValueNone
     let fits lo hi = lo >= smiMin && hi <= smiMax
     let other = 1 - slot
@@ -1599,13 +1547,26 @@ let private tryUnboxReduction freshInt freshLike guardSmi (entry, header, (pars:
             let count = (max 0L distance + abs delta - 1L) / abs delta
             let last = start + max 0L (count - 1L) * delta
             let rawIv, rawAcc = freshInt(), freshInt()
-            let facts = Dictionary<VReg, struct (Atom * int64 * int64)>()
-            facts.[iv] <- struct (Vreg rawIv, min start last, max start last)
-            facts.[acc] <- struct (Vreg rawAcc, smiMin, smiMax)
+            // A fact names its raw representative, interval, and whether
+            // that representative is in scope outside the recursive group.
+            let facts = Dictionary<VReg, struct (Atom * int64 * int64 * bool)>()
+            // An external value is immutable in this loop. Guard and decode
+            // it once, even when the body also uses it. A failed guard must
+            // run the original test, including any observable conversions.
+            let mutable inputs = []
             let lookup a =
                 match a with
-                | Vreg v -> match facts.TryGetValue v with true, f -> ValueSome f | _ -> ValueNone
-                | Lit _ -> decode a |> ValueOption.map (fun n -> struct (Lit n, n, n))
+                | Vreg v ->
+                    match facts.TryGetValue v with
+                    | true, f -> ValueSome f
+                    | _ when ValueOption.isSome fallback && v.Kind = ValueKind.Value && not (binders.ContainsKey v.Id) ->
+                        let raw = freshInt()
+                        inputs <- (a, raw) :: inputs
+                        let f = struct (Vreg raw, smiMin, smiMax, true)
+                        facts.[v] <- f
+                        ValueSome f
+                    | _ -> ValueNone
+                | Lit _ -> decode a |> ValueOption.map (fun n -> struct (Lit n, n, n, true))
             // For acc +/- x, bound every partial sum by the sum of the
             // absolute increments. For the IV use the trapezoid bound
             // (abs is convex). Smi trip counts times int32 fit int64.
@@ -1616,12 +1577,13 @@ let private tryUnboxReduction freshInt freshLike guardSmi (entry, header, (pars:
                 fits (seed - span) (seed + span)
             let mutable valid = true
             let mutable checkCarry = false
-            let mutable ops = []
-            for node in List.rev prefix do
+            let mutable local = []
+            let mutable outer = []
+            let lower node =
                 match node with
                 | LetPrim(v, prim, [a; b], _) when valid && v.Kind = ValueKind.Value ->
                     match lookup a, lookup b with
-                    | ValueSome(struct (x, xl, xh)), ValueSome(struct (y, yl, yh)) ->
+                    | ValueSome(struct (x, xl, xh, xo)), ValueSome(struct (y, yl, yh, yo)) ->
                         let emit op lo hi =
                             if lo < int64 System.Int32.MinValue || hi > int64 System.Int32.MaxValue then valid <- false
                             else
@@ -1630,14 +1592,31 @@ let private tryUnboxReduction freshInt freshLike guardSmi (entry, header, (pars:
                                     if ValueOption.isSome fallback then checkCarry <- true
                                     else valid <- false
                                 let raw = freshInt()
-                                facts.[v] <- struct (Vreg raw, lo, hi)
-                                ops <- (raw, op, [x; y]) :: ops
+                                // Only exact, total integer operations below
+                                // can float. A JS operation never moves.
+                                facts.[v] <- struct (Vreg raw, lo, hi, xo && yo)
+                                let binding = struct (raw, op, [x; y])
+                                if xo && yo then outer <- binding :: outer
+                                else local <- binding :: local
                         match normalizeSemanticPrimop prim with
                         | LowJsOp JsAdd -> emit (IAdd W32) (xl + yl) (xh + yh)
                         | LowJsOp JsSub -> emit (ISub W32) (xl - yh) (xh - yl)
                         | LowBuiltin "js_bitor" when yl = 0L && yh = 0L -> emit (IOr W32) xl xh
                         | LowBuiltin "js_bitand" when yl >= 0L -> emit (IAnd W32) 0L yh
                         | LowBuiltin "js_bitand" when xl >= 0L -> emit (IAnd W32) 0L xh
+                        | LowBuiltin (("js_bitor" | "js_bitxor") as name) when xl >= 0L && yl >= 0L ->
+                            // Neither result has bits above the highest possible input bit.
+                            let limit = System.Numerics.BitOperations.RoundUpToPowerOf2(uint32 (max xh yh) + 1u)
+                            emit (if name = "js_bitor" then IOr W32 else IXor W32) 0L (int64 limit - 1L)
+                        | LowBuiltin (("js_shl" | "js_shr" | "js_ushr") as name) when yl = yh ->
+                            let count = int yl &&& 31
+                            // emit rejects a left shift that might wrap, and >>> 0
+                            // on a possibly negative value (unsigned result above int32).
+                            match name with
+                            | "js_shl" -> emit (IShl W32) (xl <<< count) (xh <<< count)
+                            | "js_shr" -> emit (IShr W32) (xl >>> count) (xh >>> count)
+                            | _ when xl >= 0L -> emit (IShrU W32) (xl >>> count) (xh >>> count)
+                            | _ -> emit (IShrU W32) 0L (int64 System.UInt32.MaxValue >>> count)
                         | LowBuiltin (("js_bitand" | "js_bitor" | "js_bitxor") as name)
                             when fits xl xh && fits yl yh ->
                             let op = if name = "js_bitand" then IAnd elif name = "js_bitor" then IOr else IXor
@@ -1645,11 +1624,25 @@ let private tryUnboxReduction freshInt freshLike guardSmi (entry, header, (pars:
                         | _ -> valid <- false
                     | _ -> valid <- false
                 | _ -> valid <- false
+            // Lower the header before introducing the carried parameters:
+            // a test depending on either one cannot be hoisted. Only a Smi
+            // limit justifies the unit-step proof, even for int32 operations.
+            List.iter lower setup
+            let rawBound =
+                match bound with
+                | Lit _ -> bound
+                | Vreg _ ->
+                    match lookup bound with
+                    | ValueSome(struct (raw, lo, hi, true)) when fits lo hi -> raw
+                    | _ -> valid <- false; bound
+            facts.[iv] <- struct (Vreg rawIv, min start last, max start last, false)
+            facts.[acc] <- struct (Vreg rawAcc, smiMin, smiMax, false)
+            for node in List.rev prefix do lower node
             if not valid then ValueNone
             else
                 let order i a = if slot = 0 then [i; a] else [a; i]
                 let cond, step = freshInt(), freshInt()
-                let struct (next, _, _) = facts.[result]
+                let struct (next, _, _, _) = facts.[result]
                 let tag v raw body =
                     let shifted = freshInt()
                     LetPrim(shifted, LowOp(IShl W32), [Vreg raw; Lit(int64 smiShift)],
@@ -1673,22 +1666,29 @@ let private tryUnboxReduction freshInt freshLike guardSmi (entry, header, (pars:
                         LetPrim(biased, LowOp(ISub W32), [next; Lit smiMin],
                             LetPrim(ok, LowOp(ICmpU(W32, Le)), [Vreg biased; Lit(smiMax - smiMin)],
                                 CaseRawBool(Vreg ok, taken, resume())))
-                for v, op, args in ops do taken <- LetPrim(v, LowOp op, args, taken)
+                for struct (v, op, args) in local do taken <- LetPrim(v, LowOp op, args, taken)
                 let test n =
                     LetPrim(cond, LowOp(ICmp(W32, cmp)), [Vreg rawIv; n],
                         CaseRawBool(Vreg cond, taken, resume()))
                 let enter = GotoArgs(header, order (Lit start) (Lit seed))
-                match fallback with
-                | ValueNone ->
-                    ValueSome(MultiLabel [entry, [], enter; header, order rawIv rawAcc, test bound])
-                | ValueSome(slow, original) ->
-                    let n = freshInt()
-                    ValueSome(MultiLabel [
-                        entry, [], guardSmi bound enter (GotoArgs(slow, initial))
-                        header, order rawIv rawAcc,
-                            LetPrim(n, LowOp(IShr W32), [bound; Lit(int64 smiShift)], test (Vreg n))
-                        slow, pars, original
-                    ])
+                let mutable loop =
+                    match fallback with
+                    | ValueNone -> MultiLabel [entry, [], enter; header, order rawIv rawAcc, test bound]
+                    | ValueSome(slow, original) ->
+                        let mutable guarded = enter
+                        for value, _ in inputs do
+                            guarded <- guardSmi value guarded (GotoArgs(slow, initial))
+                        MultiLabel [
+                            entry, [], guarded
+                            header, order rawIv rawAcc, test rawBound
+                            slow, pars, original
+                        ]
+                // Speculate only nontrapping bit operations; their results
+                // are consumed exclusively on the guarded path.
+                for struct (v, op, args) in outer do loop <- LetPrim(v, LowOp op, args, loop)
+                for value, raw in inputs do
+                    loop <- LetPrim(raw, LowOp(IShr W32), [value; Lit(int64 smiShift)], loop)
+                ValueSome loop
         | _ -> ValueNone
     | _ -> ValueNone
 
@@ -1750,15 +1750,29 @@ let private specializeJsCounters expr =
             ValueSome(slot, a)
         | _ :: ps, _ :: rest -> seed iv (slot + 1) ps rest
         | _ -> ValueNone
+    let (|CounterHeader|_|) node : _ voption =
+        let rec scan rev e =
+            match e with
+            | LetPrim(test, LowJsOp ((JsLt | JsLe | JsGt | JsGe) as op), args, body) ->
+                ValueSome(List.rev rev, test, op, args, body)
+            | LetPrim(_, _, [_; _], rest) -> scan (e :: rev) rest
+            | _ -> ValueNone
+        scan [] node
     let rewrite e =
         match e with
-        | MultiLabel ([entry, [], GotoArgs(dst, initial); header, pars, (LetPrim(test, LowJsOp op, args, body) as original)] as blocks)
+        | MultiLabel ([entry, [], GotoArgs(dst, initial); header, pars, (CounterHeader(setup, test, op, args, body) as original)] as blocks)
             when dst = header && entry <> header && initial.Length = pars.Length ->
             let candidate =
                 match counterTest pars op args body with
                 | ValueSome(iv, cmp, bound, c, nots, yes, no) when c = test ->
                     match seed iv 0 pars initial with
-                    | ValueSome(slot, start) -> ValueSome(iv, slot, start, cmp, bound, nots, yes, no)
+                    | ValueSome(slot, start) ->
+                        // A computed header needs a guarded raw reduction;
+                        // the tagged paths expect the test itself at entry.
+                        match setup, start, bound, pars with
+                        | [], _, _, _
+                        | _, Lit _, Vreg _, [_; _] -> ValueSome(iv, slot, start, cmp, bound, nots, yes, no)
+                        | _ -> ValueNone
                     | _ -> ValueNone
                 | _ -> ValueNone
             match candidate with
@@ -1771,24 +1785,15 @@ let private specializeJsCounters expr =
                     | true, n -> counts.[v.Id] <- n + 1
                     | _ -> counts.[v.Id] <- 1) e
                 let singleUse (v: VReg) = counts.[v.Id] = 2
-                let mutable exits = true
-                let work = Stack<Expr>()
-                work.Push no
-                while exits && work.Count > 0 do
-                    let node = work.Pop()
-                    match node with
-                    | Goto t | GotoArgs(t, _) | Throw(t, _) | PushCatch(t, _) | PushCatchFrame(_, t, _, _)
-                        when t = header || t = entry -> exits <- false
-                    | _ -> iterExprSteps work.Push node
-                let invalidBindings () =
-                    let binders = collectMultiLabelBinders blocks
-                    (match bound with Vreg v -> binders.ContainsKey v.Id | Lit _ -> false)
+                let binders = collectMultiLabelBinders blocks
+                let invalidBindings =
+                    (match bound with Vreg v -> setup.IsEmpty && binders.ContainsKey v.Id | Lit _ -> false)
                     || (binders.Values |> Seq.exists ((<>) 1))
-                if not exits || not (singleUse test && List.forall singleUse nots) || invalidBindings () then e
+                if not (singleUse test && List.forall singleUse nots) || invalidBindings then e
                 else
                     let needsGuard = match start, bound with Lit _, Lit _ -> false | _ -> true
-                    match findCounterLatch iv entry header slot pars.Length singleUse needsGuard yes with
-                    | ValueSome(target, (prefix, edge, delta, copies, dropped, guarded)) when safeCounterStep cmp bound delta ->
+                    match recursiveEdge iv entry header slot pars.Length singleUse yes no with
+                    | ValueSome(target, (edge, delta, dropped, folded)) when safeCounterStep cmp bound delta ->
                         // A signed 32-bit comparison orders tagged Smis exactly as
                         // their payloads. The step proof includes the final update,
                         // so adding a scaled delta preserves the tag and stays in
@@ -1799,12 +1804,7 @@ let private specializeJsCounters expr =
                             | Vreg _ -> bound
                         let cond, step = freshInt(), freshLike iv
                         let fast = if needsGuard then freshLabel header else header
-                        // A postfix update may carry its ToNumeric result to
-                        // another slot. On the Smi path this is just the old iv.
-                        let passed =
-                            edge |> List.mapi (fun i a ->
-                                if i = slot then Vreg step
-                                else match a with Vreg v when copies.Contains v -> Vreg iv | _ -> a)
+                        let passed = List.updateAt slot (Vreg step) edge
                         let latch = LetPrim(step, LowOp(IAdd W32), [Vreg iv; Lit(delta <<< smiShift)], GotoArgs(fast, passed))
                         let replaceLatch replacement =
                             if obj.ReferenceEquals(yes, target) then replacement
@@ -1813,49 +1813,32 @@ let private specializeJsCounters expr =
                                     if obj.ReferenceEquals(node, target) then replacement
                                     elif changed then mapChildren child node
                                     else node) yes
-                        removed <- removed + int64 nots.Length
-                        match start, bound with
-                        | Lit _, Lit limit ->
-                            removed <- removed + dropped
-                            if guarded then branches <- branches + 1L
-                            let reduction =
-                                if not prefix.IsEmpty && obj.ReferenceEquals(yes, target) then
-                                    tryUnboxReduction freshInt freshLike guardSmi (entry, header, pars, initial)
-                                        (slot, cmp, bound, delta) (prefix, edge, no) ValueNone
-                                else ValueNone
-                            match reduction with
-                            | ValueSome raw -> raw
-                            | ValueNone ->
-                                let mutable taken = latch
-                                if not prefix.IsEmpty then
-                                    for node in prefix do
-                                        taken <- mapChildren (fun _ -> taken) node
-                                    iterRegisters (fun v ->
-                                        if copies.Remove v && v <> iv then taken <- LetAtom(v, Vreg iv, taken)) taken
-                                let taken = replaceLatch taken
-                                let branch =
-                                    LetPrim(cond, LowOp(ICmp(W32, cmp)), [Vreg iv; taggedBound], CaseRawBool(Vreg cond, taken, no))
-                                if traceEnabled() then eprintfn "[js-iv] tagged %A %d step=%d" cmp limit delta
-                                MultiLabel [
-                                    entry, [], GotoArgs(header, initial)
-                                    header, pars, branch
-                                ]
-                        | _ ->
-                            let rec reductionPrefix rev node =
-                                if obj.ReferenceEquals(node, target) then
-                                    tryUnboxReduction freshInt freshLike guardSmi (entry, fast, pars, initial)
-                                        (slot, cmp, bound, delta) (rev, edge, no) (ValueSome(header, original))
-                                else
-                                    match node with
-                                    | LetPrim(_, _, [_; _], rest) -> reductionPrefix (node :: rev) rest
-                                    | _ -> ValueNone
-                            let reduction =
-                                match start, bound, pars with
-                                | Lit _, Vreg _, [_; _] -> reductionPrefix [] yes
+                        let rec reductionPrefix fallback rev node =
+                            if obj.ReferenceEquals(node, target) then
+                                tryUnboxReduction freshInt freshLike guardSmi (entry, fast, pars, initial)
+                                    (slot, cmp, bound, delta) (rev, edge, no) fallback setup binders
+                            else
+                                match node with
+                                | LetPrim(_, _, [_; _], rest) -> reductionPrefix fallback (node :: rev) rest
                                 | _ -> ValueNone
-                            match reduction with
-                            | ValueSome raw -> raw
-                            | ValueNone ->
+                        let reduction =
+                            match start, bound, pars with
+                            | Lit _, Lit _, [_; _] -> reductionPrefix ValueNone [] yes
+                            | Lit _, Vreg _, [_; _] -> reductionPrefix (ValueSome(header, original)) [] yes
+                            | _ -> ValueNone
+                        if setup.IsEmpty then removed <- removed + int64 nots.Length
+                        match reduction with
+                        | ValueSome raw -> raw
+                        | ValueNone when not setup.IsEmpty -> e
+                        | ValueNone when not needsGuard ->
+                            removed <- removed + dropped
+                            branches <- branches + folded
+                            let branch =
+                                LetPrim(cond, LowOp(ICmp(W32, cmp)), [Vreg iv; taggedBound],
+                                    CaseRawBool(Vreg cond, replaceLatch latch, no))
+                            if traceEnabled() then eprintfn "[js-iv] tagged %A %A step=%d" cmp bound delta
+                            MultiLabel [entry, [], GotoArgs(header, initial); header, pars, branch]
+                        | ValueNone ->
                                 // Version only the test and update, not calls, ICs, throwing
                                 // branches or the exit. The common body sees the original
                                 // tagged parameters plus a mode bit. A generic update goes

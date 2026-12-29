@@ -104,7 +104,23 @@
           <GenericArgument Name="Microsoft.FSharp.Core.FSharpFunc`2[[System.String, System.Private.CoreLib],[System.String, System.Private.CoreLib]], FSharp.Core" />
         </Method>
       </Type>
-      <Type Name="Microsoft.FSharp.Core.PrintfImpl+Specializations`3[[Microsoft.FSharp.Core.Unit, FSharp.Core],[System.IO.TextWriter, System.Runtime.Extensions],[Microsoft.FSharp.Core.Unit, FSharp.Core]]" Dynamic="Required All">
+      <!-- eprintfn's state is the writer. The GC verifier prints three
+           and four integer counters at worker shutdown. -->
+      <Type Name="Microsoft.FSharp.Core.PrintfImpl+Specializations`3[[System.IO.TextWriter, System.Private.CoreLib],[Microsoft.FSharp.Core.Unit, FSharp.Core],[Microsoft.FSharp.Core.Unit, FSharp.Core]]" Dynamic="Required All">
+        <Method Name="OneStepWithArg" Dynamic="Required All">
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+        </Method>
+        <Method Name="CaptureFinal3" Dynamic="Required All">
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+        </Method>
+        <Method Name="Capture3" Dynamic="Required All">
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+          <GenericArgument Name="System.Int32, System.Private.CoreLib" />
+          <GenericArgument Name="Microsoft.FSharp.Core.FSharpFunc`2[[System.Int32, System.Private.CoreLib],[Microsoft.FSharp.Core.Unit, FSharp.Core]], FSharp.Core" />
+        </Method>
         <Method Name="CaptureFinal1" Dynamic="Required All">
           <GenericArgument Name="System.Int32, System.Private.CoreLib" />
         </Method>

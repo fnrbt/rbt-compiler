@@ -256,6 +256,7 @@ let private compileRequestCore (req: RjsCompileRequest) (srcShmBase: nativeint) 
     if not speculative && ((req.Flags &&& ReqFlagResetCaches) <> 0u || lastCodeVaEnd = 0UL || req.CodeVaCursor < lastCodeVaEnd) then
         BaselineV4.resetProcessLocalCachesForTesting ()
         PageTier.resetWorkerRoutines ()
+        JsIRToHL.Feedback.reset (req.Flags &&& ReqFlagCallFeedback <> 0u)
     RjsSession.beginRequest req
     let jit = RjsJitCompiler()
 
@@ -307,6 +308,8 @@ let private compileRequestCore (req: RjsCompileRequest) (srcShmBase: nativeint) 
         }
     let funcPatches = RjsSession.buildFuncSlotPatches ()
     let totalCodeLen = RjsSession.codeLen
+    if not speculative && Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1" then
+        Console.Error.WriteLine($"[base-code] {totalCodeLen} {RjsSession.lazyStubsOut.Count}")
     if not speculative then lastCodeVaEnd <- req.CodeVaCursor + uint64 totalCodeLen
     let useShmCode = codeInShm && totalCodeLen > 0
     {
@@ -348,6 +351,14 @@ let compileRequest (req: RjsCompileRequest) : RjsCompileResponse =
 let compileRequestWithShmSource (req: RjsCompileRequest) (srcShmBase: nativeint) (srcShmBytes: int) : RjsCompileResponse =
     compileRequestCore req srcShmBase srcShmBytes false
 
+let private accept (req:RjsCompileRequest) bytes =
+    if req.Kind = KindTierSite then
+        JsIRToHL.Feedback.snapshot.Clear()
+        if JsIRToHL.Feedback.enabled then
+            readFeedback bytes (fun k v -> JsIRToHL.Feedback.snapshot.[k] <- v)
+        if Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1" then
+            Console.Error.WriteLine($"[feedback] site={req.EntryModuleIndex} count={JsIRToHL.Feedback.snapshot.Count}")
+
 let compileRequestBytesToShmCode
     (reqBytes: byte[])
     (srcShmBase: nativeint)
@@ -358,6 +369,7 @@ let compileRequestBytesToShmCode
     | Error e -> (errorResponse StatusBadRequest e, 0L)
     | Ok req ->
         try
+            accept req reqBytes
             let resp = compileRequestCore req srcShmBase srcShmBytes true
             if resp.CodeInShm && resp.CodeByteLength > 0u then
                 match writeCodeShm RjsSession.codeArr RjsSession.codeLen with
@@ -399,6 +411,7 @@ let compileRequestBytesToShmEnvelope
     | Error e -> (errorResponse StatusBadRequest e, 0L)
     | Ok req ->
         try
+            accept req reqBytes
             let resp = compileRequestCore req srcShmBase srcShmBytes true
             let metaBytes = encodeResponse resp
             let codeLen = if resp.CodeInShm && resp.CodeByteLength > 0u then RjsSession.codeLen else 0
@@ -418,6 +431,7 @@ let compileRequestBytes (reqBytes: byte[]) : byte[] =
     | Error e -> errorResponse StatusBadRequest e
     | Ok req ->
         try
+            accept req reqBytes
             encodeResponse (compileRequest req)
         with ex ->
             errorResponse StatusInternalError (ex.ToString())

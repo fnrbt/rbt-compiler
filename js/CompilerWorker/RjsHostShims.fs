@@ -805,12 +805,18 @@ module BuiltinRegistry =
 
     let getAddress = Js.CompilerWorker.RjsSession.builtinAddress
 
+    // A guarded miss uses the shared generic runtime entry directly.
+    let private runtimeEntry = function
+        | "tier_miss0" -> "fn_call0"
+        | "tier_miss1" -> "fn_call1"
+        | name -> name
+
     let backend : Js.IR.Types.BuiltinRegistry =
         { TryGetAddress = fun name ->
-            Js.CompilerWorker.RjsSession.tryGetBuiltin name
+            Js.CompilerWorker.RjsSession.tryGetBuiltin (runtimeEntry name)
             |> Option.map (fun b -> int64 b.AddressVa)
           TryGetEffect = fun name ->
-            Js.CompilerWorker.RjsSession.tryGetBuiltin name
+            Js.CompilerWorker.RjsSession.tryGetBuiltin (runtimeEntry name)
             |> Option.map (fun b ->
                 if b.Flags &&& 1u <> 0u then Js.IR.Types.BuiltinCallEffect.NoSafepoint
                 else Js.IR.Types.BuiltinCallEffect.MaySafepoint) }
