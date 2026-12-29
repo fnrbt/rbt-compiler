@@ -1106,6 +1106,7 @@ type SharedRoutine =
     | ReadMiss of proxyShape: int64 * slow: int64 * named: int64 * apply: int64 * alloc: int64
     | WriteProbe of proxyShape: int64 * dyn: bool
     | WriteMiss of setter: int64 * dynamicSet: int64 * populate: int64
+    | LooseEqualityProbe
     | PrepareCall of table: int64 * arity: int
     | EnterRuntime
     | LeaveRuntime
@@ -6960,14 +6961,94 @@ let private genIntegerComparison (ctx: AllocCtx) a b w cc =
     let struct (load, cond) = comparison ctx w cc a b
     seqList [load; Instr(Mc.setCond cond Reg.R0)]
 
+/// Flip the tagged boolean in R0 when asked. Clobbers R2.
+let private negateTaggedBool negate =
+    if negate then
+        seqList [Instr(movImmBest Reg.R2 1L); Instr(Mc.xorR Reg.R0 Reg.R2)]
+    else Nil
+
 let private looseEqualityMiss ctx builtins a b negate =
     seqList [
         loadAtomTo ctx a Reg.R0
         loadAtomTo ctx b Reg.R1
         binaryMiss (BuiltinRegistry.getAddress builtins "loose_eq")
-        if negate then
-            Instr(movImmBest Reg.R2 1L)
-            Instr(Mc.xorR Reg.R0 Reg.R2)
+        negateTaggedBool negate
+    ]
+
+/// Shared leaf: loose equality of R0 and R1 where no coercion, number or string
+/// comparison is needed. R2 = 1 and R0 = tagged a == b on a hit; R2 = 0 with
+/// R0/R1 intact on a miss. Clobbers nothing else, and cannot allocate or collect.
+let private looseEqualityLeaf =
+    perTarget (fun () ->
+        asmBytes (fun asm ->
+            let differ = asm.NewLabel()
+            let aNullish = asm.NewLabel()
+            let retEqual = asm.NewLabel()
+            let retUnequal = asm.NewLabel()
+            let slow = asm.NewLabel()
+            let fin = asm.NewLabel()
+            let branchNullish reg target =
+                asm.Emit(Masm.alu And Machine.W64 Reg.R2 reg (Imm -2L))
+                asm.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm Value.nullBits), target)
+            // Object(2), Function(3), Array(4) and RegExp(6) compare by identity.
+            // A Symbol(5) can equal its wrapper object; a forwarded reference (7)
+            // can name the same object as a different word.
+            let requireObject reg =
+                asm.Branch(CZero reg, slow)
+                asm.Branch(CTest(false, Machine.W64, reg, Imm Value.tagMask), slow)
+                asm.Emit(Mc.ld8x Reg.R2 heapBaseReg reg 1 0)
+                asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 5L), slow)
+                asm.Emit(Mc.subImm Reg.R2 2)
+                asm.Branch(CCmp(GtU, Machine.W64, Reg.R2, Imm 4L), slow)
+            asm.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R0, Rg Reg.R1), differ)
+            // The same word is equal unless it is a number that may be NaN. The
+            // runtime decides that, and follows any forwarded header.
+            asm.Emit(Masm.alu And Machine.W64 Reg.R2 Reg.R0 (Imm Value.tagMask))
+            asm.Branch(CNotZero Reg.R2, retEqual)
+            asm.Branch(CZero Reg.R0, slow)
+            asm.Emit(Mc.ld8x Reg.R2 heapBaseReg Reg.R0 1 0)
+            asm.Branch(CZero Reg.R2, slow)
+            asm.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm 7L), slow)
+            asm.Jump(retEqual)
+            asm.Bind differ
+            // Null and undefined equal each other and nothing else.
+            branchNullish Reg.R0 aNullish
+            branchNullish Reg.R1 retUnequal
+            requireObject Reg.R0
+            requireObject Reg.R1
+            asm.Jump(retUnequal)
+            asm.Bind aNullish
+            branchNullish Reg.R1 retEqual
+            asm.Bind retUnequal
+            asm.Emit(movImmBest Reg.R0 Tag.False)
+            asm.Emit(movImmBest Reg.R2 1L)
+            asm.Jump(fin)
+            asm.Bind retEqual
+            asm.Emit(movImmBest Reg.R0 Tag.True)
+            asm.Emit(movImmBest Reg.R2 1L)
+            asm.Jump(fin)
+            asm.Bind slow
+            asm.Emit(Mc.zero Reg.R2)
+            asm.Bind fin))
+
+/// The non-Smi arm of a fused loose-equality branch. Roots are published only
+/// when the leaf misses; a hit touches only the scratch registers R0-R2.
+let private looseEqualityFallback ctx builtins a b negate =
+    let p = freshGuardLabel "loose_eq"
+    let slowLabel = p + "_slow"
+    let doneLabel = p + "_done"
+    LabelBlock [
+        (p + "_fast", seqList [
+            loadAtomTo ctx a Reg.R0
+            loadAtomTo ctx b Reg.R1
+            sharedProbe LooseEqualityProbe (looseEqualityLeaf ())
+            Br(Cond.CZero Reg.R2, slowLabel, doneLabel)
+        ])
+        (slowLabel, seqList [
+            binaryMiss (BuiltinRegistry.getAddress builtins "loose_eq")
+            Goto doneLabel
+        ])
+        (doneLabel, negateTaggedBool negate)
     ]
 
 // Follow forwarding links in R0. A header consumer can reuse the final
@@ -8729,7 +8810,7 @@ let private tryDirectJsCmpBranch (ctx: AllocCtx) (builtins: BuiltinRegistry) (vr
             | Lit k, other | other, Lit k when k = Value.nullBits || k = Value.undefinedBits ->
                 let load = seqList [loadAtom ctx other; Instr(Mc.andImm Reg.R0 -2)]
                 Some(BranchPackPredicate(load, CCmp(cc, Machine.W32, Reg.R0, Imm Value.nullBits)))
-            | _ -> make cc (fun () -> looseEqualityMiss ctx builtins a b (cc = Machine.Ne))
+            | _ -> make cc (fun () -> looseEqualityFallback ctx builtins a b (cc = Machine.Ne))
         | _ -> None
     | _ -> None
 
