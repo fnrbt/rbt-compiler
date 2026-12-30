@@ -799,7 +799,7 @@ let installArrayRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     Compile.runWithHeapNamed "quotelang-array-install" func |> ignore
 
 let private registerRuntimeHostCollationPrimitive (jit: Js.Asm.Jit.JitCompiler) =
-    let compareInfo = Globalization.CultureInfo.GetCultureInfo("en-US").CompareInfo
+    let compareInfo = lazy (Globalization.CultureInfo.GetCultureInfo("en-US").CompareInfo)
     Compile.registerManagedHostBuiltin jit "runtime_host_collate"
         [Compile.HostArg.Ref; Compile.HostArg.Ref] Compile.HostResult.Raw
         (Compile.DomBinaryDelegate(fun left right ->
@@ -810,7 +810,7 @@ let private registerRuntimeHostCollationPrimitive (jit: Js.Asm.Jit.JitCompiler) 
             let rl = int (uint32 (Marshal.ReadInt32 r) >>> 8)
             let lspan = ReadOnlySpan<char>(NativeInterop.NativePtr.toVoidPtr (NativeInterop.NativePtr.ofNativeInt<char> (l + 4n)), ll)
             let rspan = ReadOnlySpan<char>(NativeInterop.NativePtr.toVoidPtr (NativeInterop.NativePtr.ofNativeInt<char> (r + 4n)), rl)
-            int64 (Math.Sign(compareInfo.Compare(lspan, rspan, Globalization.CompareOptions.None)))))
+            int64 (Math.Sign(compareInfo.Value.Compare(lspan, rspan, Globalization.CompareOptions.None)))))
 
 // Reuse the CLR's ICU discovery for whole-string casing. TextInfo only exposes
 // simple mappings, not expansions or context-sensitive rules such as final sigma.
@@ -846,10 +846,10 @@ let private rootLocale = [| 0uy |]
 
 // Unicode language IDs exclude BCP 47's extlangs and grandfathered aliases.
 // ICU checks complete consumption and duplicate subtags after this grammar check.
-let private localeTagPattern =
+let private localeTagPattern = lazy (
     Text.RegularExpressions.Regex(
         @"\A(?:[A-Za-z]{2,3}|[A-Za-z]{5,8})(?:-[A-Za-z]{4})?(?:-(?:[A-Za-z]{2}|[0-9]{3}))?(?:-(?:[A-Za-z0-9]{5,8}|[0-9][A-Za-z0-9]{3}))*(?:-[0-9A-WY-Za-wy-z](?:-[A-Za-z0-9]{2,8})+)*(?:-[Xx](?:-[A-Za-z0-9]{1,8})+)?\z",
-        Text.RegularExpressions.RegexOptions.NonBacktracking)
+        Text.RegularExpressions.RegexOptions.NonBacktracking))
 
 let private localeTagBytes (ptr: nativeint) =
     let length = int (uint32 (Marshal.ReadInt32 ptr) >>> 8)
@@ -865,7 +865,7 @@ let private registerRuntimeHostLocalePrimitives (jit: Js.Asm.Jit.JitCompiler) =
     let tagValid (locale: int64) =
         let ptr = nativeint locale
         let payload = NativeInterop.NativePtr.ofNativeInt<char> (ptr + 4n) |> NativeInterop.NativePtr.toVoidPtr
-        if not (localeTagPattern.IsMatch(ReadOnlySpan<char>(payload, lengthOf ptr))) then 0L
+        if not (localeTagPattern.Value.IsMatch(ReadOnlySpan<char>(payload, lengthOf ptr))) then 0L
         else
             let _, _, fromTag = icuCasing.Value
             let tag = localeTagBytes ptr

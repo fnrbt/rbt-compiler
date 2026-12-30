@@ -297,6 +297,7 @@ let preparePageTierCode
     (produce: unit -> Result<HL.Module * string, string>)
     : Result<Js.Compile.BaselineV4.PreparedTierPublish, string> =
     lock Js.Compile.BaselineV4.hlCompileLock (fun () ->
+        Js.IR.Backend.ensureInstalled ()
         if not (checkGeneration ()) then
             Error "stale tier generation"
         else

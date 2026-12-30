@@ -2831,7 +2831,7 @@ and private parseFunctionBody state expressionBody = parseTask {
                 ResumeOffset = next.Offset; ResumeLine = next.Line; ResumeColumn = next.Column
                 EndsDivisionContext = Lexer.isDivisionContext last.Token
                 SuperHome = None; PrivateStart = privateStart; PrivateFinish = ParserThreadState.PrivateScopeCounter; SourceId = state.SourceId; ModuleUrl = state.ModuleUrl
-                PrivateNames = privateNames; PrivateScopes = privateScopes; Children = List.ofSeq state.Children
+                PrivateNames = privateNames; PrivateScopes = privateScopes; Children = List.ofSeq state.Children; ModuleImports = None
                 IsExpression = expressionBody; IsStrict = strict; HasDirectEval = state.HasDirectEval
                 UsesThis = state.UsesThis; HasAwait = state.HasAwait; UsesArguments = usesArguments
                 VarNames = vars; LexicalNames = lexical; References = references
@@ -4324,9 +4324,13 @@ let parseDeferredBody (span: DeferredBody) : Stmt list =
                 stmts
         expect state TEof
         if traceDeferredBodies then traceDeferredBody "materialized" span
-        match span.SuperHome with
-        | Some(home,_,2) -> rewriteClassSuper home false 1 body |> derivedConstructorReturns
-        | Some(home,stat,derived) -> rewriteClassSuper home stat derived body
+        let body =
+            match span.SuperHome with
+            | Some(home,_,2) -> rewriteClassSuper home false 1 body |> derivedConstructorReturns
+            | Some(home,stat,derived) -> rewriteClassSuper home stat derived body
+            | None -> body
+        match span.ModuleImports with
+        | Some imports -> Ast.rewriteModuleImportTargets deferredBodyMaterializer.Value imports body
         | None -> body
     finally
         ParserThreadState.PrivateScopeCounter <- saved

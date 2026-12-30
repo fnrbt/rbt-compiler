@@ -42,6 +42,7 @@ type private RuntimeImage = Js.Runtime.RuntimeImageData.Image
 // Runtime image: one canonical initialized JS world. New page worlds are cloned
 // from this immutable image while sharing compiled machine code/FuncTable state.
 let mutable private runtimeImage: RuntimeImage option = None
+let mutable private browserRuntimeImage: RuntimeImage option = None
 let mutable private loadedRuntimeExtension: Js.Runtime.Snapshot.RuntimeExtension option = None
 let mutable private loadedRuntimeExtensionApplied = false
 // A build publishes only after every runtime/QuoteLang stage has completed.
@@ -352,7 +353,7 @@ let private autoSnapshotEnabled () =
 /// small-heap run does not replace the default one.
 let runtimeSnapshotPath () =
     let packPart =
-        match (Js.IR.Backend.current()).Name with
+        match Js.IR.Backend.currentName () with
         | "javascript" -> ""
         | packName -> "." + packName
     let geometryPart =
@@ -643,6 +644,20 @@ let newWorldFromRuntimeImage () =
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RegexLegacyInput) 0L
     Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.RegexLegacyCaptures) 0L
 
+let hasBrowserRuntimeImage () = browserRuntimeImage.IsSome
+
+let captureBrowserRuntimeImage () =
+    browserRuntimeImage <- Some (captureWorldImage ())
+
+let newWorldFromBrowserRuntimeImage () =
+    match browserRuntimeImage with
+    | Some _ ->
+        cloneRuntimeImageFrom browserRuntimeImage
+        Js.Runtime.Builtins.bumpTypedArrayCacheEpoch ()
+        Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RegexLegacyInput) 0L
+        Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.RegexLegacyCaptures) 0L
+    | None -> newWorldFromRuntimeImage ()
+
 /// Entry counts of the native side tables (hidden shapes, hidden-shape transitions,
 /// shape transitions, accessor-setter overflow): in the runtime image and
 /// in the current world. A world fresh from the image must have the image's.
@@ -672,6 +687,7 @@ let tryGetLoadedRuntimeThunkAddresses () : (string * int64)[] option =
 let private makeRuntimeExtensionSnapshot (thunks: (string * int64)[]) : Js.Runtime.Snapshot.RuntimeExtension =
     { FuncTable = Js.Runtime.FuncTable.snapshot()
       RuntimeImage = currentRuntimeImageSnapshot()
+      BrowserRuntimeImage = browserRuntimeImage
       Thunks =
         thunks
         |> Array.map (fun (label, address) ->
@@ -742,6 +758,7 @@ let resetEngineForTesting () =
     Js.Asm.Jit.JitCompiler.ResetExecIntervals()
     globalTestJit <- None
     runtimeImage <- None
+    browserRuntimeImage <- None
     loadedRuntimeExtension <- None
     loadedRuntimeExtensionApplied <- false
     pageSnippetCache.Clear()
@@ -777,7 +794,7 @@ let resetEngineForTesting () =
 /// Initialize JIT and heap for tests
 let ensureJitInitialized() =
     Js.QuoteLang.Compile.registerBuiltinAssembly (typeof<Js.QuoteLang.ArrayRuntime.ArrayPrototypeBrand>.Assembly)
-    Js.IR.Backend.install Js.JavaScriptBackend.Pack.pack
+    Js.IR.Backend.installLazy "javascript" (fun () -> Js.JavaScriptBackend.Pack.pack)
     // Inject the runtime-context offsets of the pre-built TypeError singletons so
     // the HL/CPS lowering can throw a catchable TypeError on a nullish property
     // read (RequireObjectCoercible). The compiler project cannot reference the
@@ -941,6 +958,7 @@ let ensureJitInitialized() =
         | Some extension ->
             Js.Runtime.FuncTable.restore extension.FuncTable
             runtimeImage <- Some extension.RuntimeImage
+            browserRuntimeImage <- extension.BrowserRuntimeImage
             loadedRuntimeExtensionApplied <- true
             eprintfn "[snapshot] restored QuoteLang runtime extension thunks=%d" extension.Thunks.Length
         | None -> ()

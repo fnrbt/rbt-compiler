@@ -3633,6 +3633,11 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
         let! (mseIdImp, _, env') = child env mseIdExpr
         return (hostBuiltin "browser_media_mse_end" [mkSmiExpr mseIdImp] |> decodeSmiExpr, TInt64, env')
 
+    | Call(None, mi, [featureIdExpr; fallbackExpr]) when isModuleCall "HostDom" mi && mi.Name = "installLazyFeature" ->
+        let! (idImp, _, env') = child env featureIdExpr
+        let! (fallbackImp, _, env'') = child env' fallbackExpr
+        return (jsBuiltin "browser_lazy_install_feature" [mkSmiExpr idImp; fallbackImp], TInt64, env'')
+
     // ========================================================================
     // HostTimer module: primitive host time/wait operations
     // ========================================================================

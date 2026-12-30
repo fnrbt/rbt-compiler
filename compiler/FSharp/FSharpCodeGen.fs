@@ -677,9 +677,10 @@ let private genFSharpByteArraySetU8 (ctx: AllocCtx) (arr: Atom) (index: Atom) (v
     ]
 
 /// Leaf for F# array store at a Smi index (includes GC write barrier).
+/// Leaf for F# array store at a Smi index (includes GC write barrier unless skipBarrier or BytesBlock).
 /// Input: t2 = arr, res = smi index, t1 = value. Clobbers res, t1, t2.
 let private arraySetLeaf =
-    perTargetLeaf (fun (_wb: Js.IR.CompileTarget.WriteBarrierPolicy) ->
+    perTargetLeaf (fun (_wb: Js.IR.CompileTarget.WriteBarrierPolicy, skipBarrier: bool) ->
         HC.asmBytes (fun a ->
             let doneLabel = a.NewLabel()
             let fin = a.NewLabel()
@@ -693,7 +694,10 @@ let private arraySetLeaf =
             a.Emit(Masm.pop [ t1 ])
             a.Emit(Masm.lea res (blockElem t2 res 4))
             a.Emit(Masm.store W32 (Mem.at res 0) t1)
-            HC.Barrier.emit a res t1 t2
+            if not skipBarrier then
+                a.Emit(HC.Obj.loadTag t2 t2)
+                a.Branch(CCmp(Eq, W32, t2, Imm HC.Block.bytesTag), fin, false)
+                HC.Barrier.emit a res t1 t2
             a.Jump(fin, false)
             a.Bind doneLabel
             a.Emit(Masm.pop [ t1 ])
@@ -701,14 +705,93 @@ let private arraySetLeaf =
 
 /// Array store at a Smi index; anything but an array, a non-Smi index or an index out of range is
 /// ignored.
-let private genFSharpArraySet (ctx: AllocCtx) (arr: Atom) (index: Atom) (value: Atom) (writeResult: bool) =
+let private genFSharpArraySet (ctx: AllocCtx) (arr: Atom) (index: Atom) (value: Atom) (skipBarrier: bool) (writeResult: bool) =
     seqList [
         loadAtomTo ctx arr t2
         loadAtomTo ctx index res
         loadAtomTo ctx value t1
-        CallLeaf(arraySetLeaf (Js.IR.CompileTarget.GcPolicy.current ()).WriteBarrier)
+        CallLeaf(arraySetLeaf ((Js.IR.CompileTarget.GcPolicy.current ()).WriteBarrier, skipBarrier))
         unitResult writeResult
     ]
+
+/// Leaf for ResizeArray/JS-array length as Smi (handles small inline, JS LargeArray, and
+/// NativeRuntime SlotsBlock companion). Input: t2 = arr. Output: res = Smi length. Clobbers res, t1, t2.
+let private resizeArrayLenSmiLeaf =
+    perTargetLeaf (fun () ->
+        HC.asmBytes (fun a ->
+            let zero = a.NewLabel()
+            let large = a.NewLabel()
+            let encode = a.NewLabel()
+            let doneLabel = a.NewLabel()
+            emitDerefLiveOrBranch a t2 t1 zero false
+            a.Branch(CCmp(Ne, W32, t1, Imm Js.IR.Types.HeapTag.Array), zero, false)
+            a.Emit(Masm.load W16 false res (Mem.at t2 2))
+            a.Branch(CCmp(Eq, W64, res, Imm 0xFFFFL), large, false)
+            a.Emit(Masm.load W32 false t1 (Mem.at t2 4))
+            a.Branch(CZero t1, encode, false)
+            a.Branch(CTest(false, W64, t1, Imm HC.Value.tagMask), encode, false)
+            a.Emit(HC.Obj.absFromRef t2 t1)
+            HC.Obj.followForwarding a t2 t1
+            a.Branch(CCmp(Ne, W32, t1, Imm HC.Block.slotsTag), encode, false)
+            a.Emit(Masm.load W32 false res (Mem.at t2 (int Js.QuoteLang.TypedPtr.Offsets.BlockData)))
+            a.Jump(doneLabel, false)
+            a.Bind large
+            a.Emit(Masm.load W32 false res (Mem.at t2 (int Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)))
+            a.Bind encode
+            a.Emit(HC.Value.smiEncode res res)
+            a.Jump(doneLabel, false)
+            a.Bind zero
+            a.Emit(movImmBytes res (HC.Value.smiBits 0L))
+            a.Bind doneLabel))
+
+/// Leaf for ResizeArray/JS-array element access at raw int64 index (handles small inline,
+/// JS LargeArray, and NativeRuntime SlotsBlock companion).
+/// Input: t2 = arr, res = raw index. Output: res = element or undefined. Clobbers res, t1, t2.
+let private resizeArrayGetIndexLeaf =
+    perTargetLeaf (fun () ->
+        HC.asmBytes (fun a ->
+            let undef = a.NewLabel()
+            let large = a.NewLabel()
+            let smallLoad = a.NewLabel()
+            let checkCompanion = a.NewLabel()
+            let normalize = a.NewLabel()
+            let doneLabel = a.NewLabel()
+            a.Branch(CCmp(Lt, W64, res, Imm 0L), undef, true)
+            emitDerefLiveOrBranch a t2 t1 undef true
+            a.Branch(CCmp(Ne, W32, t1, Imm Js.IR.Types.HeapTag.Array), undef, true)
+            a.Emit(Masm.load W16 false t1 (Mem.at t2 2))
+            a.Branch(CCmp(Eq, W64, t1, Imm 0xFFFFL), large, false)
+            a.Emit(Masm.load W32 false t1 (Mem.at t2 4))
+            a.Branch(CZero t1, smallLoad, false)
+            a.Branch(CTest(false, W64, t1, Imm HC.Value.tagMask), smallLoad, false)
+            a.Emit(Masm.push [ t2 ])
+            a.Emit(HC.Obj.absFromRef t2 t1)
+            HC.Obj.followForwarding a t2 t1
+            a.Branch(CCmp(Eq, W32, t1, Imm HC.Block.slotsTag), checkCompanion, false)
+            a.Emit(Masm.pop [ t2 ])
+            a.Bind smallLoad
+            a.Emit(Masm.load W16 false t1 (Mem.at t2 2))
+            a.Branch(CCmp(GeU, W64, res, Rg t1), undef, false)
+            a.Emit(Masm.load W32 false res (Mem.idx t2 res 4 (int Js.QuoteLang.TypedPtr.Offsets.ArrayData)))
+            a.Jump(normalize, false)
+            a.Bind checkCompanion
+            a.Emit(Masm.adjustSp (Js.Asm.Abi.pushSize 1))
+            a.Emit(Masm.load W32 false t1 (Mem.at t2 (int Js.QuoteLang.TypedPtr.Offsets.BlockData)))
+            a.Emit(HC.Value.smiDecode t1 t1)
+            a.Branch(CCmp(GeU, W64, res, Rg t1), undef, false)
+            a.Emit(Masm.load W32 false res (Mem.idx t2 res 4 (int Js.QuoteLang.TypedPtr.Offsets.BlockData + 4)))
+            a.Jump(normalize, false)
+            a.Bind large
+            a.Emit(Masm.load W32 false t1 (Mem.at t2 (int Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)))
+            a.Branch(CCmp(GeU, W64, res, Rg t1), undef, false)
+            a.Emit(Masm.load W32 false res (Mem.idx t2 res 4 (int Js.QuoteLang.TypedPtr.Offsets.LargeArrayData)))
+            a.Bind normalize
+            a.Branch(CCmp(Eq, W64, res, Imm holeValue), undef, false)
+            a.Emit(HC.Ref.normalizeBytes res t2 t1)
+            a.Jump(doneLabel, false)
+            a.Bind undef
+            a.Emit(movImmBytes res undefinedValue)
+            a.Bind doneLabel))
 
 // ---- ASCII class tests: a raw 0/1 in res ----
 
@@ -854,6 +937,116 @@ let private stringCompareOrdinalLeaf =
             a.Bind equal
             a.Emit(HC.Mc.zero res)
             a.Bind doneLabel))
+
+let private stringHashLeaf =
+    perTargetLeaf (fun () ->
+        HC.asmBytes (fun a ->
+            let isNull, nonRef, loopHead, restore, doneLabel =
+                a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
+            a.Branch(CCmp(Eq, W64, res, Imm HC.Value.nullBits), isNull)
+            HC.Value.branchUnlessHeapRefShort a res nonRef
+            let saved = List.take 4 callerSavedAllocatableRegs
+            let len, i, ch, acc = saved[0], saved[1], saved[2], saved[3]
+            a.Emit(Masm.push saved)
+            a.Emit(HC.Obj.absFromRef res res)
+            a.Emit(HC.Str.loadLength len res)
+            a.Emit(movImmBytes acc 5381L)
+            a.Emit(HC.Mc.zero i)
+            a.Branch(CZero len, restore)
+            a.Bind loopHead
+            a.Emit(Masm.load W16 false ch (HC.Str.charAt res i))
+            a.Emit(Masm.alu Shl W64 t1 acc (Imm 5L))
+            a.Emit(Masm.alu Add W64 acc t1 (Rg acc))
+            a.Emit(Masm.alu Xor W64 acc acc (Rg ch))
+            a.Emit(Masm.alu And W64 acc acc (Imm 0x7FFFFFFFL))
+            a.Emit(Masm.alu Add W64 i i (Imm 1L))
+            a.Branch(CCmp(LtU, W64, i, Rg len), loopHead)
+            a.Bind restore
+            a.Emit(Masm.mov W64 res acc)
+            a.Emit(Masm.pop saved)
+            a.Jump(doneLabel, false)
+            a.Bind nonRef
+            a.Emit(movImmBytes res 5381L)
+            a.Jump(doneLabel, false)
+            a.Bind isNull
+            a.Emit(HC.Mc.zero res)
+            a.Bind doneLabel))
+
+let private emit_fsharp_string_hash (a: InlineEmitArgs) : S option =
+    match a.Args with
+    | [value] ->
+        Some(seqList [
+            loadAtomTo a.Ctx value res
+            CallLeaf(stringHashLeaf ())
+        ])
+    | _ -> None
+
+let private stringEqualsLeaf =
+    perTargetLeaf (fun () ->
+        HC.asmBytes (fun a ->
+            let equal, notEqual, loop64, loop16, tailCheck, restore, doneLabel =
+                a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
+            let left, right = t1, t2
+            a.Branch(CCmp(Eq, W64, left, Rg right), equal)
+            a.Branch(CCmp(Eq, W64, left, Imm HC.Value.nullBits), notEqual)
+            a.Branch(CCmp(Eq, W64, right, Imm HC.Value.nullBits), notEqual)
+            let saved = List.take 4 callerSavedAllocatableRegs
+            let lenA, lenB, i, ch = saved[0], saved[1], saved[2], saved[3]
+            a.Emit(Masm.push saved)
+            let deref ptr len =
+                let skip = a.NewLabel()
+                a.Emit(HC.Mc.zero len)
+                HC.Value.branchUnlessHeapRefShort a ptr skip
+                a.Emit(HC.Obj.absFromRef ptr ptr)
+                a.Emit(HC.Str.loadLength len ptr)
+                a.Bind skip
+            deref left lenA
+            deref right lenB
+            let diffRestore = a.NewLabel()
+            a.Branch(CCmp(Ne, W64, lenA, Rg lenB), diffRestore)
+            a.Emit(HC.Mc.zero i)
+            let okRestore = a.NewLabel()
+            a.Branch(CZero lenA, okRestore)
+            a.Branch(CCmp(LtU, W64, lenA, Imm 4L), tailCheck)
+            a.Bind loop64
+            a.Emit(Masm.load W64 false res (HC.Str.charAt left i))
+            a.Emit(Masm.load W64 false ch (HC.Str.charAt right i))
+            a.Branch(CCmp(Ne, W64, res, Rg ch), diffRestore)
+            a.Emit(Masm.alu Add W64 i i (Imm 4L))
+            a.Emit(Masm.alu Add W64 res i (Imm 4L))
+            a.Branch(CCmp(LeU, W64, res, Rg lenA), loop64)
+            a.Bind tailCheck
+            a.Branch(CCmp(GeU, W64, i, Rg lenA), okRestore)
+            a.Bind loop16
+            a.Emit(Masm.load W16 false res (HC.Str.charAt left i))
+            a.Emit(Masm.load W16 false ch (HC.Str.charAt right i))
+            a.Branch(CCmp(Ne, W64, res, Rg ch), diffRestore)
+            a.Emit(Masm.alu Add W64 i i (Imm 1L))
+            a.Branch(CCmp(LtU, W64, i, Rg lenA), loop16)
+            a.Bind okRestore
+            a.Emit(movImmBytes res 1L)
+            a.Emit(Masm.pop saved)
+            a.Jump(doneLabel, false)
+            a.Bind diffRestore
+            a.Emit(HC.Mc.zero res)
+            a.Emit(Masm.pop saved)
+            a.Jump(doneLabel, false)
+            a.Bind equal
+            a.Emit(movImmBytes res 1L)
+            a.Jump(doneLabel, false)
+            a.Bind notEqual
+            a.Emit(HC.Mc.zero res)
+            a.Bind doneLabel))
+
+let private emit_fsharp_string_equals (a: InlineEmitArgs) : S option =
+    match a.Args with
+    | [left; right] ->
+        Some(seqList [
+            loadAtomTo a.Ctx left t1
+            loadAtomTo a.Ctx right t2
+            CallLeaf(stringEqualsLeaf ())
+        ])
+    | _ -> None
 
 let private emit_fsharp_string_compare_ordinal (a: InlineEmitArgs) : S option =
     match a.Args with
@@ -1330,7 +1523,31 @@ let private emit_fsharp_array_get_index_raw_unchecked (a: InlineEmitArgs) : S op
 
 let private emit_fsharp_array_set (a: InlineEmitArgs) : S option =
     match a.Args with
-    | [arr; index; value] -> Some(genFSharpArraySet a.Ctx arr index value true)
+    | [arr; index; value] -> Some(genFSharpArraySet a.Ctx arr index value false true)
+    | _ -> None
+
+let private emit_fsharp_array_set_raw (a: InlineEmitArgs) : S option =
+    match a.Args with
+    | [arr; index; value] -> Some(genFSharpArraySet a.Ctx arr index value true true)
+    | _ -> None
+
+let private emit_fsharp_resize_array_len_smi (a: InlineEmitArgs) : S option =
+    match a.Args with
+    | [arr] ->
+        Some(seqList [
+            loadAtomTo a.Ctx arr t2
+            CallLeaf(resizeArrayLenSmiLeaf ())
+        ])
+    | _ -> None
+
+let private emit_fsharp_resize_array_get_index (a: InlineEmitArgs) : S option =
+    match a.Args with
+    | [arr; index] ->
+        Some(seqList [
+            loadAtomTo a.Ctx arr t2
+            loadAtomTo a.Ctx index res
+            CallLeaf(resizeArrayGetIndexLeaf ())
+        ])
     | _ -> None
 
 let private emit_fsharp_byte_array_len_smi (a: InlineEmitArgs) : S option =
@@ -1398,7 +1615,12 @@ let private emitEffectOnly_fsharp_private_field_set_smi =
 
 let private emitEffectOnly_fsharp_array_set (a: InlineEmitArgs) : S option =
     match a.Args with
-    | [arr; index; value] -> Some(genFSharpArraySet a.Ctx arr index value false)
+    | [arr; index; value] -> Some(genFSharpArraySet a.Ctx arr index value false false)
+    | _ -> None
+
+let private emitEffectOnly_fsharp_array_set_raw (a: InlineEmitArgs) : S option =
+    match a.Args with
+    | [arr; index; value] -> Some(genFSharpArraySet a.Ctx arr index value true false)
     | _ -> None
 
 let private emitEffectOnly_fsharp_byte_array_set_u8 (a: InlineEmitArgs) : S option =
@@ -1449,6 +1671,14 @@ let private inlineBuiltin name : InlineBuiltin =
 
 let inlineBuiltins : InlineBuiltin list =
     [
+      { inlineBuiltin "fsharp_string_hash" with
+          Emit = emit_fsharp_string_hash
+          IsInlineOnly = (function [_] -> true | _ -> false)
+      }
+      { inlineBuiltin "fsharp_string_equals" with
+          Emit = emit_fsharp_string_equals
+          IsInlineOnly = (function [_; _] -> true | _ -> false)
+      }
       { inlineBuiltin "fsharp_string_compare_ordinal" with
           Emit = emit_fsharp_string_compare_ordinal
           IsInlineOnly = (function [_; _] -> true | _ -> false)
@@ -1664,10 +1894,18 @@ let inlineBuiltins : InlineBuiltin list =
       }
       // The same store; only the facts differ (FSharpBuiltinFacts: the value is not a root).
       { inlineBuiltin "fsharp_array_set_raw" with
-          Emit = emit_fsharp_array_set
-          EmitEffectOnly = emitEffectOnly_fsharp_array_set
+          Emit = emit_fsharp_array_set_raw
+          EmitEffectOnly = emitEffectOnly_fsharp_array_set_raw
           IsInlineOnly = (function [_; _; _] -> true | _ -> false)
           NeverSafepoints = true
+      }
+      { inlineBuiltin "fsharp_resize_array_len_smi" with
+          Emit = emit_fsharp_resize_array_len_smi
+          IsInlineOnly = (function [_] -> true | _ -> false)
+      }
+      { inlineBuiltin "fsharp_resize_array_get_index" with
+          Emit = emit_fsharp_resize_array_get_index
+          IsInlineOnly = (function [_; _] -> true | _ -> false)
       }
       { inlineBuiltin "fsharp_byte_array_len_smi" with
           Emit = emit_fsharp_byte_array_len_smi

@@ -2455,7 +2455,7 @@ let private registerAliases () =
 /// the F# language pack (compiler/FSharp/) and these runtime builtins. Call once,
 /// before the JS runtime is initialised and before the first compilation.
 let install () =
-    Js.IR.Backend.install Js.FSharpBackend.Pack.pack
+    Js.IR.Backend.installLazy "fsharp" (fun () -> Js.FSharpBackend.Pack.pack)
     installRuntimeBuiltinPack
         { Name = "fsharp"
           Define = defineAll

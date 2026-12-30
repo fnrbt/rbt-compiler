@@ -247,9 +247,10 @@ module Barrier =
             ()
         else
             let skip = a.NewLabel()
+            a.Branch(CZero value, skip, false)
+            a.Branch(CTest(false, Machine.W64, value, Imm Value.tagMask), skip, false)
             skipUnlessOldSlot a slot skip
             a.Branch(CCmpMem(GeU, Machine.W64, value, Context.mem Context.YoungLimit), skip, false)
-            a.Branch(CTest(false, Machine.W64, value, Imm Value.tagMask), skip, false)
             // From here the value is no longer needed: tmp may be the value register.
             markCards a slot tmp
             a.Bind skip

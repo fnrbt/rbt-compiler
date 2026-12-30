@@ -1108,6 +1108,7 @@ type SharedRoutine =
     | WriteMiss of setter: int64 * dynamicSet: int64 * populate: int64
     | LooseEqualityProbe
     | PrepareCall of table: int64 * arity: int
+    | EnterAndPrepareCall of table: int64 * arity: int
     | EnterRuntime
     | LeaveRuntime
     | BinaryMiss of builtin: int64
@@ -1189,6 +1190,9 @@ module private IcLayout =
     let propsArrayTag = int Js.QuoteLang.TypedPtr.Offsets.PropsArrayTag
     let ownDynMapGuardId = 0x444D5901
     let arraySizeGuardId = 0x41535A01
+    let propHashOffset = 80
+    let megaPropCacheOffset = int RuntimeContextLayout.MegaPropCacheOffset
+    let megaPropCacheMask = int RuntimeContextLayout.MegaPropCacheMask
     let writeTransitionFlag = 0x40000000
     let writeTransitionCellMask = 0x3FFFFFFF
 
@@ -2214,10 +2218,11 @@ let private atomicIncQwordBytes (addr: uint64) : byte[] =
 /// the word at +4, then the operands.
 let private heapRecordInitCode (ctx: AllocCtx) (record: HeapRecord) (elems: Atom list) : S list =
     let _, header, word4, width = heapRecordLayout record elems.Length
+    let packedHeader = (uint64 (uint32 header)) ||| ((uint64 (uint32 word4)) <<< 32)
     seqList [
         Instr(Mc.mov Reg.R2 allocPtrReg)
-        storeImm32ToMemOffsetBest Reg.R2 0 (int32 header)
-        storeImm32ToMemOffsetBest Reg.R2 4 (int32 word4)
+        Instr(Mc.movImmFixed Reg.R0 packedHeader)
+        Instr(Mc.st64 Reg.R2 0 Reg.R0)
     ]
     :: (if width = 1 then
             [ let mutable offset = heapRecordDataOffset
@@ -2252,11 +2257,12 @@ let private heapRecordInitCode (ctx: AllocCtx) (record: HeapRecord) (elems: Atom
 /// explicit Smi-tagged capacity word (+4). Both `length` and `capacity` are
 /// required so +4 capacity can never be omitted or left zero.
 let private emitFreshJsArrayHeader (baseReg: Reg) (length: int) (capacity: int) : S =
+    let packedHeader =
+        (uint64 (uint32 (smallArrayHeader length)))
+        ||| ((uint64 (uint32 (smiBits capacity))) <<< 32)
     seqList [
-        Instr(Mc.movImmFixed Reg.R0 (uint64 (smallArrayHeader length)))
-        Instr(Mc.st32 baseReg jsArrayHeaderOffset Reg.R0)
-        Instr(Mc.movImmFixed Reg.R0 (uint64 (smiBits capacity)))
-        Instr(Mc.st32 baseReg jsArrayCapacityOffset Reg.R0)
+        Instr(Mc.movImmFixed Reg.R0 packedHeader)
+        Instr(Mc.st64 baseReg jsArrayHeaderOffset Reg.R0)
     ]
 
 /// The stores that fill a small JS array allocated at RDX (after the allocation check):
@@ -4840,6 +4846,49 @@ let private tryAsHeapAllocStep (node: Expr) =
         Some (vr, elems, body, CoalescedHeapRecord(vr, record, elems, bytes, body), bytes)
     | _ -> None
 
+let private lowBuiltinIsInlineOnlyCodegen name args =
+    match name, args with
+    | "NewRecord", _
+    | "__rbt_preempt_poll", _
+    | "load_exn_value", _
+    | "get_exn_payload", _
+    | "load_global_this", _
+    | "load_array_prototype", _
+    | "load_string_prototype", _ ->
+        true
+    | "FieldGet", [_; Lit _]
+    | "FieldSet", [_; Lit _; _]
+    | "NewArray", [_; _]
+    | "ArrayGet", [_; _]
+    | "ArraySet", [_; _; _]
+    | "AllocPtrSet", [_]
+    | "AllocBytes", [_]
+    | "AllocBytes", [_; Lit _]
+    | "HeapExhausted", [_; _]
+    | "HeapBase", []
+    | "CtxPtr", []
+    | "CodeAddr", [Lit _]
+    | "MemCopy", [_; _; _]
+    | "heap_ref_from_abs_ptr", [_]
+    | "heap_abs_from_ref", [_]
+    | "gc_addr_to_ref", [_]
+    | "gc_ref_to_addr", [_; _]
+    | "store_exn_value", [_]
+    | "js_string_length_value", [_]
+    | "js_string_char_code_at", [_; _]
+    | "arr_len_smi", [_]
+    | "arr_get_index", [_; _] ->
+        true
+    | _ ->
+        packBuiltinIsInlineOnly name args
+
+let private isPureCoalesceBuiltin name args =
+    lowBuiltinIsInlineOnlyCodegen name args
+    && not (match tryPackInlineBuiltin name with Some entry -> entry.Allocates | None -> false)
+    && (match BuiltinMetadata.tryPackBuiltinFacts name with
+        | Some facts -> facts.LinearCse || facts.LowIrCse
+        | None -> false)
+
 let private tryPureNonSafepointStep (node: Expr) =
     match node with
     | LetAtom(vr, atom, body) ->
@@ -4853,6 +4902,8 @@ let private tryPureNonSafepointStep (node: Expr) =
     | LetPrim(vr, LowOp _, args, body) ->
         Some (CoalescedPureStep(node, ValueSome vr, args, body), body)
     | LetPrim(vr, LowIntrinsic intr, args, body) when isPureCoalesceIntrinsic intr ->
+        Some (CoalescedPureStep(node, ValueSome vr, args, body), body)
+    | LetPrim(vr, LowBuiltin name, args, body) when isPureCoalesceBuiltin name args ->
         Some (CoalescedPureStep(node, ValueSome vr, args, body), body)
     | _ -> None
 
@@ -4966,42 +5017,6 @@ let private registeredBuiltinMaySafepoint (builtins: BuiltinRegistry) name =
      || (CodegenThread.AotState.IsSome && not (isHeapRecordConstructorName name)))
     && not (match tryPackInlineBuiltin name with Some entry -> entry.NeverSafepoints | None -> false)
     && BuiltinRegistry.maySafepoint builtins name
-
-let private lowBuiltinIsInlineOnlyCodegen name args =
-    match name, args with
-    | "NewRecord", _
-    | "__rbt_preempt_poll", _
-    | "load_exn_value", _
-    | "get_exn_payload", _
-    | "load_global_this", _
-    | "load_array_prototype", _
-    | "load_string_prototype", _ ->
-        true
-    | "FieldGet", [_; Lit _]
-    | "FieldSet", [_; Lit _; _]
-    | "NewArray", [_; _]
-    | "ArrayGet", [_; _]
-    | "ArraySet", [_; _; _]
-    | "AllocPtrSet", [_]
-    | "AllocBytes", [_]
-    | "AllocBytes", [_; Lit _]
-    | "HeapExhausted", [_; _]
-    | "HeapBase", []
-    | "CtxPtr", []
-    | "CodeAddr", [Lit _]
-    | "MemCopy", [_; _; _]
-    | "heap_ref_from_abs_ptr", [_]
-    | "heap_abs_from_ref", [_]
-    | "gc_addr_to_ref", [_]
-    | "gc_ref_to_addr", [_; _]
-    | "store_exn_value", [_]
-    | "js_string_length_value", [_]
-    | "js_string_char_code_at", [_; _]
-    | "arr_len_smi", [_]
-    | "arr_get_index", [_; _] ->
-        true
-    | _ ->
-        packBuiltinIsInlineOnly name args
 
 let private lowBuiltinEmitsCallSafepoint (builtins: BuiltinRegistry) name args =
     match name, args with
@@ -5905,7 +5920,6 @@ let private enterRuntime () =
         Instr(Mc.st64 Reg.R1 0 Reg.R2)
         storeContextField Context.GcRootSpillBase Reg.R1
         syncRuntimeAlloc ()
-        Ret
     ]
 
 let private leaveRuntime () =
@@ -5917,7 +5931,7 @@ let private leaveRuntime () =
         Ret
     ]
 
-let private runtimeCall stackMapOpt callerSavedRegs words stores call =
+let private runtimeCallWith stackMapOpt callerSavedRegs words stores (fusedEnter: (SharedRoutine * (int -> byte[])) option) call =
     let saved = defaultArg callerSavedRegs callerSavedAllocatableRegs
     let saved =
         match stackMapOpt with
@@ -5938,12 +5952,28 @@ let private runtimeCall stackMapOpt callerSavedRegs words stores call =
         match RoutineScope.Intern, stackMapOpt with
         | Some intern, Some _ when bitmap <> 0UL ->
             yield reserveOutgoing (reserve + rootBytes)
-            yield Instr(Mc.lea Reg.R1 Reg.SP reserve)
-            yield Instr(movImmBestU64 Reg.R2 bitmap)
-            yield CallRelative(intern EnterRuntime enterRuntime)
-            yield! stores
+            match fusedEnter with
+            | Some (routineKey, prepBytes) ->
+                yield! stores
+                yield Instr(Mc.lea Reg.R1 Reg.SP reserve)
+                yield Instr(movImmBestU64 Reg.R2 bitmap)
+                let offset = if Js.Asm.Target.isX64 () then 8 else 0
+                yield CallRelative(intern routineKey (fun () ->
+                    seqList [
+                        yield enterRuntime ()
+                        yield Instr(prepBytes offset)
+                        yield Ret
+                    ]))
+            | None ->
+                yield Instr(Mc.lea Reg.R1 Reg.SP reserve)
+                yield Instr(movImmBestU64 Reg.R2 bitmap)
+                yield CallRelative(intern EnterRuntime (fun () -> seqList [ yield enterRuntime (); yield Ret ]))
+                yield! stores
             yield call
-            yield CallRelative(intern LeaveRuntime leaveRuntime)
+            // Inline LeaveRuntime: bitmap frame header sits at [SP + reserve].
+            yield Instr(Mc.ld64 Reg.R2 Reg.SP reserve)
+            yield storeContextField Context.GcRootSpillBase Reg.R2
+            yield Context.reloadAllocPtr ()
             yield releaseOutgoing (reserve + rootBytes)
         | _ ->
             match stackMapOpt with
@@ -5962,6 +5992,9 @@ let private runtimeCall stackMapOpt callerSavedRegs words stores call =
         | None -> ()
         if bitmap = 0UL then yield Context.reloadAllocPtr ()
     ]
+
+let private runtimeCall stackMapOpt callerSavedRegs words stores call =
+    runtimeCallWith stackMapOpt callerSavedRegs words stores None call
 
 let private genRegisteredBuiltinCall (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerSavedRegs: Reg list option) (name: string) (args: Atom list) =
     let callTargetS =
@@ -5997,25 +6030,21 @@ let private genArrPushFastPathRaw (ctx: AllocCtx) (arr: Atom) (value: Atom) =
         a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R0, Imm(int64 smallArrayLengthSentinel)), fail)
         // The word at +4 is the reserved capacity as a Smi (not a companion reference).
         a.Emit(Mc.ld32 Reg.R1 Reg.R2 4)
-        a.Emit(Mc.andImm Reg.R1 (int Value.tagMask))
-        a.Branch(CCmp(Machine.Ne, Machine.W64, Reg.R1, Imm Value.smiTag), fail)
-        a.Emit(Mc.ld32 Reg.R1 Reg.R2 4)
+        a.Emit(Mc.subImm Reg.R1 (int Value.smiTag))
+        a.Branch(CTest(false, Machine.W64, Reg.R1, Imm Value.tagMask), fail)
         a.Emit(Mc.shrImm Reg.R1 Value.smiShift)
         a.Branch(CCmp(Machine.Ge, Machine.W64, Reg.R0, Rg Reg.R1), fail)
-        // An array in old space needs the write barrier: leave it to the call.
+        a.Emit(loadAtomToBytes ctx value Reg.R1)
+        // Non-reference values (Smi, null, undefined, bool) never need a write barrier.
+        a.Branch(CZero Reg.R1, write)
+        a.Branch(CTest(false, Machine.W64, Reg.R1, Imm Value.tagMask), write)
+        // A reference into an old-space array needs the write barrier: leave it to the call.
         a.Branch(CCmpMem(LtU, Machine.W64, Reg.R2, Context.mem Context.OldGenBase), write)
         a.Branch(CCmpMem(LtU, Machine.W64, Reg.R2, Context.mem Context.OldGenEnd), fail)
         a.Bind write
-        a.Emit(loadAtomToBytes ctx value Reg.R1)
         a.Emit(Mc.st32x Reg.R2 Reg.R0 4 (int Js.QuoteLang.TypedPtr.Offsets.ArrayData) Reg.R1)
         a.Emit(Mc.addImm Reg.R0 1)
-        a.Emit(Mc.ld32 Reg.R1 Reg.R2 0)
-        a.Emit(Mc.andImm Reg.R1 0xFFFF)
-        a.Emit(Mc.shlImm Reg.R0 16)
-        a.Emit(Mc.orR Reg.R0 Reg.R1)
-        a.Emit(Mc.st32 Reg.R2 0 Reg.R0)
-        a.Emit(Mc.shrImm Reg.R0 16)
-        a.Emit(Mc.andImm Reg.R0 0xFFFF)
+        a.Emit(Mc.st16 Reg.R2 2 Reg.R0)
         a.Emit(Value.smiEncode Reg.R0 Reg.R0)
         a.Emit(movImmBest Reg.R2 1L)
         a.Jump(fin, false)
@@ -6396,28 +6425,37 @@ let private genJsDirectCall (ctx: AllocCtx) (builtins: BuiltinRegistry) (callerS
     let fastCall = p + "_fast"
     let fallback = p + "_fallback"
     let callDone = p + "_done"
-    runtimeCall stackMapOpt callerSavedRegs (args.Length + 1) storeArgs (seqList [
-        yield prep
-        yield LabelBlock [
-            (p + "_dispatch", Br(Cond.CZero Reg.R2, fallback, fastCall))
-            (fastCall, seqList [
-                yield Instr(Mc.callReg Reg.R6)
-                match stackMapOpt with
-                | Some stackMap -> yield maybeSafepointMark stackMap
-                | None -> ()
-                yield Instr(Mc.mov32 Reg.R0 Reg.R0)
-                yield Goto callDone
-            ])
-            (fallback, seqList [
-                yield callTargetS
-                match stackMapOpt with
-                | Some stackMap -> yield maybeSafepointMark stackMap
-                | None -> ()
-                yield Goto callDone
-            ])
-            (callDone, Nil)
+    let dispatchCall includePrep =
+        seqList [
+            if includePrep then yield prep
+            yield LabelBlock [
+                (p + "_dispatch", Br(Cond.CZero Reg.R2, fallback, fastCall))
+                (fastCall, seqList [
+                    yield Instr(Mc.callReg Reg.R6)
+                    match stackMapOpt with
+                    | Some stackMap -> yield maybeSafepointMark stackMap
+                    | None -> ()
+                    yield Instr(Mc.mov32 Reg.R0 Reg.R0)
+                    yield Goto callDone
+                ])
+                (fallback, seqList [
+                    yield callTargetS
+                    match stackMapOpt with
+                    | Some stackMap -> yield maybeSafepointMark stackMap
+                    | None -> ()
+                    yield Goto callDone
+                ])
+                (callDone, Nil)
+            ]
         ]
-    ])
+    let useFused =
+        match RoutineScope.Intern, stackMapOpt with
+        | Some _, Some map when callRootFrameBytes (Some map) <> 0 && callerBitmap map <> 0UL -> true
+        | _ -> false
+    if useFused then
+        runtimeCallWith stackMapOpt callerSavedRegs (args.Length + 1) storeArgs (Some (EnterAndPrepareCall(funcTableBaseAddr, jsArgCount), prepare)) (dispatchCall false)
+    else
+        runtimeCall stackMapOpt callerSavedRegs (args.Length + 1) storeArgs (dispatchCall true)
 
 // Shared instruction selection for structured assembly and direct CFG emission.
 // W32 must execute even an add of zero to clear the upper half of RAX.
@@ -9695,6 +9733,8 @@ let private icGetFastLeaf (pShapeId: int64) : byte[] =
                     let ownDyn = a.NewLabel()
                     let nonObject = a.NewLabel()
                     let entryLabels = Array.init 4 (fun _ -> a.NewLabel())
+                    let entry0ShapeMiss = a.NewLabel()
+                    let megaCheck = a.NewLabel()
                     let loadSlot () =
                         a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objSlots)
                         a.Emit(Mc.add Reg.R0 heapBaseReg)
@@ -9714,18 +9754,17 @@ let private icGetFastLeaf (pShapeId: int64) : byte[] =
                     // misses. All four shape words are in the fixed slot, but even a
                     // matching word can be stale: check count before using its payload.
                     a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
-                    if psid <> 0L then
-                        a.Branch(CCmp(Machine.Eq, Machine.W64, Reg.R2, Imm psid), earlyMiss, false)
                     for entry in 0 .. 3 do
                         let nonOwnLbl = a.NewLabel()
                         let ownOther = a.NewLabel()
-                        let nextLbl = if entry < 3 then entryLabels.[entry + 1] else slow
+                        let nextLbl = if entry < 3 then entryLabels.[entry + 1] else megaCheck
                         let inhNextLbl = if entry < 3 then a.NewLabel() else slow
                         a.Bind entryLabels.[entry]
-                        a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset entry)), nextLbl)
                         if entry = 0 then
+                            a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset entry)), entry0ShapeMiss)
                             a.Branch(CMemEq(true, Machine.W32, Mem.at Reg.R1 IcLayout.entryCount, 0), earlyMiss, false)
                         else
+                            a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 (IcLayout.entryShapeOffset entry)), nextLbl)
                             a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
                             a.Branch(CCmp(Machine.Le, Machine.W32, Reg.R2, Imm(int64 entry)), slow)
                         a.Emit(Mc.ld32 Reg.R2 Reg.R1 (IcLayout.entryProtoOffset entry))
@@ -9740,6 +9779,12 @@ let private icGetFastLeaf (pShapeId: int64) : byte[] =
                             a.Jump(slow)
                             a.Bind otherKind
                             a.Jump(nonObject)
+                            a.Bind entry0ShapeMiss
+                            // When Entry0 holds an own-dynmap guard (e.g. globalThis), shape drift
+                            // should still probe ownDyn instead of falling straight through to slow.
+                            a.Branch(CMemEq(false, Machine.W32, Mem.at Reg.R1 (IcLayout.entryProtoOffset 0), IcLayout.ownDynMapGuardId), entryLabels.[1])
+                            a.Branch(CMemEq(true, Machine.W32, Mem.at Reg.R1 IcLayout.entryCount, 0), entryLabels.[1])
+                            a.Jump(ownDyn)
                         else
                             a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R0, Imm 7L), slow)
                             a.Emit(Masm.ret ())
@@ -9785,6 +9830,29 @@ let private icGetFastLeaf (pShapeId: int64) : byte[] =
                             // Resume probing with the original shape.
                             a.Bind inhNextLbl
                             a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                    // Global megamorphic own-data cache probe (state = 3 only).
+                    a.Bind megaCheck
+                    a.Branch(CMemEq(false, Machine.W32, Mem.at Reg.R1 IcLayout.state, 3), slow)
+                    a.Emit(Mc.push [Reg.R0])
+                    a.Emit(Mc.ld64 Reg.R0 Reg.R1 IcLayout.propHashOffset)
+                    a.Emit(Mc.mov Reg.R1 Reg.R2)
+                    a.Emit(Mc.shrImm Reg.R1 8)
+                    a.Emit(Mc.xorR Reg.R1 Reg.R0)
+                    a.Emit(Mc.andImm Reg.R1 IcLayout.megaPropCacheMask)
+                    a.Emit(Mc.shlImm Reg.R1 4)
+                    a.Emit(Context.loadFieldBytes Reg.R2 Context.ShapeTransitionBucketsBase)
+                    a.Branch(CZero Reg.R2, inhSlow)
+                    a.Emit(Mc.add Reg.R1 Reg.R2)
+                    a.Emit(Mc.addImm Reg.R1 IcLayout.megaPropCacheOffset)
+                    a.Branch(CCmpMem(Machine.Ne, Machine.W64, Reg.R0, Mem.at Reg.R1 8), inhSlow)
+                    a.Emit(Mc.pop [Reg.R0])
+                    a.Emit(Mc.ld32 Reg.R2 Reg.R0 IcLayout.objShape)
+                    a.Branch(CCmpMem(Machine.Ne, Machine.W32, Reg.R2, Mem.at Reg.R1 0), slow)
+                    a.Emit(Mc.ld32 Reg.R1 Reg.R1 4)
+                    loadSlot ()
+                    a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R0, Imm 7L), slow)
+                    a.Emit(Mc.zero Reg.R2)
+                    a.Emit(Masm.ret ())
                     // An inherited hit tolerates a dynamic map only while it is empty.
                     a.Bind inhDyn
                     a.Emit(Mc.ld32 Reg.R0 Reg.R0 IcLayout.objDynMapRef)
@@ -9856,14 +9924,17 @@ let private icGetFastLeaf (pShapeId: int64) : byte[] =
                     // The runtime installs this guard only on an intrinsic array
                     // size read. Always load the current size, including after growth.
                     a.Bind nonObject
+                    let fwdLoop = a.NewLabel()
+                    let array = a.NewLabel()
+                    a.Bind fwdLoop
                     a.Emit(Mc.ld8 Reg.R2 Reg.R0 0)
                     // A growing array leaves a forwarding header even without GC.
-                    let array = a.NewLabel()
                     a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R2, Imm 7L), array)
                     a.Emit(Mc.ld32 Reg.R0 Reg.R0 4)
                     a.Emit(Mc.add Reg.R0 heapBaseReg)
-                    a.Jump(header)
+                    a.Jump(fwdLoop)
                     a.Bind array
+                    a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm 2L), header)
                     a.Branch(CCmp(Machine.Ne, Machine.W32, Reg.R2, Imm 4L), slow)
                     a.Emit(Mc.ld32 Reg.R2 Reg.R1 IcLayout.entryCount)
                     a.Branch(CZero Reg.R2, slow)

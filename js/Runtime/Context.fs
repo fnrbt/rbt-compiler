@@ -514,9 +514,13 @@ let NativeShapeTransitionEntrySize = 32
 let DescriptorMissCacheOffset = int64 NativeShapeTransitionBucketCapacity * int64 NativeShapeTransitionBucketSize
 let DescriptorMissCacheCapacity = 4096L
 let DescriptorMissCacheEntrySize = 16L
+// Global megamorphic own-data property cache (zero heap ptrs -> zero GC roots; cold on reset/restore).
+let MegaPropCacheOffset = DescriptorMissCacheOffset + DescriptorMissCacheCapacity * DescriptorMissCacheEntrySize
+let MegaPropCacheCapacity = Js.IR.RuntimeContextLayout.MegaPropCacheCapacity
+let MegaPropCacheEntrySize = Js.IR.RuntimeContextLayout.MegaPropCacheEntrySize
 // Lazy per-shape open-addressing property hash side-table (for propCount > 8).
 // Appended to the transition-bucket mapping so resets/snapshots start clean automatically.
-let ShapePropDirOffset = DescriptorMissCacheOffset + DescriptorMissCacheCapacity * DescriptorMissCacheEntrySize
+let ShapePropDirOffset = MegaPropCacheOffset + MegaPropCacheCapacity * MegaPropCacheEntrySize
 let ShapePropDirCapacity = 1048576L
 let ShapePropDirBytes = ShapePropDirCapacity * 4L
 let ShapePropPoolMetaOffset = ShapePropDirOffset + ShapePropDirBytes
@@ -713,6 +717,9 @@ let clearShapePropHashRange (startIndex: int64) (endIndexExclusive: int64) =
             NativeVirtualMemory.clear
                 (nativeShapeTransitionBuckets + nativeint (ShapePropDirOffset + s * 4L))
                 ((e - s) * 4L)
+            NativeVirtualMemory.clear
+                (nativeShapeTransitionBuckets + nativeint MegaPropCacheOffset)
+                (MegaPropCacheCapacity * MegaPropCacheEntrySize)
         if s = 0L then
             Marshal.WriteInt64(nativeShapeTransitionBuckets + nativeint ShapePropPoolMetaOffset, 0L)
             Marshal.WriteInt64(nativeShapeTransitionBuckets + nativeint (ShapePropPoolMetaOffset + 8L), 0L)

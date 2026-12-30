@@ -128,6 +128,66 @@ module private Native =
     [<DllImport("libc", EntryPoint = "recvmsg", SetLastError = true)>]
     extern nativeint recvmsg(int sockFd, nativeint msg, int flags)
 
+    [<Literal>]
+    let SOCK_STREAM = 1
+
+    [<Literal>]
+    let SHUT_RDWR = 2
+
+    [<Literal>]
+    let O_RDWR = 2
+
+    [<Literal>]
+    let O_CREAT = 0x40
+
+    [<Literal>]
+    let O_EXCL = 0x80
+
+    [<Literal>]
+    let O_CLOEXEC = 0x80000
+
+    [<Literal>]
+    let SEEK_END = 2
+
+    [<Literal>]
+    let SUN_PATH_LEN = 108
+
+    [<DllImport("libc", EntryPoint = "socket", SetLastError = true)>]
+    extern int socket(int domain, int sockType, int protocol)
+
+    [<DllImport("libc", EntryPoint = "bind", SetLastError = true)>]
+    extern int bind(int sockFd, nativeint addr, uint32 addrLen)
+
+    [<DllImport("libc", EntryPoint = "listen", SetLastError = true)>]
+    extern int listen(int sockFd, int backlog)
+
+    [<DllImport("libc", EntryPoint = "accept4", SetLastError = true)>]
+    extern int accept4(int sockFd, nativeint addr, nativeint addrLen, int flags)
+
+    [<DllImport("libc", EntryPoint = "connect", SetLastError = true)>]
+    extern int connect(int sockFd, nativeint addr, uint32 addrLen)
+
+    [<DllImport("libc", EntryPoint = "send", SetLastError = true)>]
+    extern nativeint send(int sockFd, nativeint buf, unativeint len, int flags)
+
+    [<DllImport("libc", EntryPoint = "recv", SetLastError = true)>]
+    extern nativeint recv(int sockFd, nativeint buf, unativeint len, int flags)
+
+    [<DllImport("libc", EntryPoint = "shutdown", SetLastError = true)>]
+    extern int shutdown(int sockFd, int how)
+
+    [<DllImport("libc", EntryPoint = "chmod", SetLastError = true)>]
+    extern int chmod(string path, uint32 mode)
+
+    [<DllImport("libc", EntryPoint = "unlink", SetLastError = true)>]
+    extern int unlink(string path)
+
+    [<DllImport("libc", EntryPoint = "open", SetLastError = true)>]
+    extern int openFile(string path, int flags, uint32 mode)
+
+    [<DllImport("libc", EntryPoint = "lseek", SetLastError = true)>]
+    extern int64 lseek(int fd, int64 offset, int whence)
+
     [<DllImport("libc", EntryPoint = "prctl", SetLastError = true)>]
     extern int prctl(int option, unativeint arg2, unativeint arg3, unativeint arg4, unativeint arg5)
 
@@ -468,6 +528,135 @@ let recvMsgWithFds (sockFd: int) (data: Span<byte>) (fdsOut: Span<int>) : struct
 let setParentDeathSigKill () : unit =
     if OperatingSystem.IsLinux() then
         Native.prctl(Native.PR_SET_PDEATHSIG, unativeint Native.SIGKILL, 0un, 0un, 0un) |> ignore
+
+let private ensureLinuxIpc () =
+    if not (OperatingSystem.IsLinux()) then
+        raise (PlatformNotSupportedException("Raw AF_UNIX/shm helpers are only supported on Linux"))
+
+let private withSockaddrUn (path: string) (f: nativeint -> uint32 -> 'T) : 'T =
+    let bytes = System.Text.Encoding.UTF8.GetBytes(path)
+    if bytes.Length = 0 || bytes.Length >= Native.SUN_PATH_LEN then
+        invalidArg (nameof path) "Unix socket path length must be 1..107 UTF-8 bytes"
+    let addr = NativePtr.stackalloc<byte> (2 + Native.SUN_PATH_LEN)
+    for i = 0 to 1 + Native.SUN_PATH_LEN do
+        NativePtr.set addr i 0uy
+    NativePtr.set (NativePtr.ofNativeInt<uint16> (NativePtr.toNativeInt addr)) 0 (uint16 Native.AF_UNIX)
+    for i = 0 to bytes.Length - 1 do
+        NativePtr.set addr (2 + i) bytes.[i]
+    f (NativePtr.toNativeInt addr) (uint32 (2 + bytes.Length + 1))
+
+/// Bind, chmod 0o600, and listen on a Linux AF_UNIX SOCK_STREAM socket.
+let unixListen (path: string) (backlog: int) : int =
+    ensureLinuxIpc ()
+    let fd = Native.socket(Native.AF_UNIX, Native.SOCK_STREAM ||| Native.SOCK_CLOEXEC, 0)
+    if fd < 0 then failIpc "socket(AF_UNIX)"
+    try
+        if withSockaddrUn path (fun addr len -> Native.bind(fd, addr, len)) < 0 then
+            failIpc "bind(AF_UNIX)"
+        if Native.chmod(path, 0o600u) < 0 then
+            failIpc "chmod(AF_UNIX)"
+        if Native.listen(fd, backlog) < 0 then
+            failIpc "listen(AF_UNIX)"
+        fd
+    with _ ->
+        Native.close(fd) |> ignore
+        Native.unlink(path) |> ignore
+        reraise ()
+
+/// Accept a client connection from a listening Linux AF_UNIX socket (SOCK_CLOEXEC).
+let unixAccept (listenFd: int) : int =
+    ensureLinuxIpc ()
+    let mutable clientFd = -1
+    let mutable retry = true
+    while retry do
+        clientFd <- Native.accept4(listenFd, 0n, 0n, Native.SOCK_CLOEXEC)
+        if clientFd < 0 && Marshal.GetLastPInvokeError() = Native.EINTR then retry <- true
+        else retry <- false
+    if clientFd < 0 then failIpc "accept4(AF_UNIX)"
+    clientFd
+
+/// Connect to a Linux AF_UNIX SOCK_STREAM socket (SOCK_CLOEXEC).
+let unixConnect (path: string) : int =
+    ensureLinuxIpc ()
+    let fd = Native.socket(Native.AF_UNIX, Native.SOCK_STREAM ||| Native.SOCK_CLOEXEC, 0)
+    if fd < 0 then failIpc "socket(AF_UNIX)"
+    try
+        let mutable rc = -1
+        let mutable retry = true
+        while retry do
+            rc <- withSockaddrUn path (fun addr len -> Native.connect(fd, addr, len))
+            if rc < 0 && Marshal.GetLastPInvokeError() = Native.EINTR then retry <- true
+            else retry <- false
+        if rc < 0 then failIpc "connect(AF_UNIX)"
+        fd
+    with _ ->
+        Native.close(fd) |> ignore
+        reraise ()
+
+/// Send all bytes on a Linux socket with MSG_NOSIGNAL (retrying EINTR).
+let unixSendAll (fd: int) (data: ReadOnlySpan<byte>) : unit =
+    ensureLinuxIpc ()
+    if data.Length > 0 then
+        let mutable offset = 0
+        use _pin = fixed &MemoryMarshal.GetReference(data)
+        let basePtr = NativePtr.toNativeInt _pin
+        while offset < data.Length do
+            let sent = Native.send(fd, basePtr + nativeint offset, unativeint (data.Length - offset), Native.MSG_NOSIGNAL)
+            if sent < 0n then
+                if Marshal.GetLastPInvokeError() = Native.EINTR then ()
+                else failIpc "send"
+            elif sent = 0n then
+                raise (System.IO.IOException("Peer closed socket during send"))
+            else
+                offset <- offset + int sent
+
+/// Receive bytes from a Linux socket (retrying EINTR). Returns 0 on EOF.
+let unixRecv (fd: int) (data: Span<byte>) : int =
+    ensureLinuxIpc ()
+    if data.Length = 0 then 0
+    else
+        use _pin = fixed &MemoryMarshal.GetReference(data)
+        let basePtr = NativePtr.toNativeInt _pin
+        let mutable received = -1n
+        let mutable retry = true
+        while retry do
+            received <- Native.recv(fd, basePtr, unativeint data.Length, 0)
+            if received < 0n && Marshal.GetLastPInvokeError() = Native.EINTR then retry <- true
+            else retry <- false
+        if received < 0n then failIpc "recv"
+        int received
+
+/// Shut down both directions of a socket (no-op for negative descriptors).
+let shutdownFd (fd: int) : unit =
+    if fd >= 0 && OperatingSystem.IsLinux() then
+        Native.shutdown(fd, Native.SHUT_RDWR) |> ignore
+
+/// Unlink a filesystem path (ignores errors).
+let unlinkPath (path: string) : unit =
+    if not (String.IsNullOrEmpty path) && OperatingSystem.IsLinux() then
+        Native.unlink(path) |> ignore
+
+/// Open or create a Linux shm file for mmap, returning (fd, byteLength).
+let openShmFile (path: string) (create: bool) (size: int64) : int * int64 =
+    ensureLinuxIpc ()
+    if create then
+        let fd = Native.openFile(path, Native.O_RDWR ||| Native.O_CREAT ||| Native.O_EXCL ||| Native.O_CLOEXEC, 0o600u)
+        if fd < 0 then failIpc "open(shm, create)"
+        if size > 0L && Native.ftruncate(fd, size) < 0 then
+            let err = Marshal.GetLastPInvokeError()
+            Native.close(fd) |> ignore
+            Native.unlink(path) |> ignore
+            failwithf "ftruncate(shm) failed with errno %d" err
+        fd, size
+    else
+        let fd = Native.openFile(path, Native.O_RDWR ||| Native.O_CLOEXEC, 0u)
+        if fd < 0 then failIpc "open(shm)"
+        let len = Native.lseek(fd, 0L, Native.SEEK_END)
+        if len < 0L then
+            let err = Marshal.GetLastPInvokeError()
+            Native.close(fd) |> ignore
+            failwithf "lseek(shm) failed with errno %d" err
+        fd, len
 
 /// OS services for generated code (which makes no raw system calls): per-OS
 /// constants, libc export addresses JIT code may call directly (native C ABI),

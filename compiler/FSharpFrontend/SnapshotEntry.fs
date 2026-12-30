@@ -144,6 +144,7 @@ let compileEntryForSnapshot (inputs: string[]) (entryName: string) : int64 =
                     None),
                 HL.Var resultId))
     let jit = Js.Program.ensureJitInitialized()
+    Js.IR.Backend.ensureInstalled ()
     let backend = Js.Asm.Backend.current ()
     let addr =
         withFSharpWholeProgramGate (fun wholeProgram ->

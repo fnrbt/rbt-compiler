@@ -716,6 +716,7 @@ let internal arrUpdateInPlaceCapExpr : Expr<int64 -> int64 -> int64 -> unit> =
 let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
     if initialized then ()
     else
+        Js.IR.Backend.ensureInstalled ()
         jit <- Some jitCompiler
         backend <- Some (Js.Asm.Backend.current ())
 

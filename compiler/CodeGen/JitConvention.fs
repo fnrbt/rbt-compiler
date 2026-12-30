@@ -403,6 +403,7 @@ module Context =
     let ProxyReceiver = 320
     let GcRootSpillBase = 392
     let GcRootSpillCount = 400
+    let ShapeTransitionBucketsBase = int RuntimeContextLayout.ShapeTransitionBucketsBase
     let PreemptPending = int RuntimeContextLayout.PreemptPending
     let PreemptHandler = int RuntimeContextLayout.PreemptHandler
 

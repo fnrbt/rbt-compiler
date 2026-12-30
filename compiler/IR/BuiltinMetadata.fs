@@ -103,7 +103,7 @@ let setPackBuiltinFacts (facts: (string * PackBuiltinFacts) list) =
     for (name, fact) in facts do next.[name] <- fact
     packBuiltinFacts <- next
 
-let private tryPackBuiltinFacts (name: string) =
+let tryPackBuiltinFacts (name: string) =
     match packBuiltinFacts.TryGetValue name with
     | true, fact -> Some fact
     | false, _ -> None
@@ -136,6 +136,16 @@ type PackHeapRecord = {
 }
 
 let mutable private packHeapRecords : string -> PackHeapRecord option = fun _ -> None
+
+let mutable private ensureInstalledHook : unit -> unit = ignore
+
+/// Register a callback invoked when a builtin lookup misses because a language pack is still lazy.
+let setEnsureInstalledHook (hook: unit -> unit) =
+    ensureInstalledHook <- hook
+
+/// Materialize any lazily registered language packs.
+let ensurePackInstalled () =
+    ensureInstalledHook ()
 
 /// Replace the installed recognizer of heap-record constructors. Called by Js.IR.Backend.install.
 let setPackHeapRecords (recognize: string -> PackHeapRecord option) =

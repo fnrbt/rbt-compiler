@@ -1013,6 +1013,7 @@ let private isEnvSafePrim = function
         name = "js_string_length_value"
         || name = "js_string_char_code_at"
         || name = "baseline_env_slot_get"
+        || name = "load_global_this"
         || name = "js_not"
     | LowIntrinsic _
     | LowJsOp _ -> false
@@ -1111,6 +1112,7 @@ let private overwritesSlot depth slot body =
 type private HoistKey =
     | StringLength of AtomKey
     | EnvSlot of EnvGetKey
+    | GlobalThis
     | HeapField
 
 type private HoistCandidate = {
@@ -1125,12 +1127,14 @@ let private findHoistCandidates
     (groupBinders: Dictionary<int, int>)
     (outerStrLen: IReadOnlyDictionary<AtomKey, VReg>)
     (outerEnvGet: IReadOnlyDictionary<EnvGetKey, VReg>)
+    (outerHasGlobal: bool)
     (outerBinders: IReadOnlyDictionary<int, unit>)
     (outerFreeRefs: HashSet<int>)
     : HoistCandidate list =
     let hoisted = ResizeArray<HoistCandidate>()
     let seenStr = HashSet<AtomKey>()
     let seenEnv = HashSet<EnvGetKey>()
+    let mutable seenGlobal = outerHasGlobal
     let hoistedBinderIds = HashSet<int>()
     let isInvariant atom =
         match atom with
@@ -1183,6 +1187,10 @@ let private findHoistCandidates
                 let sk = atomKey s
                 if not (outerStrLen.ContainsKey sk) && seenStr.Add sk && isSafeBinder v then
                     hoist v e (StringLength sk)
+            | Some "load_global_this", [] when v.Kind = ValueKind.Value ->
+                if not seenGlobal && isSafeBinder v then
+                    seenGlobal <- true
+                    hoist v e GlobalThis
             | Some "baseline_env_slot_get", [Lit 0L; Lit depth; Lit slot] when validSlot depth slot ->
                 let ek = EnvGetKey(List.map atomKey args)
                 if slotUnchanged writes ek && not (outerEnvGet.ContainsKey ek) && seenEnv.Add ek && isSafeBinder v then
@@ -1195,7 +1203,7 @@ let private findHoistCandidates
 [<NoEquality; NoComparison>]
 type private LicmFrame =
     | LicmVisit of expr: Expr
-    | LicmPopScope of sMark: int * eMark: int * binderMark: int
+    | LicmPopScope of sMark: int * eMark: int * gMark: int * binderMark: int
     | LicmEnterBranch of expr: Expr
     | LicmEnterGroup of excluded: Dictionary<int, int> * writes: Set<int64> voption * moved: HoistCandidate list
     | LicmRebuild of orig: Expr * childCount: int * beforeReuses: int64 * wrapHoisted: HoistCandidate list
@@ -1203,6 +1211,7 @@ type private LicmFrame =
 let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
     let strLen = ScopedMap<AtomKey, VReg>()
     let envGet = ScopedMap<EnvGetKey, VReg>()
+    let globalThis = ScopedMap<int, VReg>()
     let outerBinders = ScopedMap<int, unit>()
     let work = Stack<LicmFrame>()
     let results = ResizeArray<Expr>()
@@ -1216,6 +1225,8 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
             strLen.RemoveWhere(fun kv -> atomKeyUsesId id kv.Key || kv.Value.Id = id)
         if envGet.Entries.Count <> 0 then
             envGet.RemoveWhere(fun kv -> envKeyUsesId id kv.Key || kv.Value.Id = id)
+        if globalThis.Entries.Count <> 0 then
+            globalThis.RemoveWhere(fun kv -> kv.Value.Id = id)
 
     // A linear continuation has no sibling to restore facts for. Only
     // checkpoint at forks, rolling back the whole arm in one go.
@@ -1231,14 +1242,15 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
         ||> List.foldBack (fun h acc -> mapChildren (fun _ -> acc) h.Node)
 
     let pushScope () =
-        work.Push(LicmPopScope(strLen.Checkpoint(), envGet.Checkpoint(), outerBinders.Checkpoint()))
+        work.Push(LicmPopScope(strLen.Checkpoint(), envGet.Checkpoint(), globalThis.Checkpoint(), outerBinders.Checkpoint()))
 
     work.Push(LicmVisit expr)
     while work.Count > 0 do
         match work.Pop() with
-        | LicmPopScope(sm, em, bm) ->
+        | LicmPopScope(sm, em, gm, bm) ->
             strLen.Rollback sm
             envGet.Rollback em
+            globalThis.Rollback gm
             outerBinders.Rollback bm
 
         | LicmEnterGroup(excluded, writes, moved) ->
@@ -1249,10 +1261,12 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
             envGet.RemoveWhere(fun kv ->
                 let (EnvGetKey args) = kv.Key
                 excluded.ContainsKey kv.Value.Id || List.exists local args || not (slotUnchanged writes kv.Key))
+            globalThis.RemoveWhere(fun kv -> excluded.ContainsKey kv.Value.Id)
             for h in moved do
                 match h.Key with
                 | StringLength key -> strLen.Set(key, h.Binder)
                 | EnvSlot key -> envGet.Set(key, h.Binder)
+                | GlobalThis -> globalThis.Set(0, h.Binder)
                 | HeapField -> ()
 
         | LicmEnterBranch arm ->
@@ -1298,6 +1312,20 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                             bind v.Id
                             if not (atomKeyUsesId v.Id sk) then
                                 strLen.Set(sk, v)
+                            pushChildren e 1 []
+                            work.Push(LicmVisit body)
+
+                    | Some "load_global_this", [] when v.Kind = ValueKind.Value ->
+                        match globalThis.TryGet 0 with
+                        | ValueSome cached when cached.Kind = v.Kind ->
+                            cseReuses <- cseReuses + 1L
+                            bind v.Id
+                            let rewritten = LetAtom(v, Vreg cached, body)
+                            pushChildren rewritten 1 []
+                            work.Push(LicmVisit body)
+                        | _ ->
+                            bind v.Id
+                            globalThis.Set(0, v)
                             pushChildren e 1 []
                             work.Push(LicmVisit body)
 
@@ -1431,7 +1459,9 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                             for a in args do
                                 match a with VregKey id -> outerRefs.Add id |> ignore | LitKey _ -> ()
                             outerRefs.Add kv.Value.Id |> ignore
-                        let cs = findHoistCandidates blocks writes groupBinders outerStr outerEnv outerBinders.Entries outerRefs
+                        for kv in globalThis.Entries do
+                            outerRefs.Add kv.Value.Id |> ignore
+                        let cs = findHoistCandidates blocks writes groupBinders outerStr outerEnv (globalThis.Entries.Count > 0) outerBinders.Entries outerRefs
                         for h in cs do hoistedToDrop.Add h.Node |> ignore
                         cs
                     else []

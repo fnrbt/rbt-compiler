@@ -28,6 +28,20 @@ let GcYoungSurvivorEnd = 584L
 [<Literal>]
 let ShapeTransitionBucketsBase = 680L
 
+/// Global megamorphic own-data property cache: 8192 * 16B (128 KiB), placed immediately
+/// after DescriptorMissCache (1M*8 + 4096*16 = 8,454,144 = 0x810000).
+[<Literal>]
+let MegaPropCacheOffset = 8454144L
+
+[<Literal>]
+let MegaPropCacheCapacity = 8192L
+
+[<Literal>]
+let MegaPropCacheEntrySize = 16L
+
+[<Literal>]
+let MegaPropCacheMask = 8191L
+
 [<Literal>]
 let ShapeTransitionBucketCapacity = 688L
 

@@ -1562,6 +1562,9 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let missCacheOffset = DescriptorMissCacheOffset
     let missCacheMask = DescriptorMissCacheCapacity - 1L
     let missEntrySize = DescriptorMissCacheEntrySize
+    let megaCacheOffset = MegaPropCacheOffset
+    let megaCacheMask = MegaPropCacheCapacity - 1L
+    let megaEntrySize = MegaPropCacheEntrySize
     let icSlowNonOrdinaryCounterAddr = icSlowNonOrdinaryAddr
     let nullProtoCellAddr = nullProtoValidityCellAddr
     let emptyProtoPromoCounterAddr = emptyProtoPromotionsAddr
@@ -1629,35 +1632,47 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                             foundIndex <- scanIndex
                         scanIndex <- scanIndex + 1L
 
-                    if foundIndex <> 0L then
-                        let mutable shiftIndex =
-                            if foundIndex > 0L then foundIndex
-                            elif entryCount < 4L then entryCount
-                            else 3L
-                        while shiftIndex > 0L do
-                            let dst = icDataAddr + icEntry0Offset + shiftIndex * icEntrySize
-                            let src = icDataAddr + icEntry0Offset + (shiftIndex - 1L) * icEntrySize
-                            store64i dst (load64i src) |> ignore
-                            store32i(dst + 8L) (int32 (load32i(src + 8L))) |> ignore
-                            store32i(dst + 12L) (int32 (load32i(src + 12L))) |> ignore
-                            shiftIndex <- shiftIndex - 1L
-                        if foundIndex < 0L && entryCount < 4L then
-                            bumpCounter icReadOwnDataInsertCounterAddr
-                            entryCount <- entryCount + 1L
-                            store32i(icDataAddr + icEntryCountOffset) (int32 entryCount) |> ignore
-                        elif foundIndex < 0L then
-                            bumpCounter icReadOwnDataEvictCounterAddr
+                    let prevState = int64 (load32int(icDataAddr + icStateOffset))
+                    if foundIndex < 0L && entryCount = 4L && guard = 0L then
+                        bumpCounter icReadOwnDataEvictCounterAddr
+                        store32i(icDataAddr + icStateOffset) 3 |> ignore
+                        let buckets = load64i(ctxAddr + transitionBucketsOffset)
+                        if buckets <> 0L && shapeId <> 0L then
+                            let bucket = ((shapeId >>> 8) ^^^ propHash) &&& megaCacheMask
+                            let entry = buckets + megaCacheOffset + bucket * megaEntrySize
+                            store64i (entry + 8L) propHash |> ignore
+                            store32i (entry + 4L) (int32 byteOffset) |> ignore
+                            store32i entry (int32 shapeId) |> ignore
+                    else
+                        if foundIndex <> 0L then
+                            let mutable shiftIndex =
+                                if foundIndex > 0L then foundIndex
+                                elif entryCount < 4L then entryCount
+                                else 3L
+                            while shiftIndex > 0L do
+                                let dst = icDataAddr + icEntry0Offset + shiftIndex * icEntrySize
+                                let src = icDataAddr + icEntry0Offset + (shiftIndex - 1L) * icEntrySize
+                                store64i dst (load64i src) |> ignore
+                                store32i(dst + 8L) (int32 (load32i(src + 8L))) |> ignore
+                                store32i(dst + 12L) (int32 (load32i(src + 12L))) |> ignore
+                                shiftIndex <- shiftIndex - 1L
+                            if foundIndex < 0L && entryCount < 4L then
+                                bumpCounter icReadOwnDataInsertCounterAddr
+                                entryCount <- entryCount + 1L
+                                store32i(icDataAddr + icEntryCountOffset) (int32 entryCount) |> ignore
+                            elif foundIndex < 0L then
+                                bumpCounter icReadOwnDataEvictCounterAddr
 
-                    let entry0 = icDataAddr + icEntry0Offset
-                    store64i entry0 shapeId |> ignore
-                    store32i(entry0 + 8L) (int32 byteOffset) |> ignore
-                    store32i(entry0 + 12L) (int32 guard) |> ignore
-                    let state =
-                        if entryCount <= 0L then 0L
-                        elif entryCount = 1L then 1L
-                        elif entryCount < 4L then 2L
-                        else 3L
-                    store32i(icDataAddr + icStateOffset) (int32 state) |> ignore
+                        let entry0 = icDataAddr + icEntry0Offset
+                        store64i entry0 shapeId |> ignore
+                        store32i(entry0 + 8L) (int32 byteOffset) |> ignore
+                        store32i(entry0 + 12L) (int32 guard) |> ignore
+                        let state =
+                            if prevState = 3L then 3L
+                            elif entryCount <= 0L then 0L
+                            elif entryCount = 1L then 1L
+                            else 2L
+                        store32i(icDataAddr + icStateOffset) (int32 state) |> ignore
 
             let canonicalizeOwnDynMapKey (objAbs: int64) (pairIndex: int64) (keyStr: int64) =
                 if pairIndex >= 0L && keyStr <> 0L then
@@ -1719,11 +1734,12 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     let keyRef = keyStr &&& 0xFFFFFFFFL
                     if keyRef > 0L && (keyRef &&& 7L) = 0L && keyRef < load64i(ctxAddr + youngLimitOffsetIC) then
                         (%markIcYoungQ) icDataAddr |> ignore
+                    let prevState = int64 (load32int(icDataAddr + icStateOffset))
                     let state =
-                        if entryCount <= 0L then 0L
+                        if prevState = 3L then 3L
+                        elif entryCount <= 0L then 0L
                         elif entryCount = 1L then 1L
-                        elif entryCount < 4L then 2L
-                        else 3L
+                        else 2L
                     store32i(icDataAddr + icStateOffset) (int32 state) |> ignore
 
             let hasLiveDynMapEntriesAt (objAbs: int64) =
@@ -1791,11 +1807,12 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                             let valRef = valOrGetter &&& 0xFFFFFFFFL
                             if valRef > 0L && (valRef &&& 7L) = 0L && valRef < yl then
                                 (%markIcYoungQ) icDataAddr |> ignore
+                        let prevState = int64 (load32int(icDataAddr + icStateOffset))
                         let state =
-                            if entryCount <= 0L then 0L
+                            if prevState = 3L then 3L
+                            elif entryCount <= 0L then 0L
                             elif entryCount = 1L then 1L
-                            elif entryCount < 4L then 2L
-                            else 3L
+                            else 2L
                         store32i(icDataAddr + icStateOffset) (int32 state) |> ignore
                     elif cellIdx > 0L && (cellIdx &&& inheritedCellMask) = cellIdx then
                         let packedShapeId = (shapeId &&& 0xFFFFFFFFL) ||| ((receiverProto &&& 0xFFFFFFFFL) <<< 32)
@@ -1841,11 +1858,12 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         if (valRef > 0L && (valRef &&& 7L) = 0L && valRef < yl)
                            || (protoRef > 0L && (protoRef &&& 7L) = 0L && protoRef < yl) then
                             (%markIcYoungQ) icDataAddr |> ignore
+                        let prevState = int64 (load32int(icDataAddr + icStateOffset))
                         let state =
-                            if entryCount <= 0L then 0L
+                            if prevState = 3L then 3L
+                            elif entryCount <= 0L then 0L
                             elif entryCount = 1L then 1L
-                            elif entryCount < 4L then 2L
-                            else 3L
+                            else 2L
                         store32i(icDataAddr + icStateOffset) (int32 state) |> ignore
 
             // The validity cell of an inherited hit. Every prototype from the first one
@@ -6722,6 +6740,9 @@ let createObjGetShapeChainBuiltin (ctxAddr: int64) : Builtin =
     let missCacheOffset = DescriptorMissCacheOffset
     let missCacheMask = DescriptorMissCacheCapacity - 1L
     let missEntrySize = DescriptorMissCacheEntrySize
+    let megaCacheOffset = MegaPropCacheOffset
+    let megaCacheMask = MegaPropCacheCapacity - 1L
+    let megaEntrySize = MegaPropCacheEntrySize
     let accessorGetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorGetterFn"))
     let accessorThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorThisObj"))
     let proxyTargetOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ProxyTarget"))
@@ -7068,6 +7089,9 @@ let createObjGetShapeOwnBuiltin (ctxAddr: int64) : Builtin =
     let missCacheOffset = DescriptorMissCacheOffset
     let missCacheMask = DescriptorMissCacheCapacity - 1L
     let missEntrySize = DescriptorMissCacheEntrySize
+    let megaCacheOffset = MegaPropCacheOffset
+    let megaCacheMask = MegaPropCacheCapacity - 1L
+    let megaEntrySize = MegaPropCacheEntrySize
     let accessorGetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorGetterFn"))
     let accessorThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorThisObj"))
     let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
@@ -11327,6 +11351,9 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let missCacheOffset = DescriptorMissCacheOffset
     let missCacheMask = DescriptorMissCacheCapacity - 1L
     let missEntrySize = DescriptorMissCacheEntrySize
+    let megaCacheOffset = MegaPropCacheOffset
+    let megaCacheMask = MegaPropCacheCapacity - 1L
+    let megaEntrySize = MegaPropCacheEntrySize
     let accessorGetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorGetterFn"))
     let accessorThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorThisObj"))
     let proxyTargetOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ProxyTarget"))

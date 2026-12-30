@@ -86,7 +86,7 @@ open System.Text
 let private MAGIC = "BLV4SNAP"
 
 [<Literal>]
-let private VERSION = 15u
+let private VERSION = 16u
 
 /// Start-up phase marks: the host sets it to time snapshot loading (no-op by default).
 let mutable phaseProbe: string -> unit = ignore
@@ -98,6 +98,7 @@ type RuntimeThunkEntry =
 type RuntimeExtension =
     { FuncTable: Js.Runtime.FuncTable.Snapshot
       RuntimeImage: Js.Runtime.RuntimeImageData.Image
+      BrowserRuntimeImage: Js.Runtime.RuntimeImageData.Image option
       Thunks: RuntimeThunkEntry[] }
 
 type private JitSegmentSnapshot =
@@ -905,6 +906,11 @@ let private writeRuntimeExtension (w: BinaryWriter) (jit: Js.Asm.Jit.JitCompiler
         writeU8 w 1uy
         writeFuncTableSnapshot w ext.FuncTable
         writeRuntimeImage w ext.RuntimeImage
+        match ext.BrowserRuntimeImage with
+        | None -> writeU8 w 0uy
+        | Some browserImage ->
+            writeU8 w 1uy
+            writeRuntimeImage w browserImage
         let thunkEntries =
             ext.Thunks
             |> Array.choose (fun entry ->
@@ -1154,22 +1160,31 @@ let load (path: string) : LoadedSnapshot =
     let segHeaders = Array.init segCount (fun _ -> let b = readU64 r in let u = readU64 r in int64 b, int64 u)
     let fileOffsets, codeEnd = segmentFileOffsets fs.Position (segHeaders |> Array.map snd)
     if codeEnd > fs.Length then failwith "Snapshot truncated in its code segments"
-    fs.Seek(codeEnd, SeekOrigin.Begin) |> ignore
-    let jitRelocations = readJitRelocations r
-    let importSlots = readImportSlots r
-    Js.Asm.Memory.ImportSlots.restore importSlots
-    let unresolvedImports = resolveImportSlots importSlots
-    phaseProbe "snapshot.load.relocations-imports"
     let savedRanges = segHeaders |> Array.map (fun (b, used) -> nativeint b, used)
     // Room for code emitted after load (page scripts, callback stubs).
     let regionSize = 256 * 1024 * 1024
+    let sharedAllowed = Environment.GetEnvironmentVariable "JS_SHARED_CODE_IMAGE" <> "0"
+    let fastReadOnly =
+        sharedAllowed
+        && Environment.GetEnvironmentVariable "JS_SNAPSHOT_READONLY" = "1"
+        && not (snapshotVerifyEnabled ())
     let sharedAttempt =
-        match Environment.GetEnvironmentVariable "JS_SHARED_CODE_IMAGE" with
-        | "0" -> Error "disabled by JS_SHARED_CODE_IMAGE=0"
-        | _ -> tryMapSharedImages fs segHeaders fileOffsets regionSize
+        if not sharedAllowed then Error "disabled by JS_SHARED_CODE_IMAGE=0"
+        else tryMapSharedImages fs segHeaders fileOffsets regionSize
     let jit, segBases =
         match sharedAttempt with
         | Ok (images, privateBase) ->
+            fs.Seek(codeEnd, SeekOrigin.Begin) |> ignore
+            let jitRelocations =
+                if fastReadOnly then
+                    let relocCount = int (readU32 r)
+                    fs.Seek(int64 relocCount * 26L, SeekOrigin.Current) |> ignore
+                    [||]
+                else readJitRelocations r
+            let importSlots = readImportSlots r
+            Js.Asm.Memory.ImportSlots.restore importSlots
+            let unresolvedImports = resolveImportSlots importSlots
+            phaseProbe "snapshot.load.relocations-imports"
             let jit = new Js.Asm.Jit.JitCompiler(regionSize, [ (regionSize, privateBase) ], images)
             for img in images do
                 Js.Asm.Jit.JitCompiler.RegisterExecInterval(int64 img.ExecBase, img.Length)
@@ -1181,8 +1196,18 @@ let load (path: string) : LoadedSnapshot =
                 (int64 privateBase)
                 importSlots.Length
                 unresolvedImports
-            jit, savedRanges |> Array.map fst
+            let bases = savedRanges |> Array.map fst
+            if not fastReadOnly then
+                reRecordSites jit jitRelocations bases
+                if snapshotVerifyEnabled () then verifyLoadedSites jit jitRelocations bases (segHeaders |> Array.map snd)
+            jit, bases
         | Error why ->
+            fs.Seek(codeEnd, SeekOrigin.Begin) |> ignore
+            let jitRelocations = readJitRelocations r
+            let importSlots = readImportSlots r
+            Js.Asm.Memory.ImportSlots.restore importSlots
+            let _unresolvedImports = resolveImportSlots importSlots
+            phaseProbe "snapshot.load.relocations-imports"
             eprintfn "[snapshot] WARNING: shared code image NOT used (%s): loading a private, relocated copy of %s; its code pages are not shared with other processes" why path
             let segData =
                 Array.init segCount (fun i ->
@@ -1207,9 +1232,9 @@ let load (path: string) : LoadedSnapshot =
                 if bytes.Length > 0 then
                     let execAddr = segs.[i].Write(bytes)
                     Js.Asm.Jit.JitCompiler.RegisterExecInterval(int64 execAddr, bytes.Length)
+            reRecordSites jit jitRelocations segBases
+            if snapshotVerifyEnabled () then verifyLoadedSites jit jitRelocations segBases (segHeaders |> Array.map snd)
             jit, segBases
-    reRecordSites jit jitRelocations segBases
-    if snapshotVerifyEnabled () then verifyLoadedSites jit jitRelocations segBases (segHeaders |> Array.map snd)
     phaseProbe "snapshot.load.map-code"
     let segData = savedRanges
     // Compile-time mutable cells (IC slow path, TypeError throw, GC
@@ -1269,6 +1294,8 @@ let load (path: string) : LoadedSnapshot =
         if fs.Position < fs.Length && readU8 r <> 0uy then
             let funcTable = readFuncTableSnapshot r |> relocateFuncTableSnapshot segData segBases
             let runtimeImage = readRuntimeImage r
+            let browserRuntimeImage =
+                if readU8 r <> 0uy then Some (readRuntimeImage r) else None
             let thunkCount = int (readU32 r)
             let thunks =
                 Array.init thunkCount (fun _ ->
@@ -1279,7 +1306,7 @@ let load (path: string) : LoadedSnapshot =
                         if segIdx < segCount then int64 segBases.[segIdx] + int64 off else 0L
                     { Label = label; Address = addr })
                 |> Array.filter (fun entry -> entry.Address <> 0L)
-            Some { FuncTable = funcTable; RuntimeImage = runtimeImage; Thunks = thunks }
+            Some { FuncTable = funcTable; RuntimeImage = runtimeImage; BrowserRuntimeImage = browserRuntimeImage; Thunks = thunks }
         else
             None
     phaseProbe "snapshot.load.image"
@@ -1373,30 +1400,35 @@ let validateForPublication (path: string) (requiredThunkLabels: string[]) : unit
     if uint64 funcBytes <> uint64 funcCount * 8UL then
         invalid "invalid function table length"
     skip (int64 funcBytes)
-    skip 24L // runtime image allocation pointer, shape count, validity cell
-    skip 16L // name-symbol capacities and counts
-    block () // name-symbol table
-    block () // name-symbol map
-    for _ = 1 to count 8L do
-        skipString ()
-        skip 4L
-    let contextSize = readU32 r
-    if contextSize = 0u then invalid "empty runtime context"
-    skip (int64 contextSize)
-    skip 8L // heap-byte offset
-    block () // heap bytes
-    block () // object start bits
-    block () // object cover bytes
-    skip 8L // old-space used bytes
-    skip 8L // permanent-space offset
-    block () // permanent bytes
-    block () // shapes
-    block () // validity cells
-    for _ = 1 to count 16L do
-        skip 8L // native table count
-        block () // entries
-        let heads = count 8L
-        skip (int64 heads * 8L)
+    let skipRuntimeImage () =
+        skip 24L // runtime image allocation pointer, shape count, validity cell
+        skip 16L // name-symbol capacities and counts
+        block () // name-symbol table
+        block () // name-symbol map
+        for _ = 1 to count 8L do
+            skipString ()
+            skip 4L
+        let contextSize = readU32 r
+        if contextSize = 0u then invalid "empty runtime context"
+        skip (int64 contextSize)
+        skip 8L // heap-byte offset
+        block () // heap bytes
+        block () // object start bits
+        block () // object cover bytes
+        skip 8L // old-space used bytes
+        skip 8L // permanent-space offset
+        block () // permanent bytes
+        block () // shapes
+        block () // validity cells
+        for _ = 1 to count 16L do
+            skip 8L // native table count
+            block () // entries
+            let heads = count 8L
+            skip (int64 heads * 8L)
+    skipRuntimeImage ()
+    let hasBrowserImage = readU8 r
+    if hasBrowserImage > 1uy then invalid "invalid browser runtime image flag"
+    if hasBrowserImage = 1uy then skipRuntimeImage ()
 
     let required = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
     for label in requiredThunkLabels do

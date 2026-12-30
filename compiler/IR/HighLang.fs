@@ -248,7 +248,11 @@ let semanticBuiltin domain name args =
 let private semanticDomainLabel = SemanticDomains.semanticDomainName
 
 let private classifiedSemanticBuiltin expectedDomain context name args =
-    match BuiltinMetadata.semanticDomain name with
+    let mutable domain = BuiltinMetadata.semanticDomain name
+    if domain = UnknownSemantics then
+        BuiltinMetadata.ensurePackInstalled ()
+        domain <- BuiltinMetadata.semanticDomain name
+    match domain with
     | domain when domain = expectedDomain ->
         semanticBuiltin expectedDomain name args
     | domain when domain = UnknownSemantics ->

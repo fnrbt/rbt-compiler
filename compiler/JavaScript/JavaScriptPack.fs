@@ -321,6 +321,10 @@ let pack : Backend.LanguagePack =
               { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
                   RootArgs = BuiltinMetadata.RootArgsAt [ 1 ]
                   Result = BuiltinMetadata.ResultIsRoot }
+              "browser_lazy_install_feature",
+              { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
+                  RootArgs = BuiltinMetadata.RootArgsAt [ 1 ]
+                  Result = BuiltinMetadata.ResultIsRoot }
               "regex_exec_index",
               { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
                   RootArgs = BuiltinMetadata.RootArgsAt []
@@ -334,6 +338,7 @@ let pack : Backend.LanguagePack =
               "js_increment", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
               "js_decrement", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
               "js_sloppy_this", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
+              "load_global_this", bigIntBuiltin [] BuiltinMetadata.ResultIsRoot
               "js_throw_missing_global", bigIntBuiltin [0] BuiltinMetadata.ResultIsRoot
               // A script's `var` / function name on the global object, non-configurable
               // (Builtins, the global-declaration group); the HL tier calls it too.

@@ -66,6 +66,8 @@ let generic : LanguagePack =
       LowIrVerifyPasses = [] }
 
 let mutable private installed : LanguagePack list = []
+let mutable private pendingLazy : (string * (unit -> LanguagePack)) list = []
+let mutable private cachedCombined : LanguagePack option = None
 let private installGate = obj()
 
 /// The installed packs as one configuration: lists in install order, the first
@@ -91,27 +93,70 @@ let private combined (packs: LanguagePack list) : LanguagePack =
                 packs |> List.collect _.LowIrRules.CseBuiltinRules }
           LowIrVerifyPasses = packs |> List.collect _.LowIrVerifyPasses }
 
+let private applyInstallLocked (pack: LanguagePack) =
+    if not (installed |> List.exists (fun other -> other.Name = pack.Name)) then
+        let next = installed @ [ pack ]
+        let all = combined next
+        BuiltinMetadata.setPackBuiltinFacts all.BuiltinFacts
+        BuiltinMetadata.setPackHeapRecords all.HeapRecords
+        HLToCore.packBuiltinLowering <- all.CoreLowering
+        LowCodeGen.setPackInlineBuiltins all.InlineBuiltins
+        ClosureConvert.packRawBoxValueHook <- all.RawBoxValues
+        Linearity.packProgramPasses <- all.LinearPasses
+        LowIROptimize.packPassesBeforeCse <- all.LowIrPassesBeforeCse
+        LowIROptimize.packPassesAfterCse <- all.LowIrPassesAfterCse
+        LowIROptimize.packRules <- all.LowIrRules
+        IrVerify.packPasses <- all.LowIrVerifyPasses
+        // A concurrent first use must not return before its emitters and
+        // metadata are ready. Only registration is serialized here.
+        System.Threading.Volatile.Write(&cachedCombined, Some all)
+        System.Threading.Volatile.Write(&installed, next)
+
+/// Force any lazily registered packs to materialize and install.
+let ensureInstalled () : unit =
+    if not (System.Threading.Volatile.Read(&pendingLazy)).IsEmpty then
+        lock installGate (fun () ->
+            let pending = pendingLazy
+            if not pending.IsEmpty then
+                pendingLazy <- []
+                for (name, load) in pending do
+                    if not (installed |> List.exists (fun other -> other.Name = name)) then
+                        applyInstallLocked (load ()))
+
+/// Names of all eager and lazy registered packs (sorted, "+"-joined) without forcing lazy loads.
+let currentName () : string =
+    let names =
+        [ for p in System.Threading.Volatile.Read(&installed) -> p.Name
+          for (n, _) in System.Threading.Volatile.Read(&pendingLazy) -> n ]
+        |> List.distinct
+        |> List.sort
+    match names with
+    | [] -> "generic"
+    | _ -> String.concat "+" names
+
 /// The installed configuration (`generic` until a front-end installs a pack).
-let current () : LanguagePack = combined (System.Threading.Volatile.Read(&installed))
+let current () : LanguagePack =
+    ensureInstalled ()
+    match System.Threading.Volatile.Read(&cachedCombined) with
+    | Some c -> c
+    | None -> combined (System.Threading.Volatile.Read(&installed))
+
+/// Register a language pack to be materialized on first `current ()` call.
+let installLazy (name: string) (load: unit -> LanguagePack) : unit =
+    BuiltinMetadata.setEnsureInstalledHook ensureInstalled
+    let alreadyPresent () =
+        (System.Threading.Volatile.Read(&installed) |> List.exists (fun other -> other.Name = name))
+        || (System.Threading.Volatile.Read(&pendingLazy) |> List.exists (fun (n, _) -> n = name))
+    if not (alreadyPresent ()) then
+        lock installGate (fun () ->
+            if not (installed |> List.exists (fun other -> other.Name = name))
+               && not (pendingLazy |> List.exists (fun (n, _) -> n = name)) then
+                pendingLazy <- pendingLazy @ [ (name, load) ])
 
 /// Add a language pack. Installing one already present does nothing.
 let install (pack: LanguagePack) : unit =
     let contains packs = packs |> List.exists (fun other -> other.Name = pack.Name)
     if not (contains (System.Threading.Volatile.Read(&installed))) then
         lock installGate (fun () ->
-            if not (contains installed) then
-                let next = installed @ [pack]
-                let all = combined next
-                BuiltinMetadata.setPackBuiltinFacts all.BuiltinFacts
-                BuiltinMetadata.setPackHeapRecords all.HeapRecords
-                HLToCore.packBuiltinLowering <- all.CoreLowering
-                LowCodeGen.setPackInlineBuiltins all.InlineBuiltins
-                ClosureConvert.packRawBoxValueHook <- all.RawBoxValues
-                Linearity.packProgramPasses <- all.LinearPasses
-                LowIROptimize.packPassesBeforeCse <- all.LowIrPassesBeforeCse
-                LowIROptimize.packPassesAfterCse <- all.LowIrPassesAfterCse
-                LowIROptimize.packRules <- all.LowIrRules
-                IrVerify.packPasses <- all.LowIrVerifyPasses
-                // A concurrent first use must not return before its emitters and
-                // metadata are ready. Only registration is serialized here.
-                System.Threading.Volatile.Write(&installed, next))
+            pendingLazy <- pendingLazy |> List.filter (fun (n, _) -> n <> pack.Name)
+            applyInstallLocked pack)

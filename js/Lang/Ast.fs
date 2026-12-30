@@ -167,6 +167,11 @@ let [<Literal>] ClassExpressionName = "%className"
 /// Intrinsic.PrivateNameAlloc). `%` cannot appear in an identifier.
 let privateNameBinding (n: int) = sprintf "%%%%private_%d" n
 
+[<RequireQualifiedAccess>]
+type ModuleImportTarget =
+    | Prop of modVar: string * prop: string
+    | Namespace of modVar: string
+
 /// A body validated by the statement/expression grammar. Offsets are absolute
 /// UTF-16 indices, including the braces of a braced body. A child is keyed by
 /// its opening token, not by its position in a subsequently rebuilt syntax tree.
@@ -209,6 +214,7 @@ type DeferredBody = {
     PrivateNames: Map<string,int>
     PrivateScopes: Map<string,int> list
     Children: DeferredBody list
+    ModuleImports: Map<string, ModuleImportTarget> option
 }
 /// Property key for object literals
 /// PropProto: `__proto__: value` (identifier or string key, not computed, shorthand or
@@ -558,10 +564,6 @@ and private collectDeclaredNames includeVar includeLexical (stmts: Stmt list) : 
 // Both rewrites copy the same syntax, but with different lexical boundaries.
 // Keep children on two typed result stacks; a finish frame records the first
 // child slot on each. No recursive callbacks, including inside list maps.
-type private ModuleImportTarget =
-    | ImportProp of modVar: string * prop: string
-    | ImportNamespace of modVar: string
-
 type private Rewrite =
     | Builtins of (DeferredBody -> Stmt list)
     | WithObject of string * Expr * (DeferredBody -> Stmt list)
@@ -652,8 +654,8 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
         | MappedArguments(map,_,_) -> EIndex(withObj, ENumber(float map.[n]))
         | ModuleImports(map,_) ->
             match map.[n] with
-            | ImportProp(m, p) -> EProperty(EVar m, p)
-            | ImportNamespace m -> EVar m
+            | ModuleImportTarget.Prop(m, p) -> EProperty(EVar m, p)
+            | ModuleImportTarget.Namespace m -> EVar m
         | _ -> EProperty(withObj,n)
     let mutable nestedWiths = 0
     let reverseChildren start = if work.Count > start + 1 then work.Reverse(start, work.Count - start)
@@ -676,8 +678,8 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                     match mode with
                     | ModuleImports(map, _) ->
                         match map.[n] with
-                        | ImportNamespace m -> ECall(EIntrinsic StrictFailure, [ENumber 0.0; EString n; EVar m])
-                        | ImportProp(m, p) -> EUnary(op, EProperty(EVar m, p))
+                        | ModuleImportTarget.Namespace m -> ECall(EIntrinsic StrictFailure, [ENumber 0.0; EString n; EVar m])
+                        | ModuleImportTarget.Prop(m, p) -> EUnary(op, EProperty(EVar m, p))
                     | _ -> EUnary(op, target n)
                 exprs.Add(guard n mutated x)
             | EUnary(Delete,EVar n) when free scope n ->
@@ -720,9 +722,9 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
             match mode with
             | ModuleImports(map, _) ->
                 match map.[n] with
-                | ImportNamespace m ->
+                | ModuleImportTarget.Namespace m ->
                     exprs.[i] <- EComma [rhs; ECall(EIntrinsic StrictFailure, [ENumber 0.0; EString n; EVar m])]
-                | ImportProp(m, p) ->
+                | ModuleImportTarget.Prop(m, p) ->
                     exprs.[i] <- assign (EProperty(EVar m, p))
             | _ ->
                 exprs.[i] <- guard n (assign (target n)) (assign (EVar n))
@@ -737,9 +739,9 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                 exprs.Add(ECall(EIntrinsic CallWithThis, target :: EUndefined :: args))
             | ModuleImports(map, _) ->
                 match map.[n] with
-                | ImportProp(m, p) ->
+                | ModuleImportTarget.Prop(m, p) ->
                     exprs.Add(ECall(EIntrinsic CallWithThis, EProperty(EVar m, p) :: EUndefined :: args))
-                | ImportNamespace m ->
+                | ModuleImportTarget.Namespace m ->
                     exprs.Add(ECall(EVar m, args))
             | EvalEnvironment _ ->
                 // Select the reference, not two copies of the argument list.
@@ -832,11 +834,40 @@ let rec private rewriteSyntax mode initialScope (program: Stmt list) =
                 let declare = match head with ForVar _ -> [ SVar(n, None) ] | _ -> []
                 push (VisitStmt(scope, SSeq(declare @ [ loop ])))
             | SDeferredBody span, Builtins materialize -> push (VisitStmt(scope,SSeq(materialize span)))
-            | SDeferredBody span, (WithObject(_,_,materialize) | EvalEnvironment(_,materialize) | MappedArguments(_,_,materialize) | ModuleImports(_,materialize))
+            | SDeferredBody span, (WithObject(_,_,materialize) | EvalEnvironment(_,materialize) | MappedArguments(_,_,materialize))
                 when span.HasDirectEval || List.exists (free scope) span.References ->
                 let body = materialize span
                 let sc = functionScope scope None [] body
                 push (VisitStmt(sc,SSeq body))
+            | SDeferredBody span, ModuleImports(map,_) ->
+                let baseMap =
+                    match span.ModuleImports with
+                    | Some existing -> Map.fold (fun acc k v -> Map.add k v acc) map existing
+                    | None -> map
+                let filtered =
+                    if span.HasDirectEval then
+                        baseMap |> Map.filter (fun name _ -> not (Set.contains name scope))
+                    else
+                        span.References
+                        |> List.fold (fun acc name ->
+                            if free scope name then
+                                match Map.tryFind name baseMap with
+                                | Some target -> Map.add name target acc
+                                | None -> acc
+                            else acc) Map.empty
+                if Map.isEmpty filtered then
+                    stmts.Add x
+                else
+                    let seen = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+                    let updatedRefs = ResizeArray<string>()
+                    for r in span.References do
+                        match Map.tryFind r filtered with
+                        | Some (ModuleImportTarget.Prop(modVar, _))
+                        | Some (ModuleImportTarget.Namespace modVar) ->
+                            if seen.Add modVar then updatedRefs.Add modVar
+                        | None ->
+                            if seen.Add r then updatedRefs.Add r
+                    stmts.Add(SDeferredBody { span with References = List.ofSeq updatedRefs; ModuleImports = Some filtered })
             | _ ->
                 push (FinishStmt(x,exprs.Count,stmts.Count))
                 let start = work.Count
@@ -937,6 +968,11 @@ let mapParametersToArguments materialize (argumentsName: string) (parameters: st
     let map = parameters |> List.mapi (fun i p -> p, i) |> Map.ofList
     rewriteSyntax (MappedArguments(map,argumentsName,materialize)) Set.empty body
 
+/// Rewrite ES module import references using pre-built `ModuleImportTarget` entries.
+let rewriteModuleImportTargets materialize (imports: Map<string, ModuleImportTarget>) (body: Stmt list) : Stmt list =
+    if imports.IsEmpty then body
+    else rewriteSyntax (ModuleImports(imports, materialize)) Set.empty body
+
 /// Rewrite ES module import references into live property reads on the dependency namespace objects.
 let rewriteModuleImports materialize (imports: Map<string, string * string option>) (body: Stmt list) : Stmt list =
     if imports.IsEmpty then body
@@ -944,8 +980,8 @@ let rewriteModuleImports materialize (imports: Map<string, string * string optio
         let map =
             imports |> Map.map (fun _ (modVar, propOpt) ->
                 match propOpt with
-                | Some prop -> ImportProp(modVar, prop)
-                | None -> ImportNamespace modVar)
+                | Some prop -> ModuleImportTarget.Prop(modVar, prop)
+                | None -> ModuleImportTarget.Namespace modVar)
         rewriteSyntax (ModuleImports(map, materialize)) Set.empty body
 
 /// Classify a program as Script or Module based on presence of import/export

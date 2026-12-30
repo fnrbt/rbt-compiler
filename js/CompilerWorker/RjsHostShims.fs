@@ -591,6 +591,11 @@ module Context =
     let ICDataNameMagicOffset = 76
     [<Literal>]
     let ICDataPropHashOffset = 80
+    let MegaPropCacheOffset = Js.IR.RuntimeContextLayout.MegaPropCacheOffset
+    let MegaPropCacheCapacity = Js.IR.RuntimeContextLayout.MegaPropCacheCapacity
+    module ICState =
+        [<Literal>]
+        let Megamorphic = 3
 
     module BaselineFrame =
         [<Literal>]
@@ -680,6 +685,7 @@ module Context =
         let CurrentNameSymbol = 552L
         let StackLimit = 576L
         let RuntimeScratchRoot3 = 664L
+        let ShapeTransitionBucketsBase = Js.IR.RuntimeContextLayout.ShapeTransitionBucketsBase
         let ShapeTransitionCount = Js.IR.RuntimeContextLayout.ShapeTransitionCount
         let HiddenSlotICEntriesBase = Js.IR.RuntimeContextLayout.HiddenSlotICEntriesBase
         let RuntimeScratchRoot4 = Js.IR.RuntimeContextLayout.RuntimeScratchRoot4

@@ -1291,6 +1291,7 @@ let private proxyTargetDisp = int32 (Js.Runtime.Context.ContextOffsets.ProxyTarg
 let private proxyPropKeyDisp = int32 (Js.Runtime.Context.ContextOffsets.ProxyPropKey - int64 contextSize)
 let private proxyReceiverDisp = int32 (Js.Runtime.Context.ContextOffsets.ProxyReceiver - int64 contextSize)
 let private shapeTableBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.ShapeTableBase - int64 contextSize)
+let private shapeTransitionBucketsBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.ShapeTransitionBucketsBase - int64 contextSize)
 let private objectProtoDisp = int32 (Js.Runtime.Context.ContextOffsets.ObjectProtoAddr - int64 contextSize)
 let private currentBaselineFtIdxDisp = int32 (Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx - int64 contextSize)
 let private runtimeScratchRoot3Disp = int32 (Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot3 - int64 contextSize)
@@ -2442,15 +2443,16 @@ let private globalICSlotByName =
 
 let private allNamedICSlots = ResizeArray<int64>()
 
-let private writeNamedICMetadata (name: string) (addr: int64) =
+let private writeNamedICMetadata (name: string) (addr: int64) : int64 =
 #if RJS_COMPILER_WORKER
-    Js.CompilerWorker.RjsSession.setNamedIcMeta addr name
+    Js.CompilerWorker.RjsSession.writeNamedIcMeta addr name
 #else
     let struct(_, nameStr, propHash) = Js.Runtime.NameSymbols.internNameInfo name
     Js.Runtime.StructuredClone.registerPropertyNameWithHash propHash name
     Marshal.WriteInt32(nativeint addr + nativeint Js.Runtime.Context.ICDataNameStrOffset, int32 nameStr)
     Marshal.WriteInt32(nativeint addr + nativeint Js.Runtime.Context.ICDataNameMagicOffset, 0x344E4943)
     Marshal.WriteInt64(nativeint addr + nativeint Js.Runtime.Context.ICDataPropHashOffset, propHash)
+    propHash
 #endif
 
 let private allocEmptyICSlot () : int64 =
@@ -2462,9 +2464,14 @@ let private allocEmptyICSlot () : int64 =
     allNamedICSlots.Add addr
     addr
 
+let private allocNamedICSlotWithHash (name: string) : struct (int64 * int64) =
+    let addr = allocEmptyICSlot()
+    let propHash = writeNamedICMetadata name addr
+    struct (addr, propHash)
+
 let private allocNamedICSlot (name: string) : int64 =
     let addr = allocEmptyICSlot()
-    writeNamedICMetadata name addr
+    writeNamedICMetadata name addr |> ignore
     addr
 
 /// Get or allocate the shared global-binding IC slot. Pre-loads metadata in
@@ -2475,11 +2482,14 @@ let private getOrAllocGlobalICSlot (name: string) : int64 =
     | true, addr -> addr
     | _ ->
         let addr = allocEmptyICSlot()
-        writeNamedICMetadata name addr
+        writeNamedICMetadata name addr |> ignore
         globalICSlotByName.[name] <- addr
         addr
 
 /// Allocate one named property IC slot for this emitted read/write/method site.
+let private allocNamedReadICSlotWithHash (name: string) : struct (int64 * int64) =
+    allocNamedICSlotWithHash name
+
 let private allocNamedReadICSlot (name: string) : int64 =
     allocNamedICSlot name
 
@@ -2508,6 +2518,7 @@ let invalidateAllICSlots () =
     runtimeGlobalLexicals.Clear()
     bumpGlobalLexicalEpoch ()
     globalICSlotByName.Clear()
+    JsIRToHL.Feedback.clearReadSlots ()
     Js.Compile.IcSlots.invalidateAllICSlots ()
 
 let resetProcessLocalCachesForTesting () =
@@ -3745,7 +3756,30 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     let jeEntry3Patch = buf.Branch(C.cmpR32 Eq Reg.R1 Reg.R11)
     buf.Load32(Reg.R11, Reg.R9, (entryProtoOffset 3))
     let jeEntry3DynMapShapeMissPatch = buf.Branch(C.cmpI Eq Reg.R11 ownDynMapICGuardId)
-    icMissPatches.Add(buf.Jump())
+    // Global megamorphic own-data cache probe (state = 3 only).
+    buf.Load32(Reg.R11, Reg.R9, int32 icSlotStateOffset)
+    icMissPatches.Add(buf.Branch(C.cmpI Ne Reg.R11 Js.Runtime.Context.ICState.Megamorphic))
+    buf.Load(Reg.R10, heapBase, shapeTransitionBucketsBaseDisp)
+    icMissPatches.Add(buf.Branch(C.isZero Reg.R10))
+    buf.Load(Reg.R6, Reg.R9, Js.Runtime.Context.ICDataPropHashOffset)
+    buf.Mov(Reg.R11, Reg.R1)
+    buf.Shr(Reg.R11, 8)
+    buf.XorR(Reg.R11, Reg.R6)
+    buf.And(Reg.R11, int32 (Js.Runtime.Context.MegaPropCacheCapacity - 1L))
+    buf.Shl(Reg.R11, 4)
+    buf.AddR(Reg.R10, Reg.R11)
+    buf.Add(Reg.R10, int32 Js.Runtime.Context.MegaPropCacheOffset)
+    buf.Load32(Reg.R11, Reg.R10, 0)
+    icMissPatches.Add(buf.Branch(C.cmpR32 Ne Reg.R1 Reg.R11))
+    buf.Load(Reg.R11, Reg.R10, 8)
+    icMissPatches.Add(buf.Branch(C.cmpR Ne Reg.R6 Reg.R11))
+    buf.Load32(Reg.R2, Reg.R10, 4)
+    buf.Load32(Reg.R11, Reg.R8, 8)
+    buf.AddR(Reg.R11, heapBase)
+    buf.LoadX(W32, false, Reg.R11, Reg.R11, Reg.R2, 1, -4)
+    icMissPatches.Add(buf.Branch(C.cmpI Eq Reg.R11 7))
+    buf.Mov(Reg.R0, Reg.R11)
+    buf.Return()
 
     let dynMapContinueSearchPos entry =
         match entry with
@@ -10603,7 +10637,9 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
             yield emitExpr jit emitter baseExpr
             match key with
             | Named name ->
-                let icSlotAddr = allocNamedReadICSlot name
+                let struct (icSlotAddr, propHash) = allocNamedReadICSlotWithHash name
+                if emitter.Layout.Tiering.IsSome then
+                    JsIRToHL.Feedback.recordReadSlot expr icSlotAddr propHash
                 if JsIRToHL.Feedback.enabled && JsIRToHL.Feedback.shareFields then
                     JsIRToHL.Feedback.fields.[expr] <- icSlotAddr
                 emitNamedReadIC jit emitter (propertyKeyOperand key) icSlotAddr
@@ -10641,7 +10677,9 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
         yield emitExpr jit emitter baseExpr
         match key with
         | Named name ->
-            let icSlotAddr = allocNamedReadICSlot name
+            let struct (icSlotAddr, propHash) = allocNamedReadICSlotWithHash name
+            if emitter.Layout.Tiering.IsSome then
+                JsIRToHL.Feedback.recordReadSlot target icSlotAddr propHash
             emitMethodNamedReadICInline emitter (propertyKeyOperand key) icSlotAddr
         | Computed(ELiteral(LString name)) ->
             let icSlotAddr = allocNamedReadICSlot name

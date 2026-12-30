@@ -20,10 +20,24 @@ module internal Feedback =
     let captures = Dictionary<Expr,struct (int * int)>(HashIdentity.Reference)
     let sites = Dictionary<Expr,int>(HashIdentity.Reference)
     let snapshot = Dictionary<int,int>()
+    type internal ReadIcSlotInfo(addr: int64, hash: int64) =
+        member _.Addr = addr
+        member _.Hash = hash
+
+    // Thread-safe & leak-free slot sharing for both in-process and worker BaselineV4 -> Tier 2.
+    let readSlots = System.Runtime.CompilerServices.ConditionalWeakTable<Expr, ReadIcSlotInfo>()
+    let recordReadSlot (expr: Expr) (addr: int64) (hash: int64) =
+        readSlots.AddOrUpdate(expr, ReadIcSlotInfo(addr, hash))
+    let tryGetReadSlot (expr: Expr) =
+        match readSlots.TryGetValue expr with
+        | true, info -> ValueSome struct (info.Addr, info.Hash)
+        | false, _ -> ValueNone
+    let clearReadSlots () = readSlots.Clear()
     let reset supported =
         enabled <- supported && (mode = "calls" || shareFields)
         targets.Clear()
         fields.Clear()
+        readSlots.Clear()
         captures.Clear()
         sites.Clear()
         snapshot.Clear()
@@ -227,6 +241,14 @@ let ensureTierEnvBuiltinFacts () =
 let private jsResult (call: HL.Expr) =
     let r = fresh "result"
     HL.Let([r], call, HL.Var r)
+
+let private namedPropGet (ctx: LowerCtx) (node: Expr) (obj: HL.Expr) (name: string) =
+    if ctx.FromBaseline then
+        match Feedback.tryGetReadSlot node with
+        | ValueSome struct (addr, hash) -> HL.ICGet(obj, hash, addr)
+        | ValueNone -> HL.JsPropGet(obj, name)
+    else
+        HL.JsPropGet(obj, name)
 
 let private builtin name args =
     jsResult (HL.javaScriptFrontendBuiltin name args)
@@ -713,7 +735,7 @@ let private trialMethod binary ctx target calleeId thisId args =
                     expr env baseObj |> Option.bind (fun obj ->
                         scope <- Killed
                         match key with
-                        | Named name -> Some(HL.JsPropGet(obj,name))
+                        | Named name -> Some(namedPropGet ctx node obj name)
                         | Computed k -> expr env k |> Option.map (fun key -> withOperand ctx obj (fun v -> HL.JsPropGetDyn(v,key)))
                         | Private _ -> None)
                 | EBinary(op,a,b) ->
@@ -744,7 +766,7 @@ let private trialMethod binary ctx target calleeId thisId args =
                         arguments |> Option.map (fun values ->
                             let recv,callee = fresh "nestedReceiver",fresh "nestedCallee"
                             let call = bindOperands ctx values (emit (depth+1) nested callee recv)
-                            HL.Let([recv],value,HL.Let([callee],HL.JsPropGet(HL.Var recv,name),call))))
+                            HL.Let([recv],value,HL.Let([callee],namedPropGet ctx nested (HL.Var recv) name,call))))
                 | _ -> None
             and branch env test thn els =
                 charge 100
@@ -1084,7 +1106,7 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : Lowering<HL.Expr> = low
     | ERead(baseExpr, key, _) ->
         let! obj = lowerExpr ctx baseExpr
         match key with
-        | Named name -> return HL.JsPropGet(obj,name)
+        | Named name -> return namedPropGet ctx expr obj name
         | Private pid -> return HL.JsPropGetDyn(obj,HL.Lit(HL.LFloat(float pid)))
         | Computed k ->
             let obj, wrap = saveOperand ctx obj
@@ -1230,7 +1252,7 @@ and private lowerCall ctx target thisArg args kind = lower {
         let calleeId = fresh "callee"
         let! calleeExpr =
             match key with
-            | Named name -> lower.Return(HL.JsPropGet(HL.Var thisId, name))
+            | Named name -> lower.Return(namedPropGet ctx target (HL.Var thisId) name)
             | Computed keyExpr -> lower {
                 let! k = lowerExpr ctx keyExpr
                 return HL.JsPropGetDyn(HL.Var thisId,k) }
@@ -2537,6 +2559,7 @@ let isTierCallWorthProbing (maxNodes: int) (callThreshold: int) (fn: FuncDef) : 
         let mutable callCount = 0
         let mutable slowOpCount = 0
         let mutable allocCount = 0
+        let mutable arithmetic = 0
         let mutable abort = false
         let bump () =
             visited <- visited + 1
@@ -2622,7 +2645,13 @@ let isTierCallWorthProbing (maxNodes: int) (callThreshold: int) (fn: FuncDef) : 
                 | EUnary(_, v) -> visitExpr v
                 | EAssign(EVar _, v) -> visitExpr v
                 | EAssign _ -> abort <- true
-                | EBinary(_, a, b) ->
+                | EBinary(op, a, b) ->
+                    if requireProfitable then
+                        match op with
+                        | Js.Lang.Ast.Add | Js.Lang.Ast.Sub | Js.Lang.Ast.Mul | Js.Lang.Ast.Div | Js.Lang.Ast.Mod
+                        | Js.Lang.Ast.BitAnd | Js.Lang.Ast.BitOr | Js.Lang.Ast.BitXor
+                        | Js.Lang.Ast.Shl | Js.Lang.Ast.Shr | Js.Lang.Ast.UShr -> arithmetic <- arithmetic + 1
+                        | _ -> ()
                     visitExpr a
                     if not abort then visitExpr b
                 | EConditional(c, t, f) ->
@@ -2680,6 +2709,10 @@ let isTierCallWorthProbing (maxNodes: int) (callThreshold: int) (fn: FuncDef) : 
         visitStmts fn.Body
         if abort then false
         elif requireProfitable && not hasLoop && (visited < 48 || ((callCount + slowOpCount) > 0 && (callCount + slowOpCount) * 12 >= visited)) then
+            false
+        elif requireProfitable && not hasLoop && arithmetic = 0 && callCount >= 4 && visited >= 150 then
+            false
+        elif requireProfitable && hasLoop && arithmetic = 0 && callCount >= 3 then
             false
         elif requireProfitable && hasLoop && callCount >= 4 && callCount * 10 >= visited then
             false

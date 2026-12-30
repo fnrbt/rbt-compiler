@@ -1962,6 +1962,14 @@ let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
                     eprintfn "[lazy-callback] compiled but missing addr ftIdx=%d name=%s" idx nameHint
             else
                 // Avoid trampoline spin when FT entry is not owned by deferred compilation.
+                if lazyReturnUndefinedAddr = 0L then
+                    match lazyJit with
+                    | Some jit ->
+                        let ua = Masm.Asm()
+                        ua.MovI(jsResult, int64 Js.Value.Tagged.jsUndefined)
+                        ua.Ret()
+                        lazyReturnUndefinedAddr <- fst (writeAsm jit ua)
+                    | None -> ()
                 if lazyReturnUndefinedAddr <> 0L then
                     patchFuncTable idx lazyReturnUndefinedAddr
                 eprintfn "[lazy-callback] unmapped ftIdx=%d name=%s -> patched undefined" idx nameHint
@@ -2296,11 +2304,7 @@ let initLazyCompilation (jit: JitCompiler) =
         eprintfn "[lazy] initialized: counter at 0x%X, __compiledCount builtin at 0x%X (%d bytes)"
             lazyCompileCounterAddr funcAddr code.Length
 
-    // Debug helper for isolating lazy-call crashes: return JS undefined.
-    let ua = Masm.Asm()
-    ua.MovI(jsResult, int64 Js.Value.Tagged.jsUndefined)
-    ua.Ret()
-    lazyReturnUndefinedAddr <- fst (writeAsm jit ua)
+    // Debug helper `lazyReturnUndefinedAddr` is now compiled lazily in compileLazyFunction.
 
 // ============================================================================
 // Dynamic Compilation (new Function("...") support)
@@ -2393,6 +2397,28 @@ let private emitManagedCallbackCall (a: Masm.Asm) (name: string) (callbackPtr: n
     a.Ld(allocPtr, ctxMem ContextOffsets.AllocPtr)
     a.Mov(jsResult, Abi.ret ())
 
+let private hostBuiltinDelegateByName = System.Collections.Generic.Dictionary<string, Delegate>(System.StringComparer.Ordinal)
+
+let private tryRebindSnapshotManagedStub
+    (jit: JitCompiler)
+    (kind: Js.Runtime.ManagedBoundary.ManagedCallbackKind)
+    (name: string)
+    (arity: int)
+    (callbackPtr: nativeint)
+    : int64 option =
+    match Js.Runtime.BuiltinRegistry.tryGet name with
+    | Some b when b.IsManaged
+                  && b.ParamCount = arity
+                  && jit.ContainsExecAddress b.Address ->
+        let slotKey = "managed:" + name
+        match Js.Asm.Memory.ImportSlots.tryFind slotKey with
+        | Some _ ->
+            Js.Runtime.ManagedBoundary.registerManagedCallbackSurface name kind arity |> ignore
+            Js.Asm.Memory.ImportSlots.set slotKey (int64 callbackPtr)
+            Some b.Address
+        | None -> None
+    | _ -> None
+
 let private registerManagedCallbackBuiltin
     (kind: Js.Runtime.ManagedBoundary.ManagedCallbackKind)
     (jit: JitCompiler)
@@ -2400,20 +2426,23 @@ let private registerManagedCallbackBuiltin
     (arity: int)
     (callbackPtr: nativeint)
     : int64 =
-    Js.Runtime.ManagedBoundary.registerManagedCallbackSurface
-        name
-        kind
-        arity
-    |> ignore
-    let a = Masm.Asm()
-    a.Enter()
-    // Arguments are the caller-pushed slots (JitConvention.Frame internal convention).
-    for i in 0 .. arity - 1 do
-        a.Ld(Abi.arg i, inSlot i)
-    emitManagedCallbackCall a name callbackPtr
-    a.Leave()
-    a.Ret()
-    registerManagedStubCode jit name arity a
+    match tryRebindSnapshotManagedStub jit kind name arity callbackPtr with
+    | Some existingAddr -> existingAddr
+    | None ->
+        Js.Runtime.ManagedBoundary.registerManagedCallbackSurface
+            name
+            kind
+            arity
+        |> ignore
+        let a = Masm.Asm()
+        a.Enter()
+        // Arguments are the caller-pushed slots (JitConvention.Frame internal convention).
+        for i in 0 .. arity - 1 do
+            a.Ld(Abi.arg i, inSlot i)
+        emitManagedCallbackCall a name callbackPtr
+        a.Leave()
+        a.Ret()
+        registerManagedStubCode jit name arity a
 
 let private registerManagedPrimitiveBuiltin (jit: JitCompiler) (name: string) (arity: int) (callbackPtr: nativeint) : int64 =
     registerManagedCallbackBuiltin Js.Runtime.ManagedBoundary.PrimitiveCallback jit name arity callbackPtr
@@ -2464,39 +2493,42 @@ let mutable private hostBuiltinDelegates: Delegate list = []
 let private registerManagedHostBuiltinAddr
     (jit: JitCompiler) (name: string) (args: HostArg list) (result: HostResult) (callback: Delegate)
     : int64 =
-    hostBuiltinDelegates <- callback :: hostBuiltinDelegates
+    hostBuiltinDelegateByName.[name] <- callback
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(callback)
-    let a = Masm.Asm()
-    a.Enter()
-    args |> List.iteri (fun i kind ->
-        let dst = Abi.arg i
-        a.Ld(dst, inSlot i)
-        match kind with
-        | HostArg.Raw -> ()
-        | HostArg.Smi -> a.SarI(dst, 3)
-        | HostArg.Ref ->
-            // dst = (tag = 0 && offset <> 0) ? heapBase + offset : 0
-            let notRef = a.NewLabel()
-            let fin = a.NewLabel()
-            a.Branch(CTest(false, W64, dst, Imm 7L), notRef)
-            a.Mov32(dst, dst)
-            a.Branch(CZero dst, fin)
-            a.Ld(Reg.R11, ctxMem ContextOffsets.HeapBase)
-            a.AddR(dst, Reg.R11)
-            a.Jump(fin)
-            a.Bind notRef
-            a.Zero dst
-            a.Bind fin)
-    emitManagedCallbackCall a name callbackPtr
-    match result with
-    | HostResult.Smi ->
-        a.ShlI(jsResult, 3)
-        a.OrI(jsResult, 1L)
-    | HostResult.Unit -> a.MovI(jsResult, int64 Js.Value.Tagged.jsUndefined)
-    | HostResult.Raw -> ()
-    a.Leave()
-    a.Ret()
-    registerPrimitiveGeneratedBuiltin jit name args.Length a
+    match tryRebindSnapshotManagedStub jit Js.Runtime.ManagedBoundary.PrimitiveCallback name args.Length callbackPtr with
+    | Some existingAddr -> existingAddr
+    | None ->
+        let a = Masm.Asm()
+        a.Enter()
+        args |> List.iteri (fun i kind ->
+            let dst = Abi.arg i
+            a.Ld(dst, inSlot i)
+            match kind with
+            | HostArg.Raw -> ()
+            | HostArg.Smi -> a.SarI(dst, 3)
+            | HostArg.Ref ->
+                // dst = (tag = 0 && offset <> 0) ? heapBase + offset : 0
+                let notRef = a.NewLabel()
+                let fin = a.NewLabel()
+                a.Branch(CTest(false, W64, dst, Imm 7L), notRef)
+                a.Mov32(dst, dst)
+                a.Branch(CZero dst, fin)
+                a.Ld(Reg.R11, ctxMem ContextOffsets.HeapBase)
+                a.AddR(dst, Reg.R11)
+                a.Jump(fin)
+                a.Bind notRef
+                a.Zero dst
+                a.Bind fin)
+        emitManagedCallbackCall a name callbackPtr
+        match result with
+        | HostResult.Smi ->
+            a.ShlI(jsResult, 3)
+            a.OrI(jsResult, 1L)
+        | HostResult.Unit -> a.MovI(jsResult, int64 Js.Value.Tagged.jsUndefined)
+        | HostResult.Raw -> ()
+        a.Leave()
+        a.Ret()
+        registerPrimitiveGeneratedBuiltin jit name args.Length a
 
 let registerManagedHostBuiltin
     (jit: JitCompiler) (name: string) (args: HostArg list) (result: HostResult) (callback: Delegate)
@@ -3828,7 +3860,7 @@ let compileSource (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
 
 /// Compile source with builtin-call rewrite enabled ($name(...) -> EBuiltinCall("name", ...)).
 /// Intended for privileged runtime shims (e.g. DOM bridge adapters), not untrusted user code.
-let compileWithBuiltinAccess (forceBaseline: bool) (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+let compileWithBuiltinAccessNative (forceBaseline: bool) (jit: JitCompiler) (source: string) : nativeint =
     let prev = useBaselineJIT
     let directOptimizing = directOptimizingEntryEnabled ()
     let useBaselineBuiltinAccess = forceBaseline || baselineV4Enabled()
@@ -3842,7 +3874,7 @@ let compileWithBuiltinAccess (forceBaseline: bool) (jit: JitCompiler) (source: s
                 let compileShapes = createCompileShapeRegistry ()
                 let tIR = sw0.ElapsedMilliseconds
                 eprintfn "[compileWithBuiltinAccess] parse=%dms baselineV4=%dms" tParse (tIR - tParse)
-                compileBaselineAstOrHl true jit compileShapes false None ast
+                compileBaselineV4 jit compileShapes false None ast
             else
                 let compileShapes = createCompileShapeRegistry ()
                 let prog = compileAstToHl true directOptimizing compileShapes ast
@@ -3850,11 +3882,13 @@ let compileWithBuiltinAccess (forceBaseline: bool) (jit: JitCompiler) (source: s
                 eprintfn "[compileWithBuiltinAccess] parse=%dms IR=%dms" tParse (tIR - tParse)
                 let backend = Js.Asm.Backend.current ()
                 syncShapeTable compileShapes
-                let addr = compileProgramToMachineCode backend jit prog
-                Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
+                compileProgramToMachineCode backend jit prog
         compile ()
     finally
         useBaselineJIT <- prev
+
+let compileWithBuiltinAccess (forceBaseline: bool) (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
+    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(compileWithBuiltinAccessNative forceBaseline jit source)
 
 /// Compile a page script (no $builtin rewriting, safe for user code with $ variables).
 /// Page scripts should always start in baseline mode; optimizing compilation is reserved
@@ -3907,7 +3941,7 @@ let compilePageScriptNoGlobalConstFold (jit: JitCompiler) (source: string) : Com
 
 /// Shared protected current-stack entry for classic scripts and module graphs.
 /// A module resolver runs before the independently owned execution deadline.
-let private registerCurrentStackScriptEntry
+let private registerCurrentStackScriptEntryCore
     (jit: JitCompiler)
     (builtinName: string)
     (beginName: string)
@@ -3916,6 +3950,7 @@ let private registerCurrentStackScriptEntry
     (resolveCallback: DomUnaryDelegate option)
     (compileCallback: DomUnaryDelegate)
     (checkpoint: bool)
+    (skipOnZero: bool)
     (beginExecution: unit -> int64)
     (endExecution: int64 -> unit)
     : unit =
@@ -4064,15 +4099,20 @@ let private registerCurrentStackScriptEntry
         restoreHandlerAndMarkers ()
         a.Jump(exitLbl)
 
-        // Compilation failed: call the factory (fn_apply(factory, undefined, undefined)).
+        // Compilation failed (or no-op when skipOnZero): either return undefined or call factory.
         a.Bind failed
-        a.Ld(Reg.R1, rootValue)
-        a.MovI(Reg.R2, undefinedBits)
-        a.CallJit(fnApplyAddr, [ Reg.R1; Reg.R2; Reg.R2 ])
-        a.St(exn, jsResult)
-        a.MovI(jsResult, undefinedBits)
-        restoreHandlerAndMarkers ()
-        a.Jump(failureCheckpoint)
+        if skipOnZero then
+            a.MovI(jsResult, undefinedBits)
+            restoreHandlerAndMarkers ()
+            a.Jump(exitLbl)
+        else
+            a.Ld(Reg.R1, rootValue)
+            a.MovI(Reg.R2, undefinedBits)
+            a.CallJit(fnApplyAddr, [ Reg.R1; Reg.R2; Reg.R2 ])
+            a.St(exn, jsResult)
+            a.MovI(jsResult, undefinedBits)
+            restoreHandlerAndMarkers ()
+            a.Jump(failureCheckpoint)
 
         // A throw abandons frames below this record; restore the published
         // root chain and handler from the record, not from abandoned frames.
@@ -4139,6 +4179,31 @@ let private registerCurrentStackScriptEntry
         a.Ret()
         let addr, _ = writeAsm jit a
         Js.Runtime.BuiltinRegistry.registerByAddress builtinName addr 2
+
+let private registerCurrentStackScriptEntry
+    jit builtinName beginName endName compileName resolveCallback compileCallback checkpoint beginExecution endExecution =
+    registerCurrentStackScriptEntryCore jit builtinName beginName endName compileName resolveCallback compileCallback checkpoint false beginExecution endExecution
+
+/// Install a same-stack lazy feature installer taking a Smi feature id (arg 0) and unused fallback (arg 1).
+/// `compileFeature` returns 0n when already installed (returns undefined without executing) or a compiled native entry.
+let registerSameStackFeatureInstaller
+    (jit: JitCompiler)
+    (builtinName: string)
+    (compileFeature: int -> nativeint)
+    : unit =
+    let compileCallback = DomUnaryDelegate(fun featureSmi ->
+        try
+            let id = int featureSmi
+            let heap = Js.Runtime.Heap.get()
+            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
+            try int64 (compileFeature id)
+            finally writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr())
+        with ex ->
+            eprintfn "[lazy-feature] compilation failed: %s" ex.Message
+            0L)
+    registerCurrentStackScriptEntryCore jit builtinName
+        (builtinName + "_begin") (builtinName + "_end") (builtinName + "_compile")
+        None compileCallback false true (fun () -> 0L) (fun _ -> ())
 
 /// Install the browser's consuming UTF-8 source-chain provider.
 let registerClassicScriptSourceProvider
@@ -6323,6 +6388,7 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
 let mutable private microtaskCallerDelegate: CompiledFuncWithHeap option = None
 let mutable private nativeMicrotaskCheckpointDelegate: CompiledFuncWithHeap option = None
 let mutable private nativeMicrotaskCheckpointBuiltinAddr: int64 option = None
+let mutable private eventLoopJit: JitCompiler option = None
 
 /// Drain the native microtask queue (at most 10000 callbacks) through fn_apply.
 /// Uses R3 (callback) and R15 (args array) as preserved working registers (the
@@ -6425,46 +6491,60 @@ let private emitNativeMicrotaskCheckpointBody
     if returnUndefined then a.MovI(jsResult, undefinedBits)
     else a.Ld(jsResult, counter)
 
-let private compileNativeMicrotaskCheckpoint (jit: JitCompiler) : unit =
-    if nativeMicrotaskCheckpointDelegate.IsNone || nativeMicrotaskCheckpointBuiltinAddr.IsNone then
-        // Managed entry (a native function: the context record in Abi.arg 0 holds the
-        // allocation pointer at +0 and the heap base at +48). Saves the registers the
-        // managed caller expects preserved; the counter sits below the save area.
-        let a = Masm.Asm()
-        let saved = JitConvention.managedPreserved
-        let counterDisp = JitConvention.Frame.firstSpillSlot ()
-        let frameBytes = Abi.roundStack (-counterDisp)
-        a.Enter()
-        a.Push saved
-        a.AdjustSp(-(frameBytes - Abi.pushSize saved.Length))
-        let ctxArg = JitConvention.entryContext ()
-        a.Ld(heapBase, Mem.at ctxArg 48)
-        a.Ld(allocPtr, Mem.at ctxArg 0)
-        emitNativeMicrotaskCheckpointBody a (fpMem counterDisp) frameBytes false
-        a.Mov(Abi.ret (), jsResult)
-        for b in JitConvention.Frame.restoreManagedPreservedFromBytes Reg.FP do a.Emit b
-        a.Leave()
-        a.Ret()
-        let managedAddr, managedCode = writeAsm jit a
-        nativeMicrotaskCheckpointDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint managedAddr))
-        printfn "  compiled native_microtask_checkpoint_managed (%d bytes) @ 0x%X" managedCode.Length managedAddr
+let private ensureNativeMicrotaskCheckpointManaged () : CompiledFuncWithHeap option =
+    match nativeMicrotaskCheckpointDelegate with
+    | Some d -> Some d
+    | None ->
+        match eventLoopJit with
+        | None -> None
+        | Some jit ->
+            // Managed entry (a native function: the context record in Abi.arg 0 holds the
+            // allocation pointer at +0 and the heap base at +48). Saves the registers the
+            // managed caller expects preserved; the counter sits below the save area.
+            let a = Masm.Asm()
+            let saved = JitConvention.managedPreserved
+            let counterDisp = JitConvention.Frame.firstSpillSlot ()
+            let frameBytes = Abi.roundStack (-counterDisp)
+            a.Enter()
+            a.Push saved
+            a.AdjustSp(-(frameBytes - Abi.pushSize saved.Length))
+            let ctxArg = JitConvention.entryContext ()
+            a.Ld(heapBase, Mem.at ctxArg 48)
+            a.Ld(allocPtr, Mem.at ctxArg 0)
+            emitNativeMicrotaskCheckpointBody a (fpMem counterDisp) frameBytes false
+            a.Mov(Abi.ret (), jsResult)
+            for b in JitConvention.Frame.restoreManagedPreservedFromBytes Reg.FP do a.Emit b
+            a.Leave()
+            a.Ret()
+            let managedAddr, managedCode = writeAsm jit a
+            let del = Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint managedAddr)
+            nativeMicrotaskCheckpointDelegate <- Some del
+            printfn "  compiled native_microtask_checkpoint_managed (%d bytes) @ 0x%X" managedCode.Length managedAddr
+            Some del
 
-        // JIT builtin entry: R3 at [FP-8], R15 at [FP-16], counter at [FP-24].
-        let b = Masm.Asm()
-        let builtinFrame = 32
-        b.Enter()
-        b.AdjustSp(-builtinFrame)
-        b.St(fpMem -8, Reg.R3)
-        b.St(fpMem -16, Reg.R15)
-        emitNativeMicrotaskCheckpointBody b (fpMem -24) builtinFrame false
-        b.Ld(Reg.R15, fpMem -16)
-        b.Ld(Reg.R3, fpMem -8)
-        b.Leave()
-        b.Ret()
-        let builtinAddr, builtinCode = writeAsm jit b
-        nativeMicrotaskCheckpointBuiltinAddr <- Some builtinAddr
-        Js.Runtime.BuiltinRegistry.registerByAddress "microtask_checkpoint" builtinAddr 0
-        printfn "  compiled microtask_checkpoint (%d bytes) @ 0x%X" builtinCode.Length builtinAddr
+let private compileNativeMicrotaskCheckpoint (jit: JitCompiler) : unit =
+    eventLoopJit <- Some jit
+    if nativeMicrotaskCheckpointBuiltinAddr.IsNone then
+        match Js.Runtime.BuiltinRegistry.tryGet "microtask_checkpoint" with
+        | Some b when jit.ContainsExecAddress b.Address ->
+            nativeMicrotaskCheckpointBuiltinAddr <- Some b.Address
+        | _ ->
+            // JIT builtin entry: R3 at [FP-8], R15 at [FP-16], counter at [FP-24].
+            let b = Masm.Asm()
+            let builtinFrame = 32
+            b.Enter()
+            b.AdjustSp(-builtinFrame)
+            b.St(fpMem -8, Reg.R3)
+            b.St(fpMem -16, Reg.R15)
+            emitNativeMicrotaskCheckpointBody b (fpMem -24) builtinFrame false
+            b.Ld(Reg.R15, fpMem -16)
+            b.Ld(Reg.R3, fpMem -8)
+            b.Leave()
+            b.Ret()
+            let builtinAddr, builtinCode = writeAsm jit b
+            nativeMicrotaskCheckpointBuiltinAddr <- Some builtinAddr
+            Js.Runtime.BuiltinRegistry.registerByAddress "microtask_checkpoint" builtinAddr 0
+            printfn "  compiled microtask_checkpoint (%d bytes) @ 0x%X" builtinCode.Length builtinAddr
 
 let initEventLoopBoundary (jit: JitCompiler) : unit =
     compileNativeMicrotaskCheckpoint jit
@@ -6473,6 +6553,7 @@ let resetProcessLocalRuntimeAdaptersForTesting () =
     microtaskCallerDelegate <- None
     nativeMicrotaskCheckpointDelegate <- None
     nativeMicrotaskCheckpointBuiltinAddr <- None
+    eventLoopJit <- None
     boundCallInvokerCode <- None
     boundCallInvokerFuncIdxSmi <- None
 
@@ -7344,9 +7425,11 @@ let private drainMicrotasksBounded (maxIterations: int) : int =
     if maxIterations <= 0 then 0
     else
         let iterations =
-            match nativeMicrotaskCheckpointDelegate with
-            | Some caller -> int (caller.Invoke(contextPtr))
-            | None -> 0
+            if readCtx(int ContextOffsets.MicrotaskQueueHead) = 0n then 0
+            else
+                match ensureNativeMicrotaskCheckpointManaged () with
+                | Some caller -> int (caller.Invoke(contextPtr))
+                | None -> 0
         let iterations = min maxIterations iterations
         if iterations >= maxIterations && readCtx(int ContextOffsets.MicrotaskQueueHead) <> 0n then
             eprintfn "[microtask] hit iteration cap=%d remainingHead=0x%X" maxIterations (int64 (readCtx(int ContextOffsets.MicrotaskQueueHead)))
