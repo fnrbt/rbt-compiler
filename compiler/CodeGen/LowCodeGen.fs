@@ -423,6 +423,7 @@ type AllocCtx = {
     NonReferenceWords: System.Collections.Generic.Dictionary<VReg, SmiBounds voption>
     KnownAllocPtrs: System.Collections.Generic.HashSet<VReg>
     KnownFreshHeapRefs: System.Collections.Generic.HashSet<VReg>
+    KnownYoungHeapRefs: System.Collections.Generic.HashSet<VReg>
     GcHomes: System.Collections.Generic.Dictionary<VReg, int>
     ReleaseProtected: System.Collections.Generic.HashSet<VReg>
     LabelLiveIns: Map<string, LiveRegSet>
@@ -567,6 +568,7 @@ let private releaseVReg (ctx: AllocCtx) (vr: VReg) =
                 ctx.VRegLoc.Remove vr |> ignore
                 ctx.KnownAllocPtrs.Remove vr |> ignore
                 ctx.KnownFreshHeapRefs.Remove vr |> ignore
+                ctx.KnownYoungHeapRefs.Remove vr |> ignore
                 let isRoot = isRootReg vr
                 if not (releaseLocBinding ctx loc) then
                     match loc with
@@ -2378,6 +2380,8 @@ let private tryCoalesceCopy (ctx: AllocCtx) (dst: VReg) (src: VReg) : bool =
             else ctx.KnownAllocPtrs.Remove dst |> ignore
             if ctx.KnownFreshHeapRefs.Contains src then ctx.KnownFreshHeapRefs.Add dst |> ignore
             else ctx.KnownFreshHeapRefs.Remove dst |> ignore
+            if ctx.KnownYoungHeapRefs.Contains src then ctx.KnownYoungHeapRefs.Add dst |> ignore
+            else ctx.KnownYoungHeapRefs.Remove dst |> ignore
             true
         | false, _ -> false
     elif bindCount dst <> 1 || bindCount src > 1 then
@@ -2402,6 +2406,8 @@ let private tryCoalesceCopy (ctx: AllocCtx) (dst: VReg) (src: VReg) : bool =
             else ctx.KnownAllocPtrs.Remove dst |> ignore
             if ctx.KnownFreshHeapRefs.Contains src then ctx.KnownFreshHeapRefs.Add dst |> ignore
             else ctx.KnownFreshHeapRefs.Remove dst |> ignore
+            if ctx.KnownYoungHeapRefs.Contains src then ctx.KnownYoungHeapRefs.Add dst |> ignore
+            else ctx.KnownYoungHeapRefs.Remove dst |> ignore
             CodegenThread.DiagCopyCoalesced <- CodegenThread.DiagCopyCoalesced + 1
             true
         | false, _ ->
@@ -2422,6 +2428,11 @@ let private atomIsKnownFreshHeapRef (ctx: AllocCtx) (atom: Atom) =
     | Vreg vr -> ctx.KnownFreshHeapRefs.Contains vr
     | Lit _ -> false
 
+let private atomIsKnownYoungHeapRef (ctx: AllocCtx) (atom: Atom) =
+    match atom with
+    | Vreg vr -> ctx.KnownYoungHeapRefs.Contains vr
+    | Lit _ -> false
+
 let private setKnownAllocPtr (ctx: AllocCtx) (vr: VReg) (isKnown: bool) =
     if isKnown then ctx.KnownAllocPtrs.Add vr |> ignore
     else ctx.KnownAllocPtrs.Remove vr |> ignore
@@ -2429,6 +2440,13 @@ let private setKnownAllocPtr (ctx: AllocCtx) (vr: VReg) (isKnown: bool) =
 let private setKnownFreshHeapRef (ctx: AllocCtx) (vr: VReg) (isKnown: bool) =
     if isKnown then ctx.KnownFreshHeapRefs.Add vr |> ignore
     else ctx.KnownFreshHeapRefs.Remove vr |> ignore
+
+let private setKnownYoungHeapRef (ctx: AllocCtx) (vr: VReg) (isKnown: bool) =
+    if isKnown then ctx.KnownYoungHeapRefs.Add vr |> ignore
+    else ctx.KnownYoungHeapRefs.Remove vr |> ignore
+
+let private clearKnownYoungHeapRefs (ctx: AllocCtx) =
+    ctx.KnownYoungHeapRefs.Clear()
 
 let private trySmiLit32 (atom: Atom) : int32 option =
     match atom with
@@ -2545,11 +2563,13 @@ let private setKnownFactsFromAtom (ctx: AllocCtx) (dst: VReg) (atom: Atom) =
     if dst.Kind = ValueKind.Value then recordSmi ctx dst (smiBounds ctx atom)
     setKnownAllocPtr ctx dst (atomIsKnownAllocPtr ctx atom)
     setKnownFreshHeapRef ctx dst (atomIsKnownFreshHeapRef ctx atom)
+    setKnownYoungHeapRef ctx dst (atomIsKnownYoungHeapRef ctx atom)
 
 let private setKnownFactsFromPrim (ctx: AllocCtx) (dst: VReg) (primop: Primop) (args: Atom list) =
     if dst.Kind = ValueKind.Value then recordSmi ctx dst (resultBounds ctx.NonReferenceWords primop args)
     setKnownAllocPtr ctx dst false
     setKnownFreshHeapRef ctx dst false
+    setKnownYoungHeapRef ctx dst false
     match LowIR.primopBuiltinName primop, args with
     | Some "heap_ref_from_abs_ptr", [ptr] when atomIsKnownAllocPtr ctx ptr ->
         setKnownFreshHeapRef ctx dst true
@@ -5031,6 +5051,16 @@ let private lowBuiltinEmitsCallSafepoint (builtins: BuiltinRegistry) name args =
         | None when lowBuiltinIsInlineOnlyCodegen name args -> false
         | None -> registeredBuiltinMaySafepoint builtins name
 
+let private isNonGcPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (bound: VReg) (primop: Primop) (args: Atom list) : bool =
+    match primop with
+    | LowOp _ -> true
+    | LowIntrinsic intr -> isPureCoalesceIntrinsic intr
+    | LowJsOp (JsAdd | JsSub | JsMul) -> (registerBounds ctx.NonReferenceWords bound).IsSome
+    | LowJsOp _ -> false
+    | LowBuiltin ("AllocPtr" | "AllocBytes" | "__rbt_preempt_poll") -> false
+    | LowBuiltin name when isHeapRecordConstructorName name -> false
+    | LowBuiltin name -> not (lowBuiltinEmitsCallSafepoint builtins name args)
+
 let private computeCallSafepointRootsWithLabelLiveIns (builtins: BuiltinRegistry) (labelLiveness: LabelLiveness) (freeOf: Expr -> LiveRegSet) (expr: Expr) : SafepointRootTable =
     computeSafepointRoots
         (fun node bodyFree ->
@@ -5775,6 +5805,7 @@ let private storeBarrierAfter (ctx: AllocCtx) (width: Width) (ptr: Atom) (value:
             || (match value with Lit _ -> true | _ -> false)
             || (match ptr with Lit _ -> true | _ -> false)
             || atomIsKnownAllocPtr ctx ptr
+            || atomIsKnownYoungHeapRef ctx ptr
             // Only the low word is proven. A wide write can cover a second traced
             // slot, regardless of the tag in its low word.
             || (width = W32 && (match value with Vreg v -> ctx.NonReferenceWords.ContainsKey v | _ -> false))
@@ -9047,6 +9078,7 @@ let private (|FusedMemory|_|) (ctx: AllocCtx) expr =
 
 /// Process linear LowIR nodes in a tight loop, returning the first non-linear node.
 let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<S>) (startExpr: Expr) : LinearTerminal =
+    clearKnownYoungHeapRefs ctx
     let mutable current = startExpr
     let mutable running = true
     let mutable terminal = None
@@ -9084,11 +9116,13 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             | None ->
                 let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
+                if not (isNonGcPrimop ctx builtins vr primop args) then clearKnownYoungHeapRefs ctx
                 if forward then bindForwardedRax ctx vr else acc.Add(storeTo ctx loc)
             advance body args
         | LetLoad(vr, width, ptr, body) ->
             let forward = canForwardRaxResult ctx vr body
             let loc = if forward then InReg Reg.R0 else allocate ctx vr
+            setKnownYoungHeapRef ctx vr false
             // Only 32-bit loads can yield compressed heap refs; W8/W16 results
             // (chars, flag bytes) are raw ints and must never be root-marked —
             // a char code ≡ 0 mod 8 aliases a young-space offset and the GC
@@ -9104,6 +9138,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
         | LetPtrAdd(vr, ptr, offset, body) ->
             let forward = canForwardRaxResult ctx vr body
             let loc = if forward then InReg Reg.R0 else allocate ctx vr
+            setKnownYoungHeapRef ctx vr false
             acc.Add(loadAtomTo ctx ptr Reg.R0)
             match offset with
             | Lit off when tryImm32 off |> Option.isSome ->
@@ -9120,10 +9155,12 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
         // Literal zero denotes the heap base. Its tag check always succeeds.
         | LetHeapLoad(vr, W64, Lit 0L, offset, body) ->
             let loc = allocate ctx vr
+            setKnownYoungHeapRef ctx vr false
             acc.Add(seqList [ Instr(Mc.ld64 Reg.R0 heapBaseReg (int offset)); storeTo ctx loc ])
             advance body []
         | LetHeapLoad(vr, width, ptr, offset, body) ->
             let loc = allocate ctx vr
+            setKnownYoungHeapRef ctx vr false
             // W32 heap-field loads may be compressed refs; W8/W16 never are.
             // Guard invalid heap pointers to avoid hard crashes from unresolved boxed vars.
             if isBoxValueAccess width offset then
@@ -9151,6 +9188,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             failwithf "compileLinear emitPureStep unexpected node: %A" other
     let emitCoalescedGroup (group: CoalescedAllocGroup) =
         let callerSaved = callerSavedRegsForAllocation ctx group.HeadBound group.HeadElems group.HeadBody
+        clearKnownYoungHeapRefs ctx
         acc.Add(structuredGcCheckForAllocation ctx callerSaved group.TotalBytes)
         let mutable allocIndex = 0
         for step in group.Steps do
@@ -9163,6 +9201,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 acc.Add(finishInlineHeapAllocCode ctx loc allocationBytes (allocIndex = group.AllocCount))
                 setKnownAllocPtr ctx vr false
                 setKnownFreshHeapRef ctx vr true
+                setKnownYoungHeapRef ctx vr true
                 releaseDeadAtomUses ctx body elems
             | CoalescedHeapRecord(vr, record, elems, allocationBytes, body) ->
                 allocIndex <- allocIndex + 1
@@ -9172,6 +9211,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 acc.Add(finishInlineHeapAllocCode ctx loc allocationBytes (allocIndex = group.AllocCount))
                 setKnownAllocPtr ctx vr false
                 setKnownFreshHeapRef ctx vr true
+                setKnownYoungHeapRef ctx vr true
                 releaseDeadAtomUses ctx body elems
             | CoalescedPureStep(stepExpr, _, _, _) ->
                 emitPureStep stepExpr
@@ -9216,6 +9256,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 setKnownFactsFromPrim ctx vr primop args
                 let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
+                if not (isNonGcPrimop ctx builtins vr primop args) then clearKnownYoungHeapRefs ctx
                 acc.Add(storeTo ctx loc)
                 advance body args
         | LetPrim(vr, primop, args, CaseRawBool(Vreg condVr, thn, els))
@@ -9236,11 +9277,13 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 setKnownFactsFromPrim ctx vr primop args
                 let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
+                if not (isNonGcPrimop ctx builtins vr primop args) then clearKnownYoungHeapRefs ctx
                 acc.Add(storeTo ctx loc)
                 advance body args
         | LetPrim(vr, primop, args, body) when canSkipDeadPrimResultStore ctx vr primop body ->
             let callerSaved = callerSavedRegsForBody ctx body
             acc.Add(withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopEffectOnlyWithCallerSaved ctx builtins (Some callerSaved) primop args))
+            if not (isNonGcPrimop ctx builtins vr primop args) then clearKnownYoungHeapRefs ctx
             advance body args
         | LetPrim _ ->
             emitPureStep current
@@ -9313,6 +9356,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             acc.Add(storeBarrierAfter ctx width ptr value)
             advance body [ptr; value]
         | LetAllocPtr(vr, body) ->
+            clearKnownYoungHeapRefs ctx
             setKnownAllocPtr ctx vr true
             setKnownFreshHeapRef ctx vr false
             // GC pre-check: if R12 >= AllocEnd, collect before allocating
@@ -9391,9 +9435,11 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 | Some group -> emitCoalescedGroup group
                 | None -> failwith "unreachable small-array group"
             else
+                clearKnownYoungHeapRefs ctx
                 let loc = allocate ctx vr
                 setKnownAllocPtr ctx vr false
                 setKnownFreshHeapRef ctx vr true
+                setKnownYoungHeapRef ctx vr false
                 let elementBase =
                     if elems.Length >= smallArrayLengthSentinel then
                         int Js.QuoteLang.TypedPtr.Offsets.LargeArrayData
@@ -9442,7 +9488,9 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             callRootFrame |> Option.iter (fun map ->
                 acc.Add(popGcBitmapRootFrame map)
                 acc.Add(reloadRootHomes map))
-            if maySafepoint then acc.Add((Context.reloadAllocPtr ()))
+            if maySafepoint then
+                clearKnownYoungHeapRefs ctx
+                acc.Add((Context.reloadAllocPtr ()))
             acc.Add(storeTo ctx (callResultHome ctx vr body args))
             current <- body
         | CallIndirect(vr, addr, args, body) ->
@@ -9541,10 +9589,12 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 acc.Add(popGcBitmapRootFrame map)
                 acc.Add(reloadRootHomes map))
             acc.Add((Context.reloadAllocPtr ()))
+            clearKnownYoungHeapRefs ctx
             acc.Add(storeTo ctx (callResultHome ctx vr body (addr :: args)))
             current <- body
         | CallDirect(vr, addr, args, body) ->
             emitNativeCall ctx vr addr args body acc.Add
+            clearKnownYoungHeapRefs ctx
             acc.Add(storeTo ctx (callResultHome ctx vr body args))
             current <- body
         | JsCall(vr, funcName, thisArg, args, body) ->
@@ -9581,6 +9631,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 acc.Add(popGcBitmapRootFrame map)
                 acc.Add(reloadRootHomes map))
             acc.Add((Context.reloadAllocPtr ()))
+            if directCallMaySafepoint ctx funcName then clearKnownYoungHeapRefs ctx
             acc.Add(storeTo ctx (callResultHome ctx vr body (thisArg :: args)))
             current <- body
         | JsCallIndirect(vr, addr, thisArg, args, body) ->
@@ -9681,6 +9732,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 acc.Add(popGcBitmapRootFrame map)
                 acc.Add(reloadRootHomes map))
             acc.Add((Context.reloadAllocPtr ()))
+            clearKnownYoungHeapRefs ctx
             acc.Add(storeTo ctx (callResultHome ctx vr body (addr :: thisArg :: args)))
             current <- body
         | PopCatch(body) ->
@@ -10939,6 +10991,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         NonReferenceWords = nonRefs
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
+        KnownYoungHeapRefs = System.Collections.Generic.HashSet()
         GcHomes = System.Collections.Generic.Dictionary()
         ReleaseProtected = System.Collections.Generic.HashSet()
         LabelLiveIns = labelLiveIns.LiveIns
@@ -11256,6 +11309,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 NonReferenceWords = nonRefs
                 KnownAllocPtrs = System.Collections.Generic.HashSet()
                 KnownFreshHeapRefs = System.Collections.Generic.HashSet()
+                KnownYoungHeapRefs = System.Collections.Generic.HashSet()
                 GcHomes = System.Collections.Generic.Dictionary()
                 ReleaseProtected = System.Collections.Generic.HashSet()
                 LabelLiveIns = labelLiveIns.LiveIns
@@ -11354,6 +11408,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         NonReferenceWords = nonRefs
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
+        KnownYoungHeapRefs = System.Collections.Generic.HashSet()
         GcHomes = System.Collections.Generic.Dictionary()
         ReleaseProtected = System.Collections.Generic.HashSet()
         LabelLiveIns = mainLabelLiveIns2.LiveIns
@@ -12173,6 +12228,7 @@ let private jitThrowPair (cfg: JitCfg) block yes no =
 /// JIT compile linear prefix — mirrors compileLinear but emits directly to JitCfg.
 /// Returns (continuationBlock, terminal).
 let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg) (startBlock: int) (startExpr: Expr) : int * LinearTerminal =
+    clearKnownYoungHeapRefs ctx
     let mutable block = startBlock
     let mutable current = startExpr
     let mutable running = true
@@ -12217,11 +12273,13 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             | ValueNone ->
                 let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
+                if not (isNonGcPrimop ctx builtins vr primop args) then clearKnownYoungHeapRefs ctx
                 if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
             advance body args
         | LetLoad(vr, width, ptr, body) ->
             let forward = canForwardRaxResult ctx vr body
             let loc = if forward then InReg Reg.R0 else allocate ctx vr
+            setKnownYoungHeapRef ctx vr false
             // Only 32-bit loads can yield compressed heap refs; W8/W16 results
             // (chars, flag bytes) are raw ints and must never be root-marked —
             // a char code ≡ 0 mod 8 aliases a young-space offset and the GC
@@ -12235,6 +12293,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
         | LetPtrAdd(vr, ptr, offset, body) ->
             let forward = canForwardRaxResult ctx vr body
             let loc = if forward then InReg Reg.R0 else allocate ctx vr
+            setKnownYoungHeapRef ctx vr false
             let bas = jitOperand ctx cfg block ptr Reg.R0
             let mem =
                 match offset with
@@ -12248,12 +12307,14 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
         | LetHeapLoad(vr, W64, Lit 0L, offset, body) ->
             CodegenThread.DiagLetHeapLoad <- CodegenThread.DiagLetHeapLoad + 1
             let loc = allocate ctx vr
+            setKnownYoungHeapRef ctx vr false
             jitEmit cfg block (CRaw (Mc.ld64 Reg.R0 heapBaseReg (int offset)))
             jitStoreResult cfg block loc
             advance body []
         | LetHeapLoad(vr, width, ptr, offset, body) ->
             CodegenThread.DiagLetHeapLoad <- CodegenThread.DiagLetHeapLoad + 1
             let loc = allocate ctx vr
+            setKnownYoungHeapRef ctx vr false
             // W32 heap-field loads may be compressed refs; W8/W16 never are.
             jitLoadAtomTo ctx cfg block ptr Reg.R0
             if isBoxValueAccess width offset then
@@ -12283,6 +12344,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             failwithf "jitCompileLinear emitPureStep unexpected node: %A" other
     let emitCoalescedGroup (group: CoalescedAllocGroup) =
         let callerSaved = callerSavedRegsForAllocation ctx group.HeadBound group.HeadElems group.HeadBody
+        clearKnownYoungHeapRefs ctx
         block <- jitGcCheckForAllocation ctx cfg block callerSaved group.TotalBytes
         let mutable allocIndex = 0
         for step in group.Steps do
@@ -12295,6 +12357,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitFlattenS cfg block (finishInlineHeapAllocCode ctx loc allocationBytes (allocIndex = group.AllocCount))
                 setKnownAllocPtr ctx vr false
                 setKnownFreshHeapRef ctx vr true
+                setKnownYoungHeapRef ctx vr true
                 releaseDeadAtomUses ctx body elems
             | CoalescedHeapRecord(vr, record, elems, allocationBytes, body) ->
                 allocIndex <- allocIndex + 1
@@ -12304,6 +12367,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitFlattenS cfg block (finishInlineHeapAllocCode ctx loc allocationBytes (allocIndex = group.AllocCount))
                 setKnownAllocPtr ctx vr false
                 setKnownFreshHeapRef ctx vr true
+                setKnownYoungHeapRef ctx vr true
                 releaseDeadAtomUses ctx body elems
             | CoalescedPureStep(stepExpr, _, _, _) ->
                 emitPureStep stepExpr
@@ -12370,6 +12434,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 setKnownFactsFromPrim ctx vr primop args
                 let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
+                if not (isNonGcPrimop ctx builtins vr primop args) then clearKnownYoungHeapRefs ctx
                 jitStoreResult cfg block loc
                 advance body args
         | LetPrim(vr, primop, args, CaseRawBool(Vreg condVr, thn, els))
@@ -12390,11 +12455,13 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 setKnownFactsFromPrim ctx vr primop args
                 let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
+                if not (isNonGcPrimop ctx builtins vr primop args) then clearKnownYoungHeapRefs ctx
                 jitStoreResult cfg block loc
                 advance body args
         | LetPrim(vr, primop, args, body) when canSkipDeadPrimResultStore ctx vr primop body ->
             let callerSaved = callerSavedRegsForBody ctx body
             block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopEffectOnlyWithCallerSaved ctx builtins (Some callerSaved) primop args))
+            if not (isNonGcPrimop ctx builtins vr primop args) then clearKnownYoungHeapRefs ctx
             advance body args
         | LetPrim(v1, LowOp(IShl W64), [src; Lit 32L], LetPrim(v2, LowOp(IShr W64), [Vreg v1'; Lit 32L], body))
             when v1 = v1'
@@ -12473,6 +12540,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             advance body [ptr; value]
         | LetAllocPtr(vr, body) ->
             CodegenThread.DiagLetAllocPtr <- CodegenThread.DiagLetAllocPtr + 1
+            clearKnownYoungHeapRefs ctx
             setKnownAllocPtr ctx vr true
             setKnownFreshHeapRef ctx vr false
             // GC pre-check — direct block emission
@@ -12540,9 +12608,11 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 | Some group -> emitCoalescedGroup group
                 | None -> failwith "unreachable small-array group"
             else
+                clearKnownYoungHeapRefs ctx
                 let loc = allocate ctx vr
                 setKnownAllocPtr ctx vr false
                 setKnownFreshHeapRef ctx vr true
+                setKnownYoungHeapRef ctx vr false
                 let elementBase =
                     if elems.Length >= smallArrayLengthSentinel then
                         int Js.QuoteLang.TypedPtr.Offsets.LargeArrayData
@@ -12596,7 +12666,9 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             callRootFrame |> Option.iter (fun map ->
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
                 block <- jitFlattenS cfg block (reloadRootHomes map))
-            if maySafepoint then block <- jitFlattenS cfg block ((Context.reloadAllocPtr ()))
+            if maySafepoint then
+                clearKnownYoungHeapRefs ctx
+                block <- jitFlattenS cfg block ((Context.reloadAllocPtr ()))
             jitStoreResult cfg block (callResultHome ctx vr body args)
             current <- body
         | CallIndirect(vr, addr, args, body) ->
@@ -12623,10 +12695,12 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
                 block <- jitFlattenS cfg block (reloadRootHomes map))
             block <- jitFlattenS cfg block ((Context.reloadAllocPtr ()))
+            clearKnownYoungHeapRefs ctx
             jitStoreResult cfg block (callResultHome ctx vr body (addr :: args))
             current <- body
         | CallDirect(vr, addr, args, body) ->
             emitNativeCall ctx vr addr args body (fun s -> block <- jitFlattenS cfg block s)
+            clearKnownYoungHeapRefs ctx
             jitStoreResult cfg block (callResultHome ctx vr body args)
             current <- body
         | JsCall(vr, funcName, thisArg, args, body) ->
@@ -12661,6 +12735,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
                 block <- jitFlattenS cfg block (reloadRootHomes map))
             block <- jitFlattenS cfg block ((Context.reloadAllocPtr ()))
+            if directCallMaySafepoint ctx funcName then clearKnownYoungHeapRefs ctx
             jitStoreResult cfg block (callResultHome ctx vr body (thisArg :: args))
             current <- body
         | JsCallIndirect(vr, addr, thisArg, args, body) ->
@@ -12691,6 +12766,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
                 block <- jitFlattenS cfg block (reloadRootHomes map))
             block <- jitFlattenS cfg block ((Context.reloadAllocPtr ()))
+            clearKnownYoungHeapRefs ctx
             jitStoreResult cfg block (callResultHome ctx vr body (addr :: thisArg :: args))
             current <- body
         | PopCatch(body) ->
@@ -13292,6 +13368,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             NonReferenceWords = nonRefs
             KnownAllocPtrs = System.Collections.Generic.HashSet()
             KnownFreshHeapRefs = System.Collections.Generic.HashSet()
+            KnownYoungHeapRefs = System.Collections.Generic.HashSet()
             GcHomes = System.Collections.Generic.Dictionary()
             ReleaseProtected = System.Collections.Generic.HashSet()
             LabelLiveIns = labelLiveIns.LiveIns
@@ -13496,6 +13573,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         NonReferenceWords = nonRefs
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
+        KnownYoungHeapRefs = System.Collections.Generic.HashSet()
         GcHomes = System.Collections.Generic.Dictionary()
         ReleaseProtected = System.Collections.Generic.HashSet()
         LabelLiveIns = mainLabelLiveIns.LiveIns

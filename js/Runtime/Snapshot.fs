@@ -14,7 +14,7 @@
 /// File layout (single binary file, little-endian):
 ///
 ///   magic         : 8 bytes  = "BLV4SNAP"
-///   version       : u32      = 14
+///   version       : u32      = 17
 ///   created_unix  : i64      = unix epoch seconds (for staleness checks)
 ///   source_hash   : 32 bytes = SHA-256 over the MVIDs of the assemblies in the
 ///                              application directory and the heap geometry; if the loader
@@ -86,7 +86,7 @@ open System.Text
 let private MAGIC = "BLV4SNAP"
 
 [<Literal>]
-let private VERSION = 16u
+let private VERSION = 17u
 
 /// Start-up phase marks: the host sets it to time snapshot loading (no-op by default).
 let mutable phaseProbe: string -> unit = ignore
@@ -942,12 +942,17 @@ let private writeNameSymbolsSnapshot (w: BinaryWriter) (image: Js.Runtime.NameSy
     writeByteArray w image.TableBytes
     writeByteArray w image.MapBytes
 
-let private writeRuntimeImage (w: BinaryWriter) (image: Js.Runtime.RuntimeImageData.Image) =
+let private writeRuntimeImage (w: BinaryWriter) (fs: FileStream) (image: Js.Runtime.RuntimeImageData.Image) =
     eprintfn "[snap-size]   image: heap=%.1fMB permanent=%.1fMB shape=%.1fMB ctx=%dKB nameTbl=%dKB nameMap=%dKB validity=%dKB propNameCache=%d"
         (float image.HeapBytes.Length / 1048576.0) (float image.PermanentBytes.Length / 1048576.0)
         (float image.ShapeBytes.Length / 1048576.0) (image.ContextBytes.Length / 1024)
         (image.NameSymbols.TableBytes.Length / 1024) (image.NameSymbols.MapBytes.Length / 1024)
         (image.ValidityBytes.Length / 1024) image.PropNameStringCache.Length
+    w.Flush()
+    let lenPos = fs.Position
+    writeI64 w 0L
+    w.Flush()
+    let payloadStart = fs.Position
     writeI64 w image.AllocPtrOffset
     writeI64 w image.ShapeCount
     writeI64 w image.ValidityCell
@@ -969,23 +974,29 @@ let private writeRuntimeImage (w: BinaryWriter) (image: Js.Runtime.RuntimeImageD
         writeByteArray w table.Entries
         writeU32 w (uint32 table.BucketHeads.Length)
         for v in table.BucketHeads do writeI64 w v
+    w.Flush()
+    let payloadEnd = fs.Position
+    fs.Seek(lenPos, SeekOrigin.Begin) |> ignore
+    writeI64 w (payloadEnd - payloadStart)
+    w.Flush()
+    fs.Seek(payloadEnd, SeekOrigin.Begin) |> ignore
 
 let private writeFuncTableSnapshot (w: BinaryWriter) (image: Js.Runtime.FuncTable.Snapshot) =
     writeI32 w image.Count
     writeByteArray w image.Bytes
 
-let private writeRuntimeExtension (w: BinaryWriter) (jit: Js.Asm.Jit.JitCompiler) (extension: RuntimeExtension option) =
+let private writeRuntimeExtension (w: BinaryWriter) (fs: FileStream) (jit: Js.Asm.Jit.JitCompiler) (extension: RuntimeExtension option) =
     match extension with
     | None -> writeU8 w 0uy
     | Some ext ->
         writeU8 w 1uy
         writeFuncTableSnapshot w ext.FuncTable
-        writeRuntimeImage w ext.RuntimeImage
+        writeRuntimeImage w fs ext.RuntimeImage
         match ext.BrowserRuntimeImage with
         | None -> writeU8 w 0uy
         | Some browserImage ->
             writeU8 w 1uy
-            writeRuntimeImage w browserImage
+            writeRuntimeImage w fs browserImage
         let thunkEntries =
             ext.Thunks
             |> Array.choose (fun entry ->
@@ -1025,7 +1036,7 @@ let saveWithRuntimeExtension
     writeImportSlots w jitSegments; p <- mark "importSlots" p
     writeCompileTimeAddrs w; p <- mark "compileTimeAddrs" p
     writeBuiltinRegistry w jit; p <- mark "builtinRegistry" p
-    writeRuntimeExtension w jit extension; p <- mark "runtimeExt(heap+shapes)" p
+    writeRuntimeExtension w fs jit extension; p <- mark "runtimeExt(heap+shapes)" p
     eprintfn "[snap-size] TOTAL %.1f MB" (mb fs.Length)
     fs.Length
 
@@ -1087,28 +1098,109 @@ let private readNameSymbolsSnapshot (r: BinaryReader) : Js.Runtime.NameSymbols.S
       TableBytes = readByteArray r
       MapBytes = readByteArray r }
 
+let private readNativeBuffer (fs: FileStream) (r: BinaryReader) : Js.Runtime.RuntimeImageData.NativeBuffer =
+    let len = readU32 r
+    let len64 = int64 len
+    if len64 > fs.Length - fs.Position || len64 > int64 Int32.MaxValue then
+        failwithf "Snapshot truncated in native buffer (len=%d)" len64
+    let n = int len
+    if n = 0 then Js.Runtime.RuntimeImageData.emptyNativeBuffer
+    else
+        let ptr = Marshal.AllocHGlobal(n)
+        try
+            let span = Span<byte>(NativeInterop.NativePtr.toVoidPtr (NativeInterop.NativePtr.ofNativeInt<byte> ptr), n)
+            fs.ReadExactly(span)
+            { Ptr = ptr; Length = n }
+        with _ ->
+            Marshal.FreeHGlobal(ptr)
+            reraise ()
+
+let private freeNativeBuffer (buf: Js.Runtime.RuntimeImageData.NativeBuffer) =
+    if buf.Ptr <> 0n then Marshal.FreeHGlobal(buf.Ptr)
+
+let private readRuntimeImageCore (useNativeBuffers: bool) (fs: FileStream option) (r: BinaryReader) : Js.Runtime.RuntimeImageData.Image =
+    let byteLen = readI64 r
+    let payloadStart = r.BaseStream.Position
+    if byteLen < 0L || byteLen > r.BaseStream.Length - payloadStart then
+        failwithf "Snapshot truncated in runtime image (len=%d)" byteLen
+    let mutable heapNative = Js.Runtime.RuntimeImageData.emptyNativeBuffer
+    let mutable permNative = Js.Runtime.RuntimeImageData.emptyNativeBuffer
+    let mutable shapeNative = Js.Runtime.RuntimeImageData.emptyNativeBuffer
+    let mutable validityNative = Js.Runtime.RuntimeImageData.emptyNativeBuffer
+    try
+        let allocPtrOffset = readI64 r
+        let shapeCount = readI64 r
+        let validityCell = readI64 r
+        let nameSymbols = readNameSymbolsSnapshot r
+        let propNameStringCache = readStringI32Pairs r
+        let contextBytes = readByteArray r
+        let heapBytesOffset = readI64 r
+        let heapBytes =
+            match useNativeBuffers, fs with
+            | true, Some stream ->
+                heapNative <- readNativeBuffer stream r
+                [||]
+            | _ -> readByteArray r
+        let objectBitsBytes = readByteArray r
+        let objectCoverBytes = readByteArray r
+        let oldUsedBytes = readI64 r
+        let permanentBytesOffset = readI64 r
+        let permanentBytes =
+            match useNativeBuffers, fs with
+            | true, Some stream ->
+                permNative <- readNativeBuffer stream r
+                [||]
+            | _ -> readByteArray r
+        let shapeBytes =
+            match useNativeBuffers, fs with
+            | true, Some stream ->
+                shapeNative <- readNativeBuffer stream r
+                [||]
+            | _ -> readByteArray r
+        let validityBytes =
+            match useNativeBuffers, fs with
+            | true, Some stream ->
+                validityNative <- readNativeBuffer stream r
+                [||]
+            | _ -> readByteArray r
+        let nativeTables : Js.Runtime.Context.NativeTableImage[] =
+            Array.init (int (readU32 r)) (fun _ ->
+                let count = readI64 r
+                let entries = readByteArray r
+                let heads = Array.init (int (readU32 r)) (fun _ -> readI64 r)
+                { Count = count; Entries = entries; BucketHeads = heads })
+        let actualLen = r.BaseStream.Position - payloadStart
+        if actualLen <> byteLen then
+            failwithf "Snapshot runtime image length mismatch: got %d, want %d" actualLen byteLen
+        { AllocPtrOffset = allocPtrOffset
+          ShapeCount = shapeCount
+          ValidityCell = validityCell
+          NameSymbols = nameSymbols
+          PropNameStringCache = propNameStringCache
+          ContextBytes = contextBytes
+          HeapBytesOffset = heapBytesOffset
+          HeapBytes = heapBytes
+          HeapNative = heapNative
+          ObjectBitsBytes = objectBitsBytes
+          ObjectCoverBytes = objectCoverBytes
+          OldUsedBytes = oldUsedBytes
+          PermanentBytesOffset = permanentBytesOffset
+          PermanentBytes = permanentBytes
+          PermanentNative = permNative
+          ShapeBytes = shapeBytes
+          ShapeNative = shapeNative
+          ValidityBytes = validityBytes
+          ValidityNative = validityNative
+          NativeTables = nativeTables }
+    with _ ->
+        freeNativeBuffer heapNative
+        freeNativeBuffer permNative
+        freeNativeBuffer shapeNative
+        freeNativeBuffer validityNative
+        reraise ()
+
 let private readRuntimeImage (r: BinaryReader) : Js.Runtime.RuntimeImageData.Image =
-    { AllocPtrOffset = readI64 r
-      ShapeCount = readI64 r
-      ValidityCell = readI64 r
-      NameSymbols = readNameSymbolsSnapshot r
-      PropNameStringCache = readStringI32Pairs r
-      ContextBytes = readByteArray r
-      HeapBytesOffset = readI64 r
-      HeapBytes = readByteArray r
-      ObjectBitsBytes = readByteArray r
-      ObjectCoverBytes = readByteArray r
-      OldUsedBytes = readI64 r
-      PermanentBytesOffset = readI64 r
-      PermanentBytes = readByteArray r
-      ShapeBytes = readByteArray r
-      ValidityBytes = readByteArray r
-      NativeTables =
-        Array.init (int (readU32 r)) (fun _ ->
-            let count = readI64 r
-            let entries = readByteArray r
-            let heads = Array.init (int (readU32 r)) (fun _ -> readI64 r)
-            { Js.Runtime.Context.NativeTableImage.Count = count; Entries = entries; BucketHeads = heads }) }
+    readRuntimeImageCore false None r
 
 let private readFuncTableSnapshot (r: BinaryReader) : Js.Runtime.FuncTable.Snapshot =
     { Count = int (readI32 r)
@@ -1369,33 +1461,11 @@ let load (path: string) : LoadedSnapshot =
         if fs.Position < fs.Length && readU8 r <> 0uy then
             let funcTable = readFuncTableSnapshot r |> relocateFuncTableSnapshot segData segBases
             let skipImg () =
-                let skipBytes (n: int64) = if n > 0L then fs.Seek(n, SeekOrigin.Current) |> ignore
-                let skipBlk () = skipBytes (int64 (readU32 r))
-                skipBytes 24L // allocPtrOffset, shapeCount, validityCell
-                skipBytes 16L // name-symbol capacities and counts
-                skipBlk () // name-symbol table
-                skipBlk () // name-symbol map
-                let pnCount = int (readU32 r)
-                for _ = 1 to pnCount do
-                    skipBlk ()
-                    skipBytes 4L
-                let ctxSize = readU32 r
-                skipBytes (int64 ctxSize)
-                skipBytes 8L // heap-byte offset
-                skipBlk () // heap bytes
-                skipBlk () // object start bits
-                skipBlk () // object cover bytes
-                skipBytes 8L // old-space used bytes
-                skipBytes 8L // permanent-space offset
-                skipBlk () // permanent bytes
-                skipBlk () // shapes
-                skipBlk () // validity cells
-                let ntCount = int (readU32 r)
-                for _ = 1 to ntCount do
-                    skipBytes 8L // native table count
-                    skipBlk () // entries
-                    let heads = int (readU32 r)
-                    skipBytes (int64 heads * 8L)
+                let byteLen = readI64 r
+                if byteLen < 0L || byteLen > fs.Length - fs.Position then
+                    failwith "Snapshot truncated in runtime image"
+                if byteLen > 0L then
+                    fs.Seek(byteLen, SeekOrigin.Current) |> ignore
             let readonlyWorker =
                 match Environment.GetEnvironmentVariable "JS_SNAPSHOT_READONLY" with
                 | "1" -> true
@@ -1404,16 +1474,22 @@ let load (path: string) : LoadedSnapshot =
             let runtimeImage, browserRuntimeImage =
                 if readonlyWorker then
                     skipImg ()
+                    phaseProbe "snapshot.load.skip-runtime-image"
                     if readU8 r <> 0uy then
-                        let browserImg = readRuntimeImage r
+                        let browserImg = readRuntimeImageCore true (Some fs) r
+                        phaseProbe "snapshot.load.read-browser-image"
                         let emptyImg : Js.Runtime.RuntimeImageData.Image =
                             { AllocPtrOffset = 0L; ShapeCount = 0L; ValidityCell = 0L
                               NameSymbols = { Capacity = 0; Count = 0; MapCapacity = 0; MapUsed = 0; TableBytes = [||]; MapBytes = [||] }
                               PropNameStringCache = [||]
                               ContextBytes = [||]; HeapBytesOffset = 0L; HeapBytes = [||]
+                              HeapNative = Js.Runtime.RuntimeImageData.emptyNativeBuffer
                               ObjectBitsBytes = [||]; ObjectCoverBytes = [||]; OldUsedBytes = 0L
                               PermanentBytesOffset = 0L; PermanentBytes = [||]
-                              ShapeBytes = [||]; ValidityBytes = [||]; NativeTables = [||] }
+                              PermanentNative = Js.Runtime.RuntimeImageData.emptyNativeBuffer
+                              ShapeBytes = [||]; ShapeNative = Js.Runtime.RuntimeImageData.emptyNativeBuffer
+                              ValidityBytes = [||]; ValidityNative = Js.Runtime.RuntimeImageData.emptyNativeBuffer
+                              NativeTables = [||] }
                         emptyImg, Some browserImg
                     else
                         fs.Seek(imgStart, SeekOrigin.Begin) |> ignore
@@ -1529,6 +1605,10 @@ let validateForPublication (path: string) (requiredThunkLabels: string[]) : unit
         invalid "invalid function table length"
     skip (int64 funcBytes)
     let skipRuntimeImage () =
+        let expectedLen = readI64 r
+        if expectedLen < 0L || expectedLen > remaining () then
+            invalid "invalid runtime image byte length"
+        let payloadStart = fs.Position
         skip 24L // runtime image allocation pointer, shape count, validity cell
         skip 16L // name-symbol capacities and counts
         block () // name-symbol table
@@ -1553,6 +1633,8 @@ let validateForPublication (path: string) (requiredThunkLabels: string[]) : unit
             block () // entries
             let heads = count 8L
             skip (int64 heads * 8L)
+        if fs.Position - payloadStart <> expectedLen then
+            invalid "runtime image byte length mismatch"
     skipRuntimeImage ()
     let hasBrowserImage = readU8 r
     if hasBrowserImage > 1uy then invalid "invalid browser runtime image flag"

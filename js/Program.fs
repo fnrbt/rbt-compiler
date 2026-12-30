@@ -503,13 +503,17 @@ let private captureWorldImage () : RuntimeImage =
       ContextBytes = imageContextBytes
       HeapBytesOffset = imageHeapBytesOffset
       HeapBytes = imageHeapBytes
+      HeapNative = Js.Runtime.RuntimeImageData.emptyNativeBuffer
       ObjectBitsBytes = imageBits
       ObjectCoverBytes = imageCover
       OldUsedBytes = int64 imageHeapBytesLen
       PermanentBytesOffset = imagePermanentBytesOffset
       PermanentBytes = imagePermanentBytes
+      PermanentNative = Js.Runtime.RuntimeImageData.emptyNativeBuffer
       ShapeBytes = imageShapeBytes
+      ShapeNative = Js.Runtime.RuntimeImageData.emptyNativeBuffer
       ValidityBytes = imageValidityBytes
+      ValidityNative = Js.Runtime.RuntimeImageData.emptyNativeBuffer
       NativeTables = Js.Runtime.Context.captureNativeSideTables () }
 
 let private compactImageShapes (image: RuntimeImage) : RuntimeImage =
@@ -795,26 +799,37 @@ let private cloneRuntimeImageFromCore (isColdFirstWorld: bool) (source: RuntimeI
             Js.Compile.BaselineV4.invalidateAllICSlots()
             Js.Runtime.ObjectDef.clearPerWorldCaches()
         let oldShapeCount = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+        if isColdFirstWorld then Js.Runtime.Snapshot.phaseProbe "world.context-copy"
         Marshal.Copy(image.ContextBytes, 0, Js.Runtime.Context.contextPtr, image.ContextBytes.Length)
         Js.Runtime.Context.initNativeSideTables()
         rebindRuntimeImageContextFields image
+        if isColdFirstWorld then Js.Runtime.Snapshot.phaseProbe "world.rebind"
         // The image's heap objects hold hidden-shape ids, and its shapes have recorded
         // transitions: the native tables are part of the image. After the rebind,
         // which initializes (empties) the tables once more.
         Js.Runtime.Context.restoreNativeSideTables image.NativeTables
+        if isColdFirstWorld then Js.Runtime.Snapshot.phaseProbe "world.native-tables"
         Js.Runtime.Heap.get().MakeAccessibleForTrapMode()
-        if image.HeapBytes.Length > 0 then
+        let copyBuf (managed: byte[]) (native: Js.Runtime.RuntimeImageData.NativeBuffer) (dst: nativeint) =
+            if native.Length > 0 then
+                System.Buffer.MemoryCopy(native.Ptr.ToPointer(), dst.ToPointer(), int64 native.Length, int64 native.Length)
+            elif managed.Length > 0 then
+                Marshal.Copy(managed, 0, dst, managed.Length)
+        if image.HeapNative.Length > 0 || image.HeapBytes.Length > 0 then
             let heapBase = Js.Value.Tagged.heapBase + nativeint image.HeapBytesOffset
-            Marshal.Copy(image.HeapBytes, 0, heapBase, image.HeapBytes.Length)
-        if image.PermanentBytes.Length > 0 then
+            copyBuf image.HeapBytes image.HeapNative heapBase
+        let permLen = if image.PermanentNative.Length > 0 then image.PermanentNative.Length else image.PermanentBytes.Length
+        if permLen > 0 then
             let permanentBase = Js.Value.Tagged.heapBase + nativeint image.PermanentBytesOffset
-            Marshal.Copy(image.PermanentBytes, 0, permanentBase, image.PermanentBytes.Length)
-        Js.Runtime.Heap.get().SyncPermanentUsed(image.PermanentBytes.Length)
-        if image.ShapeBytes.Length > 0 then
-            Marshal.Copy(image.ShapeBytes, 0, nativeint (Js.Compile.Compile.getShapeTableBase()), image.ShapeBytes.Length)
-        if image.ValidityBytes.Length > 0 then
-            Js.Runtime.Context.ensureValidityCellCapacity image.ValidityBytes.Length
-            Marshal.Copy(image.ValidityBytes, 0, Js.Runtime.Context.validityCellPtr, image.ValidityBytes.Length)
+            copyBuf image.PermanentBytes image.PermanentNative permanentBase
+        Js.Runtime.Heap.get().SyncPermanentUsed(permLen)
+        if image.ShapeNative.Length > 0 || image.ShapeBytes.Length > 0 then
+            copyBuf image.ShapeBytes image.ShapeNative (nativeint (Js.Compile.Compile.getShapeTableBase()))
+        let valLen = if image.ValidityNative.Length > 0 then image.ValidityNative.Length else image.ValidityBytes.Length
+        if valLen > 0 then
+            Js.Runtime.Context.ensureValidityCellCapacity valLen
+            copyBuf image.ValidityBytes image.ValidityNative Js.Runtime.Context.validityCellPtr
+        if isColdFirstWorld then Js.Runtime.Snapshot.phaseProbe "world.bulk-copy"
         if oldShapeCount > image.ShapeCount then
             Js.Compile.Compile.clearShapeTableRange image.ShapeCount oldShapeCount
         let imageAllocPtr = Js.Runtime.Heap.get().HeapBase + nativeint image.AllocPtrOffset
@@ -827,6 +842,7 @@ let private cloneRuntimeImageFromCore (isColdFirstWorld: bool) (source: RuntimeI
             imageAllocPtr)
         Js.Runtime.NameSymbols.restore image.NameSymbols
         restorePropNameStringCache image.PropNameStringCache
+        if isColdFirstWorld then Js.Runtime.Snapshot.phaseProbe "world.names"
         Js.Runtime.RuntimeWorld.clearNativeRootTableForNewWorld()
         Js.Runtime.Context.markNativeSideTablesDirty ()
         Js.Runtime.Builtins.markRuntimeTablesDirty ()
