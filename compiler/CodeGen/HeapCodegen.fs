@@ -278,6 +278,38 @@ module Barrier =
         else
             asmBytes (fun a -> emitWide a slot tmp)
 
+    /// Mark every card and card-summary byte spanning `[slot + startOff, slot + endOff]`
+    /// with a single old-gen check on `slot`. Preserves all registers.
+    let markRangeBytes (slot: Reg) (startOff: int) (endOff: int) : byte[] =
+        if (Js.IR.CompileTarget.GcPolicy.current ()).WriteBarrier = Js.IR.CompileTarget.NoBarrier || endOff < startOff then
+            [||]
+        else
+            asmBytes (fun a ->
+                let skip = a.NewLabel()
+                a.Branch(CCmpMem(LtU, Machine.W64, slot, Context.mem Context.OldGenBase), skip, true)
+                a.Branch(CCmpMem(GeU, Machine.W64, slot, Context.mem Context.OldGenEnd), skip, true)
+                let cur = pickScratch [ slot ]
+                let last = pickScratch [ slot; cur ]
+                let tbl = pickScratch [ slot; cur; last ]
+                a.Emit(Masm.push [ cur; last; tbl ])
+                let markOne (shift: int) (tableField: int) =
+                    let loop = a.NewLabel()
+                    a.Emit(Masm.alu Sub Machine.W64 cur slot (Rg heapBase))
+                    a.Emit(Masm.alu Add Machine.W64 last cur (Imm(int64 endOff)))
+                    if startOff <> 0 then
+                        a.Emit(Masm.alu Add Machine.W64 cur cur (Imm(int64 startOff)))
+                    a.Emit(Masm.alu Shr Machine.W64 cur cur (Imm(int64 shift)))
+                    a.Emit(Masm.alu Shr Machine.W64 last last (Imm(int64 shift)))
+                    a.Emit(Context.loadFieldBytes tbl tableField)
+                    a.Bind loop
+                    a.Emit(Masm.storeImm Machine.W8 (Mem.idx tbl cur 1 0) 1L)
+                    a.Emit(Masm.alu Add Machine.W64 cur cur (Imm 1L))
+                    a.Branch(CCmp(LeU, Machine.W64, cur, Rg last), loop, false)
+                markOne Context.CardShift Context.CardTableBase
+                markOne Context.CardSummaryShift Context.CardSummaryBase
+                a.Emit(Masm.pop [ cur; last; tbl ])
+                a.Bind skip)
+
     /// S form of `bytes`.
     let storeBarrier (slot: Reg) (value: Reg) (tmp: Reg) : StructuredAsm.S =
         let b = bytes slot value tmp

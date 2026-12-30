@@ -264,6 +264,13 @@ let private computeSnapshotKey () : byte[] =
     ms.Write(geometry, 0, geometry.Length)
     sha.ComputeHash(ms.ToArray())
 
+let computeSnapshotKeyHex () : string =
+    Convert.ToHexString(computeSnapshotKey ())
+
+let mutable private lastValidatedKeyHex : string option = None
+
+let tryGetValidatedKeyHex () : string option = lastValidatedKeyHex
+
 let private allowStaleSnapshotForFastIteration () =
     match Environment.GetEnvironmentVariable("JS_SNAPSHOT_ALLOW_STALE") with
     | "1"
@@ -1310,7 +1317,12 @@ let load (path: string) : LoadedSnapshot =
     let _createdUnix = readI64 r
     let savedHash = readBytes r 32
     phaseProbe "snapshot.load.open"
-    let currentHash = computeSnapshotKey ()
+    let currentHash =
+        match Environment.GetEnvironmentVariable "JS_SNAPSHOT_VERIFIED_KEY" with
+        | hex when not (String.IsNullOrEmpty hex) && hex.Length = 64 ->
+            try Convert.FromHexString hex
+            with _ -> computeSnapshotKey ()
+        | _ -> computeSnapshotKey ()
     phaseProbe "snapshot.load.key"
     if not (ReadOnlySpan<byte>(savedHash).SequenceEqual(ReadOnlySpan<byte>(currentHash))) then
         if allowStaleSnapshotForFastIteration () then
@@ -1550,10 +1562,13 @@ let validateForPublication (path: string) (requiredThunkLabels: string[]) : unit
     readI64 r |> ignore // creation time
     let savedKey = r.ReadBytes(32)
     phaseProbe "snapshot.validate.header"
-    if savedKey.Length <> 32
-       || (not (allowStaleSnapshotForFastIteration ())
-           && not (ReadOnlySpan<byte>(savedKey).SequenceEqual(ReadOnlySpan<byte>(computeSnapshotKey ())))) then
+    if savedKey.Length <> 32 then
         invalid "build or heap-geometry key mismatch"
+    if not (allowStaleSnapshotForFastIteration ()) then
+        let expectedKey = computeSnapshotKey ()
+        if not (ReadOnlySpan<byte>(savedKey).SequenceEqual(ReadOnlySpan<byte>(expectedKey))) then
+            invalid "build or heap-geometry key mismatch"
+        lastValidatedKeyHex <- Some (Convert.ToHexString expectedKey)
     phaseProbe "snapshot.validate.key"
 
     let segments =

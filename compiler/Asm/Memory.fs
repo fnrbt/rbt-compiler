@@ -158,27 +158,49 @@ module ThreadStack =
     [<DllImport("libc", EntryPoint = "pthread_get_stacksize_np")>]
     extern unativeint private pthread_get_stacksize_np(nativeint thread)
 
+    type private CachedBounds () =
+        [<System.ThreadStatic; DefaultValue>]
+        static val mutable private valid: bool
+        [<System.ThreadStatic; DefaultValue>]
+        static val mutable private low: int64
+        [<System.ThreadStatic; DefaultValue>]
+        static val mutable private high: int64
+        static member Valid = CachedBounds.valid
+        static member Low = CachedBounds.low
+        static member High = CachedBounds.high
+        static member Set(lo: int64, hi: int64) =
+            CachedBounds.low <- lo
+            CachedBounds.high <- hi
+            CachedBounds.valid <- true
+
     /// (lowest, highest) address of the calling thread's stack; (0, 0) when unknown.
     let bounds () : int64 * int64 =
-        if isMacOS then
-            let self = pthread_self ()
-            let top = int64 (pthread_get_stackaddr_np self)
-            let size = int64 (pthread_get_stacksize_np self)
-            if top = 0L || size = 0L then (0L, 0L) else (top - size, top)
-        elif isLinux then
-            let attr = Marshal.AllocHGlobal 256
-            try
-                if pthread_getattr_np(pthread_self (), attr) = 0 then
-                    let mutable addr = 0n
-                    let mutable size = 0un
-                    let r =
-                        if pthread_attr_getstack(attr, &addr, &size) = 0 then (int64 addr, int64 addr + int64 size)
+        if CachedBounds.Valid then
+            (CachedBounds.Low, CachedBounds.High)
+        else
+            let r =
+                if isMacOS then
+                    let self = pthread_self ()
+                    let top = int64 (pthread_get_stackaddr_np self)
+                    let size = int64 (pthread_get_stacksize_np self)
+                    if top = 0L || size = 0L then (0L, 0L) else (top - size, top)
+                elif isLinux then
+                    let attr = Marshal.AllocHGlobal 256
+                    try
+                        if pthread_getattr_np(pthread_self (), attr) = 0 then
+                            let mutable addr = 0n
+                            let mutable size = 0un
+                            let r =
+                                if pthread_attr_getstack(attr, &addr, &size) = 0 then (int64 addr, int64 addr + int64 size)
+                                else (0L, 0L)
+                            pthread_attr_destroy attr |> ignore
+                            r
                         else (0L, 0L)
-                    pthread_attr_destroy attr |> ignore
-                    r
+                    finally Marshal.FreeHGlobal attr
                 else (0L, 0L)
-            finally Marshal.FreeHGlobal attr
-        else (0L, 0L)
+            let lo, hi = r
+            CachedBounds.Set(lo, hi)
+            r
 
 /// Writing code and keeping the instruction cache coherent.
 ///

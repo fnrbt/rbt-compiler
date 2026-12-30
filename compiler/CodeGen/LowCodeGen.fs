@@ -477,12 +477,7 @@ type AllocCtx = {
 let private entryContextReg = entryContext ()
 // through one internal register convention.
 
-let private boxAliasHeader = int Js.IR.LowerToLowIR.BoxLayout.AliasHeader
 let private boxValueOffset = Js.IR.LowerToLowIR.BoxLayout.ValueOffset
-let private boxAliasTargetOffset = int Js.IR.LowerToLowIR.BoxLayout.AliasTargetOffset
-
-let private isBoxValueAccess width offset =
-    width = W32 && offset = boxValueOffset
 
 /// Available registers for allocation
 /// We reserve:
@@ -2448,6 +2443,18 @@ let private setKnownYoungHeapRef (ctx: AllocCtx) (vr: VReg) (isKnown: bool) =
 let private clearKnownYoungHeapRefs (ctx: AllocCtx) =
     ctx.KnownYoungHeapRefs.Clear()
 
+let private snapshotKnownYoungHeapRefs (ctx: AllocCtx) : VReg[] =
+    if ctx.KnownYoungHeapRefs.Count = 0 then [||]
+    else
+        let arr = Array.zeroCreate<VReg> ctx.KnownYoungHeapRefs.Count
+        ctx.KnownYoungHeapRefs.CopyTo arr
+        arr
+
+let private restoreKnownYoungHeapRefs (ctx: AllocCtx) (snapshot: VReg[]) =
+    ctx.KnownYoungHeapRefs.Clear()
+    for i = 0 to snapshot.Length - 1 do
+        ctx.KnownYoungHeapRefs.Add snapshot.[i] |> ignore
+
 let private trySmiLit32 (atom: Atom) : int32 option =
     match atom with
     | Lit v when (v &&& Value.tagMask) = Value.smiTag ->
@@ -4244,6 +4251,20 @@ type private BranchTest =
     | BranchAsciiPredicate of name: string * value: Atom
     | BranchFSharpStringLitPredicate of name: string * value: Atom * length: int64 * chars: int list
 
+let rec private branchTestCanSafepoint (test: BranchTest) : bool =
+    match test with
+    | BranchTaggedBool _
+    | BranchRawBool _
+    | BranchRaxTaggedBool
+    | BranchRaxScalarBool
+    | BranchIntCmp _
+    | BranchPackPredicate _
+    | BranchAsciiPredicate _
+    | BranchFSharpStringLitPredicate _ -> false
+    | BranchAnd(a, b) -> branchTestCanSafepoint a || branchTestCanSafepoint b
+    | BranchJsCmp _
+    | BranchJsNot _ -> true
+
 // ============================================================================
 // Language-pack inline builtins
 //
@@ -5772,28 +5793,6 @@ let private perTarget (make: unit -> 'T) =
             fun _ -> lazy (GcPolicy.withPolicy GcPolicy.generational make)).Value
 let private narrowStoreBarrierCall = perTarget (fun () -> CallLeaf(storeBarrierBytes Reg.R0 Reg.R1 Reg.R1))
 let private wideStoreBarrierCall = perTarget (fun () -> CallLeaf(storeBarrierWideBytes Reg.R0 Reg.R1))
-
-/// Shared leaf for box value loads: input R0 = ptr, clobbers R0 and R2, output R0 = value (or undefined).
-let private boxHeapLoadLeaf =
-    perTarget (fun () ->
-        asmBytes (fun a ->
-            let bad = a.NewLabel()
-            let alias = a.NewLabel()
-            let fin = a.NewLabel()
-            a.Branch(CTest(false, Machine.W64, Reg.R0, Imm Value.tagMask), bad, false)
-            a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
-            a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
-            a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm(int64 boxAliasHeader)), alias, false)
-            a.Emit(Mc.ld32 Reg.R0 Reg.R0 (int boxValueOffset))
-            a.Jump(fin, false)
-            a.Bind alias
-            a.Emit(Mc.ld32 Reg.R0 Reg.R0 (int boxAliasTargetOffset))
-            a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
-            a.Emit(Mc.ld32 Reg.R0 Reg.R0 0)
-            a.Jump(fin, false)
-            a.Bind bad
-            a.Emit(loadUndefinedRax ())
-            a.Bind fin))
 
 /// The barrier of a store just emitted: RAX = the slot, RCX = the value (clobbered).
 let private storeBarrierAfter (ctx: AllocCtx) (width: Width) (ptr: Atom) (value: Atom) : S =
@@ -9162,12 +9161,18 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             let loc = allocate ctx vr
             setKnownYoungHeapRef ctx vr false
             // W32 heap-field loads may be compressed refs; W8/W16 never are.
-            // Guard invalid heap pointers to avoid hard crashes from unresolved boxed vars.
-            if isBoxValueAccess width offset then
-                acc.Add(seqList [ loadAtomTo ctx ptr Reg.R0; CallLeaf(boxHeapLoadLeaf ()); storeTo ctx loc ])
-            else
-                let mw = memoryWidth width
-                let loadBytes =
+            let mw = memoryWidth width
+            let loadBytes =
+                if atomIsKnownFreshHeapRef ctx ptr then
+                    asmBytes (fun a ->
+                        a.Emit(loadAtomToBytes ctx ptr Reg.R0)
+                        if Js.Asm.Target.isX64 () || offset = 0L then
+                            a.Emit(Masm.load mw false Reg.R0 (Mem.idx heapBaseReg Reg.R0 1 (int offset)))
+                        else
+                            a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
+                            a.Emit(Masm.load mw false Reg.R0 (Mem.at Reg.R0 (int offset))))
+                else
+                    // Guard invalid heap pointers to avoid hard crashes from unresolved boxed vars.
                     asmBytes (fun a ->
                         let bad = a.NewLabel()
                         let fin = a.NewLabel()
@@ -9182,7 +9187,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                         a.Bind bad
                         a.Emit(loadUndefinedRax ())
                         a.Bind fin)
-                acc.Add(seqList [ Instr(loadBytes); storeTo ctx loc ])
+            acc.Add(seqList [ Instr(loadBytes); storeTo ctx loc ])
             advance body [ptr]
         | other ->
             failwithf "compileLinear emitPureStep unexpected node: %A" other
@@ -9316,27 +9321,6 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     | W32 -> Instr(Mc.st32 Reg.R0 0 Reg.R1)
                     | W64 -> Instr(Mc.st64 Reg.R0 0 Reg.R1)
                 ])
-            elif isBoxValueAccess width offset then
-                let storeBytes =
-                    asmBytes (fun a ->
-                        let fin = a.NewLabel()
-                        let alias = a.NewLabel()
-                        a.Emit(loadAtomToBytes ctx ptr Reg.R0)
-                        a.Branch(CTest(false, Machine.W64, Reg.R0, Imm Value.tagMask), fin, false)
-                        a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
-                        a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
-                        a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm(int64 boxAliasHeader)), alias, false)
-                        a.Emit(Mc.addImm Reg.R0 (int offset))
-                        a.Emit(loadAtomToBytes ctx value Reg.R1)
-                        a.Emit(Mc.st32 Reg.R0 0 Reg.R1)
-                        a.Jump(fin, false)
-                        a.Bind alias
-                        a.Emit(Mc.ld32 Reg.R0 Reg.R0 (int boxAliasTargetOffset))
-                        a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
-                        a.Emit(loadAtomToBytes ctx value Reg.R1)
-                        a.Emit(Mc.st32 Reg.R0 0 Reg.R1)
-                        a.Bind fin)
-                acc.Add(Instr(storeBytes))
             else
                 let storeBytes =
                     asmBytes (fun a ->
@@ -9447,13 +9431,22 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                         int Js.QuoteLang.TypedPtr.Offsets.ArrayData
                 acc.Add(genPrimop ctx builtins (LowBuiltin "arr_alloc") [smiLit elems.Length])
                 acc.Add(storeTo ctx loc)
+                acc.Add(seqList [
+                    loadAtomTo ctx (Vreg vr) Reg.R0
+                    Heap.absFromOffset Reg.R0 Reg.R0
+                ])
                 for i = 0 to elems.Length - 1 do
                     acc.Add(seqList [
-                        loadAtomTo ctx (Vreg vr) Reg.R0
-                        Heap.absFromOffset Reg.R0 Reg.R0
                         loadAtomTo ctx elems.[i] Reg.R1
                         Instr(Mc.st32 Reg.R0 (elementBase + i * 4) Reg.R1)
                     ])
+                let gcPolicy = GcPolicy.current ()
+                if gcPolicy.LargeAlloc = OldGenOverflow
+                   && gcPolicy.WriteBarrier <> NoBarrier
+                   && elems.Length > 0
+                   && List.exists (function Lit _ -> false | _ -> true) elems then
+                    let lastOff = elementBase + (elems.Length - 1) * 4
+                    acc.Add(Instr(Barrier.markRangeBytes Reg.R0 elementBase lastOff))
                 advance body elems
         | LetHeapRecord _ ->
             match collectCoalescedHeapAllocGroup current with
@@ -12227,8 +12220,8 @@ let private jitThrowPair (cfg: JitCfg) block yes no =
 
 /// JIT compile linear prefix — mirrors compileLinear but emits directly to JitCfg.
 /// Returns (continuationBlock, terminal).
-let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg) (startBlock: int) (startExpr: Expr) : int * LinearTerminal =
-    clearKnownYoungHeapRefs ctx
+let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg) (startBlock: int) (startExpr: Expr) (initialYoungRefs: VReg[]) : int * LinearTerminal =
+    restoreKnownYoungHeapRefs ctx initialYoungRefs
     let mutable block = startBlock
     let mutable current = startExpr
     let mutable running = true
@@ -12317,12 +12310,17 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             setKnownYoungHeapRef ctx vr false
             // W32 heap-field loads may be compressed refs; W8/W16 never are.
             jitLoadAtomTo ctx cfg block ptr Reg.R0
-            if isBoxValueAccess width offset then
-                jitEmit cfg block (cfg.Leaves.Call(cfg.Blocks, boxHeapLoadLeaf ()))
-            else
-                let mw = memoryWidth width
-                // Inline guard: a tagged (non-reference) pointer loads undefined.
-                let guardBytes =
+            let mw = memoryWidth width
+            let guardBytes =
+                if atomIsKnownFreshHeapRef ctx ptr then
+                    asmBytes (fun a ->
+                        if Js.Asm.Target.isX64 () || offset = 0L then
+                            a.Emit(Masm.load mw false Reg.R0 (Mem.idx heapBaseReg Reg.R0 1 (int offset)))
+                        else
+                            a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
+                            a.Emit(Masm.load mw false Reg.R0 (Mem.at Reg.R0 (int offset))))
+                else
+                    // Inline guard: a tagged (non-reference) pointer loads undefined.
                     asmBytes (fun a ->
                         let bad = a.NewLabel()
                         let fin = a.NewLabel()
@@ -12336,7 +12334,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                         a.Bind bad
                         a.Emit(loadUndefinedRax ())
                         a.Bind fin)
-                jitEmit cfg block (CRaw guardBytes)
+            jitEmit cfg block (CRaw guardBytes)
             // RAX now has either heap-loaded value or undefined — storeTo in same block
             jitStoreResult cfg block loc
             advance body [ptr]
@@ -12510,28 +12508,13 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                         let fin = a.NewLabel()
                         a.Branch(CTest(false, Machine.W64, Reg.R0, Imm Value.tagMask), fin, false)
                         a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
-                        if isBoxValueAccess width offset then
-                            // A box aliasing another box: store through the target.
-                            let alias = a.NewLabel()
-                            a.Emit(Mc.ld32 Reg.R2 Reg.R0 0)
-                            a.Branch(CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm(int64 boxAliasHeader)), alias, false)
-                            a.Emit(Mc.addImm Reg.R0 (int offset))
-                            a.Emit(valueLoadBytes)
-                            a.Emit(Mc.st32 Reg.R0 0 Reg.R1)
-                            a.Jump(fin, false)
-                            a.Bind alias
-                            a.Emit(Mc.ld32 Reg.R0 Reg.R0 (int boxAliasTargetOffset))
-                            a.Emit(Heap.absFromOffsetBytes Reg.R0 Reg.R0)
-                            a.Emit(valueLoadBytes)
-                            a.Emit(Mc.st32 Reg.R0 0 Reg.R1)
-                        else
-                            if offset <> 0L then a.Emit(Mc.addImm Reg.R0 (int offset))
-                            a.Emit(valueLoadBytes)
-                            a.Emit(match width with
-                                   | W8 -> Mc.st8 Reg.R0 0 Reg.R1
-                                   | W16 -> Mc.st16 Reg.R0 0 Reg.R1
-                                   | W32 -> Mc.st32 Reg.R0 0 Reg.R1
-                                   | W64 -> Mc.st64 Reg.R0 0 Reg.R1)
+                        if offset <> 0L then a.Emit(Mc.addImm Reg.R0 (int offset))
+                        a.Emit(valueLoadBytes)
+                        a.Emit(match width with
+                               | W8 -> Mc.st8 Reg.R0 0 Reg.R1
+                               | W16 -> Mc.st16 Reg.R0 0 Reg.R1
+                               | W32 -> Mc.st32 Reg.R0 0 Reg.R1
+                               | W64 -> Mc.st64 Reg.R0 0 Reg.R1)
                         a.Bind fin)
             jitEmit cfg block (CRaw guardBytes)
             // Every path leaves RAX = the slot and RCX = the value, or skipped the store with
@@ -12620,13 +12603,22 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                         int Js.QuoteLang.TypedPtr.Offsets.ArrayData
                 block <- jitFlattenS cfg block (genPrimop ctx builtins (LowBuiltin "arr_alloc") [smiLit elems.Length])
                 jitStoreResult cfg block loc
+                block <- jitFlattenS cfg block (seqList [
+                    loadAtomTo ctx (Vreg vr) Reg.R0
+                    Heap.absFromOffset Reg.R0 Reg.R0
+                ])
                 for i = 0 to elems.Length - 1 do
                     block <- jitFlattenS cfg block (seqList [
-                        loadAtomTo ctx (Vreg vr) Reg.R0
-                        Heap.absFromOffset Reg.R0 Reg.R0
                         loadAtomTo ctx elems.[i] Reg.R1
                         Instr(Mc.st32 Reg.R0 (elementBase + i * 4) Reg.R1)
                     ])
+                let gcPolicy = GcPolicy.current ()
+                if gcPolicy.LargeAlloc = OldGenOverflow
+                   && gcPolicy.WriteBarrier <> NoBarrier
+                   && elems.Length > 0
+                   && List.exists (function Lit _ -> false | _ -> true) elems then
+                    let lastOff = elementBase + (elems.Length - 1) * 4
+                    block <- jitFlattenS cfg block (Instr(Barrier.markRangeBytes Reg.R0 elementBase lastOff))
                 advance body elems
         | LetHeapRecord _ ->
             match collectCoalescedHeapAllocGroup current with
@@ -12799,19 +12791,24 @@ and private jitCompileICSet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: Ji
 /// JIT compile LowIR to JitCfg blocks — mirrors compile but emits directly.
 /// LetICGet is extracted to jitCompileICGet to reduce stack frame size.
 type private JitCompileWorkItem =
-    | CompileExpr of int * Expr * (int -> unit)
+    | CompileExpr of int * Expr * VReg[] * (int -> unit)
     | DeliverCont of (int -> unit) * int
 
 let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg) (block: int) (expr: Expr) : int =
     let work = System.Collections.Generic.Stack<JitCompileWorkItem>()
     let mutable result = 0
-    let push block expr cont = work.Push(CompileExpr(block, expr, cont))
+    let push block expr cont = work.Push(CompileExpr(block, expr, [||], cont))
     let deliver cont nextBlock = work.Push(DeliverCont(cont, nextBlock))
     let pushProtected block expr cont =
         let unprotect = protectCurrentlyAllocated ctx
         push block expr (fun nextBlock ->
             unprotect()
             cont nextBlock)
+    let pushProtectedWithYoung block expr youngRefs cont =
+        let unprotect = protectCurrentlyAllocated ctx
+        work.Push(CompileExpr(block, expr, youngRefs, fun nextBlock ->
+            unprotect()
+            cont nextBlock))
 
     push block expr (fun nextBlock -> result <- nextBlock)
 
@@ -12820,13 +12817,17 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
         | DeliverCont(cont, nextBlock) ->
             cont nextBlock
 
-        | CompileExpr(block, expr, itemCont) ->
+        | CompileExpr(block, expr, entryYoungRefs, itemCont) ->
             let mutable iterBlock = block
             let mutable iterExpr = expr
+            let mutable iterYoung = entryYoungRefs
             let mutable iterating = true
             while iterating do
-                let (curBlock, terminal) = jitCompileLinear ctx builtins cfg iterBlock iterExpr
-                let emitBranchChain firstTest firstThen firstElse =
+                let (curBlock, terminal) = jitCompileLinear ctx builtins cfg iterBlock iterExpr iterYoung
+                let liveYoung = snapshotKnownYoungHeapRefs ctx
+                iterYoung <- [||]
+                let emitBranchChain (entryYoung: VReg[]) firstTest firstThen firstElse =
+                    let mutable curYoung = entryYoung
                     let cases = ResizeArray<_>()
                     cases.Add((0, firstTest, firstThen))
                     let mutable curElse = firstElse
@@ -12845,19 +12846,24 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     let thenBlocks = Array.init cases.Count (fun _ -> jitNewBlock cfg)
                     let elseBlock = jitNewBlock cfg
                     let doneBlock = jitNewBlock cfg
+                    let caseYoung = Array.zeroCreate<VReg[]> cases.Count
                     for i = 0 to cases.Count - 1 do
                         let (_, test, _) = cases.[i]
                         let nextCheck = if i < cases.Count - 1 then checkBlocks.[i + 1] else elseBlock
+                        if branchTestCanSafepoint test then
+                            curYoung <- [||]
+                        caseYoung.[i] <- curYoung
                         jitEmitBranchTest ctx cfg checkBlocks.[i] test thenBlocks.[i] nextCheck
+                    let elseYoung = curYoung
                     let rec enqueueThen i =
                         if i >= cases.Count then
-                            pushProtected elseBlock curElse (fun elseCont ->
+                            pushProtectedWithYoung elseBlock curElse elseYoung (fun elseCont ->
                                 if cfg.Blocks.[elseCont].Term.IsNone then
                                     jitTerm cfg elseCont (CJmp doneBlock)
                                 deliver itemCont doneBlock)
                         else
                             let (_, _, thn) = cases.[i]
-                            pushProtected thenBlocks.[i] thn (fun cont ->
+                            pushProtectedWithYoung thenBlocks.[i] thn caseYoung.[i] (fun cont ->
                                 if cfg.Blocks.[cont].Term.IsNone then
                                     jitTerm cfg cont (CJmp doneBlock)
                                 enqueueThen (i + 1))
@@ -12866,7 +12872,7 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
 
                 match terminal with
                 | TerminalBranch(test, thenBranch, elseBranch) ->
-                    emitBranchChain test thenBranch elseBranch
+                    emitBranchChain liveYoung test thenBranch elseBranch
 
                 | TerminalExpr(Return(atom)) ->
                     if ctx.IsMainEntry then
@@ -12955,9 +12961,9 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     iterating <- false
 
                 | TerminalExpr(CaseTaggedBool(cond, thenBranch, elseBranch)) ->
-                    emitBranchChain (BranchTaggedBool cond) thenBranch elseBranch
+                    emitBranchChain liveYoung (BranchTaggedBool cond) thenBranch elseBranch
                 | TerminalExpr(CaseRawBool(cond, thenBranch, elseBranch)) ->
-                    emitBranchChain (BranchRawBool cond) thenBranch elseBranch
+                    emitBranchChain liveYoung (BranchRawBool cond) thenBranch elseBranch
 
                 | TerminalExpr(PushCatchFrame(ctxAddr, handlerLabel, body, afterBody)) ->
                     let exnChainOffset = Context.ExceptionHandlerChain

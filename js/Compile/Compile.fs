@@ -498,12 +498,15 @@ let private jitExecutionThreadStackSize = 256 * 1024 * 1024
 let private jsStackBudget = 128L * 1024L * 1024L
 let private jsStackReserve = 32L * 1024L * 1024L
 
+let private jsStackLimitEnabled =
+    Environment.GetEnvironmentVariable "JS_STACK_LIMIT" <> "0"
+
 /// The stack limit for JS entered on the current thread at about `entrySp`; 0 (no check) when
 /// the thread's stack bounds are unknown or too small to leave the reserve. `current`, the limit
 /// in force, stays when it lies in this thread's stack below the entry (an entry nested in JS
 /// on the same thread).
 let private stackLimitForCurrentThread (current: int64) (entrySp: int64) : int64 =
-    if Environment.GetEnvironmentVariable "JS_STACK_LIMIT" = "0" then 0L
+    if not jsStackLimitEnabled then 0L
     else
         let (low, high) = Js.Asm.Memory.ThreadStack.bounds ()
         if low = 0L && high = 0L then 0L

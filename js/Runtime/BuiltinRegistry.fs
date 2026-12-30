@@ -208,8 +208,6 @@ let resetRegexCompileTraceCounters () =
         Marshal.WriteInt64(entry + 24n, 0L)
         Marshal.WriteInt64(entry + 32n, 0L)
 
-do resetRegexCompileTraceCounters()
-
 let readRegexCompileTraceCounters () : RegexCompileTraceCounters =
     {
         Count = Marshal.ReadInt64(nativeint regexCompileTraceCountAddr)

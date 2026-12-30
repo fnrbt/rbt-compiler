@@ -1296,18 +1296,43 @@ let private getProgramValueStringThunk (jit: JitCompiler) =
         programValueStringThunk <- Some thunk
         thunk
 
+[<Literal>]
+let ProgramStringCompletionThunkLabel = "program-string-completion"
+
+let private programStringCompletionQuotation () =
+    let emit = emitProgramResultTextQuotation <@ Js.QuoteLang.JsHeap.runtimeScratchRoot0() @>
+    <@ if Js.QuoteLang.JsHeap.kind (Js.QuoteLang.JsHeap.runtimeScratchRoot0()) = Js.QuoteLang.JsHeap.ValueKind.string then
+           %emit
+       else Js.QuoteLang.JsHeap.undefined() @>
+
+let prepareProgramStringCompletionThunkForSnapshot (jit: JitCompiler) : string * int64 =
+    ensureQuoteBuiltinsRegistered ()
+    ensureProgramResultPrimitiveBuiltins jit
+    let quotation = programStringCompletionQuotation ()
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Js.Compile.Compile.compileIRToMachineCode backend jit hl
+    let thunk = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
+    programStringCompletionThunk <- Some thunk
+    ProgramStringCompletionThunkLabel, int64 addr
+
 let private getProgramStringCompletionThunk (jit: JitCompiler) =
+    ensureProgramResultPrimitiveBuiltins jit
     match programStringCompletionThunk with
     | Some thunk -> thunk
     | None ->
-        let emit = emitProgramResultTextQuotation <@ Js.QuoteLang.JsHeap.runtimeScratchRoot0() @>
-        let quotation =
-            <@ if Js.QuoteLang.JsHeap.kind (Js.QuoteLang.JsHeap.runtimeScratchRoot0()) = Js.QuoteLang.JsHeap.ValueKind.string then
-                   %emit
-               else Js.QuoteLang.JsHeap.undefined() @>
-        let thunk = compileProgramThunk jit "program-string-completion" quotation
-        programStringCompletionThunk <- Some thunk
-        thunk
+        let loadedAddr =
+            tryGetLoadedRuntimeThunkAddresses ()
+            |> Option.bind (Array.tryPick (fun (label, addr) ->
+                if label = ProgramStringCompletionThunkLabel && addr <> 0L then Some addr else None))
+        match loadedAddr with
+        | Some addr ->
+            let thunk = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
+            programStringCompletionThunk <- Some thunk
+            thunk
+        | None ->
+            prepareProgramStringCompletionThunkForSnapshot jit |> ignore
+            programStringCompletionThunk.Value
 
 let private getProgramGlobalStringThunk (jit: JitCompiler) =
     match programGlobalStringThunk with
@@ -1755,13 +1780,14 @@ let private runPageScriptCoreBits (syncCoreGlobals: bool) (code: string) : int64
         eprintfn "[runPageScript] compile-start len=%d" code.Length
     if syncCoreGlobals then
         syncCoreGlobalsToGlobalThis ()
-    pageSnippetCache.Clear()
     let func =
         if code.Length <= 8192 then
             match pageSnippetCache.TryGetValue(code) with
             | true, cached -> cached
             | _ ->
                 let compiled = compilePageScript jit code
+                if pageSnippetCache.Count >= 256 then
+                    pageSnippetCache.Clear()
                 pageSnippetCache.[code] <- compiled
                 compiled
         else
@@ -1799,7 +1825,6 @@ let runPageScriptStringCompletion (code: string) : string option =
 /// This only compiles and reserves shape capacity; callers own execution and
 /// microtask checkpoints.
 let compilePageScriptForNativeExecution (jit: JitCompiler) (source: string) : nativeint =
-    pageSnippetCache.Clear()
     let entry =
         withTemporaryEnvVars
             [ "JS_BASELINE_V4", Some "1"

@@ -3047,7 +3047,7 @@ let private withStructuralHooks (f: unit -> 'T) : 'T =
             if claimed left.Shape || claimed right.Shape then
                 commonShape "comparison" left right |> Option.map (fun shape -> structuralCompare shape left.Expr right.Expr)
             else None
-    stringEqualHook <- fun left right -> HL.PlainClosureCall(HL.Var(stringEqFn ()), [ left; right ])
+    stringEqualHook <- fun left right -> call "fsharp_string_equals" [ left; right ]
     treeToListHook <- treeToList
     treeToListLoweringHook <- treeToListLowering
     try f ()
@@ -3131,7 +3131,8 @@ let rec private structuralHashLowering (shape: ValueShape) (value: HL.Expr) : Lo
             return HL.Let([ bitsId ], rawFloat64BitsExprForShape shape value,
                 HL.Op(IAnd W64,
                     [ HL.Op(IXor W64, [ HL.Var bitsId; HL.Op(IShrU W64, [ HL.Var bitsId; intLit 32L ]) ]); intLit 0x7FFFFFFFL ]))
-        | _ when shape = StringValue || isCompositeShape shape ->
+        | StringValue -> return call "fsharp_string_hash" [ value ]
+        | _ when isCompositeShape shape ->
             let! id = hashFnLowering shape
             return HL.PlainClosureCall(HL.Var id, [ value ])
         | _ -> return HL.PlainClosureCall(HL.Var(physicalHashFn ()), [ value ])
@@ -3548,39 +3549,42 @@ and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape:
         let bucketHead (table: HL.Expr) (hash: HL.Expr) =
             arrayGetForShape hashBucketsShape (cellGet hashTableShapes 1 table) (hashBucketOf hash (cellGet hashTableShapes 4 table))
 
+        let findHashedBody (tableExpr: HL.Expr) (keyExpr: HL.Expr) (hashExpr: HL.Expr) =
+            let curId, resultId = freshIdent "find_cur", freshIdent "find_result"
+            let cur, result = HL.Var curId, HL.Var resultId
+            HL.Let(
+                [ curId ],
+                bucketHead tableExpr hashExpr,
+                HL.Let(
+                    [ resultId ],
+                    intLit 0L,
+                    HL.Seq(
+                        HL.rawBoolWhileLoop
+                            (rawNonZero cur)
+                            (HL.IfRawBool(
+                                HL.IfRawBool(
+                                    rawSame (entryHash cur) hashExpr,
+                                    tableKeyEq keyShape (entryKey cur) keyExpr,
+                                    intLit 0L),
+                                HL.Seq(HL.Set(resultId, cur), HL.Set(curId, intLit 0L)),
+                                HL.Set(curId, entryNext cur))),
+                        result)))
+
         // FindHashed (table, key, hash)
         let () =
-            let tableId, keyId, hashId, curId, resultId =
-                table "find_table", key "find_key", hash "find_hash", freshIdent "find_cur", freshIdent "find_result"
-            let cur, result = HL.Var curId, HL.Var resultId
-            let body =
-                HL.Let(
-                    [ curId ],
-                    bucketHead (HL.Var tableId) (HL.Var hashId),
-                    HL.Let(
-                        [ resultId ],
-                        intLit 0L,
-                        HL.Seq(
-                            HL.rawBoolWhileLoop
-                                (rawNonZero cur)
-                                (HL.IfRawBool(
-                                    HL.IfRawBool(
-                                        rawSame (entryHash cur) (HL.Var hashId),
-                                        tableKeyEq keyShape (entryKey cur) (HL.Var keyId),
-                                        intLit 0L),
-                                    HL.Seq(HL.Set(resultId, cur), HL.Set(curId, intLit 0L)),
-                                    HL.Set(curId, entryNext cur))),
-                            result)))
+            let tableId, keyId, hashId = table "find_table", key "find_key", hash "find_hash"
+            let body = findHashedBody (HL.Var tableId) (HL.Var keyId) (HL.Var hashId)
             structural.Defs.Add(fns.FindHashed, HL.Params.plain [ tableId; keyId; hashId ], None, body)
 
         // Find (table, key)
         let () =
-            let tableId, keyId = table "find_table", key "find_key"
-            structural.Defs.Add(
-                fns.Find,
-                HL.Params.plain [ tableId; keyId ],
-                None,
-                HL.PlainClosureCall(HL.Var fns.FindHashed, [ HL.Var tableId; HL.Var keyId; tableKeyHash keyShape (HL.Var keyId) ]))
+            let tableId, keyId, hashId = table "find_table", key "find_key", hash "find_hash"
+            let body =
+                HL.Let(
+                    [ hashId ],
+                    tableKeyHash keyShape (HL.Var keyId),
+                    findHashedBody (HL.Var tableId) (HL.Var keyId) (HL.Var hashId))
+            structural.Defs.Add(fns.Find, HL.Params.plain [ tableId; keyId ], None, body)
 
         // AddNew (table, key, value, hash)
         let () =
