@@ -7322,7 +7322,7 @@ let private clearHeapWorldContextSlots () =
         let slotOffset = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + int64 slot * 8L
         writeCtx64 (int slotOffset) 0L
 
-let initHeapState () =
+let initHeapStateCore (skipTables: bool) =
     // Initialize the JS heap if not already done
     if Js.Runtime.Heap.globalHeap.IsNone then
         Js.Runtime.Heap.initDefault()
@@ -7340,43 +7340,46 @@ let initHeapState () =
     writeCtx(int ContextOffsets.AllocEnd) (nurseryAllocLimit (heap.FromSpaceBase()) (int64 heap.SpaceSize))
     writeCtx(int ContextOffsets.HeapBase) heapBase
     writeCtx64 (int ContextOffsets.ShapeTableBase) shapeTableBase
-    // A world that is initialized again (resetEngineForTesting) reuses the shape
-    // table from index 0. The collector treats the name of EVERY descriptor slot of
-    // every block below ShapeCount as a root, not only the first PropCount, so a
-    // block must not keep the descriptors of the shape that had its index in the
-    // previous world: their names are heap offsets of that world, and the collector
-    // would "copy" whatever lies at those offsets now and write a forwarding marker
-    // into the middle of a live object. Rewinding ShapeCount always clears the
-    // abandoned blocks (here, cloneRuntimeImage and JsTabContext.ResetForNavigation).
-    clearShapeTableRange 0L (readCtx64 (int ContextOffsets.ShapeCount))
-    writeCtx64 (int ContextOffsets.ShapeCount) 0L
-    clearHeapWorldContextSlots()
-    Js.Runtime.NameSymbols.installInContext()
-    Js.Runtime.Context.initNativeSideTables()
-    Js.Runtime.Context.initNativeHiddenShapeTable()
-    Js.Runtime.Context.initNativeShapeTransitionTable()
-    Js.Runtime.Builtins.resetNamedShapeFanoutTable()
-    Js.Runtime.Builtins.resetIcYoungDirtyTable()
-    // Static registry shapes occupy reserved low table indexes. Seed them before
-    // runtime allocation so JIT-created shapes cannot overwrite base descriptors.
-    syncShapeTable Js.Object.Shape.registry
-    writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.IcSlots.getICDataBase())
-    writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.IcSlots.getICSlotCount())
-    // Initialize validity cells for proto IC caching
-    writeCtx64 (int ContextOffsets.ValidityCellBase) (int64 validityCellPtr)
-    writeCtx64 (int ContextOffsets.ValidityCellLimit) (int64 (getValidityCellSize()))
-    writeCtx64 (int ContextOffsets.NextValidityCell) 4L  // start at byte offset 4 (offset 0 is sentinel)
-    // Initialize GC semispace fields
-    Js.Runtime.Gc.initGcFields heapBase heap.SpaceSize (heap.OldGenBase()) (heap.OldGenEnd())
-    // Initialize console output buffer
-    Js.Runtime.Context.initConsoleOutput()
-    Js.Runtime.Context.initRegexScratch()
-    // Pin UCD trie data and store pointer in context for JIT regex unicode support
-    writeCtx64 (int ContextOffsets.UcdBaseAddr) (int64 Rbt.Unicode.UcdJit.baseAddr)
-    writeCtx64 (int ContextOffsets.UcdCoreOff) (int64 Rbt.Unicode.UcdJit.coreOffset)
-    writeCtx64 (int ContextOffsets.UcdBprpOff) (int64 Rbt.Unicode.UcdJit.bprpOffset)
-    writeCtx64 (int ContextOffsets.RangeErrorValue) 0L
+    if not skipTables then
+        // A world that is initialized again (resetEngineForTesting) reuses the shape
+        // table from index 0. The collector treats the name of EVERY descriptor slot of
+        // every block below ShapeCount as a root, not only the first PropCount, so a
+        // block must not keep the descriptors of the shape that had its index in the
+        // previous world: their names are heap offsets of that world, and the collector
+        // would "copy" whatever lies at those offsets now and write a forwarding marker
+        // into the middle of a live object. Rewinding ShapeCount always clears the
+        // abandoned blocks (here, cloneRuntimeImage and JsTabContext.ResetForNavigation).
+        clearShapeTableRange 0L (readCtx64 (int ContextOffsets.ShapeCount))
+        writeCtx64 (int ContextOffsets.ShapeCount) 0L
+        clearHeapWorldContextSlots()
+        Js.Runtime.NameSymbols.installInContext()
+        Js.Runtime.Context.initNativeSideTables()
+        Js.Runtime.Context.initNativeHiddenShapeTable()
+        Js.Runtime.Context.initNativeShapeTransitionTable()
+        Js.Runtime.Builtins.resetNamedShapeFanoutTable()
+        Js.Runtime.Builtins.resetIcYoungDirtyTable()
+        // Static registry shapes occupy reserved low table indexes. Seed them before
+        // runtime allocation so JIT-created shapes cannot overwrite base descriptors.
+        syncShapeTable Js.Object.Shape.registry
+        writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.IcSlots.getICDataBase())
+        writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.IcSlots.getICSlotCount())
+        // Initialize validity cells for proto IC caching
+        writeCtx64 (int ContextOffsets.ValidityCellBase) (int64 validityCellPtr)
+        writeCtx64 (int ContextOffsets.ValidityCellLimit) (int64 (getValidityCellSize()))
+        writeCtx64 (int ContextOffsets.NextValidityCell) 4L  // start at byte offset 4 (offset 0 is sentinel)
+        // Initialize GC semispace fields
+        Js.Runtime.Gc.initGcFields heapBase heap.SpaceSize (heap.OldGenBase()) (heap.OldGenEnd())
+        // Initialize console output buffer
+        Js.Runtime.Context.initConsoleOutput()
+        Js.Runtime.Context.initRegexScratch()
+        // Pin UCD trie data and store pointer in context for JIT regex unicode support
+        writeCtx64 (int ContextOffsets.UcdBaseAddr) (int64 Rbt.Unicode.UcdJit.baseAddr)
+        writeCtx64 (int ContextOffsets.UcdCoreOff) (int64 Rbt.Unicode.UcdJit.coreOffset)
+        writeCtx64 (int ContextOffsets.UcdBprpOff) (int64 Rbt.Unicode.UcdJit.bprpOffset)
+        writeCtx64 (int ContextOffsets.RangeErrorValue) 0L
     Js.Runtime.Roots.publishNativeRootTableToContext()
+
+let initHeapState () = initHeapStateCore false
 
 /// Initialize heap state for a specific tab's heap and shape table.
 /// Used by JsTabContext to set up a new tab's context without affecting global state.

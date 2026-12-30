@@ -1068,11 +1068,17 @@ let ensureJitInitialized() =
             | None -> new JitCompiler(256 * 1024 * 1024)  // 256 MB
         loadedRuntimeExtension <- snapshotLoaded |> Option.bind (fun loaded -> loaded.RuntimeExtension)
         loadedRuntimeExtensionApplied <- false
+        let useDirectBrowserImage =
+            match loadedRuntimeExtension with
+            | Some extension ->
+                extension.BrowserRuntimeImage.IsSome
+                && Environment.GetEnvironmentVariable "JS_SNAPSHOT_READONLY" = "1"
+            | None -> false
         if Js.Runtime.Heap.globalHeap.IsNone then
             // Larger default heap reduces GC pressure in large benchmark programs.
             // Override with JS_HEAP_SIZE_MB to force smaller heaps while debugging GC.
             Js.Runtime.Heap.init(getConfiguredHeapSizeBytes ())
-        initHeapState()
+        initHeapStateCore useDirectBrowserImage
         Js.Runtime.Snapshot.phaseProbe "runtime.heap-init"
         // Snapshot covers only the slow JIT-compile artifacts (compiled
         // builtins, IC slow path, GC trampoline, TypeError stub). Heap, context,
@@ -1207,10 +1213,6 @@ let ensureJitInitialized() =
             | None -> ()
             | Some snapPath ->
                 saveRuntimeExtensionSnapshot snapPath jit [||] "base" |> ignore
-        let useDirectBrowserImage =
-            loadedRuntimeExtensionApplied
-            && browserRuntimeImage.IsSome
-            && Environment.GetEnvironmentVariable "JS_SNAPSHOT_READONLY" = "1"
         if useDirectBrowserImage then
             cloneRuntimeImageFrom browserRuntimeImage
             Js.Runtime.Builtins.bumpTypedArrayCacheEpoch ()

@@ -1205,7 +1205,7 @@ let load (path: string) : LoadedSnapshot =
     if arm64SnapshotsDisabled () then
         raise (PlatformNotSupportedException "Runtime snapshots are not enabled on AArch64 yet (JS_SNAPSHOT_ARM64=1 enables them)")
     phaseProbe "snapshot.load.start"
-    use fs = File.OpenRead(path)
+    use fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 262144)
     use r = new BinaryReader(fs)
     // Header
     let magicBytes = readBytes r MAGIC.Length
@@ -1444,7 +1444,7 @@ let load (path: string) : LoadedSnapshot =
 /// restoring any process-global runtime state. Large code/heap blocks are
 /// traversed in the file rather than copied into a second heap.
 let validateForPublication (path: string) (requiredThunkLabels: string[]) : unit =
-    use fs = File.OpenRead(path)
+    use fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 262144)
     use r = new BinaryReader(fs)
     let invalid message = failwithf "Invalid snapshot for publication: %s" message
     let remaining () = fs.Length - fs.Position
