@@ -379,10 +379,113 @@ let beforeCse : FunctionPass list =
       { Name = "fsharp-smi-repack-fold"
         Run = fun body -> if smiRepackFoldEnabled() then foldSmiRepacks body else body, emptyStats } ]
 
+let private floatBoxUnboxFoldEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_FLOAT_BOX_UNBOX") <> "0"
+
+let private isFloatBoxRawPrim prim =
+    primopBuiltinName prim = Some "fsharp_float_box_raw"
+
+let private isFloatUnboxRawPrim prim =
+    primopBuiltinName prim = Some "fsharp_float_unbox_raw"
+
+let private removeEnvBindings (names: VReg list) (env: Map<VReg, Atom>) =
+    if env.IsEmpty || names.IsEmpty then env
+    else
+        let mutable next = env
+        for v in names do
+            if next.ContainsKey v then next <- Map.remove v next
+        if next.IsEmpty then next
+        else
+            let bad = System.Collections.Generic.HashSet<VReg>(names)
+            let mutable filtered = next
+            for KeyValue(k, a) in next do
+                match a with
+                | Vreg rv when bad.Contains rv -> filtered <- Map.remove k filtered
+                | _ -> ()
+            filtered
+
+/// Fold `fsharp_float_unbox_raw(fsharp_float_box_raw(bits)) -> bits` (bit-exact across
+/// -0.0, ±Inf, and NaN payloads) and drop dead `fsharp_float_box_raw` bindings.
+/// Runs iteratively on an explicit stack to handle very large EngineSnapshot functions.
+let private foldFloatBoxUnbox (expr: Expr) =
+    let work = System.Collections.Generic.Stack<struct (Expr * Map<VReg, Atom> * int * int64)>()
+    let results = ResizeArray<Expr>()
+    let mutable folds = 0L
+    let visit e env = work.Push(struct (e, env, -1, 0L))
+    visit expr Map.empty
+    while work.Count > 0 do
+        let struct (node, env, first, beforeFolds) = work.Pop()
+        if first < 0 then
+            let node', childEnvs =
+                match node with
+                | LetPrim(u, prim, [Vreg b], rest) when isFloatUnboxRawPrim prim ->
+                    match Map.tryFind b env with
+                    | Some bits ->
+                        folds <- folds + 1L
+                        LetAtom(u, bits, rest), [env]
+                    | None ->
+                        node, [env]
+                | LetPrim(boxed, prim, [bits], _) when isFloatBoxRawPrim prim ->
+                    let nextEnv = Map.add boxed bits env
+                    node, [nextEnv]
+                | LetPrim(dst, _, _, _) ->
+                    let nextEnv = if env.ContainsKey dst then Map.remove dst env else env
+                    node, [nextEnv]
+                | LetAtom(alias, Vreg src, _) ->
+                    let nextEnv =
+                        match Map.tryFind src env with
+                        | Some bits -> Map.add alias bits env
+                        | None -> if env.ContainsKey alias then Map.remove alias env else env
+                    node, [nextEnv]
+                | LetAtom(dst, _, _) ->
+                    let nextEnv = if env.ContainsKey dst then Map.remove dst env else env
+                    node, [nextEnv]
+                | Loop(loopVars, _, _, _, _) ->
+                    let innerEnv = removeEnvBindings loopVars env
+                    // initValues, condition, body, after (keep safe for any child count)
+                    let children = snd (exprStep node)
+                    node, (List.init children.Length (fun _ -> innerEnv))
+                | Label _ | MultiLabel _ ->
+                    // Conservative: clear tracked box map across arbitrary join/label boundaries
+                    // except simple straight-line dead-box removal still works bottom-up.
+                    let children = snd (exprStep node)
+                    node, (List.init children.Length (fun _ -> Map.empty))
+                | _ ->
+                    let children = snd (exprStep node)
+                    node, (List.init children.Length (fun _ -> env))
+            let children = snd (exprStep node')
+            match children with
+            | [] -> results.Add node'
+            | _ ->
+                work.Push(struct (node', env, results.Count, folds))
+                let arr = List.toArray children
+                let envArr = List.toArray childEnvs
+                for i = arr.Length - 1 downto 0 do
+                    let ce = if i < envArr.Length then envArr.[i] else Map.empty
+                    visit arr.[i] ce
+        else
+            let rebuilt =
+                if beforeFolds = folds then node
+                else
+                    let mutable i = first
+                    mapChildren (fun _ -> let c = results.[i] in i <- i + 1; c) node
+            results.RemoveRange(first, results.Count - first)
+            let finalNode =
+                match rebuilt with
+                | LetPrim(boxed, prim, [_], body')
+                    when isFloatBoxRawPrim prim && not (smiFoldExprUsesVReg boxed body') ->
+                    folds <- folds + 1L
+                    body'
+                | _ -> rebuilt
+            results.Add finalNode
+    results.[0], emptyStats
+
 /// Run right after the generic CSE.
 let afterCse : FunctionPass list =
     [ { Name = "fsharp-byte-array-lane-fold"
-        Run = fun body -> if byteArrayLaneFoldEnabled() then foldByteArrayLaneReads body else body, emptyStats } ]
+        Run = fun body -> if byteArrayLaneFoldEnabled() then foldByteArrayLaneReads body else body, emptyStats }
+      { Name = "fsharp-float-box-unbox-fold"
+        Run = fun body -> if floatBoxUnboxFoldEnabled() then foldFloatBoxUnbox body else body, emptyStats } ]
 
 let private forwardFSharpAggregateCse (ctx: CseBuiltinContext) : CseBuiltinRewrite option =
     if not (fsharpAggregateFieldForwardEnabled ()) then

@@ -873,7 +873,8 @@ let private stringCompareOrdinalLeaf =
     perTargetLeaf (fun () ->
         HC.asmBytes (fun a ->
             let equal, less, greater = a.NewLabel(), a.NewLabel(), a.NewLabel()
-            let scan, diff, prefix, lengths = a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
+            let loop64, tailCheck, scan, diff, prefix, lengths =
+                a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
             let restore, doneLabel = a.NewLabel(), a.NewLabel()
             let left, right = t1, t2
             a.Branch(CCmp(Eq, W64, left, Rg right), equal)
@@ -896,6 +897,19 @@ let private stringCompareOrdinalLeaf =
             a.Emit(HC.Mc.zero i)
             a.Branch(CZero lenA, prefix)
             a.Branch(CZero lenB, prefix)
+            a.Branch(CCmp(LtU, W64, lenA, Imm 4L), scan)
+            a.Branch(CCmp(LtU, W64, lenB, Imm 4L), scan)
+            a.Bind loop64
+            a.Emit(Masm.load W64 false res (HC.Str.charAt left i))
+            a.Emit(Masm.load W64 false ch (HC.Str.charAt right i))
+            a.Branch(CCmp(Ne, W64, res, Rg ch), scan)
+            a.Emit(Masm.alu Add W64 i i (Imm 4L))
+            a.Emit(Masm.alu Add W64 res i (Imm 4L))
+            a.Branch(CCmp(GtU, W64, res, Rg lenA), tailCheck)
+            a.Branch(CCmp(LeU, W64, res, Rg lenB), loop64)
+            a.Bind tailCheck
+            a.Branch(CCmp(GeU, W64, i, Rg lenA), prefix)
+            a.Branch(CCmp(GeU, W64, i, Rg lenB), prefix)
             a.Bind scan
             a.Emit(Masm.load W16 false res (HC.Str.charAt left i))
             a.Emit(Masm.load W16 false ch (HC.Str.charAt right i))
@@ -945,24 +959,25 @@ let private stringHashLeaf =
                 a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel(), a.NewLabel()
             a.Branch(CCmp(Eq, W64, res, Imm HC.Value.nullBits), isNull)
             HC.Value.branchUnlessHeapRefShort a res nonRef
-            let saved = List.take 4 callerSavedAllocatableRegs
-            let len, i, ch, acc = saved[0], saved[1], saved[2], saved[3]
+            let saved = List.take 1 callerSavedAllocatableRegs
+            let endPtr = saved[0]
             a.Emit(Masm.push saved)
-            a.Emit(HC.Obj.absFromRef res res)
-            a.Emit(HC.Str.loadLength len res)
-            a.Emit(movImmBytes acc 5381L)
-            a.Emit(HC.Mc.zero i)
-            a.Branch(CZero len, restore)
+            a.Emit(HC.Obj.absFromRef t1 res)
+            a.Emit(HC.Str.loadLength t2 t1)
+            a.Emit(movImmBytes res 5381L)
+            a.Branch(CZero t2, restore)
+            a.Emit(Masm.alu Shl W64 t2 t2 (Imm 1L))
+            a.Emit(Masm.alu Add W64 t1 t1 (Imm (int64 HC.Str.dataOffset)))
+            a.Emit(Masm.alu Add W64 endPtr t1 (Rg t2))
             a.Bind loopHead
-            a.Emit(Masm.load W16 false ch (HC.Str.charAt res i))
-            a.Emit(Masm.alu Shl W64 t1 acc (Imm 5L))
-            a.Emit(Masm.alu Add W64 acc t1 (Rg acc))
-            a.Emit(Masm.alu Xor W64 acc acc (Rg ch))
-            a.Emit(Masm.alu And W64 acc acc (Imm 0x7FFFFFFFL))
-            a.Emit(Masm.alu Add W64 i i (Imm 1L))
-            a.Branch(CCmp(LtU, W64, i, Rg len), loopHead)
+            a.Emit(Masm.alu Shl W64 t2 res (Imm 5L))
+            a.Emit(Masm.alu Add W64 res res (Rg t2))
+            a.Emit(Masm.load W16 false t2 (Mem.at t1 0))
+            a.Emit(Masm.alu Xor W64 res res (Rg t2))
+            a.Emit(Masm.alu And W64 res res (Imm 0x7FFFFFFFL))
+            a.Emit(Masm.alu Add W64 t1 t1 (Imm 2L))
+            a.Branch(CCmp(LtU, W64, t1, Rg endPtr), loopHead)
             a.Bind restore
-            a.Emit(Masm.mov W64 res acc)
             a.Emit(Masm.pop saved)
             a.Jump(doneLabel, false)
             a.Bind nonRef

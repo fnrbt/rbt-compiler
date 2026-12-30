@@ -321,6 +321,17 @@ let mmapShared (fd: int) (size: int64) (offset: int64) : nativeint =
         failIpc "mmap"
     ptr
 
+/// Map a shared read-only view of a file descriptor.
+let mmapReadOnly (fd: int) (size: int64) (offset: int64) : nativeint =
+    if size <= 0L then
+        invalidArg (nameof size) "size must be positive"
+    if offset < 0L then
+        invalidArg (nameof offset) "offset must be non-negative"
+    let ptr = Native.mmap(0n, unativeint size, Native.PROT_READ, Native.MAP_SHARED, fd, offset)
+    if ptr = nativeint -1 then
+        failIpc "mmap"
+    ptr
+
 /// Unmap a shared memory mapping.
 let munmapShared (ptr: nativeint) (size: int64) : unit =
     if ptr <> 0n && ptr <> nativeint -1 && size > 0L then
