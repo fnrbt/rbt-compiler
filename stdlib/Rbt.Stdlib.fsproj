@@ -2,7 +2,7 @@
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <PackageId>Rbt.Stdlib</PackageId>
-    <Description>Portable pure-F# standard library modules (BitConverter, Calendar, Collections, Trig, Text, BigInt, Json, Compression) for .NET and rbt-os.</Description>
+    <Description>Portable pure-F# standard library modules (BitConverter, Calendar, Collections, Trig, Text, BigInt, Json, Compression) and Rbt.Pipe zero-copy streaming runtime for .NET and rbt-os.</Description>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="BitConverter.fs" />
@@ -14,5 +14,6 @@
     <Compile Include="BigInt.fs" />
     <Compile Include="Json.fs" />
     <Compile Include="Compression.fs" />
+    <Compile Include="Pipe.fs" />
   </ItemGroup>
 </Project>
