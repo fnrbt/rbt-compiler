@@ -565,6 +565,13 @@ let stringPack : NativeBuiltins.Pack =
                     i <- i + 1L
                 Str.finish result
         @>
+        NativeBuiltins.define batch "fsharp_string_alloc" <@ fun (len: Val) ->
+            let n = int64 (decodeSmi len)
+            if n <= 0L then Str.literal ""
+            else
+                let r = Str.create n
+                Str.finish r
+        @>
         let maxStringLength = Js.QuoteLang.TypedPtr.PrebuiltRangeError.MaxStringLength
         let invalidSize = NativeBuiltins.InvalidBlockSizeReason
         NativeBuiltins.define batch "fsharp_string_from_utf8" <@ fun (src: int64) (len: int64) ->

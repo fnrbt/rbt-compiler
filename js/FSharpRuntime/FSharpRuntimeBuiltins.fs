@@ -94,6 +94,14 @@ let private defineAll () =
         heap_bytes_alloc (int64 (decodeSmi len)) 1L
     @>
 
+    define "fsharp_string_alloc" <@ fun (len: Val) ->
+        let n = int64 (decodeSmi len)
+        if n <= 0L then Str.literal ""
+        else
+            let r = Str.create n
+            Str.finish r
+    @>
+
     let slotsBlockTag = Js.QuoteLang.TypedPtr.Offsets.SlotsBlockTag
     let bytesBlockTag = Js.QuoteLang.TypedPtr.Offsets.BytesBlockTag
     let blockLengthOff = Js.QuoteLang.TypedPtr.Offsets.BlockLength

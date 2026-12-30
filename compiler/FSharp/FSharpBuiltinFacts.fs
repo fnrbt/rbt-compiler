@@ -51,7 +51,8 @@ let facts : (string * PackBuiltinFacts) list =
           "fsharp_char_to_string"
           "fsharp_float_box_raw"
           "fsharp_int64_to_string"
-          "fsharp_resize_array_new" ]
+          "fsharp_resize_array_new"
+          "fsharp_string_alloc" ]
       // The builtins named in the generic tables before the pack mechanism, with what those said.
       group fsharp [
           "fsharp_array_wb"

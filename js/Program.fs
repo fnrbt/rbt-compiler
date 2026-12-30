@@ -541,7 +541,7 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
     Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.GcOldCurBase) (int64 oldCurBase)
     Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.GcOldSpaceSize) (int64 heap.OldSpaceSize)
     Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.GcOldLimit)
-        (min (int64 oldCurBase + int64 heap.OldSpaceSize) (int64 oldCurBase + image.OldUsedBytes + 134217728L))
+        (min (int64 oldCurBase + int64 heap.OldSpaceSize) (int64 oldCurBase + image.OldUsedBytes + 268435456L))
     Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.GcPendingLarge) 0L
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTableBase) (Js.Compile.Compile.getShapeTableBase())
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICDataBase) (Js.Compile.IcSlots.getICDataBase())

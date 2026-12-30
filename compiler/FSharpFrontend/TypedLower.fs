@@ -6867,7 +6867,7 @@ and private tryDocumentWorldNative (mfv: FSharpMemberOrFunctionOrValue) : string
         match mfv.CompiledName with
         | "store64" | "dwIndexOf" | "dwSubstring" | "dwStringEquals" | "dwObjectStringEquals"
         | "dwCreateElement" | "dwCreateTextNode" | "dwAppendChild" | "dwIsNull"
-        | "hostBufferLength" | "hostBufferBytes" | "hostBuilderBegin" | "hostBuilderCodeUnit"
+        | "hostBufferLength" | "hostBufferBytes" | "hostBufferUtf16" | "hostBuilderBegin" | "hostBuilderCodeUnit"
         | "hostBuilderCommit" | "hostBuilderAbort" | "hostBuilderByte" | "hostBuilderBytes" | "hostBufferRelease" | "hostQuery"
         | "loadDocumentState" | "storeDocumentState" as name -> Some name
         | _ -> None
@@ -6982,6 +6982,24 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
                             (sharedAbiValue "browser_buffer_copy_bytes"
                                 [ dwTaggedInt (HL.Var chainId); HL.Var bytesId; dwTaggedInt (HL.Var offsetId) ])
                             (HL.Var bytesId))))
+        | "hostBufferUtf16", [ chain; offset; count ] ->
+            let chainId, offsetId, countId, strId =
+                freshIdent "host_chain", freshIdent "host_offset", freshIdent "host_count", freshIdent "host_str"
+            let! chain = int64Of chain
+            let! offset = int64Of offset
+            let! count = int64Of count
+            return HL.Let(
+                [ chainId ], chain,
+                HL.Let(
+                    [ offsetId ], offset,
+                    HL.Let(
+                        [ countId ], count,
+                        HL.Let(
+                            [ strId ], call "fsharp_string_alloc" [ dwTaggedInt (HL.Var countId) ],
+                            emitIgnored
+                                (sharedAbiValue "browser_buffer_copy_utf16"
+                                    [ dwTaggedInt (HL.Var chainId); HL.Var strId; dwTaggedInt (HL.Var offsetId) ])
+                                (HL.Var strId)))))
         | "hostBuilderBegin", ([] | [ _ ]) -> return dwUntagInt (sharedAbiValue "browser_buffer_builder_begin" [])
         | "hostBuilderCodeUnit", [ builder; codeUnit ] ->
             let! builder = taggedInt64Of builder
