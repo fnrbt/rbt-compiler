@@ -22,6 +22,7 @@
     <Compile Include="CpsOptimizeTests.fs" />
     <Compile Include="LinearCpsOptimizeTests.fs" />
     <Compile Include="SsaDeadPhiTests.fs" />
+    <Compile Include="DominatorsTests.fs" />
     <Compile Include="CfgAssemblyTests.fs" />
     <Compile Include="CpsEmitTests.fs" />
     <Compile Include="ClosureConvertRawFloatTests.fs" />

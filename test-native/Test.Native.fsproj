@@ -20,6 +20,7 @@
     <Compile Include="..\test-cps\CpsOptimizeTests.fs" Link="CpsOptimizeTests.fs" />
     <Compile Include="..\test-cps\LinearCpsOptimizeTests.fs" Link="LinearCpsOptimizeTests.fs" />
     <Compile Include="..\test-cps\SsaDeadPhiTests.fs" Link="SsaDeadPhiTests.fs" />
+    <Compile Include="..\test-cps\DominatorsTests.fs" Link="DominatorsTests.fs" />
     <Compile Include="..\test-cps\CfgAssemblyTests.fs" Link="CfgAssemblyTests.fs" />
     <Compile Include="..\test-cps\CpsEmitTests.fs" Link="CpsEmitTests.fs" />
     <Compile Include="..\test-cps\ClosureConvertRawFloatTests.fs" Link="ClosureConvertRawFloatTests.fs" />

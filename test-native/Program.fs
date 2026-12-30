@@ -22,6 +22,7 @@ let main _ =
           "CpsOptimizeTests", TestCps.CpsOptimizeTests.runAll
           "LinearCpsOptimizeTests", TestCps.LinearCpsOptimizeTests.runAll
           "SsaDeadPhiTests", TestCps.SsaDeadPhiTests.runAll
+          "DominatorsTests", TestCps.DominatorsTests.runAll
           "ClosureConvertRawFloatTests", TestCps.ClosureConvertRawFloatTests.runAll
           "MasmTests", TestCps.MasmTests.runAll
           "Arm64EncodingTests", TestCps.Arm64EncodingTests.runAll
