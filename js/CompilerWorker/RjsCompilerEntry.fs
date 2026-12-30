@@ -249,6 +249,8 @@ let private tiering flags : BaselineV4.TieringOptions option =
                         JsIRToHL.tryCompileTierLoopWithEnvs globals locals parents fn loop names)
             }
 
+let mutable private sessionShapeReg = Js.Object.Shape.ShapeRegistry()
+
 let private compileRequestCore (req: RjsCompileRequest) (srcShmBase: nativeint) (srcShmBytes: int) (codeInShm: bool) : RjsCompileResponse =
     // Tier requests can be speculative. A concurrent baseline request may
     // overtake one; never rewind the session or cache speculative addresses.
@@ -257,13 +259,19 @@ let private compileRequestCore (req: RjsCompileRequest) (srcShmBase: nativeint) 
         BaselineV4.resetProcessLocalCachesForTesting ()
         PageTier.resetWorkerRoutines ()
         JsIRToHL.Feedback.reset (req.Flags &&& ReqFlagCallFeedback <> 0u)
+        sessionShapeReg <- Js.Object.Shape.ShapeRegistry()
     RjsSession.beginRequest req
     let jit = RjsJitCompiler()
 
-    let shapeReg = Js.Object.Shape.ShapeRegistry()
-    shapeReg.SyncCounter(int64 req.NextShapeCounter)
+    let startShapeCounter = int64 req.NextShapeCounter
+    let shapeReg = sessionShapeReg
+    if shapeReg.NextCounter > startShapeCounter then
+        shapeReg.ResetCounter(startShapeCounter)
+    shapeReg.SyncCounter(startShapeCounter)
     Js.Object.Shape.registry <- shapeReg
-    let entryVa, unsupported, words =
+    let mutable succeeded = false
+    try
+      let entryVa, unsupported, words =
         match req.Kind with
         | KindLazyFunctionBody ->
             uint64 (BaselineV4.compileWorkerLazyBody jit shapeReg (int req.EntryModuleIndex)), 0u, 0u
@@ -284,10 +292,10 @@ let private compileRequestCore (req: RjsCompileRequest) (srcShmBase: nativeint) 
             Js.Runtime.FuncTable.registerCodePositions (int64 addr) result.Code.Length "" (ResizeArray result.Positions)
             uint64 addr, uint32 result.UnsupportedCount, uint32 result.WordCount
         | kind -> failwithf "unknown compiler request kind %d" kind
-    let entryOff =
+      let entryOff =
         if entryVa >= RjsSession.codeVaCursor then uint32 (entryVa - RjsSession.codeVaCursor)
         else 0u
-    for sh in shapeReg.ShapesFromCounter(int64 req.NextShapeCounter) do
+      for sh in shapeReg.ShapesFromCounter(startShapeCounter) do
         let firstPropIdx = uint32 RjsSession.shapePropsOut.Count
         for KeyValue(propName, slotIdx) in sh.PropertyMap do
             let struct (symId, strBits, propHash) = RjsSession.internNameInfo propName
@@ -306,13 +314,14 @@ let private compileRequestCore (req: RjsCompileRequest) (srcShmBase: nativeint) 
             FirstPropIdx = firstPropIdx
             OverflowStart = 0u
         }
-    let funcPatches = RjsSession.buildFuncSlotPatches ()
-    let totalCodeLen = RjsSession.codeLen
-    if not speculative && Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1" then
+      let funcPatches = RjsSession.buildFuncSlotPatches ()
+      let totalCodeLen = RjsSession.codeLen
+      if not speculative && Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1" then
         Console.Error.WriteLine($"[base-code] {totalCodeLen} {RjsSession.lazyStubsOut.Count}")
-    if not speculative then lastCodeVaEnd <- req.CodeVaCursor + uint64 totalCodeLen
-    let useShmCode = codeInShm && totalCodeLen > 0
-    {
+      if not speculative then lastCodeVaEnd <- req.CodeVaCursor + uint64 totalCodeLen
+      let useShmCode = codeInShm && totalCodeLen > 0
+      succeeded <- true
+      {
         Status = StatusOk
         ErrorMessage = ""
         UnsupportedCount = unsupported
@@ -343,7 +352,10 @@ let private compileRequestCore (req: RjsCompileRequest) (srcShmBase: nativeint) 
         CodeBlocks = RjsSession.codeBlocksOut.ToArray()
         PosEntries = RjsSession.posEntriesOut.ToArray()
         ModuleExports = RjsSession.moduleExportsOut.ToArray()
-    }
+      }
+    finally
+      if speculative || not succeeded then
+        shapeReg.ResetCounter(startShapeCounter)
 
 let compileRequest (req: RjsCompileRequest) : RjsCompileResponse =
     compileRequestCore req 0n 0 false

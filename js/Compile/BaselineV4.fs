@@ -9861,14 +9861,15 @@ and private compileFunctionBodyIntoSlot
     let fn = concrete
     if JsIRToHL.Feedback.enabled && layout.Tiering.IsSome then
         JsIRToHL.Feedback.targets.[funcIdx] <- fn
-    let slowConstruct = fn.Kind <> Ordinary || fn.IsArrow || fn.IsMethod || fnUsesNewTarget fn
+    let usesNewTarget = fnUsesNewTarget fn
+    let slowConstruct = fn.Kind <> Ordinary || fn.IsArrow || fn.IsMethod || usesNewTarget
 #if RJS_COMPILER_WORKER
     Js.Runtime.FuncTable.updateMetaSlowConstruct funcIdx slowConstruct
 #else
     let metaCell = nativeint (Js.Runtime.FuncTable.metaBaseAddress + int64 funcIdx * 16L)
     let curMeta = Marshal.ReadInt32(metaCell)
     let updatedMeta =
-        if (curMeta &&& Js.Runtime.FuncTable.metaConstructor) <> 0 && fnUsesNewTarget fn then curMeta ||| metaSlowConstruct
+        if (curMeta &&& Js.Runtime.FuncTable.metaConstructor) <> 0 && usesNewTarget then curMeta ||| metaSlowConstruct
         else curMeta &&& ~~~metaSlowConstruct
     if updatedMeta <> curMeta then
         Marshal.WriteInt32(metaCell, updatedMeta)
@@ -9904,7 +9905,7 @@ and private compileFunctionBodyIntoSlot
         declarationOrderedLocalNames layout fn.SelfBinding fn.Parameters fn.RestParameter fn.Body
     let emitter = {
         Jit = jit
-        Buffer = B4Asm()
+        Buffer = B4Asm.FunctionBody()
         Locals = System.Collections.Generic.Dictionary<string, int32>()
         Layout = layout
         FunctionName = Js.Compile.JsIR.canonicalFunctionName fn
@@ -11513,7 +11514,7 @@ let private compileProgramWithOptionsLocked
     let struct (snapshotLocals, _) = declarationOrderedLocalNames layout None [] None program.Body
     let emitter = {
         Jit = jit
-        Buffer = B4Asm()
+        Buffer = B4Asm.FunctionBody()
         Locals = System.Collections.Generic.Dictionary<string, int32>()
         Layout = layout
         FunctionName = Js.Compile.JsIR.ScriptFunctionName
@@ -11670,6 +11671,7 @@ let private compileProgramWithOptionsLocked
             emitter.Buffer.PatchAllHere(emitter.ReturnPatches)
             emitReturnRaxWithEpilogue emitter
             emitFrameSetupStubs emitter
+            use _ = emitter.Buffer.Asm.Buffer
             emitter.Buffer.ToArray(), emitter.Buffer.ExternalSites)
     let profile =
         match profileAcc with
