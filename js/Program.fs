@@ -780,19 +780,20 @@ let private ensureQuoteBuiltinsRegistered () =
         quoteBuiltinsRegistered <- true
         Js.QuoteLang.Compile.registerBuiltinAssembly (typeof<Js.QuoteLang.ArrayRuntime.ArrayPrototypeBrand>.Assembly)
 
-let private cloneRuntimeImageFrom (source: RuntimeImage option) =
+let private cloneRuntimeImageFromCore (isColdFirstWorld: bool) (source: RuntimeImage option) =
     // Shape ids are reused after a world reset: drop the array-iteration
     // pristine check's (shapeId, slot) inline cache.
     Js.Runtime.BuiltinRegistry.resetArrayIterPristineCache()
     match source with
     | None -> () // Runtime image is created by ensureJitInitialized.
     | Some image ->
-        // These caches can contain compiled code with heap constants from the
-        // previous mutable world. Builtin/JIT registrations remain shared.
-        Js.Compile.BaselineV4.invalidatePageTiers()
-        pageSnippetCache.Clear()
-        Js.Compile.BaselineV4.invalidateAllICSlots()
-        Js.Runtime.ObjectDef.clearPerWorldCaches()
+        if not isColdFirstWorld then
+            // These caches can contain compiled code with heap constants from the
+            // previous mutable world. Builtin/JIT registrations remain shared.
+            Js.Compile.BaselineV4.invalidatePageTiers()
+            pageSnippetCache.Clear()
+            Js.Compile.BaselineV4.invalidateAllICSlots()
+            Js.Runtime.ObjectDef.clearPerWorldCaches()
         let oldShapeCount = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
         Marshal.Copy(image.ContextBytes, 0, Js.Runtime.Context.contextPtr, image.ContextBytes.Length)
         Js.Runtime.Context.initNativeSideTables()
@@ -814,7 +815,8 @@ let private cloneRuntimeImageFrom (source: RuntimeImage option) =
         if image.ValidityBytes.Length > 0 then
             Js.Runtime.Context.ensureValidityCellCapacity image.ValidityBytes.Length
             Marshal.Copy(image.ValidityBytes, 0, Js.Runtime.Context.validityCellPtr, image.ValidityBytes.Length)
-        Js.Compile.Compile.clearShapeTableRange image.ShapeCount oldShapeCount
+        if oldShapeCount > image.ShapeCount then
+            Js.Compile.Compile.clearShapeTableRange image.ShapeCount oldShapeCount
         let imageAllocPtr = Js.Runtime.Heap.get().HeapBase + nativeint image.AllocPtrOffset
         Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) imageAllocPtr
         Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount) image.ShapeCount
@@ -828,6 +830,9 @@ let private cloneRuntimeImageFrom (source: RuntimeImage option) =
         Js.Runtime.RuntimeWorld.clearNativeRootTableForNewWorld()
         Js.Runtime.Context.markNativeSideTablesDirty ()
         Js.Runtime.Builtins.markRuntimeTablesDirty ()
+
+let private cloneRuntimeImageFrom (source: RuntimeImage option) =
+    cloneRuntimeImageFromCore false source
 
 let private cloneRuntimeImage () =
     cloneRuntimeImageFrom runtimeImage
@@ -1214,7 +1219,7 @@ let ensureJitInitialized() =
             | Some snapPath ->
                 saveRuntimeExtensionSnapshot snapPath jit [||] "base" |> ignore
         if useDirectBrowserImage then
-            cloneRuntimeImageFrom browserRuntimeImage
+            cloneRuntimeImageFromCore true browserRuntimeImage
             Js.Runtime.Builtins.bumpTypedArrayCacheEpoch ()
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RegexLegacyInput) 0L
             Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.RegexLegacyCaptures) 0L
