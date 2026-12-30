@@ -2,11 +2,44 @@
 module Js.Asm.Encoding
 
 open System
+#if !RBT
 open System.Buffers.Binary
+#endif
 
 /// Code buffer for building functions: a plain growable byte buffer
 /// (target-neutral). Encode instructions with Masm / Asm.
 type CodeBuffer(?capacity: int, ?pooled: bool) =
+#if RBT
+    let initialCap = max 256 (defaultArg capacity 256)
+    let mutable buffer = Array.zeroCreate<byte> initialCap
+    let mutable position = 0
+
+    let copyBytes (src: byte[]) (srcOff: int) (dst: byte[]) (dstOff: int) (len: int) =
+        for i = 0 to len - 1 do
+            dst.[dstOff + i] <- src.[srcOff + i]
+
+    let ensureCapacity additionalBytes =
+        let needed = position + additionalBytes
+        if needed > buffer.Length then
+            let mutable newCapacity = buffer.Length * 2
+            while newCapacity < needed do
+                newCapacity <- newCapacity * 2
+            let next = Array.zeroCreate<byte> newCapacity
+            copyBytes buffer 0 next 0 position
+            buffer <- next
+
+    interface System.IDisposable with
+        member this.Dispose() = this.Dispose()
+
+    member _.Dispose() = ()
+
+    member _.RawBuffer = buffer
+
+    member _.Emit(bytes: byte[]) =
+        ensureCapacity bytes.Length
+        copyBytes bytes 0 buffer position bytes.Length
+        position <- position + bytes.Length
+#else
     let isPooled = defaultArg pooled false
     let initialCap = max 256 (defaultArg capacity 256)
     let mutable buffer =
@@ -50,6 +83,7 @@ type CodeBuffer(?capacity: int, ?pooled: bool) =
         ensureCapacity bytes.Length
         bytes.CopyTo(buffer.AsSpan(position))
         position <- position + bytes.Length
+#endif
     member _.EmitByte(b: byte) =
         ensureCapacity 1
         buffer.[position] <- b
@@ -75,22 +109,50 @@ type CodeBuffer(?capacity: int, ?pooled: bool) =
     member _.Position = position
     member _.ToArray() =
         let result = Array.zeroCreate<byte> position
+#if RBT
+        copyBytes buffer 0 result 0 position
+#else
         System.Array.Copy(buffer, 0, result, 0, position)
+#endif
         result
 
     /// Patch bytes at a specific offset
     member _.PatchInt32(offset: int, value: int32) =
+#if RBT
+        buffer.[offset] <- byte value
+        buffer.[offset + 1] <- byte (value >>> 8)
+        buffer.[offset + 2] <- byte (value >>> 16)
+        buffer.[offset + 3] <- byte (value >>> 24)
+#else
         BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(offset), value)
+#endif
 
     member _.PatchInt64(offset: int, value: int64) =
+#if RBT
+        for i = 0 to 7 do
+            buffer.[offset + i] <- byte (value >>> (i * 8))
+#else
         BinaryPrimitives.WriteInt64LittleEndian(buffer.AsSpan(offset), value)
+#endif
 
     member _.EmitInt32(value: int32) =
         ensureCapacity 4
+#if RBT
+        buffer.[position] <- byte value
+        buffer.[position + 1] <- byte (value >>> 8)
+        buffer.[position + 2] <- byte (value >>> 16)
+        buffer.[position + 3] <- byte (value >>> 24)
+#else
         BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(position), value)
+#endif
         position <- position + 4
 
     member _.EmitInt64(value: int64) =
         ensureCapacity 8
+#if RBT
+        for i = 0 to 7 do
+            buffer.[position + i] <- byte (value >>> (i * 8))
+#else
         BinaryPrimitives.WriteInt64LittleEndian(buffer.AsSpan(position), value)
+#endif
         position <- position + 8

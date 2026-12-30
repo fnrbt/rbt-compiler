@@ -22,7 +22,9 @@
 module Js.Asm.X64Masm
 
 open System
+#if !RBT
 open System.Buffers.Binary
+#endif
 open Js.Asm.Machine
 open Js.Asm.BackendInterface
 
@@ -37,6 +39,9 @@ type private E() =
     let b = ResizeArray<byte>(32)
     let fixes = ResizeArray<struct (int * int)>()
     let labels = ResizeArray<int>()
+#if RBT
+    static member Scratch() = E()
+#else
     [<ThreadStatic; DefaultValue>]
     static val mutable private scratch: E
     static member Scratch() =
@@ -48,6 +53,7 @@ type private E() =
         else
             s.Reset()
             s
+#endif
     member _.Reset() =
         b.Clear()
         fixes.Clear()
@@ -86,7 +92,11 @@ type private E() =
         b.ToArray()
     member e.AppendTo(buf: Js.Asm.Encoding.CodeBuffer) =
         e.Resolve()
+#if RBT
+        buf.Emit(b.ToArray())
+#else
         buf.EmitSpan(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(b))
+#endif
 
 // ============================================================================
 // Generic encoder
@@ -217,7 +227,7 @@ let private aluOpInfo (op: AluOp) =
     | And -> 0x21, 4
     | Sub -> 0x29, 5
     | Xor -> 0x31, 6
-    | _ -> invalidArg "op" (sprintf "%A is not a basic ALU op" op)
+    | _ -> invalidArg "op" "not a basic ALU op"
 
 let private aluRR (e: E) (w: Width) (opc: int) (dst: Reg) (src: Reg) =
     ins1 e 0 (is64 w) opc (ri src) (Rm.R(ri dst))
@@ -241,7 +251,7 @@ let private imulRR (e: E) (w: Width) (dst: Reg) (src: Reg) =
     ins2 e 0 (is64 w) 0x0F 0xAF (ri dst) (Rm.R(ri src))
 
 let private checkIntWidth (w: Width) =
-    if w <> W32 && w <> W64 then invalidArg "w" (sprintf "integer operations are W32 or W64, not %A" w)
+    if w <> W32 && w <> W64 then invalidArg "w" (sprintf "integer operations are W32 or W64, not W%d" (Width.bits w))
 
 let private shiftExt (op: AluOp) =
     match op with
@@ -475,7 +485,7 @@ let private condTest (e: E) (c: Cond) : CC =
     | CMulOverflows(w, d, a, b) ->
         alu e true Mul w d a b
         CC.Simple 0x0
-    | other -> failwithf "X64Masm: unnormalized condition %A" other
+    | _ -> failwith "X64Masm: unnormalized condition"
 
 /// Jump to internal label `l` when the tested condition holds.
 let private jumpIf (e: E) (cc: CC) (l: int) =
@@ -929,8 +939,102 @@ let private jmpSite (e: E) (long: bool) =
         e.Byte 0xEB
         e.Byte 0
 
+/// Carry-chain ALU operation (ADD/SUB/ADC/SBB) preserving CF before the
+/// arithmetic instruction and leaving CF set by it afterwards.
+let private carryAlu (e: E) (opc: int) (ext: int) (commut: bool) (w: Width) (dst: Reg) (a: Reg) (b: Operand) =
+    checkIntWidth w
+    noSp "CarryAlu" [ dst; a ]
+    let w64 = is64 w
+    match b with
+    | Rg r ->
+        noSp "CarryAlu" [ r ]
+        if dst = a then aluRR e w opc dst r
+        elif dst = r && commut then aluRR e w opc dst a
+        elif dst = r then
+            let t = pickTemp [ dst; a; r ]
+            push e t
+            movRR e w t a
+            aluRR e w opc t r
+            movRR e w dst t
+            pop e t
+        else
+            movRR e w dst a
+            aluRR e w opc dst r
+    | Imm i ->
+        if not (w64 && not (fits32 i)) then
+            if dst <> a then movRR e w dst a
+            aluRI e w ext (Rm.R(ri dst)) i
+        else
+            let t = pickTemp [ dst; a ]
+            push e t
+            movabs e t (uint64 i)
+            if dst <> a then movRR e w dst a
+            aluRR e w opc dst t
+            pop e t
+
+/// 128-bit SSE2 vector helpers (VReg 0..15 -> XMM0..XMM15).
+let private movdqa (e: E) (dst: VReg) (src: VReg) =
+    if dst <> src then sse e 0x66 false 0x6F (int dst) (Rm.R(int src))
+
+let private vbinCommut (e: E) (opc: int) (dst: VReg) (a: VReg) (b: VReg) =
+    if dst = a then sse e 0x66 false opc (int dst) (Rm.R(int b))
+    elif dst = b then sse e 0x66 false opc (int dst) (Rm.R(int a))
+    else
+        movdqa e dst a
+        sse e 0x66 false opc (int dst) (Rm.R(int b))
+
+let private vbinNonCommut (e: E) (opc: int) (dst: VReg) (a: VReg) (b: VReg) =
+    if dst = a then sse e 0x66 false opc (int dst) (Rm.R(int b))
+    elif dst = b then
+        let t = [ 0 .. 15 ] |> List.find (fun x -> x <> int dst && x <> int a) |> enum<VReg>
+        aluRI e W64 5 (Rm.R(ri RSP)) 16L
+        sse e 0xF3 false 0x7F (int t) (Rm.M(Mem.at RSP 0)) // movdqu [rsp], t
+        movdqa e t a
+        sse e 0x66 false opc (int t) (Rm.R(int b))
+        movdqa e dst t
+        sse e 0xF3 false 0x6F (int t) (Rm.M(Mem.at RSP 0)) // movdqu t, [rsp]
+        aluRI e W64 0 (Rm.R(ri RSP)) 16L
+    else
+        movdqa e dst a
+        sse e 0x66 false opc (int dst) (Rm.R(int b))
+
+let private vshift (e: E) (ext: int) (lane: VLane) (dst: VReg) (src: VReg) (count: int) =
+    if count < 0 then invalidArg "count" (sprintf "X64Masm vector shift count must be non-negative: %d" count)
+    let laneBits, opc =
+        match lane with
+        | V16x8 -> 16, 0x71
+        | V32x4 -> 32, 0x72
+        | V64x2 -> 64, 0x73
+    if count >= laneBits then
+        sse e 0x66 false 0xEF (int dst) (Rm.R(int dst)) // pxor dst, dst
+    else
+        movdqa e dst src
+        if count > 0 then
+            sse e 0x66 false opc ext (Rm.R(int dst))
+            e.Byte count
+
+let private vrotl32 (e: E) (dst: VReg) (src: VReg) (count: int) =
+    let c = count &&& 31
+    if c = 0 then movdqa e dst src
+    else
+        let t = [ 0 .. 15 ] |> List.find (fun x -> x <> int dst && x <> int src) |> enum<VReg>
+        aluRI e W64 5 (Rm.R(ri RSP)) 16L
+        sse e 0xF3 false 0x7F (int t) (Rm.M(Mem.at RSP 0)) // movdqu [rsp], t
+        movdqa e t src
+        movdqa e dst src
+        sse e 0x66 false 0x72 6 (Rm.R(int dst)) // pslld dst, c
+        e.Byte c
+        sse e 0x66 false 0x72 2 (Rm.R(int t))   // psrld t, 32-c
+        e.Byte(32 - c)
+        sse e 0x66 false 0xEB (int dst) (Rm.R(int t)) // por dst, t
+        sse e 0xF3 false 0x6F (int t) (Rm.M(Mem.at RSP 0)) // movdqu t, [rsp]
+        aluRI e W64 0 (Rm.R(ri RSP)) 16L
+
 /// Throws when the host is x64 but lacks the instructions this backend emits.
 let private checkCpuBaseline =
+#if RBT
+    ()
+#else
     lazy
         (if not (Js.Asm.Target.hasExternalRuntime ()) && Js.Asm.Target.host = Js.Asm.Target.X64 then
             let missing =
@@ -940,9 +1044,12 @@ let private checkCpuBaseline =
                   if not System.Runtime.Intrinsics.X86.Sse41.IsSupported then "SSE4.1" ]
             if not missing.IsEmpty then
                 failwithf "x64 backend requires LZCNT, BMI1, POPCNT, SSE4.1; this CPU lacks %s" (String.concat ", " missing))
+#endif
 
 type X64Masm() =
+#if !RBT
     do checkCpuBaseline.Force()
+#endif
     interface IMasm with
         member _.Name = "x64"
 
@@ -1065,6 +1172,37 @@ type X64Masm() =
                     if signed then ins1 e 0 true 0x63 (ri dst) (Rm.R(ri src))
                     else movRR e W32 dst src
                 | W64 -> mov64 e dst src)
+
+        // ---- multi-limb carry-chain arithmetic ----
+        member _.AddFlags(w, dst, a, b) = bytesOf (fun e -> carryAlu e 0x01 0 true w dst a b)
+        member _.SubFlags(w, dst, a, b) = bytesOf (fun e -> carryAlu e 0x29 5 false w dst a b)
+        member _.Adc(w, dst, a, b) = bytesOf (fun e -> carryAlu e 0x11 2 true w dst a b)
+        member _.Sbb(w, dst, a, b) = bytesOf (fun e -> carryAlu e 0x19 3 false w dst a b)
+        member _.CarryToReg(dst) =
+            bytesOf (fun e ->
+                noSp "CarryToReg" [ dst ]
+                setcc e 0x2 dst
+                movzx8 e dst dst)
+        member _.BorrowToReg(dst) =
+            bytesOf (fun e ->
+                noSp "BorrowToReg" [ dst ]
+                setcc e 0x2 dst
+                movzx8 e dst dst)
+
+        // ---- 128-bit SIMD vectors (SSE2) ----
+        member _.VMov(dst, src) = bytesOf (fun e -> movdqa e dst src)
+        member _.VLoad(dst, mem) = bytesOf (fun e -> sse e 0xF3 false 0x6F (int dst) (Rm.M mem))
+        member _.VStore(mem, src) = bytesOf (fun e -> sse e 0xF3 false 0x7F (int src) (Rm.M mem))
+        member _.VXor(dst, a, b) = bytesOf (fun e -> vbinCommut e 0xEF dst a b)
+        member _.VAnd(dst, a, b) = bytesOf (fun e -> vbinCommut e 0xDB dst a b)
+        member _.VOr(dst, a, b) = bytesOf (fun e -> vbinCommut e 0xEB dst a b)
+        member _.VAdd32(dst, a, b) = bytesOf (fun e -> vbinCommut e 0xFE dst a b)
+        member _.VAdd64(dst, a, b) = bytesOf (fun e -> vbinCommut e 0xD4 dst a b)
+        member _.VSub32(dst, a, b) = bytesOf (fun e -> vbinNonCommut e 0xFA dst a b)
+        member _.VSub64(dst, a, b) = bytesOf (fun e -> vbinNonCommut e 0xFB dst a b)
+        member _.VShl(lane, dst, src, count) = bytesOf (fun e -> vshift e 6 lane dst src count)
+        member _.VShr(lane, dst, src, count) = bytesOf (fun e -> vshift e 2 lane dst src count)
+        member _.VRotl32(dst, src, count) = bytesOf (fun e -> vrotl32 e dst src count)
 
         // ---- conditions ----
         member _.SetCond(cond, dst) =
@@ -1216,7 +1354,14 @@ type X64Masm() =
         member _.PatchSite(code, codeOffset, site, siteAddr, targetAddr) =
             let i = siteIndex codeOffset site
             match site.Kind with
-            | Imm64 -> BinaryPrimitives.WriteUInt64LittleEndian(code.AsSpan(i + 2, 8), uint64 targetAddr)
+            | Imm64 ->
+#if RBT
+                let v = uint64 targetAddr
+                for k = 0 to 7 do
+                    code.[i + 2 + k] <- byte (v >>> (k * 8))
+#else
+                BinaryPrimitives.WriteUInt64LittleEndian(code.AsSpan(i + 2, 8), uint64 targetAddr)
+#endif
             | ShortBranch ->
                 let rel = relFor site siteAddr targetAddr
                 if not (fits8 rel) then failwithf "X64Masm.PatchSite: short branch at 0x%X cannot reach 0x%X (%d)" siteAddr targetAddr rel
@@ -1224,13 +1369,41 @@ type X64Masm() =
             | LongBranch | AddressOf ->
                 let rel = relFor site siteAddr targetAddr
                 if not (fits32 rel) then failwithf "X64Masm.PatchSite: rel32 site at 0x%X cannot reach 0x%X" siteAddr targetAddr
+#if RBT
+                let v = int rel
+                code.[i] <- byte v
+                code.[i + 1] <- byte (v >>> 8)
+                code.[i + 2] <- byte (v >>> 16)
+                code.[i + 3] <- byte (v >>> 24)
+#else
                 BinaryPrimitives.WriteInt32LittleEndian(code.AsSpan(i, 4), int rel)
+#endif
         member _.ReadSite(code, codeOffset, site, siteAddr) =
             let i = siteIndex codeOffset site
             match site.Kind with
-            | Imm64 -> int64 (BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(code, i + 2, 8)))
+            | Imm64 ->
+#if RBT
+                let mutable v = 0UL
+                for k = 0 to 7 do
+                    v <- v ||| (uint64 code.[i + 2 + k] <<< (k * 8))
+                int64 v
+#else
+                int64 (BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(code, i + 2, 8)))
+#endif
             | ShortBranch -> siteAddr + 1L + int64 (sbyte code.[i])
-            | LongBranch | AddressOf -> siteAddr + 4L + int64 (BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan(code, i, 4)))
+            | LongBranch | AddressOf ->
+#if RBT
+                let v =
+                    int (
+                        uint32 code.[i]
+                        ||| (uint32 code.[i + 1] <<< 8)
+                        ||| (uint32 code.[i + 2] <<< 16)
+                        ||| (uint32 code.[i + 3] <<< 24)
+                    )
+                siteAddr + 4L + int64 v
+#else
+                siteAddr + 4L + int64 (BinaryPrimitives.ReadInt32LittleEndian(ReadOnlySpan(code, i, 4)))
+#endif
         member _.SiteReaches(site, siteAddr, targetAddr) = reaches site siteAddr targetAddr
         member _.ShortReach = 127
         member _.LongReach = int64 Int32.MaxValue

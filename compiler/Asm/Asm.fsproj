@@ -2,9 +2,8 @@
 
   <PropertyGroup>
     <PackageId>Rbt.Compiler.Asm</PackageId>
-    <Description>Rbt native x64/ARM64 assembler, encoding, executable memory, and JIT runtime.</Description>
+    <Description>Rbt pure freestanding x64/ARM64 assembler, encoding, Masm, StructuredAsm, and AotObject.</Description>
     <TargetFramework>net10.0</TargetFramework>
-    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>
@@ -20,9 +19,6 @@
     <Compile Include="Backend.fs" />
     <Compile Include="AotObject.fs" />
     <Compile Include="StructuredAsm.fs" />
-    <Compile Include="Memory.fs" />
-    <Compile Include="LinuxIpc.fs" />
-    <Compile Include="Jit.fs" />
   </ItemGroup>
 
 

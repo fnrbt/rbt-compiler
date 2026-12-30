@@ -90,6 +90,14 @@ type CFunc = {
 /// Combine adjacent raw encodings once a block has been generated. Calls and
 /// address slots remain separate so their relocation and placement semantics
 /// are unchanged. Compacting in place also releases excess list capacity.
+let private copyByteSlice (src: byte[]) (srcOff: int) (dst: byte[]) (dstOff: int) (len: int) =
+#if RBT
+    for i = 0 to len - 1 do
+        dst.[dstOff + i] <- src.[srcOff + i]
+#else
+    System.Array.Copy(src, srcOff, dst, dstOff, len)
+#endif
+
 let compactBlockInstructions (block: CBlock) =
     let insns = block.Insns
     let mutable i = 0
@@ -117,7 +125,7 @@ let compactBlockInstructions (block: CBlock) =
                 for j = start to i - 1 do
                     match insns.[j] with
                     | CRaw part ->
-                        System.Array.Copy(part, 0, bytes, pos, part.Length)
+                        copyByteSlice part 0 bytes pos part.Length
                         pos <- pos + part.Length
                     | _ -> failwith "Invalid raw instruction run"
                 insns.[written] <- CRaw bytes
@@ -125,14 +133,41 @@ let compactBlockInstructions (block: CBlock) =
             insns.[written] <- instr
             i <- i + 1
         written <- written + 1
+#if !RBT
     if written < insns.Count then
         insns.RemoveRange(written, insns.Count - written)
     insns.TrimExcess()
+#else
+    if written < insns.Count then
+        let kept = Array.init written (fun k -> insns.[k])
+        insns.Clear()
+        for k = 0 to kept.Length - 1 do insns.Add(kept.[k])
+#endif
 
 /// Intern leaf bodies by identity within this compilation, not by a global
 /// name or executable address. The call and its target move together even
 /// when a snapshot's code segments are relocated independently.
 type LeafBlocks() =
+#if RBT
+    let calls = ResizeArray<byte[] * CInstr>()
+
+    member _.Call(blocks: ResizeArray<CBlock>, body: byte[]) =
+        let mutable found = ValueNone
+        let mutable i = 0
+        while found.IsNone && i < calls.Count do
+            let (k, c) = calls.[i]
+            if obj.ReferenceEquals(k, body) then found <- ValueSome c
+            i <- i + 1
+        match found with
+        | ValueSome call -> call
+        | ValueNone ->
+            let call = CCallLabel blocks.Count
+            let insns = ResizeArray<CInstr>(1)
+            insns.Add(CRaw body)
+            blocks.Add({ Insns = insns; BlockRefs = []; Term = Some CRet })
+            calls.Add(body, call)
+            call
+#else
     let calls = Dictionary<byte[], CInstr>(HashIdentity.Reference)
 
     member _.Call(blocks: ResizeArray<CBlock>, body: byte[]) =
@@ -145,6 +180,7 @@ type LeafBlocks() =
             blocks.Add({ Insns = insns; BlockRefs = []; Term = Some CRet })
             calls.Add(body, call)
             call
+#endif
 
 // ============================================================================
 // Lowering - AST → CFG
@@ -155,7 +191,11 @@ type private LowerCtx = {
     ModuleFuncs: Map<string, CFunc>  // Module-level functions for CallSym resolution
     Blocks: ResizeArray<CBlock>
     Leaves: LeafBlocks
+#if RBT
+    LabelScopes: ResizeArray<Dictionary<string, int>>
+#else
     LabelScopes: Stack<Dictionary<string, int>>
+#endif
     TopLevelLabels: Dictionary<string, int>  // Top-level labels for function calls
     PendingForwardJoinLabels: HashSet<string>
 }
@@ -187,11 +227,20 @@ let private setTerm (ctx: LowerCtx) (blockIdx: int) (term: CTerm) =
 let private resolveLabel (ctx: LowerCtx) (name: string) : int =
     // Walk scope stack from innermost to outermost, take first (innermost) match
     let mutable result = None
+#if RBT
+    let mutable si = ctx.LabelScopes.Count - 1
+    while result.IsNone && si >= 0 do
+        match ctx.LabelScopes.[si].TryGetValue(name) with
+        | true, idx -> result <- Some idx
+        | false, _ -> ()
+        si <- si - 1
+#else
     let mutable scopes = ctx.LabelScopes.GetEnumerator()
     while result.IsNone && scopes.MoveNext() do
         match scopes.Current.TryGetValue(name) with
         | true, idx -> result <- Some idx
         | false, _ -> ()
+#endif
     match result with
     | Some idx -> idx
     | None ->
@@ -232,7 +281,12 @@ let private lowerStmt (ctx: LowerCtx) (stmt: S) (cur: int) : int =
                     c <- newDeadBlock ctx
             elif next < 0 then
                 c <- newDeadBlock ctx
-            if next < 0 then ctx.LabelScopes.Pop() |> ignore
+            if next < 0 then
+#if RBT
+                ctx.LabelScopes.RemoveAt(ctx.LabelScopes.Count - 1)
+#else
+                ctx.LabelScopes.Pop() |> ignore
+#endif
         | Statement s ->
             match s with
             | Nil -> ()
@@ -283,7 +337,11 @@ let private lowerStmt (ctx: LowerCtx) (stmt: S) (cur: int) : int =
                         | _ -> newBlock ctx
                     scope.[label] <- entry
                     ctx.TopLevelLabels.[label] <- entry
+#if RBT
+                ctx.LabelScopes.Add(scope)
+#else
                 ctx.LabelScopes.Push(scope)
+#endif
                 if ctx.Blocks.[c].Term.IsNone then
                     setTerm ctx c (CJmp scope.[fst items.[0]])
                 // Keep the group's reserved continuation in block numbering order.
@@ -315,8 +373,10 @@ let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : 
             sLabelBlockCount <- sLabelBlockCount + 1
             sLabelItemCount <- sLabelItemCount + items.Length
             for (_, s) in items do countStack.Push(s)
+#if !RBT
     if sNodeCount > 100000 then
         eprintfn "[lowerToCfg] S tree: %d nodes, %d LabelBlocks, %d label items" sNodeCount sLabelBlockCount sLabelItemCount
+#endif
 
     // Pre-allocate based on S tree size (each label item + deadblocks ≈ 2.5 blocks)
     let estimatedBlocks = sLabelItemCount * 3 + 100
@@ -325,17 +385,25 @@ let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : 
         ModuleFuncs = moduleFuncs
         Blocks = ResizeArray<CBlock>(estimatedBlocks)
         Leaves = LeafBlocks()
+#if RBT
+        LabelScopes = ResizeArray<Dictionary<string, int>>()
+#else
         LabelScopes = Stack<Dictionary<string, int>>()
+#endif
         TopLevelLabels = Dictionary<string, int>(sLabelItemCount)
         PendingForwardJoinLabels = HashSet<string>()
     }
 
     // Create entry block
+#if !RBT
     let swLower = System.Diagnostics.Stopwatch.StartNew()
+#endif
     let entry = newBlock ctx
     let cur = lowerStmt ctx body entry
+#if !RBT
     if sNodeCount > 100000 then
         eprintfn "[lowerToCfg] lowerStmt took %dms for %d blocks" swLower.ElapsedMilliseconds ctx.Blocks.Count
+#endif
 
     // Implicit ret if unterminated
     let lastBlock = ctx.Blocks.[cur]
@@ -343,14 +411,19 @@ let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : 
         setTerm ctx cur CRet
 
     if ctx.PendingForwardJoinLabels.Count > 0 then
-        let missing = ctx.PendingForwardJoinLabels |> Seq.head
+        let mutable missing = ""
+        for s in ctx.PendingForwardJoinLabels do
+            if missing = "" then missing <- s
         failwithf "Undefined label '%s' in %s" missing ctx.FuncName
 
+    let mutable roots = Set.empty
+    for v in ctx.TopLevelLabels.Values do
+        roots <- Set.add v roots
     let labelMap: IReadOnlyDictionary<string, int> = ctx.TopLevelLabels
     { Blocks = ctx.Blocks.ToArray()
       Entry = entry
       LabelMap = labelMap
-      PlacementRoots = ctx.TopLevelLabels.Values |> Set.ofSeq }
+      PlacementRoots = roots }
 
 // ============================================================================
 // Passes - Optimization and placement
@@ -413,9 +486,15 @@ type private BlockOrder = {
 
 let private blockPlacement (func: CFunc) (isRoot: bool[]) : BlockOrder =
     let calls index =
-        func.Blocks.[index].Insns.Exists(function
-            | CCallAddr _ | CCallLabel _ | CCallRelative _ | CCallExternalSym _ | CCallSym _ | CSafepointMark _ -> true
-            | _ -> false)
+        let insns = func.Blocks.[index].Insns
+        let mutable found = false
+        let mutable i = 0
+        while not found && i < insns.Count do
+            match insns.[i] with
+            | CCallAddr _ | CCallLabel _ | CCallRelative _ | CCallExternalSym _ | CCallSym _ | CSafepointMark _ -> found <- true
+            | _ -> ()
+            i <- i + 1
+        found
     // Iterative DFS ordering from entry
     let n = func.Blocks.Length
     let visited = Array.zeroCreate<bool> n
@@ -434,7 +513,14 @@ let private blockPlacement (func: CFunc) (isRoot: bool[]) : BlockOrder =
                 succs.Clear()
                 for tgt in func.Blocks.[idx].BlockRefs do
                     succs.Add(tgt)
-                succs.Reverse()
+                let mutable lo = 0
+                let mutable hi = succs.Count - 1
+                while lo < hi do
+                    let tmp = succs.[lo]
+                    succs.[lo] <- succs.[hi]
+                    succs.[hi] <- tmp
+                    lo <- lo + 1
+                    hi <- hi - 1
 
                 match func.Blocks.[idx].Term with
                 | Some (CJmp tgt) -> succs.Add(tgt)
@@ -635,12 +721,16 @@ let private jumpRelaxation (forms: Forms) (func: CFunc) (ordering: BlockOrder) (
 let private emitCore (backend: IBackend) (func: CFunc) : byte[] * ResizeArray<Masm.ExternalSite> * ResizeArray<AotObject.SymbolReloc> * Map<string, int> * Map<int, int> =
     let masm = Backend.masmOf backend
     // Run optimization passes
+#if !RBT
     let sw = System.Diagnostics.Stopwatch.StartNew()
+#endif
     let isRoot = Array.zeroCreate<bool> func.Blocks.Length
     isRoot.[func.Entry] <- true
     for idx in func.PlacementRoots do isRoot.[idx] <- true
     runBranchFolding func isRoot
+#if !RBT
     let t0 = sw.ElapsedMilliseconds
+#endif
     let ordering = blockPlacement func isRoot
     // The instructions and branch encodings do not change during relaxation.
     // Encode/size each block once instead of rescanning it on every pass.
@@ -665,7 +755,9 @@ let private emitCore (backend: IBackend) (func: CFunc) : byte[] * ResizeArray<Ma
     let relocs = ResizeArray<AotObject.SymbolReloc>()
     let safepointOffsets = Dictionary<int, int>()
 
+#if !RBT
     let t1 = sw.ElapsedMilliseconds
+#endif
     let code = Array.zeroCreate<byte> estimatedCodeSize
     let mutable cursor = 0
     let reserveBytes length =
@@ -677,7 +769,7 @@ let private emitCore (backend: IBackend) (func: CFunc) : byte[] * ResizeArray<Ma
         pos
     let appendBytes (bytes: byte[]) =
         let pos = reserveBytes bytes.Length
-        System.Array.Copy(bytes, 0, code, pos, bytes.Length)
+        copyByteSlice bytes 0 code pos bytes.Length
         pos
 
     /// Place an encoded transfer and point its site at `target` (a block).
@@ -741,24 +833,26 @@ let private emitCore (backend: IBackend) (func: CFunc) : byte[] * ResizeArray<Ma
             if not useFallThrough then
                 place (jmpForm forms sizes.Secondary) f
         | None ->
+#if !RBT
             eprintfn "[structured-asm] block %d reached without terminator; emitting implicit ret" idx
+#endif
             appendBytes forms.Ret |> ignore
 
     if cursor <> code.Length then
         failwithf "Structured assembly emitted %d bytes, expected %d" cursor code.Length
 
+#if !RBT
     let t2 = sw.ElapsedMilliseconds
     if t2 > 1000L then
         eprintfn "      [emit] blocks=%d branchFold=%dms placement=%dms emitCode=%dms codeSize=%d" func.Blocks.Length t0 (t1-t0) (t2-t1) code.Length
+#endif
     // Materialize the independent output map only after final block offsets are known.
-    let labelOffsets =
-        func.LabelMap
-        |> Seq.map (fun kv -> kv.Key, blockOffsets.[kv.Value])
-        |> Map.ofSeq
-    let safepoints =
-        safepointOffsets
-        |> Seq.map (fun kv -> kv.Key, kv.Value)
-        |> Map.ofSeq
+    let mutable labelOffsets = Map.empty
+    for kv in func.LabelMap do
+        labelOffsets <- Map.add kv.Key blockOffsets.[kv.Value] labelOffsets
+    let mutable safepoints = Map.empty
+    for kv in safepointOffsets do
+        safepoints <- Map.add kv.Key kv.Value safepoints
     (code, externals, relocs, labelOffsets, safepoints)
 
 /// Emit a CFG with symbolic relocations and safepoint code offsets in addition to external sites.
@@ -785,6 +879,10 @@ let emit (backend: IBackend) (func: CFunc) : byte[] =
 
 /// Compile structured assembly to machine code (single function)
 let compile (backend: IBackend) (funcName: string) (body: S) : byte[] =
+#if RBT
+    let cfg = lowerToCfg funcName Map.empty body
+    emit backend cfg
+#else
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let cfg = lowerToCfg funcName Map.empty body
     let t0 = sw.ElapsedMilliseconds
@@ -793,3 +891,4 @@ let compile (backend: IBackend) (funcName: string) (body: S) : byte[] =
     if t1 > 1000L then
         eprintfn "    [asm] %s: blocks=%d lowerCfg=%dms emit=%dms codeSize=%d" funcName cfg.Blocks.Length t0 (t1-t0) code.Length
     code
+#endif

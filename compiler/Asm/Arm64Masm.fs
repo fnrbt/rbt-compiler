@@ -42,7 +42,7 @@ type private Code() =
     member _.EA(arr: uint32[]) = ws.AddRange arr
     member _.Count = ws.Count
     member _.Set(i: int, w: uint32) = ws.[i] <- w
-    member _.Bytes = A.toBytes ws
+    member _.Bytes = A.toBytesArray (ws.ToArray())
 
 let private phys (r: Reg) = A.Regs.abstractMap.[int r]
 
@@ -52,12 +52,13 @@ let private gp (r: Reg) =
     phys r
 
 let private fpr (f: FReg) = int f
+let private vpr (v: VReg) = int v
 
 let private is64of (w: Width) =
     match w with
     | W64 -> true
     | W32 -> false
-    | _ -> invalidArg "w" (sprintf "integer operations are W32 or W64 (got %A)" w)
+    | _ -> invalidArg "w" (sprintf "integer operations are W32 or W64 (got W%d)" (Width.bits w))
 
 let private log2Scale (s: int) =
     match s with
@@ -355,7 +356,7 @@ let private emitFlags (c: Code) (cond: Cond) : AC =
             c.E(A.cmpRegExt true X16 X16 A.Extend.SXTW)
             c.E(A.movReg false (gp dst) X16)
         AC.NE
-    | other -> invalidArg "cond" (sprintf "unnormalized condition %A" other)
+    | _ -> invalidArg "cond" "unnormalized condition"
 
 /// cbz/cbnz candidate: (branch-if-zero, is64, reg).
 let private cbzForm (cond: Cond) =
@@ -439,13 +440,13 @@ type Arm64Masm() =
         member _.MovImm(w, dst, imm) =
             let rd = gp dst
             match w with
-            | W64 -> A.toBytes (A.movImm true rd (uint64 imm))
-            | W32 -> A.toBytes (A.movImm false rd (uint64 imm))
-            | W16 -> A.toBytes (A.movImm false rd (uint64 imm &&& 0xFFFFUL))
-            | W8 -> A.toBytes (A.movImm false rd (uint64 imm &&& 0xFFUL))
+            | W64 -> A.toBytesArray (A.movImm true rd (uint64 imm))
+            | W32 -> A.toBytesArray (A.movImm false rd (uint64 imm))
+            | W16 -> A.toBytesArray (A.movImm false rd (uint64 imm &&& 0xFFFFUL))
+            | W8 -> A.toBytesArray (A.movImm false rd (uint64 imm &&& 0xFFUL))
 
         member _.MovImm64Fixed(dst, imm) =
-            A.toBytes (A.movImm64Fixed (gp dst) imm), { Kind = Imm64; Pos = 0 }
+            A.toBytesArray (A.movImm64Fixed (gp dst) imm), { Kind = Imm64; Pos = 0 }
 
         // ---- memory ----
         member _.Load(w, signed, dst, mem) =
@@ -584,6 +585,126 @@ type Arm64Masm() =
                 | false, W32 -> A.uxtw rd rn
                 | _, W64 -> A.movReg true rd rn)
 
+        // ---- multi-limb carry-chain arithmetic ----
+        member _.AddFlags(w, dst, a, b) =
+            let c = Code()
+            let is64 = is64of w
+            let rd = gp dst
+            let ra = gp a
+            match b with
+            | Rg r -> c.E(A.addsReg is64 rd ra (gp r))
+            | Imm i ->
+                let v = truncImm is64 i
+                if v >= 0L && v <= 4095L then c.E(A.addsImm is64 rd ra (int v))
+                else
+                    c.EA(A.movImm is64 X16 (uint64 v))
+                    c.E(A.addsReg is64 rd ra X16)
+            c.Bytes
+
+        member _.SubFlags(w, dst, a, b) =
+            let c = Code()
+            let is64 = is64of w
+            let rd = gp dst
+            let ra = gp a
+            match b with
+            | Rg r -> c.E(A.subsReg is64 rd ra (gp r))
+            | Imm i ->
+                let v = truncImm is64 i
+                if v >= 0L && v <= 4095L then c.E(A.subsImm is64 rd ra (int v))
+                else
+                    c.EA(A.movImm is64 X16 (uint64 v))
+                    c.E(A.subsReg is64 rd ra X16)
+            c.Bytes
+
+        member _.Adc(w, dst, a, b) =
+            let c = Code()
+            let is64 = is64of w
+            let rd = gp dst
+            let ra = gp a
+            match b with
+            | Rg r -> c.E(A.adcs is64 rd ra (gp r))
+            | Imm i ->
+                c.EA(A.movImm is64 X16 (uint64 (truncImm is64 i)))
+                c.E(A.adcs is64 rd ra X16)
+            c.Bytes
+
+        member _.Sbb(w, dst, a, b) =
+            let c = Code()
+            let is64 = is64of w
+            let rd = gp dst
+            let ra = gp a
+            match b with
+            | Rg r -> c.E(A.sbcs is64 rd ra (gp r))
+            | Imm i ->
+                c.EA(A.movImm is64 X16 (uint64 (truncImm is64 i)))
+                c.E(A.sbcs is64 rd ra X16)
+            c.Bytes
+
+        member _.CarryToReg(dst) = single (A.cset true (gp dst) AC.HS)
+        member _.BorrowToReg(dst) = single (A.cset true (gp dst) AC.LO)
+
+        // ---- 128-bit SIMD vectors (NEON) ----
+        member _.VMov(dst, src) =
+            if dst = src then [||]
+            else single (A.movV16 (vpr dst) (vpr src))
+
+        member _.VLoad(dst, mem) =
+            let c = Code()
+            let am = address c 16 mem
+            fldst c true 16 (vpr dst) am
+            c.Bytes
+
+        member _.VStore(mem, src) =
+            let c = Code()
+            let am = address c 16 mem
+            fldst c false 16 (vpr src) am
+            c.Bytes
+
+        member _.VXor(dst, a, b) = single (A.veor16b (vpr dst) (vpr a) (vpr b))
+        member _.VAnd(dst, a, b) = single (A.vand16b (vpr dst) (vpr a) (vpr b))
+        member _.VOr(dst, a, b) = single (A.vorr16b (vpr dst) (vpr a) (vpr b))
+        member _.VAdd32(dst, a, b) = single (A.vadd4s (vpr dst) (vpr a) (vpr b))
+        member _.VAdd64(dst, a, b) = single (A.vadd2d (vpr dst) (vpr a) (vpr b))
+        member _.VSub32(dst, a, b) = single (A.vsub4s (vpr dst) (vpr a) (vpr b))
+        member _.VSub64(dst, a, b) = single (A.vsub2d (vpr dst) (vpr a) (vpr b))
+
+        member _.VShl(lane, dst, src, count) =
+            if count < 0 then invalidArg "count" (sprintf "Arm64Masm vector shift count must be non-negative: %d" count)
+            let vd = vpr dst
+            let vn = vpr src
+            let laneBits = match lane with V16x8 -> 16 | V32x4 -> 32 | V64x2 -> 64
+            if count >= laneBits then single (A.veor16b vd vd vd)
+            elif count = 0 then (if dst = src then [||] else single (A.movV16 vd vn))
+            else
+                single (
+                    match lane with
+                    | V16x8 -> A.vshl8h vd vn count
+                    | V32x4 -> A.vshl4s vd vn count
+                    | V64x2 -> A.vshl2d vd vn count)
+
+        member _.VShr(lane, dst, src, count) =
+            if count < 0 then invalidArg "count" (sprintf "Arm64Masm vector shift count must be non-negative: %d" count)
+            let vd = vpr dst
+            let vn = vpr src
+            let laneBits = match lane with V16x8 -> 16 | V32x4 -> 32 | V64x2 -> 64
+            if count >= laneBits then single (A.veor16b vd vd vd)
+            elif count = 0 then (if dst = src then [||] else single (A.movV16 vd vn))
+            else
+                single (
+                    match lane with
+                    | V16x8 -> A.vushr8h vd vn count
+                    | V32x4 -> A.vushr4s vd vn count
+                    | V64x2 -> A.vushr2d vd vn count)
+
+        member _.VRotl32(dst, src, count) =
+            let c = count &&& 31
+            let vd = vpr dst
+            let vn = vpr src
+            if c = 0 then
+                if dst = src then [||] else single (A.movV16 vd vn)
+            else
+                A.toBytesArray [| A.vshl4s V16 vn c; A.vushr4s vd vn (32 - c); A.vorr16b vd vd V16 |]
+
         // ---- conditions ----
         member _.SetCond(cond, dst) =
             let c = Code()
@@ -698,7 +819,7 @@ type Arm64Masm() =
                 c.E(A.fccmp d vn vn A.Nzcv.N AC.GE)            // GE iff also ordered
                 c.E(A.movz true X17 0x8000 3)
                 c.E(A.csel true rd X16 X17 AC.GE)
-            | _, _, _ -> invalidArg "w" (sprintf "FloatToInt width %A" w)
+            | _, _, _ -> invalidArg "w" (sprintf "FloatToInt width W%d" (Width.bits w))
             c.Bytes
 
         member _.FBitsToReg(p, dst, src) = single (A.fmovFromFp (p = Double) (gp dst) (fpr src))
@@ -794,10 +915,10 @@ type Arm64Masm() =
         member _.AlignSp() = [||]
 
         member _.EnterFrame() =
-            A.toBytes [| A.stpX A.PairMode.Pre A.Regs.FP A.Regs.LR R31 -16; A.movSp A.Regs.FP R31 |]
+            A.toBytesArray [| A.stpX A.PairMode.Pre A.Regs.FP A.Regs.LR R31 -16; A.movSp A.Regs.FP R31 |]
 
         member _.LeaveFrame() =
-            A.toBytes [| A.movSp R31 A.Regs.FP; A.ldpX A.PairMode.Post A.Regs.FP A.Regs.LR R31 16 |]
+            A.toBytesArray [| A.movSp R31 A.Regs.FP; A.ldpX A.PairMode.Post A.Regs.FP A.Regs.LR R31 16 |]
 
         // ---- control flow ----
         member _.CallReg(target) = single (A.blr (gp target))
@@ -833,10 +954,10 @@ type Arm64Masm() =
         member _.CallRel() = single (A.bl 0), { Kind = LongBranch; Pos = 0 }
 
         member _.CallAbs() =
-            A.toBytes (Array.append (A.movImm64Fixed X16 0UL) [| A.blr X16 |]), { Kind = Imm64; Pos = 0 }
+            A.toBytesArray (Array.append (A.movImm64Fixed X16 0UL) [| A.blr X16 |]), { Kind = Imm64; Pos = 0 }
 
         member _.JumpAbs() =
-            A.toBytes (Array.append (A.movImm64Fixed X16 0UL) [| A.br X16 |]), { Kind = Imm64; Pos = 0 }
+            A.toBytesArray (Array.append (A.movImm64Fixed X16 0UL) [| A.br X16 |]), { Kind = Imm64; Pos = 0 }
 
         member _.LeaRel(dst) = single (A.adr (gp dst) 0), { Kind = AddressOf; Pos = 0 }
 
@@ -847,7 +968,8 @@ type Arm64Masm() =
             | kind ->
                 let off = targetAddr - siteAddr
                 if not (reaches kind off) then
-                    invalidArg "targetAddr" (sprintf "Arm64Masm.PatchSite: %A site at 0x%X cannot reach 0x%X (offset %d)" kind siteAddr targetAddr off)
+                    let kindName = match kind with ShortBranch -> "ShortBranch" | LongBranch -> "LongBranch" | AddressOf -> "AddressOf" | Imm64 -> "Imm64"
+                    invalidArg "targetAddr" (sprintf "Arm64Masm.PatchSite: %s site at 0x%X cannot reach 0x%X (offset %d)" kindName siteAddr targetAddr off)
                 A.patchPcRel code idx (int off)
 
         member _.ReadSite(code, codeOffset, site, siteAddr) =
@@ -867,7 +989,7 @@ type Arm64Masm() =
 
         member _.Nops(bytes) =
             if bytes < 0 || bytes % 4 <> 0 then invalidArg "bytes" (sprintf "Nops %d: not a multiple of 4" bytes)
-            A.toBytes (Array.create (bytes / 4) (A.nop ()))
+            A.toBytesArray (Array.create (bytes / 4) (A.nop ()))
 
         member _.InstrAlign = 4
         member _.SpinHint() = single (A.yieldHint ())
@@ -875,7 +997,7 @@ type Arm64Masm() =
 
         member _.CopyBytes(dstPtr, srcPtr, count) =
             let pd, ps, pc = gp dstPtr, gp srcPtr, gp count
-            A.toBytes [|
+            A.toBytesArray [|
                 A.cmpImm true pc 8                            // 0
                 A.bcond AC.LO (6 * 4)                         // 1 -> 7
                 A.ldstPost A.LdSt.Load 8 X16 ps 8             // 2
@@ -891,7 +1013,7 @@ type Arm64Masm() =
 
         member _.FillBytes(dstPtr, value, count) =
             let pd, pv, pc = gp dstPtr, gp value, gp count
-            A.toBytes [|
+            A.toBytesArray [|
                 A.uxtb X16 pv                                 // 0
                 A.orrRegS true X16 X16 X16 A.Shift.LSL 8      // 1
                 A.orrRegS true X16 X16 X16 A.Shift.LSL 16     // 2

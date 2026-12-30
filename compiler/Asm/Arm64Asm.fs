@@ -8,7 +8,9 @@
 module Js.Asm.Arm64Asm
 
 open System
+#if !RBT
 open System.Buffers.Binary
+#endif
 
 // ============================================================================
 // Registers
@@ -74,23 +76,44 @@ module Cond =
 let inline private u (x: int) = uint32 x
 let inline private r5 (x: int) = uint32 (x &&& 31)
 
-let toBytes (words: uint32 seq) : byte[] =
-    let ws = Seq.toArray words
+let toBytesArray (ws: uint32[]) : byte[] =
     let arr = Array.zeroCreate<byte> (ws.Length * 4)
     for i in 0 .. ws.Length - 1 do
-        BinaryPrimitives.WriteUInt32LittleEndian(arr.AsSpan(i * 4), ws.[i])
+        let w = ws.[i]
+        let p = i * 4
+        arr.[p] <- byte w
+        arr.[p + 1] <- byte (w >>> 8)
+        arr.[p + 2] <- byte (w >>> 16)
+        arr.[p + 3] <- byte (w >>> 24)
     arr
+
+let toBytes (words: uint32 seq) : byte[] =
+    toBytesArray (Seq.toArray words)
 
 let inline word (w: uint32) : byte[] =
-    let arr = Array.zeroCreate<byte> 4
-    BinaryPrimitives.WriteUInt32LittleEndian(arr.AsSpan(), w)
-    arr
+    [| byte w; byte (w >>> 8); byte (w >>> 16); byte (w >>> 24) |]
 
 let readWord (code: byte[]) (pos: int) : uint32 =
-    BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlySpan(code, pos, 4))
+    uint32 code.[pos]
+    ||| (uint32 code.[pos + 1] <<< 8)
+    ||| (uint32 code.[pos + 2] <<< 16)
+    ||| (uint32 code.[pos + 3] <<< 24)
 
 let writeWord (code: byte[]) (pos: int) (w: uint32) =
-    BinaryPrimitives.WriteUInt32LittleEndian(code.AsSpan(pos, 4), w)
+    code.[pos] <- byte w
+    code.[pos + 1] <- byte (w >>> 8)
+    code.[pos + 2] <- byte (w >>> 16)
+    code.[pos + 3] <- byte (w >>> 24)
+
+let private popCount64 (x: uint64) : int =
+#if RBT
+    let mutable v = x
+    v <- v - ((v >>> 1) &&& 0x5555555555555555UL)
+    v <- (v &&& 0x3333333333333333UL) + ((v >>> 2) &&& 0x3333333333333333UL)
+    int ((((v + (v >>> 4)) &&& 0x0F0F0F0F0F0F0F0FUL) * 0x0101010101010101UL) >>> 56)
+#else
+    System.Numerics.BitOperations.PopCount x
+#endif
 
 let inline private sfBit (is64: bool) = if is64 then 0x80000000u else 0u
 
@@ -184,7 +207,7 @@ let tryEncodeBitmask (is64: bool) (value: uint64) : (int * int * int) option =
         while result.IsNone && r < size do
             // Rotating left by r gives a value of the form 0..01..1 (ones at the bottom)?
             let candidate = rotr elt ((size - r) % size)   // rotate left by r
-            let ones = System.Numerics.BitOperations.PopCount candidate
+            let ones = popCount64 candidate
             if ones > 0 && ones < size && candidate = ((1UL <<< ones) - 1UL) then
                 // elt = ROR(ones-run, r)
                 let immr = r
@@ -223,22 +246,39 @@ let movImm (is64: bool) (rd: int) (value: uint64) : uint32[] =
     let value = if is64 then value else value &&& 0xFFFFFFFFUL
     let halves = if is64 then 4 else 2
     let hw i = int ((value >>> (16 * i)) &&& 0xFFFFUL)
-    let zeroCount = Seq.init halves hw |> Seq.filter ((=) 0) |> Seq.length
-    let onesCount = Seq.init halves hw |> Seq.filter ((=) 0xFFFF) |> Seq.length
     if value = 0UL then [| movz is64 rd 0 0 |]
     else
+        let mutable zeroCount = 0
+        let mutable onesCount = 0
+        for i = 0 to halves - 1 do
+            let h = hw i
+            if h = 0 then zeroCount <- zeroCount + 1
+            if h = 0xFFFF then onesCount <- onesCount + 1
         let viaMov =
             if onesCount > zeroCount then
-                // MOVN of the first non-0xFFFF halfword, then MOVK the rest.
-                let first = Seq.init halves id |> Seq.tryFind (fun i -> hw i <> 0xFFFF) |> Option.defaultValue 0
-                [| yield movn is64 rd (~~~(hw first) &&& 0xFFFF) first
-                   for i in 0 .. halves - 1 do
-                       if i <> first && hw i <> 0xFFFF then yield movk is64 rd (hw i) i |]
+                let mutable first = 0
+                let mutable found = false
+                for i = 0 to halves - 1 do
+                    if not found && hw i <> 0xFFFF then
+                        first <- i
+                        found <- true
+                let out = ResizeArray<uint32>(halves)
+                out.Add(movn is64 rd (~~~(hw first) &&& 0xFFFF) first)
+                for i = 0 to halves - 1 do
+                    if i <> first && hw i <> 0xFFFF then out.Add(movk is64 rd (hw i) i)
+                out.ToArray()
             else
-                let first = Seq.init halves id |> Seq.tryFind (fun i -> hw i <> 0) |> Option.defaultValue 0
-                [| yield movz is64 rd (hw first) first
-                   for i in 0 .. halves - 1 do
-                       if i <> first && hw i <> 0 then yield movk is64 rd (hw i) i |]
+                let mutable first = 0
+                let mutable found = false
+                for i = 0 to halves - 1 do
+                    if not found && hw i <> 0 then
+                        first <- i
+                        found <- true
+                let out = ResizeArray<uint32>(halves)
+                out.Add(movz is64 rd (hw first) first)
+                for i = 0 to halves - 1 do
+                    if i <> first && hw i <> 0 then out.Add(movk is64 rd (hw i) i)
+                out.ToArray()
         if viaMov.Length > 1 then
             match tryEncodeBitmask is64 value with
             | Some _ -> [| orrImm is64 rd 31 value |]
@@ -269,6 +309,12 @@ let cmpReg is64 rn rm = subsReg is64 31 rn rm
 let cmnReg is64 rn rm = addsReg is64 31 rn rm
 let negReg is64 rd rm = subReg is64 rd 31 rm
 let negsReg is64 rd rm = subsReg is64 rd 31 rm
+
+/// ADD/SUB with carry (ADC/ADCS/SBC/SBCS). Register 31 is XZR, never SP.
+let adc is64 rd rn rm = sfBit is64 ||| 0x1A000000u ||| (r5 rm <<< 16) ||| (r5 rn <<< 5) ||| r5 rd
+let adcs is64 rd rn rm = sfBit is64 ||| 0x3A000000u ||| (r5 rm <<< 16) ||| (r5 rn <<< 5) ||| r5 rd
+let sbc is64 rd rn rm = sfBit is64 ||| 0x5A000000u ||| (r5 rm <<< 16) ||| (r5 rn <<< 5) ||| r5 rd
+let sbcs is64 rd rn rm = sfBit is64 ||| 0x7A000000u ||| (r5 rm <<< 16) ||| (r5 rn <<< 5) ||| r5 rd
 
 /// ADD/SUB (extended register, UXTX #amount): the forms that accept SP as Rd/Rn.
 let addRegExtSp rd rn rm (amount: int) = 0x8B200000u ||| (r5 rm <<< 16) ||| (3u <<< 13) ||| (u amount <<< 10) ||| (r5 rn <<< 5) ||| r5 rd
@@ -435,7 +481,11 @@ let ldstUImm (op: LdSt) (bytes: int) rt rn (offset: int) =
     (sizeBits bytes <<< 30) ||| 0x39000000u ||| (u (int op) <<< 22) ||| (u (offset >>> scale) <<< 10) ||| (r5 rn <<< 5) ||| r5 rt
 
 let canUImm (bytes: int) (offset: int) =
-    offset >= 0 && offset &&& (bytes - 1) = 0 && (offset >>> log2Size bytes) <= 4095
+    let scale =
+        match bytes with
+        | 1 -> 0 | 2 -> 1 | 4 -> 2 | 8 -> 3 | 16 -> 4
+        | _ -> invalidArg "bytes" (sprintf "access size %d" bytes)
+    offset >= 0 && offset &&& (bytes - 1) = 0 && (offset >>> scale) <= 4095
 
 /// LDUR/STUR (unscaled signed 9-bit offset), -256..255.
 let ldstUnscaled (op: LdSt) (bytes: int) rt rn (offset: int) =
@@ -749,6 +799,57 @@ let movV16 vd vn = 0x4EA01C00u ||| (r5 vn <<< 16) ||| (r5 vn <<< 5) ||| r5 vd
 let fmovFromHighD rd vn = 0x9EAE0000u ||| (r5 vn <<< 5) ||| r5 rd
 /// FMOV Vd.D[1], Xn
 let fmovToHighD vd rn = 0x9EAF0000u ||| (r5 rn <<< 5) ||| r5 vd
+
+// ----------------------------------------------------------------------------
+// 128-bit NEON vector primitives (V0.16B / V0.8H / V0.4S / V0.2D)
+// ----------------------------------------------------------------------------
+
+/// EOR Vd.16B, Vn.16B, Vm.16B
+let veor16b vd vn vm = 0x6E201C00u ||| (r5 vm <<< 16) ||| (r5 vn <<< 5) ||| r5 vd
+/// AND Vd.16B, Vn.16B, Vm.16B
+let vand16b vd vn vm = 0x4E201C00u ||| (r5 vm <<< 16) ||| (r5 vn <<< 5) ||| r5 vd
+/// ORR Vd.16B, Vn.16B, Vm.16B
+let vorr16b vd vn vm = 0x4EA01C00u ||| (r5 vm <<< 16) ||| (r5 vn <<< 5) ||| r5 vd
+/// ADD Vd.4S, Vn.4S, Vm.4S
+let vadd4s vd vn vm = 0x4EA08400u ||| (r5 vm <<< 16) ||| (r5 vn <<< 5) ||| r5 vd
+/// ADD Vd.2D, Vn.2D, Vm.2D
+let vadd2d vd vn vm = 0x4EE08400u ||| (r5 vm <<< 16) ||| (r5 vn <<< 5) ||| r5 vd
+/// SUB Vd.4S, Vn.4S, Vm.4S
+let vsub4s vd vn vm = 0x6EA08400u ||| (r5 vm <<< 16) ||| (r5 vn <<< 5) ||| r5 vd
+/// SUB Vd.2D, Vn.2D, Vm.2D
+let vsub2d vd vn vm = 0x6EE08400u ||| (r5 vm <<< 16) ||| (r5 vn <<< 5) ||| r5 vd
+/// SHL Vd.16B, Vn.16B, #shift (0..7)
+let vshl16b vd vn (shift: int) =
+    if shift < 0 || shift > 7 then invalidArg "shift" (sprintf "vshl16b shift out of range: %d" shift)
+    0x4F005400u ||| (u (8 + shift) <<< 16) ||| (r5 vn <<< 5) ||| r5 vd
+/// SHL Vd.8H, Vn.8H, #shift (0..15)
+let vshl8h vd vn (shift: int) =
+    if shift < 0 || shift > 15 then invalidArg "shift" (sprintf "vshl8h shift out of range: %d" shift)
+    0x4F005400u ||| (u (16 + shift) <<< 16) ||| (r5 vn <<< 5) ||| r5 vd
+/// SHL Vd.4S, Vn.4S, #shift (0..31)
+let vshl4s vd vn (shift: int) =
+    if shift < 0 || shift > 31 then invalidArg "shift" (sprintf "vshl4s shift out of range: %d" shift)
+    0x4F005400u ||| (u (32 + shift) <<< 16) ||| (r5 vn <<< 5) ||| r5 vd
+/// SHL Vd.2D, Vn.2D, #shift (0..63)
+let vshl2d vd vn (shift: int) =
+    if shift < 0 || shift > 63 then invalidArg "shift" (sprintf "vshl2d shift out of range: %d" shift)
+    0x4F005400u ||| (u (64 + shift) <<< 16) ||| (r5 vn <<< 5) ||| r5 vd
+/// USHR Vd.16B, Vn.16B, #shift (1..8)
+let vushr16b vd vn (shift: int) =
+    if shift < 1 || shift > 8 then invalidArg "shift" (sprintf "vushr16b shift out of range: %d" shift)
+    0x6F000400u ||| (u (16 - shift) <<< 16) ||| (r5 vn <<< 5) ||| r5 vd
+/// USHR Vd.8H, Vn.8H, #shift (1..16)
+let vushr8h vd vn (shift: int) =
+    if shift < 1 || shift > 16 then invalidArg "shift" (sprintf "vushr8h shift out of range: %d" shift)
+    0x6F000400u ||| (u (32 - shift) <<< 16) ||| (r5 vn <<< 5) ||| r5 vd
+/// USHR Vd.4S, Vn.4S, #shift (1..32)
+let vushr4s vd vn (shift: int) =
+    if shift < 1 || shift > 32 then invalidArg "shift" (sprintf "vushr4s shift out of range: %d" shift)
+    0x6F000400u ||| (u (64 - shift) <<< 16) ||| (r5 vn <<< 5) ||| r5 vd
+/// USHR Vd.2D, Vn.2D, #shift (1..64)
+let vushr2d vd vn (shift: int) =
+    if shift < 1 || shift > 64 then invalidArg "shift" (sprintf "vushr2d shift out of range: %d" shift)
+    0x6F000400u ||| (u (128 - shift) <<< 16) ||| (r5 vn <<< 5) ||| r5 vd
 
 // ============================================================================
 // Agent extension sections. Each agent appends raw encoders it needs ONLY

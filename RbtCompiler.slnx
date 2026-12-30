@@ -1,6 +1,7 @@
 <Solution>
   <Project Path="compiler/Core/Compiler.Core.fsproj" />
   <Project Path="compiler/Asm/Asm.fsproj" />
+  <Project Path="compiler/Asm/HostJit/Asm.HostJit.fsproj" />
   <Project Path="compiler/Compiler.fsproj" />
   <Project Path="compiler/Dinah/Compiler.Dinah.fsproj" />
   <Project Path="compiler/Dinah/Tests/DinahTests.fsproj" />

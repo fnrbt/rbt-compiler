@@ -12,19 +12,36 @@ type MasmBackend(masm: IMasm) =
     interface IBackend with
         member _.Name = masm.Name
 
+#if RBT
+let private x64Backend = MasmBackend(Masm.forTarget Target.X64)
+let private arm64Backend = MasmBackend(Masm.forTarget Target.Arm64)
+
+let forTarget (arch: Target.Arch) : IBackend =
+    match arch with
+    | Target.X64 -> x64Backend :> IBackend
+    | Target.Arm64 -> arm64Backend :> IBackend
+#else
 let private backends = System.Collections.Concurrent.ConcurrentDictionary<Target.Arch, MasmBackend>()
 
 let forTarget (arch: Target.Arch) : IBackend =
     backends.GetOrAdd(arch, fun a -> MasmBackend(Masm.forTarget a)) :> IBackend
+#endif
 
 /// The backend of `Target.current`.
 let current () : IBackend = forTarget Target.current
 
 /// The IMasm behind a backend handle (the current target's for foreign implementations).
 let masmOf (backend: IBackend) : IMasm =
+#if RBT
+    match backend.Name with
+    | "x64" -> X64Masm.instance
+    | "arm64" -> Arm64Masm.instance
+    | _ -> Masm.current ()
+#else
     match backend with
     | :? MasmBackend as b -> b.Masm
     | _ -> Masm.current ()
+#endif
 
 /// OBSOLETE alias kept so existing construction sites compile: it is the
 /// CURRENT target's backend, whatever the name says. Use `Backend.current ()`.

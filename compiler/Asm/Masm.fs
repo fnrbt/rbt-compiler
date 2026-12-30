@@ -30,6 +30,26 @@ let unary op w dst src = (current ()).Unary(op, w, dst, src)
 let mulHigh signed dst a b = (current ()).MulHigh(signed, dst, a, b)
 let divRem signed w quot rem a b = (current ()).DivRem(signed, w, quot, rem, a, b)
 let extend signed from dst src = (current ()).Extend(signed, from, dst, src)
+let addFlags w dst a b = (current ()).AddFlags(w, dst, a, b)
+let subFlags w dst a b = (current ()).SubFlags(w, dst, a, b)
+let adc w dst a b = (current ()).Adc(w, dst, a, b)
+let sbb w dst a b = (current ()).Sbb(w, dst, a, b)
+let carryToReg dst = (current ()).CarryToReg(dst)
+let borrowToReg dst = (current ()).BorrowToReg(dst)
+let vMov dst src = (current ()).VMov(dst, src)
+let vLoad dst mem = (current ()).VLoad(dst, mem)
+let vStore mem src = (current ()).VStore(mem, src)
+let vXor dst a b = (current ()).VXor(dst, a, b)
+let vEor dst a b = (current ()).VXor(dst, a, b)
+let vAnd dst a b = (current ()).VAnd(dst, a, b)
+let vOr dst a b = (current ()).VOr(dst, a, b)
+let vAdd32 dst a b = (current ()).VAdd32(dst, a, b)
+let vAdd64 dst a b = (current ()).VAdd64(dst, a, b)
+let vSub32 dst a b = (current ()).VSub32(dst, a, b)
+let vSub64 dst a b = (current ()).VSub64(dst, a, b)
+let vShl lane dst src count = (current ()).VShl(lane, dst, src, count)
+let vShr lane dst src count = (current ()).VShr(lane, dst, src, count)
+let vRotl32 dst src count = (current ()).VRotl32(dst, src, count)
 let setCond cond dst = (current ()).SetCond(cond, dst)
 let select cond w dst ifTrue ifFalse = (current ()).Select(cond, w, dst, ifTrue, ifFalse)
 let fMov p dst src = (current ()).FMov(p, dst, src)
@@ -106,7 +126,11 @@ type ExternalSite = { Site: Site; Target: int64 }
 ///   a.Bind slow
 type Asm(buf: Encoding.CodeBuffer) =
     let masm = current ()
+#if RBT
+    let direct = Target.isX64 ()
+#else
     let direct = masm :? X64Masm.X64Masm
+#endif
     let mutable nextId = 0
     let mutable unresolvedCount = 0
     let unresolvedLabels = System.Collections.Generic.List<Label>()

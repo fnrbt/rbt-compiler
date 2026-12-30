@@ -173,6 +173,48 @@ type IMasm =
     /// dst := sign- or zero-extension of the low `from` bits of src, to 64 bits.
     abstract Extend: signed: bool * from: Width * dst: Reg * src: Reg -> byte[]
 
+    // ---- multi-limb carry-chain arithmetic ----
+    /// dst := a + b and set the carry flag (starts an AddFlags -> Adc chain).
+    /// Load/Store/Mov between carry-chain steps preserve the carry flag.
+    abstract AddFlags: w: Width * dst: Reg * a: Reg * b: Operand -> byte[]
+    /// dst := a - b and set the borrow flag (starts a SubFlags -> Sbb chain).
+    abstract SubFlags: w: Width * dst: Reg * a: Reg * b: Operand -> byte[]
+    /// dst := a + b + carry and update the carry flag (x64 ADC, ARM64 ADCS).
+    abstract Adc: w: Width * dst: Reg * a: Reg * b: Operand -> byte[]
+    /// dst := a - b - borrow and update the borrow flag (x64 SBB, ARM64 SBCS).
+    abstract Sbb: w: Width * dst: Reg * a: Reg * b: Operand -> byte[]
+    /// dst := current carry flag (0 or 1), without clobbering flags.
+    abstract CarryToReg: dst: Reg -> byte[]
+    /// dst := current borrow flag (0 or 1), without clobbering flags.
+    abstract BorrowToReg: dst: Reg -> byte[]
+
+    // ---- 128-bit SIMD vectors (SSE2 on x64, NEON on AArch64) ----
+    abstract VMov: dst: VReg * src: VReg -> byte[]
+    /// Unaligned 128-bit vector load.
+    abstract VLoad: dst: VReg * mem: Mem -> byte[]
+    /// Unaligned 128-bit vector store.
+    abstract VStore: mem: Mem * src: VReg -> byte[]
+    /// 128-bit bitwise XOR (SSE pxor / NEON eor .16b).
+    abstract VXor: dst: VReg * a: VReg * b: VReg -> byte[]
+    /// 128-bit bitwise AND (SSE pand / NEON and .16b).
+    abstract VAnd: dst: VReg * a: VReg * b: VReg -> byte[]
+    /// 128-bit bitwise OR (SSE por / NEON orr .16b).
+    abstract VOr: dst: VReg * a: VReg * b: VReg -> byte[]
+    /// 4x32-bit lane wrapping addition (SSE paddd / NEON add .4s).
+    abstract VAdd32: dst: VReg * a: VReg * b: VReg -> byte[]
+    /// 2x64-bit lane wrapping addition (SSE paddq / NEON add .2d).
+    abstract VAdd64: dst: VReg * a: VReg * b: VReg -> byte[]
+    /// 4x32-bit lane wrapping subtraction (SSE psubd / NEON sub .4s).
+    abstract VSub32: dst: VReg * a: VReg * b: VReg -> byte[]
+    /// 2x64-bit lane wrapping subtraction (SSE psubq / NEON sub .2d).
+    abstract VSub64: dst: VReg * a: VReg * b: VReg -> byte[]
+    /// Per-lane logical shift left by immediate `count` (0..laneBits-1; >= laneBits zeroes).
+    abstract VShl: lane: VLane * dst: VReg * src: VReg * count: int -> byte[]
+    /// Per-lane logical shift right by immediate `count` (0..laneBits-1; >= laneBits zeroes).
+    abstract VShr: lane: VLane * dst: VReg * src: VReg * count: int -> byte[]
+    /// 4x32-bit lane rotate left by `count &&& 31`.
+    abstract VRotl32: dst: VReg * src: VReg * count: int -> byte[]
+
     // ---- conditions ----
     /// dst := cond ? 1 : 0 (full register). dst may alias any input operand
     /// of the condition (the condition is evaluated before dst is written).

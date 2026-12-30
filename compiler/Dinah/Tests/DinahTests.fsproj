@@ -13,6 +13,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\Asm\Asm.fsproj" />
+    <ProjectReference Include="..\..\Asm\HostJit\Asm.HostJit.fsproj" />
     <ProjectReference Include="..\..\Compiler.fsproj" />
     <ProjectReference Include="..\Compiler.Dinah.fsproj" />
   </ItemGroup>

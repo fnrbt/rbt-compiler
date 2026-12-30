@@ -41,6 +41,18 @@ type FReg =
     | F0 = 0 | F1 = 1 | F2 = 2 | F3 = 3 | F4 = 4 | F5 = 5 | F6 = 6 | F7 = 7
     | F8 = 8 | F9 = 9 | F10 = 10 | F11 = 11 | F12 = 12 | F13 = 13 | F14 = 14 | F15 = 15
 
+/// Abstract 128-bit SIMD vector registers V0..V15 (XMM0..XMM15 on x64,
+/// Q0..Q15 / V0.16B..V15.16B on AArch64; aliases F0..F15).
+type VReg =
+    | V0 = 0 | V1 = 1 | V2 = 2 | V3 = 3 | V4 = 4 | V5 = 5 | V6 = 6 | V7 = 7
+    | V8 = 8 | V9 = 9 | V10 = 10 | V11 = 11 | V12 = 12 | V13 = 13 | V14 = 14 | V15 = 15
+
+/// Lane geometry for 128-bit SIMD vector shift/lane operations.
+type VLane =
+    | V16x8
+    | V32x4
+    | V64x2
+
 // ============================================================================
 // Operands
 // ============================================================================

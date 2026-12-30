@@ -105,7 +105,11 @@ let arm64 =
 
 let forTarget (arch: Target.Arch) =
     match arch with
+#if RBT
+    | Target.X64 -> x64
+#else
     | Target.X64 -> if System.OperatingSystem.IsWindows() then x64Win else x64
+#endif
     | Target.Arm64 -> arm64
 
 let current () = forTarget Target.current

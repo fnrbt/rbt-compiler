@@ -1022,6 +1022,140 @@ let arm64Cases : Case list =
                   with Clob = [ r1; r2; r3 ]; Mem = [ (1024 + (n / 8) * 8, -1L) ]; MemOut = [ (2048 + (n / 8) * 8, (if n % 8 = 0 then 0L else (1L <<< (8 * (n % 8))) - 1L)) ] } ]
 // --- end section: arm64 ---
 
+// ---- multi-limb carry-chain & 128-bit SIMD ----
+let private carryAndSimdCases =
+    let r0, r1, r2, r3, r6, r7, r8, r9 = Reg.R0, Reg.R1, Reg.R2, Reg.R3, Reg.R6, Reg.R7, Reg.R8, Reg.R9
+    let rotl32 (x: uint32) (n: int) =
+        let c = n &&& 31
+        if c = 0 then x else (x <<< c) ||| (x >>> (32 - c))
+    let pack2 (lo: uint32) (hi: uint32) = int64 ((uint64 hi <<< 32) ||| uint64 lo)
+    [ // 128-bit addition with carry propagation: (0xFFFFFFFFFFFFFFFF, 1) + (1, 2) = (0, 4), carry=0
+      yield case "carry 128-bit add propagate" [ r0, -1L; r1, 1L; r2, 1L; r3, 2L ] (fun m ->
+          m.Emit(addFlags W64 r6 r0 (Rg r2))
+          m.Emit(adc W64 r7 r1 (Rg r3))
+          m.Emit(carryToReg r8)) [ r6, 0L; r7, 4L; r8, 0L ]
+      // 128-bit addition with carry-out: (-1, -1) + (1, 0) = (0, 0), carry=1
+      yield case "carry 128-bit add overflow" [ r0, -1L; r1, -1L; r2, 1L; r3, 0L ] (fun m ->
+          m.Emit(addFlags W64 r6 r0 (Rg r2))
+          m.Emit(adc W64 r7 r1 (Rg r3))
+          m.Emit(carryToReg r8)) [ r6, 0L; r7, 0L; r8, 1L ]
+      // 128-bit addition with immediate and dst=b aliasing
+      yield case "carry 128-bit add imm + alias" [ r0, -2L; r1, 5L; r2, 10L ] (fun m ->
+          m.Emit(addFlags W64 r0 r0 (Imm 5L))
+          m.Emit(adc W64 r2 r1 (Rg r2))
+          m.Emit(carryToReg r8)) [ r0, 3L; r2, 16L; r8, 0L ]
+      // 128-bit subtraction with borrow propagation: (0, 5) - (1, 2) = (-1, 2), borrow=0
+      yield case "borrow 128-bit sub propagate" [ r0, 0L; r1, 5L; r2, 1L; r3, 2L ] (fun m ->
+          m.Emit(subFlags W64 r6 r0 (Rg r2))
+          m.Emit(sbb W64 r7 r1 (Rg r3))
+          m.Emit(borrowToReg r8)) [ r6, -1L; r7, 2L; r8, 0L ]
+      // 128-bit subtraction with borrow-out: (0, 0) - (1, 0) = (-1, -1), borrow=1
+      yield case "borrow 128-bit sub underflow" [ r0, 0L; r1, 0L; r2, 1L; r3, 0L ] (fun m ->
+          m.Emit(subFlags W64 r6 r0 (Rg r2))
+          m.Emit(sbb W64 r7 r1 (Rg r3))
+          m.Emit(borrowToReg r8)) [ r6, -1L; r7, -1L; r8, 1L ]
+      // 128-bit subtraction with dst=b aliasing (non-commutative SBB!)
+      yield case "borrow 128-bit sbb dst=b alias" [ r0, 0L; r1, 10L; r2, 1L; r3, 3L ] (fun m ->
+          m.Emit(subFlags W64 r2 r0 (Rg r2))
+          m.Emit(sbb W64 r3 r1 (Rg r3))
+          m.Emit(borrowToReg r8)) [ r2, -1L; r3, 6L; r8, 0L ]
+      // W32 carry chain
+      yield case "carry W32 add + adc" [ r0, 0xFFFFFFFFL; r1, 10L; r2, 1L; r3, 20L ] (fun m ->
+          m.Emit(addFlags W32 r6 r0 (Rg r2))
+          m.Emit(adc W32 r7 r1 (Rg r3))
+          m.Emit(carryToReg r8)) [ r6, 0L; r7, 31L; r8, 0L ]
+      // 128-bit SIMD: VLoad, VStore, VXor, VAnd, VOr, VAdd32, VAdd64, VSub32, VSub64
+      let aLo = pack2 0x11223344u 0x55667788u
+      let aHi = pack2 0x99AABBCCu 0xDDEEFF00u
+      let bLo = pack2 0x01020304u 0xF0000001u
+      let bHi = pack2 0x00000001u 0x11111111u
+      yield { case "simd vLoad/vXor/vStore" [ r3, scratchAddr ] (fun m ->
+                  m.Emit(vLoad VReg.V0 (Mem.at r3 0))
+                  m.Emit(vLoad VReg.V1 (Mem.at r3 16))
+                  m.Emit(vXor VReg.V2 VReg.V0 VReg.V1)
+                  m.Emit(vStore (Mem.at r3 32) VReg.V2)) []
+              with Mem = [ 0, aLo; 8, aHi; 16, bLo; 24, bHi ]
+                   FOut = [ FReg.F0, FBits(Double, aLo); FReg.F1, FBits(Double, bLo); FReg.F2, FBits(Double, aLo ^^^ bLo) ]
+                   MemOut = [ 32, aLo ^^^ bLo; 40, aHi ^^^ bHi ] }
+      yield { case "simd vAnd/vOr" [ r3, scratchAddr ] (fun m ->
+                  m.Emit(vLoad VReg.V0 (Mem.at r3 0))
+                  m.Emit(vLoad VReg.V1 (Mem.at r3 16))
+                  m.Emit(vAnd VReg.V2 VReg.V0 VReg.V1)
+                  m.Emit(vOr VReg.V3 VReg.V0 VReg.V1)
+                  m.Emit(vStore (Mem.at r3 32) VReg.V2)
+                  m.Emit(vStore (Mem.at r3 48) VReg.V3)) []
+              with Mem = [ 0, aLo; 8, aHi; 16, bLo; 24, bHi ]
+                   FOut = [ FReg.F0, FBits(Double, aLo); FReg.F1, FBits(Double, bLo)
+                            FReg.F2, FBits(Double, aLo &&& bLo); FReg.F3, FBits(Double, aLo ||| bLo) ]
+                   MemOut = [ 32, aLo &&& bLo; 40, aHi &&& bHi; 48, aLo ||| bLo; 56, aHi ||| bHi ] }
+      let add32Lo = pack2 (0x11223344u + 0x01020304u) (0x55667788u + 0xF0000001u)
+      let add32Hi = pack2 (0x99AABBCCu + 0x00000001u) (0xDDEEFF00u + 0x11111111u)
+      yield { case "simd vAdd32/vAdd64" [ r3, scratchAddr ] (fun m ->
+                  m.Emit(vLoad VReg.V0 (Mem.at r3 0))
+                  m.Emit(vLoad VReg.V1 (Mem.at r3 16))
+                  m.Emit(vAdd32 VReg.V2 VReg.V0 VReg.V1)
+                  m.Emit(vAdd64 VReg.V3 VReg.V0 VReg.V1)
+                  m.Emit(vStore (Mem.at r3 32) VReg.V2)
+                  m.Emit(vStore (Mem.at r3 48) VReg.V3)) []
+              with Mem = [ 0, aLo; 8, aHi; 16, bLo; 24, bHi ]
+                   FOut = [ FReg.F0, FBits(Double, aLo); FReg.F1, FBits(Double, bLo)
+                            FReg.F2, FBits(Double, add32Lo); FReg.F3, FBits(Double, aLo + bLo) ]
+                   MemOut = [ 32, add32Lo; 40, add32Hi; 48, aLo + bLo; 56, aHi + bHi ] }
+      let sub32Lo = pack2 (0x11223344u - 0x01020304u) (0x55667788u - 0xF0000001u)
+      let sub32Hi = pack2 (0x99AABBCCu - 0x00000001u) (0xDDEEFF00u - 0x11111111u)
+      yield { case "simd vSub32/vSub64 dst=b alias" [ r3, scratchAddr ] (fun m ->
+                  m.Emit(vLoad VReg.V0 (Mem.at r3 0))
+                  m.Emit(vLoad VReg.V1 (Mem.at r3 16))
+                  m.Emit(vSub32 VReg.V1 VReg.V0 VReg.V1)
+                  m.Emit(vStore (Mem.at r3 32) VReg.V1)
+                  m.Emit(vLoad VReg.V1 (Mem.at r3 16))
+                  m.Emit(vSub64 VReg.V1 VReg.V0 VReg.V1)
+                  m.Emit(vStore (Mem.at r3 48) VReg.V1)) []
+              with Mem = [ 0, aLo; 8, aHi; 16, bLo; 24, bHi ]
+                   FOut = [ FReg.F0, FBits(Double, aLo); FReg.F1, FBits(Double, aLo - bLo) ]
+                   MemOut = [ 32, sub32Lo; 40, sub32Hi; 48, aLo - bLo; 56, aHi - bHi ] }
+      // VShl / VShr / VRotl32 (including dst = src and dst <> src!)
+      let shl32Lo = pack2 (0x11223344u <<< 7) (0x55667788u <<< 7)
+      let shl32Hi = pack2 (0x99AABBCCu <<< 7) (0xDDEEFF00u <<< 7)
+      let shr32Lo = pack2 (0x11223344u >>> 5) (0x55667788u >>> 5)
+      let shr32Hi = pack2 (0x99AABBCCu >>> 5) (0xDDEEFF00u >>> 5)
+      let rot7Lo = pack2 (rotl32 0x11223344u 7) (rotl32 0x55667788u 7)
+      let rot7Hi = pack2 (rotl32 0x99AABBCCu 7) (rotl32 0xDDEEFF00u 7)
+      let rot16Lo = pack2 (rotl32 0x11223344u 16) (rotl32 0x55667788u 16)
+      let rot16Hi = pack2 (rotl32 0x99AABBCCu 16) (rotl32 0xDDEEFF00u 16)
+      yield { case "simd vShl/vShr/vRotl32" [ r3, scratchAddr ] (fun m ->
+                  m.Emit(vLoad VReg.V0 (Mem.at r3 0))
+                  m.Emit(vShl V32x4 VReg.V1 VReg.V0 7)
+                  m.Emit(vShr V32x4 VReg.V2 VReg.V0 5)
+                  m.Emit(vRotl32 VReg.V3 VReg.V0 7)
+                  m.Emit(vRotl32 VReg.V0 VReg.V0 16)
+                  m.Emit(vStore (Mem.at r3 16) VReg.V1)
+                  m.Emit(vStore (Mem.at r3 32) VReg.V2)
+                  m.Emit(vStore (Mem.at r3 48) VReg.V3)
+                  m.Emit(vStore (Mem.at r3 64) VReg.V0)) []
+              with Mem = [ 0, aLo; 8, aHi ]
+                   FOut = [ FReg.F0, FBits(Double, rot16Lo); FReg.F1, FBits(Double, shl32Lo)
+                            FReg.F2, FBits(Double, shr32Lo); FReg.F3, FBits(Double, rot7Lo) ]
+                   MemOut = [ 16, shl32Lo; 24, shl32Hi; 32, shr32Lo; 40, shr32Hi
+                              48, rot7Lo; 56, rot7Hi; 64, rot16Lo; 72, rot16Hi ] }
+      // VShl / VShr 64-bit lanes and zeroing on count >= laneBits
+      yield { case "simd vShl/vShr V64x2 + oversize" [ r3, scratchAddr ] (fun m ->
+                  m.Emit(vLoad VReg.V0 (Mem.at r3 0))
+                  m.Emit(vShl V64x2 VReg.V1 VReg.V0 13)
+                  m.Emit(vShr V64x2 VReg.V2 VReg.V0 13)
+                  m.Emit(vShl V32x4 VReg.V3 VReg.V0 32)
+                  m.Emit(vStore (Mem.at r3 16) VReg.V1)
+                  m.Emit(vStore (Mem.at r3 32) VReg.V2)
+                  m.Emit(vStore (Mem.at r3 48) VReg.V3)) []
+              with Mem = [ 0, aLo; 8, aHi ]
+                   FOut = [ FReg.F0, FBits(Double, aLo)
+                            FReg.F1, FBits(Double, int64 (uint64 aLo <<< 13))
+                            FReg.F2, FBits(Double, int64 (uint64 aLo >>> 13))
+                            FReg.F3, FBits(Double, 0L) ]
+                   MemOut = [ 16, int64 (uint64 aLo <<< 13); 24, int64 (uint64 aHi <<< 13)
+                              32, int64 (uint64 aLo >>> 13); 40, int64 (uint64 aHi >>> 13)
+                              48, 0L; 56, 0L ] } ]
+
 let groups () =
     [ "mov/movImm/extend", movCases
       "alu", aluCases
@@ -1035,6 +1169,7 @@ let groups () =
       "stack/frames", stackCases
       "calls/branches", callCases
       "copy/fill/counter", blockCases
+      "carry/simd", carryAndSimdCases
       "arm64 section", arm64Cases ]
 
 let runAll () =

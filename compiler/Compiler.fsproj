@@ -78,6 +78,7 @@
   <ItemGroup>
     <ProjectReference Include="Core\Compiler.Core.fsproj" />
     <ProjectReference Include="Asm\Asm.fsproj" />
+    <ProjectReference Include="Asm\HostJit\Asm.HostJit.fsproj" />
   </ItemGroup>
 
 </Project>
