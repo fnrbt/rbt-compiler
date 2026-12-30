@@ -50,10 +50,13 @@ let emit (windows: bool) (setup: EntrySetup) (defaultAbi: string) (specs: Native
             | abi -> failwithf "Unknown ABI '%s' for native export '%s'" abi name
         let saved = if win64 then winSaved else sysvSaved
         let gpRegs = if win64 then winArgs else sysvArgs
-        // Low to high: outgoing args (also result spill), XMM saves, alignment
-        // word (odd number of GP saves), saved GP registers, saved rbp.
+        // Low to high: outgoing args (also result spill), XMM saves, stack anchor
+        // (for Heap entries), alignment word (odd number of GP saves), saved GP
+        // registers, saved rbp.
         let xmmOffset = ((max 1 spec.ParamKinds.Length + 1) / 2) * 16
-        let frameSize = xmmOffset + (if win64 then 160 else 0) + 8
+        let anchorOffset = xmmOffset + (if win64 then 160 else 0)
+        let anchorBytes = if setup = EntrySetup.Heap then SharedRuntime.anchorBytes else 0
+        let frameSize = anchorOffset + anchorBytes + 8
         asm ".p2align 4"
         if spec.Public then asm ".globl %s" name
         if windows then asm ".seh_proc %s" name else asm ".type %s,@function" name
@@ -112,7 +115,9 @@ let emit (windows: bool) (setup: EntrySetup) (defaultAbi: string) (specs: Native
 
         // These calls use internal conventions, without Win64 shadow space.
         match setup with
-        | EntrySetup.Heap -> asm " callq __rbt_enter"
+        | EntrySetup.Heap ->
+            asm " leaq %d(%%rsp), %%r14" anchorOffset
+            asm " callq __rbt_enter"
         | EntrySetup.Bare -> ()
         // The heap base is the end of the context.
         | EntrySetup.ZeroContext -> asm " leaq .Lrbt_zero_context+%d(%%rip), %%r14" Js.IR.JitConvention.Context.size

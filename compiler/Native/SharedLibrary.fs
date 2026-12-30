@@ -15,6 +15,47 @@ let private HeapBytesPerSemispace = 0x100_0000 // 16 MiB
 [<Literal>]
 let private InitEntry = "__rbt_shared_init"
 
+/// Explicit blocking-release helpers called by rbt_heap_leave / rbt_heap_reenter (SharedRuntime defines them).
+[<Literal>]
+let private HeapLeaveSymbol = "__rbt_heap_leave"
+
+[<Literal>]
+let private HeapReenterSymbol = "__rbt_heap_reenter"
+
+/// Module initialization runs <main> while holding the heap lock with .Lrbt_init_state = 1,
+/// so releasing the lock via a foreign call or rbt_heap_leave during <main> would expose a
+/// partly initialized library or deadlock waiting threads.
+let private rejectForeignInitialization (lowered: AotFrontDoor.Lowered) : unit =
+    let functions = lowered.Program.Functions |> List.map (fun f -> f.Name, f) |> Map.ofList
+    let visited = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+    let mutable tableReached = false
+    let reject what (path: string list) =
+        failwithf "shared library module initialization cannot call '%s' (via %s)"
+            what (String.concat " -> " (List.rev path))
+    let rec walk (path: string list) (expr: LowIR.Expr) =
+        let reach p name =
+            if visited.Add name then
+                match functions.TryFind name with
+                | Some f -> walk (name :: p) f.Body
+                | None -> ()
+        let stack = System.Collections.Generic.Stack<LowIR.Expr>()
+        stack.Push expr
+        while stack.Count > 0 do
+            let node = stack.Pop()
+            match node with
+            | LowIR.LetPrim(_, LowIR.LowIntrinsic(Types.SymbolAddress name), _, _) ->
+                if (TL.tryWin64Call name).IsSome then reject name path
+            | LowIR.LetPrim(_, (LowIR.LowBuiltin "rbt_heap_leave" | LowIR.LowSemanticBuiltin { Name = "rbt_heap_leave" }), _, _) ->
+                reject "rbt_heap_leave" path
+            | LowIR.Call(_, name, _, _) | LowIR.JsCall(_, name, _, _, _) | LowIR.LetFuncAddr(_, name, _) ->
+                reach path name
+            | LowIR.CallIndirect _ | LowIR.JsCallIndirect _ when not tableReached ->
+                tableReached <- true
+                for name in lowered.Table do reach path name
+            | _ -> ()
+            LowIR.iterExprSteps stack.Push node
+    walk [ "<main>" ] lowered.Program.Main
+
 /// A library has no user entry, so lower a synthetic one after the sources. It goes last because the
 /// front end takes its project options from the first file.
 let private lower (opts: AotFrontDoor.Options) (noHeap: bool) : AotFrontDoor.Lowered =
@@ -70,7 +111,10 @@ let private compileModules (opts: AotFrontDoor.Options) (lowered: AotFrontDoor.L
     let missing =
         modules
         |> List.collect AotFrontDoor.undefinedSymbols
-        |> List.filter (fun s -> not (exported.Contains s || callbacks.Contains s || (TL.tryWin64Call s).IsSome))
+        |> List.filter (fun s ->
+            not (s = HeapLeaveSymbol || s = HeapReenterSymbol
+                 || exported.Contains s || callbacks.Contains s
+                 || (TL.tryWin64Call s).IsSome))
         |> List.distinct
     if not missing.IsEmpty then
         failwithf "shared library has undefined symbols: %s" (String.concat ", " missing)
@@ -88,7 +132,9 @@ let compile (opts: AotFrontDoor.Options) (windows: bool) (noHeap: bool) (default
         let specs = resolveExports lowered.Program
         let modules =
             if noHeap then [ SharedNoHeap.compile opts lowered.Program specs ]
-            else compileModules opts lowered specs
+            else
+                rejectForeignInitialization lowered
+                compileModules opts lowered specs
         let win64Calls =
             modules
             |> List.collect AotFrontDoor.undefinedSymbols
@@ -102,7 +148,7 @@ let compile (opts: AotFrontDoor.Options) (windows: bool) (noHeap: bool) (default
             else SharedExports.EntrySetup.ZeroContext
         let assembly =
             [ SharedObject.emit windows modules
-              SharedObject.emitWin64Calls win64Calls
+              SharedObject.emitWin64Calls (not noHeap) win64Calls
               if not noHeap then SharedRuntime.emit windows HeapBytesPerSemispace lowered.Literals.Length
               SharedExports.emit windows setup defaultAbi specs ]
             |> String.concat "\n"

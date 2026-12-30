@@ -56,6 +56,11 @@ let private inl name (emit: InlineEmitArgs -> S) : InlineBuiltin =
       ReturnsScalarBool = false; AsciiPredicate = None; StringLitPredicate = None
       NeverSafepoints = true; Allocates = false; CallSafepoint = (fun _ _ -> Some false) }
 
+/// Like `inl`, but marks the enclosing function as MaySafepoint so callers spill and link
+/// all live GC root frames before calling it (used by rbt_heap_leave / rbt_heap_reenter).
+let private inlSafepoint name (emit: InlineEmitArgs -> S) : InlineBuiltin =
+    { inl name emit with NeverSafepoints = false; Allocates = true }
+
 let private zeroResult = Instr(Mc.zero inlineResult)
 
 /// The registers the code around a primop needs kept (all allocatable ones when unknown).
@@ -257,6 +262,75 @@ let private cleanerAdd (a: InlineEmitArgs) =
             (fin, Nil) ]
     | _ -> failwith "cleaner_add takes two arguments"
 
+/// cleaner_pop_fired (): atomically pop one fired cleaner cookie (LIFO) from FiredBase
+/// and zero its slot, or return 0 when FiredCount is 0. Uses a lock-free CAS loop on
+/// FiredCount (atomically verifying count > 0 before decrementing so FiredCount can
+/// NEVER underflow to -1) and an atomic XCHG on FiredBase[idx] so two concurrent callers
+/// can NEVER double-pop the same cookie.
+let private cleanerPopFired (a: InlineEmitArgs) =
+    match a.Args with
+    | [] ->
+        let retry = freshLabel "cl_pop_retry"
+        let empty = freshLabel "cl_pop_empty"
+        let tryCas = freshLabel "cl_pop_cas"
+        let take = freshLabel "cl_pop_take"
+        let fin = freshLabel "cl_pop_done"
+        LabelBlock [
+            (retry, seqList [
+                Instr(Masm.atomicLoad W64 inlineScratch1 (hostMem Host.FiredCount))
+                Instr(Mc.zero inlineScratch2)
+                Br(Cond.CGreater(inlineScratch1, inlineScratch2), tryCas, empty) ])
+            (tryCas, seqList [
+                Instr(Mc.mov inlineScratch2 inlineScratch1)
+                Instr(Mc.subImm inlineScratch2 1)
+                Instr(Masm.compareExchange W64 inlineResult (hostMem Host.FiredCount) inlineScratch1 inlineScratch2)
+                Br(Cond.CCmp(Eq, W64, inlineResult, Rg inlineScratch1), take, retry) ])
+            (take, seqList [
+                Instr(Masm.load W64 false inlineScratch1 (hostMem Host.FiredBase))
+                Instr(Mc.shlImm inlineScratch2 3)
+                Instr(Mc.add inlineScratch1 inlineScratch2)
+                Instr(Mc.zero inlineScratch2)
+                Instr(Masm.atomicRmw AXchg W64 inlineResult (Mem.at inlineScratch1 0) inlineScratch2)
+                Goto fin ])
+            (empty, seqList [ zeroResult; Goto fin ])
+            (fin, Nil) ]
+    | _ -> failwith "cleaner_pop_fired takes no arguments"
+
+/// rbt_heap_leave (): release the shared-heap lock while a scalar helper blocks
+/// (returns an opaque token; 0 if the heap was not active). Caller frames keep all
+/// live heap roots linked in GcRootSpillBase across the blocking section.
+let private rbtHeapLeave (a: InlineEmitArgs) =
+    match a.Args with
+    | [] ->
+        let saves = Reg.R3 :: savedRegs a
+        seqList [
+            Instr(Mc.push saves)
+            Instr(Mc.mov Reg.R3 Reg.SP)
+            Instr(Masm.alignSp ())
+            CallExternalSym "__rbt_heap_leave"
+            Instr(Mc.mov Reg.SP Reg.R3)
+            Instr(Mc.mov inlineResult (Abi.ret ()))
+            Instr(Mc.pop saves) ]
+    | _ -> failwith "rbt_heap_leave takes no arguments"
+
+/// rbt_heap_reenter token: re-acquire the shared-heap lock after rbt_heap_leave and
+/// restore R14 (heapBase), root segment, exception state, and R12 (AllocPtr).
+let private rbtHeapReenter (a: InlineEmitArgs) =
+    match a.Args with
+    | [ tok ] ->
+        let saves = Reg.R3 :: savedRegs a
+        seqList [
+            loadAtomTo a.Ctx tok inlineScratch1
+            Instr(Mc.push saves)
+            Instr(Mc.mov Reg.R3 Reg.SP)
+            Instr(Masm.alignSp ())
+            Instr(Mc.mov inlineResult inlineScratch1)
+            CallExternalSym "__rbt_heap_reenter"
+            Instr(Mc.mov Reg.SP Reg.R3)
+            Instr(Mc.pop saves)
+            zeroResult ]
+    | _ -> failwith "rbt_heap_reenter takes one argument"
+
 /// The address of a runtime stub: an absolute address registered in the JIT build, a symbol in
 /// an AOT one.
 let private stubAddr (name: string) (a: InlineEmitArgs) =
@@ -310,7 +384,13 @@ let private builtins : InlineBuiltin list =
       inl "closure_thunk_write" closureThunkWrite
       inl "root_set" rootSet
       inl "root_get" rootGet
-      inl "cleaner_add" cleanerAdd ]
+      inl "cleaner_add" cleanerAdd
+      inl "cleaner_pop_fired" cleanerPopFired
+      inl "cleaner_fired_count" (fun _ -> Instr(Masm.load W64 false inlineResult (hostMem Host.FiredCount)))
+      inl "cleaner_count" (fun _ -> Instr(Masm.load W64 false inlineResult (hostMem Host.CleanerCount)))
+      inl "gc_count" (fun _ -> Instr(Masm.load W64 false inlineResult (hostMem Host.GcCount)))
+      inlSafepoint "rbt_heap_leave" rbtHeapLeave
+      inlSafepoint "rbt_heap_reenter" rbtHeapReenter ]
 
 /// call_closure0 c / call_closure1 c a: a closure call through the reference at `c`.
 let private coreLowering (builtin: SemanticDomains.SemanticBuiltinRef) (args: Core.Expr list) : Core.Expr option =

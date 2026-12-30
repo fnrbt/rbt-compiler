@@ -136,7 +136,9 @@ let emit (windows: bool) (modules: Js.Asm.AotObject.AotModule list) : string =
 /// symbol TypedLower.tryWin64Call recognises. The C functions stay undefined for the linker. They
 /// preserve every register the compiler expects a callee to (RBP, R12-R15); RBT code saves the
 /// volatile ones it uses around each call.
-let emitWin64Calls (bridges: string list) : string =
+/// When `managed` is true, each bridge releases the shared-heap lock across the C call
+/// (__rbt_suspend / __rbt_resume) so foreign code or callbacks never hold or starve the heap lock.
+let emitWin64Calls (managed: bool) (bridges: string list) : string =
     let argRegs = [| "rcx"; "rdx"; "r8"; "r9" |]
     let b = StringBuilder()
     let line (s: string) = b.AppendLine s |> ignore
@@ -148,7 +150,10 @@ let emitWin64Calls (bridges: string list) : string =
             let label = symbol bridge
             // The 32-byte home area and the stack arguments. RSP is 16-byte aligned at the internal
             // call, and so again once RBP is pushed.
-            let frameSize = (max 4 arity + 1) / 2 * 16
+            let outgoing = (max 4 arity + 1) / 2 * 16
+            let token = sprintf "%d(%%rsp)" outgoing
+            let result = sprintf "%d(%%rsp)" (outgoing + 8)
+            let frameSize = outgoing + (if managed then 16 else 0)
             line ".p2align 4"
             line (".seh_proc " + label)
             line (label + ":")
@@ -158,6 +163,9 @@ let emitWin64Calls (bridges: string list) : string =
             line (sprintf " subq $%d, %%rsp" frameSize)
             line (sprintf " .seh_stackalloc %d" frameSize)
             line " .seh_endprologue"
+            if managed then
+                line " callq __rbt_suspend"
+                line (" movq %rax, " + token)
             // Internal arguments start above the saved RBP and return address.
             for i in 0 .. arity - 1 do
                 let source = sprintf "%d(%%rbp)" (16 + 8 * i)
@@ -166,6 +174,11 @@ let emitWin64Calls (bridges: string list) : string =
                     line (sprintf " movq %s, %%rax" source)
                     line (sprintf " movq %%rax, %d(%%rsp)" (8 * i))
             line (" callq " + target)
+            if managed then
+                line (" movq %rax, " + result)
+                line (" movq " + token + ", %rax")
+                line " callq __rbt_resume"
+                line (" movq " + result + ", %rax")
             line (sprintf " addq $%d, %%rsp" frameSize)
             line " popq %rbp"
             line " retq"
@@ -215,10 +228,19 @@ let link (windows: bool) (linkObjects: string list) (output: string) (exports: s
         let obj = Path.Combine(dir.FullName, if windows then "library.obj" else "library.o")
         assemble windows dir.FullName obj assembly
         if windows then
+            // Provide a fallback kernel32.dll import library for SharedRuntime's Windows
+            // scheduler yield / TLS=0 TID fallback (SwitchToThread, Sleep, GetCurrentThreadId).
+            // COFF archives are lazy: --no-heap DLLs pull zero imports, and caller-supplied
+            // linkObjects take precedence over this trailing fallback archive.
+            let k32Def = Path.Combine(dir.FullName, "rbt_kernel32.def")
+            let k32Lib = Path.Combine(dir.FullName, "rbt_kernel32.lib")
+            File.WriteAllText(k32Def, "LIBRARY kernel32.dll\nEXPORTS\n    SwitchToThread\n    Sleep\n    GetCurrentThreadId\n")
+            run "lld-link" [ "/lib"; "/machine:x64"; "/def:" + k32Def; "/out:" + k32Lib ]
             run "lld-link"
                 [ "/dll"; "/machine:x64"; "/noentry"; "/nodefaultlib"; "/noimplib"; "/dynamicbase"; "/fixed:no"; "/nxcompat"
                   "/out:" + outputPath; obj
                   for path in linkObjects do Path.GetFullPath path
+                  k32Lib
                   for name in exports do "/export:" + name ]
         else
             let script = Path.Combine(dir.FullName, "exports.map")
