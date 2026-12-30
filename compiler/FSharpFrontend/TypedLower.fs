@@ -8004,6 +8004,19 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
                     HL.RuntimeCall(bridge, values |> List.map (fun v -> coerceIntExpr W64 v.Expr v.Shape))
                     |> statedAs ValueKind.Int
                 return if isUnitType e.Type then HL.Seq(call, unitLit) else call
+          | Some builtin when builtin.StartsWith("rbo_import:", StringComparison.Ordinal) ->
+                let sym = builtin.Substring("rbo_import:".Length)
+                if sym.Length = 0 then
+                    failwithf "typed-lower: %s(%d): rbo_import requires a non-empty symbol name" e.Range.FileName e.Range.StartLine
+                let! values =
+                    args
+                    |> List.filter (fun a -> not (isUnitExpr a))
+                    |> Lowering.mapList (valueOf env)
+                let call =
+                    HL.RuntimeCall(HL.Intrinsic(SymbolAddress sym, []), values |> List.map (fun v -> v.Expr))
+                    |> statedAs (shapeValueKind (shapeOfIn env e.Type))
+                if isUnitType e.Type then return HL.Seq(call, unitLit)
+                else return call
           | Some builtin -> return! lowerIntrinsicCall env e builtin (Option.toList objOpt @ args)
           | None ->
             match tryUnicodeUcdBuiltin mfv with

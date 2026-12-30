@@ -386,7 +386,11 @@ let private testAotEmissionAndLinking (arch: Target.Arch) =
                    { Name = "unused_a"; Section = ".text"; Offset = deadAOff; Size = modADead.Length; IsExported = false; IsNoAllocSysV = false; IsNoAllocSysVHelper = false; Align = 0 } |]
               Relocations = Array.ofList modARelocs
               DataRelocations = [||]
-              GcTable = [||] }
+              GcTable = [||]
+              IsPurePic = false
+              PicRoOffset = 0
+              PicGotOffset = 0
+              GotEntries = [||] }
         let modBCode, _, _, _, _ =
             emitWithRelocations backend (lowerToCfg "mod_b_helper" Map.empty (seqList [ Instr(Masm.movImm Machine.W64 Reg.R0 42L); Ret ]))
         let modB : AotModule =
@@ -397,7 +401,11 @@ let private testAotEmissionAndLinking (arch: Target.Arch) =
               Symbols = [| { Name = "mod_b_helper"; Section = ".text"; Offset = 0; Size = modBCode.Length; IsExported = false; IsNoAllocSysV = false; IsNoAllocSysVHelper = false; Align = 0 } |]
               Relocations = [||]
               DataRelocations = [||]
-              GcTable = [||] }
+              GcTable = [||]
+              IsPurePic = false
+              PicRoOffset = 0
+              PicGotOffset = 0
+              GotEntries = [||] }
         let linked = linkStatic [ modA; modB ] [ "entry_main" ]
         let linkedSyms = linked.Symbols |> Array.map (fun s -> s.Name) |> Set.ofArray
         let linkedRelocSyms = linked.Relocations |> Array.map (fun r -> r.Symbol) |> Array.toList

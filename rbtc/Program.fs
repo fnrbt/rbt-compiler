@@ -169,17 +169,22 @@ let main argv =
             let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines; PreemptPoll = preemptPoll; DynamicRbo = dynamicRbo; ExtraExports = List.ofSeq extraExports }
             let m = AotFrontDoor.compile opts
             File.WriteAllBytes(outPath, Js.Asm.AotObject.writeModule m)
-            printfn "rbtc: %s: text=%d rodata=%d data=%d symbols=%d relocs=%d datarelocs=%d (%d ms)"
+            printfn "rbtc: %s: text=%d rodata=%d data=%d symbols=%d relocs=%d datarelocs=%d got=%d (%d ms)"
                 outPath m.Text.Length m.Rodata.Length m.Data.Length m.Symbols.Length m.Relocations.Length
-                m.DataRelocations.Length sw.ElapsedMilliseconds
+                m.DataRelocations.Length m.GotEntries.Length sw.ElapsedMilliseconds
             // Companion modules, next to OUT: the crypto routines the program calls (".crypto.rbo") and
             // the F# runtime builtins it calls (".runtime.rbo"). Each is written only when needed.
+            let maybePurePic (r: Js.Asm.AotObject.AotModule) =
+                if dynamicRbo && r.Arch = Js.Asm.Target.X64 && not r.IsPurePic then
+                    Js.Asm.AotObject.lowerToPurePicGot [] r
+                else r
             let companion (ext: string) (what: string) (mo: Js.Asm.AotObject.AotModule option) =
                 match mo with
                 | Some r ->
+                    let r = maybePurePic r
                     let p = Path.ChangeExtension(outPath, ext)
                     File.WriteAllBytes(p, Js.Asm.AotObject.writeModule r)
-                    printfn "rbtc: %s: %s text=%d symbols=%d" p what r.Text.Length r.Symbols.Length
+                    printfn "rbtc: %s: %s text=%d symbols=%d relocs=%d got=%d" p what r.Text.Length r.Symbols.Length r.Relocations.Length r.GotEntries.Length
                     [ r ]
                 | None -> []
             let stubs = if kernel then Some (AotFrontDoor.kernelRuntime ()) else None

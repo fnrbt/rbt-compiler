@@ -110,6 +110,21 @@ let main () =
             check "RBTAOTM1 round trip keeps text, data and relocations"
                 (back.Text = m.Text && back.Data = m.Data && back.DataRelocations = m.DataRelocations && back.Relocations.Length = m.Relocations.Length)
                 "round trip differs"
+            // Pure-PIC DynamicRbo mode: zero .text relocations, data-side .got entries, v4 round-trip.
+            let dyn = AotFrontDoor.compile { AotFrontDoor.defaultOptions [ path ] "main" with EntryArgs = [ 7L ]; DynamicRbo = true }
+            let dynBytes = writeModule dyn
+            let dynBack = readModule dynBytes
+            check "DynamicRbo emits Pure-PIC v4 with 0 .text relocations and non-empty .got"
+                (dyn.IsPurePic && dyn.Relocations.Length = 0 && dyn.GotEntries.Length > 0 &&
+                 dyn.GotEntries |> Array.exists (fun g -> g.Kind = GotDynFuncBase && g.Symbol = AotFrontDoor.DynFuncBaseSymbol) &&
+                 dyn.GotEntries |> Array.exists (fun g -> g.Kind = GotDynLitBase && g.Symbol = AotFrontDoor.DynLitBaseSymbol) &&
+                 dyn.GotEntries |> Array.exists (fun g -> g.Kind = GotSymbolAddr && g.Symbol = AotFrontDoor.FunctionTableSymbol))
+                (sprintf "purePic=%b relocs=%d got=%d" dyn.IsPurePic dyn.Relocations.Length dyn.GotEntries.Length)
+            check "RBTAOTM1 v4 Pure-PIC round trip is byte-identical"
+                (dynBack.IsPurePic && dynBack.Text = dyn.Text && dynBack.Rodata = dyn.Rodata &&
+                 dynBack.PicRoOffset = dyn.PicRoOffset && dynBack.PicGotOffset = dyn.PicGotOffset &&
+                 dynBack.GotEntries = dyn.GotEntries && writeModule dynBack = dynBytes)
+                "v4 round trip differs"
             // Options.Defines: the #else branch does not type-check, so only a compile with the
             // symbol defined succeeds.
             let condPath = Path.Combine(dir, "defines.fs")

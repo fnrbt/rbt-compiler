@@ -570,20 +570,37 @@ let appendRodataU64Slots (m: AotModule) (names: string list) : AotModule =
             |> Array.ofList
         { m with Rodata = rodata; Symbols = Array.append m.Symbols syms }
 
-let private resolveExtraExports (low: LowIR.Program) (requested: string list) : string list =
+let private resolveExtraExports (low: LowIR.Program) (requested: string list) : (string * string) list =
     if requested.IsEmpty then []
     else
         let names = low.Functions |> List.map (fun f -> f.Name)
         requested
         |> List.choose (fun req ->
-            if List.contains req names then Some req
+            if List.contains req names then Some (req, req)
             else
                 names
                 |> List.tryFind (fun label ->
                     let i = label.LastIndexOf '$'
                     let bare = if i > 0 then label.Substring(0, i) else label
                     let okSuffix = i < 0 || (label.Substring(i + 1) |> Seq.forall System.Char.IsDigit)
-                    okSuffix && (bare = req || bare.EndsWith("." + req) || bare.EndsWith("_" + req))))
+                    okSuffix && (bare = req || bare.EndsWith("." + req) || bare.EndsWith("_" + req)))
+                |> Option.map (fun actual -> req, actual))
+
+let private appendExportAliases (m: AotModule) (extra: (string * string) list) : AotModule =
+    if extra.IsEmpty then m
+    else
+        let existing = System.Collections.Generic.HashSet<string>(m.Symbols |> Array.map (fun s -> s.Name), System.StringComparer.Ordinal)
+        let byName = m.Symbols |> Array.map (fun s -> s.Name, s) |> dict
+        let aliases = ResizeArray<SymbolDef>()
+        for req, actual in extra do
+            if req <> actual && not (existing.Contains req) then
+                match byName.TryGetValue actual with
+                | true, sym ->
+                    existing.Add req |> ignore
+                    aliases.Add { sym with Name = req; IsExported = true }
+                | _ -> ()
+        if aliases.Count = 0 then m
+        else { m with Symbols = Array.append m.Symbols (aliases.ToArray()) }
 
 /// Compile a lowered program (from `lowerSources`) to an AotModule with the function table in `.data`
 /// and the heap literals in `.rodata`.
@@ -594,7 +611,7 @@ let compileLowered (opts: Options) (lowered: Lowered) : AotModule =
         Set.ofArray table
         |> Set.remove ""
         |> Set.add EntrySymbol
-        |> Set.union (Set.ofList extra)
+        |> Set.union (extra |> List.map snd |> Set.ofList)
     let resolvedSysV = resolveSysVSpecs low
     let aotOpts = { aotOptions opts with ExportedSymbols = exported; NoAllocSysVExports = resolvedSysV }
     let sysVLabels = resolvedSysV |> List.map (fun s -> s.InternalLabel) |> Set.ofList
@@ -606,8 +623,12 @@ let compileLowered (opts: Options) (lowered: Lowered) : AotModule =
         finally LowCodeGen.setPreemptPollSkip prevSkip |> ignore
     verifySysVClosure m
     let m = appendSlotSets (appendStatics (appendHeapLiterals (appendFunctionTable m table) lowered.Literals) lowered.Statics) lowered.Roots
+    let m = appendExportAliases m extra
     if opts.DynamicRbo then
-        appendRodataU64Slots m [ DynFuncBaseSymbol; DynLitBaseSymbol ]
+        if m.Arch = Target.X64 then
+            lowerToPurePicGot [ DynFuncBaseSymbol; DynLitBaseSymbol ] m
+        else
+            appendRodataU64Slots m [ DynFuncBaseSymbol; DynLitBaseSymbol ]
     else m
 
 /// Sources -> AotModule.
@@ -617,7 +638,10 @@ let compile (opts: Options) : AotModule =
 /// Symbols the module references but does not define (what the linker or runtime must supply).
 let undefinedSymbols (m: AotModule) : string list =
     let defined = m.Symbols |> Array.map (fun s -> s.Name) |> Set.ofArray
-    Seq.append (m.Relocations |> Seq.map (fun r -> r.Symbol)) (m.DataRelocations |> Seq.map (fun r -> r.Symbol))
+    let gotSyms =
+        m.GotEntries
+        |> Seq.choose (fun g -> if g.Kind = GotSymbolAddr then Some g.Symbol else None)
+    Seq.concat [ m.Relocations |> Seq.map (fun r -> r.Symbol); m.DataRelocations |> Seq.map (fun r -> r.Symbol); gotSyms ]
     |> Seq.filter (fun s -> not (defined.Contains s))
     |> Seq.distinct
     |> Seq.sort

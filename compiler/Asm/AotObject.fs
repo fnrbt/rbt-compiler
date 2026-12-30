@@ -217,6 +217,25 @@ type DataReloc = {
     Addend: int64
 }
 
+/// Kind of slot in a Pure-PIC `.got` table (`RBTAOTM1` v4).
+type GotEntryKind =
+    /// External symbol address (`resolve(Symbol) + Addend`), e.g. runtime helpers,
+    /// cross-module exports, or `__rbt_functable`.
+    | GotSymbolAddr
+    /// Per-instance 8-byte value `int64 funcBase <<< 3` (`__rbt_dyn_func_base`).
+    | GotDynFuncBase
+    /// Per-instance 8-byte value `8L + int64 litOff` (`__rbt_dyn_lit_base`).
+    | GotDynLitBase
+    /// Caller-supplied per-instance 8-byte value (e.g. `__rbt_dinah_pic_base`, `__rbt_dinah_mod_ctx`).
+    | GotCallerSlot
+
+/// One 8-byte slot in a Pure-PIC module's `.got` table.
+type GotEntry = {
+    Kind: GotEntryKind
+    Symbol: string
+    Addend: int64
+}
+
 /// Position-independent, relocatable AOT compilation artifact.
 type AotModule = {
     Arch: Js.Asm.Target.Arch
@@ -226,11 +245,19 @@ type AotModule = {
     /// emit none (the JIT path and plain function modules).
     Data: byte[]
     Symbols: SymbolDef[]
-    /// Relocations inside `.text`.
+    /// Relocations inside `.text`. Always empty when `IsPurePic = true`.
     Relocations: SymbolReloc[]
     /// Absolute 8-byte relocations inside `.rodata` / `.data`.
     DataRelocations: DataReloc[]
     GcTable: FuncGcTableEntry[]
+    /// True when `.text` has been lowered to immutable Pure-PIC with a data-side `.got`.
+    IsPurePic: bool
+    /// Page-aligned `.rodata` offset from `.text` base (0 when `IsPurePic = false`).
+    PicRoOffset: int
+    /// Page-aligned `.got` offset from `.text` base (0 when `IsPurePic = false`).
+    PicGotOffset: int
+    /// Ordered `.got` slot table (empty when `IsPurePic = false`).
+    GotEntries: GotEntry[]
 }
 
 /// A module with no sections, symbols or relocations.
@@ -242,7 +269,11 @@ let emptyModule (arch: Js.Asm.Target.Arch) : AotModule =
       Symbols = [||]
       Relocations = [||]
       DataRelocations = [||]
-      GcTable = [||] }
+      GcTable = [||]
+      IsPurePic = false
+      PicRoOffset = 0
+      PicGotOffset = 0
+      GotEntries = [||] }
 
 let private sectionBytes (m: AotModule) (section: string) =
     match section with
@@ -752,7 +783,277 @@ let linkStatic (modules: AotModule list) (entryRoots: string list) : AotModule =
           Symbols = outSymbols.ToArray()
           Relocations = outRelocs.ToArray()
           DataRelocations = outDataRelocs.ToArray()
-          GcTable = gcTable }
+          GcTable = gcTable
+          IsPurePic = false
+          PicRoOffset = 0
+          PicGotOffset = 0
+          GotEntries = [||] }
+
+// ============================================================================
+// Pure-PIC + .got lowering (x86-64): zero load-time .text relocations
+// ============================================================================
+
+type private PicPatchAction =
+    | PatchLocalText of SymbolReloc * targetOff: int
+    | PatchLocalRodata of SymbolReloc * roOff: int
+    | PatchCallPlt of SymbolReloc * pltIdx: int
+    | PatchLeaGot of SymbolReloc * gotSlot: int
+    | PatchLoadGot of SymbolReloc * gotSlot: int
+
+let private gotSlotKindForPerInstance (sym: string) : GotEntryKind =
+    if sym = "__rbt_dyn_func_base" then GotDynFuncBase
+    elif sym = "__rbt_dyn_lit_base" then GotDynLitBase
+    else GotCallerSlot
+
+let private archNameOf =
+    function
+    | Js.Asm.Target.X64 -> "X64"
+    | Js.Asm.Target.Arm64 -> "Arm64"
+
+let private relocKindNameOf =
+    function
+    | CallRel -> "CallRel"
+    | LeaRel -> "LeaRel"
+    | Abs64 -> "Abs64"
+
+let private siteKindNameOf =
+    function
+    | ShortBranch -> "ShortBranch"
+    | LongBranch -> "LongBranch"
+    | AddressOf -> "AddressOf"
+    | Imm64 -> "Imm64"
+
+/// Lower an x86-64 `AotModule` into an immutable Pure-PIC module with zero `.text`
+/// relocations and a data-side `.got` table placed at a fixed page-aligned offset
+/// after `.text` and `.rodata`.
+///
+/// - Internal `.text` / `.rodata` refs are resolved at compile time to RIP-relative
+///   displacements (10-byte `movabs` is rewritten in-place to 7-byte `lea [rip+disp32]`
+///   + 3-byte NOP so function extents and safepoint return PCs never shift).
+/// - Per-instance value slots (`perInstanceSlots`, e.g. `__rbt_dyn_func_base`,
+///   `__rbt_dyn_lit_base`, `__rbt_dinah_pic_base`, `__rbt_dinah_mod_ctx`) are placed
+///   in `.got` and addressed via `lea reg, [rip+disp32]` (leaving `.rodata` immutable).
+/// - External symbols (and `__rbt_functable`):
+///   - `CallRel` sites jump through an immutable 8-byte PLT stub (`jmp qword ptr [rip+disp32]; int3; int3`)
+///     appended after 16-byte-aligned `.text` (keeping every call site 5 bytes and preserving exact safepoint PCs).
+///   - `Abs64` (`movabs`) sites are rewritten in-place to 7-byte `mov reg, qword ptr [rip+disp32]` + 3-byte NOP.
+///   - `LeaRel` sites flip opcode `0x8D` (`lea`) -> `0x8B` (`mov`) to load from `.got`.
+let lowerToPurePicGot (perInstanceSlots: string list) (m: AotModule) : AotModule =
+    if m.Arch <> Js.Asm.Target.X64 then
+        failwithf "AotObject.lowerToPurePicGot: expected X64 module, got %s" (archNameOf m.Arch)
+    if m.IsPurePic then m
+    else
+#if RBT
+        let symByName = Dictionary<string, SymbolDef>()
+#else
+        let symByName = Dictionary<string, SymbolDef>(StringComparer.Ordinal)
+#endif
+        for s in m.Symbols do
+            symByName.[s.Name] <- s
+
+        let gotList = ResizeArray<GotEntry>()
+#if RBT
+        let internGot (kind: GotEntryKind) (sym: string) (addend: int64) : int =
+            let mutable found = -1
+            let mutable i = 0
+            while found < 0 && i < gotList.Count do
+                let g = gotList.[i]
+                if g.Kind = kind && g.Symbol = sym && g.Addend = addend then found <- i
+                i <- i + 1
+            if found >= 0 then found
+            else
+                let idx = gotList.Count
+                gotList.Add { Kind = kind; Symbol = sym; Addend = addend }
+                idx
+#else
+        let gotIndex = Dictionary<struct (GotEntryKind * string * int64), int>()
+        let internGot (kind: GotEntryKind) (sym: string) (addend: int64) : int =
+            let key = struct (kind, sym, addend)
+            match gotIndex.TryGetValue key with
+            | true, idx -> idx
+            | false, _ ->
+                let idx = gotList.Count
+                gotList.Add { Kind = kind; Symbol = sym; Addend = addend }
+                gotIndex.Add(key, idx)
+                idx
+#endif
+
+#if RBT
+        let perInstanceSet = HashSet<string>()
+#else
+        let perInstanceSet = HashSet<string>(StringComparer.Ordinal)
+#endif
+        for slotSym in perInstanceSlots do
+            if perInstanceSet.Add slotSym then
+                internGot (gotSlotKindForPerInstance slotSym) slotSym 0L |> ignore
+
+        let pltList = ResizeArray<int>() // pltIdx -> gotSlot
+        let pltIndex = Dictionary<int, int>() // gotSlot -> pltIdx
+        let internPlt (gotSlot: int) : int =
+            match pltIndex.TryGetValue gotSlot with
+            | true, idx -> idx
+            | false, _ ->
+                let idx = pltList.Count
+                pltList.Add gotSlot
+                pltIndex.Add(gotSlot, idx)
+                idx
+
+        let actions = ResizeArray<PicPatchAction>(m.Relocations.Length)
+        for r in m.Relocations do
+            if perInstanceSet.Contains r.Symbol then
+                if r.Addend <> 0L then
+                    failwithf "AotObject.lowerToPurePicGot: per-instance slot '%s' has non-zero addend %d" r.Symbol r.Addend
+                match r.Kind, r.Site.Kind with
+                | (Abs64, Imm64) | (LeaRel, AddressOf) ->
+                    let slot = internGot (gotSlotKindForPerInstance r.Symbol) r.Symbol 0L
+                    actions.Add(PatchLeaGot(r, slot))
+                | _ ->
+                    failwithf "AotObject.lowerToPurePicGot: unsupported reloc %s/%s for per-instance slot '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
+            elif r.Symbol = "__rbt_functable" then
+                if r.Addend <> 0L then
+                    failwithf "AotObject.lowerToPurePicGot: __rbt_functable has non-zero addend %d" r.Addend
+                match r.Kind, r.Site.Kind with
+                | (Abs64, Imm64) | (LeaRel, AddressOf) ->
+                    let slot = internGot GotSymbolAddr "__rbt_functable" 0L
+                    actions.Add(PatchLoadGot(r, slot))
+                | _ ->
+                    failwithf "AotObject.lowerToPurePicGot: unsupported reloc %s/%s for __rbt_functable" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind)
+            else
+                match symByName.TryGetValue r.Symbol with
+                | true, def when def.Section = ".text" ->
+                    let inBounds =
+                        def.Size > 0 && r.Addend >= -(int64 def.Offset) && r.Addend < int64 (m.Text.Length - def.Offset)
+                    if not inBounds then
+                        failwithf "AotObject.lowerToPurePicGot: local .text ref '%s'+%d out of bounds" r.Symbol r.Addend
+                    actions.Add(PatchLocalText(r, def.Offset + int r.Addend))
+                | true, def when def.Section = ".rodata" ->
+                    if r.Kind = CallRel then
+                        failwithf "AotObject.lowerToPurePicGot: CallRel to .rodata symbol '%s'" r.Symbol
+                    let inBounds =
+                        if def.Size = 0 then r.Addend = 0L && def.Offset >= 0 && def.Offset <= m.Rodata.Length
+                        else r.Addend >= -(int64 def.Offset) && r.Addend < int64 (m.Rodata.Length - def.Offset)
+                    if not inBounds then
+                        failwithf "AotObject.lowerToPurePicGot: local .rodata ref '%s'+%d out of bounds" r.Symbol r.Addend
+                    actions.Add(PatchLocalRodata(r, def.Offset + int r.Addend))
+                | true, def ->
+                    failwithf "AotObject.lowerToPurePicGot: dynamic Pure-PIC module cannot reference %s symbol '%s'" def.Section r.Symbol
+                | false, _ ->
+                    let slot = internGot GotSymbolAddr r.Symbol r.Addend
+                    match r.Kind, r.Site.Kind with
+                    | CallRel, LongBranch ->
+                        if m.GcTable.Length > 0 && r.Symbol = "gc_collect" then
+                            if (findSafepoint m.GcTable (r.Site.Pos + 4)).IsNone then
+                                failwithf "AotObject.lowerToPurePicGot: gc_collect call at .text+%d missing GC safepoint at ret PC %d" r.Offset (r.Site.Pos + 4)
+                        let pltIdx = internPlt slot
+                        actions.Add(PatchCallPlt(r, pltIdx))
+                    | Abs64, Imm64 | LeaRel, AddressOf ->
+                        actions.Add(PatchLoadGot(r, slot))
+                    | _ ->
+                        failwithf "AotObject.lowerToPurePicGot: unsupported external reloc %s/%s for '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
+
+        let origTextLen = m.Text.Length
+        let pltBase = alignUp origTextLen 16
+        let finalTextLen = if pltList.Count = 0 then origTextLen else pltBase + pltList.Count * 8
+        let roOff = alignUp (max 1 finalTextLen) 4096
+        let gotOff = alignUp (roOff + m.Rodata.Length) 4096
+
+        let finalText = Array.zeroCreate<byte> finalTextLen
+        for i = 0 to origTextLen - 1 do finalText.[i] <- m.Text.[i]
+        for i = origTextLen to finalTextLen - 1 do finalText.[i] <- 0xCCuy
+
+        let writeI32 (buf: byte[]) (pos: int) (v: int64) (what: string) =
+            if v < -2147483648L || v > 2147483647L then
+                failwithf "AotObject.lowerToPurePicGot: rel32 overflow (%d) for %s at .text+%d" v what pos
+            let i = int v
+            buf.[pos] <- byte (i &&& 0xFF)
+            buf.[pos + 1] <- byte ((i >>> 8) &&& 0xFF)
+            buf.[pos + 2] <- byte ((i >>> 16) &&& 0xFF)
+            buf.[pos + 3] <- byte ((i >>> 24) &&& 0xFF)
+
+        let patchMovAbsToRip (r: SymbolReloc) (opcode: byte) (targetOff: int) =
+            let pos = r.Site.Pos
+            if pos <> r.Offset || pos < 0 || pos > origTextLen - 10 ||
+               (finalText.[pos] &&& 0xFEuy) <> 0x48uy || (finalText.[pos + 1] &&& 0xF8uy) <> 0xB8uy then
+                failwithf "AotObject.lowerToPurePicGot: expected movabs for Abs64 at .text+%d (%s)" pos r.Symbol
+            let reg = (int (finalText.[pos] &&& 1uy) <<< 3) ||| int (finalText.[pos + 1] &&& 7uy)
+            finalText.[pos] <- if reg >= 8 then 0x4Cuy else 0x48uy
+            finalText.[pos + 1] <- opcode
+            finalText.[pos + 2] <- byte (((reg &&& 7) <<< 3) ||| 5)
+            writeI32 finalText (pos + 3) (int64 targetOff - int64 (pos + 7)) r.Symbol
+            finalText.[pos + 7] <- 0x0Fuy
+            finalText.[pos + 8] <- 0x1Fuy
+            finalText.[pos + 9] <- 0x00uy
+
+        // Emit immutable 8-byte PLT stubs: jmp qword ptr [rip + disp32]; int3; int3
+        for pltIdx = 0 to pltList.Count - 1 do
+            let gotSlot = pltList.[pltIdx]
+            let stubOff = pltBase + pltIdx * 8
+            finalText.[stubOff] <- 0xFFuy
+            finalText.[stubOff + 1] <- 0x25uy
+            let disp = int64 (gotOff + gotSlot * 8) - int64 (stubOff + 6)
+            writeI32 finalText (stubOff + 2) disp gotList.[gotSlot].Symbol
+
+        for act in actions do
+            match act with
+            | PatchCallPlt(r, pltIdx) ->
+                let stubOff = pltBase + pltIdx * 8
+                writeI32 finalText r.Site.Pos (int64 stubOff - int64 (r.Site.Pos + 4)) r.Symbol
+            | PatchLocalText(r, targetOff) ->
+                match r.Kind, r.Site.Kind with
+                | CallRel, ShortBranch ->
+                    let disp = int64 targetOff - int64 (r.Site.Pos + 1)
+                    if disp < -128L || disp > 127L then
+                        failwithf "AotObject.lowerToPurePicGot: short branch overflow (%d) to '%s'" disp r.Symbol
+                    finalText.[r.Site.Pos] <- byte (int disp &&& 0xFF)
+                | CallRel, LongBranch | LeaRel, AddressOf ->
+                    writeI32 finalText r.Site.Pos (int64 targetOff - int64 (r.Site.Pos + 4)) r.Symbol
+                | Abs64, Imm64 ->
+                    patchMovAbsToRip r 0x8Duy targetOff
+                | _ ->
+                    failwithf "AotObject.lowerToPurePicGot: unsupported local .text reloc %s/%s for '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
+            | PatchLocalRodata(r, roSymOff) ->
+                let targetOff = roOff + roSymOff
+                match r.Kind, r.Site.Kind with
+                | LeaRel, AddressOf ->
+                    writeI32 finalText r.Site.Pos (int64 targetOff - int64 (r.Site.Pos + 4)) r.Symbol
+                | Abs64, Imm64 ->
+                    patchMovAbsToRip r 0x8Duy targetOff
+                | _ ->
+                    failwithf "AotObject.lowerToPurePicGot: unsupported local .rodata reloc %s/%s for '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
+            | PatchLeaGot(r, slot) ->
+                let targetOff = gotOff + slot * 8
+                match r.Kind, r.Site.Kind with
+                | LeaRel, AddressOf ->
+                    writeI32 finalText r.Site.Pos (int64 targetOff - int64 (r.Site.Pos + 4)) r.Symbol
+                | Abs64, Imm64 ->
+                    patchMovAbsToRip r 0x8Duy targetOff
+                | _ ->
+                    failwithf "AotObject.lowerToPurePicGot: unsupported GOT LEA reloc %s/%s for '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
+            | PatchLoadGot(r, slot) ->
+                let targetOff = gotOff + slot * 8
+                match r.Kind, r.Site.Kind with
+                | Abs64, Imm64 ->
+                    patchMovAbsToRip r 0x8Buy targetOff
+                | LeaRel, AddressOf ->
+                    let pos = r.Site.Pos
+                    if pos < 3 || pos > origTextLen - 4 ||
+                       (finalText.[pos - 3] &&& 0xFBuy) <> 0x48uy ||
+                       finalText.[pos - 2] <> 0x8Duy ||
+                       (finalText.[pos - 1] &&& 0xC7uy) <> 0x05uy then
+                        failwithf "AotObject.lowerToPurePicGot: expected RIP-relative lea for LeaRel at .text+%d (%s)" pos r.Symbol
+                    finalText.[pos - 2] <- 0x8Buy
+                    writeI32 finalText pos (int64 targetOff - int64 (pos + 4)) r.Symbol
+                | _ ->
+                    failwithf "AotObject.lowerToPurePicGot: unsupported GOT load reloc %s/%s for '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
+
+        validateGcTable finalText.Length m.GcTable
+        { m with
+            Text = finalText
+            Relocations = [||]
+            IsPurePic = true
+            PicRoOffset = roOff
+            PicGotOffset = gotOff
+            GotEntries = gotList.ToArray() }
 
 // ============================================================================
 // On-disk module file ("RBTAOTM1")
@@ -789,6 +1090,27 @@ let private ModuleFileMagic = "RBTAOTM1"
 [<Literal>]
 let ModuleFileVersion = 3u
 
+[<Literal>]
+let ModuleFilePurePicVersion = 4u
+
+[<Literal>]
+let ModuleFlagPurePic = 1u
+
+let private gotKindCode =
+    function
+    | GotSymbolAddr -> 0uy
+    | GotDynFuncBase -> 1uy
+    | GotDynLitBase -> 2uy
+    | GotCallerSlot -> 3uy
+
+let private gotKindOfCode =
+    function
+    | 0uy -> GotSymbolAddr
+    | 1uy -> GotDynFuncBase
+    | 2uy -> GotDynLitBase
+    | 3uy -> GotCallerSlot
+    | b -> failwithf "AotObject.readModule: unknown GOT entry kind %d" b
+
 let private siteKindCode =
     function
     | ShortBranch -> 0uy
@@ -818,7 +1140,16 @@ let private relocKindOfCode =
     | b -> failwithf "AotObject.readModule: unknown relocation kind %d" b
 
 /// Serialize a module to the `RBTAOTM1` file format (deterministic).
+/// Legacy relocatable modules write version 3; Pure-PIC `.got` modules write version 4.
 let writeModule (m: AotModule) : byte[] =
+    if m.IsPurePic then
+        if m.Relocations.Length <> 0 then
+            failwithf "AotObject.writeModule: Pure-PIC module has %d .text relocations (expected 0)" m.Relocations.Length
+        let expectRo = alignUp (max 1 m.Text.Length) 4096
+        let expectGot = alignUp (expectRo + m.Rodata.Length) 4096
+        if m.PicRoOffset <> expectRo || m.PicGotOffset <> expectGot then
+            failwithf "AotObject.writeModule: invalid Pure-PIC layout roOff=%d (expect %d) gotOff=%d (expect %d)"
+                m.PicRoOffset expectRo m.PicGotOffset expectGot
 #if RBT
     let bw = ByteBuf(256)
     let str (s: string) =
@@ -826,12 +1157,16 @@ let writeModule (m: AotModule) : byte[] =
         bw.WriteUInt32(uint32 b.Length)
         bw.WriteBytes b
     bw.WriteBytes(asciiBytes ModuleFileMagic)
-    bw.WriteUInt32 ModuleFileVersion
+    bw.WriteUInt32(if m.IsPurePic then ModuleFilePurePicVersion else ModuleFileVersion)
     bw.WriteUInt32(
         match m.Arch with
         | Js.Asm.Target.X64 -> 0u
         | Js.Asm.Target.Arm64 -> 1u
     )
+    if m.IsPurePic then
+        bw.WriteUInt32 ModuleFlagPurePic
+        bw.WriteUInt32(uint32 m.PicRoOffset)
+        bw.WriteUInt32(uint32 m.PicGotOffset)
     let sectionAlign (section: string) (least: int) =
         let mutable a = least
         for s in m.Symbols do
@@ -877,6 +1212,12 @@ let writeModule (m: AotModule) : byte[] =
         bw.WriteInt32 r.Offset
         str r.Symbol
         bw.WriteInt64 r.Addend
+    if m.IsPurePic then
+        bw.WriteUInt32(uint32 m.GotEntries.Length)
+        for g in m.GotEntries do
+            bw.WriteByte(gotKindCode g.Kind)
+            str g.Symbol
+            bw.WriteInt64 g.Addend
     let gc = if m.GcTable.Length = 0 then [||] else encodeGcTable m.Text.Length m.GcTable
     bw.WriteUInt32(uint32 gc.Length)
     bw.WriteBytes gc
@@ -889,12 +1230,16 @@ let writeModule (m: AotModule) : byte[] =
         bw.Write(uint32 b.Length)
         bw.Write b
     bw.Write(Encoding.ASCII.GetBytes ModuleFileMagic)
-    bw.Write ModuleFileVersion
+    bw.Write(if m.IsPurePic then ModuleFilePurePicVersion else ModuleFileVersion)
     bw.Write(
         match m.Arch with
         | Js.Asm.Target.X64 -> 0u
         | Js.Asm.Target.Arm64 -> 1u
     )
+    if m.IsPurePic then
+        bw.Write ModuleFlagPurePic
+        bw.Write(uint32 m.PicRoOffset)
+        bw.Write(uint32 m.PicGotOffset)
     let sectionAlign (section: string) (least: int) =
         m.Symbols |> Array.fold (fun a s -> if s.Section = section then max a s.Align else a) least |> uint32
     let sections =
@@ -937,6 +1282,12 @@ let writeModule (m: AotModule) : byte[] =
         bw.Write r.Offset
         str r.Symbol
         bw.Write r.Addend
+    if m.IsPurePic then
+        bw.Write(uint32 m.GotEntries.Length)
+        for g in m.GotEntries do
+            bw.Write(gotKindCode g.Kind)
+            str g.Symbol
+            bw.Write g.Addend
     let gc = if m.GcTable.Length = 0 then [||] else encodeGcTable m.Text.Length m.GcTable
     bw.Write(uint32 gc.Length)
     bw.Write gc
@@ -965,13 +1316,23 @@ let readModule (bytes: byte[]) : AotModule =
     if magic <> ModuleFileMagic then
         failwithf "AotObject.readModule: invalid magic '%s'" magic
     let version = br.ReadUInt32()
-    if version <> 1u && version <> 2u && version <> ModuleFileVersion then
+    if version <> 1u && version <> 2u && version <> ModuleFileVersion && version <> ModuleFilePurePicVersion then
         failwithf "AotObject.readModule: unsupported version %d" version
     let arch =
         match br.ReadUInt32() with
         | 0u -> Js.Asm.Target.X64
         | 1u -> Js.Asm.Target.Arm64
         | a -> failwithf "AotObject.readModule: unknown arch %d" a
+    let isPurePic, picRoOff, picGotOff =
+        if version >= ModuleFilePurePicVersion then
+            let flags = br.ReadUInt32()
+            let roOff = int (br.ReadUInt32())
+            let gotOff = int (br.ReadUInt32())
+            if flags <> ModuleFlagPurePic then
+                failwithf "AotObject.readModule: invalid v4 module flags 0x%x" flags
+            true, roOff, gotOff
+        else
+            false, 0, 0
     let mutable text = [||]
     let mutable rodata = [||]
     let mutable data = [||]
@@ -985,6 +1346,12 @@ let readModule (bytes: byte[]) : AotModule =
         | ".rodata" -> rodata <- bytes
         | ".data" -> data <- bytes
         | _ -> ()
+    if isPurePic then
+        let expectRo = alignUp (max 1 text.Length) 4096
+        let expectGot = alignUp (expectRo + rodata.Length) 4096
+        if picRoOff <> expectRo || picGotOff <> expectGot then
+            failwithf "AotObject.readModule: invalid Pure-PIC offsets roOff=%d (expect %d) gotOff=%d (expect %d)"
+                picRoOff expectRo picGotOff expectGot
     let symbols =
         Array.init (int (br.ReadUInt32())) (fun _ ->
             let name = str ()
@@ -1016,6 +1383,8 @@ let readModule (bytes: byte[]) : AotModule =
                Kind = kind
                Symbol = symbol
                Addend = addend } : SymbolReloc))
+    if isPurePic && relocs.Length <> 0 then
+        failwithf "AotObject.readModule: Pure-PIC v4 module has %d .text relocations (must be 0)" relocs.Length
     let dataRelocs =
         Array.init (int (br.ReadUInt32())) (fun _ ->
             let section = str ()
@@ -1023,6 +1392,16 @@ let readModule (bytes: byte[]) : AotModule =
             let symbol = str ()
             let addend = br.ReadInt64()
             ({ Section = section; Offset = offset; Symbol = symbol; Addend = addend } : DataReloc))
+    let gotEntries =
+        if isPurePic then
+            Array.init (int (br.ReadUInt32())) (fun _ ->
+                let kind = gotKindOfCode (br.ReadByte())
+                let symbol = str ()
+                let addend = br.ReadInt64()
+                if kind <> GotSymbolAddr && addend <> 0L then
+                    failwithf "AotObject.readModule: non-zero addend %d for GOT slot '%s'" addend symbol
+                { Kind = kind; Symbol = symbol; Addend = addend })
+        else [||]
     let gcLen = int (br.ReadUInt32())
     if int64 gcLen <> remaining () then failwith "AotObject: invalid GC table length"
     let gcTable = if gcLen = 0 then [||] else decodeGcTable text.Length (br.ReadBytes gcLen)
@@ -1033,4 +1412,8 @@ let readModule (bytes: byte[]) : AotModule =
       Symbols = symbols
       Relocations = relocs
       DataRelocations = dataRelocs
-      GcTable = gcTable }
+      GcTable = gcTable
+      IsPurePic = isPurePic
+      PicRoOffset = picRoOff
+      PicGotOffset = picGotOff
+      GotEntries = gotEntries }

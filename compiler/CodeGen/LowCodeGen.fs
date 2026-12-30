@@ -13951,6 +13951,10 @@ let compileProgramToAotModule
               Symbols = symbols.ToArray()
               Relocations = relocList.ToArray()
               DataRelocations = [||]
-              GcTable = gcTable }
+              GcTable = gcTable
+              IsPurePic = false
+              PicRoOffset = 0
+              PicGotOffset = 0
+              GotEntries = [||] }
         finally
             CodegenThread.AotState <- saved)

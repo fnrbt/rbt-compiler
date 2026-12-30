@@ -353,7 +353,11 @@ let compileAot (stubs: (string * S) list) : AotObject.AotModule =
       Symbols = symbols
       Relocations = Array.ofList relocs
       DataRelocations = [||]
-      GcTable = [||] }
+      GcTable = [||]
+      IsPurePic = false
+      PicRoOffset = 0
+      PicGotOffset = 0
+      GotEntries = [||] }
 
 /// The native-host runtime stubs as one relocatable AOT module (for osimg link).
 let runtimeModule (window: KernelWindow) (collector: string option) : AotObject.AotModule =

@@ -1344,8 +1344,11 @@ let compileRuntimeToAotModule (arch: Target.Arch) : AotModule =
             LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty prog false aotOpts)
     let meta = buildDinahMetaBlob world m (getPicCount ()) [] true
     let m = appendHeapLiteralsBlob m relPool.Bytes
-    let m = appendRodataPatchSlots m [ DinahDynFuncBaseSymbol; DinahDynLitBaseSymbol; DinahPicBaseSymbol; DinahModCtxSymbol ]
-    appendRodataBlob m DinahMetaSymbol meta
+    let m = appendRodataBlob m DinahMetaSymbol meta
+    if arch = Target.X64 then
+        lowerToPurePicGot [ DinahDynFuncBaseSymbol; DinahDynLitBaseSymbol; DinahPicBaseSymbol; DinahModCtxSymbol ] m
+    else
+        appendRodataPatchSlots m [ DinahDynFuncBaseSymbol; DinahDynLitBaseSymbol; DinahPicBaseSymbol; DinahModCtxSymbol ]
 
 /// Compile a Dinah `require ...` unit to a relocatable dynamic `.rbo` module.
 /// `<main>` reads the provider object from strong root slot `0` (`dinah_get_root 0L`),
@@ -1402,5 +1405,8 @@ let compileUnitToDynamicRbo (arch: Target.Arch) (label: string) (unitSource: str
             LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty combined false aotOpts)
     let meta = buildDinahMetaBlob world m (getPicCount ()) reqs false
     let m = appendHeapLiteralsBlob m relPool.Bytes
-    let m = appendRodataPatchSlots m [ DinahDynFuncBaseSymbol; DinahDynLitBaseSymbol; DinahPicBaseSymbol; DinahModCtxSymbol ]
-    appendRodataBlob m DinahMetaSymbol meta
+    let m = appendRodataBlob m DinahMetaSymbol meta
+    if arch = Target.X64 then
+        lowerToPurePicGot [ DinahDynFuncBaseSymbol; DinahDynLitBaseSymbol; DinahPicBaseSymbol; DinahModCtxSymbol ] m
+    else
+        appendRodataPatchSlots m [ DinahDynFuncBaseSymbol; DinahDynLitBaseSymbol; DinahPicBaseSymbol; DinahModCtxSymbol ]
