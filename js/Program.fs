@@ -924,6 +924,7 @@ let tryGetLoadedRuntimeThunkAddresses () : (string * int64)[] option =
 
 let private makeRuntimeExtensionSnapshot (thunks: (string * int64)[]) : Js.Runtime.Snapshot.RuntimeExtension =
     { FuncTable = Js.Runtime.FuncTable.snapshot()
+      FuncTableRestored = false
       RuntimeImage = currentRuntimeImageSnapshot()
       BrowserRuntimeImage = browserRuntimeImage
       Thunks =
@@ -1200,7 +1201,8 @@ let ensureJitInitialized() =
 
         match loadedRuntimeExtension with
         | Some extension ->
-            Js.Runtime.FuncTable.restore extension.FuncTable
+            if not extension.FuncTableRestored then
+                Js.Runtime.FuncTable.restore extension.FuncTable
             runtimeImage <- Some extension.RuntimeImage
             browserRuntimeImage <- extension.BrowserRuntimeImage
             loadedRuntimeExtensionApplied <- true

@@ -276,23 +276,34 @@ let restore (image: Snapshot) =
     lock nameSymbolsLock (fun () ->
         generation <- generation + 1L
         internCache.Clear()
+        let oldTableClearBytes = min maxTableEntries (max count capacity) * EntrySize
+        let wasFreshTable = tableBase = 0n
         ensureTableAllocatedUnsafe ()
-        zeroTablePrefixUnsafe (max count capacity)
-        if mapBase <> 0n then
-            Js.Asm.Memory.Unix.munmap(mapBase, mapReservationBytes) |> ignore
-            mapBase <- 0n
+        let oldMapBase = mapBase
+        let oldMapCapacity = mapCapacity
         freeRetiredMapsUnsafe ()
         capacity <- max 1 image.Capacity
         count <- max 1 image.Count
         mapCapacity <- max 1 image.MapCapacity
         mapUsed <- image.MapUsed
-        mapBase <- allocMmapSlab mapReservationBytes
         let tableBytes = image.TableBytes
         let mapBytes = image.MapBytes
-        if tableBytes.Length > 0 then
-            Marshal.Copy(tableBytes, 0, tableBase, min tableBytes.Length (capacity * EntrySize))
-        if mapBytes.Length > 0 then
-            Marshal.Copy(mapBytes, 0, mapBase, min mapBytes.Length (mapCapacity * MapEntrySize))
+        let copiedTableBytes = min tableBytes.Length (capacity * EntrySize)
+        let copiedMapBytes = min mapBytes.Length (mapCapacity * MapEntrySize)
+        if not wasFreshTable && copiedTableBytes < oldTableClearBytes then
+            System.Span<byte>((tableBase + nativeint copiedTableBytes).ToPointer(), oldTableClearBytes - copiedTableBytes).Clear()
+        if oldMapBase <> 0n && mapCapacity = oldMapCapacity then
+            let oldMapBytes = min maxMapEntries oldMapCapacity * MapEntrySize
+            if copiedMapBytes < oldMapBytes then
+                System.Span<byte>((oldMapBase + nativeint copiedMapBytes).ToPointer(), oldMapBytes - copiedMapBytes).Clear()
+        else
+            if oldMapBase <> 0n then
+                Js.Asm.Memory.Unix.munmap(oldMapBase, mapReservationBytes) |> ignore
+            mapBase <- allocMmapSlab mapReservationBytes
+        if copiedTableBytes > 0 then
+            Marshal.Copy(tableBytes, 0, tableBase, copiedTableBytes)
+        if copiedMapBytes > 0 then
+            Marshal.Copy(mapBytes, 0, mapBase, copiedMapBytes)
         heapBaseForTable <- Js.Runtime.Heap.get().HeapBase
         if mapCapacity < initialMapCapacity then
             rehashMapUnsafe initialMapCapacity true

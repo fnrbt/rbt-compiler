@@ -48,7 +48,7 @@ type CompiledBuiltin = {
 /// Global registry state - now indexed by MethodInfo
 /// Using Dictionary instead of Map because MethodInfo doesn't support comparison
 let private builtinsByMethod = Dictionary<MethodInfo, CompiledBuiltin>()
-let mutable private builtinsByName: Map<string, CompiledBuiltin> = Map.empty
+let private builtinsByName = Dictionary<string, CompiledBuiltin>(1024, StringComparer.Ordinal)
 /// JS_PERFMAP: full (label, absoluteAddress) table of the CPS-compiled builtin
 /// batch, captured at cold compile time.  Empty under a hot snapshot.
 let mutable private builtinBatchPerfSymbols : (string * int64) list = []
@@ -251,6 +251,11 @@ let formatRegexCompileTraceTop (limit: int) =
 let markInitializedForSnapshot () =
     initialized <- true
 
+/// Pre-size the builtin name dictionary before snapshot load populates it.
+let reserveBuiltins (capacity: int) =
+    if capacity > 0 then
+        builtinsByName.EnsureCapacity(capacity) |> ignore
+
 // ============================================================================
 // MethodInfo Extraction
 // ============================================================================
@@ -275,7 +280,7 @@ let private pendingBuiltins = ResizeArray<string * (Js.IR.Ident.Ident * Js.IR.Id
 
 let resetForTesting () =
     builtinsByMethod.Clear()
-    builtinsByName <- Map.empty
+    builtinsByName.Clear()
     jit <- None
     backend <- None
     initialized <- false
@@ -407,8 +412,9 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
     let tLower = sw.ElapsedMilliseconds
     let registry =
         builtinsByName
-        |> Map.map (fun _ b ->
-            ({ Address = b.Address; Effect = callEffectOfMode b.Mode } : Js.IR.Types.BuiltinInfo))
+        |> Seq.map (fun kv ->
+            kv.Key, ({ Address = kv.Value.Address; Effect = callEffectOfMode kv.Value.Mode } : Js.IR.Types.BuiltinInfo))
+        |> Map.ofSeq
         |> Js.IR.Types.BuiltinRegistry.fromInfoMap
     let (code, sites, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithSites be registry lowModule false
     let tCodegen = sw.ElapsedMilliseconds
@@ -445,7 +451,7 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
                 failwithf "pending builtin label missing for %s (%s)" name labelName
         let addr = int64 codeBase + int64 offset
         let builtin = { Name = name; Address = addr; ParamCount = pars.Length; MethodInfo = mi; IsManaged = false; Mode = mode }
-        builtinsByName <- Map.add name builtin builtinsByName
+        builtinsByName.[name] <- builtin
         mi |> Option.iter (fun m -> builtinsByMethod.[m] <- builtin)
     eprintfn "[builtins] compiled %d builtins in %dms" deduped.Length sw.ElapsedMilliseconds
     pendingBuiltins.Clear()
@@ -614,10 +620,10 @@ let installRuntimeBuiltinPack (pack: RuntimeBuiltinPack) =
         runtimeBuiltinPacks <- runtimeBuiltinPacks @ [ pack ]
 
 let registerAlias aliasName targetName =
-    match Map.tryFind targetName builtinsByName with
-    | Some target ->
-        builtinsByName <- Map.add aliasName { target with Name = aliasName } builtinsByName
-    | None ->
+    match builtinsByName.TryGetValue targetName with
+    | true, target ->
+        builtinsByName.[aliasName] <- { target with Name = aliasName }
+    | false, _ ->
         failwithf "Cannot alias builtin '%s' to unknown target '%s'" aliasName targetName
 
 
@@ -11679,7 +11685,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 /// Register a pre-compiled builtin by address (for builtins compiled outside the registry)
 let private registerByAddressWithManagedFlag (isManaged: bool) (mode: QLang.BuiltinMode option) (name: string) (address: int64) (paramCount: int) =
     let builtin = { Name = name; Address = address; ParamCount = paramCount; MethodInfo = None; IsManaged = isManaged; Mode = mode }
-    builtinsByName <- Map.add name builtin builtinsByName
+    builtinsByName.[name] <- builtin
 
 let registerByAddressWithMode (mode: QLang.BuiltinMode option) (name: string) (address: int64) (paramCount: int) =
     registerByAddressWithManagedFlag false mode name address paramCount
@@ -11695,10 +11701,10 @@ let registerManagedCallbackByAddress (name: string) (address: int64) (paramCount
 
 /// Get address of a builtin by name.
 let getAddress (name: string) : int64 =
-    match Map.tryFind name builtinsByName with
-    | Some b -> b.Address
-    | None when not initialized -> failwithf "Builtin not registered yet: %s" name
-    | None -> failwithf "Unknown builtin: %s" name
+    match builtinsByName.TryGetValue name with
+    | true, b -> b.Address
+    | false, _ when not initialized -> failwithf "Builtin not registered yet: %s" name
+    | false, _ -> failwithf "Unknown builtin: %s" name
 
 /// Publish the code address of `array_iter_pristine` into its fixed cell and drop the
 /// inline cache. Needed on every startup path (cold init and snapshot load alike): the
@@ -11730,17 +11736,19 @@ let publishArrayIterPristine () =
 /// native).  Callers should emit a SysV stack-alignment prelude before issuing
 /// the CALL — the .NET stub does MOVDQA-based XMM saves on entry.
 let isManaged (name: string) : bool =
-    match Map.tryFind name builtinsByName with
-    | Some b -> b.IsManaged
-    | None -> false
+    match builtinsByName.TryGetValue name with
+    | true, b -> b.IsManaged
+    | false, _ -> false
 
 /// Try to get a builtin by name.
 let tryGet (name: string) : CompiledBuiltin option =
-    Map.tryFind name builtinsByName
+    match builtinsByName.TryGetValue name with
+    | true, b -> Some b
+    | false, _ -> None
 
 /// Check if a name is a builtin.
 let isBuiltin (name: string) : bool =
-    Map.containsKey name builtinsByName
+    builtinsByName.ContainsKey name
 
 /// Registered builtins are shared runtime ABI entries. Whole-program optimizer
 /// passes may use explicit metadata such as effect mode, but must not treat a
@@ -11750,7 +11758,7 @@ let isPinnedRuntimeContract (name: string) : bool =
 
 /// Get all builtin names
 let getAllNames () : string list =
-    builtinsByName |> Map.toList |> List.map fst
+    builtinsByName.Keys |> Seq.toList
 
 /// Env-gated (`JS_PERFMAP=1`): write per-builtin symbol ranges to the
 /// `/tmp/perf-<pid>.map` file that `perf` consults for JIT symbol resolution
@@ -11788,9 +11796,8 @@ let private isOwnPerfMapLine (line: string) =
 let dumpPerfMap () =
     try
         let builtinEntries =
-            builtinsByName
-            |> Map.toList
-            |> List.choose (fun (n, b) -> if b.Address > 0L then Some ("B_" + n, b.Address, 0L) else None)
+            [ for KeyValue(n, b) in builtinsByName do
+                if b.Address > 0L then yield ("B_" + n, b.Address, 0L) ]
         // Full internal-helper labels of the CPS-compiled builtin batch (cold only).
         let batchEntries =
             builtinBatchPerfSymbols

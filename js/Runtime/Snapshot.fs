@@ -97,6 +97,7 @@ type RuntimeThunkEntry =
 
 type RuntimeExtension =
     { FuncTable: Js.Runtime.FuncTable.Snapshot
+      FuncTableRestored: bool
       RuntimeImage: Js.Runtime.RuntimeImageData.Image
       BrowserRuntimeImage: Js.Runtime.RuntimeImageData.Image option
       Thunks: RuntimeThunkEntry[] }
@@ -1350,6 +1351,7 @@ let load (path: string) : LoadedSnapshot =
     let sharedAttempt =
         if not sharedAllowed then Error "disabled by JS_SHARED_CODE_IMAGE=0"
         else tryMapSharedImages fs segHeaders fileOffsets regionSize
+    let isSharedImage = match sharedAttempt with Ok _ -> true | Error _ -> false
     let jit, segBases =
         match sharedAttempt with
         | Ok (images, privateBase) ->
@@ -1439,6 +1441,7 @@ let load (path: string) : LoadedSnapshot =
     // embed process-local delegate addresses and must be rebuilt by normal
     // initialization helpers in the loading process.
     let builtinCount = int (readU32 r)
+    Js.Runtime.BuiltinRegistry.reserveBuiltins builtinCount
     for _ = 1 to builtinCount do
         let name = readString r
         let paramCount = int (readU32 r)
@@ -1471,7 +1474,18 @@ let load (path: string) : LoadedSnapshot =
     phaseProbe "snapshot.load.builtins"
     let runtimeExtension =
         if fs.Position < fs.Length && readU8 r <> 0uy then
-            let funcTable = readFuncTableSnapshot r |> relocateFuncTableSnapshot segData segBases
+            let funcTable, funcTableRestored =
+                if isSharedImage then
+                    let funcCount = int (readI32 r)
+                    let funcBytes = int (readU32 r)
+                    try
+                        Js.Runtime.FuncTable.restoreFromStream funcCount funcBytes fs
+                    with _ ->
+                        Js.Runtime.FuncTable.reset ()
+                        reraise ()
+                    ({ Count = funcCount; Bytes = [||] } : Js.Runtime.FuncTable.Snapshot), true
+                else
+                    readFuncTableSnapshot r |> relocateFuncTableSnapshot segData segBases, false
             let skipImg () =
                 let byteLen = readI64 r
                 if byteLen < 0L || byteLen > fs.Length - fs.Position then
@@ -1522,7 +1536,7 @@ let load (path: string) : LoadedSnapshot =
                         if segIdx < segCount then int64 segBases.[segIdx] + int64 off else 0L
                     { Label = label; Address = addr })
                 |> Array.filter (fun entry -> entry.Address <> 0L)
-            Some { FuncTable = funcTable; RuntimeImage = runtimeImage; BrowserRuntimeImage = browserRuntimeImage; Thunks = thunks }
+            Some { FuncTable = funcTable; FuncTableRestored = funcTableRestored; RuntimeImage = runtimeImage; BrowserRuntimeImage = browserRuntimeImage; Thunks = thunks }
         else
             None
     phaseProbe "snapshot.load.image"

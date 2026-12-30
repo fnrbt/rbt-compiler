@@ -67,6 +67,7 @@ let generic : LanguagePack =
 
 let mutable private installed : LanguagePack list = []
 let mutable private pendingLazy : (string * (unit -> LanguagePack)) list = []
+let mutable private extraPackNames : string list = []
 let mutable private cachedCombined : LanguagePack option = None
 let private installGate = obj()
 
@@ -123,11 +124,20 @@ let ensureInstalled () : unit =
                     if not (installed |> List.exists (fun other -> other.Name = name)) then
                         applyInstallLocked (load ()))
 
-/// Names of all eager and lazy registered packs (sorted, "+"-joined) without forcing lazy loads.
+/// Record a pack name for `currentName ()` (snapshot path resolution) without
+/// loading its assembly or running it during `ensureInstalled ()`.
+let registerPackName (name: string) : unit =
+    if not (System.Threading.Volatile.Read(&extraPackNames) |> List.contains name) then
+        lock installGate (fun () ->
+            if not (extraPackNames |> List.contains name) then
+                extraPackNames <- extraPackNames @ [ name ])
+
+/// Names of all eager, lazy, and name-only registered packs (sorted, "+"-joined) without forcing lazy loads.
 let currentName () : string =
     let names =
         [ for p in System.Threading.Volatile.Read(&installed) -> p.Name
-          for (n, _) in System.Threading.Volatile.Read(&pendingLazy) -> n ]
+          for (n, _) in System.Threading.Volatile.Read(&pendingLazy) -> n
+          for n in System.Threading.Volatile.Read(&extraPackNames) -> n ]
         |> List.distinct
         |> List.sort
     match names with

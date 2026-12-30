@@ -463,6 +463,30 @@ let restore (image: Snapshot) =
         count <- newCount
         Marshal.WriteInt64(activationCountPtr, 0L))
 
+/// Stream a zero-relocation FuncTable snapshot directly into tablePtr (shared-image load path).
+let restoreFromStream (newCount: int) (byteCount: int) (fs: System.IO.FileStream) =
+    lock tableLock (fun () ->
+        let newCount = max 0 newCount
+        if newCount > capacity then
+            failwithf "FuncTable snapshot too large: %d entries (capacity %d)" newCount capacity
+        if byteCount < 0 || int64 byteCount > fs.Length - fs.Position then
+            failwithf "FuncTable snapshot truncated (len=%d)" byteCount
+        let copyBytes = min byteCount (newCount * 8)
+        if copyBytes > 0 then
+            let span =
+                System.Span<byte>(
+                    NativeInterop.NativePtr.toVoidPtr (NativeInterop.NativePtr.ofNativeInt<byte> tablePtr),
+                    copyBytes)
+            fs.ReadExactly(span)
+        if byteCount > copyBytes then
+            fs.Seek(int64 (byteCount - copyBytes), System.IO.SeekOrigin.Current) |> ignore
+        if count > newCount then
+            for idx = newCount to count - 1 do
+                Marshal.WriteInt64(tablePtr + nativeint (idx * 8), 0L)
+                clearMeta idx
+        count <- newCount
+        Marshal.WriteInt64(activationCountPtr, 0L))
+
 /// Counter used by activation stubs that patch a function-table slot on first call.
 let activationCountAddress () : nativeint =
     activationCountPtr

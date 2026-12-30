@@ -42,16 +42,24 @@ let private saveAndRestoreLowCodeGenHooks (f: unit -> 'T) : 'T =
 // ============================================================================
 
 let private storeProgramWithHeapRecord () : Program =
-    // Allocate a 2-slot aggregate, allocate a second one, then HeapStore into the first.
-    let v0 = r 1
-    let v1 = r 2
+    // Store a freshly allocated aggregate into a parameter VReg (unknown age) so
+    // CardTable emits a write barrier (KnownYoungHeapRefs elides stores into
+    // objects known to be freshly allocated in the same block), while keeping
+    // LetHeapRecord so StressCollect still exercises the allocation check path.
+    let vObj = r 0
+    let v1 = r 1
     let vSum = ri 3
-    { Functions = []
-      Main =
-        LetHeapRecord(v0, heapRecord "fsharp_tuple_new", [ Lit (smi 1L); Lit (smi 2L) ],
-            LetHeapRecord(v1, heapRecord "fsharp_tuple_new", [ Lit (smi 3L); Lit (smi 4L) ],
-                HeapStore(W32, Vreg v0, 12L, Vreg v1,
-                    LetAtom(vSum, Lit (smi 42L), Return (Vreg vSum))))) }
+    { Functions =
+        [ { Name = "store_into_param"
+            Params = [ vObj ]
+            ThisParam = false
+            EnvParam = false
+            DirectCallAbi = true
+            Body =
+              LetHeapRecord(v1, heapRecord "fsharp_tuple_new", [ Lit (smi 3L); Lit (smi 4L) ],
+                  HeapStore(W32, Vreg vObj, 12L, Vreg v1,
+                      LetAtom(vSum, Lit (smi 42L), Return (Vreg vSum)))) } ]
+      Main = Return (Lit (smi 0L)) }
 
 let private allocBytesProgram () : Program =
     let vPtr = ri 10
