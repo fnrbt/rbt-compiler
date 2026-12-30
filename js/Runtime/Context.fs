@@ -622,15 +622,25 @@ let mutable private nativeHiddenShapeTransitionBuckets = 0n
 let mutable private nativeHiddenShapeEntries = 0n
 let mutable private nativeHiddenSlotICEntries = 0n
 
+let mutable private nativeSideTablesDirty = false
+let mutable private nativeHiddenShapeDirty = false
+let mutable private nativeShapeTransDirty = false
+
+let markNativeSideTablesDirty () =
+    nativeSideTablesDirty <- true
+    nativeHiddenShapeDirty <- true
+    nativeShapeTransDirty <- true
+
 let initNativeSideTables () =
     if nativeAccessorSetterOverflowBuckets = 0n then
         nativeAccessorSetterOverflowBuckets <-
             NativeVirtualMemory.allocateZeroed
                 (int64 NativeAccessorSetterOverflowBucketCapacity * int64 NativeAccessorSetterOverflowBucketSize)
-    else
+    elif nativeSideTablesDirty then
         NativeVirtualMemory.clear
             nativeAccessorSetterOverflowBuckets
             (int64 NativeAccessorSetterOverflowBucketCapacity * int64 NativeAccessorSetterOverflowBucketSize)
+        nativeSideTablesDirty <- false
 
     if nativeAccessorSetterOverflowEntries = 0n then
         nativeAccessorSetterOverflowEntries <-
@@ -648,7 +658,7 @@ let initNativeHiddenShapeTable () =
         nativeHiddenShapeTransitionBuckets <-
             NativeVirtualMemory.allocateZeroed
                 (int64 NativeHiddenShapeTransitionBucketCapacity * int64 NativeHiddenShapeTransitionBucketSize)
-    else
+    elif nativeHiddenShapeDirty then
         NativeVirtualMemory.clear
             nativeHiddenShapeTransitionBuckets
             (int64 NativeHiddenShapeTransitionBucketCapacity * int64 NativeHiddenShapeTransitionBucketSize)
@@ -665,10 +675,11 @@ let initNativeHiddenShapeTable () =
         nativeHiddenSlotICEntries <-
             NativeVirtualMemory.allocateZeroed
                 (int64 NativeHiddenSlotICEntryCapacity * int64 NativeHiddenSlotICEntrySize)
-    else
+    elif nativeHiddenShapeDirty then
         NativeVirtualMemory.clear
             nativeHiddenSlotICEntries
             (int64 NativeHiddenSlotICEntryCapacity * int64 NativeHiddenSlotICEntrySize)
+        nativeHiddenShapeDirty <- false
 
     let mutable emptyShape = Unchecked.defaultof<HiddenShapeEntry>
     emptyShape.ParentShapeId <- 0L
@@ -689,7 +700,7 @@ let initNativeShapeTransitionTable () =
     let bucketRegionBytes = ShapePropPoolOffset + ShapePropPoolBytes
     if nativeShapeTransitionBuckets = 0n then
         nativeShapeTransitionBuckets <- NativeVirtualMemory.allocateZeroed bucketRegionBytes
-    else
+    elif nativeShapeTransDirty then
         NativeVirtualMemory.clear nativeShapeTransitionBuckets ShapePropDirOffset
         let maxIdx = Marshal.ReadInt64(nativeShapeTransitionBuckets + nativeint (ShapePropPoolMetaOffset + 8L))
         if maxIdx > 0L then
@@ -697,6 +708,7 @@ let initNativeShapeTransitionTable () =
             NativeVirtualMemory.clear (nativeShapeTransitionBuckets + nativeint ShapePropDirOffset) clearDirBytes
         Marshal.WriteInt64(nativeShapeTransitionBuckets + nativeint ShapePropPoolMetaOffset, 0L)
         Marshal.WriteInt64(nativeShapeTransitionBuckets + nativeint (ShapePropPoolMetaOffset + 8L), 0L)
+        nativeShapeTransDirty <- false
 
     if nativeShapeTransitionEntries = 0n then
         nativeShapeTransitionEntries <-
@@ -782,6 +794,7 @@ let restoreNativeSideTables (tables: NativeTableImage[]) =
             Marshal.WriteInt64(buckets + nativeint (bucket * 8L), table.BucketHeads.[h + 1])
             h <- h + 2
         Marshal.WriteInt64(contextPtr + nativeint countOffset, table.Count)
+    markNativeSideTablesDirty ()
 
 // Validity cell array for proto IC caching (growable)
 // Cell 0 (byte offset 0) is always 0 (sentinel for "no cell")

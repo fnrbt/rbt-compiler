@@ -512,8 +512,215 @@ let private captureWorldImage () : RuntimeImage =
       ValidityBytes = imageValidityBytes
       NativeTables = Js.Runtime.Context.captureNativeSideTables () }
 
+let private compactImageShapes (image: RuntimeImage) : RuntimeImage =
+    let oldShapeCount = int image.ShapeCount
+    let blockSize = Js.Runtime.Context.ShapeDescriptorSize
+    if oldShapeCount <= 11 || image.ShapeBytes.Length < oldShapeCount * blockSize then
+        image
+    else
+        let pinnedCount =
+            let d = int (uint32 (int32 Js.Object.Shape.registry.DataDescriptorShape.Id) >>> 8) + 1
+            let a = int (uint32 (int32 Js.Object.Shape.registry.AccessorDescriptorShape.Id) >>> 8) + 1
+            min oldShapeCount (max 11 (max d a))
+        let proxyShapeId = int32 Js.Object.Shape.registry.ProxyShape.Id
+        let heap = image.HeapBytes
+        let heapLen = heap.Length
+        let heapBytesOffset = image.HeapBytesOffset
+        let bits = image.ObjectBitsBytes
+        let bitsLen = bits.Length
+        // Pass A: identify hidden-storage objects (whose +4 holds a HiddenShapeId, not a regular ShapeId).
+        let hiddenStorageAbs = System.Collections.Generic.HashSet<int32>()
+        let recordHiddenRef (rawRef: int32) =
+            if rawRef <> 0 && (rawRef &&& 7) = 0 then
+                let hOff = int64 rawRef - heapBytesOffset
+                if hOff >= 0L && hOff + 8L <= int64 heapLen then
+                    hiddenStorageAbs.Add(int32 hOff) |> ignore
+        for bi = 0 to bitsLen - 1 do
+            let mutable b = int bits.[bi]
+            let baseOff = bi <<< 6
+            let mutable bit = 0
+            while b <> 0 do
+                if (b &&& 1) <> 0 then
+                    let off = baseOff + (bit <<< 3)
+                    if off + 20 <= heapLen then
+                        let hdr = System.BitConverter.ToInt32(heap, off)
+                        let tag = hdr &&& 0xFF
+                        let magic = (hdr >>> 8) &&& 0xFF
+                        if magic = 0x42 then
+                            if tag = 2 then
+                                let sid = System.BitConverter.ToInt32(heap, off + 4)
+                                if sid = proxyShapeId then
+                                    if off + 40 <= heapLen then
+                                        recordHiddenRef (System.BitConverter.ToInt32(heap, off + 36))
+                                else
+                                    recordHiddenRef (System.BitConverter.ToInt32(heap, off + 16))
+                            elif tag = 5 then
+                                let slotCount = (hdr >>> 16) &&& 0xFFFF
+                                if slotCount > 1 then
+                                    recordHiddenRef (System.BitConverter.ToInt32(heap, off + 16))
+                b <- b >>> 1
+                bit <- bit + 1
+        // Pass B: pin fixed registry shapes, mark live regular shapes referenced by heap objects.
+        let live = Array.zeroCreate<bool> oldShapeCount
+        for i = 0 to pinnedCount - 1 do
+            live.[i] <- true
+        let rewriteOffsets = System.Collections.Generic.List<int32>()
+        for bi = 0 to bitsLen - 1 do
+            let mutable b = int bits.[bi]
+            let baseOff = bi <<< 6
+            let mutable bit = 0
+            while b <> 0 do
+                if (b &&& 1) <> 0 then
+                    let off = baseOff + (bit <<< 3)
+                    if off + 8 <= heapLen then
+                        let hdr = System.BitConverter.ToInt32(heap, off)
+                        let tag = hdr &&& 0xFF
+                        let magic = (hdr >>> 8) &&& 0xFF
+                        if magic = 0x42 then
+                            let isRegular =
+                                if tag = 2 then not (hiddenStorageAbs.Contains(off))
+                                elif tag = 5 then ((hdr >>> 16) &&& 0xFFFF) > 1
+                                else false
+                            if isRegular then
+                                let sid = System.BitConverter.ToInt32(heap, off + 4)
+                                if (sid &&& 0xFF) = 2 then
+                                    let sIdx = int (uint32 sid >>> 8)
+                                    if sIdx >= 0 && sIdx < oldShapeCount then
+                                        live.[sIdx] <- true
+                                        rewriteOffsets.Add(off + 4)
+                b <- b >>> 1
+                bit <- bit + 1
+        // Pass C: transitive closure over shape overflow-link chains (offset 1000).
+        let oldShapeTableBase =
+            System.BitConverter.ToInt64(image.ContextBytes, int Js.Runtime.Context.ContextOffsets.ShapeTableBase)
+        let overflowLinkOff = 16 + Js.Runtime.Context.MaxPropsPerBlock * 24
+        let oldShapes = image.ShapeBytes
+        let stack = System.Collections.Generic.List<int>()
+        for i = 0 to oldShapeCount - 1 do
+            if live.[i] then stack.Add(i)
+        let mutable si = 0
+        while si < stack.Count do
+            let idx = stack.[si]
+            si <- si + 1
+            let nextAddr = System.BitConverter.ToInt64(oldShapes, idx * blockSize + overflowLinkOff)
+            if nextAddr <> 0L then
+                let rel = nextAddr - oldShapeTableBase
+                if rel >= 0L && (rel % int64 blockSize) = 0L then
+                    let ovIdx = int (rel / int64 blockSize)
+                    if ovIdx >= 0 && ovIdx < oldShapeCount && not live.[ovIdx] then
+                        live.[ovIdx] <- true
+                        stack.Add(ovIdx)
+        // Pass D: build dense remap, copy live blocks, rewrite overflow links and heap ShapeIds.
+        let oldToNew = Array.create oldShapeCount -1
+        let mutable newShapeCount = 0
+        for i = 0 to oldShapeCount - 1 do
+            if live.[i] then
+                oldToNew.[i] <- newShapeCount
+                newShapeCount <- newShapeCount + 1
+        if newShapeCount >= oldShapeCount then
+            image
+        else
+            let newShapes = Array.zeroCreate<byte> (newShapeCount * blockSize)
+            let writeInt64 (buf: byte[]) (pos: int) (v: int64) =
+                let mutable x = v
+                for k = 0 to 7 do
+                    buf.[pos + k] <- byte (x &&& 0xFFL)
+                    x <- x >>> 8
+            let writeInt32 (buf: byte[]) (pos: int) (v: int32) =
+                buf.[pos] <- byte (v &&& 0xFF)
+                buf.[pos + 1] <- byte ((v >>> 8) &&& 0xFF)
+                buf.[pos + 2] <- byte ((v >>> 16) &&& 0xFF)
+                buf.[pos + 3] <- byte ((v >>> 24) &&& 0xFF)
+            for oldIdx = 0 to oldShapeCount - 1 do
+                let newIdx = oldToNew.[oldIdx]
+                if newIdx >= 0 then
+                    let srcOff = oldIdx * blockSize
+                    let dstOff = newIdx * blockSize
+                    System.Buffer.BlockCopy(oldShapes, srcOff, newShapes, dstOff, blockSize)
+                    let nextAddr = System.BitConverter.ToInt64(oldShapes, srcOff + overflowLinkOff)
+                    if nextAddr <> 0L then
+                        let rel = nextAddr - oldShapeTableBase
+                        if rel >= 0L && (rel % int64 blockSize) = 0L then
+                            let ovIdx = int (rel / int64 blockSize)
+                            if ovIdx >= 0 && ovIdx < oldShapeCount && oldToNew.[ovIdx] >= 0 then
+                                writeInt64 newShapes (dstOff + overflowLinkOff) (oldShapeTableBase + int64 oldToNew.[ovIdx] * int64 blockSize)
+                            else
+                                writeInt64 newShapes (dstOff + overflowLinkOff) 0L
+            for i = 0 to rewriteOffsets.Count - 1 do
+                let off4 = rewriteOffsets.[i]
+                let oldSid = System.BitConverter.ToInt32(heap, off4)
+                let oldIdx = int (uint32 oldSid >>> 8)
+                let newIdx = oldToNew.[oldIdx]
+                writeInt32 heap off4 ((newIdx <<< 8) ||| (oldSid &&& 0xFF))
+            // Pass E: compact ShapeTransitions native table (index 2).
+            let newTables = Array.copy image.NativeTables
+            let mutable oldTransCount = 0
+            let mutable newTransCount = 0
+            if newTables.Length > 2 then
+                let oldTrans = newTables.[2]
+                let entrySize = Js.Runtime.Context.NativeShapeTransitionEntrySize
+                let cap = int64 Js.Runtime.Context.NativeShapeTransitionBucketCapacity
+                let mask = cap - 1L
+                oldTransCount <- int oldTrans.Count
+                let keptCount =
+                    let mutable c = 0
+                    for ei = 0 to oldTransCount - 1 do
+                        let eOff = ei * entrySize
+                        if eOff + entrySize <= oldTrans.Entries.Length then
+                            let p = System.BitConverter.ToInt64(oldTrans.Entries, eOff)
+                            let ch = System.BitConverter.ToInt64(oldTrans.Entries, eOff + 16)
+                            if p >= 0L && p < int64 oldShapeCount && ch >= 0L && ch < int64 oldShapeCount
+                               && oldToNew.[int p] >= 0 && oldToNew.[int ch] >= 0 then
+                                c <- c + 1
+                    c
+                let newEntries = Array.zeroCreate<byte> (keptCount * entrySize)
+                let headMap = System.Collections.Generic.Dictionary<int, int64>()
+                let mutable wi = 0
+                for ei = 0 to oldTransCount - 1 do
+                    let eOff = ei * entrySize
+                    if eOff + entrySize <= oldTrans.Entries.Length then
+                        let p = System.BitConverter.ToInt64(oldTrans.Entries, eOff)
+                        let nameHash = System.BitConverter.ToInt64(oldTrans.Entries, eOff + 8)
+                        let ch = System.BitConverter.ToInt64(oldTrans.Entries, eOff + 16)
+                        if p >= 0L && p < int64 oldShapeCount && ch >= 0L && ch < int64 oldShapeCount
+                           && oldToNew.[int p] >= 0 && oldToNew.[int ch] >= 0 then
+                            let newP = int64 oldToNew.[int p]
+                            let newCh = int64 oldToNew.[int ch]
+                            let mixed = ((newP * 1099511628211L) ^^^ nameHash) ^^^ ((nameHash >>> 32) * 16777619L)
+                            let bucket = int (mixed &&& mask)
+                            let prevHead =
+                                match headMap.TryGetValue(bucket) with
+                                | true, h -> h
+                                | false, _ -> 0L
+                            let dOff = wi * entrySize
+                            writeInt64 newEntries dOff newP
+                            writeInt64 newEntries (dOff + 8) nameHash
+                            writeInt64 newEntries (dOff + 16) newCh
+                            writeInt64 newEntries (dOff + 24) prevHead
+                            wi <- wi + 1
+                            headMap.[bucket] <- int64 wi
+                newTransCount <- wi
+                let bucketHeads = Array.zeroCreate<int64> (headMap.Count * 2)
+                let mutable bi = 0
+                for kv in headMap do
+                    bucketHeads.[bi] <- int64 kv.Key
+                    bucketHeads.[bi + 1] <- kv.Value
+                    bi <- bi + 2
+                newTables.[2] <-
+                    { Count = int64 newTransCount
+                      Entries = newEntries
+                      BucketHeads = bucketHeads }
+                writeInt64 image.ContextBytes (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount) (int64 newTransCount)
+            writeInt64 image.ContextBytes (int Js.Runtime.Context.ContextOffsets.ShapeCount) (int64 newShapeCount)
+            eprintfn "[runtime-image] compacted shapes: %d -> %d, transitions: %d -> %d"
+                oldShapeCount newShapeCount oldTransCount newTransCount
+            { image with
+                ShapeCount = int64 newShapeCount
+                ShapeBytes = newShapes
+                NativeTables = newTables }
+
 let private captureRuntimeImageFromCurrentWorld () =
-    runtimeImage <- Some (captureWorldImage ())
+    runtimeImage <- Some (compactImageShapes (captureWorldImage ()))
 
 let private syncCoreGlobalsToGlobalThis () =
     // Global publication is owned by runtime/QuoteLang installers writing
@@ -619,6 +826,8 @@ let private cloneRuntimeImageFrom (source: RuntimeImage option) =
         Js.Runtime.NameSymbols.restore image.NameSymbols
         restorePropNameStringCache image.PropNameStringCache
         Js.Runtime.RuntimeWorld.clearNativeRootTableForNewWorld()
+        Js.Runtime.Context.markNativeSideTablesDirty ()
+        Js.Runtime.Builtins.markRuntimeTablesDirty ()
 
 let private cloneRuntimeImage () =
     cloneRuntimeImageFrom runtimeImage
@@ -652,7 +861,7 @@ let newWorldFromRuntimeImage () =
 let hasBrowserRuntimeImage () = browserRuntimeImage.IsSome
 
 let captureBrowserRuntimeImage () =
-    browserRuntimeImage <- Some (captureWorldImage ())
+    browserRuntimeImage <- Some (compactImageShapes (captureWorldImage ()))
 
 let newWorldFromBrowserRuntimeImage () =
     if worldReadyForBrowserImage then
@@ -1009,6 +1218,9 @@ let ensureJitInitialized() =
             Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.RegexLegacyCaptures) 0L
             worldReadyForBrowserImage <- true
         else
+            if not loadedRuntimeExtensionApplied then
+                Js.Runtime.Context.markNativeSideTablesDirty ()
+                Js.Runtime.Builtins.markRuntimeTablesDirty ()
             newWorldFromRuntimeImage()
         Js.Runtime.Snapshot.phaseProbe "runtime.world-from-image"
         if loadedRuntimeExtensionApplied then

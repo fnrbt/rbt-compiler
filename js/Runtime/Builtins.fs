@@ -863,11 +863,15 @@ let private namedShapeParentFanoutBuf =
 [<DllImport("libc", EntryPoint = "memset")>]
 extern nativeint private fanoutMemset(nativeint dest, int value, UIntPtr length)
 
+let mutable private fanoutTableDirty = false
+
 /// Every entry is two zero words (the table starts zero: a fresh fixed mapping). One memset of
 /// the 4 MiB: a world reset (every new document world) wrote it a word at a time.
 let resetNamedShapeFanoutTable () =
-    fanoutMemset(namedShapeParentFanoutBuf, 0,
-                 UIntPtr(uint64 (namedShapeParentFanoutCapacity * namedShapeParentFanoutEntrySize))) |> ignore
+    if fanoutTableDirty then
+        fanoutMemset(namedShapeParentFanoutBuf, 0,
+                     UIntPtr(uint64 (namedShapeParentFanoutCapacity * namedShapeParentFanoutEntrySize))) |> ignore
+        fanoutTableDirty <- false
 
 [<Literal>]
 let private IcYoungBlockCap = 16384L
@@ -876,10 +880,17 @@ let private icYoungDirtyRegion =
 let private icYoungAnyDirtyAddr = int64 icYoungDirtyRegion
 let private icYoungOverflowAddr = int64 icYoungDirtyRegion + 8L
 let private icYoungBlocksAddr = int64 icYoungDirtyRegion + 16L
+let mutable private icYoungDirtyTableDirty = false
 
 /// Zero the IC-young dirty block table (world reset / fresh image).
 let resetIcYoungDirtyTable () =
-    fanoutMemset(icYoungDirtyRegion, 0, UIntPtr(uint64 (16 + int IcYoungBlockCap * 4))) |> ignore
+    if icYoungDirtyTableDirty then
+        fanoutMemset(icYoungDirtyRegion, 0, UIntPtr(uint64 (16 + int IcYoungBlockCap * 4))) |> ignore
+        icYoungDirtyTableDirty <- false
+
+let markRuntimeTablesDirty () =
+    fanoutTableDirty <- true
+    icYoungDirtyTableDirty <- true
 
 let private emitMarkIcYoungQ (ctxAddr: int64) =
     let icSlotSize = int64 ICDataSlotSize

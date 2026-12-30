@@ -36,7 +36,7 @@ let private maxTableEntries = 4194304
 let private maxMapEntries = 4194304
 
 [<Literal>]
-let private initialMapCapacity = 65536
+let private initialMapCapacity = 16384
 
 let private nameSymbolsLock = obj()
 let mutable private tableBase = 0n
