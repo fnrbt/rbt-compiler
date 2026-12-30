@@ -6048,7 +6048,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                                 ci <- ci + 1L
                             Arr.set newArrL idx (Val (int32 value))
                             Arr.setLength newArrL newLenL
-                            (%Js.Runtime.BuiltinRegistry.arrPublishGrowthExpr) oldArrL newArrL newCapL |> ignore
+                            (%Js.Runtime.BuiltinRegistry.arrPublishGrowthExpr ()) oldArrL newArrL newCapL |> ignore
                         int64 value
                     else
                     // Numeric index: write element
@@ -6063,7 +6063,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         // If anything was allocated after the array, we must relocate.
                         let cur = load64i(ctxAddr + allocPtrOffset)
                         let oldBase = load64i(ctxAddr + oldGenBaseOffset)
-                        let storedCap = (%Js.Runtime.BuiltinRegistry.arrCompanionCapExpr) (int64 (load32i(rawAbsPtr + 4L)))
+                        let storedCap = (%Js.Runtime.BuiltinRegistry.arrCompanionCapExpr ()) (int64 (load32i(rawAbsPtr + 4L)))
                         let cap = if storedCap > arrLen then storedCap else arrLen
                         let reservedEnd = (rawAbsPtr + 8L + cap * 4L + 7L) &&& ~~~7L
                         let newLen = idx + 1L
@@ -6084,7 +6084,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                                 ci <- ci + 1L
                             Arr.set newArr idx (Val (int32 value))
                             Arr.setLength newArr newLen
-                            (%Js.Runtime.BuiltinRegistry.arrPublishGrowthExpr) oldArr newArr newCap |> ignore
+                            (%Js.Runtime.BuiltinRegistry.arrPublishGrowthExpr ()) oldArr newArr newCap |> ignore
                         else
                             // No collision: write in place and grow length.
                             // Fill gap between old length and new index with array holes.
@@ -6098,7 +6098,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             let oldHeader = int64 (load32i rawAbsPtr)
                             let newHeader = (oldHeader &&& 0xFFFFL) ||| (newLen <<< 16)
                             store32i rawAbsPtr (int32 newHeader) |> ignore
-                            (%Js.Runtime.BuiltinRegistry.arrUpdateInPlaceCapExpr) rawAbsPtr storedCap newLen
+                            (%Js.Runtime.BuiltinRegistry.arrUpdateInPlaceCapExpr ()) rawAbsPtr storedCap newLen
                             let pastEnd = rawAbsPtr + 8L + newLen * 4L
                             let aligned = (pastEnd + 7L) &&& -8L
                             if rawAbsPtr < oldBase && aligned > cur then
@@ -12182,7 +12182,7 @@ let private ensureArrayCompanion () =
         let large = ((int64 (load32int arr) >>> 16) &&& 0xFFFFL) = 0xFFFFL
         let offset = if large then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L
         let raw = load32i (arr + offset)
-        let existing = Val (int32 ((%Js.Runtime.BuiltinRegistry.arrLiveCompanionExpr) (int64 raw)))
+        let existing = Val (int32 ((%Js.Runtime.BuiltinRegistry.arrLiveCompanionExpr ()) (int64 raw)))
         if int32 existing <> 0 && load8i (toAbsolute existing) = 2L then
             existing
         else
@@ -19921,7 +19921,7 @@ let createJsObjectDefinePropertyBuiltin
                             let current = Arr.open_ obj
                             let large = ((int64 (load32int current) >>> 16) &&& 0xFFFFL) = 0xFFFFL
                             let raw = load32i (current + (if large then Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef else 4L))
-                            let existing = Val (int32 ((%Js.Runtime.BuiltinRegistry.arrLiveCompanionExpr) (int64 raw)))
+                            let existing = Val (int32 ((%Js.Runtime.BuiltinRegistry.arrLiveCompanionExpr ()) (int64 raw)))
                             if int32 existing <> 0 && load8i (toAbsolute existing) = 2L
                                && callIndirect2 objGetPropFlagsAddr (int64 existing) (int64 nameStr) <> missing then existing
                             else Val 0

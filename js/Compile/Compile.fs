@@ -941,7 +941,7 @@ let private compileIRToCode optimizationContract (backend: IBackend) jsCallConve
     let code, sites, labelOffsets = compileProgramToBytesWithSites backend (getBuiltinRegistry()) lowProg jsCallConvention
     code, sites, labelOffsets, t1, t2, t3
 
-let private pageRuntime : Js.Compile.PageTier.Runtime = {
+let private pageRuntimeLazy = lazy ({
     GetBuiltins = getBuiltinRegistry
     ContextBase = fun _ -> int64 contextPtr
     InternString = allocInternedStringLiteral
@@ -951,7 +951,7 @@ let private pageRuntime : Js.Compile.PageTier.Runtime = {
     RegisterBlock = fun addr size labels sourceLabel offset ->
         registerCodeBlock addr size labels
         registerExternalPerfMapCodeBlock addr size (Map.ofList [sourceLabel, offset])
-}
+}: Js.Compile.PageTier.Runtime)
 
 let private configureJsLowering jit =
     configureIndirectCallSafety jit
@@ -960,7 +960,7 @@ let private configureJsLowering jit =
     Js.IR.LowCodeGen.clearTypeofStrings ()
     LowerToLowIR.allocNamedWriteICSlot <- None
     LowerToLowIR.allocNamedWriteICSlotByOffset <- None
-    Js.Compile.PageTier.configureCommonJsLowering pageRuntime (readCtx64 (int ContextOffsets.HeapBase))
+    Js.Compile.PageTier.configureCommonJsLowering pageRuntimeLazy.Value (readCtx64 (int ContextOffsets.HeapBase))
 
 let compileIRToMachineCodeWithOptimizationContractAndConvention
     (optimizationContract: ProgramOptimizationContract)
@@ -3190,10 +3190,10 @@ let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
             Some { CallThreshold = calls; BackedgeThreshold = backedges
                    Trace = Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1"
                    PrepareFunction = fun heapBase fn allowedGlobals localEnvs parentEnvs witness checkGen ->
-                        Js.Compile.PageTier.preparePageTierCode pageRuntime jit heapBase fn.Parameters.Length witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunctionWithEnvs allowedGlobals localEnvs parentEnvs fn)
+                        Js.Compile.PageTier.preparePageTierCode pageRuntimeLazy.Value jit heapBase fn.Parameters.Length witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunctionWithEnvs allowedGlobals localEnvs parentEnvs fn)
                    PrepareLoop = fun (heapBase, fn, loop, locals, allowedGlobals, localEnvs, parentEnvs, witness, checkGen) ->
                         let arity = locals.Length + (if Map.isEmpty localEnvs then 0 else 1)
-                        Js.Compile.PageTier.preparePageTierCode pageRuntime jit heapBase arity witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoopWithEnvs allowedGlobals localEnvs parentEnvs fn loop locals) }
+                        Js.Compile.PageTier.preparePageTierCode pageRuntimeLazy.Value jit heapBase arity witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoopWithEnvs allowedGlobals localEnvs parentEnvs fn loop locals) }
 
 let private compileBaselineV4
     (jit: JitCompiler)
@@ -7481,6 +7481,8 @@ let private persistentJitThread = lazy (PersistentJitThread())
 /// to the persistent thread as before.
 let mutable private documentEntryThread : System.Threading.Thread = null
 let mutable private documentEntryDepth = 0
+let registerDocumentEntryThread (thread: System.Threading.Thread) =
+    documentEntryThread <- thread
 let createDocumentEntryThread (body: unit -> unit) =
     let thread = System.Threading.Thread(body, jitExecutionThreadStackSize)
     documentEntryThread <- thread

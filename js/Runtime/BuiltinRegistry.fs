@@ -194,8 +194,6 @@ let resetRegexBytecodeCache () =
     for i in 0 .. regexBytecodeCacheCapacity - 1 do
         Marshal.WriteInt64(regexBytecodeCacheBuf + nativeint (int64 i * regexBytecodeCacheEntrySizeValue), 0L)
 
-do resetRegexBytecodeCache()
-
 let setRegexCompileTraceEnabled (enabled: bool) =
     Marshal.WriteInt64(nativeint regexCompileTraceEnabledAddr, if enabled then 1L else 0L)
 
@@ -625,7 +623,7 @@ let registerAlias aliasName targetName =
         failwithf "Cannot alias builtin '%s' to unknown target '%s'" aliasName targetName
 
 
-let internal arrCompanionCapExpr : Expr<int64 -> int64> =
+let internal arrCompanionCapExpr () : Expr<int64 -> int64> =
     let companionCapacityOffset = Js.QuoteLang.TypedPtr.Offsets.ArrayCompanionCapacity
     <@ fun (capOrCompanion: int64) ->
         let raw32 = int32 capOrCompanion
@@ -642,7 +640,7 @@ let internal arrCompanionCapExpr : Expr<int64 -> int64> =
         else 0L
     @>
 
-let internal arrLiveCompanionExpr : Expr<int64 -> int64> = <@
+let internal arrLiveCompanionExpr () : Expr<int64 -> int64> = <@
     fun (companion: int64) ->
         let raw32 = int32 companion
         if (raw32 &&& 7) = 0 && raw32 <> 0 then
@@ -660,7 +658,7 @@ let internal arrLiveCompanionExpr : Expr<int64 -> int64> = <@
 /// it could copy the new array with only the old capacity. Retire the old header
 /// with its original size before transferring the companion, with no safepoint
 /// between those stores. Large arrays keep capacity independently of their map.
-let internal arrPublishGrowthExpr : Expr<int64 -> int64 -> int64 -> int64> =
+let internal arrPublishGrowthExpr () : Expr<int64 -> int64 -> int64 -> int64> =
     let smallSlot = Js.QuoteLang.TypedPtr.Offsets.CapOrCompanionOffset
     let largeSlot = Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef
     let companionCapacity = Js.QuoteLang.TypedPtr.Offsets.ArrayCompanionCapacity
@@ -670,7 +668,7 @@ let internal arrPublishGrowthExpr : Expr<int64 -> int64 -> int64 -> int64> =
         let oldLenBits = (oldHeader >>> Js.QuoteLang.TypedPtr.HeapHeader.SlotCountShift) &&& Js.QuoteLang.TypedPtr.HeapHeader.SlotCountMask
         let oldLarge = oldLenBits = sentinel
         let slot = load32i (oldArr + (if oldLarge then largeSlot else smallSlot))
-        let companion = (%arrLiveCompanionExpr) (int64 slot)
+        let companion = (%arrLiveCompanionExpr ()) (int64 slot)
         let storedCap =
             if oldLarge then sentinel
             elif companion <> 0L then int64 (load32int (heapBase() + companion + companionCapacity))
@@ -694,7 +692,7 @@ let internal arrPublishGrowthExpr : Expr<int64 -> int64 -> int64 -> int64> =
     @>
 
 /// Keep recorded small-array capacity >= length when growing in place at the nursery frontier.
-let internal arrUpdateInPlaceCapExpr : Expr<int64 -> int64 -> int64 -> unit> =
+let internal arrUpdateInPlaceCapExpr () : Expr<int64 -> int64 -> int64 -> unit> =
     let companionCapacityOffset = Js.QuoteLang.TypedPtr.Offsets.ArrayCompanionCapacity
     <@ fun (arrAbs: int64) (storedCap: int64) (newCap: int64) ->
         if newCap > storedCap then
@@ -1427,7 +1425,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             ci <- ci + 1L
                         Arr.set newArr i valueNow
                         Arr.setLength newArr newLen
-                        (%arrPublishGrowthExpr) oldArr newArr newCap |> ignore
+                        (%arrPublishGrowthExpr ()) oldArr newArr newCap |> ignore
                 else
                     // Extension write: check for collision like method_arr_push
                     let cur = allocPtr()
@@ -1435,7 +1433,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let pastEnd = a + 8L + newLen * 4L
                     let aligned = (pastEnd + 7L) &&& -8L
                     let allocEnd = load64i(contextBase() + allocEndOffset)
-                    let storedCap = (%arrCompanionCapExpr) (int64 (load32i (a + 4L)))
+                    let storedCap = (%arrCompanionCapExpr ()) (int64 (load32i (a + 4L)))
                     let cap = if storedCap > len then storedCap else len
                     let reservedEnd = (a + 8L + cap * 4L + 7L) &&& -8L
                     let withinReservedCapacity = newLen <= cap
@@ -1467,7 +1465,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             ci <- ci + 1L
                         store32i (newArr + 8L + i * 4L) (int32 valueNow) |> ignore
                         Arr.setLength newArr newLen
-                        (%arrPublishGrowthExpr) oldArr newArr newCap |> ignore
+                        (%arrPublishGrowthExpr ()) oldArr newArr newCap |> ignore
                     else
                         // No collision: write in place
                         // Zero gap between old length and new index with holes.
@@ -1477,7 +1475,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             zi <- zi + 1L
                         Arr.set a i value
                         Arr.setLength a (i + 1L)
-                        (%arrUpdateInPlaceCapExpr) a storedCap (i + 1L)
+                        (%arrUpdateInPlaceCapExpr ()) a storedCap (i + 1L)
                         Arr.finish a |> ignore
             value
         @>
@@ -1544,7 +1542,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             ci <- ci + 1L
                         Arr.set newArr i (Val (int32 (load64i (ctx + ctxValueOff))))
                         Arr.setLength newArr newLen
-                        let newOffset = (%arrPublishGrowthExpr) oldArr newArr newCap
+                        let newOffset = (%arrPublishGrowthExpr ()) oldArr newArr newCap
                         store64i (ctx + ctxArrOff) newOffset |> ignore
                 else
                     let cur = allocPtr()
@@ -1552,7 +1550,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let pastEnd = a + 8L + newLen * 4L
                     let aligned = (pastEnd + 7L) &&& -8L
                     let allocEnd = load64i(contextBase() + allocEndOffset)
-                    let storedCap = (%arrCompanionCapExpr) (int64 (load32i (a + 4L)))
+                    let storedCap = (%arrCompanionCapExpr ()) (int64 (load32i (a + 4L)))
                     let cap = if storedCap > len then storedCap else len
                     let reservedEnd = (a + 8L + cap * 4L + 7L) &&& -8L
                     let withinReservedCapacity = newLen <= cap
@@ -1573,7 +1571,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             ci <- ci + 1L
                         store32i (newArr + 8L + i * 4L) (int32 valueNow) |> ignore
                         Arr.setLength newArr newLen
-                        let newOffset = (%arrPublishGrowthExpr) oldArr newArr newCap
+                        let newOffset = (%arrPublishGrowthExpr ()) oldArr newArr newCap
                         store64i (ctx + ctxArrOff) newOffset |> ignore
                     else
                         let mutable zi = len
@@ -1583,7 +1581,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let valueNow = Val (int32 (load64i (ctx + ctxValueOff)))
                         Arr.set a i valueNow
                         Arr.setLength a (i + 1L)
-                        (%arrUpdateInPlaceCapExpr) a storedCap (i + 1L)
+                        (%arrUpdateInPlaceCapExpr ()) a storedCap (i + 1L)
                         Arr.finish a |> ignore
             int64 value
         @>
@@ -1661,14 +1659,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         ci <- ci + 1L
                     Arr.set newArr oldLen valueNow
                     Arr.setLength newArr newLen
-                    (%arrPublishGrowthExpr) oldArr newArr newCap |> ignore
+                    (%arrPublishGrowthExpr ()) oldArr newArr newCap |> ignore
                     mkSmi (int32 newLen)
             else
             let cur = allocPtr()
             let pastEnd = a + 8L + newLen * 4L
             let aligned = (pastEnd + 7L) &&& -8L
             let allocEnd = load64i(contextBase() + allocEndOffset)
-            let storedCap = (%arrCompanionCapExpr) (int64 (load32i (a + 4L)))
+            let storedCap = (%arrCompanionCapExpr ()) (int64 (load32i (a + 4L)))
             let cap = if storedCap > oldLen then storedCap else oldLen
             let reservedEnd = (a + 8L + cap * 4L + 7L) &&& -8L
             let withinReservedCapacity = newLen <= cap
@@ -1689,12 +1687,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     ci <- ci + 1L
                 Arr.set newArr oldLen valueNow
                 Arr.setLength newArr newLen
-                (%arrPublishGrowthExpr) oldArr newArr newCap |> ignore
+                (%arrPublishGrowthExpr ()) oldArr newArr newCap |> ignore
             else
                 // No collision: write in place
                 Arr.set a oldLen valueLive
                 Arr.setLength a newLen
-                (%arrUpdateInPlaceCapExpr) a storedCap newLen
+                (%arrUpdateInPlaceCapExpr ()) a storedCap newLen
                 Arr.finish a |> ignore
                 if aligned > cur then
                     allocPtrSet aligned |> ignore
@@ -1814,14 +1812,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         ci <- ci + 1L
                     Arr.set newArr oldLen valueNow
                     Arr.setLength newArr newLen
-                    (%arrPublishGrowthExpr) oldArr newArr newCap |> ignore
+                    (%arrPublishGrowthExpr ()) oldArr newArr newCap |> ignore
                     mkSmi (int32 newLen)
             else
             let cur = allocPtr()
             let pastEnd = a + 8L + newLen * 4L
             let aligned = (pastEnd + 7L) &&& -8L
             let allocEnd = load64i(contextBase() + allocEndOffset)
-            let storedCap = (%arrCompanionCapExpr) (int64 (load32i (a + 4L)))
+            let storedCap = (%arrCompanionCapExpr ()) (int64 (load32i (a + 4L)))
             let cap = if storedCap > oldLen then storedCap else oldLen
             let reservedEnd = (a + 8L + cap * 4L + 7L) &&& -8L
             let withinReservedCapacity = newLen <= cap
@@ -1844,13 +1842,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 // Write new element
                 Arr.set newArr oldLen valueNow
                 Arr.setLength newArr newLen
-                (%arrPublishGrowthExpr) oldArr newArr newCap |> ignore
+                (%arrPublishGrowthExpr ()) oldArr newArr newCap |> ignore
                 mkSmi (int32 newLen)
             else
                 // No collision: write in place (array is at allocation frontier)
                 Arr.set a oldLen valueLive
                 Arr.setLength a newLen
-                (%arrUpdateInPlaceCapExpr) a storedCap newLen
+                (%arrUpdateInPlaceCapExpr ()) a storedCap newLen
                 Arr.finish a |> ignore
                 if aligned > cur then
                     allocPtrSet aligned |> ignore
@@ -1901,7 +1899,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         ci <- ci + 1L
                     Arr.set newArr oldLen valueNow
                     Arr.setLength newArr newLen
-                    let newOffset = (%arrPublishGrowthExpr) oldArr newArr newCap
+                    let newOffset = (%arrPublishGrowthExpr ()) oldArr newArr newCap
                     store64i (ctx + ctxArrOff) newOffset |> ignore
                     mkSmi (int32 newLen)
             else
@@ -1909,7 +1907,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let pastEnd = a + 8L + newLen * 4L
             let aligned = (pastEnd + 7L) &&& -8L
             let allocEnd = load64i(contextBase() + allocEndOffset)
-            let storedCap = (%arrCompanionCapExpr) (int64 (load32i (a + 4L)))
+            let storedCap = (%arrCompanionCapExpr ()) (int64 (load32i (a + 4L)))
             let cap = if storedCap > oldLen then storedCap else oldLen
             let reservedEnd = (a + 8L + cap * 4L + 7L) &&& -8L
             let withinReservedCapacity = newLen <= cap
@@ -1926,13 +1924,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     ci <- ci + 1L
                 Arr.set newArr oldLen valueNow
                 Arr.setLength newArr newLen
-                let newOffset = (%arrPublishGrowthExpr) oldArr newArr newCap
+                let newOffset = (%arrPublishGrowthExpr ()) oldArr newArr newCap
                 store64i (ctx + ctxArrOff) newOffset |> ignore
                 mkSmi (int32 newLen)
             else
                 Arr.set a oldLen valueLive
                 Arr.setLength a newLen
-                (%arrUpdateInPlaceCapExpr) a storedCap newLen
+                (%arrUpdateInPlaceCapExpr ()) a storedCap newLen
                 Arr.finish a |> ignore
                 if aligned > cur then
                     allocPtrSet aligned |> ignore
@@ -1996,7 +1994,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let allocEnd = load64i(contextBase() + allocEndOffset)
             let storedCap =
                 if oldLarge then int64 (load32int (a + 8L))
-                else (%arrCompanionCapExpr) (int64 (load32i (a + 4L)))
+                else (%arrCompanionCapExpr ()) (int64 (load32i (a + 4L)))
             let cap = if storedCap > oldLen then storedCap else oldLen
             let reservedEnd = (a + 8L + cap * 4L + 7L) &&& -8L
             let withinReservedCapacity = newLen <= cap
@@ -2023,7 +2021,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         j <- j + 1L
                     Arr.set newArr 0L (Val (int32 (load64i (contextBase() + plainCtxValueOff))))
                     Arr.setLength newArr newLen
-                    (%arrPublishGrowthExpr) oldArr newArr newCap |> ignore
+                    (%arrPublishGrowthExpr ()) oldArr newArr newCap |> ignore
                     mkSmi (int32 newLen)
             elif not withinReservedCapacity && (reservedEnd < cur || aligned > allocEnd || a >= load64i (contextBase() + ContextOffsets.OldGenBase)) then
                 // (An array in old space grows in place within its capacity and is relocated
@@ -2044,7 +2042,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 // Write new element at index 0
                 Arr.set newArr 0L valueNow
                 Arr.setLength newArr newLen
-                (%arrPublishGrowthExpr) oldArr newArr newCap |> ignore
+                (%arrPublishGrowthExpr ()) oldArr newArr newCap |> ignore
                 mkSmi (int32 newLen)
             else
                 // No collision: shift in place
@@ -2056,7 +2054,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 shiftUp oldLen |> ignore
                 Arr.set a 0L valueLive |> ignore
                 Arr.setLength a newLen
-                (%arrUpdateInPlaceCapExpr) a storedCap newLen
+                (%arrUpdateInPlaceCapExpr ()) a storedCap newLen
                 Arr.finish a |> ignore
                 if aligned > cur then
                     allocPtrSet aligned |> ignore

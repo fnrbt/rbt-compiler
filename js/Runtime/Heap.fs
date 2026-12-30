@@ -87,8 +87,7 @@ type Heap(size: int) =
     // Allocate extra space for context prefix + permanent space
     let totalAlloc = CONTEXT_SIZE + size + permSize
     let rawMemory = allocFixedHeap (nativeint 0x500000000000L) totalAlloc
-    // Zero the context prefix
-    do for i in 0..CONTEXT_SIZE-1 do Marshal.WriteByte(rawMemory + nativeint i, 0uy)
+    // Anonymous mmap pages are kernel zero-filled; no byte-by-byte context zero loop needed.
     // Heap memory starts after context
     let memory = rawMemory + nativeint CONTEXT_SIZE
     do installGcFaultReporter rawMemory memory (memory + nativeint size)

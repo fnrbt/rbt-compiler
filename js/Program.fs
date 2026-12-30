@@ -566,6 +566,13 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
 
 /// Create a new mutable JS world by cloning the immutable initialized runtime image.
 /// The clone gets fresh heap/shape bytes; compiled builtins and trampolines remain shared.
+let mutable private worldReadyForBrowserImage = false
+let mutable private quoteBuiltinsRegistered = false
+let private ensureQuoteBuiltinsRegistered () =
+    if not quoteBuiltinsRegistered then
+        quoteBuiltinsRegistered <- true
+        Js.QuoteLang.Compile.registerBuiltinAssembly (typeof<Js.QuoteLang.ArrayRuntime.ArrayPrototypeBrand>.Assembly)
+
 let private cloneRuntimeImageFrom (source: RuntimeImage option) =
     // Shape ids are reused after a world reset: drop the array-iteration
     // pristine check's (shapeId, slot) inline cache.
@@ -582,10 +589,6 @@ let private cloneRuntimeImageFrom (source: RuntimeImage option) =
         let oldShapeCount = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
         Marshal.Copy(image.ContextBytes, 0, Js.Runtime.Context.contextPtr, image.ContextBytes.Length)
         Js.Runtime.Context.initNativeSideTables()
-        Js.Runtime.Context.initNativeHiddenShapeTable()
-        Js.Runtime.Context.initNativeShapeTransitionTable()
-        Js.Runtime.Builtins.resetNamedShapeFanoutTable()
-        Js.Runtime.Builtins.resetIcYoungDirtyTable()
         rebindRuntimeImageContextFields image
         // The image's heap objects hold hidden-shape ids, and its shapes have recorded
         // transitions: the native tables are part of the image. After the rebind,
@@ -633,12 +636,14 @@ let captureWorldCheckpoint () : WorldCheckpoint =
     { Image = image; Roots = Js.Runtime.Roots.captureWorldRoots () }
 
 let restoreWorldCheckpoint (checkpoint: WorldCheckpoint) =
+    worldReadyForBrowserImage <- false
     Js.Runtime.Roots.requireQuiescentWorld ()
     cloneRuntimeImageFrom (Some checkpoint.Image)
     Js.Runtime.Roots.restoreWorldRoots checkpoint.Roots
     Js.Runtime.Builtins.bumpTypedArrayCacheEpoch ()
 
 let newWorldFromRuntimeImage () =
+    worldReadyForBrowserImage <- false
     cloneRuntimeImage ()
     Js.Runtime.Builtins.bumpTypedArrayCacheEpoch ()
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RegexLegacyInput) 0L
@@ -650,13 +655,16 @@ let captureBrowserRuntimeImage () =
     browserRuntimeImage <- Some (captureWorldImage ())
 
 let newWorldFromBrowserRuntimeImage () =
-    match browserRuntimeImage with
-    | Some _ ->
-        cloneRuntimeImageFrom browserRuntimeImage
-        Js.Runtime.Builtins.bumpTypedArrayCacheEpoch ()
-        Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RegexLegacyInput) 0L
-        Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.RegexLegacyCaptures) 0L
-    | None -> newWorldFromRuntimeImage ()
+    if worldReadyForBrowserImage then
+        worldReadyForBrowserImage <- false
+    else
+        match browserRuntimeImage with
+        | Some _ ->
+            cloneRuntimeImageFrom browserRuntimeImage
+            Js.Runtime.Builtins.bumpTypedArrayCacheEpoch ()
+            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RegexLegacyInput) 0L
+            Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.RegexLegacyCaptures) 0L
+        | None -> newWorldFromRuntimeImage ()
 
 /// Entry counts of the native side tables (hidden shapes, hidden-shape transitions,
 /// shape transitions, accessor-setter overflow): in the runtime image and
@@ -759,6 +767,7 @@ let resetEngineForTesting () =
     globalTestJit <- None
     runtimeImage <- None
     browserRuntimeImage <- None
+    worldReadyForBrowserImage <- false
     loadedRuntimeExtension <- None
     loadedRuntimeExtensionApplied <- false
     pageSnippetCache.Clear()
@@ -793,7 +802,6 @@ let resetEngineForTesting () =
 
 /// Initialize JIT and heap for tests
 let ensureJitInitialized() =
-    Js.QuoteLang.Compile.registerBuiltinAssembly (typeof<Js.QuoteLang.ArrayRuntime.ArrayPrototypeBrand>.Assembly)
     Js.IR.Backend.installLazy "javascript" (fun () -> Js.JavaScriptBackend.Pack.pack)
     // Inject the runtime-context offsets of the pre-built TypeError singletons so
     // the HL/CPS lowering can throw a catchable TypeError on a nullish property
@@ -984,12 +992,24 @@ let ensureJitInitialized() =
         // Capture the initialized runtime image. Page worlds clone this image;
         // compiled builtin/trampoline code is shared outside the JS heap.
         if not loadedRuntimeExtensionApplied then
+            ensureQuoteBuiltinsRegistered ()
             captureRuntimeImageFromCurrentWorld()
             match runtimeExtensionSavePath with
             | None -> ()
             | Some snapPath ->
                 saveRuntimeExtensionSnapshot snapPath jit [||] "base" |> ignore
-        newWorldFromRuntimeImage()
+        let useDirectBrowserImage =
+            loadedRuntimeExtensionApplied
+            && browserRuntimeImage.IsSome
+            && Environment.GetEnvironmentVariable "JS_SNAPSHOT_READONLY" = "1"
+        if useDirectBrowserImage then
+            cloneRuntimeImageFrom browserRuntimeImage
+            Js.Runtime.Builtins.bumpTypedArrayCacheEpoch ()
+            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RegexLegacyInput) 0L
+            Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.RegexLegacyCaptures) 0L
+            worldReadyForBrowserImage <- true
+        else
+            newWorldFromRuntimeImage()
         Js.Runtime.Snapshot.phaseProbe "runtime.world-from-image"
         if loadedRuntimeExtensionApplied then
             // The process-local half (the compile callback); `__compiledCount` reads fixed cells,
@@ -1008,6 +1028,7 @@ let ensureJitInitialized() =
         jit)
 
 let private compileProgramThunk (jit: JitCompiler) (label: string) (quotation: Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>) =
+    ensureQuoteBuiltinsRegistered ()
     ensureProgramResultPrimitiveBuiltins jit
     let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
     let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend

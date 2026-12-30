@@ -136,35 +136,108 @@ let private siteKindOfByte (b: byte) =
 /// writes a new MVID whenever an assembly's content changes, so a rebuild of
 /// the engine, the compiler, the assembler, the app or a language pack gives a
 /// different identity. A file that is not a managed assembly contributes its bytes.
+let private mvidCacheMagic = 0x4D564944u
+let private mvidCacheVersion = 1u
+
+let private readMvidCache (cachePath: string) (files: string[]) : byte[] option =
+    try
+        if not (File.Exists cachePath) then None
+        else
+            use fs = new FileStream(cachePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete)
+            use r = new BinaryReader(fs)
+            if r.ReadUInt32() <> mvidCacheMagic || r.ReadUInt32() <> mvidCacheVersion then None
+            else
+                let count = r.ReadInt32()
+                if count <> files.Length then None
+                else
+                    use ms = new MemoryStream()
+                    let mutable ok = true
+                    let mutable i = 0
+                    while ok && i < count do
+                        let name = r.ReadString()
+                        let len = r.ReadInt64()
+                        let mtime = r.ReadInt64()
+                        let idLen = r.ReadInt32()
+                        let fileName = Path.GetFileName files.[i]
+                        if name <> fileName || idLen < 0 || idLen > 256 then ok <- false
+                        else
+                            let fi = FileInfo(files.[i])
+                            if not fi.Exists || fi.Length <> len || fi.LastWriteTimeUtc.Ticks <> mtime then ok <- false
+                            else
+                                let idBytes = r.ReadBytes(idLen)
+                                if idBytes.Length <> idLen then ok <- false
+                                else
+                                    let nameBytes = Encoding.UTF8.GetBytes(fileName)
+                                    ms.Write(nameBytes, 0, nameBytes.Length)
+                                    ms.Write(idBytes, 0, idBytes.Length)
+                        i <- i + 1
+                    if ok then Some (ms.ToArray()) else None
+    with _ -> None
+
+let private writeMvidCache (cachePath: string) (entries: (string * int64 * int64 * byte[])[]) =
+    try
+        let tmp = cachePath + "." + string Environment.ProcessId + ".tmp"
+        do
+            use fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None)
+            use w = new BinaryWriter(fs)
+            w.Write(mvidCacheMagic)
+            w.Write(mvidCacheVersion)
+            w.Write(entries.Length)
+            for name, len, mtime, idBytes in entries do
+                w.Write(name)
+                w.Write(len)
+                w.Write(mtime)
+                w.Write(idBytes.Length)
+                w.Write(idBytes)
+        File.Move(tmp, cachePath, true)
+    with _ -> ()
+
 let private binaryIdentity () : byte[] =
-    use ms = new MemoryStream()
     let baseDir = AppContext.BaseDirectory
     let files =
         if Directory.Exists baseDir then
             Directory.GetFiles(baseDir, "*.dll", SearchOption.TopDirectoryOnly)
             |> Array.sortWith (fun a b -> String.CompareOrdinal(Path.GetFileName a, Path.GetFileName b))
         else [||]
-    for path in files do
-        let nameBytes = Encoding.UTF8.GetBytes(Path.GetFileName path)
-        ms.Write(nameBytes, 0, nameBytes.Length)
-        let id =
-            try
-                use fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete)
-                use pe = new System.Reflection.PortableExecutable.PEReader(fs)
-                if pe.HasMetadata then
-                    let md = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(pe)
-                    md.GetGuid(md.GetModuleDefinition().Mvid).ToByteArray()
-                else
-                    fs.Position <- 0L
-                    use sha = SHA256.Create()
-                    sha.ComputeHash(fs)
-            with _ ->
+    let cachePath = Path.Combine(baseDir, ".rbt-mvid.cache")
+    match (if files.Length > 0 then readMvidCache cachePath files else None) with
+    | Some cached -> cached
+    | None ->
+        use ms = new MemoryStream()
+        let entries = Array.zeroCreate<string * int64 * int64 * byte[]> files.Length
+        let mutable cacheable = files.Length > 0
+        for i = 0 to files.Length - 1 do
+            let path = files.[i]
+            let fileName = Path.GetFileName path
+            let nameBytes = Encoding.UTF8.GetBytes(fileName)
+            ms.Write(nameBytes, 0, nameBytes.Length)
+            let len, mtime =
                 try
-                    use sha = SHA256.Create()
-                    sha.ComputeHash(File.ReadAllBytes path)
-                with _ -> [| 0uy |]
-        ms.Write(id, 0, id.Length)
-    ms.ToArray()
+                    let fi = FileInfo(path)
+                    fi.Length, fi.LastWriteTimeUtc.Ticks
+                with _ ->
+                    cacheable <- false
+                    0L, 0L
+            let id =
+                try
+                    use fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete)
+                    use pe = new System.Reflection.PortableExecutable.PEReader(fs)
+                    if pe.HasMetadata then
+                        let md = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(pe)
+                        md.GetGuid(md.GetModuleDefinition().Mvid).ToByteArray()
+                    else
+                        fs.Position <- 0L
+                        use sha = SHA256.Create()
+                        sha.ComputeHash(fs)
+                with _ ->
+                    try
+                        use sha = SHA256.Create()
+                        sha.ComputeHash(File.ReadAllBytes path)
+                    with _ -> [| 0uy |]
+            ms.Write(id, 0, id.Length)
+            entries.[i] <- (fileName, len, mtime, id)
+        if cacheable then writeMvidCache cachePath entries
+        ms.ToArray()
 
 /// The snapshot key: SHA-256 over the engine's build identity (above) and the heap
 /// geometry. Every source the image depends on is compiled into one of those
@@ -179,13 +252,15 @@ let private computeSnapshotKey () : byte[] =
     phaseProbe "snapshot.key.binary-identity"
     ms.Write(binId, 0, binId.Length)
     // The image's references depend on where old space starts.
+    let heapEnv = match Environment.GetEnvironmentVariable "JS_HEAP_SIZE_MB" with null -> "" | s -> s
+    let nurseryEnv = match Environment.GetEnvironmentVariable "JS_GC_NURSERY_KB" with null -> "" | s -> s
+    let archStr =
+        match Js.Asm.Target.current with
+        | Js.Asm.Target.X64 -> "X64"
+        | Js.Asm.Target.Arm64 -> "Arm64"
     let geometry =
         Encoding.UTF8.GetBytes(
-            sprintf "heap=%s nursery=%s arch=%A page=%d"
-                (Environment.GetEnvironmentVariable "JS_HEAP_SIZE_MB")
-                (Environment.GetEnvironmentVariable "JS_GC_NURSERY_KB")
-                Js.Asm.Target.current
-                Environment.SystemPageSize)
+            String.Concat("heap=", heapEnv, " nursery=", nurseryEnv, " arch=", archStr, " page=", string Environment.SystemPageSize))
     ms.Write(geometry, 0, geometry.Length)
     sha.ComputeHash(ms.ToArray())
 
@@ -1145,7 +1220,7 @@ let load (path: string) : LoadedSnapshot =
     phaseProbe "snapshot.load.open"
     let currentHash = computeSnapshotKey ()
     phaseProbe "snapshot.load.key"
-    if not (System.Linq.Enumerable.SequenceEqual(savedHash, currentHash)) then
+    if not (ReadOnlySpan<byte>(savedHash).SequenceEqual(ReadOnlySpan<byte>(currentHash))) then
         if allowStaleSnapshotForFastIteration () then
             eprintfn "[snapshot] WARNING: loading stale snapshot because JS_SNAPSHOT_ALLOW_STALE=1"
         else
@@ -1293,9 +1368,62 @@ let load (path: string) : LoadedSnapshot =
     let runtimeExtension =
         if fs.Position < fs.Length && readU8 r <> 0uy then
             let funcTable = readFuncTableSnapshot r |> relocateFuncTableSnapshot segData segBases
-            let runtimeImage = readRuntimeImage r
-            let browserRuntimeImage =
-                if readU8 r <> 0uy then Some (readRuntimeImage r) else None
+            let skipImg () =
+                let skipBytes (n: int64) = if n > 0L then fs.Seek(n, SeekOrigin.Current) |> ignore
+                let skipBlk () = skipBytes (int64 (readU32 r))
+                skipBytes 24L // allocPtrOffset, shapeCount, validityCell
+                skipBytes 16L // name-symbol capacities and counts
+                skipBlk () // name-symbol table
+                skipBlk () // name-symbol map
+                let pnCount = int (readU32 r)
+                for _ = 1 to pnCount do
+                    skipBlk ()
+                    skipBytes 4L
+                let ctxSize = readU32 r
+                skipBytes (int64 ctxSize)
+                skipBytes 8L // heap-byte offset
+                skipBlk () // heap bytes
+                skipBlk () // object start bits
+                skipBlk () // object cover bytes
+                skipBytes 8L // old-space used bytes
+                skipBytes 8L // permanent-space offset
+                skipBlk () // permanent bytes
+                skipBlk () // shapes
+                skipBlk () // validity cells
+                let ntCount = int (readU32 r)
+                for _ = 1 to ntCount do
+                    skipBytes 8L // native table count
+                    skipBlk () // entries
+                    let heads = int (readU32 r)
+                    skipBytes (int64 heads * 8L)
+            let readonlyWorker =
+                match Environment.GetEnvironmentVariable "JS_SNAPSHOT_READONLY" with
+                | "1" -> true
+                | _ -> false
+            let imgStart = fs.Position
+            let runtimeImage, browserRuntimeImage =
+                if readonlyWorker then
+                    skipImg ()
+                    if readU8 r <> 0uy then
+                        let browserImg = readRuntimeImage r
+                        let emptyImg : Js.Runtime.RuntimeImageData.Image =
+                            { AllocPtrOffset = 0L; ShapeCount = 0L; ValidityCell = 0L
+                              NameSymbols = { Capacity = 0; Count = 0; MapCapacity = 0; MapUsed = 0; TableBytes = [||]; MapBytes = [||] }
+                              PropNameStringCache = [||]
+                              ContextBytes = [||]; HeapBytesOffset = 0L; HeapBytes = [||]
+                              ObjectBitsBytes = [||]; ObjectCoverBytes = [||]; OldUsedBytes = 0L
+                              PermanentBytesOffset = 0L; PermanentBytes = [||]
+                              ShapeBytes = [||]; ValidityBytes = [||]; NativeTables = [||] }
+                        emptyImg, Some browserImg
+                    else
+                        fs.Seek(imgStart, SeekOrigin.Begin) |> ignore
+                        let rt = readRuntimeImage r
+                        let br = if readU8 r <> 0uy then Some (readRuntimeImage r) else None
+                        rt, br
+                else
+                    let rt = readRuntimeImage r
+                    let br = if readU8 r <> 0uy then Some (readRuntimeImage r) else None
+                    rt, br
             let thunkCount = int (readU32 r)
             let thunks =
                 Array.init thunkCount (fun _ ->
@@ -1348,7 +1476,7 @@ let validateForPublication (path: string) (requiredThunkLabels: string[]) : unit
     phaseProbe "snapshot.validate.header"
     if savedKey.Length <> 32
        || (not (allowStaleSnapshotForFastIteration ())
-           && not (System.Linq.Enumerable.SequenceEqual(savedKey, computeSnapshotKey ()))) then
+           && not (ReadOnlySpan<byte>(savedKey).SequenceEqual(ReadOnlySpan<byte>(computeSnapshotKey ())))) then
         invalid "build or heap-geometry key mismatch"
     phaseProbe "snapshot.validate.key"
 
