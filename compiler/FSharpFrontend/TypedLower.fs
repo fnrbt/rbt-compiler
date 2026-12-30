@@ -6869,6 +6869,7 @@ and private tryDocumentWorldNative (mfv: FSharpMemberOrFunctionOrValue) : string
         | "dwCreateElement" | "dwCreateTextNode" | "dwAppendChild" | "dwIsNull"
         | "hostBufferLength" | "hostBufferBytes" | "hostBufferUtf16" | "hostBuilderBegin" | "hostBuilderCodeUnit"
         | "hostBuilderCommit" | "hostBuilderAbort" | "hostBuilderByte" | "hostBuilderBytes" | "hostBufferRelease" | "hostQuery"
+        | "hostMark" | "hostFontShmLength" | "hostFontShmBytes"
         | "loadDocumentState" | "storeDocumentState" as name -> Some name
         | _ -> None
     | _ -> None
@@ -7034,6 +7035,27 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
         | "hostQuery", [ chain ] ->
             let! chain = taggedInt64Of chain
             return dwUntagInt (sharedAbiValue "browser_engine_query" [ chain ])
+        | "hostMark", [ id ] ->
+            let! id = taggedInt64Of id
+            return emitIgnored (sharedAbiValue "browser_engine_mark" [ id ]) (intLit 0L)
+        | "hostFontShmLength", [ handle ] ->
+            let! handle = taggedInt64Of handle
+            return dwUntagInt (sharedAbiValue "browser_font_shm_length" [ handle ])
+        | "hostFontShmBytes", [ handle; offset; length ] ->
+            let handleId, offsetId, bytesId = freshIdent "shm_handle", freshIdent "shm_offset", freshIdent "shm_bytes"
+            let! handle = int64Of handle
+            let! offset = int64Of offset
+            let! length = int64Of length
+            return HL.Let(
+                [ handleId ], handle,
+                HL.Let(
+                    [ offsetId ], offset,
+                    HL.Let(
+                        [ bytesId ], fsharpFixedArrayAlloc (IntValue(W8, Unsigned)) length,
+                        emitIgnored
+                            (sharedAbiValue "browser_font_shm_copy"
+                                [ dwTaggedInt (HL.Var handleId); HL.Var bytesId; dwTaggedInt (HL.Var offsetId) ])
+                            (HL.Var bytesId))))
         | "loadDocumentState", ([] | [ _ ]) ->
             // The empty native slot is zero; F# None is a tagged immediate.
             let slot = HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit Js.IR.RuntimeContextLayout.EmbedderStateRoot ])
