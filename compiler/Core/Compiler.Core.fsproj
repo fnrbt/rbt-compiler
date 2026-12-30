@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Freestanding, IR-agnostic compiler core (Cfg, Dominators, Ssa, Liveness, RegAlloc, ConstTime).
+       Zero FCS, zero Js.IR, and zero host/BCL-only dependencies: compiles both with rbtc to a native
+       .rbo (for Rbt.Gpu.rbo and in-OS JITs with zero .NET) and with .NET 10 for rbtc itself. -->
+
+  <PropertyGroup>
+    <AssemblyName>Rbt.Compiler.Core</AssemblyName>
+    <PackageId>Rbt.Compiler.Core.Freestanding</PackageId>
+    <Description>Freestanding IR-agnostic compiler core: opaque IDs, DenseMap, CFG, Dominators, SSA, Liveness, scalar &amp; contiguous RegAlloc, and ConstTime verification.</Description>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="RbtCompilerCore.fs" />
+  </ItemGroup>
+
+</Project>

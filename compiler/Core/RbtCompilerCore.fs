@@ -1,0 +1,1996 @@
+namespace Rbt.Compiler.Core
+
+// =============================================================================
+// Rbt.Compiler.Core — Freestanding Opaque-ID À La Carte Compiler Pass Library
+// =============================================================================
+// 100% pure F#, zero BCL/JS/GC deps — compiles BOTH natively via `rbtc --kernel`
+// to `.rbo` (0 undefined symbols, zero .NET, usable inside RBT-OS & Rbt.Gpu.rbo)
+// AND on `.NET 10` (for host tools and rbtc itself).
+//
+// Submodules:
+//   - Rbt.Compiler.Core           : Opaque [<Struct>] IDs + DenseBitset + DenseMap
+//   - Rbt.Compiler.Core.Cfg       : RPO, preds, isDag, backEdges, naturalLoops
+//   - Rbt.Compiler.Core.Dominators: CHK & Lengauer-Tarjan idom, DomStart/DomSize
+//                                   O(1) dominates, Cytron dominance frontiers
+//   - Rbt.Compiler.Core.Ssa       : Cytron iterated-DF phi placement + dom-tree rename
+//   - Rbt.Compiler.Core.Liveness  : Block live-in/out + loop-extended live intervals
+//   - Rbt.Compiler.Core.RegAlloc  : Scalar bitset coloring + contiguous multi-reg scan
+//   - Rbt.Compiler.Core.ConstTime : Secret taint verification, branchless CT primitives,
+//                                   and secret register + stack-slot scrub planning
+// =============================================================================
+
+// =============================================================================
+// 1. Opaque [<Struct>] IDs (private constructors, ZERO arithmetic operators)
+// =============================================================================
+
+[<Struct>]
+type BlockId = private BlockId of int
+
+[<Struct>]
+type VRegId = private VRegId of int
+
+[<Struct>]
+type InstrId = private InstrId of int
+
+[<Struct>]
+type PhysReg = private PhysReg of int
+
+[<Struct>]
+type SpillSlot = private SpillSlot of int
+
+module BlockId =
+    let invalid = BlockId -1
+    let isValid (BlockId i) = i >= 0
+    let index (BlockId i) = i
+    let ofIndex (i: int) = if i < 0 then invalid else BlockId i
+
+module VRegId =
+    let invalid = VRegId -1
+    let isValid (VRegId i) = i >= 0
+    let index (VRegId i) = i
+    let ofIndex (i: int) = if i < 0 then invalid else VRegId i
+
+module InstrId =
+    let invalid = InstrId -1
+    let isValid (InstrId i) = i >= 0
+    let index (InstrId i) = i
+    let ofIndex (i: int) = if i < 0 then invalid else InstrId i
+
+module PhysReg =
+    let invalid = PhysReg -1
+    let isValid (PhysReg i) = i >= 0
+    let index (PhysReg i) = i
+    let ofIndex (i: int) = if i < 0 then invalid else PhysReg i
+
+module SpillSlot =
+    let invalid = SpillSlot -1
+    let isValid (SpillSlot i) = i >= 0
+    let index (SpillSlot i) = i
+    let ofIndex (i: int) = if i < 0 then invalid else SpillSlot i
+
+// =============================================================================
+// 2. [<Struct>] DenseBitset<'K> and [<Struct>] DenseMap<'K, 'V>
+// =============================================================================
+
+[<Struct>]
+type DenseBitset<'K> =
+    private {
+        Words: uint64[]
+        Cap: int
+        ToIndex: 'K -> int
+    }
+
+module DenseBitset =
+    let private popCount64 (x0: uint64) : int =
+        let mutable x = x0
+        x <- x - ((x >>> 1) &&& 0x5555555555555555UL)
+        x <- (x &&& 0x3333333333333333UL) + ((x >>> 2) &&& 0x3333333333333333UL)
+        x <- (x + (x >>> 4)) &&& 0x0F0F0F0F0F0F0F0FUL
+        int ((x * 0x0101010101010101UL) >>> 56)
+
+    let create (capacity: int) (toIndex: 'K -> int) : DenseBitset<'K> =
+        let cap = if capacity < 0 then 0 else capacity
+        let words = (cap + 63) >>> 6
+        { Words = Array.zeroCreate<uint64> words; Cap = cap; ToIndex = toIndex }
+
+    let createForBlocks (capacity: int) : DenseBitset<BlockId> = create capacity BlockId.index
+    let createForVRegs (capacity: int) : DenseBitset<VRegId> = create capacity VRegId.index
+    let createForInstrs (capacity: int) : DenseBitset<InstrId> = create capacity InstrId.index
+    let createForPhysRegs (capacity: int) : DenseBitset<PhysReg> = create capacity PhysReg.index
+    let createForSpillSlots (capacity: int) : DenseBitset<SpillSlot> = create capacity SpillSlot.index
+
+    let capacity (bs: DenseBitset<'K>) : int = bs.Cap
+
+    let contains (bs: DenseBitset<'K>) (k: 'K) : bool =
+        let i = bs.ToIndex k
+        if i < 0 || i >= bs.Cap then false
+        else ((bs.Words.[i >>> 6] >>> (i &&& 63)) &&& 1UL) <> 0UL
+
+    let add (bs: DenseBitset<'K>) (k: 'K) : unit =
+        let i = bs.ToIndex k
+        if i >= 0 && i < bs.Cap then
+            let w = i >>> 6
+            bs.Words.[w] <- bs.Words.[w] ||| (1UL <<< (i &&& 63))
+
+    let remove (bs: DenseBitset<'K>) (k: 'K) : unit =
+        let i = bs.ToIndex k
+        if i >= 0 && i < bs.Cap then
+            let w = i >>> 6
+            bs.Words.[w] <- bs.Words.[w] &&& ~~~(1UL <<< (i &&& 63))
+
+    let clear (bs: DenseBitset<'K>) : unit =
+        let mutable i = 0
+        while i < bs.Words.Length do
+            bs.Words.[i] <- 0UL
+            i <- i + 1
+
+    let clone (bs: DenseBitset<'K>) : DenseBitset<'K> =
+        let copy = Array.zeroCreate<uint64> bs.Words.Length
+        let mutable i = 0
+        while i < bs.Words.Length do
+            copy.[i] <- bs.Words.[i]
+            i <- i + 1
+        { Words = copy; Cap = bs.Cap; ToIndex = bs.ToIndex }
+
+    /// dst |= src. Returns true iff dst changed.
+    let unionWith (dst: DenseBitset<'K>) (src: DenseBitset<'K>) : bool =
+        let n = if dst.Words.Length < src.Words.Length then dst.Words.Length else src.Words.Length
+        let mutable changed = false
+        let mutable i = 0
+        while i < n do
+            let prev = dst.Words.[i]
+            let next = prev ||| src.Words.[i]
+            if next <> prev then
+                dst.Words.[i] <- next
+                changed <- true
+            i <- i + 1
+        changed
+
+    /// dst |= (src & ~minus). Returns true iff dst changed.
+    let unionDiffWith (dst: DenseBitset<'K>) (src: DenseBitset<'K>) (minus: DenseBitset<'K>) : bool =
+        let mutable n = dst.Words.Length
+        if src.Words.Length < n then n <- src.Words.Length
+        if minus.Words.Length < n then n <- minus.Words.Length
+        let mutable changed = false
+        let mutable i = 0
+        while i < n do
+            let prev = dst.Words.[i]
+            let next = prev ||| (src.Words.[i] &&& ~~~minus.Words.[i])
+            if next <> prev then
+                dst.Words.[i] <- next
+                changed <- true
+            i <- i + 1
+        changed
+
+    let intersectWith (dst: DenseBitset<'K>) (src: DenseBitset<'K>) : unit =
+        let n = if dst.Words.Length < src.Words.Length then dst.Words.Length else src.Words.Length
+        let mutable i = 0
+        while i < n do
+            dst.Words.[i] <- dst.Words.[i] &&& src.Words.[i]
+            i <- i + 1
+        while i < dst.Words.Length do
+            dst.Words.[i] <- 0UL
+            i <- i + 1
+
+    let diffWith (dst: DenseBitset<'K>) (src: DenseBitset<'K>) : unit =
+        let n = if dst.Words.Length < src.Words.Length then dst.Words.Length else src.Words.Length
+        let mutable i = 0
+        while i < n do
+            dst.Words.[i] <- dst.Words.[i] &&& ~~~src.Words.[i]
+            i <- i + 1
+
+    let isEmpty (bs: DenseBitset<'K>) : bool =
+        let mutable empty = true
+        let mutable i = 0
+        while empty && i < bs.Words.Length do
+            if bs.Words.[i] <> 0UL then empty <- false
+            i <- i + 1
+        empty
+
+    let count (bs: DenseBitset<'K>) : int =
+        let mutable acc = 0
+        let mutable i = 0
+        while i < bs.Words.Length do
+            acc <- acc + popCount64 bs.Words.[i]
+            i <- i + 1
+        acc
+
+    let equals (a: DenseBitset<'K>) (b: DenseBitset<'K>) : bool =
+        if a.Cap <> b.Cap then false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while eq && i < a.Words.Length do
+                if a.Words.[i] <> b.Words.[i] then eq <- false
+                i <- i + 1
+            eq
+
+    let toKeyArray (ofIndex: int -> 'K) (bs: DenseBitset<'K>) : 'K[] =
+        let c = count bs
+        let out = Array.zeroCreate<'K> c
+        let mutable pos = 0
+        let mutable i = 0
+        while i < bs.Cap do
+            if ((bs.Words.[i >>> 6] >>> (i &&& 63)) &&& 1UL) <> 0UL then
+                out.[pos] <- ofIndex i
+                pos <- pos + 1
+            i <- i + 1
+        out
+
+[<Struct>]
+type DenseMap<'K, 'V> =
+    private {
+        Values: 'V[]
+        Present: uint64[]
+        Cap: int
+        ToIndex: 'K -> int
+    }
+
+module DenseMap =
+    let create (capacity: int) (toIndex: 'K -> int) : DenseMap<'K, 'V> =
+        let cap = if capacity < 0 then 0 else capacity
+        let words = (cap + 63) >>> 6
+        { Values = Array.zeroCreate<'V> cap
+          Present = Array.zeroCreate<uint64> words
+          Cap = cap
+          ToIndex = toIndex }
+
+    let createInit (capacity: int) (toIndex: 'K -> int) (initVal: 'V) : DenseMap<'K, 'V> =
+        let cap = if capacity < 0 then 0 else capacity
+        let words = (cap + 63) >>> 6
+        let vals = Array.create cap initVal
+        let pres = Array.zeroCreate<uint64> words
+        let mutable i = 0
+        while i < cap do
+            let w = i >>> 6
+            pres.[w] <- pres.[w] ||| (1UL <<< (i &&& 63))
+            i <- i + 1
+        { Values = vals; Present = pres; Cap = cap; ToIndex = toIndex }
+
+    let createForBlocks (capacity: int) : DenseMap<BlockId, 'V> = create capacity BlockId.index
+    let createForVRegs (capacity: int) : DenseMap<VRegId, 'V> = create capacity VRegId.index
+    let createForInstrs (capacity: int) : DenseMap<InstrId, 'V> = create capacity InstrId.index
+    let createForPhysRegs (capacity: int) : DenseMap<PhysReg, 'V> = create capacity PhysReg.index
+    let createForSpillSlots (capacity: int) : DenseMap<SpillSlot, 'V> = create capacity SpillSlot.index
+
+    let capacity (m: DenseMap<'K, 'V>) : int = m.Cap
+
+    let contains (m: DenseMap<'K, 'V>) (k: 'K) : bool =
+        let i = m.ToIndex k
+        if i < 0 || i >= m.Cap then false
+        else ((m.Present.[i >>> 6] >>> (i &&& 63)) &&& 1UL) <> 0UL
+
+    let set (m: DenseMap<'K, 'V>) (k: 'K) (v: 'V) : unit =
+        let i = m.ToIndex k
+        if i >= 0 && i < m.Cap then
+            m.Values.[i] <- v
+            let w = i >>> 6
+            m.Present.[w] <- m.Present.[w] ||| (1UL <<< (i &&& 63))
+
+    let remove (m: DenseMap<'K, 'V>) (k: 'K) : unit =
+        let i = m.ToIndex k
+        if i >= 0 && i < m.Cap then
+            let w = i >>> 6
+            m.Present.[w] <- m.Present.[w] &&& ~~~(1UL <<< (i &&& 63))
+
+    let tryGet (m: DenseMap<'K, 'V>) (k: 'K) : 'V voption =
+        let i = m.ToIndex k
+        if i < 0 || i >= m.Cap then ValueNone
+        elif ((m.Present.[i >>> 6] >>> (i &&& 63)) &&& 1UL) = 0UL then ValueNone
+        else ValueSome m.Values.[i]
+
+    let getOr (m: DenseMap<'K, 'V>) (k: 'K) (fallback: 'V) : 'V =
+        let i = m.ToIndex k
+        if i < 0 || i >= m.Cap then fallback
+        elif ((m.Present.[i >>> 6] >>> (i &&& 63)) &&& 1UL) = 0UL then fallback
+        else m.Values.[i]
+
+    let count (m: DenseMap<'K, 'V>) : int =
+        let mutable c = 0
+        let mutable i = 0
+        while i < m.Cap do
+            if ((m.Present.[i >>> 6] >>> (i &&& 63)) &&& 1UL) <> 0UL then c <- c + 1
+            i <- i + 1
+        c
+
+// =============================================================================
+// 3. Shared IR-Agnostic CFG & Instruction Shapes
+// =============================================================================
+
+type CfgView =
+    { Entry: BlockId
+      BlockCount: int
+      Succs: DenseMap<BlockId, BlockId[]> }
+
+[<Struct>]
+type InstrDefUse =
+    { Id: InstrId
+      Defs: VRegId[]
+      Uses: VRegId[] }
+
+[<Struct>]
+type BackEdge =
+    { Source: BlockId
+      Header: BlockId }
+
+type NaturalLoop =
+    { Header: BlockId
+      BackEdgeSources: BlockId[]
+      Body: DenseBitset<BlockId> }
+
+type DomInfo =
+    { Entry: BlockId
+      RpoOrder: BlockId[]
+      RpoRank: DenseMap<BlockId, int>
+      Idom: DenseMap<BlockId, BlockId>
+      DomChildren: DenseMap<BlockId, BlockId[]>
+      DomPreorder: BlockId[]
+      DomStart: DenseMap<BlockId, int>
+      DomSize: DenseMap<BlockId, int>
+      DomIn: DenseMap<BlockId, int>
+      DomOut: DenseMap<BlockId, int>
+      DomFrontier: DenseMap<BlockId, BlockId[]> }
+
+// =============================================================================
+// 4. Rbt.Compiler.Core.Cfg — RPO, Predecessors, DAG Check, Back-Edges, Loops
+// =============================================================================
+
+module Cfg =
+    let private emptyBlocks : BlockId[] = [||]
+
+    /// Compute predecessor arrays for every block in `cfg`.
+    let computePreds (cfg: CfgView) : DenseMap<BlockId, BlockId[]> =
+        let n = cfg.BlockCount
+        let counts = Array.zeroCreate<int> n
+        let mutable b = 0
+        while b < n do
+            let bid = BlockId.ofIndex b
+            let succs = DenseMap.getOr cfg.Succs bid emptyBlocks
+            let mutable j = 0
+            while j < succs.Length do
+                let si = BlockId.index succs.[j]
+                if si >= 0 && si < n then counts.[si] <- counts.[si] + 1
+                j <- j + 1
+            b <- b + 1
+        let preds = DenseMap.createForBlocks n
+        let cursors = Array.zeroCreate<int> n
+        let mutable i = 0
+        while i < n do
+            DenseMap.set preds (BlockId.ofIndex i) (Array.zeroCreate<BlockId> counts.[i])
+            i <- i + 1
+        b <- 0
+        while b < n do
+            let bid = BlockId.ofIndex b
+            let succs = DenseMap.getOr cfg.Succs bid emptyBlocks
+            let mutable j = 0
+            while j < succs.Length do
+                let s = succs.[j]
+                let si = BlockId.index s
+                if si >= 0 && si < n then
+                    let arr = DenseMap.getOr preds s emptyBlocks
+                    arr.[cursors.[si]] <- bid
+                    cursors.[si] <- cursors.[si] + 1
+                j <- j + 1
+            b <- b + 1
+        preds
+
+    /// Iterative Reverse Postorder (RPO) of blocks reachable from cfg.Entry.
+    let rpo (cfg: CfgView) : BlockId[] =
+        let n = cfg.BlockCount
+        if n <= 0 || not (BlockId.isValid cfg.Entry) then [||]
+        else
+            let visited = Array.zeroCreate<byte> n
+            let stackBlock = Array.zeroCreate<int> (n * 2 + 4)
+            let stackState = Array.zeroCreate<byte> (n * 2 + 4)
+            let post = Array.zeroCreate<BlockId> n
+            let mutable postLen = 0
+            let mutable sp = 0
+            let entryIdx = BlockId.index cfg.Entry
+            if entryIdx >= 0 && entryIdx < n then
+                stackBlock.[sp] <- entryIdx
+                stackState.[sp] <- 0uy
+                sp <- sp + 1
+            while sp > 0 do
+                sp <- sp - 1
+                let bi = stackBlock.[sp]
+                let st = stackState.[sp]
+                if st = 1uy then
+                    post.[postLen] <- BlockId.ofIndex bi
+                    postLen <- postLen + 1
+                elif visited.[bi] = 0uy then
+                    visited.[bi] <- 1uy
+                    stackBlock.[sp] <- bi
+                    stackState.[sp] <- 1uy
+                    sp <- sp + 1
+                    let succs = DenseMap.getOr cfg.Succs (BlockId.ofIndex bi) emptyBlocks
+                    let mutable j = succs.Length - 1
+                    while j >= 0 do
+                        let si = BlockId.index succs.[j]
+                        if si >= 0 && si < n && visited.[si] = 0uy then
+                            stackBlock.[sp] <- si
+                            stackState.[sp] <- 0uy
+                            sp <- sp + 1
+                        j <- j - 1
+            let out = Array.zeroCreate<BlockId> postLen
+            let mutable k = 0
+            while k < postLen do
+                out.[k] <- post.[postLen - 1 - k]
+                k <- k + 1
+            out
+
+    /// Returns true iff the CFG reachable from cfg.Entry is a strict DAG (zero cycles).
+    /// Used by eBPF-style policy verifiers to guarantee termination.
+    let isDag (cfg: CfgView) : bool =
+        let n = cfg.BlockCount
+        if n <= 0 || not (BlockId.isValid cfg.Entry) then true
+        else
+            let color = Array.zeroCreate<byte> n // 0=unseen, 1=gray, 2=black
+            let stackBlock = Array.zeroCreate<int> (n * 2 + 4)
+            let stackNext = Array.zeroCreate<int> (n * 2 + 4)
+            let mutable sp = 0
+            let mutable acyclic = true
+            let entryIdx = BlockId.index cfg.Entry
+            if entryIdx >= 0 && entryIdx < n then
+                color.[entryIdx] <- 1uy
+                stackBlock.[sp] <- entryIdx
+                stackNext.[sp] <- 0
+                sp <- sp + 1
+            while acyclic && sp > 0 do
+                let top = sp - 1
+                let bi = stackBlock.[top]
+                let idx = stackNext.[top]
+                let succs = DenseMap.getOr cfg.Succs (BlockId.ofIndex bi) emptyBlocks
+                if idx < succs.Length then
+                    stackNext.[top] <- idx + 1
+                    let si = BlockId.index succs.[idx]
+                    if si >= 0 && si < n then
+                        if color.[si] = 1uy then acyclic <- false
+                        elif color.[si] = 0uy then
+                            color.[si] <- 1uy
+                            stackBlock.[sp] <- si
+                            stackNext.[sp] <- 0
+                            sp <- sp + 1
+                else
+                    color.[bi] <- 2uy
+                    sp <- sp - 1
+            acyclic
+
+    let private domContains (dom: DomInfo) (a: BlockId) (b: BlockId) : bool =
+        if BlockId.index a = BlockId.index b then DenseMap.contains dom.DomStart a
+        else
+            match DenseMap.tryGet dom.DomStart a, DenseMap.tryGet dom.DomSize a, DenseMap.tryGet dom.DomStart b with
+            | ValueSome aS, ValueSome aSz, ValueSome bS -> aS <= bS && bS < aS + aSz
+            | _ -> false
+
+    /// All natural back-edges (u -> h where h dominates u).
+    let backEdges (cfg: CfgView) (dom: DomInfo) : BackEdge[] =
+        let n = cfg.BlockCount
+        let buf = Array.zeroCreate<BackEdge> (n * 4 + 4)
+        let mutable cnt = 0
+        let mutable oi = 0
+        while oi < dom.RpoOrder.Length do
+            let u = dom.RpoOrder.[oi]
+            let succs = DenseMap.getOr cfg.Succs u emptyBlocks
+            let mutable j = 0
+            while j < succs.Length do
+                let h = succs.[j]
+                if domContains dom h u && cnt < buf.Length then
+                    buf.[cnt] <- { Source = u; Header = h }
+                    cnt <- cnt + 1
+                j <- j + 1
+            oi <- oi + 1
+        let out = Array.zeroCreate<BackEdge> cnt
+        let mutable k = 0
+        while k < cnt do
+            out.[k] <- buf.[k]
+            k <- k + 1
+        out
+
+    /// Find natural loops via back-edges (u -> h where h dominates u).
+    let naturalLoops (cfg: CfgView) (dom: DomInfo) : NaturalLoop[] =
+        let n = cfg.BlockCount
+        let preds = computePreds cfg
+        let hasLoop = Array.zeroCreate<byte> n
+        let bodies = Array.zeroCreate<DenseBitset<BlockId>> n
+        let backCounts = Array.zeroCreate<int> n
+        let edges = backEdges cfg dom
+
+        let mutable e = 0
+        while e < edges.Length do
+            let ub = edges.[e].Source
+            let hb = edges.[e].Header
+            let u = BlockId.index ub
+            let h = BlockId.index hb
+            if h >= 0 && h < n then
+                if hasLoop.[h] = 0uy then
+                    hasLoop.[h] <- 1uy
+                    bodies.[h] <- DenseBitset.createForBlocks n
+                    DenseBitset.add bodies.[h] hb
+                backCounts.[h] <- backCounts.[h] + 1
+                let wl = Array.zeroCreate<int> (n + 2)
+                let mutable wTop = 0
+                if not (DenseBitset.contains bodies.[h] ub) then
+                    DenseBitset.add bodies.[h] ub
+                    wl.[wTop] <- u
+                    wTop <- wTop + 1
+                while wTop > 0 do
+                    wTop <- wTop - 1
+                    let cur = wl.[wTop]
+                    let ps = DenseMap.getOr preds (BlockId.ofIndex cur) emptyBlocks
+                    let mutable k = 0
+                    while k < ps.Length do
+                        let pb = ps.[k]
+                        if not (DenseBitset.contains bodies.[h] pb) then
+                            DenseBitset.add bodies.[h] pb
+                            wl.[wTop] <- BlockId.index pb
+                            wTop <- wTop + 1
+                        k <- k + 1
+            e <- e + 1
+
+        let mutable loopCount = 0
+        let mutable h = 0
+        while h < n do
+            if hasLoop.[h] <> 0uy then loopCount <- loopCount + 1
+            h <- h + 1
+        let out = Array.zeroCreate<NaturalLoop> loopCount
+        let mutable outIdx = 0
+        h <- 0
+        while h < n do
+            if hasLoop.[h] <> 0uy then
+                let srcs = Array.zeroCreate<BlockId> backCounts.[h]
+                let mutable sc = 0
+                e <- 0
+                while e < edges.Length do
+                    if BlockId.index edges.[e].Header = h && sc < srcs.Length then
+                        srcs.[sc] <- edges.[e].Source
+                        sc <- sc + 1
+                    e <- e + 1
+                out.[outIdx] <- { Header = BlockId.ofIndex h; BackEdgeSources = srcs; Body = bodies.[h] }
+                outIdx <- outIdx + 1
+            h <- h + 1
+        out
+
+// =============================================================================
+// 5. Rbt.Compiler.Core.Dominators — CHK & Lengauer-Tarjan + Cytron Frontiers
+// =============================================================================
+
+module Dominators =
+    let private emptyBlocks : BlockId[] = [||]
+
+    /// O(1) dominance check: true iff block `a` dominates block `b`.
+    /// Compact preorder interval: domStart[a] <= domStart[b] < domStart[a] + domSize[a]
+    /// (matches SpirVReader.fs's dominates query).
+    let dominates (dom: DomInfo) (a: BlockId) (b: BlockId) : bool =
+        if BlockId.index a = BlockId.index b then
+            DenseMap.contains dom.DomStart a
+        else
+            match DenseMap.tryGet dom.DomStart a, DenseMap.tryGet dom.DomSize a, DenseMap.tryGet dom.DomStart b with
+            | ValueSome aStart, ValueSome aSize, ValueSome bStart ->
+                aStart <= bStart && bStart < aStart + aSize
+            | _ -> false
+
+    let private finalizeDomInfo (cfg: CfgView) (preds: DenseMap<BlockId, BlockId[]>) (rpoOrder: BlockId[]) (idomMap: DenseMap<BlockId, BlockId>) : DomInfo =
+        let n = cfg.BlockCount
+        let rpoRank = DenseMap.createForBlocks n
+        let reachable = Array.zeroCreate<byte> n
+        let mutable i = 0
+        while i < rpoOrder.Length do
+            let bi = BlockId.index rpoOrder.[i]
+            DenseMap.set rpoRank rpoOrder.[i] i
+            if bi >= 0 && bi < n then reachable.[bi] <- 1uy
+            i <- i + 1
+
+        // Subtree sizes (SpirVReader.fs lines 1076-1080)
+        let domSizeArr = Array.zeroCreate<int> n
+        i <- rpoOrder.Length - 1
+        while i >= 0 do
+            let b = rpoOrder.[i]
+            let bi = BlockId.index b
+            domSizeArr.[bi] <- domSizeArr.[bi] + 1
+            if i > 0 then
+                match DenseMap.tryGet idomMap b with
+                | ValueSome p ->
+                    let pi = BlockId.index p
+                    if pi >= 0 && pi < n then
+                        domSizeArr.[pi] <- domSizeArr.[pi] + domSizeArr.[bi]
+                | ValueNone -> ()
+            i <- i - 1
+
+        // Compact preorder DomStart (SpirVReader.fs lines 1081-1090)
+        let domStartArr = Array.create n -1
+        let freePos = Array.zeroCreate<int> n
+        let domPreorder = Array.zeroCreate<BlockId> rpoOrder.Length
+        i <- 0
+        while i < rpoOrder.Length do
+            let b = rpoOrder.[i]
+            let bi = BlockId.index b
+            if i = 0 then
+                domStartArr.[bi] <- 0
+            else
+                match DenseMap.tryGet idomMap b with
+                | ValueSome p ->
+                    let pi = BlockId.index p
+                    domStartArr.[bi] <- freePos.[pi]
+                    freePos.[pi] <- freePos.[pi] + domSizeArr.[bi]
+                | ValueNone -> ()
+            freePos.[bi] <- domStartArr.[bi] + 1
+            if domStartArr.[bi] >= 0 && domStartArr.[bi] < domPreorder.Length then
+                domPreorder.[domStartArr.[bi]] <- b
+            i <- i + 1
+
+        let domStart = DenseMap.createForBlocks n
+        let domSize = DenseMap.createForBlocks n
+        let domIn = DenseMap.createForBlocks n
+        let domOut = DenseMap.createForBlocks n
+        let childCount = Array.zeroCreate<int> n
+        i <- 0
+        while i < rpoOrder.Length do
+            let b = rpoOrder.[i]
+            let bi = BlockId.index b
+            DenseMap.set domStart b domStartArr.[bi]
+            DenseMap.set domSize b domSizeArr.[bi]
+            DenseMap.set domIn b domStartArr.[bi]
+            DenseMap.set domOut b (domStartArr.[bi] + domSizeArr.[bi])
+            if i > 0 then
+                match DenseMap.tryGet idomMap b with
+                | ValueSome p ->
+                    let pi = BlockId.index p
+                    if pi >= 0 && pi < n then childCount.[pi] <- childCount.[pi] + 1
+                | ValueNone -> ()
+            i <- i + 1
+
+        let domChildren = DenseMap.createForBlocks n
+        let childCursors = Array.zeroCreate<int> n
+        i <- 0
+        while i < rpoOrder.Length do
+            let b = rpoOrder.[i]
+            let bi = BlockId.index b
+            DenseMap.set domChildren b (Array.zeroCreate<BlockId> childCount.[bi])
+            i <- i + 1
+        i <- 1
+        while i < rpoOrder.Length do
+            let b = rpoOrder.[i]
+            match DenseMap.tryGet idomMap b with
+            | ValueSome p ->
+                let pi = BlockId.index p
+                let arr = DenseMap.getOr domChildren p emptyBlocks
+                arr.[childCursors.[pi]] <- b
+                childCursors.[pi] <- childCursors.[pi] + 1
+            | ValueNone -> ()
+            i <- i + 1
+
+        // Cytron dominance frontiers
+        let dfBits = Array.init n (fun _ -> DenseBitset.createForBlocks n)
+        let lastJoin = Array.zeroCreate<int> n
+        let mutable joinEpoch = 0
+        let mutable b = 0
+        while b < n do
+            if reachable.[b] <> 0uy then
+                let bid = BlockId.ofIndex b
+                let ps = DenseMap.getOr preds bid emptyBlocks
+                if ps.Length >= 2 then
+                    joinEpoch <- joinEpoch + 1
+                    let idomOpt = DenseMap.tryGet idomMap bid
+                    let mutable j = 0
+                    while j < ps.Length do
+                        let mutable runner = ps.[j]
+                        let mutable walking = true
+                        while walking do
+                            let ri = BlockId.index runner
+                            let atIdom =
+                                match idomOpt with
+                                | ValueSome idb -> BlockId.index idb = ri
+                                | ValueNone -> false
+                            if ri < 0 || ri >= n || reachable.[ri] = 0uy || atIdom then
+                                walking <- false
+                            elif lastJoin.[ri] = joinEpoch then
+                                walking <- false
+                            else
+                                lastJoin.[ri] <- joinEpoch
+                                DenseBitset.add dfBits.[ri] bid
+                                match DenseMap.tryGet idomMap runner with
+                                | ValueSome parentBlk -> runner <- parentBlk
+                                | ValueNone -> walking <- false
+                        j <- j + 1
+            b <- b + 1
+
+        let domFrontier = DenseMap.createForBlocks n
+        b <- 0
+        while b < n do
+            if reachable.[b] <> 0uy then
+                DenseMap.set domFrontier (BlockId.ofIndex b) (DenseBitset.toKeyArray BlockId.ofIndex dfBits.[b])
+            b <- b + 1
+
+        { Entry = cfg.Entry
+          RpoOrder = rpoOrder
+          RpoRank = rpoRank
+          Idom = idomMap
+          DomChildren = domChildren
+          DomPreorder = domPreorder
+          DomStart = domStart
+          DomSize = domSize
+          DomIn = domIn
+          DomOut = domOut
+          DomFrontier = domFrontier }
+
+    /// Cooper-Harvey-Kennedy iterative immediate dominators (exact algorithm used by
+    /// SpirVReader.fs) + preorder DomStart/DomSize + Cytron dominance frontiers.
+    let computeChk (cfg: CfgView) : DomInfo =
+        let n = cfg.BlockCount
+        let preds = Cfg.computePreds cfg
+        let order = Cfg.rpo cfg
+        let rank = Array.create n -1
+        let mutable i = 0
+        while i < order.Length do
+            rank.[BlockId.index order.[i]] <- i
+            i <- i + 1
+
+        let idom = Array.create n -1
+        if order.Length > 0 then
+            let e = BlockId.index order.[0]
+            idom.[e] <- e
+
+        let intersect (a: int) (b: int) : int =
+            let mutable x = a
+            let mutable y = b
+            while x <> y do
+                if rank.[x] > rank.[y] then x <- idom.[x] else y <- idom.[y]
+            x
+
+        let mutable changed = true
+        while changed do
+            changed <- false
+            let mutable oi = 1
+            while oi < order.Length do
+                let b = order.[oi]
+                let bi = BlockId.index b
+                let ps = DenseMap.getOr preds b emptyBlocks
+                let mutable best = -1
+                let mutable j = 0
+                while j < ps.Length do
+                    let pi = BlockId.index ps.[j]
+                    if pi >= 0 && pi < n && idom.[pi] >= 0 then
+                        best <- if best < 0 then pi else intersect best pi
+                    j <- j + 1
+                if best >= 0 && best <> idom.[bi] then
+                    idom.[bi] <- best
+                    changed <- true
+                oi <- oi + 1
+
+        let idomMap = DenseMap.createForBlocks n
+        i <- 1
+        while i < order.Length do
+            let b = order.[i]
+            let bi = BlockId.index b
+            if idom.[bi] >= 0 then
+                DenseMap.set idomMap b (BlockId.ofIndex idom.[bi])
+            i <- i + 1
+
+        finalizeDomInfo cfg preds order idomMap
+
+    /// Lengauer-Tarjan immediate dominators + preorder DomStart/DomSize + Cytron frontiers.
+    let compute (cfg: CfgView) : DomInfo =
+        let n = cfg.BlockCount
+        let preds = Cfg.computePreds cfg
+        let order = Cfg.rpo cfg
+        let entryIdx = BlockId.index cfg.Entry
+
+        let vertices = Array.zeroCreate<int> (n + 1)
+        let dfsNum = Array.create n 0
+        let parent = Array.zeroCreate<int> (n + 1)
+        let mutable count = 1
+
+        if n > 0 && entryIdx >= 0 && entryIdx < n then
+            let stBlk = Array.zeroCreate<int> (n * 2 + 4)
+            let stPar = Array.zeroCreate<int> (n * 2 + 4)
+            let mutable sp = 0
+            stBlk.[sp] <- entryIdx
+            stPar.[sp] <- 0
+            sp <- sp + 1
+            while sp > 0 do
+                sp <- sp - 1
+                let bi = stBlk.[sp]
+                let p = stPar.[sp]
+                if dfsNum.[bi] = 0 then
+                    let num = count
+                    count <- count + 1
+                    dfsNum.[bi] <- num
+                    vertices.[num] <- bi
+                    parent.[num] <- p
+                    let succs = DenseMap.getOr cfg.Succs (BlockId.ofIndex bi) emptyBlocks
+                    let mutable j = succs.Length - 1
+                    while j >= 0 do
+                        let si = BlockId.index succs.[j]
+                        if si >= 0 && si < n && dfsNum.[si] = 0 then
+                            stBlk.[sp] <- si
+                            stPar.[sp] <- num
+                            sp <- sp + 1
+                        j <- j - 1
+
+        let semi = Array.zeroCreate<int> count
+        let label = Array.zeroCreate<int> count
+        let ancestor = Array.zeroCreate<int> count
+        let idomDfs = Array.zeroCreate<int> count
+        let bucketHead = Array.create count 0
+        let bucketNext = Array.zeroCreate<int> count
+        let pathBuf = Array.zeroCreate<int> count
+
+        let mutable i = 1
+        while i < count do
+            semi.[i] <- i
+            label.[i] <- i
+            i <- i + 1
+
+        let eval (v: int) : int =
+            if ancestor.[v] = 0 then label.[v]
+            else
+                let mutable plen = 0
+                let mutable w = v
+                while ancestor.[ancestor.[w]] <> 0 do
+                    pathBuf.[plen] <- w
+                    plen <- plen + 1
+                    w <- ancestor.[w]
+                let mutable j = plen - 1
+                while j >= 0 do
+                    let x = pathBuf.[j]
+                    let a = ancestor.[x]
+                    if semi.[label.[a]] < semi.[label.[x]] then
+                        label.[x] <- label.[a]
+                    ancestor.[x] <- ancestor.[a]
+                    j <- j - 1
+                label.[v]
+
+        i <- count - 1
+        while i >= 2 do
+            let bi = vertices.[i]
+            let ps = DenseMap.getOr preds (BlockId.ofIndex bi) emptyBlocks
+            let mutable j = 0
+            while j < ps.Length do
+                let pi = BlockId.index ps.[j]
+                if pi >= 0 && pi < n then
+                    let pDfs = dfsNum.[pi]
+                    if pDfs > 0 then
+                        let u = eval pDfs
+                        if semi.[u] < semi.[i] then semi.[i] <- semi.[u]
+                j <- j + 1
+            let s = semi.[i]
+            bucketNext.[i] <- bucketHead.[s]
+            bucketHead.[s] <- i
+            let par = parent.[i]
+            ancestor.[i] <- par
+            let mutable v = bucketHead.[par]
+            bucketHead.[par] <- 0
+            while v <> 0 do
+                let nextV = bucketNext.[v]
+                let u = eval v
+                idomDfs.[v] <- if semi.[u] < semi.[v] then u else par
+                v <- nextV
+            i <- i - 1
+
+        let idomMap = DenseMap.createForBlocks n
+        i <- 2
+        while i < count do
+            if idomDfs.[i] <> semi.[i] then
+                idomDfs.[i] <- idomDfs.[idomDfs.[i]]
+            let bi = vertices.[i]
+            let idomBlk = vertices.[idomDfs.[i]]
+            DenseMap.set idomMap (BlockId.ofIndex bi) (BlockId.ofIndex idomBlk)
+            i <- i + 1
+
+        finalizeDomInfo cfg preds order idomMap
+
+// =============================================================================
+// 6. Rbt.Compiler.Core.Ssa — Cytron Phi Placement + Dom-Tree Renaming
+// =============================================================================
+
+[<Struct>]
+type PhiIncoming =
+    { Pred: BlockId
+      Value: VRegId }
+
+type SsaPhi =
+    { OrigVar: VRegId
+      Result: VRegId
+      Incoming: PhiIncoming[] }
+
+type SsaResult =
+    { TotalSsaVRegs: int
+      PhiNodes: DenseMap<BlockId, SsaPhi[]>
+      RenamedInstrs: DenseMap<BlockId, InstrDefUse[]>
+      OriginOf: DenseMap<VRegId, VRegId> }
+
+module Ssa =
+    let private emptyBlocks : BlockId[] = [||]
+    let private emptyInstrs : InstrDefUse[] = [||]
+    let private emptyVars : VRegId[] = [||]
+
+    /// Cytron et al. iterated dominance frontier phi-placement.
+    /// Returns a DenseMap<BlockId, VRegId[]> listing which original variables need
+    /// phi nodes at the top of each join block.
+    let placePhis
+        (cfg: CfgView)
+        (dom: DomInfo)
+        (varCount: int)
+        (defBlocks: DenseMap<VRegId, BlockId[]>) : DenseMap<BlockId, VRegId[]> =
+        let n = cfg.BlockCount
+        let phiSets = Array.init n (fun _ -> DenseBitset.createForVRegs varCount)
+        let hasPhiEpoch = Array.create n -1
+        let onWlEpoch = Array.create n -1
+        let wl = Array.zeroCreate<int> (n + 2)
+
+        let mutable v = 0
+        while v < varCount do
+            let vr = VRegId.ofIndex v
+            let defs = DenseMap.getOr defBlocks vr emptyBlocks
+            let mutable wTop = 0
+            let mutable di = 0
+            while di < defs.Length do
+                let bi = BlockId.index defs.[di]
+                if bi >= 0 && bi < n && onWlEpoch.[bi] <> v then
+                    onWlEpoch.[bi] <- v
+                    wl.[wTop] <- bi
+                    wTop <- wTop + 1
+                di <- di + 1
+            while wTop > 0 do
+                wTop <- wTop - 1
+                let x = wl.[wTop]
+                let df = DenseMap.getOr dom.DomFrontier (BlockId.ofIndex x) emptyBlocks
+                let mutable fi = 0
+                while fi < df.Length do
+                    let y = BlockId.index df.[fi]
+                    if y >= 0 && y < n && hasPhiEpoch.[y] <> v then
+                        hasPhiEpoch.[y] <- v
+                        DenseBitset.add phiSets.[y] vr
+                        if onWlEpoch.[y] <> v then
+                            onWlEpoch.[y] <- v
+                            wl.[wTop] <- y
+                            wTop <- wTop + 1
+                    fi <- fi + 1
+            v <- v + 1
+
+        let phiMap = DenseMap.createForBlocks n
+        let mutable b = 0
+        while b < n do
+            DenseMap.set phiMap (BlockId.ofIndex b) (DenseBitset.toKeyArray VRegId.ofIndex phiSets.[b])
+            b <- b + 1
+        phiMap
+
+    /// Full Cytron SSA construction: phi placement + dominator-tree renaming.
+    /// Produces unique SSA VRegIds for every phi result and instruction def, rewrites
+    /// every use and phi incoming operand, and records OriginOf[ssaVReg] = origVar.
+    let construct
+        (cfg: CfgView)
+        (dom: DomInfo)
+        (varCount: int)
+        (blockInstrs: DenseMap<BlockId, InstrDefUse[]>) : SsaResult =
+        let n = cfg.BlockCount
+        let preds = Cfg.computePreds cfg
+
+        // Collect defining blocks for each original variable
+        let defBlockSets = Array.init varCount (fun _ -> DenseBitset.createForBlocks n)
+        let mutable totalDefs = 0
+        let mutable oi = 0
+        while oi < dom.RpoOrder.Length do
+            let bid = dom.RpoOrder.[oi]
+            let insArr = DenseMap.getOr blockInstrs bid emptyInstrs
+            let mutable i = 0
+            while i < insArr.Length do
+                let ds = insArr.[i].Defs
+                let mutable j = 0
+                while j < ds.Length do
+                    let vi = VRegId.index ds.[j]
+                    if vi >= 0 && vi < varCount then
+                        DenseBitset.add defBlockSets.[vi] bid
+                    totalDefs <- totalDefs + 1
+                    j <- j + 1
+                i <- i + 1
+            oi <- oi + 1
+
+        let defBlocks = DenseMap.createForVRegs varCount
+        let mutable v = 0
+        while v < varCount do
+            DenseMap.set defBlocks (VRegId.ofIndex v) (DenseBitset.toKeyArray BlockId.ofIndex defBlockSets.[v])
+            v <- v + 1
+
+        let phiVars = placePhis cfg dom varCount defBlocks
+
+        // Estimate max SSA VRegs and pre-allocate phi result/incoming arrays
+        let mutable totalPhis = 0
+        let mutable b = 0
+        while b < n do
+            totalPhis <- totalPhis + (DenseMap.getOr phiVars (BlockId.ofIndex b) emptyVars).Length
+            b <- b + 1
+
+        let maxSsa = varCount + totalDefs + totalPhis + 4
+        let originArr = Array.create maxSsa -1
+        let mutable nextSsa = 0
+        let freshSsa (origVar: int) : VRegId =
+            let id = nextSsa
+            nextSsa <- nextSsa + 1
+            if id < originArr.Length then originArr.[id] <- origVar
+            VRegId.ofIndex id
+
+        // Allocate phi slots per block (incoming indexed by predecessor position in preds[b])
+        let phiResults = Array.zeroCreate<VRegId[]> n
+        let phiInVals = Array.zeroCreate<VRegId[][]> n
+        let phiInPreds = Array.zeroCreate<BlockId[]> n
+        b <- 0
+        while b < n do
+            let bid = BlockId.ofIndex b
+            let pVars = DenseMap.getOr phiVars bid emptyVars
+            let ps = DenseMap.getOr preds bid emptyBlocks
+            phiInPreds.[b] <- ps
+            phiResults.[b] <- Array.create pVars.Length VRegId.invalid
+            phiInVals.[b] <- Array.init pVars.Length (fun _ -> Array.create ps.Length VRegId.invalid)
+            b <- b + 1
+
+        // Per-variable version stacks (flat linked-list stack: zero dynamic resizing)
+        let stackHead = Array.create varCount -1
+        let nodeVal = Array.create (maxSsa + 4) -1
+        let nodePrev = Array.create (maxSsa + 4) -1
+        let mutable nodeTop = 0
+
+        let pushVer (origVar: int) (ssaId: VRegId) =
+            if origVar >= 0 && origVar < varCount && nodeTop < nodeVal.Length then
+                let idx = nodeTop
+                nodeTop <- nodeTop + 1
+                nodeVal.[idx] <- VRegId.index ssaId
+                nodePrev.[idx] <- stackHead.[origVar]
+                stackHead.[origVar] <- idx
+
+        let popVer (origVar: int) =
+            if origVar >= 0 && origVar < varCount && stackHead.[origVar] >= 0 then
+                stackHead.[origVar] <- nodePrev.[stackHead.[origVar]]
+
+        let curVer (origVar: int) : VRegId =
+            if origVar >= 0 && origVar < varCount && stackHead.[origVar] >= 0 then
+                VRegId.ofIndex nodeVal.[stackHead.[origVar]]
+            else
+                VRegId.invalid
+
+        let renamedInstrs = DenseMap.createForBlocks n
+
+        // Iterative dominator-tree DFS renaming (safe for deep trees, zero recursion stack risk)
+        let undoVars = Array.zeroCreate<int> (maxSsa + 4)
+        let mutable undoSp = 0
+        let frameBlock = Array.zeroCreate<int> (n + 2)
+        let frameChild = Array.zeroCreate<int> (n + 2)
+        let frameUndoMark = Array.zeroCreate<int> (n + 2)
+        let mutable fsp = 0
+
+        let enterBlock (bi: int) =
+            let bid = BlockId.ofIndex bi
+            let mark = undoSp
+            // 1. Fresh SSA defs for phi nodes in `bid`
+            let pVars = DenseMap.getOr phiVars bid emptyVars
+            let mutable pi = 0
+            while pi < pVars.Length do
+                let ov = VRegId.index pVars.[pi]
+                let nv = freshSsa ov
+                phiResults.[bi].[pi] <- nv
+                pushVer ov nv
+                undoVars.[undoSp] <- ov
+                undoSp <- undoSp + 1
+                pi <- pi + 1
+            // 2. Rename instructions in `bid`
+            let insArr = DenseMap.getOr blockInstrs bid emptyInstrs
+            let outArr = Array.zeroCreate<InstrDefUse> insArr.Length
+            let mutable i = 0
+            while i < insArr.Length do
+                let ins = insArr.[i]
+                let newUses = Array.zeroCreate<VRegId> ins.Uses.Length
+                let mutable j = 0
+                while j < ins.Uses.Length do
+                    let ov = VRegId.index ins.Uses.[j]
+                    let cv = curVer ov
+                    newUses.[j] <- if VRegId.isValid cv then cv else ins.Uses.[j]
+                    j <- j + 1
+                let newDefs = Array.zeroCreate<VRegId> ins.Defs.Length
+                j <- 0
+                while j < ins.Defs.Length do
+                    let ov = VRegId.index ins.Defs.[j]
+                    let nv = freshSsa ov
+                    newDefs.[j] <- nv
+                    pushVer ov nv
+                    undoVars.[undoSp] <- ov
+                    undoSp <- undoSp + 1
+                    j <- j + 1
+                outArr.[i] <- { Id = ins.Id; Defs = newDefs; Uses = newUses }
+                i <- i + 1
+            DenseMap.set renamedInstrs bid outArr
+            // 3. Populate phi incoming operands in every CFG successor of `bid`
+            let succs = DenseMap.getOr cfg.Succs bid emptyBlocks
+            let mutable si = 0
+            while si < succs.Length do
+                let sb = succs.[si]
+                let sIdx = BlockId.index sb
+                if sIdx >= 0 && sIdx < n then
+                    let sPreds = phiInPreds.[sIdx]
+                    let sPhiVars = DenseMap.getOr phiVars sb emptyVars
+                    let mutable predPos = 0
+                    while predPos < sPreds.Length do
+                        if BlockId.index sPreds.[predPos] = bi then
+                            let mutable k = 0
+                            while k < sPhiVars.Length do
+                                let ov = VRegId.index sPhiVars.[k]
+                                phiInVals.[sIdx].[k].[predPos] <- curVer ov
+                                k <- k + 1
+                        predPos <- predPos + 1
+                si <- si + 1
+            frameBlock.[fsp] <- bi
+            frameChild.[fsp] <- 0
+            frameUndoMark.[fsp] <- mark
+            fsp <- fsp + 1
+
+        if dom.RpoOrder.Length > 0 then
+            enterBlock (BlockId.index dom.Entry)
+            while fsp > 0 do
+                let top = fsp - 1
+                let bi = frameBlock.[top]
+                let children = DenseMap.getOr dom.DomChildren (BlockId.ofIndex bi) emptyBlocks
+                let cIdx = frameChild.[top]
+                if cIdx < children.Length then
+                    frameChild.[top] <- cIdx + 1
+                    enterBlock (BlockId.index children.[cIdx])
+                else
+                    let mark = frameUndoMark.[top]
+                    while undoSp > mark do
+                        undoSp <- undoSp - 1
+                        popVer undoVars.[undoSp]
+                    fsp <- fsp - 1
+
+        // Materialize SsaPhi[] per block and OriginOf map
+        let phiNodes = DenseMap.createForBlocks n
+        b <- 0
+        while b < n do
+            let bid = BlockId.ofIndex b
+            let pVars = DenseMap.getOr phiVars bid emptyVars
+            let sPreds = phiInPreds.[b]
+            let phis = Array.zeroCreate<SsaPhi> pVars.Length
+            let mutable k = 0
+            while k < pVars.Length do
+                let inc = Array.zeroCreate<PhiIncoming> sPreds.Length
+                let mutable p = 0
+                while p < sPreds.Length do
+                    inc.[p] <- { Pred = sPreds.[p]; Value = phiInVals.[b].[k].[p] }
+                    p <- p + 1
+                phis.[k] <- { OrigVar = pVars.[k]; Result = phiResults.[b].[k]; Incoming = inc }
+                k <- k + 1
+            DenseMap.set phiNodes bid phis
+            b <- b + 1
+
+        let originOf = DenseMap.createForVRegs nextSsa
+        let mutable sv = 0
+        while sv < nextSsa do
+            if originArr.[sv] >= 0 then
+                DenseMap.set originOf (VRegId.ofIndex sv) (VRegId.ofIndex originArr.[sv])
+            sv <- sv + 1
+
+        { TotalSsaVRegs = nextSsa
+          PhiNodes = phiNodes
+          RenamedInstrs = renamedInstrs
+          OriginOf = originOf }
+
+// =============================================================================
+// 7. Rbt.Compiler.Core.Liveness — Block Dataflow + Loop-Extended Intervals
+// =============================================================================
+
+type BlockDefUse =
+    { VRegCount: int
+      Use: DenseMap<BlockId, DenseBitset<VRegId>>
+      Def: DenseMap<BlockId, DenseBitset<VRegId>> }
+
+type BlockLiveness =
+    { LiveIn: DenseMap<BlockId, DenseBitset<VRegId>>
+      LiveOut: DenseMap<BlockId, DenseBitset<VRegId>> }
+
+[<Struct>]
+type LiveRange =
+    { VReg: VRegId
+      Start: InstrId
+      End: InstrId
+      RegClass: int }
+
+module Liveness =
+    let private emptyBlocks : BlockId[] = [||]
+
+    /// Standard iterative backward dataflow liveness over a CFG.
+    let computeBlockLiveness (cfg: CfgView) (du: BlockDefUse) : BlockLiveness =
+        let n = cfg.BlockCount
+        let vCount = du.VRegCount
+        let liveIn = DenseMap.createForBlocks n
+        let liveOut = DenseMap.createForBlocks n
+        let emptyV = DenseBitset.createForVRegs vCount
+
+        let mutable b = 0
+        while b < n do
+            let bid = BlockId.ofIndex b
+            DenseMap.set liveIn bid (DenseBitset.createForVRegs vCount)
+            DenseMap.set liveOut bid (DenseBitset.createForVRegs vCount)
+            b <- b + 1
+
+        let order = Cfg.rpo cfg
+        let mutable changed = true
+        while changed do
+            changed <- false
+            let mutable idx = order.Length - 1
+            while idx >= 0 do
+                let bid = order.[idx]
+                let outSet = DenseMap.getOr liveOut bid emptyV
+                let inSet = DenseMap.getOr liveIn bid emptyV
+                let succs = DenseMap.getOr cfg.Succs bid emptyBlocks
+                let mutable j = 0
+                while j < succs.Length do
+                    let sIn = DenseMap.getOr liveIn succs.[j] emptyV
+                    if DenseBitset.unionWith outSet sIn then changed <- true
+                    j <- j + 1
+                let useSet = DenseMap.getOr du.Use bid emptyV
+                let defSet = DenseMap.getOr du.Def bid emptyV
+                if DenseBitset.unionWith inSet useSet then changed <- true
+                if DenseBitset.unionDiffWith inSet outSet defSet then changed <- true
+                idx <- idx - 1
+
+        { LiveIn = liveIn; LiveOut = liveOut }
+
+    /// Compute linear instruction-level live ranges [Start .. End] for each VRegId,
+    /// extending any range crossing a loop boundary [loopStart, loopEnd] to cover
+    /// the entire loop (matching IntelBackend.fs lines 791-806).
+    let computeLinearRanges
+        (vregCount: int)
+        (regClasses: DenseMap<VRegId, int>)
+        (instrs: InstrDefUse[])
+        (loops: (InstrId * InstrId)[]) : DenseMap<VRegId, LiveRange> =
+        let starts = Array.create vregCount -1
+        let ends = Array.create vregCount -1
+
+        let inline touch (v: VRegId) (pos: int) =
+            let vi = VRegId.index v
+            if vi >= 0 && vi < vregCount then
+                if starts.[vi] < 0 || pos < starts.[vi] then starts.[vi] <- pos
+                if pos > ends.[vi] then ends.[vi] <- pos
+
+        let mutable i = 0
+        while i < instrs.Length do
+            let ins = instrs.[i]
+            let pos = InstrId.index ins.Id
+            let mutable j = 0
+            while j < ins.Uses.Length do
+                touch ins.Uses.[j] pos
+                j <- j + 1
+            j <- 0
+            while j < ins.Defs.Length do
+                touch ins.Defs.[j] pos
+                j <- j + 1
+            i <- i + 1
+
+        let mutable changed = true
+        while changed do
+            changed <- false
+            let mutable li = 0
+            while li < loops.Length do
+                let hPos = InstrId.index (fst loops.[li])
+                let ePos = InstrId.index (snd loops.[li])
+                let mutable vi = 0
+                while vi < vregCount do
+                    if starts.[vi] >= 0 then
+                        let sIn = starts.[vi] >= hPos && starts.[vi] <= ePos
+                        let eIn = ends.[vi] >= hPos && ends.[vi] <= ePos
+                        if sIn <> eIn then
+                            let sNext = if starts.[vi] < hPos then starts.[vi] else hPos
+                            let eNext = if ends.[vi] > ePos then ends.[vi] else ePos
+                            if sNext <> starts.[vi] || eNext <> ends.[vi] then
+                                starts.[vi] <- sNext
+                                ends.[vi] <- eNext
+                                changed <- true
+                    vi <- vi + 1
+                li <- li + 1
+
+        let ranges = DenseMap.createForVRegs vregCount
+        let mutable vi = 0
+        while vi < vregCount do
+            if starts.[vi] >= 0 then
+                let vr = VRegId.ofIndex vi
+                DenseMap.set ranges vr
+                    { VReg = vr
+                      Start = InstrId.ofIndex starts.[vi]
+                      End = InstrId.ofIndex ends.[vi]
+                      RegClass = DenseMap.getOr regClasses vr 0 }
+            vi <- vi + 1
+        ranges
+
+    /// Compute CFG-wide instruction live ranges combining block LiveIn/LiveOut with
+    /// per-block ordered instructions.
+    let computeCfgLiveRanges
+        (cfg: CfgView)
+        (vregCount: int)
+        (regClasses: DenseMap<VRegId, int>)
+        (blockInstrs: DenseMap<BlockId, InstrDefUse[]>) : BlockLiveness * DenseMap<VRegId, LiveRange> =
+        let n = cfg.BlockCount
+        let useMap = DenseMap.createForBlocks n
+        let defMap = DenseMap.createForBlocks n
+        let emptyInstrs : InstrDefUse[] = [||]
+
+        let mutable b = 0
+        while b < n do
+            let bid = BlockId.ofIndex b
+            let uSet = DenseBitset.createForVRegs vregCount
+            let dSet = DenseBitset.createForVRegs vregCount
+            let insArr = DenseMap.getOr blockInstrs bid emptyInstrs
+            let mutable i = 0
+            while i < insArr.Length do
+                let ins = insArr.[i]
+                let mutable j = 0
+                while j < ins.Uses.Length do
+                    let v = ins.Uses.[j]
+                    if not (DenseBitset.contains dSet v) then DenseBitset.add uSet v
+                    j <- j + 1
+                j <- 0
+                while j < ins.Defs.Length do
+                    DenseBitset.add dSet ins.Defs.[j]
+                    j <- j + 1
+                i <- i + 1
+            DenseMap.set useMap bid uSet
+            DenseMap.set defMap bid dSet
+            b <- b + 1
+
+        let blockLive = computeBlockLiveness cfg { VRegCount = vregCount; Use = useMap; Def = defMap }
+        let starts = Array.create vregCount -1
+        let ends = Array.create vregCount -1
+        let inline touch (v: VRegId) (pos: int) =
+            let vi = VRegId.index v
+            if vi >= 0 && vi < vregCount then
+                if starts.[vi] < 0 || pos < starts.[vi] then starts.[vi] <- pos
+                if pos > ends.[vi] then ends.[vi] <- pos
+
+        let emptyV = DenseBitset.createForVRegs vregCount
+        let order = Cfg.rpo cfg
+        let mutable oi = 0
+        while oi < order.Length do
+            let bid = order.[oi]
+            let insArr = DenseMap.getOr blockInstrs bid emptyInstrs
+            if insArr.Length > 0 then
+                let firstPos = InstrId.index insArr.[0].Id
+                let lastPos = InstrId.index insArr.[insArr.Length - 1].Id
+                let lIn = DenseMap.getOr blockLive.LiveIn bid emptyV
+                let lOut = DenseMap.getOr blockLive.LiveOut bid emptyV
+                let mutable vi = 0
+                while vi < vregCount do
+                    let vr = VRegId.ofIndex vi
+                    if DenseBitset.contains lIn vr then touch vr firstPos
+                    if DenseBitset.contains lOut vr then touch vr lastPos
+                    vi <- vi + 1
+                let mutable i = 0
+                while i < insArr.Length do
+                    let ins = insArr.[i]
+                    let pos = InstrId.index ins.Id
+                    let mutable j = 0
+                    while j < ins.Uses.Length do
+                        touch ins.Uses.[j] pos
+                        j <- j + 1
+                    j <- 0
+                    while j < ins.Defs.Length do
+                        touch ins.Defs.[j] pos
+                        j <- j + 1
+                    i <- i + 1
+            oi <- oi + 1
+
+        let ranges = DenseMap.createForVRegs vregCount
+        let mutable vi = 0
+        while vi < vregCount do
+            if starts.[vi] >= 0 then
+                let vr = VRegId.ofIndex vi
+                DenseMap.set ranges vr
+                    { VReg = vr
+                      Start = InstrId.ofIndex starts.[vi]
+                      End = InstrId.ofIndex ends.[vi]
+                      RegClass = DenseMap.getOr regClasses vr 0 }
+            vi <- vi + 1
+        blockLive, ranges
+
+// =============================================================================
+// 8. Rbt.Compiler.Core.RegAlloc — Bitset Coloring + Contiguous Linear Scan
+// =============================================================================
+
+[<Struct>]
+type Allocation =
+    | Reg of reg: PhysReg
+    | Spill of slot: SpillSlot
+
+type ColorAllocResult =
+    { Allocations: DenseMap<VRegId, Allocation>
+      SpillCount: int
+      UsedRegs: DenseBitset<PhysReg> }
+
+type ContigAllocResult =
+    { Allocations: DenseMap<VRegId, Allocation>
+      SpanWidths: DenseMap<VRegId, int>
+      SpillCount: int
+      PeakRegs: int }
+
+module RegAlloc =
+    let inline private overlaps (inclusiveEnd: bool) (a: LiveRange) (b: LiveRange) : bool =
+        let aS = InstrId.index a.Start
+        let aE = InstrId.index a.End
+        let bS = InstrId.index b.Start
+        let bE = InstrId.index b.End
+        if inclusiveEnd then
+            aS <= bE && bS <= aE
+        else
+            if aS = aE && bS = bE then aS = bS
+            elif aS = aE then bS <= aS && aS < bE
+            elif bS = bE then aS <= bS && bS < aE
+            else aS < bE && bS < aE
+
+    let private sortIndicesByKey (indices: int[]) (keys: int[]) (tieBreak: int[]) : unit =
+        let mutable i = 1
+        while i < indices.Length do
+            let cur = indices.[i]
+            let kCur = keys.[cur]
+            let tCur = tieBreak.[cur]
+            let mutable j = i - 1
+            let mutable moving = true
+            while moving && j >= 0 do
+                let prev = indices.[j]
+                let kPrev = keys.[prev]
+                if kPrev > kCur || (kPrev = kCur && tieBreak.[prev] > tCur) then
+                    indices.[j + 1] <- prev
+                    j <- j - 1
+                else
+                    moving <- false
+            indices.[j + 1] <- cur
+            i <- i + 1
+
+    /// Bitset interference graph coloring for scalar GPR / XMM / NEON register files.
+    let colorBitset
+        (vregCount: int)
+        (ranges: DenseMap<VRegId, LiveRange>)
+        (classRegs: PhysReg[][])
+        (precolored: DenseMap<VRegId, PhysReg>) : ColorAllocResult =
+        let allocs = DenseMap.createForVRegs vregCount
+        let mutable maxPhys = 0
+        let mutable ci = 0
+        while ci < classRegs.Length do
+            let regs = classRegs.[ci]
+            let mutable j = 0
+            while j < regs.Length do
+                let pi = PhysReg.index regs.[j]
+                if pi + 1 > maxPhys then maxPhys <- pi + 1
+                j <- j + 1
+            ci <- ci + 1
+        let usedRegs = DenseBitset.createForPhysRegs (if maxPhys < 64 then 64 else maxPhys)
+
+        let active = Array.zeroCreate<int> vregCount
+        let mutable activeCount = 0
+        let rangeArr = Array.zeroCreate<LiveRange> vregCount
+        let mutable vi = 0
+        while vi < vregCount do
+            let vr = VRegId.ofIndex vi
+            match DenseMap.tryGet ranges vr with
+            | ValueSome lr ->
+                rangeArr.[vi] <- lr
+                active.[activeCount] <- vi
+                activeCount <- activeCount + 1
+            | ValueNone -> ()
+            vi <- vi + 1
+
+        let adj = Array.init vregCount (fun _ -> DenseBitset.createForVRegs vregCount)
+        let degree = Array.zeroCreate<int> vregCount
+        let mutable a = 0
+        while a < activeCount do
+            let u = active.[a]
+            let lrU = rangeArr.[u]
+            let mutable b = a + 1
+            while b < activeCount do
+                let v = active.[b]
+                let lrV = rangeArr.[v]
+                if lrU.RegClass = lrV.RegClass && overlaps false lrU lrV then
+                    DenseBitset.add adj.[u] (VRegId.ofIndex v)
+                    DenseBitset.add adj.[v] (VRegId.ofIndex u)
+                    degree.[u] <- degree.[u] + 1
+                    degree.[v] <- degree.[v] + 1
+                b <- b + 1
+            a <- a + 1
+
+        let removed = Array.zeroCreate<byte> vregCount
+        let curDeg = Array.copy degree
+        let orderStack = Array.zeroCreate<int> activeCount
+        let mutable stackTop = 0
+
+        let mutable remaining = 0
+        a <- 0
+        while a < activeCount do
+            let u = active.[a]
+            let vr = VRegId.ofIndex u
+            match DenseMap.tryGet precolored vr with
+            | ValueSome pr ->
+                DenseMap.set allocs vr (Reg pr)
+                DenseBitset.add usedRegs pr
+                removed.[u] <- 1uy
+            | ValueNone ->
+                remaining <- remaining + 1
+            a <- a + 1
+
+        while remaining > 0 do
+            let mutable picked = -1
+            let mutable k = 0
+            while picked < 0 && k < activeCount do
+                let u = active.[k]
+                if removed.[u] = 0uy then
+                    let cls = rangeArr.[u].RegClass
+                    let budget = if cls >= 0 && cls < classRegs.Length then classRegs.[cls].Length else 0
+                    if curDeg.[u] < budget then picked <- u
+                k <- k + 1
+            if picked < 0 then
+                let mutable bestDeg = -1
+                k <- 0
+                while k < activeCount do
+                    let u = active.[k]
+                    if removed.[u] = 0uy && curDeg.[u] > bestDeg then
+                        bestDeg <- curDeg.[u]
+                        picked <- u
+                    k <- k + 1
+            removed.[picked] <- 1uy
+            orderStack.[stackTop] <- picked
+            stackTop <- stackTop + 1
+            remaining <- remaining - 1
+            let neighbors = adj.[picked]
+            k <- 0
+            while k < activeCount do
+                let w = active.[k]
+                if removed.[w] = 0uy && DenseBitset.contains neighbors (VRegId.ofIndex w) then
+                    curDeg.[w] <- curDeg.[w] - 1
+                k <- k + 1
+
+        let mutable spillCount = 0
+        let forbiddenRegs = DenseBitset.createForPhysRegs (if maxPhys < 64 then 64 else maxPhys)
+        let forbiddenSpills = DenseBitset.createForSpillSlots (if vregCount < 64 then 64 else vregCount)
+
+        let mutable s = stackTop - 1
+        while s >= 0 do
+            let u = orderStack.[s]
+            let vr = VRegId.ofIndex u
+            let cls = rangeArr.[u].RegClass
+            let regs = if cls >= 0 && cls < classRegs.Length then classRegs.[cls] else [||]
+            DenseBitset.clear forbiddenRegs
+            DenseBitset.clear forbiddenSpills
+            let neighbors = adj.[u]
+            let mutable k = 0
+            while k < activeCount do
+                let w = active.[k]
+                if DenseBitset.contains neighbors (VRegId.ofIndex w) then
+                    match DenseMap.tryGet allocs (VRegId.ofIndex w) with
+                    | ValueSome (Reg pr) -> DenseBitset.add forbiddenRegs pr
+                    | ValueSome (Spill sp) -> DenseBitset.add forbiddenSpills sp
+                    | ValueNone -> ()
+                k <- k + 1
+
+            let mutable chosenReg = PhysReg.invalid
+            let mutable rIdx = 0
+            while not (PhysReg.isValid chosenReg) && rIdx < regs.Length do
+                if not (DenseBitset.contains forbiddenRegs regs.[rIdx]) then
+                    chosenReg <- regs.[rIdx]
+                rIdx <- rIdx + 1
+
+            if PhysReg.isValid chosenReg then
+                DenseMap.set allocs vr (Reg chosenReg)
+                DenseBitset.add usedRegs chosenReg
+            else
+                let mutable slot = 0
+                while DenseBitset.contains forbiddenSpills (SpillSlot.ofIndex slot) do
+                    slot <- slot + 1
+                if slot + 1 > spillCount then spillCount <- slot + 1
+                DenseMap.set allocs vr (Spill (SpillSlot.ofIndex slot))
+            s <- s - 1
+
+        { Allocations = allocs; SpillCount = spillCount; UsedRegs = usedRegs }
+
+    /// Contiguous multi-register linear scan for GPU GRF / VGPR register files.
+    let linearScanContigEx
+        (vregCount: int)
+        (ranges: DenseMap<VRegId, LiveRange>)
+        (spanWidths: DenseMap<VRegId, int>)
+        (spanAligns: DenseMap<VRegId, int>)
+        (regBudget: int)
+        (reserved: DenseBitset<PhysReg>)
+        (precolored: DenseMap<VRegId, PhysReg>)
+        (inclusiveEnd: bool) : ContigAllocResult =
+        let allocs = DenseMap.createForVRegs vregCount
+        let widthsOut = DenseMap.createForVRegs vregCount
+
+        let mutable n = 0
+        let mutable vi = 0
+        while vi < vregCount do
+            if DenseMap.contains ranges (VRegId.ofIndex vi) then n <- n + 1
+            vi <- vi + 1
+
+        let order = Array.zeroCreate<int> n
+        let starts = Array.zeroCreate<int> vregCount
+        let ends = Array.zeroCreate<int> vregCount
+        let tieIdx = Array.init vregCount id
+        let widths = Array.create vregCount 1
+        let aligns = Array.create vregCount 1
+        let mutable k = 0
+        vi <- 0
+        while vi < vregCount do
+            let vr = VRegId.ofIndex vi
+            match DenseMap.tryGet ranges vr with
+            | ValueSome lr ->
+                order.[k] <- vi
+                starts.[vi] <- InstrId.index lr.Start
+                ends.[vi] <- InstrId.index lr.End
+                let w = DenseMap.getOr spanWidths vr 1
+                let a = DenseMap.getOr spanAligns vr 1
+                widths.[vi] <- if w < 1 then 1 else w
+                aligns.[vi] <- if a < 1 then 1 else a
+                DenseMap.set widthsOut vr widths.[vi]
+                k <- k + 1
+            | ValueNone -> ()
+            vi <- vi + 1
+
+        sortIndicesByKey order starts tieIdx
+
+        let busy = Array.zeroCreate<byte> regBudget
+        let mutable r = 0
+        while r < regBudget do
+            if DenseBitset.contains reserved (PhysReg.ofIndex r) then busy.[r] <- 1uy
+            r <- r + 1
+
+        let activeVReg = Array.zeroCreate<int> n
+        let activeBase = Array.zeroCreate<int> n
+        let activeWidth = Array.zeroCreate<int> n
+        let activeEnd = Array.zeroCreate<int> n
+        let activePinned = Array.zeroCreate<byte> n
+        let mutable activeLen = 0
+        let mutable spillCount = 0
+        let mutable peakRegs = 0
+
+        let findContig (w: int) (al: int) : int =
+            let mutable cand = 0
+            let mutable found = -1
+            while found < 0 && cand + w <= regBudget do
+                if cand % al = 0 then
+                    let mutable ok = true
+                    let mutable j = 0
+                    while ok && j < w do
+                        if busy.[cand + j] <> 0uy then ok <- false
+                        j <- j + 1
+                    if ok then found <- cand
+                cand <- cand + 1
+            found
+
+        let markRange (b: int) (w: int) (v: byte) =
+            let mutable j = 0
+            while j < w do
+                busy.[b + j] <- v
+                j <- j + 1
+
+        let mutable idx = 0
+        while idx < n do
+            let cur = order.[idx]
+            let curVr = VRegId.ofIndex cur
+            let curStart = starts.[cur]
+            let curEnd = ends.[cur]
+            let curW = widths.[cur]
+            let curAl = aligns.[cur]
+
+            let mutable a = 0
+            while a < activeLen do
+                let expired =
+                    if inclusiveEnd then activeEnd.[a] < curStart
+                    else activeEnd.[a] <= curStart && not (activeEnd.[a] = curStart && starts.[activeVReg.[a]] = curStart)
+                if expired then
+                    markRange activeBase.[a] activeWidth.[a] 0uy
+                    activeLen <- activeLen - 1
+                    activeVReg.[a] <- activeVReg.[activeLen]
+                    activeBase.[a] <- activeBase.[activeLen]
+                    activeWidth.[a] <- activeWidth.[activeLen]
+                    activeEnd.[a] <- activeEnd.[activeLen]
+                    activePinned.[a] <- activePinned.[activeLen]
+                else
+                    a <- a + 1
+
+            match DenseMap.tryGet precolored curVr with
+            | ValueSome fixedReg ->
+                let b = PhysReg.index fixedReg
+                markRange b curW 1uy
+                DenseMap.set allocs curVr (Reg fixedReg)
+                if b + curW > peakRegs then peakRegs <- b + curW
+                activeVReg.[activeLen] <- cur
+                activeBase.[activeLen] <- b
+                activeWidth.[activeLen] <- curW
+                activeEnd.[activeLen] <- curEnd
+                activePinned.[activeLen] <- 1uy
+                activeLen <- activeLen + 1
+            | ValueNone ->
+                let mutable baseReg = findContig curW curAl
+                let mutable spillSelf = false
+                while baseReg < 0 && not spillSelf do
+                    let mutable victim = -1
+                    let mutable farthest = curEnd
+                    a <- 0
+                    while a < activeLen do
+                        if activePinned.[a] = 0uy && activeEnd.[a] > curEnd then
+                            let better =
+                                if activeEnd.[a] > farthest then true
+                                elif activeEnd.[a] = farthest && victim >= 0 then
+                                    let av = activeVReg.[a]
+                                    let vv = activeVReg.[victim]
+                                    starts.[av] < starts.[vv] || (starts.[av] = starts.[vv] && av < vv)
+                                else false
+                            if better then
+                                farthest <- activeEnd.[a]
+                                victim <- a
+                        a <- a + 1
+                    if victim < 0 then
+                        spillSelf <- true
+                    else
+                        let vicVReg = activeVReg.[victim]
+                        markRange activeBase.[victim] activeWidth.[victim] 0uy
+                        DenseMap.set allocs (VRegId.ofIndex vicVReg) (Spill (SpillSlot.ofIndex spillCount))
+                        spillCount <- spillCount + 1
+                        activeLen <- activeLen - 1
+                        activeVReg.[victim] <- activeVReg.[activeLen]
+                        activeBase.[victim] <- activeBase.[activeLen]
+                        activeWidth.[victim] <- activeWidth.[activeLen]
+                        activeEnd.[victim] <- activeEnd.[activeLen]
+                        activePinned.[victim] <- activePinned.[activeLen]
+                        baseReg <- findContig curW curAl
+
+                if not spillSelf && baseReg >= 0 then
+                    markRange baseReg curW 1uy
+                    DenseMap.set allocs curVr (Reg (PhysReg.ofIndex baseReg))
+                    if baseReg + curW > peakRegs then peakRegs <- baseReg + curW
+                    activeVReg.[activeLen] <- cur
+                    activeBase.[activeLen] <- baseReg
+                    activeWidth.[activeLen] <- curW
+                    activeEnd.[activeLen] <- curEnd
+                    activePinned.[activeLen] <- 0uy
+                    activeLen <- activeLen + 1
+                else
+                    DenseMap.set allocs curVr (Spill (SpillSlot.ofIndex spillCount))
+                    spillCount <- spillCount + 1
+
+            idx <- idx + 1
+
+        { Allocations = allocs; SpanWidths = widthsOut; SpillCount = spillCount; PeakRegs = peakRegs }
+
+    let linearScanContig
+        (vregCount: int)
+        (ranges: DenseMap<VRegId, LiveRange>)
+        (spanWidths: DenseMap<VRegId, int>)
+        (spanAligns: DenseMap<VRegId, int>)
+        (regBudget: int)
+        (reserved: DenseBitset<PhysReg>) : ContigAllocResult =
+        linearScanContigEx vregCount ranges spanWidths spanAligns regBudget reserved (DenseMap.createForVRegs vregCount) true
+
+    /// Verify that no two overlapping VRegs receive overlapping physical registers (or contiguous spans).
+    let verifyNoInterference
+        (inclusiveEnd: bool)
+        (vregCount: int)
+        (ranges: DenseMap<VRegId, LiveRange>)
+        (allocs: DenseMap<VRegId, Allocation>)
+        (spanWidths: DenseMap<VRegId, int>) : bool =
+        let mutable ok = true
+        let mutable i = 0
+        while ok && i < vregCount do
+            let vi = VRegId.ofIndex i
+            match DenseMap.tryGet ranges vi, DenseMap.tryGet allocs vi with
+            | ValueSome ri, ValueSome (Reg pi) ->
+                let bi = PhysReg.index pi
+                let wi = DenseMap.getOr spanWidths vi 1
+                let mutable j = i + 1
+                while ok && j < vregCount do
+                    let vj = VRegId.ofIndex j
+                    match DenseMap.tryGet ranges vj, DenseMap.tryGet allocs vj with
+                    | ValueSome rj, ValueSome (Reg pj) when ri.RegClass = rj.RegClass && overlaps inclusiveEnd ri rj ->
+                        let bj = PhysReg.index pj
+                        let wj = DenseMap.getOr spanWidths vj 1
+                        if bi < bj + wj && bj < bi + wi then ok <- false
+                    | _ -> ()
+                    j <- j + 1
+            | _ -> ()
+            i <- i + 1
+        ok
+
+// =============================================================================
+// 9. Rbt.Compiler.Core.ConstTime — Taint Verifier, Branchless CT, Scrubbing
+// =============================================================================
+
+[<Struct>]
+type SecLevel =
+    | Public
+    | Secret
+
+[<Struct>]
+type CtPrimitiveKind =
+    | SelectCt
+    | SwapCt
+    | EqCt
+
+type CtInstr =
+    | CtPure of id: InstrId * dst: VRegId * srcs: VRegId[]
+    | CtBranch of id: InstrId * cond: VRegId
+    | CtMem of id: InstrId * addrRegs: VRegId[] * loadDst: VRegId voption * loadSec: SecLevel * storeVal: VRegId voption
+    | CtVarLatency of id: InstrId * opTag: int * dst: VRegId * srcs: VRegId[] * sensitiveArgs: VRegId[]
+    | CtSelect of id: InstrId * dst: VRegId * cond: VRegId * ifTrue: VRegId * ifFalse: VRegId
+    | CtSwap of id: InstrId * a: VRegId * b: VRegId * cond: VRegId
+    | CtEq of id: InstrId * dst: VRegId * a: VRegId * b: VRegId
+    | CtDeclassify of id: InstrId * dst: VRegId * src: VRegId
+    | CtPublicOut of id: InstrId * src: VRegId
+
+[<Struct>]
+type CtViolationKind =
+    | SecretBranch
+    | SecretMemAddress
+    | SecretVarLatency
+    | SecretLeakWithoutDeclassify
+    | CtPrimitiveLoweredToBranch
+
+[<Struct>]
+type CtViolation =
+    { Instr: InstrId
+      Kind: CtViolationKind
+      OffendingVReg: VRegId }
+
+type CtVerifyResult =
+    | CtOk of levels: DenseMap<VRegId, SecLevel>
+    | CtRejected of violations: CtViolation[]
+
+type ScrubPlan =
+    { SecretRegs: PhysReg[]
+      SecretSpillSlots: SpillSlot[] }
+
+module ConstTime =
+    let inline private joinSec (a: SecLevel) (b: SecLevel) : SecLevel =
+        match a, b with
+        | Secret, _ -> Secret
+        | _, Secret -> Secret
+        | Public, Public -> Public
+
+    let private isSecret (levels: DenseMap<VRegId, SecLevel>) (v: VRegId) : bool =
+        match DenseMap.getOr levels v Public with
+        | Secret -> true
+        | Public -> false
+
+    let private joinArray (levels: DenseMap<VRegId, SecLevel>) (vs: VRegId[]) : SecLevel =
+        let mutable s = Public
+        let mutable i = 0
+        while i < vs.Length do
+            if isSecret levels vs.[i] then s <- Secret
+            i <- i + 1
+        s
+
+    /// Statically propagate Secret taint to a fixed point and reject compile-time any
+    /// secret branch, secret memory address/index, secret variable-latency op (div/shift),
+    /// or secret->public flow without explicit CtDeclassify.
+    let verify
+        (vregCount: int)
+        (initialLevels: DenseMap<VRegId, SecLevel>)
+        (instrs: CtInstr[]) : CtVerifyResult =
+        let levels = DenseMap.createForVRegs vregCount
+        let mutable vi = 0
+        while vi < vregCount do
+            let vr = VRegId.ofIndex vi
+            DenseMap.set levels vr (DenseMap.getOr initialLevels vr Public)
+            vi <- vi + 1
+
+        let mutable changed = true
+        let mutable iters = 0
+        let maxIters = vregCount + 2
+        let updateLevel (vr: VRegId) (lvl: SecLevel) =
+            if VRegId.isValid vr then
+                let cur = DenseMap.getOr levels vr Public
+                if cur <> lvl then
+                    DenseMap.set levels vr lvl
+                    changed <- true
+
+        while changed && iters < maxIters do
+            changed <- false
+            let mutable i = 0
+            while i < instrs.Length do
+                match instrs.[i] with
+                | CtPure(_, dst, srcs) ->
+                    let joined = joinArray levels srcs
+                    updateLevel dst (joinSec (DenseMap.getOr levels dst Public) joined)
+                | CtMem(_, _, ValueSome dst, loadSec, _) ->
+                    updateLevel dst (joinSec (DenseMap.getOr levels dst Public) loadSec)
+                | CtMem(_, _, ValueNone, _, _) -> ()
+                | CtVarLatency(_, _, dst, srcs, _) ->
+                    let joined = joinArray levels srcs
+                    updateLevel dst (joinSec (DenseMap.getOr levels dst Public) joined)
+                | CtSelect(_, dst, c, t, f) ->
+                    let s = joinSec (DenseMap.getOr levels c Public) (joinSec (DenseMap.getOr levels t Public) (DenseMap.getOr levels f Public))
+                    updateLevel dst (joinSec (DenseMap.getOr levels dst Public) s)
+                | CtSwap(_, a, b, c) ->
+                    let s = joinSec (DenseMap.getOr levels c Public) (joinSec (DenseMap.getOr levels a Public) (DenseMap.getOr levels b Public))
+                    updateLevel a s
+                    updateLevel b s
+                | CtEq(_, dst, a, b) ->
+                    let s = joinSec (DenseMap.getOr levels a Public) (DenseMap.getOr levels b Public)
+                    updateLevel dst (joinSec (DenseMap.getOr levels dst Public) s)
+                | CtDeclassify(_, dst, _) ->
+                    if not (DenseMap.contains levels dst) then
+                        DenseMap.set levels dst Public
+                | CtBranch _
+                | CtPublicOut _ -> ()
+                i <- i + 1
+            iters <- iters + 1
+
+        let vioBuf = Array.zeroCreate<CtViolation> (instrs.Length * 4 + 4)
+        let mutable vioCount = 0
+        let addVio (id: InstrId) (kind: CtViolationKind) (vr: VRegId) =
+            if vioCount < vioBuf.Length then
+                vioBuf.[vioCount] <- { Instr = id; Kind = kind; OffendingVReg = vr }
+                vioCount <- vioCount + 1
+
+        let mutable i = 0
+        while i < instrs.Length do
+            match instrs.[i] with
+            | CtBranch(id, cond) ->
+                if isSecret levels cond then addVio id SecretBranch cond
+            | CtMem(id, addrs, _, _, _) ->
+                let mutable j = 0
+                while j < addrs.Length do
+                    if isSecret levels addrs.[j] then addVio id SecretMemAddress addrs.[j]
+                    j <- j + 1
+            | CtVarLatency(id, _, _, _, sens) ->
+                let mutable j = 0
+                while j < sens.Length do
+                    if isSecret levels sens.[j] then addVio id SecretVarLatency sens.[j]
+                    j <- j + 1
+            | CtPublicOut(id, src) ->
+                if isSecret levels src then addVio id SecretLeakWithoutDeclassify src
+            | CtPure _
+            | CtSelect _
+            | CtSwap _
+            | CtEq _
+            | CtDeclassify _ -> ()
+            i <- i + 1
+
+        if vioCount = 0 then CtOk levels
+        else
+            let out = Array.zeroCreate<CtViolation> vioCount
+            let mutable k = 0
+            while k < vioCount do
+                out.[k] <- vioBuf.[k]
+                k <- k + 1
+            CtRejected out
+
+    /// Verify that lowered code for non-rewritable CT primitives (SelectCt/SwapCt/EqCt)
+    /// emitted ZERO branch instructions.
+    let verifyNoBranchLowering (instr: InstrId) (emittedBranchCount: int) : CtViolation voption =
+        if emittedBranchCount > 0 then
+            ValueSome { Instr = instr; Kind = CtPrimitiveLoweredToBranch; OffendingVReg = VRegId.invalid }
+        else
+            ValueNone
+
+    /// Compute exact secret register + stack-slot scrub plan for epilogue zeroing before `ret`.
+    let computeScrubPlan
+        (vregCount: int)
+        (levels: DenseMap<VRegId, SecLevel>)
+        (allocs: DenseMap<VRegId, Allocation>)
+        (scrubbableRegs: DenseBitset<PhysReg>)
+        (publicRetReg: PhysReg voption) : ScrubPlan =
+        let regCap = DenseBitset.capacity scrubbableRegs
+        let secRegSet = DenseBitset.createForPhysRegs (if regCap < 64 then 64 else regCap)
+        let secSpillSet = DenseBitset.createForSpillSlots (if vregCount < 64 then 64 else vregCount)
+
+        let mutable vi = 0
+        while vi < vregCount do
+            let vr = VRegId.ofIndex vi
+            if isSecret levels vr then
+                match DenseMap.tryGet allocs vr with
+                | ValueSome (Reg pr) ->
+                    let skip =
+                        match publicRetReg with
+                        | ValueSome rr -> PhysReg.index rr = PhysReg.index pr
+                        | ValueNone -> false
+                    if not skip && DenseBitset.contains scrubbableRegs pr then
+                        DenseBitset.add secRegSet pr
+                | ValueSome (Spill sp) ->
+                    DenseBitset.add secSpillSet sp
+                | ValueNone -> ()
+            vi <- vi + 1
+
+        { SecretRegs = DenseBitset.toKeyArray PhysReg.ofIndex secRegSet
+          SecretSpillSlots = DenseBitset.toKeyArray SpillSlot.ofIndex secSpillSet }
