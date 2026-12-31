@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Compiler.fsproj" />
+    <ProjectReference Include="..\Asm\HostJit\Asm.HostJit.fsproj" />
     <ProjectReference Include="..\FSharp\Compiler.FSharp.fsproj" />
     <ProjectReference Include="Core\Compiler.FSharpFrontend.Core.fsproj" />
     <ProjectReference Include="..\..\js\Js.fsproj" />
