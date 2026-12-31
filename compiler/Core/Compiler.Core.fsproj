@@ -13,6 +13,13 @@
 
   <ItemGroup>
     <Compile Include="RbtCompilerCore.fs" />
+    <Compile Include="SsaGraph.fs" />
+    <Compile Include="Sccp.fs" />
+    <Compile Include="Gvn.fs" />
+    <Compile Include="Licm.fs" />
+    <Compile Include="DceCfg.fs" />
+    <Compile Include="Schedule.fs" />
+    <Compile Include="Pipeline.fs" />
   </ItemGroup>
 
 </Project>

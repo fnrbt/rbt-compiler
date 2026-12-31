@@ -23,6 +23,7 @@
     <Compile Include="LinearCpsOptimizeTests.fs" />
     <Compile Include="SsaDeadPhiTests.fs" />
     <Compile Include="DominatorsTests.fs" />
+    <Compile Include="CoreOptTests.fs" />
     <Compile Include="CfgAssemblyTests.fs" />
     <Compile Include="CpsEmitTests.fs" />
     <Compile Include="ClosureConvertRawFloatTests.fs" />
@@ -46,6 +47,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\compiler\Core\Compiler.Core.fsproj" />
     <ProjectReference Include="..\compiler\Compiler.fsproj" />
     <ProjectReference Include="..\js\Js.fsproj" />
     <ProjectReference Include="..\compiler\FSharp\Compiler.FSharp.fsproj" />

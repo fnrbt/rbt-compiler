@@ -1,0 +1,1504 @@
+module TestCps.CoreOptTests
+
+open Rbt.Compiler.Core
+
+// =============================================================================
+// Helpers: Expect, Mock Target Ops, SSA Builder, and Reference SSA Interpreter
+// =============================================================================
+
+let private expect (label: string) (cond: bool) : int =
+    if cond then
+        printfn "  PASS: %s" label
+        0
+    else
+        printfn "  FAIL: %s" label
+        1
+
+/// Mock GPU/target custom operations used to test generic OpTraits & interleaved target passes.
+type private MockTargetOp =
+    | TexFetch          // high-latency pure texture/buffer fetch (400 cycles)
+    | IMad              // fused integer multiply-add: a * b + c
+    | UniformScale      // pure uniform scaling op: a * 3 + 1
+
+let private mockTraits : OpTraits<MockTargetOp> =
+    { EffectOf = fun op ->
+        match op with
+        | TexFetch -> ReadMemory
+        | IMad -> Pure
+        | UniformScale -> Pure
+      IsCommutative = fun _ -> false
+      OpTag = fun op ->
+        match op with
+        | TexFetch -> 1
+        | IMad -> 2
+        | UniformScale -> 3
+      CustomEquals = fun a b -> a = b
+      EvalConst = fun op args ->
+        match op with
+        | IMad when args.Length = 3 ->
+            match args.[0], args.[1], args.[2] with
+            | CInt a, CInt b, CInt c -> ValueSome (CInt (a * b + c))
+            | _ -> ValueNone
+        | UniformScale when args.Length = 1 ->
+            match args.[0] with
+            | CInt a -> ValueSome (CInt (a * 3L + 1L))
+            | _ -> ValueNone
+        | _ -> ValueNone
+      TryFuse = fun op args lookupDef ->
+        // Custom target fusion hook: Add(Mul(a, b), c) -> Custom IMad(a, b, c)
+        match op with
+        | Add when args.Length = 2 ->
+            match lookupDef args.[0] with
+            | ValueSome d when d.Op = Mul && d.Effect = Pure && d.Args.Length = 2 ->
+                ValueSome (Custom IMad, [| d.Args.[0]; d.Args.[1]; args.[1] |])
+            | _ ->
+                match lookupDef args.[1] with
+                | ValueSome d when d.Op = Mul && d.Effect = Pure && d.Args.Length = 2 ->
+                    ValueSome (Custom IMad, [| d.Args.[0]; d.Args.[1]; args.[0] |])
+                | _ -> ValueNone
+        | _ -> ValueNone }
+
+/// Tiny imperative builder for constructing readable test SsaFunc<'Op> instances.
+type private FuncBuilder<'Op>(traits: OpTraits<'Op>, blockCount: int) =
+    let mutable nextVReg = 0
+    let mutable nextInstr = 0
+    let paramBuf = ResizeArray<VRegId>()
+    let paramClasses = ResizeArray<VRegId * int>()
+    let phisByBlk = Array.init blockCount (fun _ -> ResizeArray<SsaPhi>())
+    let instrsByBlk = Array.init blockCount (fun _ -> ResizeArray<SsaInstr<'Op>>())
+    let termsByBlk = Array.create blockCount Unreachable
+    let hasBlock = Array.zeroCreate<bool> blockCount
+
+    member _.NewVReg() =
+        let v = VRegId.ofIndex nextVReg
+        nextVReg <- nextVReg + 1
+        v
+
+    member this.Param(?regClass: int) =
+        let v = this.NewVReg()
+        paramBuf.Add(v)
+        paramClasses.Add(v, defaultArg regClass 0)
+        v
+
+    member _.Block(b: int) =
+        hasBlock.[b] <- true
+        BlockId.ofIndex b
+
+    member this.Phi(b: int, incoming: (int * VRegId) list) =
+        hasBlock.[b] <- true
+        let r = this.NewVReg()
+        let inc = incoming |> List.map (fun (p, v) -> { Pred = BlockId.ofIndex p; Value = v }) |> Array.ofList
+        phisByBlk.[b].Add({ OrigVar = r; Result = r; Incoming = inc })
+        r
+
+    member _.AddPhi(b: int, res: VRegId, incoming: (int * VRegId) list) =
+        hasBlock.[b] <- true
+        let inc = incoming |> List.map (fun (p, v) -> { Pred = BlockId.ofIndex p; Value = v }) |> Array.ofList
+        phisByBlk.[b].Add({ OrigVar = res; Result = res; Incoming = inc })
+
+    member this.Emit(b: int, op: CoreOp<'Op>, args: VRegId[], ?effect: EffectKind, ?regClass: int) =
+        hasBlock.[b] <- true
+        let dst = this.NewVReg()
+        let id = InstrId.ofIndex nextInstr
+        nextInstr <- nextInstr + 1
+        let eff = defaultArg effect (SsaGraph.defaultEffectOf traits op)
+        let rc = defaultArg regClass 0
+        instrsByBlk.[b].Add({ Id = id; Op = op; Dst = dst; Args = args; Effect = eff; RegClass = rc })
+        dst
+
+    member _.EmitVoid(b: int, op: CoreOp<'Op>, args: VRegId[], ?effect: EffectKind) =
+        hasBlock.[b] <- true
+        let id = InstrId.ofIndex nextInstr
+        nextInstr <- nextInstr + 1
+        let eff = defaultArg effect (SsaGraph.defaultEffectOf traits op)
+        instrsByBlk.[b].Add({ Id = id; Op = op; Dst = VRegId.invalid; Args = args; Effect = eff; RegClass = 0 })
+
+    member _.Term(b: int, term: SsaTerm) =
+        hasBlock.[b] <- true
+        termsByBlk.[b] <- term
+
+    member _.Build(entry: int) : SsaFunc<'Op> =
+        let blocks = DenseMap.createForBlocks blockCount
+        for b = 0 to blockCount - 1 do
+            if hasBlock.[b] then
+                let bid = BlockId.ofIndex b
+                DenseMap.set blocks bid
+                    { Id = bid
+                      Phis = phisByBlk.[b].ToArray()
+                      Instrs = instrsByBlk.[b].ToArray()
+                      Term = termsByBlk.[b] }
+        let prc = DenseMap.createForVRegs nextVReg
+        for (v, rc) in paramClasses do
+            DenseMap.set prc v rc
+        { Entry = BlockId.ofIndex entry
+          BlockCount = blockCount
+          VRegCount = nextVReg
+          NextInstrId = nextInstr
+          Params = paramBuf.ToArray()
+          ParamRegClasses = prc
+          Blocks = blocks }
+
+/// Reference SSA interpreter for proving exact semantic equivalence before & after optimization.
+type private EvalResult =
+    { RetVal: ConstVal option
+      Memory: int64[]
+      SideEffectLog: string list }
+
+let private evalSsaFunc
+    (traits: OpTraits<MockTargetOp>)
+    (fn: SsaFunc<MockTargetOp>)
+    (paramVals: ConstVal[])
+    (initMem: int64[]) : EvalResult =
+    let mem = Array.copy initMem
+    let env = Array.create (max 1 fn.VRegCount) (CInt 0L)
+    let log = ResizeArray<string>()
+
+    for i = 0 to min fn.Params.Length paramVals.Length - 1 do
+        env.[VRegId.index fn.Params.[i]] <- paramVals.[i]
+
+    let asInt (v: ConstVal) =
+        match v with
+        | CInt x -> x
+        | CBool b -> if b then 1L else 0L
+        | CFloat f -> int64 f
+
+    let asBool (v: ConstVal) =
+        match v with
+        | CBool b -> b
+        | CInt x -> x <> 0L
+        | CFloat f -> f <> 0.0
+
+    let mutable curBlk = fn.Entry
+    let mutable prevBlk = BlockId.invalid
+    let mutable steps = 0
+    let mutable retVal : ConstVal option = None
+    let mutable running = true
+
+    while running && steps < 50000 do
+        steps <- steps + 1
+        match DenseMap.tryGet fn.Blocks curBlk with
+        | ValueNone -> failwithf "Interpreter jumped to missing block %d" (BlockId.index curBlk)
+        | ValueSome blk ->
+            // 1. Evaluate all phis in parallel using `prevBlk`
+            if blk.Phis.Length > 0 then
+                let phiVals = Array.zeroCreate<ConstVal> blk.Phis.Length
+                for pi = 0 to blk.Phis.Length - 1 do
+                    let phi = blk.Phis.[pi]
+                    let mutable matched = false
+                    for inc in phi.Incoming do
+                        if BlockId.index inc.Pred = BlockId.index prevBlk then
+                            phiVals.[pi] <- env.[VRegId.index inc.Value]
+                            matched <- true
+                    if not matched then
+                        failwithf "Phi in block %d missing incoming for pred %d" (BlockId.index curBlk) (BlockId.index prevBlk)
+                for pi = 0 to blk.Phis.Length - 1 do
+                    env.[VRegId.index blk.Phis.[pi].Result] <- phiVals.[pi]
+
+            // 2. Evaluate instructions in order
+            for ins in blk.Instrs do
+                let argVals = ins.Args |> Array.map (fun a -> env.[VRegId.index a])
+                match ins.Op with
+                | Load ->
+                    let idx = int (asInt argVals.[0])
+                    let loaded = if idx >= 0 && idx < mem.Length then mem.[idx] else 0L
+                    if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- CInt loaded
+                | Store ->
+                    let idx = int (asInt argVals.[0])
+                    let v = asInt argVals.[1]
+                    if idx >= 0 && idx < mem.Length then mem.[idx] <- v
+                    log.Add(sprintf "ST[%d]=%d" idx v)
+                | Call tag ->
+                    let s = argVals |> Array.map (fun x -> sprintf "%d" (asInt x)) |> String.concat ","
+                    log.Add(sprintf "CALL(%d:%s)" tag s)
+                    let res = (int64 tag) + (argVals |> Array.sumBy asInt)
+                    if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- CInt res
+                | Fence ->
+                    log.Add("FENCE")
+                | Custom TexFetch ->
+                    let idx = int (asInt argVals.[0])
+                    let tex = if idx >= 0 && idx < mem.Length then mem.[idx] * 2L + 7L else 7L
+                    if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- CInt tex
+                | _ ->
+                    match SsaGraph.evalConstOp traits ins.Op argVals with
+                    | ValueSome cv ->
+                        if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- cv
+                    | ValueNone ->
+                        failwithf "Eval failed for op %A" ins.Op
+
+            // 3. Branch / Return
+            match blk.Term with
+            | Jump t ->
+                prevBlk <- curBlk
+                curBlk <- t
+            | Branch(c, t, f) ->
+                prevBlk <- curBlk
+                curBlk <- if asBool env.[VRegId.index c] then t else f
+            | Return (ValueSome v) ->
+                retVal <- Some env.[VRegId.index v]
+                running <- false
+            | Return ValueNone ->
+                retVal <- None
+                running <- false
+            | Unreachable ->
+                failwith "Executed Unreachable"
+
+    if running then failwith "Interpreter exceeded step budget (infinite loop)"
+    { RetVal = retVal; Memory = mem; SideEffectLog = log |> Seq.toList }
+
+let private evalResultsEqual (a: EvalResult) (b: EvalResult) : bool =
+    let retEq =
+        match a.RetVal, b.RetVal with
+        | None, None -> true
+        | Some x, Some y -> SsaGraph.constEquals x y
+        | _ -> false
+    retEq && a.Memory = b.Memory && a.SideEffectLog = b.SideEffectLog
+
+let private countInstrs (fn: SsaFunc<'Op>) : int =
+    let cfg = SsaGraph.toCfgView fn
+    let mutable c = 0
+    for b in Cfg.rpo cfg do
+        match DenseMap.tryGet fn.Blocks b with
+        | ValueSome blk -> c <- c + blk.Instrs.Length
+        | ValueNone -> ()
+    c
+
+let private countPhis (fn: SsaFunc<'Op>) : int =
+    let cfg = SsaGraph.toCfgView fn
+    let mutable c = 0
+    for b in Cfg.rpo cfg do
+        match DenseMap.tryGet fn.Blocks b with
+        | ValueSome blk -> c <- c + blk.Phis.Length
+        | ValueNone -> ()
+    c
+
+let private countReachableBlocks (fn: SsaFunc<'Op>) : int =
+    (Cfg.rpo (SsaGraph.toCfgView fn)).Length
+
+let private verifyDagOrder (costModel: OpCostModel<'Op>) (vregCount: int) (orig: SsaInstr<'Op>[]) (sched: SsaInstr<'Op>[]) : bool =
+    if orig.Length <> sched.Length then false
+    else
+        let dag = Schedule.buildBlockDag costModel vregCount orig
+        let posById = System.Collections.Generic.Dictionary<int, int>()
+        for i = 0 to sched.Length - 1 do
+            posById.[InstrId.index sched.[i].Id] <- i
+        let mutable ok = posById.Count = orig.Length
+        for u = 0 to orig.Length - 1 do
+            let pu = posById.[InstrId.index orig.[u].Id]
+            for k = dag.SuccOff.[u] to dag.SuccOff.[u + 1] - 1 do
+                let v = dag.SuccNodes.[k]
+                let pv = posById.[InstrId.index orig.[v].Id]
+                if pu >= pv then ok <- false
+        ok
+
+// =============================================================================
+// 1. SCCP Tests (Wegman-Zadeck Lattice, Dead Branches, Algebraic & FMA Folding)
+// =============================================================================
+
+let private testSccpBranchAndPhiFolding () =
+    // B0: c1 = 2; c2 = 3; s = c1 + c2; cmp = (s == 5); br cmp ? B1 : B2
+    // B1: v1 = 42; jmp B3
+    // B2: v2 = p0 * 99; jmp B3   (unreachable!)
+    // B3: res = phi [B1: v1, B2: v2]; ret res
+    let b = FuncBuilder(mockTraits, 4)
+    let p0 = b.Param()
+    let c1 = b.Emit(0, Const (CInt 2L), [||])
+    let c2 = b.Emit(0, Const (CInt 3L), [||])
+    let s = b.Emit(0, Add, [| c1; c2 |])
+    let c5 = b.Emit(0, Const (CInt 5L), [||])
+    let cmp = b.Emit(0, CmpEq, [| s; c5 |])
+    b.Term(0, Branch(cmp, BlockId.ofIndex 1, BlockId.ofIndex 2))
+
+    let v1 = b.Emit(1, Const (CInt 42L), [||])
+    b.Term(1, Jump (BlockId.ofIndex 3))
+
+    let c99 = b.Emit(2, Const (CInt 99L), [||])
+    let v2 = b.Emit(2, Mul, [| p0; c99 |])
+    b.Term(2, Jump (BlockId.ofIndex 3))
+
+    let res = b.Phi(3, [ (1, v1); (2, v2) ])
+    b.Term(3, Return (ValueSome res))
+
+    let fn = b.Build(0)
+    let opt = Sccp.run mockTraits fn
+    let cleaned = DceCfg.run mockTraits opt
+
+    let okSsa = SsaGraph.verify opt && SsaGraph.verify cleaned
+    let b2Pruned = not (DenseMap.contains opt.Blocks (BlockId.ofIndex 2))
+    let b0IsJump =
+        match DenseMap.tryGet opt.Blocks (BlockId.ofIndex 0) with
+        | ValueSome blk -> blk.Term = Jump (BlockId.ofIndex 1)
+        | ValueNone -> false
+    let noPhisLeft = countPhis opt = 0 && countReachableBlocks cleaned = 1
+    let semEq =
+        [ -7L; 0L; 123L ]
+        |> List.forall (fun x ->
+            let r0 = evalSsaFunc mockTraits fn [| CInt x |] [||]
+            let r1 = evalSsaFunc mockTraits opt [| CInt x |] [||]
+            let r2 = evalSsaFunc mockTraits cleaned [| CInt x |] [||]
+            evalResultsEqual r0 r1 && evalResultsEqual r0 r2 && r2.RetVal = Some (CInt 42L))
+
+    expect "SCCP: constant branch folding, unreachable block pruning, executable-edge phi fold"
+        (okSsa && b2Pruned && b0IsJump && noPhisLeft && semEq)
+
+let private testSccpAlgebraicAndStrengthReduction () =
+    // Exercise: x + 0, x * 1, x * 0, x & 0, x ^ x, neg(neg x), x * 8 -> shl(x, 3),
+    //           shl(shl(x, 2), 3) -> shl(x, 5), and(and(x, 0xFF), 0x0F) -> and(x, 0x0F)
+    let b = FuncBuilder(mockTraits, 1)
+    let x = b.Param()
+    let c0 = b.Emit(0, Const (CInt 0L), [||])
+    let c1 = b.Emit(0, Const (CInt 1L), [||])
+    let c8 = b.Emit(0, Const (CInt 8L), [||])
+    let c2 = b.Emit(0, Const (CInt 2L), [||])
+    let c3 = b.Emit(0, Const (CInt 3L), [||])
+    let cFF = b.Emit(0, Const (CInt 0xFFL), [||])
+    let c0F = b.Emit(0, Const (CInt 0x0FL), [||])
+
+    let a1 = b.Emit(0, Add, [| x; c0 |])             // -> x
+    let a2 = b.Emit(0, Mul, [| a1; c1 |])            // -> x
+    let z1 = b.Emit(0, Mul, [| x; c0 |])             // -> 0
+    let z2 = b.Emit(0, And, [| x; c0 |])             // -> 0
+    let z3 = b.Emit(0, Xor, [| x; x |])              // -> 0
+    let n1 = b.Emit(0, Neg, [| a2 |])
+    let n2 = b.Emit(0, Neg, [| n1 |])                // -> x
+    let mul8 = b.Emit(0, Mul, [| n2; c8 |])          // -> shl(x, 3)
+    let sh1 = b.Emit(0, Shl, [| x; c2 |])
+    let sh2 = b.Emit(0, Shl, [| sh1; c3 |])          // -> shl(x, 5)
+    let m1 = b.Emit(0, And, [| x; cFF |])
+    let m2 = b.Emit(0, And, [| m1; c0F |])           // -> and(x, 0x0F)
+
+    let s1 = b.Emit(0, Add, [| mul8; sh2 |])
+    let s2 = b.Emit(0, Add, [| s1; m2 |])
+    let s3 = b.Emit(0, Add, [| s2; z1 |])
+    let s4 = b.Emit(0, Add, [| s3; z2 |])
+    let s5 = b.Emit(0, Add, [| s4; z3 |])
+    b.Term(0, Return (ValueSome s5))
+
+    let fn = b.Build(0)
+    let opt = DceCfg.run mockTraits (Sccp.run mockTraits fn)
+    let blk0 =
+        match DenseMap.tryGet opt.Blocks (BlockId.ofIndex 0) with
+        | ValueSome blk -> blk
+        | ValueNone -> failwith "missing block 0"
+
+    let hasMul = blk0.Instrs |> Array.exists (fun ins -> ins.Op = Mul)
+    let hasNeg = blk0.Instrs |> Array.exists (fun ins -> ins.Op = Neg)
+    let hasXor = blk0.Instrs |> Array.exists (fun ins -> ins.Op = Xor)
+    let hasShl5 =
+        blk0.Instrs |> Array.exists (fun ins ->
+            match ins.Op with
+            | Const (CInt 5L) -> true
+            | _ -> false)
+    let hasMask0F =
+        blk0.Instrs |> Array.exists (fun ins ->
+            match ins.Op with
+            | Const (CInt 0x0FL) -> true
+            | _ -> false)
+
+    let semEq =
+        [ 0L; 1L; 7L; 42L; -19L; 0x12345L ]
+        |> List.forall (fun v ->
+            let r0 = evalSsaFunc mockTraits fn [| CInt v |] [||]
+            let r1 = evalSsaFunc mockTraits opt [| CInt v |] [||]
+            evalResultsEqual r0 r1)
+
+    expect "SCCP: algebraic identities, strength reduction (mul->shl), shift & mask folding"
+        (SsaGraph.verify opt && not hasMul && not hasNeg && not hasXor && hasShl5 && hasMask0F && semEq)
+
+let private testSccpFmaAndCustomFusionAndDivZeroSafety () =
+    // Test 1: FAdd(FMul(a, b), c) -> Fma(a, b, c)
+    // Test 2: Custom TryFuse hook: Add(Mul(x, y), z) -> Custom IMad(x, y, z)
+    // Test 3: SDiv(10, 0) must NOT crash SCCP (stays MayTrap)
+    let b1 = FuncBuilder(mockTraits, 1)
+    let fa = b1.Param()
+    let fb = b1.Param()
+    let fc = b1.Param()
+    let prod = b1.Emit(0, FMul, [| fa; fb |])
+    let sum = b1.Emit(0, FAdd, [| prod; fc |])
+    b1.Term(0, Return (ValueSome sum))
+    let fmaFn = b1.Build(0)
+    let fmaOpt = DceCfg.run mockTraits (Sccp.run mockTraits fmaFn)
+    let hasFma =
+        match DenseMap.tryGet fmaOpt.Blocks (BlockId.ofIndex 0) with
+        | ValueSome blk -> blk.Instrs |> Array.exists (fun i -> i.Op = Fma)
+        | ValueNone -> false
+    let fmaEq =
+        let r0 = evalSsaFunc mockTraits fmaFn [| CFloat 2.5; CFloat 4.0; CFloat 1.25 |] [||]
+        let r1 = evalSsaFunc mockTraits fmaOpt [| CFloat 2.5; CFloat 4.0; CFloat 1.25 |] [||]
+        evalResultsEqual r0 r1 && r1.RetVal = Some (CFloat 11.25)
+
+    let b2 = FuncBuilder(mockTraits, 1)
+    let ix = b2.Param()
+    let iy = b2.Param()
+    let iz = b2.Param()
+    let iprod = b2.Emit(0, Mul, [| ix; iy |])
+    let isum = b2.Emit(0, Add, [| iz; iprod |]) // reversed order -> Custom IMad(ix, iy, iz)
+    b2.Term(0, Return (ValueSome isum))
+    let imadFn = b2.Build(0)
+    let imadOpt = DceCfg.run mockTraits (Sccp.run mockTraits imadFn)
+    let hasImad =
+        match DenseMap.tryGet imadOpt.Blocks (BlockId.ofIndex 0) with
+        | ValueSome blk -> blk.Instrs |> Array.exists (fun i -> i.Op = Custom IMad)
+        | ValueNone -> false
+    let imadEq =
+        let r0 = evalSsaFunc mockTraits imadFn [| CInt 6L; CInt 7L; CInt 5L |] [||]
+        let r1 = evalSsaFunc mockTraits imadOpt [| CInt 6L; CInt 7L; CInt 5L |] [||]
+        evalResultsEqual r0 r1 && r1.RetVal = Some (CInt 47L)
+
+    // Div by zero safety: must not throw during SCCP!
+    let b3 = FuncBuilder(mockTraits, 1)
+    let c10 = b3.Emit(0, Const (CInt 10L), [||])
+    let c0 = b3.Emit(0, Const (CInt 0L), [||])
+    let badDiv = b3.Emit(0, SDiv, [| c10; c0 |])
+    b3.Term(0, Return (ValueSome badDiv))
+    let divFn = b3.Build(0)
+    let divOpt = Sccp.run mockTraits divFn
+    let divSafe =
+        SsaGraph.verify divOpt
+        && match DenseMap.tryGet divOpt.Blocks (BlockId.ofIndex 0) with
+           | ValueSome blk -> blk.Instrs |> Array.exists (fun i -> i.Op = SDiv)
+           | ValueNone -> false
+
+    expect "SCCP: FMA fusion, custom TryFuse IMad hook, and compile-time div-by-zero safety"
+        (SsaGraph.verify fmaOpt && hasFma && fmaEq && SsaGraph.verify imadOpt && hasImad && imadEq && divSafe)
+
+let private testSccpOptimisticLoopConstantPhi () =
+    // Loop where k = phi [B0: 7, B1: k] is constant across all loop iterations!
+    // Optimistic lattice starts k at Top -> meets 7 -> stays 7!
+    let b = FuncBuilder(mockTraits, 3)
+    let n = b.Param()
+    let c0 = b.Emit(0, Const (CInt 0L), [||])
+    let c1 = b.Emit(0, Const (CInt 1L), [||])
+    let c7 = b.Emit(0, Const (CInt 7L), [||])
+    b.Term(0, Jump (BlockId.ofIndex 1))
+
+    let iPhi = b.NewVReg()
+    let kPhi = b.NewVReg()
+    let accPhi = b.NewVReg()
+    let accNext = b.Emit(1, Add, [| accPhi; kPhi |])
+    let iNext = b.Emit(1, Add, [| iPhi; c1 |])
+    let cond = b.Emit(1, CmpLt, [| iNext; n |])
+    b.Term(1, Branch(cond, BlockId.ofIndex 1, BlockId.ofIndex 2))
+    b.AddPhi(1, iPhi, [ (0, c0); (1, iNext) ])
+    b.AddPhi(1, kPhi, [ (0, c7); (1, kPhi) ])
+    b.AddPhi(1, accPhi, [ (0, c0); (1, accNext) ])
+
+    b.Term(2, Return (ValueSome accNext))
+
+    let fn = b.Build(0)
+    let analysis, _, _, _ = Sccp.analyze mockTraits fn
+    let kFolded =
+        match DenseMap.tryGet analysis.Lattice kPhi with
+        | ValueSome (LatticeVal.Const (CInt 7L)) -> true
+        | _ -> false
+    let opt = DceCfg.run mockTraits (Sccp.run mockTraits fn)
+    let semEq =
+        [ 1L; 4L; 9L ]
+        |> List.forall (fun nv ->
+            let r0 = evalSsaFunc mockTraits fn [| CInt nv |] [||]
+            let r1 = evalSsaFunc mockTraits opt [| CInt nv |] [||]
+            evalResultsEqual r0 r1 && r1.RetVal = Some (CInt (nv * 7L)))
+    expect "SCCP: optimistic lattice folds loop-invariant constant phi (Top meet 7 = 7)"
+        (kFolded && SsaGraph.verify opt && countPhis opt = 2 && semEq)
+
+// =============================================================================
+// 2. GVN Tests (Dom-Tree Scoped CSE, Commutativity, Memory Ordering)
+// =============================================================================
+
+let private testGvnCrossBlockCommutativeAndScoping () =
+    // B0 (dominates B1, B2, B3):
+    //   e0 = a + b
+    //   cond = a < b
+    //   br cond ? B1 : B2
+    // B1 (then):
+    //   e1 = b + a       // redundant with e0 (commutative!) -> eliminated
+    //   s1 = a * b       // only in B1 (MUST NOT be visible in B2!)
+    //   r1 = e1 + s1
+    //   jmp B3
+    // B2 (else):
+    //   e2 = b + a       // redundant with e0 -> eliminated
+    //   s2 = b * a       // sibling of B1 -> MUST NOT be replaced by B1's s1!
+    //   r2 = e2 + s2
+    //   jmp B3
+    // B3 (join):
+    //   p = phi [B1: r1, B2: r2]
+    //   e3 = b + a       // redundant with e0 -> eliminated
+    //   c2 = b > a       // relational mirror of a < b -> eliminated!
+    //   sel = select(c2, p, e3)
+    //   out = sel + e3
+    //   ret out
+    let b = FuncBuilder(mockTraits, 4)
+    let pa = b.Param()
+    let pb = b.Param()
+
+    let e0 = b.Emit(0, Add, [| pa; pb |])
+    let cond = b.Emit(0, CmpLt, [| pa; pb |])
+    b.Term(0, Branch(cond, BlockId.ofIndex 1, BlockId.ofIndex 2))
+
+    let e1 = b.Emit(1, Add, [| pb; pa |])
+    let s1 = b.Emit(1, Mul, [| pa; pb |])
+    let r1 = b.Emit(1, Add, [| e1; s1 |])
+    b.Term(1, Jump (BlockId.ofIndex 3))
+
+    let e2 = b.Emit(2, Add, [| pb; pa |])
+    let s2 = b.Emit(2, Mul, [| pb; pa |])
+    let r2 = b.Emit(2, Add, [| e2; s2 |])
+    b.Term(2, Jump (BlockId.ofIndex 3))
+
+    let phiR = b.Phi(3, [ (1, r1); (2, r2) ])
+    let e3 = b.Emit(3, Add, [| pb; pa |])
+    let c2 = b.Emit(3, CmpGt, [| pb; pa |])
+    let sel = b.Emit(3, Select, [| c2; phiR; e3 |])
+    let out = b.Emit(3, Add, [| sel; e3 |])
+    b.Term(3, Return (ValueSome out))
+
+    let fn = b.Build(0)
+    let opt = Gvn.run mockTraits fn
+
+    let okSsa = SsaGraph.verify opt
+    let reduced = countInstrs opt <= countInstrs fn - 4 // e1, e2, e3, c2 all eliminated!
+    // Verify s2 is STILL in B2 (scoping preserved!)
+    let b2HasMul =
+        match DenseMap.tryGet opt.Blocks (BlockId.ofIndex 2) with
+        | ValueSome blk -> blk.Instrs |> Array.exists (fun i -> i.Op = Mul)
+        | ValueNone -> false
+
+    let semEq =
+        [ (3L, 5L); (10L, 4L); (0L, 0L); (-4L, 9L) ]
+        |> List.forall (fun (x, y) ->
+            let r0 = evalSsaFunc mockTraits fn [| CInt x; CInt y |] [||]
+            let r1 = evalSsaFunc mockTraits opt [| CInt x; CInt y |] [||]
+            evalResultsEqual r0 r1)
+
+    expect "GVN: cross-block commutative CSE, relational mirror CSE, and strict dom-tree sibling scoping"
+        (okSsa && reduced && b2HasMul && semEq)
+
+let private testGvnPreservesMemoryOrdering () =
+    // Load(addr), Store(addr, 99), Load(addr) -> the two loads MUST NOT be CSE'd across Store!
+    let b = FuncBuilder(mockTraits, 1)
+    let addr = b.Param()
+    let c99 = b.Emit(0, Const (CInt 99L), [||])
+    let l1 = b.Emit(0, Load, [| addr |])
+    b.EmitVoid(0, Store, [| addr; c99 |])
+    let l2 = b.Emit(0, Load, [| addr |])
+    let sum = b.Emit(0, Add, [| l1; l2 |])
+    b.Term(0, Return (ValueSome sum))
+
+    let fn = b.Build(0)
+    let optDefault = Gvn.run mockTraits fn
+    let optIntraRead = Gvn.runWithConfig mockTraits { Gvn.defaultConfig with CseBlockReadsBetweenWrites = true } fn
+
+    let rOrig = evalSsaFunc mockTraits fn [| CInt 0L |] [| 10L |]
+    let rDef = evalSsaFunc mockTraits optDefault [| CInt 0L |] [| 10L |]
+    let rIntra = evalSsaFunc mockTraits optIntraRead [| CInt 0L |] [| 10L |]
+
+    expect "GVN: preserves Load/Store memory ordering (never CSEs Load across Store)"
+        (SsaGraph.verify optDefault
+         && SsaGraph.verify optIntraRead
+         && evalResultsEqual rOrig rDef
+         && evalResultsEqual rOrig rIntra
+         && rDef.RetVal = Some (CInt 109L))
+
+let private testGvnDuplicatePhisAndCrossLoopCse () =
+    // B0: br cond ? B1 : B2
+    // B1: x1 = a + b; jmp B3
+    // B2: x2 = a * b; jmp B3
+    // B3 (loop header):
+    //   p1 = phi [B1: x1, B2: x2, B3: p1Next]
+    //   p2 = phi [B1: x1, B2: x2, B3: p2Next] -- Wait: test identical phis in a diamond join + cross-loop CSE!
+    // Diamond join B3 has two identical phis p1 and p2, plus pre-loop `e0 = a + b` reused inside loop B4 as `b + a`!
+    let b = FuncBuilder(mockTraits, 6)
+    let a = b.Param()
+    let bp = b.Param()
+    let n = b.Param()
+    let c0 = b.Emit(0, Const (CInt 0L), [||])
+    let c1 = b.Emit(0, Const (CInt 1L), [||])
+    let e0 = b.Emit(0, Add, [| a; bp |])
+    let flag = b.Emit(0, CmpGt, [| a; bp |])
+    b.Term(0, Branch(flag, BlockId.ofIndex 1, BlockId.ofIndex 2))
+
+    let v1 = b.Emit(1, Sub, [| a; bp |])
+    b.Term(1, Jump (BlockId.ofIndex 3))
+
+    let v2 = b.Emit(2, Sub, [| bp; a |])
+    b.Term(2, Jump (BlockId.ofIndex 3))
+
+    let p1 = b.Phi(3, [ (1, v1); (2, v2) ])
+    let p2 = b.Phi(3, [ (2, v2); (1, v1) ]) // identical incoming set in opposite order!
+    let joinSum = b.Emit(3, Add, [| p1; p2 |])
+    b.Term(3, Jump (BlockId.ofIndex 4))
+
+    let iPhi = b.NewVReg()
+    let accPhi = b.NewVReg()
+    let dupInLoop = b.Emit(4, Add, [| bp; a |]) // cross-loop CSE with e0 in B0!
+    let step = b.Emit(4, Add, [| dupInLoop; joinSum |])
+    let accNext = b.Emit(4, Add, [| accPhi; step |])
+    let iNext = b.Emit(4, Add, [| iPhi; c1 |])
+    let lc = b.Emit(4, CmpLt, [| iNext; n |])
+    b.Term(4, Branch(lc, BlockId.ofIndex 4, BlockId.ofIndex 5))
+    b.AddPhi(4, iPhi, [ (3, c0); (4, iNext) ])
+    b.AddPhi(4, accPhi, [ (3, c0); (4, accNext) ])
+
+    b.Term(5, Return (ValueSome accNext))
+    ignore e0
+
+    let fn = b.Build(0)
+    let opt = Gvn.run mockTraits fn
+    let b3Phis = match DenseMap.tryGet opt.Blocks (BlockId.ofIndex 3) with ValueSome blk -> blk.Phis.Length | ValueNone -> -1
+    let b4InstrsOrig = match DenseMap.tryGet fn.Blocks (BlockId.ofIndex 4) with ValueSome blk -> blk.Instrs.Length | ValueNone -> -1
+    let b4InstrsOpt = match DenseMap.tryGet opt.Blocks (BlockId.ofIndex 4) with ValueSome blk -> blk.Instrs.Length | ValueNone -> -1
+    let semEq =
+        [ (8L, 3L, 4L); (2L, 9L, 3L) ]
+        |> List.forall (fun (av, bv, nv) ->
+            let args = [| CInt av; CInt bv; CInt nv |]
+            evalResultsEqual (evalSsaFunc mockTraits fn args [||]) (evalSsaFunc mockTraits opt args [||]))
+
+    expect "GVN: duplicate phi deduplication (order-independent) + cross-loop CSE"
+        (SsaGraph.verify opt && b3Phis = 1 && b4InstrsOpt = b4InstrsOrig - 1 && semEq)
+
+// =============================================================================
+// 3. LICM Tests (Preheader Reuse/Synthesis, Nested Loops, Safety, Pressure Cap)
+// =============================================================================
+
+let private testLicmHoistingAndPreheaderSynthesis () =
+    // B0 (conditional entry into loop, so NO dedicated preheader exists!):
+    //   br (n > 0) ? B1 : B3
+    // B1 (loop header):
+    //   i = phi [B0: 0, B2: iNext]
+    //   acc = phi [B0: 0, B2: accNext]
+    //   cond = i < n
+    //   br cond ? B2 : B3
+    // B2 (loop body):
+    //   inv1 = a * b           // loop-invariant!
+    //   inv2 = inv1 + c        // transitively loop-invariant!
+    //   accNext = acc + inv2
+    //   iNext = i + 1
+    //   jmp B1
+    // B3 (exit):
+    //   res = phi [B0: 0, B1: acc]
+    //   ret res
+    let b = FuncBuilder(mockTraits, 4)
+    let n = b.Param()
+    let a = b.Param()
+    let bp = b.Param()
+    let c = b.Param()
+    let c0 = b.Emit(0, Const (CInt 0L), [||])
+    let c1 = b.Emit(0, Const (CInt 1L), [||])
+    let pos = b.Emit(0, CmpGt, [| n; c0 |])
+    b.Term(0, Branch(pos, BlockId.ofIndex 1, BlockId.ofIndex 3))
+
+    let iPhi = b.NewVReg()
+    let accPhi = b.NewVReg()
+    let cond = b.Emit(1, CmpLt, [| iPhi; n |])
+    b.Term(1, Branch(cond, BlockId.ofIndex 2, BlockId.ofIndex 3))
+
+    let inv1 = b.Emit(2, Mul, [| a; bp |])
+    let inv2 = b.Emit(2, Add, [| inv1; c |])
+    let accNext = b.Emit(2, Add, [| accPhi; inv2 |])
+    let iNext = b.Emit(2, Add, [| iPhi; c1 |])
+    b.Term(2, Jump (BlockId.ofIndex 1))
+
+    b.AddPhi(1, iPhi, [ (0, c0); (2, iNext) ])
+    b.AddPhi(1, accPhi, [ (0, c0); (2, accNext) ])
+
+    let res = b.Phi(3, [ (0, c0); (1, accPhi) ])
+    b.Term(3, Return (ValueSome res))
+
+    let fn = b.Build(0)
+    let opt = Licm.run mockTraits fn
+
+    let okSsa = SsaGraph.verify opt
+    let preheaderSynthesized = opt.BlockCount = 5
+    let bodyHasNoMul =
+        match DenseMap.tryGet opt.Blocks (BlockId.ofIndex 2) with
+        | ValueSome blk -> not (blk.Instrs |> Array.exists (fun i -> i.Op = Mul))
+        | ValueNone -> false
+    let phHasBothInv =
+        match DenseMap.tryGet opt.Blocks (BlockId.ofIndex 4) with
+        | ValueSome blk -> blk.Instrs.Length = 2 && blk.Instrs.[0].Op = Mul && blk.Instrs.[1].Op = Add
+        | ValueNone -> false
+
+    let semEq =
+        [ (0L, 3L, 4L, 5L); (1L, 3L, 4L, 5L); (6L, 3L, 4L, 5L); (-2L, 3L, 4L, 5L) ]
+        |> List.forall (fun (nv, av, bv, cv) ->
+            let args = [| CInt nv; CInt av; CInt bv; CInt cv |]
+            let r0 = evalSsaFunc mockTraits fn args [||]
+            let r1 = evalSsaFunc mockTraits opt args [||]
+            evalResultsEqual r0 r1)
+
+    expect "LICM: preheader synthesis on conditional loop entry + transitive invariant chain hoisting"
+        (okSsa && preheaderSynthesized && bodyHasNoMul && phHasBothInv && semEq)
+
+let private testLicmNestedLoopAndSafetyAndPressureCap () =
+    // Part A: Nested loops (B0 preheader -> B1 outer header -> B2 inner header -> B3 inner body -> B4 outer latch -> B5 exit)
+    // Pure invariant `a * b` inside inner body B3 should hoist ALL THE WAY to B0!
+    // Side-effecting `Store` and `MayTrap` `SDiv` inside B3 MUST stay in B3!
+    let b = FuncBuilder(mockTraits, 6)
+    let a = b.Param()
+    let bp = b.Param()
+    let c0 = b.Emit(0, Const (CInt 0L), [||])
+    let c1 = b.Emit(0, Const (CInt 1L), [||])
+    let c3 = b.Emit(0, Const (CInt 3L), [||])
+    b.Term(0, Jump (BlockId.ofIndex 1))
+
+    let outerI = b.NewVReg()
+    let outerAcc = b.NewVReg()
+    let outerCond = b.Emit(1, CmpLt, [| outerI; c3 |])
+    b.Term(1, Branch(outerCond, BlockId.ofIndex 2, BlockId.ofIndex 5))
+
+    let innerJ = b.NewVReg()
+    let innerAcc = b.NewVReg()
+    let innerCond = b.Emit(2, CmpLt, [| innerJ; c3 |])
+    b.Term(2, Branch(innerCond, BlockId.ofIndex 3, BlockId.ofIndex 4))
+
+    let invMul = b.Emit(3, Mul, [| a; bp |])          // pure invariant -> hoists to B0!
+    let trapDiv = b.Emit(3, SDiv, [| a; bp |])        // MayTrap -> MUST NOT hoist!
+    let step = b.Emit(3, Add, [| invMul; trapDiv |])
+    let innerAccNext = b.Emit(3, Add, [| innerAcc; step |])
+    let innerJNext = b.Emit(3, Add, [| innerJ; c1 |])
+    b.EmitVoid(3, Store, [| c0; innerAccNext |])      // WriteMemory -> MUST NOT hoist!
+    b.Term(3, Jump (BlockId.ofIndex 2))
+
+    let outerINext = b.Emit(4, Add, [| outerI; c1 |])
+    b.Term(4, Jump (BlockId.ofIndex 1))
+
+    b.AddPhi(1, outerI, [ (0, c0); (4, outerINext) ])
+    b.AddPhi(1, outerAcc, [ (0, c0); (4, innerAcc) ])
+    b.AddPhi(2, innerJ, [ (1, c0); (3, innerJNext) ])
+    b.AddPhi(2, innerAcc, [ (1, outerAcc); (3, innerAccNext) ])
+
+    b.Term(5, Return (ValueSome outerAcc))
+
+    let nestedFn = b.Build(0)
+    let nestedOpt = Licm.run mockTraits nestedFn
+    let b3 =
+        match DenseMap.tryGet nestedOpt.Blocks (BlockId.ofIndex 3) with
+        | ValueSome blk -> blk
+        | ValueNone -> failwith "missing B3"
+    let b0 =
+        match DenseMap.tryGet nestedOpt.Blocks (BlockId.ofIndex 0) with
+        | ValueSome blk -> blk
+        | ValueNone -> failwith "missing B0"
+
+    let mulHoistedToOuterPh =
+        (not (b3.Instrs |> Array.exists (fun i -> i.Op = Mul)))
+        && (b0.Instrs |> Array.exists (fun i -> i.Op = Mul))
+    let trapAndStoreKeptInInner =
+        (b3.Instrs |> Array.exists (fun i -> i.Op = SDiv))
+        && (b3.Instrs |> Array.exists (fun i -> i.Op = Store))
+    let nestedEq =
+        let r0 = evalSsaFunc mockTraits nestedFn [| CInt 12L; CInt 4L |] [| 0L |]
+        let r1 = evalSsaFunc mockTraits nestedOpt [| CInt 12L; CInt 4L |] [| 0L |]
+        evalResultsEqual r0 r1
+
+    // Part B: Register-pressure hoist cap throttles hoisting when cap is tight
+    let bp2 = FuncBuilder(mockTraits, 3)
+    let x = bp2.Param()
+    let y = bp2.Param()
+    let z0 = bp2.Emit(0, Const (CInt 0L), [||])
+    let z1 = bp2.Emit(0, Const (CInt 1L), [||])
+    let z4 = bp2.Emit(0, Const (CInt 4L), [||])
+    bp2.Term(0, Jump (BlockId.ofIndex 1))
+
+    let li = bp2.NewVReg()
+    let la = bp2.NewVReg()
+    // 5 independent invariants over the same live-in (x, y): each hoist adds +1 net live-in register!
+    // Baseline loop live-in: {x, y, z1, z4} = 4 regs.
+    let iv1 = bp2.Emit(1, Add, [| x; y |])
+    let iv2 = bp2.Emit(1, Sub, [| x; y |])
+    let iv3 = bp2.Emit(1, Mul, [| x; y |])
+    let iv4 = bp2.Emit(1, Xor, [| x; y |])
+    let iv5 = bp2.Emit(1, Or, [| x; y |])
+    let t1 = bp2.Emit(1, Add, [| la; iv1 |])
+    let t2 = bp2.Emit(1, Add, [| t1; iv2 |])
+    let t3 = bp2.Emit(1, Add, [| t2; iv3 |])
+    let t4 = bp2.Emit(1, Add, [| t3; iv4 |])
+    let t5 = bp2.Emit(1, Add, [| t4; iv5 |])
+    let t6 = bp2.Emit(1, Add, [| t5; x |])
+    let t7 = bp2.Emit(1, Add, [| t6; y |])
+    let liNext = bp2.Emit(1, Add, [| li; z1 |])
+    let lc = bp2.Emit(1, CmpLt, [| liNext; z4 |])
+    bp2.Term(1, Branch(lc, BlockId.ofIndex 1, BlockId.ofIndex 2))
+    bp2.AddPhi(1, li, [ (0, z0); (1, liNext) ])
+    bp2.AddPhi(1, la, [ (0, z0); (1, t7) ])
+    bp2.Term(2, Return (ValueSome t7))
+
+    let capFn = bp2.Build(0)
+    let uncapped = Licm.run mockTraits capFn
+    let capped = Licm.runWithConfig mockTraits { Licm.defaultConfig with MaxHoistPressure = ValueSome 6 } capFn
+
+    let phCount (f: SsaFunc<MockTargetOp>) =
+        match DenseMap.tryGet f.Blocks (BlockId.ofIndex 0) with
+        | ValueSome blk -> blk.Instrs.Length
+        | ValueNone -> 0
+
+    let capThrottled = phCount capped = phCount capFn + 2 && phCount uncapped = phCount capFn + 5
+    let capEq =
+        let r0 = evalSsaFunc mockTraits capFn [| CInt 5L; CInt 9L |] [||]
+        let r1 = evalSsaFunc mockTraits uncapped [| CInt 5L; CInt 9L |] [||]
+        let r2 = evalSsaFunc mockTraits capped [| CInt 5L; CInt 9L |] [||]
+        evalResultsEqual r0 r1 && evalResultsEqual r0 r2
+
+    expect "LICM: nested-loop multi-level hoisting, MayTrap/Store safety, and register-pressure hoist cap"
+        (SsaGraph.verify nestedOpt && mulHoistedToOuterPh && trapAndStoreKeptInInner && nestedEq
+         && SsaGraph.verify uncapped && SsaGraph.verify capped && capThrottled && capEq)
+
+let private testLicmMultiEntryPreheaderSplitAndInvariantLoads () =
+    // Part A: Loop header B3 has TWO outside predecessors (B1 and B2) + back-edge B3 -> B3!
+    // Synthesized preheader B5 MUST split B3's phis into preheader phis cleanly!
+    let b = FuncBuilder(mockTraits, 5)
+    let flag = b.Param()
+    let a = b.Param()
+    let bp = b.Param()
+    let c0 = b.Emit(0, Const (CInt 0L), [||])
+    let c1 = b.Emit(0, Const (CInt 1L), [||])
+    let c3 = b.Emit(0, Const (CInt 3L), [||])
+    b.Term(0, Branch(flag, BlockId.ofIndex 1, BlockId.ofIndex 2))
+
+    let init1 = b.Emit(1, Const (CInt 10L), [||])
+    b.Term(1, Jump (BlockId.ofIndex 3))
+
+    let init2 = b.Emit(2, Const (CInt 20L), [||])
+    b.Term(2, Jump (BlockId.ofIndex 3))
+
+    let iPhi = b.NewVReg()
+    let accPhi = b.NewVReg()
+    let inv = b.Emit(3, Mul, [| a; bp |])
+    let accNext = b.Emit(3, Add, [| accPhi; inv |])
+    let iNext = b.Emit(3, Add, [| iPhi; c1 |])
+    let cond = b.Emit(3, CmpLt, [| iNext; c3 |])
+    b.Term(3, Branch(cond, BlockId.ofIndex 3, BlockId.ofIndex 4))
+    b.AddPhi(3, iPhi, [ (1, c0); (2, c0); (3, iNext) ])
+    b.AddPhi(3, accPhi, [ (1, init1); (2, init2); (3, accNext) ])
+
+    b.Term(4, Return (ValueSome accNext))
+
+    let multiFn = b.Build(0)
+    let multiOpt = Licm.run mockTraits multiFn
+    let phCreatedWithPhis =
+        multiOpt.BlockCount = 6
+        && match DenseMap.tryGet multiOpt.Blocks (BlockId.ofIndex 5) with
+           | ValueSome ph -> ph.Phis.Length = 2 && ph.Instrs.Length = 1 && ph.Instrs.[0].Op = Mul
+           | ValueNone -> false
+    let multiEq =
+        [ (true, 4L, 5L); (false, 4L, 5L) ]
+        |> List.forall (fun (f, av, bv) ->
+            let args = [| CBool f; CInt av; CInt bv |]
+            evalResultsEqual (evalSsaFunc mockTraits multiFn args [||]) (evalSsaFunc mockTraits multiOpt args [||]))
+
+    // Part B: HoistInvariantLoads=true hoists Load from store-free loop, refuses when loop has Store!
+    let mkLoadLoop (withStore: bool) =
+        let lb = FuncBuilder(mockTraits, 3)
+        let addr = lb.Param()
+        let z0 = lb.Emit(0, Const (CInt 0L), [||])
+        let z1 = lb.Emit(0, Const (CInt 1L), [||])
+        let z3 = lb.Emit(0, Const (CInt 3L), [||])
+        lb.Term(0, Jump (BlockId.ofIndex 1))
+
+        let li = lb.NewVReg()
+        let la = lb.NewVReg()
+        let ld = lb.Emit(1, Load, [| addr |])
+        let laNext = lb.Emit(1, Add, [| la; ld |])
+        if withStore then lb.EmitVoid(1, Store, [| addr; laNext |])
+        let liNext = lb.Emit(1, Add, [| li; z1 |])
+        let lc = lb.Emit(1, CmpLt, [| liNext; z3 |])
+        lb.Term(1, Branch(lc, BlockId.ofIndex 1, BlockId.ofIndex 2))
+        lb.AddPhi(1, li, [ (0, z0); (1, liNext) ])
+        lb.AddPhi(1, la, [ (0, z0); (1, laNext) ])
+        lb.Term(2, Return (ValueSome laNext))
+        lb.Build(0)
+
+    let loadCfg = { Licm.defaultConfig with HoistInvariantLoads = true }
+    let pureLoadLoop = mkLoadLoop false
+    let storeLoadLoop = mkLoadLoop true
+    let optPureLoad = Licm.runWithConfig mockTraits loadCfg pureLoadLoop
+    let optStoreLoad = Licm.runWithConfig mockTraits loadCfg storeLoadLoop
+
+    let pureLoadHoisted =
+        match DenseMap.tryGet optPureLoad.Blocks (BlockId.ofIndex 1) with
+        | ValueSome blk -> not (blk.Instrs |> Array.exists (fun i -> i.Op = Load))
+        | ValueNone -> false
+    let storeLoadKept =
+        match DenseMap.tryGet optStoreLoad.Blocks (BlockId.ofIndex 1) with
+        | ValueSome blk -> blk.Instrs |> Array.exists (fun i -> i.Op = Load)
+        | ValueNone -> false
+    let loadEq =
+        evalResultsEqual (evalSsaFunc mockTraits pureLoadLoop [| CInt 0L |] [| 11L |]) (evalSsaFunc mockTraits optPureLoad [| CInt 0L |] [| 11L |])
+        && evalResultsEqual (evalSsaFunc mockTraits storeLoadLoop [| CInt 0L |] [| 11L |]) (evalSsaFunc mockTraits optStoreLoad [| CInt 0L |] [| 11L |])
+
+    expect "LICM: multi-entry preheader phi splitting + HoistInvariantLoads store-safety"
+        (SsaGraph.verify multiOpt && phCreatedWithPhis && multiEq
+         && SsaGraph.verify optPureLoad && SsaGraph.verify optStoreLoad
+         && pureLoadHoisted && storeLoadKept && loadEq)
+
+// =============================================================================
+// 4. DCE + CFG Cleanup + Copy Coalescing Tests
+// =============================================================================
+
+let private testDceDeadCyclicPhiAndCfgCleanupAndCoalescing () =
+    // B0: copy chain + jump to empty forwarding chain B1 -> B2 -> B3 (loop)
+    // B3 (loop):
+    //   liveI = phi [B2: 0, B3: liveINext]
+    //   deadCycle = phi [B2: 100, B3: deadNext]   // DEAD CYCLIC PHI!
+    //   deadNext = deadCycle + 1                  // ONLY feeds deadCycle!
+    //   liveINext = liveI + 1
+    //   cond = liveINext < pCopy2
+    //   br cond ? B3 : B4
+    // B4: trivial phi(liveINext, liveINext) -> coalesced; same-target branch -> Jump B5
+    // B5: ret result
+    // B6: unreachable block
+    let b = FuncBuilder(mockTraits, 7)
+    let p = b.Param()
+    let c0 = b.Emit(0, Const (CInt 0L), [||])
+    let c1 = b.Emit(0, Const (CInt 1L), [||])
+    let c100 = b.Emit(0, Const (CInt 100L), [||])
+    let pCopy1 = b.Emit(0, Copy, [| p |])
+    let pCopy2 = b.Emit(0, Copy, [| pCopy1 |])
+    let unused = b.Emit(0, Mul, [| pCopy2; c100 |])
+    ignore unused
+    b.Term(0, Jump (BlockId.ofIndex 1))
+
+    // Empty forwarding chain B1 -> B2 -> B3
+    b.Term(1, Jump (BlockId.ofIndex 2))
+    b.Term(2, Jump (BlockId.ofIndex 3))
+
+    let liveI = b.NewVReg()
+    let deadCycle = b.NewVReg()
+    let deadNext = b.Emit(3, Add, [| deadCycle; c1 |])
+    let liveINext = b.Emit(3, Add, [| liveI; c1 |])
+    let cond = b.Emit(3, CmpLt, [| liveINext; pCopy2 |])
+    b.Term(3, Branch(cond, BlockId.ofIndex 3, BlockId.ofIndex 4))
+    b.AddPhi(3, liveI, [ (2, c0); (3, liveINext) ])
+    b.AddPhi(3, deadCycle, [ (2, c100); (3, deadNext) ])
+
+    // Same-target branch in B4 -> B5
+    let triv = b.Phi(4, [ (3, liveINext) ])
+    b.Term(4, Branch(cond, BlockId.ofIndex 5, BlockId.ofIndex 5))
+
+    let retCopy = b.Emit(5, Copy, [| triv |])
+    b.Term(5, Return (ValueSome retCopy))
+
+    // Unreachable block B6
+    let u = b.Emit(6, Const (CInt 999L), [||])
+    b.Term(6, Return (ValueSome u))
+
+    let fn = b.Build(0)
+    let opt = DceCfg.run mockTraits fn
+
+    let okSsa = SsaGraph.verify opt
+    let onlyOnePhiLeft = countPhis opt = 1 // deadCycle & triv eliminated, only liveI remains!
+    let blocksCompacted = countReachableBlocks opt = 3 // B0 (entry), B3 (loop), B4+B5 merged (exit)!
+    let noCopiesLeft =
+        let cfg = SsaGraph.toCfgView opt
+        Cfg.rpo cfg
+        |> Array.forall (fun bid ->
+            match DenseMap.tryGet opt.Blocks bid with
+            | ValueSome blk -> not (blk.Instrs |> Array.exists (fun i -> i.Op = Copy))
+            | ValueNone -> true)
+
+    let semEq =
+        [ 1L; 5L; 12L ]
+        |> List.forall (fun x ->
+            let r0 = evalSsaFunc mockTraits fn [| CInt x |] [||]
+            let r1 = evalSsaFunc mockTraits opt [| CInt x |] [||]
+            evalResultsEqual r0 r1 && r1.RetVal = Some (CInt x))
+
+    expect "DCE+CFG: dead cyclic phi elimination, empty-block jump-threading, block merging, copy coalescing"
+        (okSsa && onlyOnePhiLeft && blocksCompacted && noCopiesLeft && semEq)
+
+let private testDceClassPreservingCoalescing () =
+    let b = FuncBuilder(mockTraits, 1)
+    let sgprP = b.Param(regClass = 0)
+    let sameCopy = b.Emit(0, Copy, [| sgprP |], regClass = 0)
+    let crossCopy = b.Emit(0, Copy, [| sameCopy |], regClass = 1) // SGPR -> VGPR move
+    b.Term(0, Return (ValueSome crossCopy))
+    let fn = b.Build(0)
+    let optKeepCross = DceCfg.coalesceCopies false fn
+    let optAll = DceCfg.coalesceCopies true fn
+    let keptCross =
+        match DenseMap.tryGet optKeepCross.Blocks (BlockId.ofIndex 0) with
+        | ValueSome blk -> blk.Instrs.Length = 1 && blk.Instrs.[0].Op = Copy && blk.Instrs.[0].Args.[0] = sgprP
+        | ValueNone -> false
+    let droppedAll =
+        match DenseMap.tryGet optAll.Blocks (BlockId.ofIndex 0) with
+        | ValueSome blk -> blk.Instrs.Length = 0
+        | ValueNone -> false
+    expect "DCE+CFG: class-preserving copy coalescing keeps cross-class moves while collapsing same-class"
+        (SsaGraph.verify optKeepCross && SsaGraph.verify optAll && keptCross && droppedAll)
+
+// =============================================================================
+// 5. Latency-Aware & Pressure-Aware List Scheduler Tests
+// =============================================================================
+
+let private gpuCostModel (budget: int) (throttle: int) : OpCostModel<MockTargetOp> =
+    { Schedule.defaultGpuCostModel with
+        Latency = fun op ->
+            match op with
+            | Custom TexFetch -> 400
+            | Custom IMad -> 4
+            | Custom UniformScale -> 2
+            | _ -> Schedule.defaultGpuCostModel.Latency op
+        IsHighLatencyLoad = fun op ->
+            match op with
+            | Load | Custom TexFetch -> true
+            | _ -> false
+        TargetRegBudget = budget
+        PressureThrottleThreshold = throttle
+        PressurePenaltyWeight = 128 }
+
+let private testScheduleLatencyHidingLoadHoist () =
+    // Original block order:
+    //   a0 = x + 1; a1 = a0 + 2; a2 = a1 + 3; a3 = a2 + 4;   (independent ALU chain)
+    //   tex = TexFetch(idx)                                   (400-cycle high-latency load!)
+    //   res = tex + a3
+    // With ample GPU VGPR budget, scheduler MUST hoist TexFetch to position 0 (before ALU chain)
+    // so the ALU chain hides latency under the 400-cycle shadow!
+    let b = FuncBuilder(mockTraits, 1)
+    let x = b.Param()
+    let idx = b.Param()
+    let c1 = b.Emit(0, Const (CInt 1L), [||])
+    let c2 = b.Emit(0, Const (CInt 2L), [||])
+    let c3 = b.Emit(0, Const (CInt 3L), [||])
+    let c4 = b.Emit(0, Const (CInt 4L), [||])
+    let a0 = b.Emit(0, Add, [| x; c1 |])
+    let a1 = b.Emit(0, Add, [| a0; c2 |])
+    let a2 = b.Emit(0, Add, [| a1; c3 |])
+    let a3 = b.Emit(0, Add, [| a2; c4 |])
+    let tex = b.Emit(0, Custom TexFetch, [| idx |], effect = Pure)
+    let res = b.Emit(0, Add, [| tex; a3 |])
+    b.Term(0, Return (ValueSome res))
+
+    let fn = b.Build(0)
+    let cm = gpuCostModel 32 24
+    let schedFn, stats = Schedule.runWithStats cm fn
+
+    let origBlk =
+        match DenseMap.tryGet fn.Blocks (BlockId.ofIndex 0) with
+        | ValueSome blk -> blk
+        | ValueNone -> failwith "missing orig B0"
+    let schedBlk =
+        match DenseMap.tryGet schedFn.Blocks (BlockId.ofIndex 0) with
+        | ValueSome blk -> blk
+        | ValueNone -> failwith "missing sched B0"
+
+    let texPosOrig = origBlk.Instrs |> Array.findIndex (fun i -> i.Op = Custom TexFetch)
+    let texPosSched = schedBlk.Instrs |> Array.findIndex (fun i -> i.Op = Custom TexFetch)
+    let dagOk = verifyDagOrder cm fn.VRegCount origBlk.Instrs schedBlk.Instrs
+    let semEq =
+        let r0 = evalSsaFunc mockTraits fn [| CInt 10L; CInt 1L |] [| 5L; 20L |]
+        let r1 = evalSsaFunc mockTraits schedFn [| CInt 10L; CInt 1L |] [| 5L; 20L |]
+        evalResultsEqual r0 r1
+
+    expect "Schedule: hoists 400-cycle TexFetch early to hide latency under independent ALU"
+        (SsaGraph.verify schedFn && dagOk && texPosSched = 0 && texPosSched < texPosOrig && stats.TotalCycles > 0 && semEq)
+
+let private testSchedulePressureThrottlingVsLatency () =
+    // 8 independent TexFetch loads (each 400 cycles) whose values are consumed and accumulated into `acc`:
+    //   t0 = TexFetch(p0); u0 = t0 + p0;
+    //   t1 = TexFetch(p1); u1 = t1 + p1; ... t7, u7;
+    //   acc = u0 + u1 + ... + u7
+    // High-budget model (budget=32, throttle=28): hoists all 8 TexFetch loads upfront -> high peak live regs!
+    // Tight-budget model (budget=6, throttle=4): throttles new TexFetch hoists and drains consumers first ->
+    //   strictly lower PeakLiveRegs while maintaining 100% DAG validity and semantic equivalence!
+    let b = FuncBuilder(mockTraits, 1)
+    let baseIdx = b.Param()
+    let c1 = b.Emit(0, Const (CInt 1L), [||])
+    let mutable acc = b.Emit(0, Const (CInt 0L), [||])
+    for k = 0 to 7 do
+        let ck = b.Emit(0, Const (CInt (int64 k)), [||])
+        let addr = b.Emit(0, Add, [| baseIdx; ck |])
+        let tex = b.Emit(0, Custom TexFetch, [| addr |], effect = Pure)
+        let sq = b.Emit(0, Mul, [| tex; tex |])
+        let shifted = b.Emit(0, Add, [| sq; c1 |])
+        acc <- b.Emit(0, Add, [| acc; shifted |])
+    b.Term(0, Return (ValueSome acc))
+
+    let fn = b.Build(0)
+    let wideModel = gpuCostModel 64 56
+    let tightModel = gpuCostModel 5 4
+
+    let wideFn, wideStats = Schedule.runWithStats wideModel fn
+    let tightFn, tightStats = Schedule.runWithStats tightModel fn
+
+    let origBlk =
+        match DenseMap.tryGet fn.Blocks (BlockId.ofIndex 0) with
+        | ValueSome blk -> blk
+        | ValueNone -> failwith "missing B0"
+    let wideBlk =
+        match DenseMap.tryGet wideFn.Blocks (BlockId.ofIndex 0) with
+        | ValueSome blk -> blk
+        | ValueNone -> failwith "missing wide B0"
+    let tightBlk =
+        match DenseMap.tryGet tightFn.Blocks (BlockId.ofIndex 0) with
+        | ValueSome blk -> blk
+        | ValueNone -> failwith "missing tight B0"
+
+    let dagWide = verifyDagOrder wideModel fn.VRegCount origBlk.Instrs wideBlk.Instrs
+    let dagTight = verifyDagOrder tightModel fn.VRegCount origBlk.Instrs tightBlk.Instrs
+    let pressureThrottled = tightStats.PeakLiveRegs < wideStats.PeakLiveRegs
+
+    let mem = [| 1L; 2L; 3L; 4L; 5L; 6L; 7L; 8L; 9L; 10L |]
+    let rOrig = evalSsaFunc mockTraits fn [| CInt 0L |] mem
+    let rWide = evalSsaFunc mockTraits wideFn [| CInt 0L |] mem
+    let rTight = evalSsaFunc mockTraits tightFn [| CInt 0L |] mem
+
+    expect "Schedule: tight-budget pressure throttling strictly reduces PeakLiveRegs vs wide latency-hiding"
+        (SsaGraph.verify wideFn && SsaGraph.verify tightFn && dagWide && dagTight
+         && pressureThrottled && evalResultsEqual rOrig rWide && evalResultsEqual rOrig rTight)
+
+let private testScheduleBarrierAndMemorySafety () =
+    // Verify Load -> Store -> Barrier -> Load never reorders across Store or Barrier!
+    let b = FuncBuilder(mockTraits, 1)
+    let addr = b.Param()
+    let c5 = b.Emit(0, Const (CInt 5L), [||])
+    let l1 = b.Emit(0, Load, [| addr |])
+    b.EmitVoid(0, Store, [| addr; c5 |])
+    b.EmitVoid(0, Fence, [||])
+    let l2 = b.Emit(0, Load, [| addr |])
+    let sum = b.Emit(0, Add, [| l1; l2 |])
+    b.Term(0, Return (ValueSome sum))
+
+    let fn = b.Build(0)
+    let cm = gpuCostModel 32 24
+    let schedFn = Schedule.run cm fn
+    let origBlk = match DenseMap.tryGet fn.Blocks (BlockId.ofIndex 0) with ValueSome x -> x | ValueNone -> failwith "missing"
+    let schedBlk = match DenseMap.tryGet schedFn.Blocks (BlockId.ofIndex 0) with ValueSome x -> x | ValueNone -> failwith "missing"
+
+    let r0 = evalSsaFunc mockTraits fn [| CInt 0L |] [| 10L |]
+    let r1 = evalSsaFunc mockTraits schedFn [| CInt 0L |] [| 10L |]
+
+    expect "Schedule: respects Load/Store/Barrier DAG ordering edges"
+        (verifyDagOrder cm fn.VRegCount origBlk.Instrs schedBlk.Instrs && evalResultsEqual r0 r1 && r1.RetVal = Some (CInt 15L))
+
+let private testScheduleWarWawEdges () =
+    // Non-SSA block reusing v0:
+    //   0: v0 = Const 1
+    //   1: v1 = Add(v0, v0)   (RAW 0->1)
+    //   2: v0 = Const 2       (WAR 1->2, WAW 0->2)
+    //   3: v2 = Add(v0, v1)   (RAW 2->3, RAW 1->3)
+    let v0 = VRegId.ofIndex 0
+    let v1 = VRegId.ofIndex 1
+    let v2 = VRegId.ofIndex 2
+    let instrs : SsaInstr<MockTargetOp>[] =
+        [| { Id = InstrId.ofIndex 0; Op = Const (CInt 1L); Dst = v0; Args = [||]; Effect = Pure; RegClass = 0 }
+           { Id = InstrId.ofIndex 1; Op = Add; Dst = v1; Args = [| v0; v0 |]; Effect = Pure; RegClass = 0 }
+           { Id = InstrId.ofIndex 2; Op = Const (CInt 2L); Dst = v0; Args = [||]; Effect = Pure; RegClass = 0 }
+           { Id = InstrId.ofIndex 3; Op = Add; Dst = v2; Args = [| v0; v1 |]; Effect = Pure; RegClass = 0 } |]
+    let cm = Schedule.defaultCpuCostModel
+    let dag = Schedule.buildBlockDag cm 3 instrs
+    let hasEdge u v =
+        let mutable found = false
+        for k = dag.SuccOff.[u] to dag.SuccOff.[u + 1] - 1 do
+            if dag.SuccNodes.[k] = v then found <- true
+        found
+    let liveOut = DenseBitset.createForVRegs 3
+    DenseBitset.add liveOut v2
+    let sched, _ = Schedule.scheduleBlock cm 3 liveOut instrs
+    expect "Schedule: DAG builder enforces RAW, WAR, and WAW edges cleanly"
+        (hasEdge 0 1 && hasEdge 1 2 && hasEdge 0 2 && hasEdge 2 3 && hasEdge 1 3
+         && verifyDagOrder cm 3 instrs sched)
+
+// =============================================================================
+// 6. Register-Pressure-Aware RegAlloc Extensions (SGPR/VGPR + Loop Spill Cost)
+// =============================================================================
+
+let private testRegAllocMultiClassOccupancyAndLoopSpillCost () =
+    // Build a small CFG with a loop (B0 -> B1 -> B1, B1 -> B2):
+    //   VRegs 0, 1: SGPRs (class 0), overlapping [0..10]
+    //   VRegs 2, 3, 4: VGPRs (class 1), ALL overlapping [0..10]
+    //     - VReg 2 & VReg 3 are used heavily INSIDE loop B1 (depth 1 -> spill cost >= 20)
+    //     - VReg 4 is used ONLY outside loop in B0/B2 (depth 0 -> spill cost = 2)
+    let succs = DenseMap.createForBlocks 3
+    DenseMap.set succs (BlockId.ofIndex 0) [| BlockId.ofIndex 1 |]
+    DenseMap.set succs (BlockId.ofIndex 1) [| BlockId.ofIndex 1; BlockId.ofIndex 2 |]
+    DenseMap.set succs (BlockId.ofIndex 2) [||]
+    let cfg : CfgView = { Entry = BlockId.ofIndex 0; BlockCount = 3; Succs = succs }
+    let dom = Dominators.compute cfg
+
+    let blockInstrs = DenseMap.createForBlocks 3
+    DenseMap.set blockInstrs (BlockId.ofIndex 0)
+        [| { Id = InstrId.ofIndex 0; Defs = [| VRegId.ofIndex 0; VRegId.ofIndex 1; VRegId.ofIndex 4 |]; Uses = [||] } |]
+    DenseMap.set blockInstrs (BlockId.ofIndex 1)
+        [| { Id = InstrId.ofIndex 1; Defs = [| VRegId.ofIndex 2 |]; Uses = [| VRegId.ofIndex 0; VRegId.ofIndex 3 |] }
+           { Id = InstrId.ofIndex 2; Defs = [| VRegId.ofIndex 3 |]; Uses = [| VRegId.ofIndex 1; VRegId.ofIndex 2 |] } |]
+    DenseMap.set blockInstrs (BlockId.ofIndex 2)
+        [| { Id = InstrId.ofIndex 3; Defs = [||]; Uses = [| VRegId.ofIndex 2; VRegId.ofIndex 3; VRegId.ofIndex 4 |] } |]
+
+    let spillCosts = RegAlloc.computeSpillCosts cfg dom 5 blockInstrs
+    let costLoopHot2 = DenseMap.getOr spillCosts (VRegId.ofIndex 2) 0L
+    let costLoopHot3 = DenseMap.getOr spillCosts (VRegId.ofIndex 3) 0L
+    let costCold4 = DenseMap.getOr spillCosts (VRegId.ofIndex 4) 0L
+    let costsOrdered = costLoopHot2 > costCold4 * 5L && costLoopHot3 > costCold4 * 5L
+
+    // Live ranges: all 5 VRegs live across [0 .. 10]
+    let ranges = DenseMap.createForVRegs 5
+    DenseMap.set ranges (VRegId.ofIndex 0) { VReg = VRegId.ofIndex 0; Start = InstrId.ofIndex 0; End = InstrId.ofIndex 10; RegClass = 0 }
+    DenseMap.set ranges (VRegId.ofIndex 1) { VReg = VRegId.ofIndex 1; Start = InstrId.ofIndex 0; End = InstrId.ofIndex 10; RegClass = 0 }
+    DenseMap.set ranges (VRegId.ofIndex 2) { VReg = VRegId.ofIndex 2; Start = InstrId.ofIndex 0; End = InstrId.ofIndex 10; RegClass = 1 }
+    DenseMap.set ranges (VRegId.ofIndex 3) { VReg = VRegId.ofIndex 3; Start = InstrId.ofIndex 0; End = InstrId.ofIndex 10; RegClass = 1 }
+    DenseMap.set ranges (VRegId.ofIndex 4) { VReg = VRegId.ofIndex 4; Start = InstrId.ofIndex 0; End = InstrId.ofIndex 10; RegClass = 1 }
+
+    // Pressure report check (including span-weighted check)
+    let pressure = RegAlloc.analyzePressure 5 2 ranges false
+    let pressureOk =
+        pressure.OverallPeakLive = 5
+        && pressure.ByClass.[0].PeakLive = 2
+        && pressure.ByClass.[1].PeakLive = 3
+
+    let spans = DenseMap.createForVRegs 5
+    DenseMap.set spans (VRegId.ofIndex 2) 4 // vec4 VGPR
+    let spanPressure = RegAlloc.analyzePressureWithSpans 5 2 ranges spans false
+    let spanPressureOk = spanPressure.ByClass.[1].PeakLive = 6 && spanPressure.OverallPeakLive = 8
+
+    let sgprCfg : RegClassConfig =
+        { ClassId = 0
+          Regs = [| PhysReg.ofIndex 0; PhysReg.ofIndex 1; PhysReg.ofIndex 2; PhysReg.ofIndex 3 |]
+          OccupancyTiers = [| 2; 4 |]
+          OccupancySpillThreshold = 0L }
+
+    // Case A: Tight VGPR occupancy tier [| 2; 4 |] with OccupancySpillThreshold = 5L:
+    //   Spilling cold VReg 4 (cost=2 <= 5) lets VGPR stay in tight tier 2 (high wavefront occupancy!),
+    //   while keeping loop-hot VReg 2 & VReg 3 in registers!
+    let vgprTightCfg : RegClassConfig =
+        { ClassId = 1
+          Regs = [| PhysReg.ofIndex 100; PhysReg.ofIndex 101; PhysReg.ofIndex 102; PhysReg.ofIndex 103 |]
+          OccupancyTiers = [| 2; 4 |]
+          OccupancySpillThreshold = 5L }
+
+    let resTight = RegAlloc.colorOccupancyAware 5 ranges [| sgprCfg; vgprTightCfg |] spillCosts (DenseMap.createForVRegs 5)
+    let v2InReg = match DenseMap.tryGet resTight.Allocations (VRegId.ofIndex 2) with ValueSome (Reg _) -> true | _ -> false
+    let v3InReg = match DenseMap.tryGet resTight.Allocations (VRegId.ofIndex 3) with ValueSome (Reg _) -> true | _ -> false
+    let v4Spilled = match DenseMap.tryGet resTight.Allocations (VRegId.ofIndex 4) with ValueSome (Spill _) -> true | _ -> false
+    let tightTierChosen = resTight.SelectedTierByClass.[0] = 2 && resTight.SelectedTierByClass.[1] = 2
+    let tightValid = RegAlloc.verifyNoInterference false 5 ranges resTight.Allocations (DenseMap.createForVRegs 5)
+
+    // Case B: OccupancySpillThreshold = 0L -> widens VGPR to tier 4 with ZERO spills!
+    let vgprZeroSpillCfg = { vgprTightCfg with OccupancySpillThreshold = 0L }
+    let resWide = RegAlloc.colorOccupancyAware 5 ranges [| sgprCfg; vgprZeroSpillCfg |] spillCosts (DenseMap.createForVRegs 5)
+    let wideZeroSpills = resWide.SpillCount = 0 && resWide.SelectedTierByClass.[1] = 4
+    let wideValid = RegAlloc.verifyNoInterference false 5 ranges resWide.Allocations (DenseMap.createForVRegs 5)
+
+    // Case C: Existing RegAlloc.colorBitset remains 100% backwards-compatible
+    let legacyRes =
+        RegAlloc.colorBitset 5 ranges
+            [| sgprCfg.Regs; vgprTightCfg.Regs |]
+            (DenseMap.createForVRegs 5)
+    let legacyOk =
+        legacyRes.SpillCount = 0
+        && RegAlloc.verifyNoInterference false 5 ranges legacyRes.Allocations (DenseMap.createForVRegs 5)
+
+    expect "RegAlloc: multi-class SGPR/VGPR occupancy-aware coloring, loop-depth spill cost, and pressure report"
+        (costsOrdered && pressureOk && spanPressureOk
+         && v2InReg && v3InReg && v4Spilled && tightTierChosen && tightValid
+         && wideZeroSpills && wideValid && legacyOk)
+
+// =============================================================================
+// 7. Full Composed & Interleaved Pipeline Test (Mock Target Pass Between Core Passes)
+// =============================================================================
+
+let private testInterleavedCoreAndTargetPipeline () =
+    // Realistic kernel combining EVERY optimization opportunity:
+    //   B0 (entry):
+    //     base = a + b
+    //     deadFlag = (10 - 10) == 0   // true constant!
+    //     br deadFlag ? B1 : B5       // B5 unreachable!
+    //   B1 (pre-loop):
+    //     dupBase = b + a             // cross-block commutative CSE with `base`!
+    //     texAddr = base + 0          // algebraic identity -> base
+    //     jmp B2
+    //   B2 (loop header):
+    //     i = phi [B1: 0, B3: iNext]
+    //     acc = phi [B1: 0, B3: accNext]
+    //     deadIdx = phi [B1: 1, B3: deadIdxNext]  // DEAD CYCLIC PHI!
+    //     kPhi = phi [B1: 4, B5: 99]              // B5 unreachable -> folds to 4!
+    //     cond = i < n
+    //     br cond ? B3 : B4
+    //   B3 (loop body):
+    //     invScale = UniformScale(dupBase)        // loop-invariant pure custom op -> hoists via LICM!
+    //     prod = invScale * kPhi                  // loop-invariant -> hoists!
+    //     mad = prod + c                          // target pass fuses Mul+Add -> Custom IMad (and hoists)!
+    //     // Independent ALU before 400-cycle TexFetch (scheduler hoists TexFetch early!)
+    //     w1 = i + 1
+    //     w2 = w1 + 2
+    //     tex = TexFetch(i)                       // 400-cycle fetch (Pure read-only texture)
+    //     termVal = tex + w2
+    //     step = termVal + mad
+    //     accNext = acc + step
+    //     iNext = i + 1
+    //     deadIdxNext = deadIdx + 2               // feeds dead cyclic phi -> eliminated by ADCE!
+    //     jmp B2
+    //   B4 (exit):
+    //     ret acc
+    //   B5 (unreachable):
+    //     dead99 = 99
+    //     jmp B2
+    let b = FuncBuilder(mockTraits, 6)
+    let n = b.Param(regClass = 0)
+    let a = b.Param(regClass = 0)
+    let bp = b.Param(regClass = 0)
+    let c = b.Param(regClass = 0)
+
+    let c0 = b.Emit(0, Const (CInt 0L), [||])
+    let c1 = b.Emit(0, Const (CInt 1L), [||])
+    let c2 = b.Emit(0, Const (CInt 2L), [||])
+    let c4 = b.Emit(0, Const (CInt 4L), [||])
+    let c10 = b.Emit(0, Const (CInt 10L), [||])
+    let baseVal = b.Emit(0, Add, [| a; bp |])
+    let diff = b.Emit(0, Sub, [| c10; c10 |])
+    let deadFlag = b.Emit(0, CmpEq, [| diff; c0 |])
+    b.Term(0, Branch(deadFlag, BlockId.ofIndex 1, BlockId.ofIndex 5))
+
+    let dupBase = b.Emit(1, Add, [| bp; a |])
+    let texAddr = b.Emit(1, Add, [| baseVal; c0 |])
+    ignore texAddr
+    b.Term(1, Jump (BlockId.ofIndex 2))
+
+    let iPhi = b.NewVReg()
+    let accPhi = b.NewVReg()
+    let deadIdx = b.NewVReg()
+    let kPhi = b.NewVReg()
+    let cond = b.Emit(2, CmpLt, [| iPhi; n |])
+    b.Term(2, Branch(cond, BlockId.ofIndex 3, BlockId.ofIndex 4))
+
+    let invScale = b.Emit(3, Custom UniformScale, [| dupBase |], effect = Pure)
+    let prod = b.Emit(3, Mul, [| invScale; kPhi |])
+    let mad = b.Emit(3, Add, [| prod; c |])
+    let w1 = b.Emit(3, Add, [| iPhi; c1 |])
+    let w2 = b.Emit(3, Add, [| w1; c2 |])
+    let tex = b.Emit(3, Custom TexFetch, [| iPhi |], effect = Pure, regClass = 1)
+    let termVal = b.Emit(3, Add, [| tex; w2 |], regClass = 1)
+    let step = b.Emit(3, Add, [| termVal; mad |], regClass = 1)
+    let accNext = b.Emit(3, Add, [| accPhi; step |], regClass = 1)
+    let iNext = b.Emit(3, Add, [| iPhi; c1 |])
+    let deadIdxNext = b.Emit(3, Add, [| deadIdx; c2 |])
+    b.Term(3, Jump (BlockId.ofIndex 2))
+
+    b.Term(4, Return (ValueSome accPhi))
+
+    let dead99 = b.Emit(5, Const (CInt 99L), [||])
+    b.Term(5, Jump (BlockId.ofIndex 2))
+
+    b.AddPhi(2, iPhi, [ (1, c0); (3, iNext); (5, c0) ])
+    b.AddPhi(2, accPhi, [ (1, c0); (3, accNext); (5, c0) ])
+    b.AddPhi(2, deadIdx, [ (1, c1); (3, deadIdxNext); (5, c1) ])
+    b.AddPhi(2, kPhi, [ (1, c4); (3, kPhi); (5, dead99) ])
+
+    let origFn = b.Build(0)
+
+    // Mock target-specific SIMT pass interleaved BETWEEN Gvn, Licm, and Schedule:
+    // Annotates pure uniform arithmetic as SGPR (class 0) and TexFetch consumers as VGPR (class 1),
+    // and records that it ran!
+    let mutable targetPassInvocations = 0
+    let mockSimtClassPass : Pass<SsaFunc<MockTargetOp>> =
+        fun fn ->
+            targetPassInvocations <- targetPassInvocations + 1
+            let newBlocks = DenseMap.createForBlocks fn.BlockCount
+            for bi = 0 to fn.BlockCount - 1 do
+                let bid = BlockId.ofIndex bi
+                match DenseMap.tryGet fn.Blocks bid with
+                | ValueSome blk ->
+                    let newInstrs =
+                        blk.Instrs
+                        |> Array.map (fun ins ->
+                            match ins.Op with
+                            | Custom UniformScale | Custom IMad -> { ins with RegClass = 0 }
+                            | Custom TexFetch -> { ins with RegClass = 1 }
+                            | _ -> ins)
+                    DenseMap.set newBlocks bid { blk with Instrs = newInstrs }
+                | ValueNone -> ()
+            { fn with Blocks = newBlocks }
+
+    let cm = gpuCostModel 32 24
+    let noFmaSccp = { Sccp.defaultConfig with EnableStrengthReduction = false }
+    // Interleave: [SCCP -> DCE+CFG -> GVN] -> mockSimtClassPass -> [LICM -> DCE+CFG -> Schedule]
+    let interleavedRound =
+        Pipeline.interleave
+            [| Sccp.runWithConfig mockTraits noFmaSccp
+               DceCfg.run mockTraits
+               Gvn.run mockTraits |]
+            mockSimtClassPass
+            [| Licm.run mockTraits
+               DceCfg.run mockTraits |]
+
+    let fullPipeline =
+        Pipeline.compose
+            (Pipeline.fixpointByFingerprint 4 (SsaGraph.fingerprint mockTraits) interleavedRound)
+            (Schedule.run cm)
+
+    let optFn = fullPipeline origFn
+
+    let okSsa = SsaGraph.verify optFn
+    let targetPassRan = targetPassInvocations >= 1
+    let deadBlockGone = not (DenseMap.contains optFn.Blocks (BlockId.ofIndex 5))
+    let phisReduced = countPhis optFn = 2 // only iPhi & accPhi remain; deadIdx & kPhi eliminated!
+    let loopBody =
+        match DenseMap.tryGet optFn.Blocks (BlockId.ofIndex 3) with
+        | ValueSome blk -> blk
+        | ValueNone -> failwith "missing loop body B3"
+    let hoistedOutOfLoop =
+        not (loopBody.Instrs |> Array.exists (fun i -> i.Op = Custom UniformScale || i.Op = Custom IMad))
+    let texScheduledFirstInLoop =
+        loopBody.Instrs.Length > 0 && loopBody.Instrs.[0].Op = Custom TexFetch
+
+    // Also run Liveness + multi-class SGPR/VGPR RegAlloc on the optimized SSA function!
+    let optCfg = SsaGraph.toCfgView optFn
+    let optDom = Dominators.compute optCfg
+    let optDefUse = SsaGraph.toBlockInstrDefUse optFn
+    let regClasses = SsaGraph.collectRegClasses optFn
+    let _, ranges = Liveness.computeCfgLiveRanges optCfg optFn.VRegCount regClasses optDefUse
+    let spillCosts = RegAlloc.computeSpillCosts optCfg optDom optFn.VRegCount optDefUse
+    let sgprCfg : RegClassConfig =
+        { ClassId = 0
+          Regs = Array.init 16 PhysReg.ofIndex
+          OccupancyTiers = [| 8; 16 |]
+          OccupancySpillThreshold = 0L }
+    let vgprCfg : RegClassConfig =
+        { ClassId = 1
+          Regs = Array.init 32 (fun i -> PhysReg.ofIndex (100 + i))
+          OccupancyTiers = [| 16; 32 |]
+          OccupancySpillThreshold = 0L }
+    let raRes = RegAlloc.colorOccupancyAware optFn.VRegCount ranges [| sgprCfg; vgprCfg |] spillCosts (DenseMap.createForVRegs optFn.VRegCount)
+    let raOk =
+        raRes.SpillCount = 0
+        && RegAlloc.verifyNoInterference false optFn.VRegCount ranges raRes.Allocations (DenseMap.createForVRegs optFn.VRegCount)
+
+    // Verify standardOptPasses & standardOptPipeline also work seamlessly on the same function
+    let stdCfg = { Pipeline.defaultOptConfig mockTraits with ScheduleCostModel = ValueSome cm }
+    let stdPasses = Pipeline.standardOptPasses stdCfg
+    let stdOptFn = Pipeline.standardOptPipeline stdCfg origFn
+    let stdOk = stdPasses.Length = 6 && SsaGraph.verify stdOptFn
+
+    // Prove semantic equivalence across multiple inputs & memories!
+    let mem = [| 3L; 7L; 11L; 19L; 29L; 41L; 53L; 67L |]
+    let semEq =
+        [ (0L, 2L, 3L, 5L); (1L, 4L, 6L, 10L); (5L, 2L, 7L, -3L); (7L, -1L, 8L, 12L) ]
+        |> List.forall (fun (nv, av, bv, cv) ->
+            let args = [| CInt nv; CInt av; CInt bv; CInt cv |]
+            let rOrig = evalSsaFunc mockTraits origFn args mem
+            let rOpt = evalSsaFunc mockTraits optFn args mem
+            let rStd = evalSsaFunc mockTraits stdOptFn args mem
+            evalResultsEqual rOrig rOpt && evalResultsEqual rOrig rStd)
+
+    expect "Pipeline: interleaved Core + mock target SIMT pass + Schedule + SGPR/VGPR RegAlloc + semantic equivalence"
+        (okSsa && targetPassRan && deadBlockGone && phisReduced
+         && hoistedOutOfLoop && texScheduledFirstInLoop && raOk && stdOk && semEq)
+
+let runAll () : int =
+    printfn "\n  Rbt.Compiler.Core SSA Opt / Schedule / RegAlloc Tests"
+    testSccpBranchAndPhiFolding ()
+    + testSccpAlgebraicAndStrengthReduction ()
+    + testSccpFmaAndCustomFusionAndDivZeroSafety ()
+    + testSccpOptimisticLoopConstantPhi ()
+    + testGvnCrossBlockCommutativeAndScoping ()
+    + testGvnPreservesMemoryOrdering ()
+    + testGvnDuplicatePhisAndCrossLoopCse ()
+    + testLicmHoistingAndPreheaderSynthesis ()
+    + testLicmNestedLoopAndSafetyAndPressureCap ()
+    + testLicmMultiEntryPreheaderSplitAndInvariantLoads ()
+    + testDceDeadCyclicPhiAndCfgCleanupAndCoalescing ()
+    + testDceClassPreservingCoalescing ()
+    + testScheduleLatencyHidingLoadHoist ()
+    + testSchedulePressureThrottlingVsLatency ()
+    + testScheduleBarrierAndMemorySafety ()
+    + testScheduleWarWawEdges ()
+    + testRegAllocMultiClassOccupancyAndLoopSpillCost ()
+    + testInterleavedCoreAndTargetPipeline ()

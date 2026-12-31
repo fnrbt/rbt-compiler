@@ -1407,6 +1407,38 @@ type ContigAllocResult =
       SpillCount: int
       PeakRegs: int }
 
+[<Struct>]
+type ClassPressureReport =
+    { RegClass: int
+      PeakLive: int
+      PeakInstr: InstrId
+      TotalRanges: int }
+
+type PressureReport =
+    { ByClass: ClassPressureReport[]
+      OverallPeakLive: int
+      OverallPeakInstr: InstrId }
+
+type RegClassConfig =
+    { ClassId: int
+      Regs: PhysReg[]
+      /// Ascending register-budget occupancy tiers (e.g. [| 32; 64; 128 |] for GPU VGPRs).
+      /// Empty array defaults to a single tier equal to Regs.Length.
+      OccupancyTiers: int[]
+      /// Maximum spill cost tolerated before widening to the next occupancy tier.
+      /// 0L prefers widening over any spill; positive values trade cheap cold spills for higher occupancy.
+      OccupancySpillThreshold: int64 }
+
+type MultiClassAllocResult =
+    { Allocations: DenseMap<VRegId, Allocation>
+      SpillCount: int
+      SpillCountByClass: int[]
+      PeakRegsByClass: int[]
+      SelectedTierByClass: int[]
+      TotalSpillCost: int64
+      UsedRegs: DenseBitset<PhysReg>
+      Pressure: PressureReport }
+
 module RegAlloc =
     let inline private overlaps (inclusiveEnd: bool) (a: LiveRange) (b: LiveRange) : bool =
         let aS = InstrId.index a.Start
@@ -1791,6 +1823,431 @@ module RegAlloc =
             | _ -> ()
             i <- i + 1
         ok
+
+    /// Sweep-line live-range pressure report across register classes, weighted by span width.
+    let analyzePressureWithSpans
+        (vregCount: int)
+        (classCount: int)
+        (ranges: DenseMap<VRegId, LiveRange>)
+        (spanWidths: DenseMap<VRegId, int>)
+        (inclusiveEnd: bool) : PressureReport =
+        let safeClasses = if classCount < 1 then 1 else classCount
+        let totalRangesByClass = Array.zeroCreate<int> safeClasses
+        let mutable rangeCount = 0
+        let mutable vi = 0
+        while vi < vregCount do
+            let vr = VRegId.ofIndex vi
+            match DenseMap.tryGet ranges vr with
+            | ValueSome lr ->
+                rangeCount <- rangeCount + 1
+                if lr.RegClass >= 0 && lr.RegClass < safeClasses then
+                    totalRangesByClass.[lr.RegClass] <- totalRangesByClass.[lr.RegClass] + 1
+            | ValueNone -> ()
+            vi <- vi + 1
+
+        // Build sweep events: +w at Start, -w at End (ordered so starts come before ends if inclusiveEnd,
+        // or ends come before starts if exclusiveEnd).
+        let evCount = rangeCount * 2
+        let evPos = Array.zeroCreate<int> evCount
+        let evKind = Array.zeroCreate<int> evCount // 0 = release before acquire (exclusive), 1 = acquire, 2 = release after acquire (inclusive)
+        let evDelta = Array.zeroCreate<int> evCount
+        let evClass = Array.zeroCreate<int> evCount
+        let evOrder = Array.init evCount id
+        let mutable ei = 0
+        vi <- 0
+        while vi < vregCount do
+            let vr = VRegId.ofIndex vi
+            match DenseMap.tryGet ranges vr with
+            | ValueSome lr ->
+                let w0 = DenseMap.getOr spanWidths vr 1
+                let w = if w0 < 1 then 1 else w0
+                let sPos = InstrId.index lr.Start
+                let ePos = InstrId.index lr.End
+                evPos.[ei] <- sPos
+                evKind.[ei] <- 1
+                evDelta.[ei] <- w
+                evClass.[ei] <- lr.RegClass
+                ei <- ei + 1
+
+                evPos.[ei] <- ePos
+                evKind.[ei] <- if inclusiveEnd || sPos = ePos then 2 else 0
+                evDelta.[ei] <- -w
+                evClass.[ei] <- lr.RegClass
+                ei <- ei + 1
+            | ValueNone -> ()
+            vi <- vi + 1
+
+        sortIndicesByKey evOrder evPos evKind
+
+        let curByClass = Array.zeroCreate<int> safeClasses
+        let peakByClass = Array.zeroCreate<int> safeClasses
+        let peakInstrByClass = Array.create safeClasses -1
+        let mutable curAll = 0
+        let mutable peakAll = 0
+        let mutable peakAllInstr = -1
+
+        let mutable k = 0
+        while k < evCount do
+            let idx = evOrder.[k]
+            let pos = evPos.[idx]
+            let delta = evDelta.[idx]
+            let cls = evClass.[idx]
+            curAll <- curAll + delta
+            if curAll > peakAll then
+                peakAll <- curAll
+                peakAllInstr <- pos
+            if cls >= 0 && cls < safeClasses then
+                curByClass.[cls] <- curByClass.[cls] + delta
+                if curByClass.[cls] > peakByClass.[cls] then
+                    peakByClass.[cls] <- curByClass.[cls]
+                    peakInstrByClass.[cls] <- pos
+            k <- k + 1
+
+        let byClass = Array.zeroCreate<ClassPressureReport> safeClasses
+        let mutable c = 0
+        while c < safeClasses do
+            byClass.[c] <-
+                { RegClass = c
+                  PeakLive = peakByClass.[c]
+                  PeakInstr = if peakInstrByClass.[c] >= 0 then InstrId.ofIndex peakInstrByClass.[c] else InstrId.invalid
+                  TotalRanges = totalRangesByClass.[c] }
+            c <- c + 1
+
+        { ByClass = byClass
+          OverallPeakLive = peakAll
+          OverallPeakInstr = if peakAllInstr >= 0 then InstrId.ofIndex peakAllInstr else InstrId.invalid }
+
+    /// Scalar live-range pressure report (each VReg has unit width 1).
+    let analyzePressure
+        (vregCount: int)
+        (classCount: int)
+        (ranges: DenseMap<VRegId, LiveRange>)
+        (inclusiveEnd: bool) : PressureReport =
+        analyzePressureWithSpans vregCount classCount ranges (DenseMap.createForVRegs vregCount) inclusiveEnd
+
+    /// Compute loop-depth-weighted spill costs for every VReg: each def or use in a block
+    /// at natural-loop nesting depth `d` adds `10^(min(d, 6))`.
+    let computeSpillCosts
+        (cfg: CfgView)
+        (dom: DomInfo)
+        (vregCount: int)
+        (blockInstrs: DenseMap<BlockId, InstrDefUse[]>) : DenseMap<VRegId, int64> =
+        let n = cfg.BlockCount
+        let depths = Array.zeroCreate<int> n
+        let loops = Cfg.naturalLoops cfg dom
+        let mutable li = 0
+        while li < loops.Length do
+            let body = loops.[li].Body
+            let mutable b = 0
+            while b < n do
+                if DenseBitset.contains body (BlockId.ofIndex b) then
+                    depths.[b] <- depths.[b] + 1
+                b <- b + 1
+            li <- li + 1
+
+        let pow10 (d: int) : int64 =
+            let clamped = if d < 0 then 0 elif d > 6 then 6 else d
+            let mutable acc = 1L
+            let mutable k = 0
+            while k < clamped do
+                acc <- acc * 10L
+                k <- k + 1
+            acc
+
+        let costs = Array.zeroCreate<int64> vregCount
+        let emptyInstrs : InstrDefUse[] = [||]
+        let mutable oi = 0
+        while oi < dom.RpoOrder.Length do
+            let bid = dom.RpoOrder.[oi]
+            let bi = BlockId.index bid
+            let weight = if bi >= 0 && bi < n then pow10 depths.[bi] else 1L
+            let insArr = DenseMap.getOr blockInstrs bid emptyInstrs
+            let mutable i = 0
+            while i < insArr.Length do
+                let ins = insArr.[i]
+                let mutable j = 0
+                while j < ins.Uses.Length do
+                    let vi = VRegId.index ins.Uses.[j]
+                    if vi >= 0 && vi < vregCount then costs.[vi] <- costs.[vi] + weight
+                    j <- j + 1
+                j <- 0
+                while j < ins.Defs.Length do
+                    let vi = VRegId.index ins.Defs.[j]
+                    if vi >= 0 && vi < vregCount then costs.[vi] <- costs.[vi] + weight
+                    j <- j + 1
+                i <- i + 1
+            oi <- oi + 1
+
+        let out = DenseMap.createForVRegs vregCount
+        let mutable vi = 0
+        while vi < vregCount do
+            if costs.[vi] > 0L then
+                DenseMap.set out (VRegId.ofIndex vi) costs.[vi]
+            vi <- vi + 1
+        out
+
+    /// Multi-class, occupancy-aware, loop-depth-spill-weighted Chaitin-Briggs graph coloring.
+    /// Independently colors each register class (e.g. SGPR/VGPR or GPR/FPR), tries ascending
+    /// occupancy tiers before widening, spills lowest `spillCost / degree` VRegs first, and
+    /// returns full per-class register peaks, spill counts, and live-range pressure report.
+    let colorOccupancyAware
+        (vregCount: int)
+        (ranges: DenseMap<VRegId, LiveRange>)
+        (classConfigs: RegClassConfig[])
+        (spillCosts: DenseMap<VRegId, int64>)
+        (precolored: DenseMap<VRegId, PhysReg>) : MultiClassAllocResult =
+        let mutable classCount = classConfigs.Length
+        let mutable maxPhys = 0
+        let mutable ci = 0
+        while ci < classConfigs.Length do
+            let cfg = classConfigs.[ci]
+            if cfg.ClassId + 1 > classCount then classCount <- cfg.ClassId + 1
+            let mutable r = 0
+            while r < cfg.Regs.Length do
+                let pi = PhysReg.index cfg.Regs.[r]
+                if pi + 1 > maxPhys then maxPhys <- pi + 1
+                r <- r + 1
+            ci <- ci + 1
+
+        let safeClasses = if classCount < 1 then 1 else classCount
+        let cfgByClass = Array.zeroCreate<RegClassConfig voption> safeClasses
+        ci <- 0
+        while ci < classConfigs.Length do
+            let cfg = classConfigs.[ci]
+            if cfg.ClassId >= 0 && cfg.ClassId < safeClasses then
+                cfgByClass.[cfg.ClassId] <- ValueSome cfg
+            ci <- ci + 1
+
+        let pressure = analyzePressure vregCount safeClasses ranges false
+        let allocs = DenseMap.createForVRegs vregCount
+        let usedRegs = DenseBitset.createForPhysRegs (if maxPhys < 64 then 64 else maxPhys)
+        let spillCountByClass = Array.zeroCreate<int> safeClasses
+        let peakRegsByClass = Array.zeroCreate<int> safeClasses
+        let selectedTierByClass = Array.zeroCreate<int> safeClasses
+        let mutable totalSpillCount = 0
+        let mutable totalSpillCost = 0L
+
+        let forbiddenRegs = DenseBitset.createForPhysRegs (if maxPhys < 64 then 64 else maxPhys)
+        let forbiddenSpills = DenseBitset.createForSpillSlots (if vregCount < 64 then 64 else vregCount)
+
+        // Color each register class independently so classes like SGPR/VGPR or GPR/FPR never interfere.
+        let mutable cls = 0
+        while cls < safeClasses do
+            // Collect VRegs belonging to this class
+            let members = Array.zeroCreate<int> vregCount
+            let memberRanges = Array.zeroCreate<LiveRange> vregCount
+            let mutable mCount = 0
+            let mutable vi = 0
+            while vi < vregCount do
+                let vr = VRegId.ofIndex vi
+                match DenseMap.tryGet ranges vr with
+                | ValueSome lr when lr.RegClass = cls ->
+                    members.[mCount] <- vi
+                    memberRanges.[mCount] <- lr
+                    mCount <- mCount + 1
+                | _ -> ()
+                vi <- vi + 1
+
+            let classCfgOpt = cfgByClass.[cls]
+            let allRegs, rawTiers, spillThreshold =
+                match classCfgOpt with
+                | ValueSome cc -> cc.Regs, cc.OccupancyTiers, cc.OccupancySpillThreshold
+                | ValueNone -> [||], [||], 0L
+
+            let tiers =
+                if rawTiers.Length > 0 then rawTiers
+                else [| allRegs.Length |]
+
+            if mCount > 0 then
+                // Build local interference graph on 0 .. mCount-1
+                let adj = Array.init mCount (fun _ -> DenseBitset.create mCount id)
+                let baseDeg = Array.zeroCreate<int> mCount
+                let mutable a = 0
+                while a < mCount do
+                    let lrA = memberRanges.[a]
+                    let mutable b = a + 1
+                    while b < mCount do
+                        if overlaps false lrA memberRanges.[b] then
+                            DenseBitset.add adj.[a] b
+                            DenseBitset.add adj.[b] a
+                            baseDeg.[a] <- baseDeg.[a] + 1
+                            baseDeg.[b] <- baseDeg.[b] + 1
+                        b <- b + 1
+                    a <- a + 1
+
+                let memberCost = Array.zeroCreate<int64> mCount
+                a <- 0
+                while a < mCount do
+                    let c0 = DenseMap.getOr spillCosts (VRegId.ofIndex members.[a]) 1L
+                    memberCost.[a] <- if c0 < 1L then 1L else c0
+                    a <- a + 1
+
+                // Try each occupancy tier from tightest to widest
+                let mutable bestTier = tiers.[tiers.Length - 1]
+                let mutable bestSpillCount = 0
+                let mutable bestSpillCost = 0L
+                let mutable bestPeakRegs = 0
+                let mutable bestAllocs = Array.zeroCreate<Allocation> mCount
+                let mutable accepted = false
+                let mutable ti = 0
+                while not accepted && ti < tiers.Length do
+                    let rawBudget = tiers.[ti]
+                    let budget =
+                        if rawBudget < 0 then 0
+                        elif rawBudget > allRegs.Length then allRegs.Length
+                        else rawBudget
+
+                    let tierAllocs = Array.zeroCreate<Allocation> mCount
+                    let hasAlloc = Array.zeroCreate<byte> mCount
+                    let removed = Array.zeroCreate<byte> mCount
+                    let curDeg = Array.copy baseDeg
+                    let orderStack = Array.zeroCreate<int> mCount
+                    let mutable stackTop = 0
+                    let mutable remaining = 0
+
+                    a <- 0
+                    while a < mCount do
+                        let vr = VRegId.ofIndex members.[a]
+                        match DenseMap.tryGet precolored vr with
+                        | ValueSome pr ->
+                            tierAllocs.[a] <- Reg pr
+                            hasAlloc.[a] <- 1uy
+                            removed.[a] <- 1uy
+                        | ValueNone ->
+                            remaining <- remaining + 1
+                        a <- a + 1
+
+                    while remaining > 0 do
+                        let mutable picked = -1
+                        let mutable k = 0
+                        while picked < 0 && k < mCount do
+                            if removed.[k] = 0uy && curDeg.[k] < budget then
+                                picked <- k
+                            k <- k + 1
+                        if picked < 0 then
+                            // Spill candidate: minimize spillCost / max(1, curDeg)
+                            // Cross-multiply to avoid floats: cost[k] * deg[best] < cost[best] * deg[k]
+                            let mutable bestIdx = -1
+                            let mutable bestCost = 0L
+                            let mutable bestDeg = 1L
+                            k <- 0
+                            while k < mCount do
+                                if removed.[k] = 0uy then
+                                    let ck = memberCost.[k]
+                                    let dk = int64 (if curDeg.[k] < 1 then 1 else curDeg.[k])
+                                    if bestIdx < 0 then
+                                        bestIdx <- k
+                                        bestCost <- ck
+                                        bestDeg <- dk
+                                    else
+                                        let lhs = ck * bestDeg
+                                        let rhs = bestCost * dk
+                                        if lhs < rhs || (lhs = rhs && dk > bestDeg) then
+                                            bestIdx <- k
+                                            bestCost <- ck
+                                            bestDeg <- dk
+                                k <- k + 1
+                            picked <- bestIdx
+
+                        removed.[picked] <- 1uy
+                        orderStack.[stackTop] <- picked
+                        stackTop <- stackTop + 1
+                        remaining <- remaining - 1
+                        let nb = adj.[picked]
+                        k <- 0
+                        while k < mCount do
+                            if removed.[k] = 0uy && DenseBitset.contains nb k then
+                                curDeg.[k] <- curDeg.[k] - 1
+                            k <- k + 1
+
+                    let mutable tierSpillCount = 0
+                    let mutable tierSpillCost = 0L
+                    let tierUsed = DenseBitset.createForPhysRegs (if maxPhys < 64 then 64 else maxPhys)
+                    a <- 0
+                    while a < mCount do
+                        if hasAlloc.[a] <> 0uy then
+                            match tierAllocs.[a] with
+                            | Reg pr -> DenseBitset.add tierUsed pr
+                            | Spill _ -> ()
+                        a <- a + 1
+
+                    let mutable s = stackTop - 1
+                    while s >= 0 do
+                        let u = orderStack.[s]
+                        DenseBitset.clear forbiddenRegs
+                        DenseBitset.clear forbiddenSpills
+                        let nb = adj.[u]
+                        let mutable k = 0
+                        while k < mCount do
+                            if hasAlloc.[k] <> 0uy && DenseBitset.contains nb k then
+                                match tierAllocs.[k] with
+                                | Reg pr -> DenseBitset.add forbiddenRegs pr
+                                | Spill sp -> DenseBitset.add forbiddenSpills sp
+                            k <- k + 1
+
+                        let mutable chosenReg = PhysReg.invalid
+                        let mutable rIdx = 0
+                        while not (PhysReg.isValid chosenReg) && rIdx < budget do
+                            if not (DenseBitset.contains forbiddenRegs allRegs.[rIdx]) then
+                                chosenReg <- allRegs.[rIdx]
+                            rIdx <- rIdx + 1
+
+                        if PhysReg.isValid chosenReg then
+                            tierAllocs.[u] <- Reg chosenReg
+                            hasAlloc.[u] <- 1uy
+                            DenseBitset.add tierUsed chosenReg
+                        else
+                            let mutable slot = 0
+                            while DenseBitset.contains forbiddenSpills (SpillSlot.ofIndex slot) do
+                                slot <- slot + 1
+                            if slot + 1 > tierSpillCount then tierSpillCount <- slot + 1
+                            tierSpillCost <- tierSpillCost + memberCost.[u]
+                            tierAllocs.[u] <- Spill (SpillSlot.ofIndex slot)
+                            hasAlloc.[u] <- 1uy
+                        s <- s - 1
+
+                    let tierPeak = DenseBitset.count tierUsed
+                    bestTier <- budget
+                    bestSpillCount <- tierSpillCount
+                    bestSpillCost <- tierSpillCost
+                    bestPeakRegs <- tierPeak
+                    bestAllocs <- tierAllocs
+
+                    if tierSpillCost <= spillThreshold || ti = tiers.Length - 1 then
+                        accepted <- true
+                    ti <- ti + 1
+
+                // Commit winning tier allocations into global map (offsetting spill slots across classes)
+                let spillBase = totalSpillCount
+                a <- 0
+                while a < mCount do
+                    let vr = VRegId.ofIndex members.[a]
+                    match bestAllocs.[a] with
+                    | Reg pr ->
+                        DenseMap.set allocs vr (Reg pr)
+                        DenseBitset.add usedRegs pr
+                    | Spill sp ->
+                        DenseMap.set allocs vr (Spill (SpillSlot.ofIndex (spillBase + SpillSlot.index sp)))
+                    a <- a + 1
+
+                spillCountByClass.[cls] <- bestSpillCount
+                peakRegsByClass.[cls] <- bestPeakRegs
+                selectedTierByClass.[cls] <- bestTier
+                totalSpillCount <- totalSpillCount + bestSpillCount
+                totalSpillCost <- totalSpillCost + bestSpillCost
+            else
+                selectedTierByClass.[cls] <- if tiers.Length > 0 then tiers.[0] else 0
+
+            cls <- cls + 1
+
+        { Allocations = allocs
+          SpillCount = totalSpillCount
+          SpillCountByClass = spillCountByClass
+          PeakRegsByClass = peakRegsByClass
+          SelectedTierByClass = selectedTierByClass
+          TotalSpillCost = totalSpillCost
+          UsedRegs = usedRegs
+          Pressure = pressure }
 
 // =============================================================================
 // 9. Rbt.Compiler.Core.ConstTime — Taint Verifier, Branchless CT, Scrubbing
