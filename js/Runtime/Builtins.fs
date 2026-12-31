@@ -257,7 +257,7 @@ type BuiltinPerfSnapshot = {
 // across processes (baked into compiled-builtin JIT bytes as int64
 // immediates).  Allocate from the StableAlloc fixed-address pool instead
 // of AllocHGlobal so addresses are consistent across runs.
-let private builtinPerfSlotCount = 189
+let private builtinPerfSlotCount = 193
 let private builtinPerfEnabledSlot = 36
 // Slot 38: "current write is syntactically computed" flag (1 = computed o[expr],
 // 0 = named o.foo). Set by the BaselineV4 by-val write word at the computed-write
@@ -549,6 +549,28 @@ let private shapeGetLastSlotIndexSlot = 185
 let private shapeShareFloorSlot = 186
 let private nullProtoValidityCellSlot = 187
 let private emptyProtoPromotionsSlot = 188
+// Static stack-map table header slots (0 = disabled, default InlineBitmapFrame):
+//   189: EntriesPtr    (sorted ascending by ReturnIp, 32-byte NativeSafepointEntry)
+//   190: EntryCount
+//   191: BitmapPoolPtr (uint64[] overflow pool for frames with > 64 slots)
+//   192: LastRetIp     (return IP of innermost JIT frame captured at GC trampoline entry)
+let private staticStackMapEntriesSlot = 189
+let private staticStackMapCountSlot = 190
+let private staticStackMapBitmapPoolSlot = 191
+let private staticStackMapLastRetIpSlot = 192
+let private staticStackMapEntriesAddr = builtinPerfAddr staticStackMapEntriesSlot
+let private staticStackMapCountAddr = builtinPerfAddr staticStackMapCountSlot
+let private staticStackMapBitmapPoolAddr = builtinPerfAddr staticStackMapBitmapPoolSlot
+let staticStackMapLastRetIpAddr = builtinPerfAddr staticStackMapLastRetIpSlot
+let setStaticStackMapTable (entriesPtr: int64) (entryCount: int64) (bitmapPoolPtr: int64) =
+    Marshal.WriteInt64(nativeint staticStackMapBitmapPoolAddr, bitmapPoolPtr)
+    Marshal.WriteInt64(nativeint staticStackMapEntriesAddr, entriesPtr)
+    System.Threading.Thread.MemoryBarrier()
+    Marshal.WriteInt64(nativeint staticStackMapCountAddr, entryCount)
+let getStaticStackMapTable () : int64 * int64 * int64 =
+    Marshal.ReadInt64(nativeint staticStackMapEntriesAddr),
+    Marshal.ReadInt64(nativeint staticStackMapCountAddr),
+    Marshal.ReadInt64(nativeint staticStackMapBitmapPoolAddr)
 let private nullProtoValidityCellAddr = builtinPerfAddr nullProtoValidityCellSlot
 let private emptyProtoPromotionsAddr = builtinPerfAddr emptyProtoPromotionsSlot
 let private shapeShareFloorAddr = builtinPerfAddr shapeShareFloorSlot
@@ -4218,6 +4240,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let cardSummaryBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CardSummaryBase"))
     let gcRootSpillBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GcRootSpillBase"))
     let gcRootSpillCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GcRootSpillCount"))
+    let entryRbpOffset = int64 (Marshal.OffsetOf<RuntimeContext>("EntryRBP"))
     let microtaskQueueHeadOffset = int64 (Marshal.OffsetOf<RuntimeContext>("MicrotaskQueueHead"))
     let microtaskQueueTailOffset = int64 (Marshal.OffsetOf<RuntimeContext>("MicrotaskQueueTail"))
     let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
@@ -4430,7 +4453,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let headerLayout = layout true
     let objectLayout = layout false
     let quot = <@
-        fun (_currentRbp: int64) (_currentRsp: int64) ->
+        fun (currentRbp: int64) (_currentRsp: int64) ->
             // JS_GC_PAUSE_LOG: the record of this collection (0 = logging off).
             let pauseRecord =
                 if load64i gcPauseFlagAddr <> 0L then
@@ -5203,6 +5226,87 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (entry + 16L)
                 gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (entry + 24L)
                 accessorSetterOverflowIdx <- accessorSetterOverflowIdx + 1L
+
+            // Static stack-map FP-chain walk (when a table is registered via setStaticStackMapTable).
+            // Walks from currentRbp up to EntryRBP, binary-searching sorted 32-byte
+            // NativeSafepointEntry records (JitConvention.StaticStackMap) by exact return IP.
+            let staticLastRetIp = load64i staticStackMapLastRetIpAddr
+            if staticLastRetIp <> 0L then
+                store64i staticStackMapLastRetIpAddr 0L |> ignore
+            let staticEntries = load64i staticStackMapEntriesAddr
+            let staticCount = load64i staticStackMapCountAddr
+            let staticBitmapPool = load64i staticStackMapBitmapPoolAddr
+            let entryRbp = load64i (ctxAddr + entryRbpOffset)
+            if staticEntries <> 0L && staticCount > 0L && currentRbp <> 0L && entryRbp <> 0L then
+                let mutable walkFp = currentRbp
+                let mutable retIp = staticLastRetIp
+                let mutable newerFp = 0L
+                while walkFp <> 0L && walkFp <= entryRbp do
+                    if retIp <> 0L then
+                        let mutable lo = 0L
+                        let mutable hi = staticCount - 1L
+                        let mutable found = -1L
+                        while lo <= hi do
+                            let mid = (lo + hi) >>> 1
+                            let entryAddr = staticEntries + mid * 32L
+                            let key = load64i entryAddr
+                            if key = retIp then
+                                found <- entryAddr
+                                lo <- hi + 1L
+                            elif key < retIp then
+                                lo <- mid + 1L
+                            else
+                                hi <- mid - 1L
+                        if found <> -1L then
+                            let baseOffset = signExtend32 (int64 (load32int (found + 8L)))
+                            let slotFlags = (int64 (load32int (found + 12L))) &&& 0xFFFFFFFFL
+                            let slotCount = slotFlags &&& 0xFFFFL
+                            let flags = (slotFlags >>> 16) &&& 0xFFFFL
+                            if (flags &&& 2L) <> 0L then
+                                let word = load64i (found + 16L)
+                                let mutable bit = 0L
+                                let mutable mask = 1L
+                                while bit < slotCount && bit < 64L do
+                                    if (word &&& mask) <> 0L then
+                                        let slotAddr = walkFp + baseOffset - bit * 8L
+                                        gcVerifyStackMapRoot heapBase newerFp slotAddr
+                                        gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap slotAddr
+                                    mask <- mask <<< 1
+                                    bit <- bit + 1L
+                            else
+                                let wordCount = load64i (found + 16L)
+                                let poolBase = staticBitmapPool + load64i (found + 24L)
+                                let mutable wi = 0L
+                                while wi < wordCount do
+                                    let word = load64i (poolBase + wi * 8L)
+                                    let mutable bit = 0L
+                                    let mutable mask = 1L
+                                    while bit < 64L do
+                                        let slotIndex = wi * 64L + bit
+                                        if slotIndex < slotCount && (word &&& mask) <> 0L then
+                                            let slotAddr = walkFp + baseOffset - slotIndex * 8L
+                                            gcVerifyStackMapRoot heapBase newerFp slotAddr
+                                            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap slotAddr
+                                        mask <- mask <<< 1
+                                        bit <- bit + 1L
+                                    wi <- wi + 1L
+                            if (flags &&& 1L) <> 0L then
+                                let argCount = load64i (walkFp + 24L)
+                                gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (walkFp + 16L)
+                                let mutable ai = 0L
+                                while ai < argCount do
+                                    gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap (walkFp + 32L + ai * 8L)
+                                    ai <- ai + 1L
+                    if walkFp = entryRbp then
+                        walkFp <- 0L
+                    else
+                        let nextFp = load64i walkFp
+                        if nextFp <= walkFp then
+                            walkFp <- 0L
+                        else
+                            newerFp <- walkFp
+                            retIp <- load64i (walkFp + 8L)
+                            walkFp <- nextFp
 
             let mutable rootFrame = load64i (ctxAddr + gcRootSpillBaseOffset)
             // The frame of the root frame visited before (a callee's): its return address lies in

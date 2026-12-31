@@ -1760,6 +1760,8 @@ type private StructuralState =
       CmpFns: Dictionary<ValueShape, Ident.Ident>
       HashFns: Dictionary<ValueShape, Ident.Ident>
       HashTableFns: Dictionary<ValueShape * ValueShape, HashTableFns>
+      /// Flat hash-set instantiations (no `values` parallel array).
+      HashSetFns: Dictionary<ValueShape, HashTableFns>
       /// The identity table's instance: its entries are weak-key records (see the identity table).
       mutable IdentityTableFns: HashTableFns option
       TreeFns: Dictionary<ValueShape * ValueShape, AvlFns>
@@ -1775,6 +1777,7 @@ let private newStructuralState () =
       CmpFns = Dictionary<_, _>(shapeComparer)
       HashFns = Dictionary<_, _>(shapeComparer)
       HashTableFns = Dictionary<_, _>(shapePairComparer)
+      HashSetFns = Dictionary<_, _>(shapeComparer)
       IdentityTableFns = None
       TreeFns = Dictionary<_, _>(shapePairComparer)
       PhysicalHashFn = None
@@ -3400,13 +3403,39 @@ let private slotSetOf (shape: ValueShape) (record: HL.Expr) (slot: int64) (bits:
     if aggregateSlotIsGcRoot shape then fsharpPackedFieldSet record slot bits
     else FieldOps.fieldSet FieldOps.FSharpPrivateFieldSetSmiUnchecked record (intLit slot) bits
 
+/// Weak identity table cell (`__FSharpHashTable`, 5 slots) and flat parallel-array table cell
+/// (`__FSharpFlatHashTable`, 9 slots). Both keep `count` at slot 2 so `LayoutIntrinsics.hashTableCount`
+/// works uniformly for both.
+///
+/// Flat table layout (`__FSharpFlatHashTable`):
+///   0: keys      (ArrayValue keyShape: BytesBlock / byte[] / SlotsBlock)
+///   1: buckets   (BytesBlock of int32: 0 = empty, idx + 1 = chain head)
+///   2: count     (raw i32: live entry count)
+///   3: freeHead  (raw i32: 0 = empty, idx + 1 = LIFO head of removed slots)
+///   4: shift     (raw i32: bucket = ((hash * 0x9E3779B1L) &&& 0xFFFFFFFFL) >>> shift)
+///   5: values    (ArrayValue valueShape for Dictionary, or 0 for HashSet)
+///   6: hashes    (BytesBlock of int32: 0 = empty/removed, hash + 1 = live)
+///   7: nexts     (BytesBlock of int32: 0 = end, idx + 1 = next live or next free slot)
+///   8: entryLen  (raw i32: high-water mark of allocated entry slots, 0 <= entryLen <= cap)
 let private hashEntrySlotShape = UnknownValue
 let private hashBucketsShape = ArrayValue UnknownValue
 let private hashTableShapes =
     [ hashTableEntriesShape; hashBucketsShape; hashTableCountShape; hashTableCountShape; hashTableCountShape ]
+let private flatHashTableShapes =
+    [ UnknownValue
+      flatHashIntArrayShape
+      hashTableCountShape
+      hashTableCountShape
+      hashTableCountShape
+      UnknownValue
+      flatHashIntArrayShape
+      flatHashIntArrayShape
+      hashTableCountShape ]
 let [<Literal>] private InitialBuckets = 8L
+let [<Literal>] private InitialFlatCap = 8L
 let [<Literal>] private InitialShift = 29L
-let [<Literal>] private MaxBuckets = 32768L
+/// Minimum shift so bucket count 1 <<< (32 - 5) = 2^27 <= MaxFSharpArrayLength (2^28 - 1).
+let [<Literal>] private MinFlatShift = 5L
 
 let private hashEntryNextAt (nextSlot: int64) (entry: HL.Expr) = compactRecordFieldGet hashEntrySlotShape true entry nextSlot
 let private hashEntrySetNextAt (nextSlot: int64) (entry: HL.Expr) (next: HL.Expr) = compactRecordFieldSet hashEntrySlotShape entry nextSlot next
@@ -3505,15 +3534,468 @@ let private hashTableRehashFn (payloadSlots: int) : Ident.Ident =
         structural.Defs.Add(id, HL.Params.plain [ tableId; shiftId ], None, body)
         id
 
-/// The functions of one instantiation. `weakKeys`: the entries are weak-key records (the identity
-/// table's), [key; value; hash; next; index; link], whose key the collector clears when it dies.
+let private flatHashTableNew (keyShape: ValueShape) (valueShape: ValueShape) (hasValues: bool) =
+    let keysId = freshIdent "flat_ht_keys" |> Ident.withKind ValueKind.Value
+    let valuesId = freshIdent "flat_ht_values" |> Ident.withKind ValueKind.Value
+    let hashesId = freshIdent "flat_ht_hashes" |> Ident.withKind ValueKind.Value
+    let nextsId = freshIdent "flat_ht_nexts" |> Ident.withKind ValueKind.Value
+    let bucketsId = freshIdent "flat_ht_buckets" |> Ident.withKind ValueKind.Value
+    let cell valuesExpr =
+        cellNew
+            "__FSharpFlatHashTable"
+            flatHashTableShapes
+            [ HL.Var keysId
+              HL.Var bucketsId
+              intLit 0L
+              intLit 0L
+              intLit InitialShift
+              valuesExpr
+              HL.Var hashesId
+              HL.Var nextsId
+              intLit 0L ]
+    let withMeta valuesExpr =
+        HL.Let(
+            [ hashesId ],
+            fsharpFixedArrayAlloc int32Shape (intLit InitialFlatCap),
+            HL.Let(
+                [ nextsId ],
+                fsharpFixedArrayAlloc int32Shape (intLit InitialFlatCap),
+                HL.Let(
+                    [ bucketsId ],
+                    fsharpFixedArrayAlloc int32Shape (intLit InitialBuckets),
+                    cell valuesExpr)))
+    HL.Let(
+        [ keysId ],
+        fsharpFixedArrayAlloc keyShape (intLit InitialFlatCap),
+        if hasValues then
+            HL.Let([ valuesId ], fsharpFixedArrayAlloc valueShape (intLit InitialFlatCap), withMeta (HL.Var valuesId))
+        else
+            withMeta (intLit 0L))
+
+let private flatArraySet (elemShape: ValueShape) (arr: HL.Expr) (idx: HL.Expr) (value: HL.Expr) =
+    emitIgnored (fsharpArraySetRawForShape elemShape arr idx value) (intLit 0L)
+
+let private flatArrayClearIfRoot (elemShape: ValueShape) (arr: HL.Expr) (idx: HL.Expr) =
+    if aggregateSlotIsGcRoot elemShape then
+        emitIgnored (fsharpArraySetRaw arr idx (intLit 0L)) (intLit 0L)
+    else
+        intLit 0L
+
+/// Copy indices `0 .. len - 1` between parallel arrays. For root-tracked arrays (including boxed
+/// `float` and `int64` elements), copy the slot reference directly to avoid unbox/rebox allocation.
+let private flatArrayCopy (elemShape: ValueShape) (oldArr: HL.Expr) (newArr: HL.Expr) (len: HL.Expr) =
+    let iId = freshOfShape "flat_ht_copy_i" int64Shape
+    let i = HL.Var iId
+    let copyOne =
+        if isFSharpByteArrayElementShape elemShape then
+            emitIgnored (fsharpArraySetRawForShape elemShape newArr i (fsharpArrayGetRaw elemShape oldArr i)) (intLit 0L)
+        elif aggregateSlotIsGcRoot elemShape then
+            emitIgnored (fsharpArraySetRaw newArr i (fsharpArrayGetRaw UnknownValue oldArr i)) (intLit 0L)
+        else
+            emitIgnored (fsharpArraySetScalar newArr i (fsharpArrayGetRaw int32Shape oldArr i)) (intLit 0L)
+    HL.Let(
+        [ iId ],
+        intLit 0L,
+        HL.rawBoolWhileLoop (rawLt i len) (HL.Seq(copyOne, HL.Set(iId, rawAdd i (intLit 1L)))))
+
+/// Shared bucket-rebuild function for all flat hash tables (`buckets`, `hashes`, `nexts`, and
+/// `entryLen` always sit at fixed slots with identical raw-int32 layout).
+let private flatHashTableRehashFn () : Ident.Ident =
+    let fnKey = "__flat_hash_table_rehash"
+    match structural.TextFns.TryGetValue fnKey with
+    | true, id -> id
+    | _ ->
+        let id = freshOfShape fnKey int64Shape
+        structural.TextFns[fnKey] <- id
+        let tableId = freshIdent "flat_rehash_table" |> Ident.withKind ValueKind.Value
+        let shiftId = freshOfShape "flat_rehash_shift" int64Shape
+        let bucketsId = freshIdent "flat_rehash_buckets" |> Ident.withKind ValueKind.Value
+        let hashesId = freshIdent "flat_rehash_hashes" |> Ident.withKind ValueKind.Value
+        let nextsId = freshIdent "flat_rehash_nexts" |> Ident.withKind ValueKind.Value
+        let lenId = freshOfShape "flat_rehash_len" int64Shape
+        let iId = freshOfShape "flat_rehash_i" int64Shape
+        let hId = freshOfShape "flat_rehash_h" int64Shape
+        let bId = freshOfShape "flat_rehash_b" int64Shape
+        let table, shift, buckets, hashes, nexts =
+            HL.Var tableId, HL.Var shiftId, HL.Var bucketsId, HL.Var hashesId, HL.Var nextsId
+        let len, i, h, b = HL.Var lenId, HL.Var iId, HL.Var hId, HL.Var bId
+        let reinsert =
+            HL.Let(
+                [ hId ],
+                arrayGetForShape flatHashIntArrayShape hashes i,
+                HL.IfRawBool(
+                    rawNonZero h,
+                    HL.Let(
+                        [ bId ],
+                        hashBucketOf (rawSub h (intLit 1L)) shift,
+                        HL.Seq(
+                            emitIgnored (fsharpArraySetScalar nexts i (arrayGetForShape flatHashIntArrayShape buckets b)) (intLit 0L),
+                            emitIgnored (fsharpArraySetScalar buckets b (rawAdd i (intLit 1L))) (intLit 0L))),
+                    intLit 0L))
+        let body =
+            // Allocate zero-filled buckets first (no fill loop needed); re-read table fields after.
+            HL.Let(
+                [ bucketsId ],
+                fsharpFixedArrayAlloc int32Shape (HL.Op(IShl W64, [ intLit 1L; rawSub (intLit 32L) shift ])),
+                HL.Let(
+                    [ hashesId ],
+                    cellGet flatHashTableShapes 6 table,
+                    HL.Let(
+                        [ nextsId ],
+                        cellGet flatHashTableShapes 7 table,
+                        HL.Let(
+                            [ lenId ],
+                            cellGet flatHashTableShapes 8 table,
+                            HL.Let(
+                                [ iId ],
+                                intLit 0L,
+                                HL.Seq(
+                                    HL.rawBoolWhileLoop
+                                        (rawLt i len)
+                                        (HL.Seq(reinsert, HL.Set(iId, rawAdd i (intLit 1L)))),
+                                    HL.Seq(
+                                        cellSet flatHashTableShapes 1 table buckets,
+                                        HL.Seq(cellSet flatHashTableShapes 4 table shift, intLit 0L))))))))
+        structural.Defs.Add(id, HL.Params.plain [ tableId; shiftId ], None, body)
+        id
+
+/// Generate flat parallel-array hash table operations. `Find` / `FindHashed` return raw slot
+/// index >= 0 if present, or -1 if missing (all five functions return ValueKind.Int).
+let private flatHashTableFnsNew (hasValues: bool) (keyShape: ValueShape) (valueShape: ValueShape) : HashTableFns =
+    let table prefix = freshIdent prefix |> Ident.withKind ValueKind.Value
+    let key prefix = freshOfShape prefix keyShape
+    let rawInt prefix = freshOfShape prefix int64Shape
+    let fns =
+        { Find = rawInt "flat_hash_find"
+          FindHashed = rawInt "flat_hash_find_hashed"
+          AddNew = rawInt "flat_hash_add_new"
+          Set = rawInt "flat_hash_set"
+          Remove = rawInt "flat_hash_remove" }
+    let growFn =
+        let id = rawInt "flat_hash_grow"
+        let tableId = table "grow_table"
+        let capId = rawInt "grow_cap"
+        let newCapId = rawInt "grow_new_cap"
+        let newKeysId = table "grow_new_keys"
+        let newValuesId = table "grow_new_values"
+        let newHashesId = table "grow_new_hashes"
+        let newNextsId = table "grow_new_nexts"
+        let lenId = rawInt "grow_len"
+        let tbl = HL.Var tableId
+        let newCap = HL.Var newCapId
+        let newKeys, newValues, newHashes, newNexts =
+            HL.Var newKeysId, HL.Var newValuesId, HL.Var newHashesId, HL.Var newNextsId
+        let len = HL.Var lenId
+        let copyAndSwap =
+            HL.Let(
+                [ newHashesId ],
+                fsharpFixedArrayAlloc int32Shape newCap,
+                HL.Let(
+                    [ newNextsId ],
+                    fsharpFixedArrayAlloc int32Shape newCap,
+                    // Re-read old arrays and entryLen from table after all allocations.
+                    HL.Let(
+                        [ lenId ],
+                        cellGet flatHashTableShapes 8 tbl,
+                        HL.Seq(
+                            flatArrayCopy keyShape (cellGet flatHashTableShapes 0 tbl) newKeys len,
+                            HL.Seq(
+                                (if hasValues then flatArrayCopy valueShape (cellGet flatHashTableShapes 5 tbl) newValues len else intLit 0L),
+                                HL.Seq(
+                                    flatArrayCopy int32Shape (cellGet flatHashTableShapes 6 tbl) newHashes len,
+                                    HL.Seq(
+                                        flatArrayCopy int32Shape (cellGet flatHashTableShapes 7 tbl) newNexts len,
+                                        HL.Seq(
+                                            cellSet flatHashTableShapes 0 tbl newKeys,
+                                            HL.Seq(
+                                                (if hasValues then cellSet flatHashTableShapes 5 tbl newValues else intLit 0L),
+                                                HL.Seq(
+                                                    cellSet flatHashTableShapes 6 tbl newHashes,
+                                                    HL.Seq(cellSet flatHashTableShapes 7 tbl newNexts, intLit 0L)))))))))))
+        let body =
+            HL.Let(
+                [ capId ],
+                arrayLengthForShape (ArrayValue keyShape) (cellGet flatHashTableShapes 0 tbl),
+                HL.Let(
+                    [ newCapId ],
+                    HL.Op(IShl W64, [ HL.Var capId; intLit 1L ]),
+                    HL.Let(
+                        [ newKeysId ],
+                        fsharpFixedArrayAlloc keyShape newCap,
+                        if hasValues then
+                            HL.Let([ newValuesId ], fsharpFixedArrayAlloc valueShape newCap, copyAndSwap)
+                        else
+                            copyAndSwap)))
+        structural.Defs.Add(id, HL.Params.plain [ tableId ], None, body)
+        id
+
+    let findIdxHashedBody (tableExpr: HL.Expr) (keyExpr: HL.Expr) (hashExpr: HL.Expr) =
+        let bucketsId, hashesId, nextsId, keysId =
+            table "ht_b", table "ht_h", table "ht_n", table "ht_k"
+        let hp1Id, curId, idxId, resId =
+            rawInt "ht_hp1", rawInt "ht_cur", rawInt "ht_idx", rawInt "ht_res"
+        let buckets, hashes, nexts, keys =
+            HL.Var bucketsId, HL.Var hashesId, HL.Var nextsId, HL.Var keysId
+        let hp1, cur, idx, res = HL.Var hp1Id, HL.Var curId, HL.Var idxId, HL.Var resId
+        HL.Let(
+            [ bucketsId ],
+            cellGet flatHashTableShapes 1 tableExpr,
+            HL.Let(
+                [ hashesId ],
+                cellGet flatHashTableShapes 6 tableExpr,
+                HL.Let(
+                    [ nextsId ],
+                    cellGet flatHashTableShapes 7 tableExpr,
+                    HL.Let(
+                        [ keysId ],
+                        cellGet flatHashTableShapes 0 tableExpr,
+                        HL.Let(
+                            [ hp1Id ],
+                            rawAdd hashExpr (intLit 1L),
+                            HL.Let(
+                                [ curId ],
+                                arrayGetForShape flatHashIntArrayShape buckets (hashBucketOf hashExpr (cellGet flatHashTableShapes 4 tableExpr)),
+                                HL.Let(
+                                    [ resId ],
+                                    intLit -1L,
+                                    HL.Seq(
+                                        HL.rawBoolWhileLoop
+                                            (rawNonZero cur)
+                                            (HL.Let(
+                                                [ idxId ],
+                                                rawSub cur (intLit 1L),
+                                                HL.IfRawBool(
+                                                    HL.IfRawBool(
+                                                        rawSame (arrayGetForShape flatHashIntArrayShape hashes idx) hp1,
+                                                        tableKeyEq keyShape (flatHashArrayGet keyShape keys idx) keyExpr,
+                                                        intLit 0L),
+                                                    HL.Seq(HL.Set(resId, idx), HL.Set(curId, intLit 0L)),
+                                                    HL.Set(curId, arrayGetForShape flatHashIntArrayShape nexts idx)))),
+                                        res))))))))
+
+    // FindHashed (table, key, hash) -> slot index >= 0, or -1
+    let () =
+        let tableId, keyId, hashId = table "find_table", key "find_key", rawInt "find_hash"
+        let body = findIdxHashedBody (HL.Var tableId) (HL.Var keyId) (HL.Var hashId)
+        structural.Defs.Add(fns.FindHashed, HL.Params.plain [ tableId; keyId; hashId ], None, body)
+
+    // Find (table, key) -> slot index >= 0, or -1 (inlined findIdxHashedBody, preserving Wave 16)
+    let () =
+        let tableId, keyId, hashId = table "find_table", key "find_key", rawInt "find_hash"
+        let body =
+            HL.Let(
+                [ hashId ],
+                tableKeyHash keyShape (HL.Var keyId),
+                findIdxHashedBody (HL.Var tableId) (HL.Var keyId) (HL.Var hashId))
+        structural.Defs.Add(fns.Find, HL.Params.plain [ tableId; keyId ], None, body)
+
+    // AddNew (table, key, value, hash)
+    let () =
+        let tableId, keyId, valueId, hashId =
+            table "add_table", key "add_key", freshOfShape "add_value" valueShape, rawInt "add_hash"
+        let freeId, freeSlotId, endSlotId, slotId =
+            rawInt "add_free", rawInt "add_free_slot", rawInt "add_end_slot", rawInt "add_slot"
+        let keysId, valuesId, hashesId, nextsId, bucketsId =
+            table "add_keys", table "add_values", table "add_hashes", table "add_nexts", table "add_buckets"
+        let shiftId, bucketId = rawInt "add_shift", rawInt "add_bucket"
+        let tbl, keyV, valV, hashV = HL.Var tableId, HL.Var keyId, HL.Var valueId, HL.Var hashId
+        let free, freeSlot, endSlot, slot = HL.Var freeId, HL.Var freeSlotId, HL.Var endSlotId, HL.Var slotId
+        let keys, values, hashes, nexts, buckets =
+            HL.Var keysId, HL.Var valuesId, HL.Var hashesId, HL.Var nextsId, HL.Var bucketsId
+        let shift, bucket = HL.Var shiftId, HL.Var bucketId
+        let growBuckets =
+            HL.IfRawBool(
+                rawAnd
+                    (HL.Op(ICmp(W64, Gt), [ shift; intLit MinFlatShift ]))
+                    (HL.Op(ICmp(W64, Gt), [ hashTableCount tbl; HL.Op(IShl W64, [ intLit 1L; rawSub (intLit 32L) shift ]) ])),
+                emitIgnored (HL.PlainClosureCall(HL.Var(flatHashTableRehashFn ()), [ tbl; rawSub shift (intLit 1L) ])) (intLit 0L),
+                intLit 0L)
+        let writeEntry =
+            HL.Let(
+                [ keysId ],
+                cellGet flatHashTableShapes 0 tbl,
+                HL.Let(
+                    [ hashesId ],
+                    cellGet flatHashTableShapes 6 tbl,
+                    HL.Let(
+                        [ nextsId ],
+                        cellGet flatHashTableShapes 7 tbl,
+                        HL.Let(
+                            [ bucketsId ],
+                            cellGet flatHashTableShapes 1 tbl,
+                            HL.Let(
+                                [ shiftId ],
+                                cellGet flatHashTableShapes 4 tbl,
+                                HL.Let(
+                                    [ bucketId ],
+                                    hashBucketOf hashV shift,
+                                    HL.Seq(
+                                        flatArraySet keyShape keys slot keyV,
+                                        HL.Seq(
+                                            (if hasValues then
+                                                 HL.Let([ valuesId ], cellGet flatHashTableShapes 5 tbl, flatArraySet valueShape values slot valV)
+                                             else intLit 0L),
+                                            HL.Seq(
+                                                emitIgnored (fsharpArraySetScalar hashes slot (rawAdd hashV (intLit 1L))) (intLit 0L),
+                                                HL.Seq(
+                                                    emitIgnored (fsharpArraySetScalar nexts slot (arrayGetForShape flatHashIntArrayShape buckets bucket)) (intLit 0L),
+                                                    HL.Seq(
+                                                        emitIgnored (fsharpArraySetScalar buckets bucket (rawAdd slot (intLit 1L))) (intLit 0L),
+                                                        HL.Seq(
+                                                            cellSet flatHashTableShapes 2 tbl (rawAdd (hashTableCount tbl) (intLit 1L)),
+                                                            growBuckets))))))))))))
+        let body =
+            HL.Let(
+                [ freeId ],
+                cellGet flatHashTableShapes 3 tbl,
+                HL.Let(
+                    [ slotId ],
+                    HL.IfRawBool(
+                        rawNonZero free,
+                        HL.Let(
+                            [ freeSlotId ],
+                            rawSub free (intLit 1L),
+                            HL.Seq(
+                                cellSet flatHashTableShapes 3 tbl (arrayGetForShape flatHashIntArrayShape (cellGet flatHashTableShapes 7 tbl) freeSlot),
+                                freeSlot)),
+                        HL.Let(
+                            [ endSlotId ],
+                            cellGet flatHashTableShapes 8 tbl,
+                            HL.Seq(
+                                HL.IfRawBool(
+                                    rawGe endSlot (arrayLengthForShape (ArrayValue keyShape) (cellGet flatHashTableShapes 0 tbl)),
+                                    emitIgnored (HL.PlainClosureCall(HL.Var growFn, [ tbl ])) (intLit 0L),
+                                    intLit 0L),
+                                HL.Seq(
+                                    cellSet flatHashTableShapes 8 tbl (rawAdd endSlot (intLit 1L)),
+                                    endSlot)))),
+                    writeEntry))
+        structural.Defs.Add(fns.AddNew, HL.Params.plain [ tableId; keyId; valueId; hashId ], None, body)
+
+    // Set (table, key, value)
+    let () =
+        let tableId, keyId, valueId, hashId, foundId =
+            table "set_table", key "set_key", freshOfShape "set_value" valueShape, rawInt "set_hash", rawInt "set_found"
+        let tbl = HL.Var tableId
+        let updateValue =
+            if hasValues then
+                flatArraySet valueShape (cellGet flatHashTableShapes 5 tbl) (HL.Var foundId) (HL.Var valueId)
+            else
+                intLit 0L
+        let body =
+            HL.Let(
+                [ hashId ],
+                tableKeyHash keyShape (HL.Var keyId),
+                HL.Let(
+                    [ foundId ],
+                    HL.PlainClosureCall(HL.Var fns.FindHashed, [ tbl; HL.Var keyId; HL.Var hashId ]),
+                    HL.IfRawBool(
+                        rawGe (HL.Var foundId) (intLit 0L),
+                        updateValue,
+                        emitIgnored (HL.PlainClosureCall(HL.Var fns.AddNew, [ tbl; HL.Var keyId; HL.Var valueId; HL.Var hashId ])) (intLit 0L))))
+        structural.Defs.Add(fns.Set, HL.Params.plain [ tableId; keyId; valueId ], None, body)
+
+    // Remove (table, key) -> 1 if removed, 0 otherwise
+    let () =
+        let tableId, keyId, hashId, hp1Id, bucketId =
+            table "remove_table", key "remove_key", rawInt "remove_hash", rawInt "remove_hp1", rawInt "remove_bucket"
+        let bucketsId, hashesId, nextsId, keysId =
+            table "remove_buckets", table "remove_hashes", table "remove_nexts", table "remove_keys"
+        let prevId, curId, idxId, foundId, nextId =
+            rawInt "remove_prev", rawInt "remove_cur", rawInt "remove_idx", rawInt "remove_found", rawInt "remove_next"
+        let tbl, buckets, hashes, nexts, keys =
+            HL.Var tableId, HL.Var bucketsId, HL.Var hashesId, HL.Var nextsId, HL.Var keysId
+        let hp1, bucket, prev, cur, idx, found, next =
+            HL.Var hp1Id, HL.Var bucketId, HL.Var prevId, HL.Var curId, HL.Var idxId, HL.Var foundId, HL.Var nextId
+        let matches =
+            HL.IfRawBool(
+                rawSame (arrayGetForShape flatHashIntArrayShape hashes idx) hp1,
+                tableKeyEq keyShape (flatHashArrayGet keyShape keys idx) (HL.Var keyId),
+                intLit 0L)
+        let unlink =
+            HL.Let(
+                [ nextId ],
+                arrayGetForShape flatHashIntArrayShape nexts idx,
+                HL.Seq(
+                    HL.IfRawBool(
+                        rawNonZero prev,
+                        emitIgnored (fsharpArraySetScalar nexts (rawSub prev (intLit 1L)) next) (intLit 0L),
+                        emitIgnored (fsharpArraySetScalar buckets bucket next) (intLit 0L)),
+                    HL.Seq(
+                        emitIgnored (fsharpArraySetScalar hashes idx (intLit 0L)) (intLit 0L),
+                        HL.Seq(
+                            flatArrayClearIfRoot keyShape keys idx,
+                            HL.Seq(
+                                (if hasValues then flatArrayClearIfRoot valueShape (cellGet flatHashTableShapes 5 tbl) idx else intLit 0L),
+                                HL.Seq(
+                                    emitIgnored (fsharpArraySetScalar nexts idx (cellGet flatHashTableShapes 3 tbl)) (intLit 0L),
+                                    HL.Seq(
+                                        cellSet flatHashTableShapes 3 tbl (rawAdd idx (intLit 1L)),
+                                        HL.Seq(
+                                            cellSet flatHashTableShapes 2 tbl (rawSub (hashTableCount tbl) (intLit 1L)),
+                                            HL.Set(foundId, intLit 1L)))))))))
+        let body =
+            HL.Let(
+                [ hashId ],
+                tableKeyHash keyShape (HL.Var keyId),
+                HL.Let(
+                    [ hp1Id ],
+                    rawAdd (HL.Var hashId) (intLit 1L),
+                    HL.Let(
+                        [ bucketId ],
+                        hashBucketOf (HL.Var hashId) (cellGet flatHashTableShapes 4 tbl),
+                        HL.Let(
+                            [ bucketsId ],
+                            cellGet flatHashTableShapes 1 tbl,
+                            HL.Let(
+                                [ hashesId ],
+                                cellGet flatHashTableShapes 6 tbl,
+                                HL.Let(
+                                    [ nextsId ],
+                                    cellGet flatHashTableShapes 7 tbl,
+                                    HL.Let(
+                                        [ keysId ],
+                                        cellGet flatHashTableShapes 0 tbl,
+                                        HL.Let(
+                                            [ prevId ],
+                                            intLit 0L,
+                                            HL.Let(
+                                                [ curId ],
+                                                arrayGetForShape flatHashIntArrayShape buckets bucket,
+                                                HL.Let(
+                                                    [ foundId ],
+                                                    intLit 0L,
+                                                    HL.Seq(
+                                                        HL.rawBoolWhileLoop
+                                                            (rawNonZero cur)
+                                                            (HL.Let(
+                                                                [ idxId ],
+                                                                rawSub cur (intLit 1L),
+                                                                HL.IfRawBool(
+                                                                    matches,
+                                                                    HL.Seq(unlink, HL.Set(curId, intLit 0L)),
+                                                                    HL.Seq(HL.Set(prevId, cur), HL.Set(curId, arrayGetForShape flatHashIntArrayShape nexts idx))))),
+                                                        found)))))))))))
+        structural.Defs.Add(fns.Remove, HL.Params.plain [ tableId; keyId ], None, body)
+    fns
+
+/// The functions of one instantiation. `identityTableFns` stays on the weak-key record path
+/// (`__FSharpHashTable`); `Dictionary` and `HashSet` use the flat parallel-array path.
 let rec private hashTableFnsOf (keyShape: ValueShape) (valueShape: ValueShape) : HashTableFns =
     let instance = keyShape, valueShape
     match structural.HashTableFns.TryGetValue instance with
     | true, fns -> fns
     | _ ->
-        let fns = hashTableFnsNew false keyShape valueShape
+        let fns = flatHashTableFnsNew true keyShape valueShape
         structural.HashTableFns[instance] <- fns
+        fns
+
+and private hashSetFnsOf (elemShape: ValueShape) : HashTableFns =
+    match structural.HashSetFns.TryGetValue elemShape with
+    | true, fns -> fns
+    | _ ->
+        let fns = flatHashTableFnsNew false elemShape int32Shape
+        structural.HashSetFns[elemShape] <- fns
         fns
 
 and private identityTableFns () : HashTableFns =
@@ -3762,17 +4244,22 @@ and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape:
 let private hashValueOfEntry (keyShape: ValueShape) (valueShape: ValueShape) (entry: HL.Expr) =
     slottedTupleGet [ keyShape; valueShape ] entry 1
 
-/// `t.[key]`, `d.TryGetValue` & co: the entry of `key`, or 0.
+/// `d.[key]`, `d.TryGetValue` & co: slot index >= 0 if present, or -1.
 let private hashFind (keyShape: ValueShape) (valueShape: ValueShape) (table: HL.Expr) (key: HL.Expr) =
     HL.PlainClosureCall(HL.Var (hashTableFnsOf keyShape valueShape).Find, [ table; key ])
+
+/// `h.Contains x`: slot index >= 0 if present, or -1.
+let private hashSetFind (elemShape: ValueShape) (table: HL.Expr) (key: HL.Expr) =
+    HL.PlainClosureCall(HL.Var (hashSetFnsOf elemShape).Find, [ table; key ])
 
 /// `d.[key] <- value`.
 let private hashSet (keyShape: ValueShape) (valueShape: ValueShape) (table: HL.Expr) (key: HL.Expr) (value: HL.Expr) =
     HL.PlainClosureCall(HL.Var (hashTableFnsOf keyShape valueShape).Set, [ table; key; value ])
 
-/// (key, value) operands evaluated once, in order.
+/// (table, key) operands evaluated once, in order.
 let private withHashOperands (table: HL.Expr) (key: HL.Expr) (body: HL.Expr -> HL.Expr -> HL.Expr) =
-    let tableId, keyId = freshIdent "hash_op_table", freshIdent "hash_op_key"
+    let tableId = freshIdent "hash_op_table" |> Ident.withKind ValueKind.Value
+    let keyId = freshIdent "hash_op_key"
     HL.Let([ tableId ], table, HL.Let([ keyId ], key, body (HL.Var tableId) (HL.Var keyId)))
 
 let private concat (left: HL.Expr) (right: HL.Expr) = strConcat left right
@@ -3784,8 +4271,8 @@ let private keyText (key: LoweredExpr) =
 
 /// `h.Add x`: add `key` unless present, answering whether it was added.
 let private hashSetAdd (elemShape: ValueShape) (table: HL.Expr) (key: HL.Expr) =
-    let fns = hashTableFnsOf elemShape int32Shape
-    let hashId, foundId = freshIdent "hashset_add_hash", freshIdent "hashset_add_found"
+    let fns = hashSetFnsOf elemShape
+    let hashId, foundId = freshOfShape "hashset_add_hash" int64Shape, freshOfShape "hashset_add_found" int64Shape
     withHashOperands table key (fun table key ->
         HL.Let(
             [ hashId ],
@@ -3794,14 +4281,14 @@ let private hashSetAdd (elemShape: ValueShape) (table: HL.Expr) (key: HL.Expr) =
                 [ foundId ],
                 HL.PlainClosureCall(HL.Var fns.FindHashed, [ table; key; HL.Var hashId ]),
                 HL.IfRawBool(
-                    rawNonZero (HL.Var foundId),
+                    rawGe (HL.Var foundId) (intLit 0L),
                     intLit 0L,
                     emitIgnored (HL.PlainClosureCall(HL.Var fns.AddNew, [ table; key; intLit 0L; HL.Var hashId ])) (intLit 1L)))))
 
 /// `d.Add(key, value)`: a key that is present throws, as in .NET.
 let private dictionaryAdd (keyShape: ValueShape) (valueShape: ValueShape) (table: HL.Expr) (key: LoweredExpr) (value: HL.Expr) =
     let fns = hashTableFnsOf keyShape valueShape
-    let hashId, valueId = freshIdent "dict_add_hash", freshIdent "dict_add_value"
+    let hashId, valueId = freshOfShape "dict_add_hash" int64Shape, freshOfShape "dict_add_value" valueShape
     withHashOperands table key.Expr (fun table keyVar ->
         HL.Let(
             [ valueId ],
@@ -3810,7 +4297,7 @@ let private dictionaryAdd (keyShape: ValueShape) (valueShape: ValueShape) (table
                 [ hashId ],
                 tableKeyHash keyShape keyVar,
                 HL.IfRawBool(
-                    rawNonZero (HL.PlainClosureCall(HL.Var fns.FindHashed, [ table; keyVar; HL.Var hashId ])),
+                    rawGe (HL.PlainClosureCall(HL.Var fns.FindHashed, [ table; keyVar; HL.Var hashId ])) (intLit 0L),
                     throwExn
                         ArgumentChain
                         (concat (stringLit "An item with the same key has already been added. Key: ") (keyText { key with Expr = keyVar })),
@@ -3818,29 +4305,30 @@ let private dictionaryAdd (keyShape: ValueShape) (valueShape: ValueShape) (table
 
 /// `d.[key]`: a missing key throws, as in .NET.
 let private dictionaryGet (keyShape: ValueShape) (valueShape: ValueShape) (table: HL.Expr) (key: LoweredExpr) =
-    let entryId = freshIdent "dict_get_entry"
+    let idxId = freshOfShape "dict_get_idx" int64Shape
     withHashOperands table key.Expr (fun table keyVar ->
         HL.Let(
-            [ entryId ],
+            [ idxId ],
             hashFind keyShape valueShape table keyVar,
             HL.IfRawBool(
-                rawNonZero (HL.Var entryId),
-                hashValueOfEntry keyShape valueShape (HL.Var entryId),
+                rawGe (HL.Var idxId) (intLit 0L),
+                flatHashArrayGet valueShape (cellGet flatHashTableShapes 5 table) (HL.Var idxId),
                 throwExn
                     KeyNotFoundChain
                     (concat (concat (stringLit "The given key '") (keyText { key with Expr = keyVar })) (stringLit "' was not present in the dictionary.")))))
 
 /// The tuple `d.TryGetValue key` returns when its out parameter is tupled.
 let private dictionaryTryGetTuple (keyShape: ValueShape) (valueShape: ValueShape) (table: HL.Expr) (key: HL.Expr) =
-    let entryId = freshIdent "dict_try_entry"
-    let entry = HL.Var entryId
-    HL.Let(
-        [ entryId ],
-        hashFind keyShape valueShape table key,
-        HL.IfRawBool(
-            rawNonZero entry,
-            slottedTupleNew [ int32Shape; valueShape ] [ intLit 1L; hashValueOfEntry keyShape valueShape entry ],
-            slottedTupleNew [ int32Shape; valueShape ] [ intLit 0L; zeroValueForShape valueShape ]))
+    let idxId = freshOfShape "dict_try_idx" int64Shape
+    let idx = HL.Var idxId
+    withHashOperands table key (fun table keyVar ->
+        HL.Let(
+            [ idxId ],
+            hashFind keyShape valueShape table keyVar,
+            HL.IfRawBool(
+                rawGe idx (intLit 0L),
+                slottedTupleNew [ int32Shape; valueShape ] [ intLit 1L; flatHashArrayGet valueShape (cellGet flatHashTableShapes 5 table) idx ],
+                slottedTupleNew [ int32Shape; valueShape ] [ intLit 0L; zeroValueForShape valueShape ])))
 
 // The identity table behind `PhysicalHash`: a hash table keyed on the reference, in a cell
 // [table; collection count at the last refresh; next id]. A collection moves the keys, and the
@@ -3944,30 +4432,54 @@ let private physicalHashBody (cell: HL.Expr) (objId: Ident.Ident) =
                                     cellSet physicalHashShapes 2 cell (rawAdd i (intLit 1L)),
                                     emitIgnored (HL.PlainClosureCall(HL.Var fns.AddNew, [ table; obj; i; hash ])) i))))))))
 
-/// `t.Clear()`: empty, and back to the initial bucket array.
-let private hashTableClear (table: HL.Expr) =
-    let tableId, entriesId, bucketsId = freshIdent "clear_table", freshIdent "clear_entries", freshIdent "clear_buckets"
-    let t, entries = HL.Var tableId, HL.Var entriesId
+/// `t.Clear()`: empty, and back to the initial parallel-array capacities.
+let private flatHashTableClear (keyShape: ValueShape) (valueShape: ValueShape) (hasValues: bool) (table: HL.Expr) =
+    let tableId = freshIdent "clear_table" |> Ident.withKind ValueKind.Value
+    let keysId = freshIdent "clear_keys" |> Ident.withKind ValueKind.Value
+    let valuesId = freshIdent "clear_values" |> Ident.withKind ValueKind.Value
+    let hashesId = freshIdent "clear_hashes" |> Ident.withKind ValueKind.Value
+    let nextsId = freshIdent "clear_nexts" |> Ident.withKind ValueKind.Value
+    let bucketsId = freshIdent "clear_buckets" |> Ident.withKind ValueKind.Value
+    let t = HL.Var tableId
+    let swap valuesExpr =
+        HL.Seq(
+            cellSet flatHashTableShapes 0 t (HL.Var keysId),
+            HL.Seq(
+                cellSet flatHashTableShapes 1 t (HL.Var bucketsId),
+                HL.Seq(
+                    cellSet flatHashTableShapes 2 t (intLit 0L),
+                    HL.Seq(
+                        cellSet flatHashTableShapes 3 t (intLit 0L),
+                        HL.Seq(
+                            cellSet flatHashTableShapes 4 t (intLit InitialShift),
+                            HL.Seq(
+                                cellSet flatHashTableShapes 5 t valuesExpr,
+                                HL.Seq(
+                                    cellSet flatHashTableShapes 6 t (HL.Var hashesId),
+                                    HL.Seq(
+                                        cellSet flatHashTableShapes 7 t (HL.Var nextsId),
+                                        HL.Seq(cellSet flatHashTableShapes 8 t (intLit 0L), intLit 0L)))))))))
+    let allocMeta valuesExpr =
+        HL.Let(
+            [ hashesId ],
+            fsharpFixedArrayAlloc int32Shape (intLit InitialFlatCap),
+            HL.Let(
+                [ nextsId ],
+                fsharpFixedArrayAlloc int32Shape (intLit InitialFlatCap),
+                HL.Let(
+                    [ bucketsId ],
+                    fsharpFixedArrayAlloc int32Shape (intLit InitialBuckets),
+                    swap valuesExpr)))
     HL.Let(
         [ tableId ],
         table,
         HL.Let(
-            [ bucketsId ],
-            fsharpFixedArrayAlloc UnknownValue (intLit InitialBuckets),
-            HL.Let(
-                [ entriesId ],
-                hashTableEntries t,
-                HL.Seq(
-                    emitIgnored
-                        (fsharpResizeArraySplice entries (dwTaggedInt (intLit 0L)) (call "fsharp_resize_array_len_smi" [ entries ]))
-                        (intLit 0L),
-                    HL.Seq(
-                        cellSet hashTableShapes 1 t (HL.Var bucketsId),
-                        HL.Seq(
-                            cellSet hashTableShapes 2 t (intLit 0L),
-                            HL.Seq(
-                                cellSet hashTableShapes 3 t (intLit -1L),
-                                HL.Seq(cellSet hashTableShapes 4 t (intLit InitialShift), intLit 0L))))))))
+            [ keysId ],
+            fsharpFixedArrayAlloc keyShape (intLit InitialFlatCap),
+            if hasValues then
+                HL.Let([ valuesId ], fsharpFixedArrayAlloc valueShape (intLit InitialFlatCap), allocMeta (HL.Var valuesId))
+            else
+                allocMeta (intLit 0L)))
 
 // ---------------------------------------------------------------------------
 // STOPWATCH. A cell [start ms; accumulated ms; running]. The clock is the runtime's monotonic
@@ -5382,6 +5894,34 @@ let private outlineDecisionTarget (env: Env) (target: DecisionTarget) resultShap
                         else HL.Seq(arg, rest)) ids args (call (List.map HL.Var parameters))
         target.Helper <- Some(name, HL.Params.plain (parameters @ captures), body, invoke)
 
+type private ImmediateOptRhs =
+    | OptNone
+    | OptSome of FSharpExpr
+    | OptIf of FSharpExpr * ImmediateOptRhs * ImmediateOptRhs
+    | OptLet of FSharpMemberOrFunctionOrValue * FSharpExpr * ImmediateOptRhs
+
+let rec private tryClassifyImmediateOptRhs (env: Env) (expr: FSharpExpr) : (ImmediateOptRhs * int * int) option =
+    match stripDebugPoints expr with
+    | NewUnionCase(_, case, []) when case.Name = "None" || case.Name = "ValueNone" ->
+        Some(OptNone, 0, 1)
+    | NewUnionCase(_, case, [ payload ]) when case.Name = "Some" || case.Name = "ValueSome" ->
+        Some(OptSome payload, 1, 0)
+    | IfThenElse(cond, thn, els) ->
+        match tryClassifyImmediateOptRhs env thn, tryClassifyImmediateOptRhs env els with
+        | Some(t, tSome, tNone), Some(e, eSome, eNone) ->
+            Some(OptIf(cond, t, e), tSome + eSome, tNone + eNone)
+        | _ -> None
+    | Let((tv, tRhs, _), inner)
+        when not tv.IsMutable
+             && not (env.Cells.Contains tv)
+             && not (env.SpanItemRefs.ContainsKey tv)
+             && not (match stripWrappers tRhs with Lambda _ -> true | _ -> false)
+             && (producerKindOf tRhs).IsNone ->
+        match tryClassifyImmediateOptRhs env inner with
+        | Some(i, iSome, iNone) -> Some(OptLet(tv, tRhs, i), iSome, iNone)
+        | None -> None
+    | _ -> None
+
 let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = lowering {
     let e = stripDebugPoints expr
     match e with
@@ -5560,13 +6100,16 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
         return loweredBody
 
     | Let((v, bind, _), body) ->
-        let! bound = lower env bind
-        let id = bindSourceValue env v
-        let inner =
-            if v.IsConstructorThisValue && isRefCellType v.FullType then { env with ThisCell = Some id }
-            else env
-        let! body = lower inner body
-        return HL.Let([ id ], bound, body)
+        match tryLowerImmediateOptionMatch env v bind body with
+        | Some lowered -> return! lowered
+        | None ->
+            let! bound = lower env bind
+            let id = bindSourceValue env v
+            let inner =
+                if v.IsConstructorThisValue && isRefCellType v.FullType then { env with ThisCell = Some id }
+                else env
+            let! body = lower inner body
+            return HL.Let([ id ], bound, body)
 
     | Sequential(a, b) ->
         let! first = lower env a
@@ -6173,7 +6716,7 @@ and private lowerNewObject env (e: FSharpExpr) (ctor: FSharpMemberOrFunctionOrVa
             return HL.Let(
                 [ resultId ],
                 (match shape with
-                 | HashSetValue _ -> hashTableNew ()
+                 | HashSetValue elemShape -> flatHashTableNew elemShape int32Shape false
                  | _ -> fsharpResizeArrayNew ()),
                 HL.Let(
                     [ curId ],
@@ -6224,7 +6767,8 @@ and private lowerNewObject env (e: FSharpExpr) (ctor: FSharpMemberOrFunctionOrVa
         let initial = fsharpResizeArrayNew ()
         lower env source |> Lowering.map (fun text ->
             HL.Let([ sbId ], initial, HL.Seq(emitIgnored (fsharpResizeArrayPush (HL.Var sbId) text) unitLit, HL.Var sbId)))
-    | (DictionaryValue _ | HashSetValue _), _ -> hashTableNew () |> Lowering.result
+    | DictionaryValue(k, v), _ -> flatHashTableNew k v true |> Lowering.result
+    | HashSetValue elem, _ -> flatHashTableNew elem int32Shape false |> Lowering.result
     | (ResizeArrayValue _ | StackValue _ | StringBuilderValue | MemoryStreamValue), _ -> fsharpResizeArrayNew () |> Lowering.result
     | shapeAndSource ->
     match fst shapeAndSource with
@@ -6318,42 +6862,55 @@ and private lowerForEachLoop env (e: FSharpExpr) (source: FSharpExpr) (loopVar: 
             Lowering.result (HL.Let([ itemId ], kExpr, loweredBody)))
         return res.Expr
     | DictionaryValue _ | HashSetValue _ as shape ->
-        let keyShape, valueShape =
+        let isDict, keyShape, valueShape =
             match shape with
-            | DictionaryValue (k, v) -> k, v
-            | HashSetValue k -> k, int32Shape
-            | _ -> UnknownValue, int32Shape
-        let hashSlot = hashEntryHashSlot keyShape valueShape
-        let entriesId = freshIdent "foreach_ht_entries"
-        let lenId = freshIdent "foreach_ht_len"
-        let idxId = freshIdent "foreach_ht_i"
-        let entryId = freshIdent "foreach_ht_entry"
-        let entries, len, idx, entry = HL.Var entriesId, HL.Var lenId, HL.Var idxId, HL.Var entryId
+            | DictionaryValue (k, v) -> true, k, v
+            | HashSetValue k -> false, k, int32Shape
+            | _ -> false, UnknownValue, int32Shape
+        let tableId = freshIdent "foreach_ht_table" |> Ident.withKind ValueKind.Value
+        let keysId = freshIdent "foreach_ht_keys" |> Ident.withKind ValueKind.Value
+        let valuesId = freshIdent "foreach_ht_values" |> Ident.withKind ValueKind.Value
+        let hashesId = freshIdent "foreach_ht_hashes" |> Ident.withKind ValueKind.Value
+        let lenId = freshOfShape "foreach_ht_len" int64Shape
+        let idxId = freshOfShape "foreach_ht_i" int64Shape
+        let tbl, keys, values, hashes, len, idx =
+            HL.Var tableId, HL.Var keysId, HL.Var valuesId, HL.Var hashesId, HL.Var lenId, HL.Var idxId
         let item =
-            match shape with
-            | DictionaryValue _ -> entry
-            | _ -> slottedTupleGet [ keyShape ] entry 0
+            if isDict then
+                slottedTupleNew [ keyShape; valueShape ] [ flatHashArrayGet keyShape keys idx; flatHashArrayGet valueShape values idx ]
+            else
+                flatHashArrayGet keyShape keys idx
         let! loweredBody = lower env body
-        return HL.Let(
-            [ entriesId ],
-            hashTableEntries src.Expr,
+        let loop =
             HL.Let(
                 [ lenId ],
-                fsharpResizeArrayLengthRaw entries,
+                flatHashTableEntryLen tbl,
                 HL.Let(
                     [ idxId ],
                     intLit 0L,
                     HL.rawBoolWhileLoop
                         (HL.Op(ICmp(W64, Lt), [ idx; len ]))
-                        (HL.Let(
-                            [ entryId ],
-                            fsharpResizeArrayGetRaw entries idx,
-                            HL.Seq(
-                                HL.IfRawBool(
-                                    HL.Op(ICmp(W64, Ge), [ hashEntryHashAt hashSlot entry; intLit 0L ]),
-                                    HL.Let([ itemId ], item, loweredBody),
-                                    intLit 0L),
-                                HL.Set(idxId, HL.Op(IAdd W64, [ idx; intLit 1L ]))))))))
+                        (HL.Seq(
+                            HL.IfRawBool(
+                                rawNonZero (arrayGetForShape flatHashIntArrayShape hashes idx),
+                                HL.Let([ itemId ], item, loweredBody),
+                                intLit 0L),
+                            HL.Set(idxId, HL.Op(IAdd W64, [ idx; intLit 1L ]))))))
+        let withArrays =
+            if isDict then
+                HL.Let([ valuesId ], flatHashTableValues tbl, loop)
+            else
+                loop
+        return HL.Let(
+            [ tableId ],
+            src.Expr,
+            HL.Let(
+                [ keysId ],
+                flatHashTableKeys tbl,
+                HL.Let(
+                    [ hashesId ],
+                    flatHashTableHashes tbl,
+                    withArrays)))
     | _ ->
     match src.Shape with
     | ListValue elemShape
@@ -7526,6 +8083,95 @@ and private bindSourceValue (env: Env) (v: FSharpMemberOrFunctionOrValue) : Iden
     let id = freshOfShape v.CompiledName (shapeOfIn env v.FullType)
     bindData env v id
     id
+
+/// Recognize `let opt = <direct option/voption expr> in match opt with | Some x -> a | None -> b`
+/// and lower directly to `IfRawBool` / `Let` without allocating `__FSharpOption`.
+/// Fires only when `opt` has no other uses and each arm appears at most once (zero duplication).
+and private tryLowerImmediateOptionMatch (env: Env) (v: FSharpMemberOrFunctionOrValue) (bind: FSharpExpr) (body: FSharpExpr) : Lowering<HL.Expr> option =
+    if v.IsMutable || env.Cells.Contains v || env.SpanItemRefs.ContainsKey v then None
+    else
+    let vTy = (instantiate env v.FullType).StripAbbreviations()
+    let isOpt =
+        vTy.HasTypeDefinition
+        && (let name = entityName vTy.TypeDefinition in name = OptionEntity || name = ValueOptionEntity)
+    if not isOpt then None
+    else
+    match stripDebugPoints body with
+    | DecisionTree(dt, targets) when targets.Length = 2 ->
+        match stripDebugPoints dt with
+        | IfThenElse(test, thenDt, elseDt) ->
+            let testCase =
+                match stripDebugPoints test with
+                | UnionCaseTest(target, _, case) ->
+                    match stripDebugPoints target with
+                    | Value tv when tv = v ->
+                        match case.Name with
+                        | "Some" | "ValueSome" -> Some true
+                        | "None" | "ValueNone" -> Some false
+                        | _ -> None
+                    | _ -> None
+                | _ -> None
+            match testCase with
+            | None -> None
+            | Some isSomeTest ->
+                let someDt, noneDt = if isSomeTest then thenDt, elseDt else elseDt, thenDt
+                let someEdge =
+                    match stripDebugPoints someDt with
+                    | DecisionTreeSuccess(someIdx, []) -> Some(someIdx, false)
+                    | DecisionTreeSuccess(someIdx, [ arg ]) ->
+                        match stripDebugPoints arg with
+                        | UnionCaseGet(target, _, _, _) ->
+                            match stripDebugPoints target with
+                            | Value gv when gv = v -> Some(someIdx, true)
+                            | _ -> None
+                        | _ -> None
+                    | _ -> None
+                let noneEdge =
+                    match stripDebugPoints noneDt with
+                    | DecisionTreeSuccess(noneIdx, []) -> Some noneIdx
+                    | _ -> None
+                match someEdge, noneEdge with
+                | Some(someIdx, hasPayload), Some noneIdx
+                    when someIdx <> noneIdx && someIdx >= 0 && someIdx < 2 && noneIdx >= 0 && noneIdx < 2 ->
+                    let someBindings, someBody = targets[someIdx]
+                    let noneBindings, noneBody = targets[noneIdx]
+                    let expectedSomeArity = if hasPayload then 1 else 0
+                    if someBindings.Length <> expectedSomeArity
+                       || noneBindings.Length <> 0
+                       || usesValue v someBody
+                       || usesValue v noneBody then None
+                    else
+                        match tryClassifyImmediateOptRhs env bind with
+                        | Some(optRhs, someCount, noneCount) when someCount <= 1 && noneCount <= 1 ->
+                            let rec lowerOpt optEnv node = lowering {
+                                match node with
+                                | OptNone -> return! lower optEnv noneBody
+                                | OptSome payload ->
+                                    let! loweredPayload = lower optEnv payload
+                                    match someBindings with
+                                    | [ x ] ->
+                                        let xId = bindSourceValue optEnv x
+                                        let! loweredSome = lower optEnv someBody
+                                        return HL.Let([ xId ], loweredPayload, loweredSome)
+                                    | _ ->
+                                        let! loweredSome = lower optEnv someBody
+                                        return emitIgnored loweredPayload loweredSome
+                                | OptIf(cond, thn, els) ->
+                                    let! loweredCond = lower optEnv cond
+                                    let! loweredThn = lowerOpt optEnv thn
+                                    let! loweredEls = lowerOpt optEnv els
+                                    return fsharpBoolIf loweredCond loweredThn loweredEls
+                                | OptLet(tv, tRhs, inner) ->
+                                    let! loweredRhs = lower optEnv tRhs
+                                    let tvId = bindSourceValue optEnv tv
+                                    let! loweredInner = lowerOpt optEnv inner
+                                    return HL.Let([ tvId ], loweredRhs, loweredInner)
+                            }
+                            Some(lowerOpt env optRhs)
+                        | _ -> None
+                | _ -> None
+        | _ -> None
+    | _ -> None
 
 and private shapeOf (env: Env) (e: FSharpExpr) =
     if isSeqOfNonListCollection env e then shapeOfIn env e.Type else
@@ -9361,7 +10007,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
                             [ pairId ],
                             listHeadValueForShape pairShape cur,
                             HL.Seq(store, HL.Set(curId, listTailUnchecked cur))))
-                { Expr = HL.Let([ dictId ], hashTableNew (), HL.Let([ curId ], entries.Expr, HL.Seq(loop, HL.Var dictId))); Shape = resultShape }
+                { Expr = HL.Let([ dictId ], flatHashTableNew keyShape valueShape true, HL.Let([ curId ], entries.Expr, HL.Seq(loop, HL.Var dictId))); Shape = resultShape }
             | _ -> bad "dict") (immediateSequenceValue env pairs)
     | SymbolKeys.CollectionOp(colMod, collOp), _ -> lowerCollectionOp env e colMod collOp resultShape args
     | _ -> pure (bad "no lowering")
@@ -9571,50 +10217,102 @@ and private lowerOrderedKeys (projection: Applier option) wantsArray (source: Lo
     let srcId, curId = freshIdent "keys_source", freshIdent "keys_cursor"
     let cursor = sourceCursor source srcId curId
     let itemId, keyId = freshIdent "keys_item", freshIdent "keys_key"
-    let tableId, hashId, foundId = freshIdent "keys_table", freshIdent "keys_hash", freshIdent "keys_found"
+    let tableId = freshIdent "keys_table" |> Ident.withKind ValueKind.Value
+    let hashId, foundId = freshOfShape "keys_hash" int64Shape, freshOfShape "keys_found" int64Shape
     let item = { Expr = HL.Var itemId; Shape = arrayElementShape source.Shape }
     let table, key, hash, found = HL.Var tableId, HL.Var keyId, HL.Var hashId, HL.Var foundId
+    let hasValues = projection.IsSome
     lowering {
         let! projected =
             match projection with
             | Some apply -> apply UnknownValue [ item ]
             | None -> Lowering.result item
         let shape = projected.Shape
-        let fns = hashTableFnsOf shape int32Shape
+        let fns = if hasValues then hashTableFnsOf shape int32Shape else hashSetFnsOf shape
         let find = HL.PlainClosureCall(HL.Var fns.FindHashed, [ table; key; hash ])
         let lookup =
             match shape with
             | FloatValue | RawFloat64Value ->
                 // F# structural equality, unlike Dictionary's default comparer, separates NaNs.
-                HL.IfRawBool(structuralEq shape key key, find, intLit 0L)
+                HL.IfRawBool(structuralEq shape key key, find, intLit -1L)
             | _ -> find
         let hit =
             match projection with
             | None -> intLit 0L
             | Some _ ->
-                let count = hashValueOfEntry shape int32Shape found
-                hashEntrySetInt found (int64 (compactRecordFieldSlotCount shape)) (rawAdd count (intLit 1L))
+                let valsId = freshIdent "keys_vals" |> Ident.withKind ValueKind.Value
+                let vals = HL.Var valsId
+                HL.Let(
+                    [ valsId ],
+                    cellGet flatHashTableShapes 5 table,
+                    emitIgnored (fsharpArraySetScalar vals found (rawAdd (flatHashArrayGet int32Shape vals found) (intLit 1L))) (intLit 0L))
         let add = HL.PlainClosureCall(HL.Var fns.AddNew, [ table; key; intLit 1L; hash ])
         let step =
             HL.Let([ itemId ], cursor.Item,
                 HL.Let([ keyId ], projected.Expr,
                     HL.Let([ hashId ], tableKeyHash shape key,
                         HL.Let([ foundId ], lookup,
-                            HL.Seq(HL.IfRawBool(rawNonZero found, hit, emitIgnored add (intLit 0L)), cursor.Advance)))))
-        let! output =
+                            HL.Seq(HL.IfRawBool(rawGe found (intLit 0L), hit, emitIgnored add (intLit 0L)), cursor.Advance)))))
+        let output =
             if wantsArray then
-                let readEntry _ (args: LoweredExpr list) =
-                    let entry = args.Head.Expr
-                    match projection with
-                    | None -> Lowering.result { Expr = slottedTupleGet [shape] entry 0; Shape = shape }
-                    | Some _ -> Lowering.result { Expr = entry; Shape = TupleValue [shape; int32Shape] }
-                lowerArrayMapValueWithResultShape readEntry UnknownValue { Expr = hashTableEntries table; Shape = hashTableEntriesShape }
+                let outElemShape = if hasValues then TupleValue [ shape; int32Shape ] else shape
+                let outArrId = freshIdent "keys_out_arr" |> Ident.withKind ValueKind.Value
+                let keysArrId = freshIdent "keys_out_keys" |> Ident.withKind ValueKind.Value
+                let valsArrId = freshIdent "keys_out_vals" |> Ident.withKind ValueKind.Value
+                let hashesArrId = freshIdent "keys_out_hashes" |> Ident.withKind ValueKind.Value
+                let lenId = freshOfShape "keys_out_len" int64Shape
+                let iId = freshOfShape "keys_out_i" int64Shape
+                let outIdxId = freshOfShape "keys_out_pos" int64Shape
+                let outArr, keysArr, valsArr, hashesArr =
+                    HL.Var outArrId, HL.Var keysArrId, HL.Var valsArrId, HL.Var hashesArrId
+                let len, i, outIdx = HL.Var lenId, HL.Var iId, HL.Var outIdxId
+                let outItem =
+                    if hasValues then
+                        slottedTupleNew [ shape; int32Shape ] [ flatHashArrayGet shape keysArr i; flatHashArrayGet int32Shape valsArr i ]
+                    else
+                        flatHashArrayGet shape keysArr i
+                let fillLoop =
+                    HL.Let(
+                        [ lenId ],
+                        flatHashTableEntryLen table,
+                        HL.Let(
+                            [ iId ],
+                            intLit 0L,
+                            HL.Let(
+                                [ outIdxId ],
+                                intLit 0L,
+                                HL.Seq(
+                                    HL.rawBoolWhileLoop
+                                        (rawLt i len)
+                                        (HL.Seq(
+                                            HL.IfRawBool(
+                                                rawNonZero (arrayGetForShape flatHashIntArrayShape hashesArr i),
+                                                HL.Seq(
+                                                    flatArraySet outElemShape outArr outIdx outItem,
+                                                    HL.Set(outIdxId, rawAdd outIdx (intLit 1L))),
+                                                intLit 0L),
+                                            HL.Set(iId, rawAdd i (intLit 1L)))),
+                                    outArr))))
+                let withArrs =
+                    if hasValues then HL.Let([ valsArrId ], flatHashTableValues table, fillLoop) else fillLoop
+                { Expr =
+                    HL.Let(
+                        [ outArrId ],
+                        fsharpFixedArrayAlloc outElemShape (hashTableCount table),
+                        HL.Let(
+                            [ keysArrId ],
+                            flatHashTableKeys table,
+                            HL.Let(
+                                [ hashesArrId ],
+                                flatHashTableHashes table,
+                                withArrs)))
+                  Shape = ArrayValue outElemShape }
             else
-                let kind = if projection.IsSome then DictionaryValue(shape, int32Shape) else HashSetValue shape
-                Lowering.result (hashTableToListValue { Expr = table; Shape = kind })
+                let kind = if hasValues then DictionaryValue(shape, int32Shape) else HashSetValue shape
+                hashTableToListValue { Expr = table; Shape = kind }
         let body =
             HL.Let([ srcId ], cursor.Source,
-                HL.Let([ tableId ], hashTableNew (),
+                HL.Let([ tableId ], flatHashTableNew shape int32Shape hasValues,
                     HL.Let([ curId ], cursor.Start,
                         HL.Seq(HL.rawBoolWhileLoop cursor.HasMore step, output.Expr))))
         return { output with Expr = body }
@@ -10390,16 +11088,19 @@ and private tryLowerByrefOutParamCall env (objOpt: FSharpExpr option) (name: str
                 match dict.Shape with
                 | DictionaryValue(keyShape, valueShape) ->
                     let! key = valueOf env keyExpr
-                    let entryId = freshIdent "tryget_entry"
-                    let entry = HL.Var entryId
+                    let dictId = freshIdent "tryget_dict" |> Ident.withKind ValueKind.Value
+                    let idxId = freshOfShape "tryget_idx" int64Shape
+                    let idx = HL.Var idxId
                     return Some
                         { Expr =
                             HL.Let(
-                                [ entryId ], hashFind keyShape valueShape dict.Expr key.Expr,
-                                HL.IfRawBool(
-                                    rawNonZero entry,
-                                    HL.Seq(HL.Set(outId, hashValueOfEntry keyShape valueShape entry), intLit 1L),
-                                    HL.Seq(HL.Set(outId, zeroValueForShape valueShape), intLit 0L)))
+                                [ dictId ], dict.Expr,
+                                HL.Let(
+                                    [ idxId ], hashFind keyShape valueShape (HL.Var dictId) key.Expr,
+                                    HL.IfRawBool(
+                                        rawGe idx (intLit 0L),
+                                        HL.Seq(HL.Set(outId, flatHashArrayGet valueShape (cellGet flatHashTableShapes 5 (HL.Var dictId)) idx), intLit 1L),
+                                        HL.Seq(HL.Set(outId, zeroValueForShape valueShape), intLit 0L))))
                           Shape = int32Shape }
                 | _ -> return None
             | "TryParse", None, (strExpr :: rest) ->
@@ -10655,15 +11356,43 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (resul
 /// overloads apart.
 and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: string) (parameterTypes: string list) (args: LoweredExpr list) (rawArgExprs: FSharpExpr list) : Lowering<LoweredExpr option> =
     match name, receiver.Shape, args with
-    | "get_Values", DictionaryValue(keyShape, valueShape), [] ->
-        // Mapping the entries invokes an Applier; keep it on the active lowering worklist.
-        let entries = hashTableToListValue receiver
-        let apply : Applier =
-            fun _ args ->
-                match args with
-                | [ entry ] -> Lowering.result { Expr = tupleSlotValue [ keyShape; valueShape ] entry.Expr 1; Shape = valueShape }
-                | _ -> failwith "typed-lower: Dictionary.Values step expects one entry"
-        Lowering.map Some (lowerListMapValueWithResultShape apply valueShape entries)
+    | "get_Values", DictionaryValue(_, valueShape), [] ->
+        let tableId = freshIdent "dict_vals_table" |> Ident.withKind ValueKind.Value
+        let valuesId = freshIdent "dict_vals_arr" |> Ident.withKind ValueKind.Value
+        let hashesId = freshIdent "dict_vals_hashes" |> Ident.withKind ValueKind.Value
+        let idxId = freshOfShape "dict_vals_i" int64Shape
+        let resultId = freshIdent "dict_vals_result" |> Ident.withKind ValueKind.Value
+        let tbl, values, hashes, i, result =
+            HL.Var tableId, HL.Var valuesId, HL.Var hashesId, HL.Var idxId, HL.Var resultId
+        Lowering.result
+            (Some
+                { Expr =
+                    HL.Let(
+                        [ tableId ],
+                        receiver.Expr,
+                        HL.Let(
+                            [ valuesId ],
+                            flatHashTableValues tbl,
+                            HL.Let(
+                                [ hashesId ],
+                                flatHashTableHashes tbl,
+                                HL.Let(
+                                    [ idxId ],
+                                    HL.Op(ISub W64, [ flatHashTableEntryLen tbl; intLit 1L ]),
+                                    HL.Let(
+                                        [ resultId ],
+                                        listNilValue,
+                                        HL.Seq(
+                                            HL.rawBoolWhileLoop
+                                                (HL.Op(ICmp(W64, Ge), [ i; intLit 0L ]))
+                                                (HL.Seq(
+                                                    HL.IfRawBool(
+                                                        rawNonZero (arrayGetForShape flatHashIntArrayShape hashes i),
+                                                        HL.Set(resultId, listConsWithHeadShape (flatHashArrayGet valueShape values i) result valueShape),
+                                                        intLit 0L),
+                                                    HL.Set(idxId, rawSub i (intLit 1L)))),
+                                            result))))))
+                  Shape = ListValue valueShape })
     | _ ->
         Lowering.result (tryLowerTypedInstanceMethodDirect env receiver name parameterTypes args rawArgExprs)
 
@@ -10911,7 +11640,7 @@ and private tryLowerTypedInstanceMethodDirect env (receiver: LoweredExpr) (name:
     | "TryGetValue", DictionaryValue(keyShape, valueShape), [ key ] ->
         Some { Expr = dictionaryTryGetTuple keyShape valueShape receiver.Expr key.Expr; Shape = TupleValue [ int32Shape; valueShape ] }
     | "ContainsKey", DictionaryValue(keyShape, valueShape), [ key ] ->
-        Some { Expr = rawNonZero (hashFind keyShape valueShape receiver.Expr key.Expr); Shape = int32Shape }
+        Some { Expr = rawGe (hashFind keyShape valueShape receiver.Expr key.Expr) (intLit 0L); Shape = int32Shape }
     | "Add", DictionaryValue(keyShape, valueShape), [ key; value ] ->
         Some { Expr = dictionaryAdd keyShape valueShape receiver.Expr key value.Expr; Shape = int32Shape }
     | ("get_Item" | "Item"), DictionaryValue(keyShape, valueShape), [ key ] ->
@@ -10926,10 +11655,13 @@ and private tryLowerTypedInstanceMethodDirect env (receiver: LoweredExpr) (name:
     // `HashSet.Add` adds an element at most once and answers whether it did.
     | "Add", HashSetValue elemShape, [ value ] -> Some { Expr = hashSetAdd elemShape receiver.Expr value.Expr; Shape = int32Shape }
     | "Contains", HashSetValue elemShape, [ item ] ->
-        Some { Expr = rawNonZero (hashFind elemShape int32Shape receiver.Expr item.Expr); Shape = int32Shape }
+        Some { Expr = rawGe (hashSetFind elemShape receiver.Expr item.Expr) (intLit 0L); Shape = int32Shape }
     | "Remove", HashSetValue elemShape, [ item ] ->
-        Some { Expr = HL.PlainClosureCall(HL.Var (hashTableFnsOf elemShape int32Shape).Remove, [ receiver.Expr; item.Expr ]); Shape = int32Shape }
-    | "Clear", (HashSetValue _ | DictionaryValue _), [] -> Some { Expr = hashTableClear receiver.Expr; Shape = int32Shape }
+        Some { Expr = HL.PlainClosureCall(HL.Var (hashSetFnsOf elemShape).Remove, [ receiver.Expr; item.Expr ]); Shape = int32Shape }
+    | "Clear", DictionaryValue(keyShape, valueShape), [] ->
+        Some { Expr = flatHashTableClear keyShape valueShape true receiver.Expr; Shape = int32Shape }
+    | "Clear", HashSetValue elemShape, [] ->
+        Some { Expr = flatHashTableClear elemShape int32Shape false receiver.Expr; Shape = int32Shape }
     // --- ResizeArray / Stack (array-backed) --------------------------------------------------------
     | "Add", (ResizeArrayValue elemShape | StackValue elemShape), [ value ] ->
         Some { Expr = resizeArrayPushValue elemShape receiver.Expr value.Expr; Shape = int32Shape }

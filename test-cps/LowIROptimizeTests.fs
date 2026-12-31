@@ -859,21 +859,68 @@ let private testImmutableFieldAndLengthValueNumbering () =
 
 let private testImmutableReadValueNumberingStopsAtEffectBoundary () =
     let fieldGet = LowBuiltin "fsharp_private_immutable_field_get_unchecked"
+    let privateFieldGet = LowBuiltin "fsharp_private_immutable_field_get"
+    let listHead = LowBuiltin "fsharp_list_head"
+    let listTail = LowBuiltin "fsharp_list_tail"
     let stringLength = LowBuiltin "fsharp_string_length_unchecked_value"
     let body =
         LetPrim(r 0, fieldGet, [Vreg (r 10); Lit 2L],
-            LetPrim(r 1, stringLength, [Vreg (r 20)],
-                LetPrim(r 2, LowBuiltin "fsharp_private_field_set_smi", [Vreg (r 11); Lit 1L; Lit 9L],
-                    LetPrim(r 3, fieldGet, [Vreg (r 10); Lit 2L],
+            LetPrim(r 1, privateFieldGet, [Vreg (r 10); Lit 3L],
+                LetPrim(r 2, listHead, [Vreg (r 12)],
+                    LetPrim(r 3, listTail, [Vreg (r 12)],
                         LetPrim(r 4, stringLength, [Vreg (r 20)],
-                            Return(Vreg (r 4)))))))
+                            LetPrim(r 5, LowBuiltin "fsharp_private_field_set_smi", [Vreg (r 11); Lit 1L; Lit 9L],
+                                LetPrim(r 6, fieldGet, [Vreg (r 10); Lit 2L],
+                                    LetPrim(r 7, privateFieldGet, [Vreg (r 10); Lit 3L],
+                                        LetPrim(r 8, listHead, [Vreg (r 12)],
+                                            LetPrim(r 9, listTail, [Vreg (r 12)],
+                                                LetPrim(r 13, stringLength, [Vreg (r 20)],
+                                                    Return(Vreg (r 13)))))))))))))
 
     let optimized, stats = optimize body
     expect
-        "LowIR does not value-number immutable reads across effect boundaries"
-        (stats.PrimitiveCseReuses = 0L
+        "LowIR stops mutable/weak/root field reads at effect boundaries while reusing immutable non-root string length"
+        (stats.PrimitiveCseReuses = 1L
          && countPrim fieldGet optimized = 2
-         && countPrim stringLength optimized = 2)
+         && countPrim privateFieldGet optimized = 2
+         && countPrim listHead optimized = 2
+         && countPrim listTail optimized = 2
+         && countPrim stringLength optimized = 1)
+
+let private testLowOpDoesNotCrossAllocOrMultiLabel () =
+    let add = LowOp(IAdd W64)
+    let mul = LowOp(IMul W64)
+    let strLen = LowBuiltin "fsharp_string_length_value"
+    let acrossNewArray =
+        LetPrim(r 0, add, [Vreg (r 10); Vreg (r 11)],
+            LetPrim(r 1, strLen, [Vreg (r 12)],
+                LetJsNewArray(r 2, [Vreg (r 10)],
+                    LetPrim(r 3, add, [Vreg (r 10); Vreg (r 11)],
+                        LetPrim(r 4, strLen, [Vreg (r 12)],
+                            LetPrim(r 5, mul, [Vreg (r 0); Vreg (r 3)],
+                                LetPrim(r 6, mul, [Vreg (r 4); Vreg (r 5)],
+                                    Return(Vreg (r 6)))))))))
+    let acrossMultiLabel =
+        LetPrim(r 0, add, [Vreg (r 10); Vreg (r 11)],
+            LetPrim(r 1, strLen, [Vreg (r 12)],
+                MultiLabel [
+                    "entry", [],
+                        LetPrim(r 3, add, [Vreg (r 10); Vreg (r 11)],
+                            LetPrim(r 4, strLen, [Vreg (r 12)],
+                                LetPrim(r 5, mul, [Vreg (r 0); Vreg (r 3)],
+                                    LetPrim(r 6, mul, [Vreg (r 4); Vreg (r 5)],
+                                        Return(Vreg (r 6))))))
+                ]))
+    let optArr, statsArr = optimize acrossNewArray
+    let optMl, statsMl = optimize acrossMultiLabel
+    expect
+        "LowIR clears LowOp across allocating nodes and MultiLabel while keeping immutable non-root string length"
+        (statsArr.PrimitiveCseReuses = 1L
+         && countPrim add optArr = 2
+         && countPrim strLen optArr = 1
+         && statsMl.PrimitiveCseReuses = 1L
+         && countPrim add optMl = 2
+         && countPrim strLen optMl = 1)
 
 let private testIntegerIdentities () =
     let x = Vreg (ri 0)
@@ -3588,6 +3635,7 @@ let runAll () =
       testEffectBoundary
       testImmutableFieldAndLengthValueNumbering
       testImmutableReadValueNumberingStopsAtEffectBoundary
+      testLowOpDoesNotCrossAllocOrMultiLabel
       testIntegerIdentities
       testInductionJump
       testLiteralLowOpFolding

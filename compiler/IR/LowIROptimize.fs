@@ -305,6 +305,53 @@ let private purePrimitiveCanDrop = function
 let private pureCseBuiltin (name: string) =
     BuiltinMetadata.isLowIrCseBuiltinName name
 
+// Strictly immutable, non-root reads whose value never changes across effects or moving GC.
+// Kept local to LowIROptimize.fs so BuiltinMetadata.PackBuiltinFacts stays unchanged.
+// CRITICAL:
+// - Excludes "fsharp_private_immutable_field_get*" (LayoutEmit.fs ignores fieldIsMutable
+//   and TypedLower.fs slotBitsOf reads GC-cleared weak slots with them).
+// - Excludes "fsharp_list_head" / "fsharp_list_tail" (ResultIsRoot: avoid extending
+//   heap-reference live ranges across GC safepoints).
+// - Excludes all LowOp _ (QuoteLang lowers toAbsolute/absPtr = offset + heapBase and
+//   zext32To64 to LowOp; keeping them across GC safepoints or MultiLabel reuses stale
+//   from-space pointers under JS_GC_POISON=2 -> SIGSEGV RC=139).
+let private pureImmutableCseBuiltin (name: string) =
+    match name with
+    | "str_eq"
+    | "fsharp_array_len_smi"
+    | "fsharp_byte_array_len_smi"
+    | "fsharp_char_is_css_ident_char_ascii"
+    | "fsharp_char_is_css_ident_start_ascii"
+    | "fsharp_char_is_digit_ascii"
+    | "fsharp_char_is_hex_digit_ascii"
+    | "fsharp_char_is_html_attr_name_ascii"
+    | "fsharp_char_is_html_ident_char_ascii"
+    | "fsharp_char_is_html_ident_start_ascii"
+    | "fsharp_char_is_letter_ascii"
+    | "fsharp_char_is_letter_or_digit_ascii"
+    | "fsharp_char_is_whitespace_ascii"
+    | "fsharp_private_union_tag"
+    | "fsharp_string_ends_with_lit"
+    | "fsharp_string_ends_with_lower_lit"
+    | "fsharp_string_eq_lit"
+    | "fsharp_string_eq_lit_value"
+    | "fsharp_string_eq_lower_lit"
+    | "fsharp_string_index_of_char"
+    | "fsharp_string_length_unchecked_value"
+    | "fsharp_string_length_value"
+    | "fsharp_string_starts_with_lit"
+    | "fsharp_string_starts_with_lower_lit"
+    | "fsharp_union_tag"
+    | "fsharp_string_char_code_at"
+    | "fsharp_string_char_code_at_unchecked"
+    | "fsharp_string_hash"
+    | "fsharp_string_compare_ordinal"
+    | "fsharp_string_equals"
+    | "fsharp_string_ends_with"
+    | "fsharp_string_starts_with"
+    | "fsharp_ucd_data_length" -> true
+    | _ -> false
+
 let private purePrimitiveCanCse = function
     | LowOp _ as prim -> purePrimitiveCanDrop prim
     | LowIntrinsic _
@@ -312,6 +359,15 @@ let private purePrimitiveCanCse = function
     | prim ->
         match primopBuiltinName prim with
         | Some name -> pureCseBuiltin name
+        | None -> false
+
+let private purePrimitiveIsImmutable = function
+    | LowOp _
+    | LowIntrinsic _
+    | LowJsOp _ -> false
+    | prim ->
+        match primopBuiltinName prim with
+        | Some name -> pureImmutableCseBuiltin name
         | None -> false
 
 let private primitivePreservesLocalFacts = function
@@ -886,17 +942,52 @@ let private exprUsesVReg target expr =
 
 let smiFoldExprUsesVReg target expr = exprUsesVReg target expr
 
+let private iterMultiLabelDefinedVRegs (blocks: (string * VReg list * Expr) list) (onDef: VReg -> unit) =
+    let work = System.Collections.Generic.Stack<Expr>()
+    for _, pars, body in blocks do
+        for p in pars do onDef p
+        work.Push body
+    while work.Count <> 0 do
+        let node = work.Pop()
+        match node with
+        | Loop(loopVars, _, _, body, after) ->
+            for lv in loopVars do onDef lv
+            work.Push after
+            work.Push body
+        | _ ->
+            match successors node with
+            | OneBody(ValueSome v, b) ->
+                onDef v
+                work.Push b
+            | OneBody(ValueNone, b) ->
+                work.Push b
+            | TwoBodies(a, b) ->
+                work.Push b
+                work.Push a
+            | BlockBodies inner ->
+                for _, pars, b in inner do
+                    for p in pars do onDef p
+                    work.Push b
+            | NoBodies -> ()
+
+let private collectMultiLabelDefinedVRegs (blocks: (string * VReg list * Expr) list) =
+    let defined = System.Collections.Generic.HashSet<VReg>()
+    iterMultiLabelDefinedVRegs blocks (fun v -> defined.Add v |> ignore)
+    defined
+
 let private invalidateVReg
     target
     (aliasState: ScopedDictionary<VReg, Atom>)
-    (cseState: ScopedDictionary<PrimitiveCseKey, VReg>)
+    (pureCseState: ScopedDictionary<PrimitiveCseKey, VReg>)
+    (mutableCseState: ScopedDictionary<PrimitiveCseKey, VReg>)
     (aggregateState: ScopedDictionary<VReg, Atom array>)
     (closureState: ScopedDictionary<VReg, ClosureRecordInfo>)
     (closureDispatchState: ScopedDictionary<VReg, ClosureDispatchStage>)
     =
     aliasState.Remove target
     aliasState.Invalidate target
-    cseState.Invalidate target
+    pureCseState.Invalidate target
+    mutableCseState.Invalidate target
     aggregateState.Remove target
     aggregateState.Invalidate target
     closureState.Remove target
@@ -930,7 +1021,8 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
     let results = System.Collections.Generic.Stack<Expr>()
     let rec go
         (aliasState: ScopedDictionary<VReg, Atom>)
-        (cseState: ScopedDictionary<PrimitiveCseKey, VReg>)
+        (pureCseState: ScopedDictionary<PrimitiveCseKey, VReg>)
+        (mutableCseState: ScopedDictionary<PrimitiveCseKey, VReg>)
         (aggregateState: ScopedDictionary<VReg, Atom array>)
         (closureState: ScopedDictionary<VReg, ClosureRecordInfo>)
         (closureDispatchState: ScopedDictionary<VReg, ClosureDispatchStage>)
@@ -945,16 +1037,17 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
             result
         let substList atoms = List.map subst atoms
         let bind v =
-            invalidateVReg v aliasState cseState aggregateState closureState closureDispatchState
+            invalidateVReg v aliasState pureCseState mutableCseState aggregateState closureState closureDispatchState
             rangeState.Remove v
         let bindInferredRange v prim args =
             bindRange rangeState v (tryInferRange ranges prim args)
         let clearEffectFacts () =
-            cseState.Clear()
+            mutableCseState.Clear()
             aggregateState.Clear()
             closureDispatchState.Clear()
         let addAlias v atom = aliasState.Set(v, atom)
-        let addCse key v = cseState.Set(key, v)
+        let addCse isPure key v =
+            if isPure then pureCseState.Set(key, v) else mutableCseState.Set(key, v)
         let addAggregate v fields = aggregateState.Set(v, fields)
 
         let frames = ResizeArray<Expr -> Expr>()
@@ -1024,8 +1117,12 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                 let continueWithLetPrim prim' args'' =
                     bindInferredRange v prim' args''
                     if purePrimitiveCanCse prim' then
+                        let isPure = purePrimitiveIsImmutable prim'
                         let key = { Prim = prim'; Args = args'' }
-                        match cseState.Data.TryGetValue key with
+                        let found =
+                            if isPure then pureCseState.Data.TryGetValue key
+                            else mutableCseState.Data.TryGetValue key
+                        match found with
                         | true, existing ->
                             stats <- { stats with PrimitiveCseReuses = stats.PrimitiveCseReuses + 1L }
                             bindRange rangeState v (atomRange ranges (Vreg existing))
@@ -1037,7 +1134,7 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                             // The expression reads the old binding. After an
                             // in-place update its key would name the new one.
                             if not (List.exists (function Vreg arg -> arg = v | _ -> false) args'') then
-                                addCse key v
+                                addCse isPure key v
                             recordDispatchPrim v prim' args''
                             frames.Add(fun b -> LetPrim(v, prim', args'', b))
                     else
@@ -1371,18 +1468,20 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
             work.Push second
             work.Push first
         let fresh body =
-            go (newAliasFacts()) (newCseFacts()) (newAggregateFacts()) (newClosureFacts()) (newClosureDispatchFacts()) (newRangeFacts()) body
+            go (newAliasFacts()) (newCseFacts()) (newCseFacts()) (newAggregateFacts()) (newClosureFacts()) (newClosureDispatchFacts()) (newRangeFacts()) body
         let withRollback visit =
             fun () ->
                 let aliasMark = aliasState.Checkpoint()
-                let cseMark = cseState.Checkpoint()
+                let pureCseMark = pureCseState.Checkpoint()
+                let mutableCseMark = mutableCseState.Checkpoint()
                 let aggregateMark = aggregateState.Checkpoint()
                 let closureMark = closureState.Checkpoint()
                 let dispatchMark = closureDispatchState.Checkpoint()
                 let rangeMark = rangeState.Checkpoint()
                 work.Push(fun () ->
                     aliasState.Rollback aliasMark
-                    cseState.Rollback cseMark
+                    pureCseState.Rollback pureCseMark
+                    mutableCseState.Rollback mutableCseMark
                     aggregateState.Rollback aggregateMark
                     closureState.Rollback closureMark
                     closureDispatchState.Rollback dispatchMark
@@ -1394,8 +1493,8 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                 let raw = match current with CaseRawBool _ -> true | _ -> false
                 let cond' = subst cond
                 pair (rebuildCase raw cond')
-                    (withRollback (fun () -> go aliasState cseState aggregateState closureState closureDispatchState rangeState thn))
-                    (fun () -> go aliasState cseState aggregateState closureState closureDispatchState rangeState els)
+                    (withRollback (fun () -> go aliasState pureCseState mutableCseState aggregateState closureState closureDispatchState rangeState thn))
+                    (fun () -> go aliasState pureCseState mutableCseState aggregateState closureState closureDispatchState rangeState els)
 
             | Label(name, body) ->
                 work.Push(fun () -> finish (Label(name, results.Pop())))
@@ -1408,24 +1507,38 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                         inferMultiLabelParamRanges blocks
                     else
                         Map.empty
+                let multiLabelDefs =
+                    if pureCseState.Data.Count > 0 then collectMultiLabelDefinedVRegs blocks else null
+                let outerPureMark =
+                    if not (isNull multiLabelDefs) then
+                        let mark = pureCseState.Checkpoint()
+                        for v in multiLabelDefs do pureCseState.Invalidate v
+                        mark
+                    else
+                        -1
                 let reversed = List.rev blocks
                 work.Push(fun () ->
                     let mutable rebuilt = []
                     for name, pars, _ in reversed do
                         rebuilt <- (name, pars, results.Pop()) :: rebuilt
                     finish (MultiLabel rebuilt))
+                if outerPureMark >= 0 then
+                    work.Push(fun () -> pureCseState.Rollback outerPureMark)
                 for name, pars, body in reversed do
                     work.Push(fun () ->
                         let aliases' = newAliasFacts()
-                        let cse' = newCseFacts()
+                        let pureCse' = pureCseState
+                        let mutableCse' = newCseFacts()
                         let ranges' = newRangeFacts()
                         let dispatch' = newClosureDispatchFacts()
                         let aggregateFields' =
                             if carryAggregateFields then aggregateState else newAggregateFacts()
                         let closures' = closureState
+                        let pureMark = pureCse'.Checkpoint()
                         let aggregateMark = aggregateFields'.Checkpoint()
                         let closureMark = closures'.Checkpoint()
                         work.Push(fun () ->
+                            pureCse'.Rollback pureMark
                             aggregateFields'.Rollback aggregateMark
                             closures'.Rollback closureMark)
                         match Map.tryFind name labelParamRanges with
@@ -1435,8 +1548,8 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                                 if List.contains p pars then ranges'.Set(p, range))
                         | None -> ()
                         for p in pars do
-                            invalidateVReg p aliases' cse' aggregateFields' closures' dispatch'
-                        go aliases' cse' aggregateFields' closures' dispatch' ranges' body)
+                            invalidateVReg p aliases' pureCse' mutableCse' aggregateFields' closures' dispatch'
+                        go aliases' pureCse' mutableCse' aggregateFields' closures' dispatch' ranges' body)
 
             | Loop(loopVars, initValues, condition, body, after) ->
                 let initValues' = substList initValues
@@ -1466,7 +1579,7 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
             | _ ->
                 finish current
 
-    go (newAliasFacts()) (newCseFacts()) (newAggregateFacts()) (newClosureFacts()) (newClosureDispatchFacts()) (newRangeFacts()) expr
+    go (newAliasFacts()) (newCseFacts()) (newCseFacts()) (newAggregateFacts()) (newClosureFacts()) (newClosureDispatchFacts()) (newRangeFacts()) expr
     while work.Count > 0 do (work.Pop())()
     let result = results.Pop()
     (if not uncountedRewrite && stats = emptyStats then expr else result), stats
@@ -2810,11 +2923,202 @@ let private readBodyPassSwitches () =
       CompareBranchExposure = compareBranchExposureEnabled()
       JumpLabelCleanup = jumpLabelCleanupEnabled() }
 
+let private licmEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_LICM") <> "0"
+
+// Short-circuit label search without allocating a HashSet/list per block.
+let private exprReferencesLabel (target: string) (expr: Expr) : bool =
+    let work = System.Collections.Generic.Stack<Expr>()
+    let mutable found = false
+    work.Push expr
+    while not found && work.Count <> 0 do
+        match work.Pop() with
+        | Goto name | GotoArgs(name, _) ->
+            if name = target then found <- true
+        | LetAtom(_, _, body)
+        | LetPrim(_, _, _, body)
+        | LetLoad(_, _, _, body)
+        | Store(_, _, _, body)
+        | LetPtrAdd(_, _, _, body)
+        | LetHeapLoad(_, _, _, _, body)
+        | HeapStore(_, _, _, _, body)
+        | LetAllocPtr(_, body)
+        | SetAllocPtr(_, body)
+        | LetFuncAddr(_, _, body)
+        | LetArgCount(_, body)
+        | LetArgsBase(_, body)
+        | LetICGet(_, _, _, _, body)
+        | LetICSet(_, _, _, _, _, _, _, body)
+        | Call(_, _, _, body)
+        | CallIndirect(_, _, _, body)
+        | CallDirect(_, _, _, body)
+        | JsCall(_, _, _, _, body)
+        | JsCallIndirect(_, _, _, _, body)
+        | Label(_, body)
+        | PopCatch body
+        | LetJsNewArray(_, _, body)
+        | LetHeapRecord(_, _, _, body) ->
+            work.Push body
+        | PushCatch(handlerLabel, body) ->
+            if handlerLabel = target then found <- true
+            else work.Push body
+        | PushCatchFrame(_, handlerLabel, body, afterBody) ->
+            if handlerLabel = target then found <- true
+            else
+                work.Push afterBody
+                work.Push body
+        | Throw(contLabel, _) ->
+            if contLabel = target then found <- true
+        | CaseTaggedBool(_, thn, els)
+        | CaseRawBool(_, thn, els) ->
+            work.Push els
+            work.Push thn
+        | MultiLabel blocks ->
+            for _, _, body in blocks do work.Push body
+        | Loop(_, _, _, body, after) ->
+            work.Push after
+            work.Push body
+        | Return _
+        | ThrowWithUnwind _ ->
+            ()
+    found
+
+// CRITICAL:
+// - Strictly excludes "fsharp_private_immutable_field_get*" (not immutable in frontend emit).
+// - Only hoists LowOp when dst and all Vreg operands are ValueKind.Int so Ref/Value
+//   operands (e.g. QuoteLang absPtr = ref + heapBase) are never hoisted across GC.
+let private canHoistLicmPrim (dst: VReg) prim (args: Atom list) =
+    match prim with
+    | LowOp op ->
+        Op.isTotal op
+        && dst.Kind = ValueKind.Int
+        && (args |> List.forall (function Lit _ -> true | Vreg a -> a.Kind = ValueKind.Int))
+    | LowIntrinsic _
+    | LowJsOp _ -> false
+    | prim ->
+        match primopBuiltinName prim with
+        | Some ("fsharp_array_len_smi"
+              | "fsharp_byte_array_len_smi"
+              | "fsharp_string_length_value"
+              | "fsharp_string_length_unchecked_value"
+              | "fsharp_ucd_data_length") -> true
+        | _ -> false
+
+let private hoistLoopInvariants expr =
+    if not (licmEnabled()) then
+        expr
+    else
+        let rec hasCandidate = function
+            | LetPrim(v, prim, args, rest) -> canHoistLicmPrim v prim args || hasCandidate rest
+            | LetAtom(_, _, rest) -> hasCandidate rest
+            | _ -> false
+        let findBlockIndex blocks target =
+            let mutable idx = 0
+            let mutable found = -1
+            let mutable rest = blocks
+            while found < 0 && not (List.isEmpty rest) do
+                let n, _, _ = rest.Head
+                if n = target then found <- idx
+                idx <- idx + 1
+                rest <- rest.Tail
+            found
+        let hoistGroup group blocks =
+            let targetIdx, entryTrampoline =
+                match blocks with
+                | (entryName, [], Goto target) :: rest ->
+                    let idx = findBlockIndex rest target
+                    if idx >= 0 then idx + 1, Some entryName else 0, None
+                | _ :: _ -> 0, None
+                | [] -> -1, None
+            if targetIdx < 0 then
+                group
+            else
+                let headerName, _, headerBody = blocks.[targetIdx]
+                // Bail out before any label/def scan when the header prefix has no hoistable prim.
+                if not (hasCandidate headerBody) then
+                    group
+                elif entryTrampoline |> Option.exists (fun entryName ->
+                        blocks |> List.exists (fun (_, _, b) -> exprReferencesLabel entryName b)) then
+                    group
+                elif not (blocks |> List.exists (fun (_, _, b) -> exprReferencesLabel headerName b)) then
+                    group
+                else
+                    let defCounts = System.Collections.Generic.Dictionary<VReg, int>()
+                    iterMultiLabelDefinedVRegs blocks (fun v ->
+                        match defCounts.TryGetValue v with
+                        | true, count -> defCounts.[v] <- count + 1
+                        | false, _ -> defCounts.[v] <- 1)
+                    let allParams = System.Collections.Generic.HashSet<VReg>()
+                    for _, ps, _ in blocks do
+                        for p in ps do allParams.Add p |> ignore
+                    let hoisted = ResizeArray<VReg * Primop * Atom list>()
+                    let hoistedDefs = System.Collections.Generic.HashSet<VReg>()
+                    let skipped = ResizeArray<Expr -> Expr>()
+                    let skippedDefs = System.Collections.Generic.HashSet<VReg>()
+                    let skippedUses = System.Collections.Generic.HashSet<VReg>()
+                    let mutable sawNonTotalSkipped = false
+                    let rec scanPrefix cur =
+                        match cur with
+                        | LetPrim(v, prim, args, rest) ->
+                            let isTotal = purePrimitiveCanDrop prim
+                            let argsInvariant =
+                                args |> List.forall (function
+                                    | Lit _ -> true
+                                    | Vreg a ->
+                                        hoistedDefs.Contains a
+                                        || (not (defCounts.ContainsKey a) && not (skippedDefs.Contains a)))
+                            let selfRef = args |> List.exists (function Vreg a -> a = v | Lit _ -> false)
+                            let uniqueDef =
+                                match defCounts.TryGetValue v with
+                                | true, 1 -> true
+                                | _ -> false
+                            let vSafe =
+                                uniqueDef
+                                && not (allParams.Contains v)
+                                && not (skippedDefs.Contains v)
+                                && not (skippedUses.Contains v)
+                                && not selfRef
+                            if canHoistLicmPrim v prim args && (isTotal || not sawNonTotalSkipped) && argsInvariant && vSafe then
+                                hoisted.Add(v, prim, args)
+                                hoistedDefs.Add v |> ignore
+                                scanPrefix rest
+                            else
+                                if not isTotal then sawNonTotalSkipped <- true
+                                skippedDefs.Add v |> ignore
+                                for a in args do
+                                    match a with Vreg r -> skippedUses.Add r |> ignore | Lit _ -> ()
+                                skipped.Add(fun b -> LetPrim(v, prim, args, b))
+                                scanPrefix rest
+                        | LetAtom(v, atom, rest) ->
+                            skippedDefs.Add v |> ignore
+                            match atom with Vreg r -> skippedUses.Add r |> ignore | Lit _ -> ()
+                            skipped.Add(fun b -> LetAtom(v, atom, b))
+                            scanPrefix rest
+                        | other -> other
+                    let tail = scanPrefix headerBody
+                    if hoisted.Count = 0 then
+                        group
+                    else
+                        let mutable rebuiltHeader = tail
+                        for i = skipped.Count - 1 downto 0 do
+                            rebuiltHeader <- skipped.[i] rebuiltHeader
+                        let rebuiltBlocks =
+                            blocks |> List.mapi (fun i (n, p, b) ->
+                                if i = targetIdx then n, p, rebuiltHeader
+                                else n, p, b)
+                        let mutable wrapped = MultiLabel rebuiltBlocks
+                        for i = hoisted.Count - 1 downto 0 do
+                            let v, prim, args = hoisted.[i]
+                            wrapped <- LetPrim(v, prim, args, wrapped)
+                        wrapped
+        rewriteLabelGroups hoistGroup expr
+
 let private optimizeBodyOnce (switches: BodyPassSwitches) pars body =
     let preCseBody, preCseStats = runPackPasses packPassesBeforeCse body
     let cseBody, cseStats =
         if switches.PrimitiveCse then
-            cseExpr switches.CseBuiltinRules switches.FoldSignClean switches.DevirtClosureTargets preCseBody
+            let c, cs = cseExpr switches.CseBuiltinRules switches.FoldSignClean switches.DevirtClosureTargets preCseBody
+            hoistLoopInvariants c, cs
         else
             preCseBody, emptyStats
     let postCseBody, postCseStats = runPackPasses packPassesAfterCse cseBody

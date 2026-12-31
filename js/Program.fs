@@ -996,6 +996,13 @@ let resetEngineForTesting () =
     Js.IR.LowCodeGen.resetProcessLocalJitStateForTesting()
     Js.Asm.Jit.JitCompiler.ResetExecIntervals()
     globalTestJit <- None
+    match runtimeImage with
+    | Some img -> Js.Runtime.Snapshot.releaseImageNativeBuffers img
+    | None -> ()
+    match browserRuntimeImage with
+    | Some img when not (runtimeImage |> Option.exists (fun r -> obj.ReferenceEquals(r, img))) ->
+        Js.Runtime.Snapshot.releaseImageNativeBuffers img
+    | _ -> ()
     runtimeImage <- None
     browserRuntimeImage <- None
     worldReadyForBrowserImage <- false

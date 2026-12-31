@@ -990,6 +990,11 @@ let slottedOptionSome (elemShape: ValueShape) (value: HL.Expr) : HL.Expr =
 let slottedOptionGet (elemShape: ValueShape) (receiver: HL.Expr) : HL.Expr =
     if compactRecordFieldIsTwoSlot elemShape then
         compactRecordTwoSlotGet elemShape false receiver 1L
+    elif not (aggregateSlotIsGcRoot elemShape) then
+        let raw = fsharpFieldGet FieldOps.FSharpPrivateImmutableFieldGetSmi receiver 1L
+        match elemShape with
+        | IntValue(W32, Unsigned) -> HL.Op(IAnd W64, [ raw; intLit 0xFFFFFFFFL ])
+        | _ -> narrowIntAfterRawLoad elemShape raw
     else
         aggregateSlotLoadExprForShape elemShape (compactUnionField receiver 0)
 

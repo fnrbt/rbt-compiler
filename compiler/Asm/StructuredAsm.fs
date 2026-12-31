@@ -869,6 +869,16 @@ let emitWithSites (backend: IBackend) (func: CFunc) : byte[] * Masm.ExternalSite
     let code, externals, _, labels, _ = emitCore backend func
     code, List.ofSeq externals, labels
 
+/// Emit a CFG: code, its out-of-buffer sites (absolute call targets and
+/// address slots; write with `JitCompiler.WriteCodeWithSites`), label offsets,
+/// and safepoint code offsets (`SafepointMark` id -> byte offset in `code`).
+let emitWithSitesAndSafepoints
+    (backend: IBackend)
+    (func: CFunc)
+    : byte[] * Masm.ExternalSite list * Map<string, int> * Map<int, int> =
+    let code, externals, _, labels, safepoints = emitCore backend func
+    code, List.ofSeq externals, labels, safepoints
+
 let emit (backend: IBackend) (func: CFunc) : byte[] =
     let (code, _, _, _, _) = emitCore backend func
     code

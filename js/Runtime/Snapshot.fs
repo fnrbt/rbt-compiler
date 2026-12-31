@@ -1110,6 +1110,48 @@ let private readNameSymbolsSnapshot (r: BinaryReader) : Js.Runtime.NameSymbols.S
       TableBytes = readByteArray r
       MapBytes = readByteArray r }
 
+let private mappedDataRegionsLock = obj()
+let private mappedDataRegions =
+    System.Collections.Generic.Dictionary<nativeint, struct (nativeint * unativeint)>()
+
+let private dataMmapEnabled () =
+    Js.Asm.Memory.isLinux
+    && PageSize > 0L
+    && (PageSize &&& (PageSize - 1L)) = 0L
+    && Environment.GetEnvironmentVariable "JS_SNAPSHOT_MMAP_DATA" <> "0"
+
+/// Map the immutable runtime-image payload slice read-only with MAP_PRIVATE so
+/// workers share clean pages via the OS page cache instead of allocating and
+/// reading private copies. Always returns None on non-Linux or mmap failure so
+/// callers fall back cleanly to AllocHGlobal + ReadExactly.
+let private tryMapRuntimeImagePayload
+    (fs: FileStream)
+    (payloadStart: int64)
+    (byteLen: int64)
+    : struct (nativeint * unativeint * int64) option =
+    if not (dataMmapEnabled ()) || byteLen <= 0L || payloadStart < 0L || payloadStart + byteLen > fs.Length then
+        None
+    else
+        let alignedOffset = payloadStart &&& ~~~(PageSize - 1L)
+        let delta = payloadStart - alignedOffset
+        let mapLen = pageAlign (delta + byteLen)
+        if mapLen <= 0L then
+            None
+        else
+            let fd = int (fs.SafeFileHandle.DangerousGetHandle())
+            let p =
+                Js.Asm.Memory.Unix.mmap(
+                    0n,
+                    unativeint mapLen,
+                    Js.Asm.Memory.Unix.PROT_READ,
+                    Js.Asm.Memory.Unix.MAP_PRIVATE,
+                    fd,
+                    alignedOffset)
+            if p = nativeint -1 then
+                None
+            else
+                Some struct (p, unativeint mapLen, alignedOffset)
+
 let private readNativeBuffer (fs: FileStream) (r: BinaryReader) : Js.Runtime.RuntimeImageData.NativeBuffer =
     let len = readU32 r
     let len64 = int64 len
@@ -1127,14 +1169,67 @@ let private readNativeBuffer (fs: FileStream) (r: BinaryReader) : Js.Runtime.Run
             Marshal.FreeHGlobal(ptr)
             reraise ()
 
+let private readNativeBufferFromStreamOrMap
+    (fs: FileStream)
+    (r: BinaryReader)
+    (payloadEnd: int64)
+    (mapping: struct (nativeint * unativeint * int64) option)
+    : Js.Runtime.RuntimeImageData.NativeBuffer =
+    match mapping with
+    | Some struct (mapBase, _, alignedOffset) ->
+        let len = readU32 r
+        let len64 = int64 len
+        let pos = fs.Position
+        if len64 > payloadEnd - pos || len64 > fs.Length - pos || len64 > int64 Int32.MaxValue then
+            failwithf "Snapshot truncated in native buffer (len=%d)" len64
+        let n = int len
+        if n = 0 then
+            Js.Runtime.RuntimeImageData.emptyNativeBuffer
+        else
+            let relOffset = pos - alignedOffset
+            if relOffset < 0L then
+                failwithf "Snapshot native buffer offset before mmap base (pos=%d, aligned=%d)" pos alignedOffset
+            let dataPtr = mapBase + nativeint relOffset
+            fs.Seek(len64, SeekOrigin.Current) |> ignore
+            { Ptr = dataPtr; Length = n }
+    | None ->
+        readNativeBuffer fs r
+
 let private freeNativeBuffer (buf: Js.Runtime.RuntimeImageData.NativeBuffer) =
     if buf.Ptr <> 0n then Marshal.FreeHGlobal(buf.Ptr)
+
+/// Release native buffers owned by a loaded runtime image, unmapping shared
+/// MAP_PRIVATE regions once per base address or freeing AllocHGlobal fallbacks.
+let releaseImageNativeBuffers (image: Js.Runtime.RuntimeImageData.Image) : unit =
+    let buffers = [| image.HeapNative; image.PermanentNative; image.ShapeNative; image.ValidityNative |]
+    let unmapList = System.Collections.Generic.List<struct (nativeint * unativeint)>()
+    let freeList = System.Collections.Generic.List<nativeint>()
+    lock mappedDataRegionsLock (fun () ->
+        let seenBases = System.Collections.Generic.HashSet<nativeint>()
+        for buf in buffers do
+            if buf.Ptr <> 0n then
+                match mappedDataRegions.TryGetValue buf.Ptr with
+                | true, struct (mapBase, mapLen) ->
+                    mappedDataRegions.Remove buf.Ptr |> ignore
+                    if seenBases.Add mapBase then
+                        unmapList.Add(struct (mapBase, mapLen))
+                | false, _ ->
+                    freeList.Add buf.Ptr)
+    for struct (mapBase, mapLen) in unmapList do
+        Js.Asm.Memory.Unix.munmap(mapBase, mapLen) |> ignore
+    for ptr in freeList do
+        Marshal.FreeHGlobal(ptr)
 
 let private readRuntimeImageCore (useNativeBuffers: bool) (fs: FileStream option) (r: BinaryReader) : Js.Runtime.RuntimeImageData.Image =
     let byteLen = readI64 r
     let payloadStart = r.BaseStream.Position
     if byteLen < 0L || byteLen > r.BaseStream.Length - payloadStart then
         failwithf "Snapshot truncated in runtime image (len=%d)" byteLen
+    let payloadEnd = payloadStart + byteLen
+    let mapping =
+        match useNativeBuffers, fs with
+        | true, Some stream -> tryMapRuntimeImagePayload stream payloadStart byteLen
+        | _ -> None
     let mutable heapNative = Js.Runtime.RuntimeImageData.emptyNativeBuffer
     let mutable permNative = Js.Runtime.RuntimeImageData.emptyNativeBuffer
     let mutable shapeNative = Js.Runtime.RuntimeImageData.emptyNativeBuffer
@@ -1150,7 +1245,7 @@ let private readRuntimeImageCore (useNativeBuffers: bool) (fs: FileStream option
         let heapBytes =
             match useNativeBuffers, fs with
             | true, Some stream ->
-                heapNative <- readNativeBuffer stream r
+                heapNative <- readNativeBufferFromStreamOrMap stream r payloadEnd mapping
                 [||]
             | _ -> readByteArray r
         let objectBitsBytes = readByteArray r
@@ -1160,19 +1255,19 @@ let private readRuntimeImageCore (useNativeBuffers: bool) (fs: FileStream option
         let permanentBytes =
             match useNativeBuffers, fs with
             | true, Some stream ->
-                permNative <- readNativeBuffer stream r
+                permNative <- readNativeBufferFromStreamOrMap stream r payloadEnd mapping
                 [||]
             | _ -> readByteArray r
         let shapeBytes =
             match useNativeBuffers, fs with
             | true, Some stream ->
-                shapeNative <- readNativeBuffer stream r
+                shapeNative <- readNativeBufferFromStreamOrMap stream r payloadEnd mapping
                 [||]
             | _ -> readByteArray r
         let validityBytes =
             match useNativeBuffers, fs with
             | true, Some stream ->
-                validityNative <- readNativeBuffer stream r
+                validityNative <- readNativeBufferFromStreamOrMap stream r payloadEnd mapping
                 [||]
             | _ -> readByteArray r
         let nativeTables : Js.Runtime.Context.NativeTableImage[] =
@@ -1184,6 +1279,21 @@ let private readRuntimeImageCore (useNativeBuffers: bool) (fs: FileStream option
         let actualLen = r.BaseStream.Position - payloadStart
         if actualLen <> byteLen then
             failwithf "Snapshot runtime image length mismatch: got %d, want %d" actualLen byteLen
+        match mapping with
+        | Some struct (mapBase, mapLen, _) ->
+            let anyPtr =
+                heapNative.Ptr <> 0n || permNative.Ptr <> 0n || shapeNative.Ptr <> 0n || validityNative.Ptr <> 0n
+            if anyPtr then
+                lock mappedDataRegionsLock (fun () ->
+                    let register (buf: Js.Runtime.RuntimeImageData.NativeBuffer) =
+                        if buf.Ptr <> 0n then mappedDataRegions.[buf.Ptr] <- struct (mapBase, mapLen)
+                    register heapNative
+                    register permNative
+                    register shapeNative
+                    register validityNative)
+            else
+                Js.Asm.Memory.Unix.munmap(mapBase, mapLen) |> ignore
+        | None -> ()
         { AllocPtrOffset = allocPtrOffset
           ShapeCount = shapeCount
           ValidityCell = validityCell
@@ -1205,10 +1315,14 @@ let private readRuntimeImageCore (useNativeBuffers: bool) (fs: FileStream option
           ValidityNative = validityNative
           NativeTables = nativeTables }
     with _ ->
-        freeNativeBuffer heapNative
-        freeNativeBuffer permNative
-        freeNativeBuffer shapeNative
-        freeNativeBuffer validityNative
+        match mapping with
+        | Some struct (mapBase, mapLen, _) ->
+            Js.Asm.Memory.Unix.munmap(mapBase, mapLen) |> ignore
+        | None ->
+            freeNativeBuffer heapNative
+            freeNativeBuffer permNative
+            freeNativeBuffer shapeNative
+            freeNativeBuffer validityNative
         reraise ()
 
 let private readRuntimeImage (r: BinaryReader) : Js.Runtime.RuntimeImageData.Image =

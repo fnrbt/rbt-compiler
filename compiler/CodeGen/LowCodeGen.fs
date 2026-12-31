@@ -630,6 +630,20 @@ type private AotEmitState = {
     FuncFrameSizes: System.Collections.Generic.Dictionary<string, int>
 }
 
+/// A safepoint recorded during JIT compilation (code offset relative to buffer start).
+type JitSafepointRecord = {
+    CodeOffset: int
+    BaseOffset: int
+    SlotCount: int
+    BitmapWords: uint64[]
+    ArgsArea: bool
+}
+
+type private JitSafepointState = {
+    mutable NextSafepointId: int
+    Safepoints: System.Collections.Generic.List<AotSafepointEntry>
+}
+
 /// Optional guard range for indirect call targets [start, end).
 /// When unset (start >= end), indirect calls are emitted without range checks.
 let mutable private indirectCallGuardStart = 0L
@@ -679,6 +693,8 @@ type private CodegenThread =
     static val mutable private currentRootTraceFilter: string option
     [<System.ThreadStatic; DefaultValue>]
     static val mutable private aotState: AotEmitState option
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private jitSafepoints: JitSafepointState option
     static member GuardLabelCounter with get () = CodegenThread.guardLabelCounter and set v = CodegenThread.guardLabelCounter <- v
     static member IcGetCounter with get () = CodegenThread.icGetCounter and set v = CodegenThread.icGetCounter <- v
     static member TwuSiteCounter with get () = CodegenThread.twuSiteCounter and set v = CodegenThread.twuSiteCounter <- v
@@ -695,6 +711,7 @@ type private CodegenThread =
         and set (v: string) = CodegenThread.currentCompileFuncName <- v
     static member CurrentRootTraceFilter with get () = CodegenThread.currentRootTraceFilter and set v = CodegenThread.currentRootTraceFilter <- v
     static member AotState with get () = CodegenThread.aotState and set v = CodegenThread.aotState <- v
+    static member JitSafepoints with get () = CodegenThread.jitSafepoints and set v = CodegenThread.jitSafepoints <- v
 
 /// Raise `cell` to at least `value` (diagnostic maxima shared by all compiling threads).
 let private atomicMax (cell: byref<int>, value: int) =
@@ -1609,9 +1626,13 @@ let private emitOldAllocCall () =
     | Some sym -> CallExternalSym sym
     | None -> CallAddr oldAllocAddr
 
-let private gcBitmapOnlyFrameBytes (map: GcStackMap) =
-    if (GcPolicy.current ()).SafepointMode = StaticStackMapTable || map.RootSlotCount = 0 then 0
+let private gcBitmapOnlyFrameBytesAlways (map: GcStackMap) =
+    if map.RootSlotCount = 0 then 0
     else Js.Asm.Abi.pushSize (gcBitmapFrameHeaderWords + map.BitmapWords.Length)
+
+let private gcBitmapOnlyFrameBytes (map: GcStackMap) =
+    if (GcPolicy.current ()).SafepointMode = StaticStackMapTable then 0
+    else gcBitmapOnlyFrameBytesAlways map
 
 /// Bytes of root frames pushed at a safepoint with this map.
 let private gcBitmapFrameBytes (map: GcStackMap) =
@@ -1868,37 +1889,40 @@ let private linkBitmapLeaf =
             a.Emit(Mc.lea Reg.R2 Reg.SP offset)
             a.Emit(storeContextFieldBytes Context.GcRootSpillBase Reg.R2)))
 
-let private pushGcBitmapRootFrameInline (map: GcStackMap) =
-    if (GcPolicy.current ()).SafepointMode = StaticStackMapTable then
-        Nil
-    else
-        let frameBytes = gcBitmapOnlyFrameBytes map
-        seqList [
-            if map.ArgsArea then yield (pushGcArgsAreaRootFrameInline ())
-            if frameBytes <> 0 then
-                let shared = RoutineScope.Intern.IsSome
-                if not shared then yield loadContextField Reg.R2 Context.GcRootSpillBase
-                yield Instr(pushWords [
-                    for i = map.BitmapWords.Length - 1 downto 0 do
-                        yield Imm(int64 map.BitmapWords.[i])
-                    yield Imm(int64 map.BitmapWords.Length)
-                    yield Imm(int64 map.SlotCount)
-                    yield Imm(int64 map.BaseOffset)
-                    yield Rg framePtr
-                    yield Imm -1L
-                    yield Rg Reg.R2 ])
-                if shared then yield CallLeaf(linkBitmapLeaf ())
-                else
-                    yield Instr(Mc.mov Reg.R2 Reg.SP)
-                    yield storeContextField Context.GcRootSpillBase Reg.R2
-        ]
+let private pushGcBitmapRootFrameInlineAlways (map: GcStackMap) =
+    let frameBytes = gcBitmapOnlyFrameBytesAlways map
+    seqList [
+        if map.ArgsArea then yield (pushGcArgsAreaRootFrameInline ())
+        if frameBytes <> 0 then
+            let shared = RoutineScope.Intern.IsSome
+            if not shared then yield loadContextField Reg.R2 Context.GcRootSpillBase
+            yield Instr(pushWords [
+                for i = map.BitmapWords.Length - 1 downto 0 do
+                    yield Imm(int64 map.BitmapWords.[i])
+                yield Imm(int64 map.BitmapWords.Length)
+                yield Imm(int64 map.SlotCount)
+                yield Imm(int64 map.BaseOffset)
+                yield Rg framePtr
+                yield Imm -1L
+                yield Rg Reg.R2 ])
+            if shared then yield CallLeaf(linkBitmapLeaf ())
+            else
+                yield Instr(Mc.mov Reg.R2 Reg.SP)
+                yield storeContextField Context.GcRootSpillBase Reg.R2
+    ]
 
-let private pushGcBitmapRootFrame (map: GcStackMap) =
-    if RoutineScope.Intern.IsSome then pushGcBitmapRootFrameInline map
-    elif (GcPolicy.current ()).SafepointMode = StaticStackMapTable then
-        Nil
+let private pushGcBitmapRootFrameInline (map: GcStackMap) =
+    if (GcPolicy.current ()).SafepointMode = StaticStackMapTable then Nil
+    else pushGcBitmapRootFrameInlineAlways map
+
+/// Push an explicit bitmap root frame unconditionally (ignoring SafepointMode).
+/// Required for `pushCatchSavedRegs`: handler stack homes are live only for the
+/// catch handler and are not covered by a call-site static stack map during
+/// arbitrary collections inside the `try` block.
+let private pushGcBitmapRootFrameAlways (map: GcStackMap) =
+    if RoutineScope.Intern.IsSome then pushGcBitmapRootFrameInlineAlways map
     else
-        let frameBytes = gcBitmapOnlyFrameBytes map
+        let frameBytes = gcBitmapOnlyFrameBytesAlways map
         seqList [
             // The argument-area frame goes first (deeper), the bitmap frame links to it.
             if map.ArgsArea then yield (pushGcArgsAreaRootFrame ())
@@ -1932,6 +1956,10 @@ let private pushGcBitmapRootFrame (map: GcStackMap) =
                     yield storeContextField Context.GcRootSpillBase Reg.R2
         ]
 
+let private pushGcBitmapRootFrame (map: GcStackMap) =
+    if (GcPolicy.current ()).SafepointMode = StaticStackMapTable then Nil
+    else pushGcBitmapRootFrameAlways map
+
 let private popGcBitmapRootFrame (map: GcStackMap) =
     if (GcPolicy.current ()).SafepointMode = StaticStackMapTable then
         Nil
@@ -1959,9 +1987,8 @@ let private emptyGcStackMap (ctx: AllocCtx) : GcStackMap =
       RootSlotCount = 0
       ArgsArea = ctx.ArgsAreaRoot }
 
-let private maybeSafepointMark (map: GcStackMap) : S =
+let private recordSafepointMap (map: GcStackMap) : int option =
     match CodegenThread.AotState with
-    | None -> Nil
     | Some aot ->
         let id = aot.NextSafepointId
         aot.NextSafepointId <- id + 1
@@ -1969,7 +1996,23 @@ let private maybeSafepointMark (map: GcStackMap) : S =
             let cur = CodegenThread.CurrentCompileFuncName
             if System.String.IsNullOrEmpty cur then "<runtime>" else cur
         aot.Safepoints.Add({ Id = id; FuncName = fnName; Map = map })
-        SafepointMark id
+        Some id
+    | None ->
+        match CodegenThread.JitSafepoints with
+        | Some js ->
+            let id = js.NextSafepointId
+            js.NextSafepointId <- id + 1
+            let fnName =
+                let cur = CodegenThread.CurrentCompileFuncName
+                if System.String.IsNullOrEmpty cur then "<runtime>" else cur
+            js.Safepoints.Add({ Id = id; FuncName = fnName; Map = map })
+            Some id
+        | None -> None
+
+let private maybeSafepointMark (map: GcStackMap) : S =
+    match recordSafepointMap map with
+    | Some id -> SafepointMark id
+    | None -> Nil
 
 let private maybeCallSafepointMark (ctx: AllocCtx) (maySafepoint: bool) (mapOpt: GcStackMap option) : S =
     if not maySafepoint then Nil
@@ -2153,7 +2196,7 @@ let private pushCatchSavedRegs (ctx: AllocCtx) (liveAtEntry: LiveRegSet) : S lis
         |> Seq.toArray
     let stackMap = buildGcStackMap ctx stackRoots
     let stackMap = { stackMap with ArgsArea = false }
-    let stackFrameBytes = gcBitmapOnlyFrameBytes stackMap
+    let stackFrameBytes = gcBitmapOnlyFrameBytesAlways stackMap
     // The saved registers, their root frame and the catch frame are 16-byte
     // aligned together; the bookmark and the optional bitmap frame keep that.
     let bookmarkPad = Js.Asm.Abi.callAlignPad (stackFrameBytes + Js.Asm.Abi.pushSize 1)
@@ -2166,9 +2209,9 @@ let private pushCatchSavedRegs (ctx: AllocCtx) (liveAtEntry: LiveRegSet) : S lis
       yield Instr(pushWords [ Imm(int64 bitmap); Imm 1L; Imm(int64 n); Imm 0L; Rg Reg.R2; Imm -1L; Rg Reg.R1 ])
       yield Instr(Mc.mov Reg.R2 Reg.SP)
       yield storeContextField Context.GcRootSpillBase Reg.R2
-      // pushGcBitmapRootFrame may clobber R0 on x64; recover the saved-register
+      // pushGcBitmapRootFrameAlways may clobber R0 on x64; recover the saved-register
       // root frame's address afterwards from SP + stackFrameBytes.
-      if stackFrameBytes <> 0 then yield pushGcBitmapRootFrame stackMap
+      if stackFrameBytes <> 0 then yield pushGcBitmapRootFrameAlways stackMap
       yield Instr(if stackFrameBytes <> 0 then Mc.lea Reg.R0 Reg.SP stackFrameBytes else Mc.mov Reg.R0 Reg.SP)
       if bookmarkPad > 0 then yield Instr(pushWords (List.replicate (bookmarkPad / 8) (Imm 0L)))
       yield Instr(Mc.push [Reg.R0]) ]
@@ -9726,6 +9769,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     ])
                     (okLbl, seqList [
                         Instr(Mc.callReg Reg.R1)
+                        maybeCallSafepointMark ctx true callRootFrame
                         Goto contLbl
                     ])
                     (contLbl, Nil)
@@ -11751,16 +11795,9 @@ let private jitThrowWithUnwindHelperLabel = "__cps_throw_with_unwind"
 let private jitThrowWithUnwindRestoreHelperLabel = "__cps_throw_with_unwind_restore"
 
 let private emitJitSafepointMark (cfg: JitCfg) (block: int) (map: GcStackMap) =
-    match CodegenThread.AotState with
+    match recordSafepointMap map with
+    | Some id -> jitEmit cfg block (CSafepointMark id)
     | None -> ()
-    | Some aot ->
-        let id = aot.NextSafepointId
-        aot.NextSafepointId <- id + 1
-        let fnName =
-            let cur = CodegenThread.CurrentCompileFuncName
-            if System.String.IsNullOrEmpty cur then "<runtime>" else cur
-        aot.Safepoints.Add({ Id = id; FuncName = fnName; Map = map })
-        jitEmit cfg block (CSafepointMark id)
 
 let private emitJitCallSafepointMark (ctx: AllocCtx) (cfg: JitCfg) (block: int) (maySafepoint: bool) (mapOpt: GcStackMap option) =
     if maySafepoint then
@@ -11777,13 +11814,23 @@ let private jitEnsureGcTrampolineHelper (cfg: JitCfg) : int =
         // restores SP after the alignment.
         jitEmit cfg idx (CRaw (Masm.enterFrame ()))
         jitEmit cfg idx (CRaw (Mc.lea (Js.Asm.Abi.arg 1) framePtr (Frame.callerSlot 0)))
-        jitEmit cfg idx (CRaw (loadContextFieldBytes (Js.Asm.Abi.arg 0) Context.EntryRBP))
+        if (GcPolicy.current ()).SafepointMode = StaticStackMapTable then
+            jitEmit cfg idx (CRaw (Mc.mov (Js.Asm.Abi.arg 0) framePtr))
+        else
+            jitEmit cfg idx (CRaw (loadContextFieldBytes (Js.Asm.Abi.arg 0) Context.EntryRBP))
         jitEmit cfg idx (CRaw (Mc.alignSp ()))
         let callInstr =
             match CodegenThread.AotState |> Option.bind (fun a -> a.Options.GcTrampolineSymbol) with
             | Some sym -> CCallExternalSym sym
             | None -> CCallAddr gcTrampolineAddr
         jitEmit cfg idx callInstr
+        let helperMap =
+            { RootHomes = [||]
+              BaseOffset = 0
+              SlotCount = 0
+              BitmapWords = [||]
+              RootSlotCount = 0
+              ArgsArea = false }
         match CodegenThread.AotState with
         | Some aot ->
             let id = aot.NextSafepointId
@@ -11791,16 +11838,20 @@ let private jitEnsureGcTrampolineHelper (cfg: JitCfg) : int =
             aot.Safepoints.Add(
                 { Id = id
                   FuncName = jitGcTrampolineHelperLabel
-                  Map =
-                    { RootHomes = [||]
-                      BaseOffset = 0
-                      SlotCount = 0
-                      BitmapWords = [||]
-                      RootSlotCount = 0
-                      ArgsArea = false } })
+                  Map = helperMap })
             aot.FuncFrameSizes.[jitGcTrampolineHelperLabel] <- 0
             jitEmit cfg idx (CSafepointMark id)
-        | None -> ()
+        | None ->
+            match CodegenThread.JitSafepoints with
+            | Some js ->
+                let id = js.NextSafepointId
+                js.NextSafepointId <- id + 1
+                js.Safepoints.Add(
+                    { Id = id
+                      FuncName = jitGcTrampolineHelperLabel
+                      Map = helperMap })
+                jitEmit cfg idx (CSafepointMark id)
+            | None -> ()
         jitEmit cfg idx (CRaw (Masm.leaveFrame ()))
         jitTerm cfg idx CRet
         idx
@@ -13716,6 +13767,40 @@ let compileProgramToBytesWithSitesAndFrameSizes (backend: IBackend) (builtins: B
 
 let compileProgramToBytesWithSites (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] * Js.Asm.Masm.ExternalSite list * Map<string, int> =
     compileProgramToBytesWithSitesAndFrameSizes backend builtins prog jsCallConvention ValueNone
+
+/// Compile a LowIR program to bytes, external sites, label offsets, and relative
+/// safepoint stack-map records sorted ascending by `CodeOffset`.
+let compileProgramToBytesWithStackMaps
+    (backend: IBackend)
+    (builtins: BuiltinRegistry)
+    (prog: Program)
+    (jsCallConvention: bool)
+    : byte[] * Js.Asm.Masm.ExternalSite list * Map<string, int> * JitSafepointRecord[] =
+    let state : JitSafepointState =
+        { NextSafepointId = 0
+          Safepoints = System.Collections.Generic.List<AotSafepointEntry>() }
+    let saved = CodegenThread.JitSafepoints
+    CodegenThread.JitSafepoints <- Some state
+    try
+        let cfunc = compileProgramToCfg builtins prog jsCallConvention ValueNone None
+        let (code, sites, labelOffsets, safepointPcOffsets) =
+            Js.Asm.StructuredAsm.emitWithSitesAndSafepoints backend cfunc
+        let records = ResizeArray<JitSafepointRecord>(state.Safepoints.Count)
+        for sp in state.Safepoints do
+            match Map.tryFind sp.Id safepointPcOffsets with
+            | Some pcOff ->
+                records.Add(
+                    { CodeOffset = pcOff
+                      BaseOffset = sp.Map.BaseOffset
+                      SlotCount = sp.Map.SlotCount
+                      BitmapWords = sp.Map.BitmapWords
+                      ArgsArea = sp.Map.ArgsArea })
+            | None -> ()
+        let arr = records.ToArray()
+        Array.sortInPlaceBy (fun (r: JitSafepointRecord) -> r.CodeOffset) arr
+        (code, sites, labelOffsets, arr)
+    finally
+        CodegenThread.JitSafepoints <- saved
 
 let private collectDirectRefs (expr: Expr) : string list =
     let refs = ResizeArray<string>()

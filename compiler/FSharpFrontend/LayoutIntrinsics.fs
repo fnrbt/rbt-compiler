@@ -1052,12 +1052,18 @@ let fsharpResizeArrayNew () =
     fsharpBuiltin "fsharp_resize_array_new" []
 
 /// The shapes of a hash table's cell and the slots of an entry (HASH TABLES in TypedLower). The
-/// emitters here only read them.
+/// emitters here only read them. Both the weak identity table (`__FSharpHashTable`) and the flat
+/// parallel-array table (`__FSharpFlatHashTable`) keep `count` at slot 2.
 let hashTableEntriesShape = ResizeArrayValue UnknownValue
 let hashTableCountShape = IntValue(W32, Signed)
+let flatHashIntArrayShape = ArrayValue int32Shape
 let hashTableEntries (table: HL.Expr) = compactRecordFieldGet hashTableEntriesShape true table 0L
 let hashTableCount (table: HL.Expr) = compactRecordFieldGet hashTableCountShape true table 2L
-/// An entry's hash: negative once the entry has been removed.
+let flatHashTableKeys (table: HL.Expr) = compactRecordFieldGet UnknownValue true table 0L
+let flatHashTableValues (table: HL.Expr) = compactRecordFieldGet UnknownValue true table 5L
+let flatHashTableHashes (table: HL.Expr) = compactRecordFieldGet flatHashIntArrayShape true table 6L
+let flatHashTableEntryLen (table: HL.Expr) = compactRecordFieldGet hashTableCountShape true table 8L
+/// An entry's hash: negative once the entry has been removed (weak identity table).
 let hashEntryHashAt hashSlot (entry: HL.Expr) = compactRecordFieldGet hashTableCountShape true entry hashSlot
 let hashEntryHash (entry: HL.Expr) = hashEntryHashAt 2L entry
 
@@ -3409,55 +3415,71 @@ and tryLowerCollectionContainsValue isSetContains isListContains (item: LoweredE
         | Some expr -> Some(lowerArrayContainsValue (ArrayValue(arrayElementShape source.Shape)) expr item)
         | None -> None
 
-/// The live entries of a hash table (see HASH TABLES in TypedLower), in slot order, as a cons
-/// list: of (key, value) entries for a Dictionary (an entry IS a tuple whose first two slots are
-/// the key and the value), of keys for a HashSet. Slot order is what .NET enumerates: insertion
-/// order, with a removed entry's slot taken by the next addition.
+/// Read element `index` from a flat hash-table parallel array (`keys` or `values`).
+/// `fsharp_array_get_index_raw` zero-extends 32-bit loads, so signed W32 values must be sign-extended.
+and flatHashArrayGet (elemShape: ValueShape) (arr: HL.Expr) (idx: HL.Expr) =
+    let raw = arrayGetForShape (ArrayValue elemShape) arr idx
+    match elemShape with
+    | IntValue(W32, Signed) -> HL.Op(IShr W64, [ HL.Op(IShl W64, [ raw; intLit 32L ]); intLit 32L ])
+    | _ -> raw
+
+/// The live entries of a flat hash table (see HASH TABLES in TypedLower), in slot order, as a cons
+/// list: of (key, value) tuples for a Dictionary, of keys for a HashSet. Slot order is what .NET
+/// enumerates: insertion order, with a removed entry's slot taken by the next addition.
 and hashTableToListValue (table: LoweredExpr) =
-    let tableId = freshIdent "hash_table_list_source"
-    let entriesId = freshIdent "hash_table_list_entries"
-    let indexId = freshIdent "hash_table_list_i"
-    let entryId = freshIdent "hash_table_list_entry"
-    let resultId = freshIdent "hash_table_list_result"
-    let entries, i, entry, result = HL.Var entriesId, HL.Var indexId, HL.Var entryId, HL.Var resultId
+    let tableId = freshIdent "hash_table_list_source" |> Ident.withKind ValueKind.Value
+    let keysId = freshIdent "hash_table_list_keys" |> Ident.withKind ValueKind.Value
+    let valuesId = freshIdent "hash_table_list_values" |> Ident.withKind ValueKind.Value
+    let hashesId = freshIdent "hash_table_list_hashes" |> Ident.withKind ValueKind.Value
+    let indexId = freshIdent "hash_table_list_i" |> Ident.withKind ValueKind.Int
+    let resultId = freshIdent "hash_table_list_result" |> Ident.withKind ValueKind.Value
+    let t, keys, values, hashes, i, result =
+        HL.Var tableId, HL.Var keysId, HL.Var valuesId, HL.Var hashesId, HL.Var indexId, HL.Var resultId
     let elemShape = arrayElementShape table.Shape
-    let keyShape, valueShape =
+    let isDict, keyShape, valueShape =
         match table.Shape with
-        | DictionaryValue(k, v) -> k, v
-        | HashSetValue elem -> elem, int32Shape
-        | _ -> UnknownValue, int32Shape
-    let hashSlot = hashEntryHashSlot keyShape valueShape
+        | DictionaryValue(k, v) -> true, k, v
+        | HashSetValue elem -> false, elem, int32Shape
+        | _ -> false, UnknownValue, int32Shape
     let head =
-        match table.Shape with
-        | DictionaryValue _ -> entry
-        | _ -> slottedTupleGet [elemShape] entry 0
+        if isDict then
+            slottedTupleNew [ keyShape; valueShape ] [ flatHashArrayGet keyShape keys i; flatHashArrayGet valueShape values i ]
+        else
+            flatHashArrayGet keyShape keys i
+    let loop =
+        HL.Let(
+            [indexId],
+            HL.Op(ISub W64, [flatHashTableEntryLen t; intLit 1L]),
+            HL.Let(
+                [resultId],
+                listNilValue,
+                HL.Seq(
+                    HL.rawBoolWhileLoop
+                        (HL.Op(ICmp(W64, Ge), [i; intLit 0L]))
+                        (HL.Seq(
+                            HL.IfRawBool(
+                                HL.Op(ICmp(W64, Ne), [arrayGetForShape flatHashIntArrayShape hashes i; intLit 0L]),
+                                HL.Set(resultId, listConsWithHeadShape head result elemShape),
+                                intLit 0L),
+                            HL.Set(indexId, HL.Op(ISub W64, [i; intLit 1L])))),
+                    result)))
+    let withArrays =
+        if isDict then
+            HL.Let([valuesId], flatHashTableValues t, loop)
+        else
+            loop
     {
         Expr =
             HL.Let(
                 [tableId],
                 table.Expr,
                 HL.Let(
-                    [entriesId],
-                    hashTableEntries (HL.Var tableId),
+                    [keysId],
+                    flatHashTableKeys t,
                     HL.Let(
-                        [indexId],
-                        HL.Op(ISub W64, [fsharpResizeArrayLengthRaw entries; intLit 1L]),
-                        HL.Let(
-                            [resultId],
-                            listNilValue,
-                            HL.Seq(
-                                HL.rawBoolWhileLoop
-                                    (HL.Op(ICmp(W64, Ge), [i; intLit 0L]))
-                                    (HL.Let(
-                                        [entryId],
-                                        fsharpResizeArrayGetRaw entries i,
-                                        HL.Seq(
-                                            HL.IfRawBool(
-                                                HL.Op(ICmp(W64, Ge), [hashEntryHashAt hashSlot entry; intLit 0L]),
-                                                HL.Set(resultId, listConsWithHeadShape head result elemShape),
-                                                intLit 0L),
-                                            HL.Set(indexId, HL.Op(ISub W64, [i; intLit 1L]))))),
-                                result)))))
+                        [hashesId],
+                        flatHashTableHashes t,
+                        withArrays)))
         Shape = ListValue elemShape
     }
 

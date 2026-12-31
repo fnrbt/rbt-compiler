@@ -17,6 +17,7 @@ module Js.IR.JitConvention
 
 open Js.Asm.Machine
 open Js.Asm.StructuredAsm
+open System.Runtime.InteropServices
 
 // ============================================================================
 // Register roles (JIT-internal; identical on every target)
@@ -446,3 +447,124 @@ module Context =
             loadFromBase heapBase ctxReg HeapBase
             loadFromBase allocPtr ctxReg AllocPtr
         ]
+
+// ============================================================================
+// Static stack-map table layout (shared by LowCodeGen, Compile, Builtins,
+// SemispaceRuntime, NativeHostRuntime, and Snapshot v18)
+// ============================================================================
+
+module StaticStackMap =
+    /// Bytes per `NativeSafepointEntry` (two fit per 64-byte cache line).
+    [<Literal>]
+    let EntrySize = 32
+    /// Bytes per `TableHeader`.
+    [<Literal>]
+    let HeaderSize = 24
+    /// `Flags` bit 0: caller-pushed JS argument area is live at this safepoint
+    /// (`[FP + Frame.thisSlot]`, `[FP + Frame.argCountSlot]`, `[FP + Frame.argSlot i]`).
+    [<Literal>]
+    let FlagArgsArea = 1us
+    /// `Flags` bit 1: bitmap fits in a single 64-bit word stored in `BitmapLo`.
+    /// When clear, `BitmapLo` is `wordCount` and `BitmapOff` is the byte offset into `BitmapPoolPtr`.
+    [<Literal>]
+    let FlagInlineBitmap = 2us
+
+    [<Literal>]
+    let ReturnIpOff = 0
+    [<Literal>]
+    let BaseOffsetOff = 8
+    [<Literal>]
+    let SlotCountOff = 12
+    [<Literal>]
+    let FlagsOff = 14
+    [<Literal>]
+    let BitmapLoOff = 16
+    [<Literal>]
+    let BitmapOffOff = 24
+
+    /// Sorted per-safepoint record (32 bytes, naturally aligned).
+    [<StructLayout(LayoutKind.Sequential)>]
+    type NativeSafepointEntry =
+        struct
+            val mutable ReturnIp: uint64
+            val mutable BaseOffset: int32
+            val mutable SlotCount: uint16
+            val mutable Flags: uint16
+            val mutable BitmapLo: uint64
+            val mutable BitmapOff: uint64
+        end
+
+    /// Unmanaged header pointing at the sorted entry array and overflow bitmap pool (24 bytes).
+    [<StructLayout(LayoutKind.Sequential)>]
+    type TableHeader =
+        struct
+            val mutable EntriesPtr: nativeint
+            val mutable EntryCount: int64
+            val mutable BitmapPoolPtr: nativeint
+        end
+
+    /// Immutable unmanaged static stack-map table built for one or more JIT segments.
+    type UnmanagedTable = {
+        Header: TableHeader
+        EntriesPtr: nativeint
+        EntryCount: int
+        BitmapPoolPtr: nativeint
+        BitmapPoolWords: int
+    }
+
+    /// Release unmanaged buffers owned by `t`.
+    let freeTable (t: UnmanagedTable) =
+        if t.EntriesPtr <> 0n then Marshal.FreeHGlobal(t.EntriesPtr)
+        if t.BitmapPoolPtr <> 0n then Marshal.FreeHGlobal(t.BitmapPoolPtr)
+
+    /// Build a sorted unmanaged table from `(returnIp, baseOffset, slotCount, bitmapWords, argsArea)` records.
+    let buildTable (records: (uint64 * int * int * uint64[] * bool)[]) : UnmanagedTable =
+        if records.Length = 0 then
+            { Header = Unchecked.defaultof<TableHeader>
+              EntriesPtr = 0n
+              EntryCount = 0
+              BitmapPoolPtr = 0n
+              BitmapPoolWords = 0 }
+        else
+            let sorted = Array.copy records
+            Array.sortInPlaceBy (fun (retIp, _, _, _, _) -> retIp) sorted
+            let pool = ResizeArray<uint64>()
+            let entriesPtr = Marshal.AllocHGlobal(sorted.Length * EntrySize)
+            for i = 0 to sorted.Length - 1 do
+                let retIp, baseOffset, slotCount, bitmapWords, argsArea = sorted.[i]
+                if slotCount < 0 || slotCount > int System.UInt16.MaxValue then
+                    failwithf "StaticStackMap: slotCount %d out of uint16 range for returnIp 0x%x" slotCount retIp
+                let isInline = slotCount <= 64 && bitmapWords.Length <= 1
+                let mutable flags = if argsArea then FlagArgsArea else 0us
+                let bitmapLo, bitmapOff =
+                    if isInline then
+                        flags <- flags ||| FlagInlineBitmap
+                        let w0 = if bitmapWords.Length = 1 then bitmapWords.[0] else 0UL
+                        w0, 0UL
+                    else
+                        let offBytes = uint64 pool.Count * 8UL
+                        for w in bitmapWords do pool.Add(w)
+                        uint64 bitmapWords.Length, offBytes
+                let p = entriesPtr + nativeint (i * EntrySize)
+                Marshal.WriteInt64(p + nativeint ReturnIpOff, int64 retIp)
+                Marshal.WriteInt32(p + nativeint BaseOffsetOff, baseOffset)
+                Marshal.WriteInt16(p + nativeint SlotCountOff, int16 (uint16 slotCount))
+                Marshal.WriteInt16(p + nativeint FlagsOff, int16 flags)
+                Marshal.WriteInt64(p + nativeint BitmapLoOff, int64 bitmapLo)
+                Marshal.WriteInt64(p + nativeint BitmapOffOff, int64 bitmapOff)
+            let poolPtr =
+                if pool.Count = 0 then 0n
+                else
+                    let ptr = Marshal.AllocHGlobal(pool.Count * 8)
+                    for i = 0 to pool.Count - 1 do
+                        Marshal.WriteInt64(ptr + nativeint (i * 8), int64 pool.[i])
+                    ptr
+            let mutable header = Unchecked.defaultof<TableHeader>
+            header.EntriesPtr <- entriesPtr
+            header.EntryCount <- int64 sorted.Length
+            header.BitmapPoolPtr <- poolPtr
+            { Header = header
+              EntriesPtr = entriesPtr
+              EntryCount = sorted.Length
+              BitmapPoolPtr = poolPtr
+              BitmapPoolWords = pool.Count }

@@ -6877,8 +6877,15 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
     // second argument).
     let a = Masm.Asm()
     let saved = JitConvention.managedPreserved
+    let haveRetIp = a.NewLabel()
     a.Enter()
     a.Push saved
+    a.MovI(Reg.R11, Js.Runtime.Builtins.staticStackMapLastRetIpAddr)
+    a.Ld(Reg.R0, Mem.at Reg.R11 0)
+    a.Branch(CNotZero Reg.R0, haveRetIp)
+    a.Ld(Reg.R0, fpMem 8)
+    a.St(Mem.at Reg.R11 0, Reg.R0)
+    a.Bind haveRetIp
     a.MovI(Reg.R0, ctxAddr)
     a.Ld(heapBase, Mem.at Reg.R0 (int ContextOffsets.HeapBase))
     a.Ld(allocPtr, Mem.at Reg.R0 (int ContextOffsets.AllocPtr))
@@ -6905,6 +6912,9 @@ let initializeGC (jit: JitCompiler) =
     a.Enter()
     a.AdjustSp(-16)
     a.St(fpMem -8, Reg.R3)
+    a.MovI(Reg.R11, Js.Runtime.Builtins.staticStackMapLastRetIpAddr)
+    a.Ld(Reg.R0, fpMem 8)
+    a.St(Mem.at Reg.R11 0, Reg.R0)
     a.Ld(Abi.arg 0, fpMem 0)
     a.Ld(Abi.arg 1, ctxMem ContextOffsets.GcRootSpillBase)
     a.NativeCall(Reg.R3, trampolineAddr)
@@ -6922,6 +6932,7 @@ let forceMinorGcForTesting () =
         Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
         writeCtx64 (int ContextOffsets.GcRootSpillBase) 0L
         writeCtx64 (int ContextOffsets.GcRootSpillCount) 0L
+        Marshal.WriteInt64(nativeint Js.Runtime.Builtins.staticStackMapLastRetIpAddr, 0L)
         let del = Marshal.GetDelegateForFunctionPointer<GcTrampolineFunc>(nativeint gcAddr)
         let result = del.Invoke(0L, 0L)
         Js.Runtime.Heap.get().SyncWithNativeYoungState(
