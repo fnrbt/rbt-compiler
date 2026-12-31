@@ -1078,7 +1078,8 @@ let ensureJitInitialized() =
                         if snapshotRequired && loaded.RuntimeExtension.IsNone then
                             (loaded.Jit :> IDisposable).Dispose()
                             invalidOp "Required runtime snapshot has no runtime extension"
-                        eprintfn "[snapshot] loaded %s" snapPath
+                        if Js.Runtime.Snapshot.traceEnabled () then
+                            eprintfn "[snapshot] loaded %s" snapPath
                         Some loaded
                     with ex ->
                         warnNoSnapshot snapPath ex.Message
@@ -1196,8 +1197,9 @@ let ensureJitInitialized() =
         let t3 = sw.ElapsedMilliseconds
 
         Js.Runtime.Snapshot.phaseProbe "runtime.core-init"
-        eprintfn "[init] heap+jit=%dms builtins=%dms ic=%dms prelude=%dms total=%dms"
-            t0 (t1-t0) (t2-t1) (t3-t2) t3
+        if Js.Runtime.Snapshot.traceEnabled () then
+            eprintfn "[init] heap+jit=%dms builtins=%dms ic=%dms prelude=%dms total=%dms"
+                t0 (t1-t0) (t2-t1) (t3-t2) t3
 
         match loadedRuntimeExtension with
         | Some extension ->
@@ -1206,7 +1208,8 @@ let ensureJitInitialized() =
             runtimeImage <- Some extension.RuntimeImage
             browserRuntimeImage <- extension.BrowserRuntimeImage
             loadedRuntimeExtensionApplied <- true
-            eprintfn "[snapshot] restored QuoteLang runtime extension thunks=%d" extension.Thunks.Length
+            if Js.Runtime.Snapshot.traceEnabled () then
+                eprintfn "[snapshot] restored QuoteLang runtime extension thunks=%d" extension.Thunks.Length
         | None -> ()
 
         // Save a post-init runtime-extension snapshot after the base runtime

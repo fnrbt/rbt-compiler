@@ -91,6 +91,10 @@ let private VERSION = 17u
 /// Start-up phase marks: the host sets it to time snapshot loading (no-op by default).
 let mutable phaseProbe: string -> unit = ignore
 
+/// Gate noisy snapshot/runtime startup diagnostics behind JS_SNAPSHOT_TRACE=1.
+let traceEnabled () =
+    Environment.GetEnvironmentVariable "JS_SNAPSHOT_TRACE" = "1"
+
 type RuntimeThunkEntry =
     { Label: string
       Address: int64 }
@@ -1225,9 +1229,13 @@ let private tryMapSharedImages
     (fileOffsets: int64[])
     (regionSize: int)
     : Result<Js.Asm.Jit.SharedCodeImage list * nativeint, string> =
+    let mutable hasCode = false
+    for i = 0 to headers.Length - 1 do
+        let (_, used) = headers.[i]
+        if used <> 0L then hasCode <- true
     if not Js.Asm.Memory.isLinux then
         Error "a shared code image needs Linux (MAP_FIXED_NOREPLACE)"
-    elif headers |> Array.forall (fun (_, used) -> used = 0L) then
+    elif not hasCode then
         Error "the snapshot has no code"
     else
         if Environment.GetEnvironmentVariable "JS_SHARED_CODE_IMAGE_OCCUPY" = "1" then
@@ -1263,22 +1271,36 @@ let private tryMapSharedImages
             unmapAll ()
             Error why
         | None ->
-            let imageStart = mapped |> Seq.map (fun img -> int64 img.ExecBase) |> Seq.min
-            let imageEnd = mapped |> Seq.map (fun img -> int64 img.ExecBase + int64 img.MappedLength) |> Seq.max
+            let firstImg = mapped.[0]
+            let mutable imageStart = int64 firstImg.ExecBase
+            let mutable imageEnd = imageStart + int64 firstImg.MappedLength
+            for i = 1 to mapped.Count - 1 do
+                let img = mapped.[i]
+                let s = int64 img.ExecBase
+                let e = s + int64 img.MappedLength
+                if s < imageStart then imageStart <- s
+                if e > imageEnd then imageEnd <- e
             let align2M (a: int64) = (a + 0x1FFFFFL) &&& ~~~0x1FFFFFL
-            let candidates =
-                [ align2M imageEnd
-                  align2M imageEnd + int64 regionSize
-                  (imageStart - int64 regionSize - 0x200000L) &&& ~~~0x1FFFFFL ]
+            let alignedEnd = align2M imageEnd
+            let c0 = alignedEnd
+            let c1 = alignedEnd + int64 regionSize
+            let c2 = (imageStart - int64 regionSize - 0x200000L) &&& ~~~0x1FFFFFL
             let isFree (a: int64) =
                 let p =
                     Js.Asm.Memory.Unix.mmap(nativeint a, unativeint regionSize, Js.Asm.Memory.Unix.PROT_NONE,
                          Js.Asm.Memory.Unix.MAP_PRIVATE ||| Js.Asm.Memory.Unix.MAP_ANON_FLAG ||| Js.Asm.Memory.Unix.MAP_FIXED_NOREPLACE, -1, 0L)
                 if p <> nativeint -1 then Js.Asm.Memory.Unix.munmap(p, unativeint regionSize) |> ignore
                 p = nativeint a
-            match candidates |> List.tryFind (fun a -> a > 0L && isFree a) with
-            | Some privateBase -> Ok (List.ofSeq mapped, nativeint privateBase)
-            | None ->
+            let mutable privateBase = 0L
+            if c0 > 0L && isFree c0 then privateBase <- c0
+            elif c1 > 0L && isFree c1 then privateBase <- c1
+            elif c2 > 0L && isFree c2 then privateBase <- c2
+            if privateBase <> 0L then
+                let mutable resultList = []
+                for i = mapped.Count - 1 downto 0 do
+                    resultList <- mapped.[i] :: resultList
+                Ok (resultList, nativeint privateBase)
+            else
                 unmapAll ()
                 Error (sprintf "no room for the private code segment next to the image at 0x%X-0x%X" imageStart imageEnd)
 
@@ -1369,14 +1391,18 @@ let load (path: string) : LoadedSnapshot =
             let jit = new Js.Asm.Jit.JitCompiler(regionSize, [ (regionSize, privateBase) ], images)
             for img in images do
                 Js.Asm.Jit.JitCompiler.RegisterExecInterval(int64 img.ExecBase, img.Length)
-            eprintfn "[snapshot] shared code image: %d segment(s), %.1f MB mapped read-only at 0x%X from %s; private code at 0x%X; %d import slots (%d filled at registration)"
-                images.Length
-                (float (images |> List.sumBy (fun img -> int64 img.Length)) / 1048576.0)
-                (int64 (images |> List.head).ExecBase)
-                path
-                (int64 privateBase)
-                importSlots.Length
-                unresolvedImports
+            if traceEnabled () then
+                let mutable totalImageBytes = 0L
+                for img in images do totalImageBytes <- totalImageBytes + int64 img.Length
+                let firstExecBase = match images with first :: _ -> int64 first.ExecBase | [] -> 0L
+                eprintfn "[snapshot] shared code image: %d segment(s), %.1f MB mapped read-only at 0x%X from %s; private code at 0x%X; %d import slots (%d filled at registration)"
+                    images.Length
+                    (float totalImageBytes / 1048576.0)
+                    firstExecBase
+                    path
+                    (int64 privateBase)
+                    importSlots.Length
+                    unresolvedImports
             let bases = savedRanges |> Array.map fst
             if not fastReadOnly then
                 reRecordSites jit jitRelocations bases

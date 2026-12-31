@@ -10,7 +10,7 @@ let mutable private globalRootCapacity = 4096
 let mutable private globalRootTable =
     let bytes = globalRootCapacity * 8
     let p = Marshal.AllocHGlobal(bytes)
-    for i in 0 .. bytes - 1 do Marshal.WriteByte(p + nativeint i, 0uy)
+    System.Span<byte>(p.ToPointer(), bytes).Clear()
     p
 
 let mutable private globalRootCount = nativeScratchRootCount
@@ -39,11 +39,12 @@ let private ensureGlobalRootCapacity (neededCount: int) =
         let oldCap = globalRootCapacity
         while neededCount > globalRootCapacity do
             globalRootCapacity <- globalRootCapacity * 2
+        let oldBytes = oldCap * 8
         let newBytes = globalRootCapacity * 8
         let newPtr = Marshal.AllocHGlobal(newBytes)
-        for i in 0 .. newBytes - 1 do Marshal.WriteByte(newPtr + nativeint i, 0uy)
-        for i in 0 .. (oldCap * 8) - 1 do
-            Marshal.WriteByte(newPtr + nativeint i, Marshal.ReadByte(globalRootTable + nativeint i))
+        System.Buffer.MemoryCopy(globalRootTable.ToPointer(), newPtr.ToPointer(), int64 newBytes, int64 oldBytes)
+        if newBytes > oldBytes then
+            System.Span<byte>((newPtr + nativeint oldBytes).ToPointer(), newBytes - oldBytes).Clear()
         globalRootTable <- newPtr
         writeGlobalRootContext ()
 

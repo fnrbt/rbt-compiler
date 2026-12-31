@@ -598,7 +598,7 @@ module private NativeVirtualMemory =
 // can access context fields via negative offsets: [R14 - ContextSize + fieldOffset].
 let mutable contextPtr =
     let p = Marshal.AllocHGlobal(ContextSize)
-    for i in 0..ContextSize-1 do Marshal.WriteByte(p + nativeint i, 0uy)
+    NativeVirtualMemory.clear p (int64 ContextSize)
     p
 
 /// Migrate context data to the heap's context prefix area.
@@ -608,8 +608,7 @@ let migrateContextToHeap (heapContextBase: nativeint) =
     if contextPtr = heapContextBase then () // Already migrated
     else
         // Copy existing context data to the new location
-        for i in 0..ContextSize-1 do
-            Marshal.WriteByte(heapContextBase + nativeint i, Marshal.ReadByte(contextPtr + nativeint i))
+        Buffer.MemoryCopy(contextPtr.ToPointer(), heapContextBase.ToPointer(), int64 ContextSize, int64 ContextSize)
         let oldPtr = contextPtr
         contextPtr <- heapContextBase
         Marshal.FreeHGlobal(oldPtr)
@@ -803,7 +802,7 @@ let mutable private validityCellCapacity = 16384  // 16K cells
 let mutable private validityCellSize = validityCellCapacity * 4
 let mutable validityCellPtr =
     let p = Marshal.AllocHGlobal(validityCellSize)
-    for i in 0..validityCellSize-1 do Marshal.WriteByte(p + nativeint i, 0uy)
+    NativeVirtualMemory.clear p (int64 validityCellSize)
     p
 
 /// Get validity cell capacity/size (for per-tab save)
@@ -824,10 +823,9 @@ let ensureValidityCellCapacity (neededBytes: int) =
             validityCellCapacity <- validityCellCapacity * 2
         validityCellSize <- validityCellCapacity * 4
         let newPtr = Marshal.AllocHGlobal(validityCellSize)
-        for i in 0..validityCellSize-1 do Marshal.WriteByte(newPtr + nativeint i, 0uy)
-        // Copy old data
-        for i in 0..oldSize-1 do
-            Marshal.WriteByte(newPtr + nativeint i, Marshal.ReadByte(validityCellPtr + nativeint i))
+        Buffer.MemoryCopy(validityCellPtr.ToPointer(), newPtr.ToPointer(), int64 validityCellSize, int64 oldSize)
+        if validityCellSize > oldSize then
+            NativeVirtualMemory.clear (newPtr + nativeint oldSize) (int64 (validityCellSize - oldSize))
         let oldPtr = validityCellPtr
         validityCellPtr <- newPtr
         Marshal.FreeHGlobal(oldPtr)
@@ -838,16 +836,12 @@ let ensureValidityCellCapacity (neededBytes: int) =
 // Console output buffer (1MB native buffer for JIT to write into)
 let private consoleOutputSize = 1024 * 1024
 let consoleOutputPtr =
-    let p = Marshal.AllocHGlobal(consoleOutputSize)
-    for i in 0..consoleOutputSize-1 do Marshal.WriteByte(p + nativeint i, 0uy)
-    p
+    NativeVirtualMemory.allocateZeroed (int64 consoleOutputSize)
 
 // Regex scratch buffer (8 MB native buffer for regex VM backtracking/capture state)
 let private regexScratchSize = 8 * 1024 * 1024
 let regexScratchPtr =
-    let p = Marshal.AllocHGlobal(regexScratchSize)
-    for i in 0..regexScratchSize-1 do Marshal.WriteByte(p + nativeint i, 0uy)
-    p
+    NativeVirtualMemory.allocateZeroed (int64 regexScratchSize)
 
 /// Initialize console output buffer fields in context
 let initConsoleOutput () =

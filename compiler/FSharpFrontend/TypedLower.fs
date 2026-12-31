@@ -5334,14 +5334,25 @@ let private outlineDecisionTarget (env: Env) (target: DecisionTarget) resultShap
     let used = HL.freeVars body
     let free = Set.difference used (Set.ofList ids)
     let writes = HL.modifiedVars body
+    let hasReadOnlyUnboxedMutable =
+        free |> Set.exists (fun id ->
+            not (writes.Contains id)
+            && match env.SourceValues.TryGetValue id with
+               | true, v -> v.IsMutable && not (env.Cells.Contains v)
+               | _ -> false)
     let canLift =
         not (Option.exists free.Contains env.CurrentFunction)
+        && not hasReadOnlyUnboxedMutable
         && writes |> Set.forall (fun id ->
             not (free.Contains id)
             || (not noAllocActive &&
                 match env.SourceValues.TryGetValue id with
                 | true, v -> v.IsMutable && not (env.Cells.Contains v)
                 | _ -> false))
+        && (not noAllocActive || free |> Set.forall (fun id ->
+            match env.SourceValues.TryGetValue id with
+            | true, v -> not (v.IsMutable && not (env.Cells.Contains v))
+            | _ -> true))
     // Pass data directly, including raw 64-bit scalars and managed cells.
     // A function name stays a direct reference, never a new escaping value.
     // Rebind the original ids just as closureCaptures does; Core uniquifies
@@ -5351,7 +5362,7 @@ let private outlineDecisionTarget (env: Env) (target: DecisionTarget) resultShap
             [ for id in free do
                 match env.SourceValues.TryGetValue id with
                 | true, v ->
-                    if writes.Contains id then env.CellRequests.Add v |> ignore
+                    if writes.Contains id && not (env.Cells.Contains v) then env.CellRequests.Add v |> ignore
                     yield id
                 | _ when id = env.Globals || env.CaptureShapes.ContainsKey id || env.This = Some id -> yield id
                 | _ -> () ]
