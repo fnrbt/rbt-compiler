@@ -930,6 +930,26 @@ let private compileIRToLow optimizationContract jsCallConvention (ir: HL.Expr) (
     let t3 = sw.ElapsedMilliseconds
     lowProg, t1, t2, t3
 
+/// Compile LowIR to bytes, using static stack maps when JS_STATIC_STACKMAP=1.
+let private compileProgramWithStackMapsIfEnabled
+    (backend: IBackend)
+    (registry: Js.IR.Types.BuiltinRegistry)
+    (lowProg: Low.Program)
+    (jsCallConvention: bool)
+    =
+    if Js.Runtime.BuiltinRegistry.staticStackMapEnabled () then
+        Js.Runtime.BuiltinRegistry.ensureStaticStackMapPolicy ()
+        Js.IR.LowCodeGen.compileProgramToBytesWithStackMaps backend registry lowProg jsCallConvention
+    else
+        let (code, sites, labelOffsets) =
+            Js.IR.LowCodeGen.compileProgramToBytesWithSites backend registry lowProg jsCallConvention
+        (code, sites, labelOffsets, [||])
+
+do
+    if Js.Runtime.BuiltinRegistry.staticStackMapEnabled () then
+        Js.Runtime.BuiltinRegistry.ensureStaticStackMapPolicy ()
+        Js.Runtime.BuiltinRegistry.setStaticStackMapPublisher Js.Runtime.Builtins.setStaticStackMapTable
+
 [<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
 let private compileIRToCode optimizationContract (backend: IBackend) jsCallConvention (ir: HL.Expr) (sw: System.Diagnostics.Stopwatch) =
     let lowProg, t1, t2, t3 = compileIRToLow optimizationContract jsCallConvention ir sw
@@ -941,8 +961,9 @@ let private compileIRToCode optimizationContract (backend: IBackend) jsCallConve
         with ex ->
             eprintfn "[dump-ir-lowir] failed: %s" ex.Message
     eprintfn "[compile-ir] stage=codegen"
-    let code, sites, labelOffsets = compileProgramToBytesWithSites backend (getBuiltinRegistry()) lowProg jsCallConvention
-    code, sites, labelOffsets, t1, t2, t3
+    let code, sites, labelOffsets, stackMapRecords =
+        compileProgramWithStackMapsIfEnabled backend (getBuiltinRegistry()) lowProg jsCallConvention
+    code, sites, labelOffsets, stackMapRecords, t1, t2, t3
 
 let private pageRuntimeLazy = lazy ({
     GetBuiltins = getBuiltinRegistry
@@ -975,7 +996,7 @@ let compileIRToMachineCodeWithOptimizationContractAndConvention
     lock Js.Compile.BaselineV4.compileLock (fun () -> lock Js.Compile.BaselineV4.hlCompileLock (fun () ->
         configureJsLowering jit
         let sw = System.Diagnostics.Stopwatch.StartNew()
-        let (code, sites, labelOffsets, t1, t2, t3) =
+        let (code, sites, labelOffsets, stackMapRecords, t1, t2, t3) =
             compileIRToCode optimizationContract backend jsCallConvention ir sw
         match System.Environment.GetEnvironmentVariable("JS_DUMP_IR_CODE_PREFIX") with
         | null | "" -> ()
@@ -1008,6 +1029,7 @@ let compileIRToMachineCodeWithOptimizationContractAndConvention
         timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
         timeTotal <- timeTotal + t4
         let codeBase = writeCodeWithSites jit code sites
+        Js.Runtime.BuiltinRegistry.registerStaticStackMapRecords (int64 codeBase) stackMapRecords
         registerCodeBlock (int64 codeBase) code.Length labelOffsets
         // JS_PERFMAP=1: runtime thunks compiled after start-up (the DOM bridge's
         // QuoteLang installers) get symbols too, on disk as soon as they exist, so a
@@ -1086,7 +1108,8 @@ let compileProgramToMachineCodeWithOptimizationContract
     let lowProg, t1, t2, t3 = compileModuleToLowWithOptimizationContract optimizationContract prog sw
     dumpLowIR <- false
     eprintfn "[compile-main] stage=codegen"
-    let (code, sites, labelOffsets) = compileProgramToBytesWithSites backend (getBuiltinRegistry()) lowProg true
+    let (code, sites, labelOffsets, stackMapRecords) =
+        compileProgramWithStackMapsIfEnabled backend (getBuiltinRegistry()) lowProg true
     match System.Environment.GetEnvironmentVariable("JS_DUMP_MAIN_CODE_PREFIX") with
     | null | "" -> ()
     | prefix ->
@@ -1116,6 +1139,7 @@ let compileProgramToMachineCodeWithOptimizationContract
     timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
     timeTotal <- timeTotal + t4
     let codeBase = writeCodeWithSites jit code sites
+    Js.Runtime.BuiltinRegistry.registerStaticStackMapRecords (int64 codeBase) stackMapRecords
     registerCodeBlock (int64 codeBase) code.Length labelOffsets
     eprintfn "[code-base] 0x%X (size=%d)" (int64 codeBase) code.Length
     // Patch FuncTable entries with absolute function addresses
@@ -1850,9 +1874,11 @@ let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
     let tLin = mark()
     let lowProg = LowerToLowIR.lowerProgram linearProg true false
     let tLow = mark()
-    let (code, sites, labelOffsets) = compileProgramToBytesWithSites backend (getBuiltinRegistry()) lowProg true
+    let (code, sites, labelOffsets, stackMapRecords) =
+        compileProgramWithStackMapsIfEnabled backend (getBuiltinRegistry()) lowProg true
     let tCode = mark()
     let codeBase = writeCodeWithSites jit code sites
+    Js.Runtime.BuiltinRegistry.registerStaticStackMapRecords (int64 codeBase) stackMapRecords
     let tWrite = mark()
     let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
     for KeyValue(funcName, ftIdx) in linearityFtIndices do
@@ -1870,8 +1896,10 @@ let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
 let private compileLowProgramModule (jit: JitCompiler) (prog: Low.Program) =
     configureIndirectCallSafety jit
     let backend = Js.Asm.Backend.current ()
-    let (code, sites, labelOffsets) = compileProgramToBytesWithSites backend (getBuiltinRegistry()) prog true
+    let (code, sites, labelOffsets, stackMapRecords) =
+        compileProgramWithStackMapsIfEnabled backend (getBuiltinRegistry()) prog true
     let codeBase = writeCodeWithSites jit code sites
+    Js.Runtime.BuiltinRegistry.registerStaticStackMapRecords (int64 codeBase) stackMapRecords
     registerCodeBlock (int64 codeBase) code.Length labelOffsets
     (codeBase, labelOffsets, code.Length)
 
@@ -2702,7 +2730,8 @@ let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: 
     let t2 = sw.ElapsedMilliseconds
     let lowProg = LowerToLowIR.lowerProgram linearProg true false
     let t3 = sw.ElapsedMilliseconds
-    let (code, sites, labelOffsets) = compileProgramToBytesWithSites backend (getBuiltinRegistry()) lowProg true
+    let (code, sites, labelOffsets, stackMapRecords) =
+        compileProgramWithStackMapsIfEnabled backend (getBuiltinRegistry()) lowProg true
     let t4 = sw.ElapsedMilliseconds
     compileCount <- compileCount + 1
     timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
@@ -2710,6 +2739,7 @@ let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: 
     timeTotal <- timeTotal + t4
     lastMainModuleCodeSize <- code.Length
     let codeBase = writeCodeWithSites jit code sites
+    Js.Runtime.BuiltinRegistry.registerStaticStackMapRecords (int64 codeBase) stackMapRecords
     // Patch Linearity funcTable entries (escaping function entries handled separately)
     let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
     for KeyValue(funcName, ftIdx) in linearityFtIndices do
@@ -4466,8 +4496,10 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
 
     // Compile all functions together (ic_slow_get + any sub-functions from LetRec)
     let builtins = getBuiltinRegistry()
-    let (code, sites, labels) = compileProgramToBytesWithSites backend builtins lowProg false
+    let (code, sites, labels, stackMapRecords) =
+        compileProgramWithStackMapsIfEnabled backend builtins lowProg false
     let baseAddr = writeCodeWithSites jit code sites
+    Js.Runtime.BuiltinRegistry.registerStaticStackMapRecords (int64 baseAddr) stackMapRecords
     match labels |> Map.tryFind (Id.toLabel (Id.gen "ic_slow_get")) with
     | Some offset ->
         let funcAddr = int64 baseAddr + int64 offset
@@ -4492,8 +4524,10 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     let linearProg = Linearity.linearizeProgram cpsProg
     let lowProg = LowerToLowIR.lowerProgram linearProg false false
     let builtins = getBuiltinRegistry()
-    let (code, sites, labels) = compileProgramToBytesWithSites backend builtins lowProg false
+    let (code, sites, labels, stackMapRecords) =
+        compileProgramWithStackMapsIfEnabled backend builtins lowProg false
     let baseAddr = writeCodeWithSites jit code sites
+    Js.Runtime.BuiltinRegistry.registerStaticStackMapRecords (int64 baseAddr) stackMapRecords
     match labels |> Map.tryFind (Id.toLabel (Id.gen "obj_set_prop")) with
     | Some offset ->
         let funcAddr = int64 baseAddr + int64 offset
@@ -4532,9 +4566,11 @@ let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtin
     | _ -> ()
     let tLower = sw.ElapsedMilliseconds
     let registry = getBuiltinRegistry()
-    let (code, sites, labels) = compileProgramToBytesWithSites backend registry lowProg false
+    let (code, sites, labels, stackMapRecords) =
+        compileProgramWithStackMapsIfEnabled backend registry lowProg false
     let tCodegen = sw.ElapsedMilliseconds
     let codeBase = writeCodeWithSites jit code sites
+    Js.Runtime.BuiltinRegistry.registerStaticStackMapRecords (int64 codeBase) stackMapRecords
     let tWrite = sw.ElapsedMilliseconds
     registerCodeBlock (int64 codeBase) code.Length labels
     if profile then
@@ -4580,9 +4616,11 @@ let private compileBatchBuiltins (jit: JitCompiler) (builtins: (Js.Runtime.Built
     let lowProg = LowerToLowIR.lowerProgram linearProg false false
     let tLower = sw.ElapsedMilliseconds
     let registry = getBuiltinRegistry()
-    let (code, sites, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithSites backend registry lowProg false
+    let (code, sites, labelOffsets, stackMapRecords) =
+        compileProgramWithStackMapsIfEnabled backend registry lowProg false
     let tCodegen = sw.ElapsedMilliseconds
     let codeBase = writeCodeWithSites jit code sites
+    Js.Runtime.BuiltinRegistry.registerStaticStackMapRecords (int64 codeBase) stackMapRecords
     let tWrite = sw.ElapsedMilliseconds
     if profile then
         eprintfn
@@ -6144,7 +6182,6 @@ let private compileFnApplyProtected (jit: JitCompiler) (fnApplyAddr: int64) : in
     a.St(record 48, Reg.R15)
 
     a.Zero Reg.R0
-    a.St(entryRBP, Reg.R0)
     a.St(exceptionValue, Reg.R0)
     // SP is the record's address here (SP is not a store source on every target).
     a.Mov(Reg.R0, Reg.SP)
@@ -6507,14 +6544,20 @@ let private ensureNativeMicrotaskCheckpointManaged () : CompiledFuncWithHeap opt
             let a = Masm.Asm()
             let saved = JitConvention.managedPreserved
             let counterDisp = JitConvention.Frame.firstSpillSlot ()
-            let frameBytes = Abi.roundStack (-counterDisp)
+            let savedEntryRbpDisp = counterDisp - 8
+            let frameBytes = Abi.roundStack (-savedEntryRbpDisp)
             a.Enter()
             a.Push saved
             a.AdjustSp(-(frameBytes - Abi.pushSize saved.Length))
             let ctxArg = JitConvention.entryContext ()
             a.Ld(heapBase, Mem.at ctxArg 48)
             a.Ld(allocPtr, Mem.at ctxArg 0)
+            a.Ld(Reg.R0, ctxMem ContextOffsets.EntryRBP)
+            a.St(fpMem savedEntryRbpDisp, Reg.R0)
+            a.SkipIf(CNotZero Reg.R0, fun () -> a.St(ctxMem ContextOffsets.EntryRBP, Reg.FP))
             emitNativeMicrotaskCheckpointBody a (fpMem counterDisp) frameBytes false
+            a.Ld(Reg.R0, fpMem savedEntryRbpDisp)
+            a.St(ctxMem ContextOffsets.EntryRBP, Reg.R0)
             a.Mov(Abi.ret (), jsResult)
             for b in JitConvention.Frame.restoreManagedPreservedFromBytes Reg.FP do a.Emit b
             a.Leave()

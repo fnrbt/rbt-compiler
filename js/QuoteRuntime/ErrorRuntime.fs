@@ -179,7 +179,8 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                 errorToString
             |> JsClass.prototypeValue
 
-        publish (JsHeap.nameLiteral "Error") (JsClass.classConstructor errorClass) |> ignore
+        let errorCtor = JsClass.classConstructor errorClass
+        publish (JsHeap.nameLiteral "Error") errorCtor |> ignore
 
         let aggregatePrototype = JsHeap.newObjectWithPrototype errorPrototype
         let initAggregate (target: JsHeap.Value) (errors: JsHeap.Value) (message: JsHeap.Value) (options: JsHeap.Value) =
@@ -201,19 +202,23 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
         JsHeap.hiddenSet aggregate JsHeap.HiddenSlot.constructImplementation
             (JsHeap.functionValue aggregateConstruct (JsHeap.nameLiteral "AggregateError")) |> ignore
         JsHeap.hiddenSet aggregate JsHeap.HiddenSlot.constructDefaultPrototype aggregatePrototype |> ignore
-        JsHeap.setPrototype aggregate (JsClass.classConstructor errorClass) |> ignore
+        JsHeap.setPrototype aggregate errorCtor |> ignore
         JsHeap.defineOwnDataWithFlags aggregate (JsHeap.stringLiteral "prototype") aggregatePrototype 0L |> ignore
         JsHeap.defineOwnDataWithFlags aggregatePrototype (JsHeap.stringLiteral "constructor") aggregate 5L |> ignore
         nameThePrototype aggregatePrototype (JsHeap.stringLiteral "AggregateError") |> ignore
         JsHeap.defineOwnDataWithFlags (JsHeap.globalThis()) (JsHeap.stringLiteral "AggregateError") aggregate 5L |> ignore
         JsHeap.setGlobal (JsHeap.nameLiteral "AggregateError") aggregate |> ignore
 
+        // ES §20.5.6.2: The [[Prototype]] internal slot of each NativeError
+        // constructor is %Error% (and NativeError.prototype.[[Prototype]] is
+        // %Error.prototype%, set via defineNamedClass's basePrototype argument).
         let typeErrorClass =
             JsClass.defineNamedClass<TypeErrorBrand, _>
                 (JsHeap.nameLiteral "TypeError")
                 (JsHeap.nameLiteral "TypeError")
                 typeErrorConstructor
                 errorPrototype
+        JsHeap.setPrototype (JsClass.classConstructor typeErrorClass) errorCtor |> ignore
         publish (JsHeap.nameLiteral "TypeError") (JsClass.classConstructor typeErrorClass) |> ignore
 
         let rangeErrorClass =
@@ -222,6 +227,7 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "RangeError")
                 rangeErrorConstructor
                 errorPrototype
+        JsHeap.setPrototype (JsClass.classConstructor rangeErrorClass) errorCtor |> ignore
         publish (JsHeap.nameLiteral "RangeError") (JsClass.classConstructor rangeErrorClass) |> ignore
 
         let syntaxErrorClass =
@@ -230,6 +236,7 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "SyntaxError")
                 syntaxErrorConstructor
                 errorPrototype
+        JsHeap.setPrototype (JsClass.classConstructor syntaxErrorClass) errorCtor |> ignore
         publish (JsHeap.nameLiteral "SyntaxError") (JsClass.classConstructor syntaxErrorClass) |> ignore
 
         let referenceErrorClass =
@@ -238,6 +245,7 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "ReferenceError")
                 referenceErrorConstructor
                 errorPrototype
+        JsHeap.setPrototype (JsClass.classConstructor referenceErrorClass) errorCtor |> ignore
         publish (JsHeap.nameLiteral "ReferenceError") (JsClass.classConstructor referenceErrorClass) |> ignore
 
         let uriErrorClass =
@@ -246,6 +254,7 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "URIError")
                 uriErrorConstructor
                 errorPrototype
+        JsHeap.setPrototype (JsClass.classConstructor uriErrorClass) errorCtor |> ignore
         publish (JsHeap.nameLiteral "URIError") (JsClass.classConstructor uriErrorClass) |> ignore
 
         let evalErrorClass =
@@ -254,6 +263,7 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "EvalError")
                 evalErrorConstructor
                 errorPrototype
+        JsHeap.setPrototype (JsClass.classConstructor evalErrorClass) errorCtor |> ignore
         publish (JsHeap.nameLiteral "EvalError") (JsClass.classConstructor evalErrorClass) |> ignore
 
         // Every error prototype has its own `name` and `message` ("") (the spec's

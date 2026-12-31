@@ -4241,9 +4241,6 @@ and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape:
             structural.Defs.Add(fns.Remove, HL.Params.plain [ tableId; keyId ], None, body)
         fns
 
-let private hashValueOfEntry (keyShape: ValueShape) (valueShape: ValueShape) (entry: HL.Expr) =
-    slottedTupleGet [ keyShape; valueShape ] entry 1
-
 /// `d.[key]`, `d.TryGetValue` & co: slot index >= 0 if present, or -1.
 let private hashFind (keyShape: ValueShape) (valueShape: ValueShape) (table: HL.Expr) (key: HL.Expr) =
     HL.PlainClosureCall(HL.Var (hashTableFnsOf keyShape valueShape).Find, [ table; key ])

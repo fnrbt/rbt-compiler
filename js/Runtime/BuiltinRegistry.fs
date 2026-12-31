@@ -56,6 +56,72 @@ let mutable private jit: JitCompiler option = None
 let mutable private backend: IBackend option = None
 let mutable private initialized = false
 
+/// Toggle static PC->frame-layout stack maps (A4). Defaults to "0" (InlineBitmapFrame)
+/// for safe bisection; set JS_STATIC_STACKMAP=1 to enable StaticStackMapTable.
+let staticStackMapEnabled () =
+    System.Environment.GetEnvironmentVariable "JS_STATIC_STACKMAP" = "1"
+
+let private staticStackMapLock = obj()
+let private staticStackMapRecords = ResizeArray<uint64 * int * int * uint64[] * bool>()
+let private staticStackMapRetiredTables = ResizeArray<Js.IR.JitConvention.StaticStackMap.UnmanagedTable>()
+let mutable private staticStackMapCurrentTable : Js.IR.JitConvention.StaticStackMap.UnmanagedTable option = None
+let mutable private staticStackMapPublisher : int64 -> int64 -> int64 -> unit = fun _ _ _ -> ()
+
+/// Switch the default GcPolicy to StaticStackMapTable when JS_STATIC_STACKMAP=1.
+let ensureStaticStackMapPolicy () =
+    if staticStackMapEnabled () then
+        let cur = Js.IR.CompileTarget.GcPolicy.current ()
+        if cur.SafepointMode <> Js.IR.CompileTarget.StaticStackMapTable then
+            Js.IR.CompileTarget.GcPolicy.setDefault
+                { cur with SafepointMode = Js.IR.CompileTarget.StaticStackMapTable }
+
+let private publishStaticStackMapTableLocked (table: Js.IR.JitConvention.StaticStackMap.UnmanagedTable) =
+    staticStackMapCurrentTable |> Option.iter staticStackMapRetiredTables.Add
+    staticStackMapCurrentTable <- Some table
+    staticStackMapPublisher (int64 table.EntriesPtr) (int64 table.EntryCount) (int64 table.BitmapPoolPtr)
+
+let private rebuildAndPublishStaticStackMapLocked () =
+    let table = Js.IR.JitConvention.StaticStackMap.buildTable (staticStackMapRecords.ToArray())
+    publishStaticStackMapTableLocked table
+
+/// Install the runtime publisher (Js.Runtime.Builtins.setStaticStackMapTable).
+/// BuiltinRegistry compiles before Builtins in Js.fsproj, so Compile/Snapshot wire this up.
+let setStaticStackMapPublisher (publisher: int64 -> int64 -> int64 -> unit) =
+    lock staticStackMapLock (fun () ->
+        staticStackMapPublisher <- publisher
+        match staticStackMapCurrentTable with
+        | Some table when staticStackMapEnabled () ->
+            publisher (int64 table.EntriesPtr) (int64 table.EntryCount) (int64 table.BitmapPoolPtr)
+        | _ -> ())
+
+/// Append newly emitted safepoint records for `codeBase`, rebuild the sorted
+/// unmanaged table (retiring the previous one without freeing mid-run), and publish it.
+let registerStaticStackMapRecords (codeBase: int64) (records: Js.IR.LowCodeGen.JitSafepointRecord[]) =
+    if staticStackMapEnabled () && records.Length > 0 then
+        lock staticStackMapLock (fun () ->
+            let baseAddr = uint64 codeBase
+            for r in records do
+                staticStackMapRecords.Add((baseAddr + uint64 r.CodeOffset, r.BaseOffset, r.SlotCount, r.BitmapWords, r.ArgsArea))
+            rebuildAndPublishStaticStackMapLocked ())
+
+/// Seed the accumulator with a table already allocated and published by Snapshot.load,
+/// so subsequent post-snapshot JIT code merges with it without an extra rebuild on load.
+let seedStaticStackMapTable
+    (records: (uint64 * int * int * uint64[] * bool)[])
+    (table: Js.IR.JitConvention.StaticStackMap.UnmanagedTable)
+    =
+    if staticStackMapEnabled () then
+        lock staticStackMapLock (fun () ->
+            staticStackMapRecords.Clear()
+            staticStackMapRecords.AddRange(records)
+            staticStackMapCurrentTable |> Option.iter staticStackMapRetiredTables.Add
+            staticStackMapCurrentTable <- Some table)
+
+/// Snapshot all accumulated absolute-IP safepoint records for serialization.
+let snapshotStaticStackMapRecords () : (uint64 * int * int * uint64[] * bool)[] =
+    if not (staticStackMapEnabled ()) then [||]
+    else lock staticStackMapLock (fun () -> staticStackMapRecords.ToArray())
+
 let private callEffectOfMode (mode: QLang.BuiltinMode option) =
     match mode with
     | Some QLang.LowLevelNoGc -> Js.IR.Types.BuiltinCallEffect.NoSafepoint
@@ -286,6 +352,12 @@ let resetForTesting () =
     initialized <- false
     pendingBuiltins.Clear()
     resetRegexBytecodeCache()
+    lock staticStackMapLock (fun () ->
+        if staticStackMapCurrentTable.IsSome then
+            staticStackMapRecords.Clear()
+            staticStackMapCurrentTable |> Option.iter staticStackMapRetiredTables.Add
+            staticStackMapCurrentTable <- None
+            staticStackMapPublisher 0L 0L 0L)
 
 /// Rewrite explicit runtime semantic builtin calls to explicit runtime calls for intra-module references.
 let rewriteBuiltinCallsPublic (names: Set<string>) (expr: HL.Expr) : HL.Expr =
@@ -416,9 +488,16 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
             kv.Key, ({ Address = kv.Value.Address; Effect = callEffectOfMode kv.Value.Mode } : Js.IR.Types.BuiltinInfo))
         |> Map.ofSeq
         |> Js.IR.Types.BuiltinRegistry.fromInfoMap
-    let (code, sites, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithSites be registry lowModule false
+    let (code, sites, labelOffsets, stackMapRecords) =
+        if staticStackMapEnabled () then
+            ensureStaticStackMapPolicy ()
+            Js.IR.LowCodeGen.compileProgramToBytesWithStackMaps be registry lowModule false
+        else
+            let (c, s, l) = Js.IR.LowCodeGen.compileProgramToBytesWithSites be registry lowModule false
+            (c, s, l, [||])
     let tCodegen = sw.ElapsedMilliseconds
     let codeBase = jitCompiler.WriteCodeWithSites(code, sites)
+    registerStaticStackMapRecords (int64 codeBase) stackMapRecords
     let tWrite = sw.ElapsedMilliseconds
     // JS_PERFMAP: retain the full per-label offset table of the CPS-compiled
     // builtin batch.  getAllNames() exposes only top-level builtins; the bulk of

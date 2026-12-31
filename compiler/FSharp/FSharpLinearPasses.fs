@@ -84,6 +84,8 @@ let private withChainBody (node: LExpr) (body: LExpr) : LExpr =
 
 type private LinearFSharpAggregateStats = {
     ConstructorsRemoved: int64
+    ValueOptionCtorsRemoved: int64
+    StructTupleCtorsRemoved: int64
     ProjectionsForwarded: int64
     LengthsForwarded: int64
     JoinContsScalarized: int64
@@ -91,6 +93,8 @@ type private LinearFSharpAggregateStats = {
 
 let private emptyLinearFSharpAggregateStats = {
     ConstructorsRemoved = 0L
+    ValueOptionCtorsRemoved = 0L
+    StructTupleCtorsRemoved = 0L
     ProjectionsForwarded = 0L
     LengthsForwarded = 0L
     JoinContsScalarized = 0L
@@ -98,6 +102,8 @@ let private emptyLinearFSharpAggregateStats = {
 
 let private addLinearFSharpAggregateStats a b = {
     ConstructorsRemoved = a.ConstructorsRemoved + b.ConstructorsRemoved
+    ValueOptionCtorsRemoved = a.ValueOptionCtorsRemoved + b.ValueOptionCtorsRemoved
+    StructTupleCtorsRemoved = a.StructTupleCtorsRemoved + b.StructTupleCtorsRemoved
     ProjectionsForwarded = a.ProjectionsForwarded + b.ProjectionsForwarded
     LengthsForwarded = a.LengthsForwarded + b.LengthsForwarded
     JoinContsScalarized = a.JoinContsScalarized + b.JoinContsScalarized
@@ -128,9 +134,15 @@ let private (|SetReferenceSlot|_|) = function
 let private isUnionConstructorName (name: string) =
     name.StartsWith("fsharp_union_new:", System.StringComparison.Ordinal)
 
-let private isRecordOrTupleConstructorName (name: string) =
+let private isValueOptionConstructorName (name: string) =
+    name.StartsWith("fsharp_union_new:__FSharpOption:", System.StringComparison.Ordinal)
+
+let private isTupleConstructorName (name: string) =
     name = "fsharp_tuple_new"
     || name.StartsWith("fsharp_tuple_new:", System.StringComparison.Ordinal)
+
+let private isRecordOrTupleConstructorName (name: string) =
+    isTupleConstructorName name
     || name.StartsWith("fsharp_record_new:", System.StringComparison.Ordinal)
 
 let private isListConsConstructorName (name: string) =
@@ -147,6 +159,14 @@ let private isSmiImmediateTag (c: int64) =
 
 let private isNonHeapConst (c: int64) =
     c = 0L || (c &&& 7L) <> 0L
+
+let private isBoxSafeRootConst (c: int64) =
+    (c = 0L || (c &&& 7L) <> 0L)
+    && c >= int64 System.Int32.MinValue
+    && c <= int64 System.Int32.MaxValue
+
+let private isBoxSafeRawConst (c: int64) =
+    c = 0L || (isSmiImmediateTag c && c >= 0L && c <= 0x7FFFFFFFL)
 
 let private smiConst (n: int) =
     int64 ((n <<< 3) ||| 1)
@@ -457,6 +477,8 @@ type private CtorRecord(id: int, ctorNode: LExpr, var: Ident, primName: string, 
     member val AppContTargets = ResizeArray<Ident>()
     member val AliasNodes = ResizeArray<LExpr>()
     member val ShadowedElems = Set.empty<Ident> with get, set
+    member val OwnerCtors = ResizeArray<CtorRecord>()
+    member val ChildCtors = ResizeArray<CtorRecord>()
 
 type private CtorArg =
     | ArgCtor of CtorRecord
@@ -492,20 +514,59 @@ type private JoinParamPlan = {
     DummyAtom: LValue
 }
 
-type private JoinScalarPlan = {
-    ContNode: LExpr
-    ContName: Ident
+type private JoinParamScalarPlan = {
     ParamIndex: int
-    NewPars: Ident list
+    OrigParam: Ident
     SlotPlans: JoinParamPlan list
     SlotMap: Map<int64, Ident>
+}
+
+type private JoinContPlan = {
+    ContNode: LExpr
+    ContName: Ident
+    ParamPlans: Map<int, JoinParamScalarPlan>
+    NewPars: Ident list
     DropCtorNodes: System.Collections.Generic.HashSet<LExpr>
     SnapshotCtors: Map<LExpr, (Ident * Ident) list>
 }
 
 type private JoinRebuildFrame =
     | JoinRebuild of node: LExpr * first: int
-    | JoinVisit of expr: LExpr * activeRewrites: Map<Ident, JoinScalarPlan>
+    | JoinVisit of expr: LExpr * activeRewrites: Map<Ident, JoinParamScalarPlan>
+
+[<AllowNullLiteral>]
+type private BoxRecord(id: int, allocNode: LExpr, var: Ident, initVal: LValue, initResolved: CtorArg option) =
+    member _.Id = id
+    member _.AllocNode = allocNode
+    member _.Var = var
+    member _.InitVal = initVal
+    member _.InitResolved = initResolved
+    member val Escaped = false with get, set
+    member val Stores = ResizeArray<LExpr * LValue * CtorArg option>()
+    member val Loads = ResizeArray<LExpr * Ident * LExpr>()
+
+type private BoxSlotPlan = {
+    Slot: int64
+    Kind: JoinSlotKind
+    BoxIdent: Ident
+    DummyAtom: LValue
+}
+
+type private BoxScalarPlan = {
+    BoxRec: BoxRecord
+    SlotPlans: BoxSlotPlan list
+    LoadTmpMaps: System.Collections.Generic.Dictionary<LExpr, Map<int64, Ident>>
+    DropCtorNodes: System.Collections.Generic.HashSet<LExpr>
+    SnapshotCtors: Map<LExpr, (Ident * Ident) list>
+}
+
+type private BoxLoadRewrite = {
+    SlotMap: Map<int64, Ident>
+}
+
+type private BoxRebuildFrame =
+    | BoxRebuild of node: LExpr * first: int
+    | BoxVisit of expr: LExpr * activeRewrites: Map<Ident, BoxLoadRewrite>
 
 let private optimizeLinearFSharpAggregates (prog: LProgram) =
     if not (linearFSharpAggregateOptimizeEnabled()) then
@@ -654,7 +715,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
             let work = System.Collections.Generic.Stack<OptFrame>()
             let results = ResizeArray<LExpr>()
             let visit e env = work.Push(VisitNode(e, env))
-            let mutable constructors, projections, lengths = 0L, 0L, 0L
+            let mutable constructors, valueOptionCtors, structTupleCtors, projections, lengths = 0L, 0L, 0L, 0L, 0L
             visit expr emptyAggEnv
             while work.Count <> 0 do
                 match work.Pop() with
@@ -740,6 +801,10 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                             match tryEliminableFreshAggregate index position name var args body with
                                             | Some shadowedElemVars ->
                                                 constructors <- constructors + 1L
+                                                if isValueOptionConstructorName name then
+                                                    valueOptionCtors <- valueOptionCtors + 1L
+                                                elif isTupleConstructorName name then
+                                                    structTupleCtors <- structTupleCtors + 1L
                                                 let snapMap =
                                                     shadowedElemVars
                                                     |> Set.toList
@@ -804,7 +869,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                 | None -> ()
                                 keep node body
                             | None -> failwith "fresh aggregate elimination: unexpected node"
-            results.[0], { ConstructorsRemoved = constructors; ProjectionsForwarded = projections; LengthsForwarded = lengths; JoinContsScalarized = 0L }
+            results.[0], { ConstructorsRemoved = constructors; ValueOptionCtorsRemoved = valueOptionCtors; StructTupleCtorsRemoved = structTupleCtors; ProjectionsForwarded = projections; LengthsForwarded = lengths; JoinContsScalarized = 0L }
 
         // Analyze kBody for join-continuation scalarization of parameter `param`.
         let analyzeJoinContBody
@@ -1003,9 +1068,590 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                         work.Push(body, bodyArities)
                     | None -> ()
 
-        // Single pass per function to scalarize eligible OneShot LLetCont join continuations.
-        let scalarizeJoinContinuations (idGen: IdentGen) (expr: LExpr) : LExpr * int64 * int64 =
+        // Local pass before join scalarization: recognize non-escaping LLetAllocBox
+        // whose only uses are LLetLoadBox and LStoreBox with ArgCtor / ArgImmediateTag values.
+        // Because BoxLayout stores a single 32-bit GC-scanned word, JoinRootSlot holds tagged
+        // GC roots (dummy Tag.Undefined) and JoinRawSlot is restricted to non-negative 31-bit
+        // SMI / 0L constants (dummy 0L).
+        let scalarizeLocalBoxes (idGen: IdentGen) (expr: LExpr) : LExpr * int64 * int64 * int64 * int64 =
             let ctorsByNode = System.Collections.Generic.Dictionary<LExpr, CtorRecord>(refEqComparer ())
+            let allCtors = ResizeArray<CtorRecord>()
+            let boxList = ResizeArray<BoxRecord>()
+            let boxDefCounts = System.Collections.Generic.Dictionary<Ident, int>()
+            let totalBoxUsesOfC = System.Collections.Generic.Dictionary<int, int>()
+            let mutable nextCtorId = 0
+            let mutable nextBoxId = 0
+
+            let resolveBoxValue (ctors: Map<Ident, CtorRecord>) (consts: Map<Ident, int64>) (v: LValue) : CtorArg option =
+                match v with
+                | LVar id ->
+                    match Map.tryFind id ctors with
+                    | Some c -> Some(ArgCtor c)
+                    | None ->
+                        match Map.tryFind id consts with
+                        | Some tag -> Some(ArgImmediateTag tag)
+                        | None -> None
+                | LConst k when isSmiImmediateTag k -> Some(ArgImmediateTag k)
+                | LConst _ -> None
+
+            let recordBoxCtorUse = function
+                | Some(ArgCtor c) ->
+                    let cur = match totalBoxUsesOfC.TryGetValue c.Id with true, n -> n | false, _ -> 0
+                    totalBoxUsesOfC.[c.Id] <- cur + 1
+                | _ -> ()
+
+            let markCtorUnsafe (ctors: Map<Ident, CtorRecord>) (usedId: Ident) =
+                match Map.tryFind usedId ctors with
+                | Some c -> c.HasNonSafeUse <- true
+                | None -> ()
+
+            let markBoxEscaped (boxes: Map<Ident, BoxRecord>) (usedId: Ident) =
+                match Map.tryFind usedId boxes with
+                | Some b -> b.Escaped <- true
+                | None -> ()
+
+            let markValUnsafe (ctors: Map<Ident, CtorRecord>) (boxes: Map<Ident, BoxRecord>) = function
+                | LVar v ->
+                    markCtorUnsafe ctors v
+                    markBoxEscaped boxes v
+                | LConst _ -> ()
+
+            let bindShadow (v: Ident) (ctors: Map<Ident, CtorRecord>) (consts: Map<Ident, int64>) (boxes: Map<Ident, BoxRecord>) (elemToCtors: Map<Ident, CtorRecord list>) =
+                match Map.tryFind v elemToCtors with
+                | Some cs ->
+                    for c in cs do c.ShadowedElems <- Set.add v c.ShadowedElems
+                | None -> ()
+                Map.remove v ctors, Map.remove v consts, Map.remove v boxes
+
+            let scanWork =
+                System.Collections.Generic.Stack<
+                    LExpr
+                    * Map<Ident, CtorRecord>
+                    * Map<Ident, int64>
+                    * Map<Ident, BoxRecord>
+                    * Map<Ident, CtorRecord list>>()
+            scanWork.Push(expr, Map.empty, Map.empty, Map.empty, Map.empty)
+
+            while scanWork.Count > 0 do
+                let mutable node, ctors, consts, boxes, elemToCtors = scanWork.Pop()
+                let mutable walking = true
+                while walking do
+                    match node with
+                    | LLetAllocBox(v, initial, body) ->
+                        let resolved = resolveBoxValue ctors consts initial
+                        match initial with
+                        | LVar id -> markBoxEscaped boxes id
+                        | LConst _ -> ()
+                        recordBoxCtorUse resolved
+                        nextBoxId <- nextBoxId + 1
+                        let b = BoxRecord(nextBoxId, node, v, initial, resolved)
+                        boxList.Add b
+                        let prevDef = match boxDefCounts.TryGetValue v with true, n -> n | false, _ -> 0
+                        boxDefCounts.[v] <- prevDef + 1
+                        let ctors', consts', boxes' = bindShadow v ctors consts boxes elemToCtors
+                        ctors <- ctors'
+                        consts <- consts'
+                        boxes <- Map.add v b boxes'
+                        node <- body
+                    | LStoreBox(boxVal, valArg, body) ->
+                        match valArg with
+                        | LVar id -> markBoxEscaped boxes id
+                        | LConst _ -> ()
+                        match boxVal with
+                        | LVar bv ->
+                            markCtorUnsafe ctors bv
+                            match Map.tryFind bv boxes with
+                            | Some b ->
+                                let resolved = resolveBoxValue ctors consts valArg
+                                recordBoxCtorUse resolved
+                                b.Stores.Add(node, valArg, resolved)
+                            | None ->
+                                markValUnsafe ctors boxes valArg
+                        | LConst _ ->
+                            markValUnsafe ctors boxes valArg
+                        node <- body
+                    | LLetLoadBox(lv, boxVal, body) ->
+                        match boxVal with
+                        | LVar bv ->
+                            markCtorUnsafe ctors bv
+                            match Map.tryFind bv boxes with
+                            | Some b -> b.Loads.Add(node, lv, body)
+                            | None -> ()
+                        | LConst _ -> ()
+                        let ctors', consts', boxes' = bindShadow lv ctors consts boxes elemToCtors
+                        ctors <- ctors'
+                        consts <- consts'
+                        boxes <- boxes'
+                        node <- body
+                    | LLetVal(alias, LVar source, body) ->
+                        markBoxEscaped boxes source
+                        let ctors', consts', boxes' = bindShadow alias ctors consts boxes elemToCtors
+                        let ctors'', consts'' =
+                            match Map.tryFind source ctors with
+                            | Some c ->
+                                c.AliasNodes.Add node
+                                Map.add alias c ctors', consts'
+                            | None ->
+                                match Map.tryFind source consts with
+                                | Some k -> ctors', Map.add alias k consts'
+                                | None -> ctors', consts'
+                        ctors <- ctors''
+                        consts <- consts''
+                        boxes <- boxes'
+                        node <- body
+                    | LLetVal(v, LConst c, body) ->
+                        let ctors', consts', boxes' = bindShadow v ctors consts boxes elemToCtors
+                        ctors <- ctors'
+                        consts <- if isSmiImmediateTag c then Map.add v c consts' else consts'
+                        boxes <- boxes'
+                        node <- body
+                    | LLetPrim(var, prim, args, body) ->
+                        let ctors', consts', boxes' = bindShadow var ctors consts boxes elemToCtors
+                        for a in args do
+                            match a with LVar id -> markBoxEscaped boxes id | LConst _ -> ()
+                        let isSafeProj =
+                            if Map.isEmpty ctors then None
+                            else
+                                let isAlias id = ctors.ContainsKey id
+                                match tryFreshAggregateProjectionShapeAndSlot isAlias prim args with
+                                | Some(_, agg, _, _) -> Map.tryFind agg ctors
+                                | None ->
+                                    match tryConstTagCompare isAlias prim args with
+                                    | Some(agg, _, _) -> Map.tryFind agg ctors
+                                    | None -> None
+                        match isSafeProj with
+                        | Some c ->
+                            c.SafeProjectionCount <- c.SafeProjectionCount + 1
+                            ctors <- ctors'
+                            consts <- consts'
+                        | None ->
+                            match lprimBuiltinName prim with
+                            | Some name when isJoinScalarizableConstructorName name ->
+                                nextCtorId <- nextCtorId + 1
+                                let outer = CtorRecord(nextCtorId, node, var, name, args)
+                                if args |> List.exists (function LVar ev -> ev = var | LConst _ -> false) then
+                                    outer.ShadowedElems <- Set.add var outer.ShadowedElems
+                                for a in args do
+                                    match a with
+                                    | LVar id ->
+                                        match Map.tryFind id ctors with
+                                        | Some inner ->
+                                            inner.OwnerCtors.Add outer
+                                            outer.ChildCtors.Add inner
+                                        | None -> ()
+                                    | LConst _ -> ()
+                                ctorsByNode.[node] <- outer
+                                allCtors.Add outer
+                                let elemToCtors' =
+                                    (elemToCtors, args)
+                                    ||> List.fold (fun acc a ->
+                                        match a with
+                                        | LVar ev ->
+                                            let cur = Map.tryFind ev acc |> Option.defaultValue []
+                                            Map.add ev (outer :: cur) acc
+                                        | LConst _ -> acc)
+                                elemToCtors <- elemToCtors'
+                                ctors <- Map.add var outer ctors'
+                                consts <- consts'
+                            | _ ->
+                                for a in args do markValUnsafe ctors boxes a
+                                ctors <- ctors'
+                                consts <- consts'
+                        boxes <- boxes'
+                        node <- body
+                    | LAppCont(_, args) ->
+                        for a in args do markValUnsafe ctors boxes a
+                        walking <- false
+                    | LLetCont(name, pars, kind, contBody, body) ->
+                        let ctorsB, constsB, boxesB = bindShadow name ctors consts boxes elemToCtors
+                        let ctorsC, constsC, boxesC =
+                            match kind with
+                            | Escaping _ ->
+                                for KeyValue(id, c) in ctors do
+                                    if exprMentionsAliases (Set.singleton id) contBody then
+                                        c.HasNonSafeUse <- true
+                                for KeyValue(id, b) in boxes do
+                                    if exprMentionsAliases (Set.singleton id) contBody then
+                                        b.Escaped <- true
+                                Map.empty, Map.empty, Map.empty
+                            | OneShot ->
+                                ((ctorsB, constsB, boxesB), pars)
+                                ||> List.fold (fun (cs, ks, bs) p -> bindShadow p cs ks bs elemToCtors)
+                        scanWork.Push(body, ctorsB, constsB, boxesB, elemToCtors)
+                        scanWork.Push(contBody, ctorsC, constsC, boxesC, elemToCtors)
+                        walking <- false
+                    | LIfTaggedBool(cond, thn, els)
+                    | LIfRawBool(cond, thn, els) ->
+                        markValUnsafe ctors boxes cond
+                        scanWork.Push(els, ctors, consts, boxes, elemToCtors)
+                        scanWork.Push(thn, ctors, consts, boxes, elemToCtors)
+                        walking <- false
+                    | LTry(tBody, catches, catchAll) ->
+                        Option.iter (fun h -> scanWork.Push(h, ctors, consts, boxes, elemToCtors)) catchAll
+                        for (_, pars, h) in List.rev catches do
+                            let ctorsH, constsH, boxesH =
+                                ((ctors, consts, boxes), pars)
+                                ||> List.fold (fun (cs, ks, bs) p -> bindShadow p cs ks bs elemToCtors)
+                            scanWork.Push(h, ctorsH, constsH, boxesH, elemToCtors)
+                        scanWork.Push(tBody, ctors, consts, boxes, elemToCtors)
+                        walking <- false
+                    | LThrow(_, payload) ->
+                        for v in payload do markValUnsafe ctors boxes v
+                        walking <- false
+                    | LHalt value ->
+                        markValUnsafe ctors boxes value
+                        walking <- false
+                    | other ->
+                        match tryChainInspect other with
+                        | Some(boundOpt, uses, body) ->
+                            for KeyValue(id, c) in ctors do
+                                if uses ((=) id) then c.HasNonSafeUse <- true
+                            for KeyValue(id, b) in boxes do
+                                if uses ((=) id) then b.Escaped <- true
+                            match boundOpt with
+                            | Some v ->
+                                let ctors', consts', boxes' = bindShadow v ctors consts boxes elemToCtors
+                                ctors <- ctors'
+                                consts <- consts'
+                                boxes <- boxes'
+                            | None -> ()
+                            node <- body
+                        | None ->
+                            walking <- false
+
+            // Propagate HasNonSafeUse from unsafe outer ctors down to child ctors.
+            let unsafeStack = System.Collections.Generic.Stack<CtorRecord>()
+            for c in allCtors do
+                if c.HasNonSafeUse then unsafeStack.Push c
+            while unsafeStack.Count > 0 do
+                let outer = unsafeStack.Pop()
+                for child in outer.ChildCtors do
+                    if not child.HasNonSafeUse then
+                        child.HasNonSafeUse <- true
+                        unsafeStack.Push child
+
+            let selectedPlans = ResizeArray<BoxScalarPlan>()
+            let claimedCtors = System.Collections.Generic.HashSet<int>()
+
+            for b in boxList do
+                let singleDef =
+                    match boxDefCounts.TryGetValue b.Var with
+                    | true, n -> n = 1
+                    | false, _ -> false
+                if not b.Escaped && singleDef && b.Loads.Count > 0 then
+                    let incoming =
+                        b.InitResolved :: (b.Stores |> Seq.map (fun (_, _, r) -> r) |> List.ofSeq)
+                    let hasAtLeastOneSafeCtor =
+                        incoming
+                        |> List.exists (function
+                            | Some(ArgCtor c) -> not c.HasNonSafeUse && not (claimedCtors.Contains c.Id)
+                            | _ -> false)
+                    let allKnownAndSafe =
+                        incoming
+                        |> List.forall (function
+                            | Some(ArgCtor c) -> not c.HasNonSafeUse && not (claimedCtors.Contains c.Id)
+                            | Some(ArgImmediateTag _) -> true
+                            | None -> false)
+                    if hasAtLeastOneSafeCtor && allKnownAndSafe then
+                        let mutable mergedReqs = Map.empty<int64, bool option>
+                        let mutable loadsOk = true
+                        for (_, lv, lBody) in b.Loads do
+                            if loadsOk then
+                                match analyzeJoinContBody lv incoming lBody with
+                                | Some(slotReqs, _) ->
+                                    for KeyValue(slot, req) in slotReqs do
+                                        match Map.tryFind slot mergedReqs, req with
+                                        | None, _ -> mergedReqs <- Map.add slot req mergedReqs
+                                        | Some None, Some r -> mergedReqs <- Map.add slot (Some r) mergedReqs
+                                        | Some(Some r1), Some r2 when r1 <> r2 -> loadsOk <- false
+                                        | _ -> ()
+                                | None -> loadsOk <- false
+                        if loadsOk && not (Map.isEmpty mergedReqs) then
+                            let sortedSlots = mergedReqs |> Map.toList |> List.sortBy fst
+                            let mutable consistent = true
+                            let slotPlans = ResizeArray<BoxSlotPlan>()
+                            for (slot, reqOpt) in sortedSlots do
+                                if consistent then
+                                    let mutable seenRoot : bool option = None
+                                    for item in incoming do
+                                        if consistent then
+                                            match item with
+                                            | Some(ArgCtor c) when int slot < c.Elems.Length ->
+                                                let ctorRoot = slotIsGcRootFromCtor c.PrimName c.Elems.Length slot
+                                                let elemOk =
+                                                    if ctorRoot then
+                                                        match c.Elems.[int slot] with
+                                                        | LVar v ->
+                                                            match Ident.kind v with
+                                                            | ValueSome(ValueKind.Value | ValueKind.Ref)
+                                                            | ValueNone -> true
+                                                            | ValueSome(ValueKind.Int | ValueKind.RawAddr | ValueKind.Float) -> false
+                                                        | LConst k -> isBoxSafeRootConst k
+                                                    else
+                                                        match c.Elems.[int slot] with
+                                                        | LConst k -> isBoxSafeRawConst k
+                                                        | LVar _ -> false
+                                                if not elemOk then
+                                                    consistent <- false
+                                                else
+                                                    match seenRoot with
+                                                    | None -> seenRoot <- Some ctorRoot
+                                                    | Some prev when prev <> ctorRoot -> consistent <- false
+                                                    | _ -> ()
+                                            | Some(ArgImmediateTag tagConst) when slot = 0L ->
+                                                if not (isBoxSafeRawConst tagConst) then
+                                                    consistent <- false
+                                                else
+                                                    match seenRoot with
+                                                    | None -> seenRoot <- Some false
+                                                    | Some true -> consistent <- false
+                                                    | _ -> ()
+                                            | _ -> ()
+                                    match seenRoot, reqOpt with
+                                    | Some isRoot, Some req when isRoot <> req ->
+                                        consistent <- false
+                                    | Some isRoot, _ ->
+                                        let kind, boxId, dummy =
+                                            if isRoot then
+                                                JoinRootSlot,
+                                                idGen.FreshStated("sroa_box_" + Ident.name b.Var + "_" + string slot, ValueKind.Ref),
+                                                LConst Tag.Undefined
+                                            else
+                                                JoinRawSlot,
+                                                idGen.FreshStated("sroa_box_" + Ident.name b.Var + "_" + string slot, ValueKind.Ref),
+                                                LConst 0L
+                                        slotPlans.Add { Slot = slot; Kind = kind; BoxIdent = boxId; DummyAtom = dummy }
+                                    | None, _ ->
+                                        consistent <- false
+                            if consistent && slotPlans.Count > 0 then
+                                let slotPlanList = List.ofSeq slotPlans
+                                let loadTmpMaps = System.Collections.Generic.Dictionary<LExpr, Map<int64, Ident>>(refEqComparer ())
+                                for (loadNode, lv, _) in b.Loads do
+                                    let tmpMap =
+                                        slotPlanList
+                                        |> List.map (fun sp ->
+                                            sp.Slot,
+                                            idGen.FreshStated("sroa_ld_" + Ident.name lv + "_" + string sp.Slot, ValueKind.Value))
+                                        |> Map.ofList
+                                    loadTmpMaps.[loadNode] <- tmpMap
+                                let ctorUseCountsHere = System.Collections.Generic.Dictionary<int, int>()
+                                let distinctCtors = System.Collections.Generic.Dictionary<int, CtorRecord>()
+                                for item in incoming do
+                                    match item with
+                                    | Some(ArgCtor c) ->
+                                        distinctCtors.[c.Id] <- c
+                                        let cur = match ctorUseCountsHere.TryGetValue c.Id with true, n -> n | false, _ -> 0
+                                        ctorUseCountsHere.[c.Id] <- cur + 1
+                                    | _ -> ()
+                                let dropCtorNodes = System.Collections.Generic.HashSet<LExpr>(refEqComparer ())
+                                let mutable snapshotCtors = Map.empty<LExpr, (Ident * Ident) list>
+                                for KeyValue(cid, c) in distinctCtors do
+                                    claimedCtors.Add cid |> ignore
+                                    let totalUses = match totalBoxUsesOfC.TryGetValue cid with true, n -> n | false, _ -> 0
+                                    if c.SafeProjectionCount = 0
+                                       && not c.HasNonSafeUse
+                                       && c.OwnerCtors.Count = 0
+                                       && ctorUseCountsHere.[cid] = totalUses then
+                                        dropCtorNodes.Add c.CtorNode |> ignore
+                                        for aliasNode in c.AliasNodes do
+                                            dropCtorNodes.Add aliasNode |> ignore
+                                    if not (Set.isEmpty c.ShadowedElems) then
+                                        let snaps =
+                                            c.ShadowedElems
+                                            |> Set.toList
+                                            |> List.map (fun ev -> ev, idGen.FreshLike(ev, "sroa_snap"))
+                                        snapshotCtors <- Map.add c.CtorNode snaps snapshotCtors
+                                selectedPlans.Add
+                                    { BoxRec = b
+                                      SlotPlans = slotPlanList
+                                      LoadTmpMaps = loadTmpMaps
+                                      DropCtorNodes = dropCtorNodes
+                                      SnapshotCtors = snapshotCtors }
+
+            if selectedPlans.Count = 0 then
+                expr, 0L, 0L, 0L, 0L
+            else
+                let planByAllocNode = System.Collections.Generic.Dictionary<LExpr, BoxScalarPlan>(refEqComparer ())
+                let storeByNode = System.Collections.Generic.Dictionary<LExpr, BoxScalarPlan * CtorArg option>(refEqComparer ())
+                let loadByNode = System.Collections.Generic.Dictionary<LExpr, BoxScalarPlan * Map<int64, Ident>>(refEqComparer ())
+                let dropNodes = System.Collections.Generic.HashSet<LExpr>(refEqComparer ())
+                let snapByCtorNode = System.Collections.Generic.Dictionary<LExpr, Map<Ident, Ident>>(refEqComparer ())
+                for plan in selectedPlans do
+                    planByAllocNode.[plan.BoxRec.AllocNode] <- plan
+                    for (sn, _, res) in plan.BoxRec.Stores do
+                        storeByNode.[sn] <- (plan, res)
+                    for (ln, _, _) in plan.BoxRec.Loads do
+                        loadByNode.[ln] <- (plan, plan.LoadTmpMaps.[ln])
+                    for dn in plan.DropCtorNodes do dropNodes.Add dn |> ignore
+                    for KeyValue(cn, snaps) in plan.SnapshotCtors do
+                        if not (snapByCtorNode.ContainsKey cn) then
+                            snapByCtorNode.[cn] <- Map.ofList snaps
+
+                let resolveSlotAtom (sp: BoxSlotPlan) (resolved: CtorArg option) =
+                    match resolved with
+                    | Some(ArgCtor c) when int sp.Slot < c.Elems.Length ->
+                        let snapMap =
+                            match snapByCtorNode.TryGetValue c.CtorNode with
+                            | true, m -> m
+                            | false, _ -> Map.empty
+                        match c.Elems.[int sp.Slot] with
+                        | LVar ev when Map.containsKey ev snapMap -> LVar(Map.find ev snapMap)
+                        | v -> v
+                    | Some(ArgImmediateTag tagConst) when sp.Slot = 0L ->
+                        LConst tagConst
+                    | _ -> sp.DummyAtom
+
+                let mutable ctorsDropped = 0L
+                let mutable valueOptionCtorsDropped = 0L
+                let mutable structTupleCtorsDropped = 0L
+
+                let bWork = System.Collections.Generic.Stack<BoxRebuildFrame>()
+                let bRes = ResizeArray<LExpr>()
+                bWork.Push(BoxVisit(expr, Map.empty))
+                while bWork.Count > 0 do
+                    match bWork.Pop() with
+                    | BoxRebuild(node, first) ->
+                        let mutable i = first
+                        let next () = let child = bRes.[i] in i <- i + 1; child
+                        let rebuilt =
+                            match node with
+                            | LLetCont(name, pars, kind, _, _) -> LLetCont(name, pars, kind, next(), next())
+                            | LIfTaggedBool(c, _, _) -> LIfTaggedBool(c, next(), next())
+                            | LIfRawBool(c, _, _) -> LIfRawBool(c, next(), next())
+                            | LTry(_, cs, ca) ->
+                                let b = next()
+                                let hs = cs |> List.map (fun (t, ps, _) -> t, ps, next())
+                                LTry(b, hs, Option.map (fun _ -> next()) ca)
+                            | _ ->
+                                let child = next()
+                                match tryChainBody node with
+                                | Some old when obj.ReferenceEquals(child, old) -> node
+                                | _ -> withChainBody node child
+                        bRes.RemoveRange(first, bRes.Count - first)
+                        bRes.Add rebuilt
+                    | BoxVisit(node, startRewrites) ->
+                        let mutable cur = node
+                        let mutable activeRewrites = startRewrites
+                        let mutable walking = true
+                        let keep p b =
+                            bWork.Push(BoxRebuild(p, bRes.Count))
+                            cur <- b
+                        while walking do
+                            match cur with
+                            | LLetPrim(v, prim, _, body) when dropNodes.Contains cur ->
+                                ctorsDropped <- ctorsDropped + 1L
+                                match lprimBuiltinName prim with
+                                | Some name ->
+                                    if isValueOptionConstructorName name then valueOptionCtorsDropped <- valueOptionCtorsDropped + 1L
+                                    elif isTupleConstructorName name then structTupleCtorsDropped <- structTupleCtorsDropped + 1L
+                                | None -> ()
+                                match snapByCtorNode.TryGetValue cur with
+                                | true, snapMap ->
+                                    for KeyValue(orig, snap) in snapMap do
+                                        bWork.Push(BoxRebuild(LLetVal(snap, LVar orig, body), bRes.Count))
+                                | false, _ -> ()
+                                activeRewrites <- Map.remove v activeRewrites
+                                cur <- body
+                            | LLetVal(alias, _, body) when dropNodes.Contains cur ->
+                                activeRewrites <- Map.remove alias activeRewrites
+                                cur <- body
+                            | LLetAllocBox(bv, _, body) when planByAllocNode.ContainsKey cur ->
+                                let plan = planByAllocNode.[cur]
+                                let first = bRes.Count
+                                for sp in plan.SlotPlans do
+                                    let slotVal = resolveSlotAtom sp plan.BoxRec.InitResolved
+                                    bWork.Push(BoxRebuild(LLetAllocBox(sp.BoxIdent, slotVal, body), first))
+                                activeRewrites <- Map.remove bv activeRewrites
+                                cur <- body
+                            | LStoreBox(_, _, body) when storeByNode.ContainsKey cur ->
+                                let plan, resolved = storeByNode.[cur]
+                                let first = bRes.Count
+                                for sp in plan.SlotPlans do
+                                    let slotVal = resolveSlotAtom sp resolved
+                                    bWork.Push(BoxRebuild(LStoreBox(LVar sp.BoxIdent, slotVal, body), first))
+                                cur <- body
+                            | LLetLoadBox(lv, _, body) when loadByNode.ContainsKey cur ->
+                                let plan, tmpMap = loadByNode.[cur]
+                                let first = bRes.Count
+                                for sp in plan.SlotPlans do
+                                    bWork.Push(BoxRebuild(LLetLoadBox(Map.find sp.Slot tmpMap, LVar sp.BoxIdent, body), first))
+                                activeRewrites <- Map.add lv { SlotMap = tmpMap } activeRewrites
+                                cur <- body
+                            | LLetVal(alias, LVar source, body) when Map.containsKey source activeRewrites ->
+                                let rw = Map.find source activeRewrites
+                                activeRewrites <- Map.add alias rw activeRewrites
+                                cur <- body
+                            | LLetPrim(var, prim, args, body) ->
+                                let rewrittenProj =
+                                    if Map.isEmpty activeRewrites then None
+                                    else
+                                        let isAlias id = activeRewrites.ContainsKey id
+                                        match tryFreshAggregateProjectionShapeAndSlot isAlias prim args with
+                                        | Some(_, agg, slot, None) ->
+                                            let rw = Map.find agg activeRewrites
+                                            let slotTmp = Map.find slot rw.SlotMap
+                                            Some(LLetVal(var, LVar slotTmp, body))
+                                        | _ ->
+                                            match tryConstTagCompare isAlias prim args with
+                                            | Some(agg, cmp, c) ->
+                                                let rw = Map.find agg activeRewrites
+                                                let tagTmp = Map.find 0L rw.SlotMap
+                                                Some(LLetPrim(var, LOp(ICmp(W64, cmp)), [LVar tagTmp; LConst c], body))
+                                            | None -> None
+                                match rewrittenProj with
+                                | Some rebuiltNode ->
+                                    activeRewrites <- Map.remove var activeRewrites
+                                    keep rebuiltNode body
+                                | None ->
+                                    match snapByCtorNode.TryGetValue cur with
+                                    | true, snapMap ->
+                                        for KeyValue(orig, snap) in snapMap do
+                                            bWork.Push(BoxRebuild(LLetVal(snap, LVar orig, body), bRes.Count))
+                                    | false, _ -> ()
+                                    activeRewrites <- Map.remove var activeRewrites
+                                    keep cur body
+                            | LLetCont(name, pars, kind, contBody, body) ->
+                                let bodyRewrites = Map.remove name activeRewrites
+                                let contRewrites =
+                                    match kind with
+                                    | Escaping _ -> Map.empty
+                                    | OneShot -> pars |> List.fold (fun acc x -> Map.remove x acc) bodyRewrites
+                                bWork.Push(BoxRebuild(cur, bRes.Count))
+                                bWork.Push(BoxVisit(body, bodyRewrites))
+                                bWork.Push(BoxVisit(contBody, contRewrites))
+                                walking <- false
+                            | LIfTaggedBool(_, thn, els)
+                            | LIfRawBool(_, thn, els) ->
+                                bWork.Push(BoxRebuild(cur, bRes.Count))
+                                bWork.Push(BoxVisit(els, activeRewrites))
+                                bWork.Push(BoxVisit(thn, activeRewrites))
+                                walking <- false
+                            | LTry(tBody, catches, catchAll) ->
+                                bWork.Push(BoxRebuild(cur, bRes.Count))
+                                Option.iter (fun h -> bWork.Push(BoxVisit(h, activeRewrites))) catchAll
+                                for (_, ps, h) in List.rev catches do
+                                    let hRewrites = ps |> List.fold (fun acc x -> Map.remove x acc) activeRewrites
+                                    bWork.Push(BoxVisit(h, hRewrites))
+                                bWork.Push(BoxVisit(tBody, activeRewrites))
+                                walking <- false
+                            | LAppCont _ | LThrow _ | LHalt _ ->
+                                bRes.Add cur
+                                walking <- false
+                            | n ->
+                                match tryChainInspect n with
+                                | Some(boundOpt, _, body) ->
+                                    match boundOpt with
+                                    | Some v -> activeRewrites <- Map.remove v activeRewrites
+                                    | None -> ()
+                                    keep n body
+                                | None -> failwith "local box scalarization rebuild: unexpected node"
+                verifyJoinContArities bRes.[0]
+                bRes.[0], int64 selectedPlans.Count, ctorsDropped, valueOptionCtorsDropped, structTupleCtorsDropped
+
+        // Single pass per function to scalarize eligible OneShot LLetCont join continuations.
+        let scalarizeJoinContinuations (idGen: IdentGen) (expr: LExpr) : LExpr * int64 * int64 * int64 * int64 =
+            let ctorsByNode = System.Collections.Generic.Dictionary<LExpr, CtorRecord>(refEqComparer ())
+            let allCtors = ResizeArray<CtorRecord>()
             let contInfos = ResizeArray<ContInfo>()
             let contInfoByNode = System.Collections.Generic.Dictionary<LExpr, ContInfo>(refEqComparer ())
             let contNameDefCounts = System.Collections.Generic.Dictionary<Ident, int>()
@@ -1089,31 +1735,46 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                 match a with
                                 | LVar id when not (Map.containsKey id ctors) -> nonAppContMentions.Add id |> ignore
                                 | _ -> ()
-                        | None ->
-                            for a in args do
-                                markNonSafeVal ctors a
-                                match a with LVar id -> nonAppContMentions.Add id |> ignore | LConst _ -> ()
-                        match lprimBuiltinName prim with
-                        | Some name when isJoinScalarizableConstructorName name ->
-                            nextCtorId <- nextCtorId + 1
-                            let c = CtorRecord(nextCtorId, node, var, name, args)
-                            if args |> List.exists (function LVar ev -> ev = var | LConst _ -> false) then
-                                c.ShadowedElems <- Set.add var c.ShadowedElems
-                            ctorsByNode.[node] <- c
-                            let elemToCtors' =
-                                (elemToCtors, args)
-                                ||> List.fold (fun acc a ->
-                                    match a with
-                                    | LVar ev ->
-                                        let cur = Map.tryFind ev acc |> Option.defaultValue []
-                                        Map.add ev (c :: cur) acc
-                                    | LConst _ -> acc)
-                            elemToCtors <- elemToCtors'
-                            ctors <- Map.add var c ctors'
-                            consts <- consts'
-                        | _ ->
                             ctors <- ctors'
                             consts <- consts'
+                        | None ->
+                            match lprimBuiltinName prim with
+                            | Some name when isJoinScalarizableConstructorName name ->
+                                // Defer HasNonSafeUse for ctor-in-ctor edges so nested fresh
+                                // struct tuples / ValueOptions scalarize outer -> inner across iterations.
+                                nextCtorId <- nextCtorId + 1
+                                let c = CtorRecord(nextCtorId, node, var, name, args)
+                                if args |> List.exists (function LVar ev -> ev = var | LConst _ -> false) then
+                                    c.ShadowedElems <- Set.add var c.ShadowedElems
+                                for a in args do
+                                    match a with
+                                    | LVar id ->
+                                        nonAppContMentions.Add id |> ignore
+                                        match Map.tryFind id ctors with
+                                        | Some inner ->
+                                            inner.OwnerCtors.Add c
+                                            c.ChildCtors.Add inner
+                                        | None -> ()
+                                    | LConst _ -> ()
+                                ctorsByNode.[node] <- c
+                                allCtors.Add c
+                                let elemToCtors' =
+                                    (elemToCtors, args)
+                                    ||> List.fold (fun acc a ->
+                                        match a with
+                                        | LVar ev ->
+                                            let cur = Map.tryFind ev acc |> Option.defaultValue []
+                                            Map.add ev (c :: cur) acc
+                                        | LConst _ -> acc)
+                                elemToCtors <- elemToCtors'
+                                ctors <- Map.add var c ctors'
+                                consts <- consts'
+                            | _ ->
+                                for a in args do
+                                    markNonSafeVal ctors a
+                                    match a with LVar id -> nonAppContMentions.Add id |> ignore | LConst _ -> ()
+                                ctors <- ctors'
+                                consts <- consts'
                         contScope <- Map.remove var contScope
                         node <- body
                     | LAppCont(cont, args) ->
@@ -1285,8 +1946,19 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                             | _ -> ()
                 found
 
+            // Propagate HasNonSafeUse from unsafe outer ctors down to child ctors.
+            let unsafeStack = System.Collections.Generic.Stack<CtorRecord>()
+            for c in allCtors do
+                if c.HasNonSafeUse then unsafeStack.Push c
+            while unsafeStack.Count > 0 do
+                let outer = unsafeStack.Pop()
+                for child in outer.ChildCtors do
+                    if not child.HasNonSafeUse then
+                        child.HasNonSafeUse <- true
+                        unsafeStack.Push child
+
             // Select eligible join continuations (skip overlapping contBodies or shared ctors; next iteration gets them).
-            let selectedPlans = ResizeArray<JoinScalarPlan>()
+            let selectedPlans = ResizeArray<JoinContPlan>()
             let claimedCtors = System.Collections.Generic.HashSet<int>()
             let claimedContBodyRoots = ResizeArray<LExpr>()
 
@@ -1310,149 +1982,162 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                     let arityOk = sites |> Seq.forall (fun s -> s.Args.Length = info.Pars.Length)
                     let notRecursive = not (existsLAppContFor info.Name info.ContBody)
                     if arityOk && notRecursive then
-                        let mutable picked : JoinScalarPlan option = None
-                        let mutable idx = 0
-                        while picked.IsNone && idx < info.Pars.Length do
+                        let paramCounts = System.Collections.Generic.Dictionary<Ident, int>()
+                        for p in info.Pars do
+                            let cur = match paramCounts.TryGetValue p with true, n -> n | false, _ -> 0
+                            paramCounts.[p] <- cur + 1
+                        let mutable paramPlans = Map.empty<int, JoinParamScalarPlan>
+                        for idx = 0 to info.Pars.Length - 1 do
                             let p = info.Pars.[idx]
-                            let incoming = sites |> Seq.map (fun s -> s.ResolvedArgs.[idx]) |> List.ofSeq
-                            let hasAtLeastOneSafeCtor =
-                                incoming
-                                |> List.exists (function
-                                    | Some(ArgCtor c) -> not c.HasNonSafeUse && not (claimedCtors.Contains c.Id)
-                                    | _ -> false)
-                            let allKnownAndSafe =
-                                incoming
-                                |> List.forall (function
-                                    | Some(ArgCtor c) -> not c.HasNonSafeUse && not (claimedCtors.Contains c.Id)
-                                    | Some(ArgImmediateTag _) -> true
-                                    | None -> false)
-                            if hasAtLeastOneSafeCtor && allKnownAndSafe then
-                                match analyzeJoinContBody p incoming info.ContBody with
-                                | Some(slotReqs, _) ->
-                                    let sortedSlots = slotReqs |> Map.toList |> List.sortBy fst
-                                    let mutable consistent = true
-                                    let slotPlans = ResizeArray<JoinParamPlan>()
-                                    for (slot, reqOpt) in sortedSlots do
-                                        if consistent then
-                                            let mutable seenRoot : bool option = None
-                                            for item in incoming do
-                                                if consistent then
-                                                    match item with
-                                                    | Some(ArgCtor c) when int slot < c.Elems.Length ->
-                                                        let ctorRoot = slotIsGcRootFromCtor c.PrimName c.Elems.Length slot
-                                                        let elemKindOk =
-                                                            match c.Elems.[int slot] with
-                                                            | LVar v ->
-                                                                match Ident.kind v with
-                                                                | ValueSome(ValueKind.Value | ValueKind.Ref) -> ctorRoot
-                                                                | ValueSome(ValueKind.Int | ValueKind.RawAddr | ValueKind.Float) -> not ctorRoot
-                                                                | ValueNone -> true
-                                                            | LConst _ -> true
-                                                        if not elemKindOk then
-                                                            consistent <- false
-                                                        else
+                            if paramCounts.[p] = 1 then
+                                let incoming = sites |> Seq.map (fun s -> s.ResolvedArgs.[idx]) |> List.ofSeq
+                                let hasAtLeastOneSafeCtor =
+                                    incoming
+                                    |> List.exists (function
+                                        | Some(ArgCtor c) -> not c.HasNonSafeUse && not (claimedCtors.Contains c.Id)
+                                        | _ -> false)
+                                let allKnownAndSafe =
+                                    incoming
+                                    |> List.forall (function
+                                        | Some(ArgCtor c) -> not c.HasNonSafeUse && not (claimedCtors.Contains c.Id)
+                                        | Some(ArgImmediateTag _) -> true
+                                        | None -> false)
+                                if hasAtLeastOneSafeCtor && allKnownAndSafe then
+                                    match analyzeJoinContBody p incoming info.ContBody with
+                                    | Some(slotReqs, _) ->
+                                        let sortedSlots = slotReqs |> Map.toList |> List.sortBy fst
+                                        let mutable consistent = true
+                                        let slotPlans = ResizeArray<JoinParamPlan>()
+                                        for (slot, reqOpt) in sortedSlots do
+                                            if consistent then
+                                                let mutable seenRoot : bool option = None
+                                                for item in incoming do
+                                                    if consistent then
+                                                        match item with
+                                                        | Some(ArgCtor c) when int slot < c.Elems.Length ->
+                                                            let ctorRoot = slotIsGcRootFromCtor c.PrimName c.Elems.Length slot
+                                                            let elemKindOk =
+                                                                match c.Elems.[int slot] with
+                                                                | LVar v ->
+                                                                    match Ident.kind v with
+                                                                    | ValueSome(ValueKind.Value | ValueKind.Ref) -> ctorRoot
+                                                                    | ValueSome(ValueKind.Int | ValueKind.RawAddr | ValueKind.Float) -> not ctorRoot
+                                                                    | ValueNone -> true
+                                                                | LConst _ -> true
+                                                            if not elemKindOk then
+                                                                consistent <- false
+                                                            else
+                                                                match seenRoot with
+                                                                | None -> seenRoot <- Some ctorRoot
+                                                                | Some prev when prev <> ctorRoot -> consistent <- false
+                                                                | _ -> ()
+                                                        | Some(ArgImmediateTag _) when slot = 0L ->
                                                             match seenRoot with
-                                                            | None -> seenRoot <- Some ctorRoot
-                                                            | Some prev when prev <> ctorRoot -> consistent <- false
+                                                            | None -> seenRoot <- Some false
+                                                            | Some true -> consistent <- false
                                                             | _ -> ()
-                                                    | Some(ArgImmediateTag _) when slot = 0L ->
-                                                        match seenRoot with
-                                                        | None -> seenRoot <- Some false
-                                                        | Some true -> consistent <- false
                                                         | _ -> ()
-                                                    | _ -> ()
-                                            match seenRoot, reqOpt with
-                                            | Some isRoot, Some req when isRoot <> req ->
-                                                consistent <- false
-                                            | Some isRoot, _ ->
-                                                let kind, paramId, dummy =
-                                                    if isRoot then
-                                                        JoinRootSlot,
-                                                        idGen.FreshStated("sroa_" + Ident.name p + "_" + string slot, ValueKind.Value),
-                                                        LConst Tag.Undefined
-                                                    else
-                                                        JoinRawSlot,
-                                                        idGen.Fresh("sroa_" + Ident.name p + "_" + string slot),
-                                                        LConst 0L
-                                                slotPlans.Add { Slot = slot; Kind = kind; ParamIdent = paramId; DummyAtom = dummy }
-                                            | None, _ ->
-                                                consistent <- false
-                                    if consistent && slotPlans.Count > 0 then
-                                        let slotPlanList = List.ofSeq slotPlans
-                                        let newParamIdents = slotPlanList |> List.map (fun sp -> sp.ParamIdent)
-                                        let newPars =
-                                            (info.Pars |> List.take idx)
-                                            @ newParamIdents
-                                            @ (info.Pars |> List.skip (idx + 1))
-                                        let slotMap =
-                                            slotPlanList |> List.map (fun sp -> sp.Slot, sp.ParamIdent) |> Map.ofList
-                                        // Determine which constructors can be dropped immediately in this pass:
-                                        // all AppContTargets are info.Name, SafeProjectionCount = 0, and every
-                                        // LAppCont arg use of that ctor is at this param index (i.e. count matches).
-                                        let ctorUseCountsHere = System.Collections.Generic.Dictionary<int, int>()
-                                        let distinctCtors = System.Collections.Generic.Dictionary<int, CtorRecord>()
-                                        for site in sites do
-                                            match site.ResolvedArgs.[idx] with
-                                            | Some(ArgCtor c) ->
-                                                distinctCtors.[c.Id] <- c
-                                                let cur = match ctorUseCountsHere.TryGetValue c.Id with true, n -> n | false, _ -> 0
-                                                ctorUseCountsHere.[c.Id] <- cur + 1
-                                            | _ -> ()
-                                        let dropCtorNodes = System.Collections.Generic.HashSet<LExpr>(refEqComparer ())
-                                        let mutable snapshotCtors = Map.empty<LExpr, (Ident * Ident) list>
-                                        for KeyValue(cid, c) in distinctCtors do
-                                            claimedCtors.Add cid |> ignore
-                                            // Count total LAppCont arg uses of c across all sites
-                                            let totalArgUsesOfC =
-                                                allSites
-                                                |> Seq.sumBy (fun s ->
-                                                    s.ResolvedArgs
-                                                    |> Array.sumBy (function Some(ArgCtor c2) when c2.Id = cid -> 1 | _ -> 0))
-                                            if c.SafeProjectionCount = 0
-                                               && not c.HasNonSafeUse
-                                               && ctorUseCountsHere.[cid] = totalArgUsesOfC then
-                                                dropCtorNodes.Add c.CtorNode |> ignore
-                                                for aliasNode in c.AliasNodes do
-                                                    dropCtorNodes.Add aliasNode |> ignore
-                                            if not (Set.isEmpty c.ShadowedElems) then
-                                                let snaps =
-                                                    c.ShadowedElems
-                                                    |> Set.toList
-                                                    |> List.map (fun ev -> ev, idGen.FreshLike(ev, "sroa_snap"))
-                                                snapshotCtors <- Map.add c.CtorNode snaps snapshotCtors
-                                        claimedContBodyRoots.Add info.ContBody
-                                        picked <-
-                                            Some
-                                                { ContNode = info.ContNode
-                                                  ContName = info.Name
-                                                  ParamIndex = idx
-                                                  NewPars = newPars
-                                                  SlotPlans = slotPlanList
-                                                  SlotMap = slotMap
-                                                  DropCtorNodes = dropCtorNodes
-                                                  SnapshotCtors = snapshotCtors }
-                                | None -> ()
-                            idx <- idx + 1
-                        match picked with
-                        | Some plan -> selectedPlans.Add plan
-                        | None -> ()
+                                                match seenRoot, reqOpt with
+                                                | Some isRoot, Some req when isRoot <> req ->
+                                                    consistent <- false
+                                                | Some isRoot, _ ->
+                                                    let kind, paramId, dummy =
+                                                        if isRoot then
+                                                            JoinRootSlot,
+                                                            idGen.FreshStated("sroa_" + Ident.name p + "_" + string slot, ValueKind.Value),
+                                                            LConst Tag.Undefined
+                                                        else
+                                                            JoinRawSlot,
+                                                            idGen.Fresh("sroa_" + Ident.name p + "_" + string slot),
+                                                            LConst 0L
+                                                    slotPlans.Add { Slot = slot; Kind = kind; ParamIdent = paramId; DummyAtom = dummy }
+                                                | None, _ ->
+                                                    consistent <- false
+                                        if consistent && slotPlans.Count > 0 then
+                                            let slotPlanList = List.ofSeq slotPlans
+                                            let slotMap =
+                                                slotPlanList |> List.map (fun sp -> sp.Slot, sp.ParamIdent) |> Map.ofList
+                                            paramPlans <-
+                                                Map.add
+                                                    idx
+                                                    { ParamIndex = idx
+                                                      OrigParam = p
+                                                      SlotPlans = slotPlanList
+                                                      SlotMap = slotMap }
+                                                    paramPlans
+                                    | None -> ()
+                        if not (Map.isEmpty paramPlans) then
+                            let newPars =
+                                info.Pars
+                                |> List.mapi (fun idx orig ->
+                                    match Map.tryFind idx paramPlans with
+                                    | Some pp -> pp.SlotPlans |> List.map (fun sp -> sp.ParamIdent)
+                                    | None -> [ orig ])
+                                |> List.concat
+                            // Determine which constructors can be dropped immediately in this pass:
+                            // all AppContTargets are info.Name, SafeProjectionCount = 0, no live
+                            // OwnerCtors, and every LAppCont arg use of that ctor is accounted for
+                            // by the selected param plans of this continuation.
+                            let ctorUseCountsHere = System.Collections.Generic.Dictionary<int, int>()
+                            let distinctCtors = System.Collections.Generic.Dictionary<int, CtorRecord>()
+                            for KeyValue(idx, _) in paramPlans do
+                                for site in sites do
+                                    match site.ResolvedArgs.[idx] with
+                                    | Some(ArgCtor c) ->
+                                        distinctCtors.[c.Id] <- c
+                                        let cur = match ctorUseCountsHere.TryGetValue c.Id with true, n -> n | false, _ -> 0
+                                        ctorUseCountsHere.[c.Id] <- cur + 1
+                                    | _ -> ()
+                            let dropCtorNodes = System.Collections.Generic.HashSet<LExpr>(refEqComparer ())
+                            let mutable snapshotCtors = Map.empty<LExpr, (Ident * Ident) list>
+                            for KeyValue(cid, c) in distinctCtors do
+                                claimedCtors.Add cid |> ignore
+                                let totalArgUsesOfC =
+                                    allSites
+                                    |> Seq.sumBy (fun s ->
+                                        s.ResolvedArgs
+                                        |> Array.sumBy (function Some(ArgCtor c2) when c2.Id = cid -> 1 | _ -> 0))
+                                if c.SafeProjectionCount = 0
+                                   && not c.HasNonSafeUse
+                                   && c.OwnerCtors.Count = 0
+                                   && ctorUseCountsHere.[cid] = totalArgUsesOfC then
+                                    dropCtorNodes.Add c.CtorNode |> ignore
+                                    for aliasNode in c.AliasNodes do
+                                        dropCtorNodes.Add aliasNode |> ignore
+                                if not (Set.isEmpty c.ShadowedElems) then
+                                    let snaps =
+                                        c.ShadowedElems
+                                        |> Set.toList
+                                        |> List.map (fun ev -> ev, idGen.FreshLike(ev, "sroa_snap"))
+                                    snapshotCtors <- Map.add c.CtorNode snaps snapshotCtors
+                            claimedContBodyRoots.Add info.ContBody
+                            selectedPlans.Add
+                                { ContNode = info.ContNode
+                                  ContName = info.Name
+                                  ParamPlans = paramPlans
+                                  NewPars = newPars
+                                  DropCtorNodes = dropCtorNodes
+                                  SnapshotCtors = snapshotCtors }
 
             if selectedPlans.Count = 0 then
-                expr, 0L, 0L
+                expr, 0L, 0L, 0L, 0L
             else
-                let planByContNode = System.Collections.Generic.Dictionary<LExpr, JoinScalarPlan>(refEqComparer ())
+                let planByContNode = System.Collections.Generic.Dictionary<LExpr, JoinContPlan>(refEqComparer ())
                 let dropNodes = System.Collections.Generic.HashSet<LExpr>(refEqComparer ())
                 let snapByCtorNode = System.Collections.Generic.Dictionary<LExpr, Map<Ident, Ident>>(refEqComparer ())
-                let appSiteByNode = System.Collections.Generic.Dictionary<LExpr, AppSite * JoinScalarPlan>(refEqComparer ())
+                let appSiteByNode = System.Collections.Generic.Dictionary<LExpr, AppSite * JoinContPlan>(refEqComparer ())
                 for plan in selectedPlans do
                     planByContNode.[plan.ContNode] <- plan
                     for dn in plan.DropCtorNodes do dropNodes.Add dn |> ignore
                     for KeyValue(cn, snaps) in plan.SnapshotCtors do
-                        snapByCtorNode.[cn] <- Map.ofList snaps
+                        if not (snapByCtorNode.ContainsKey cn) then
+                            snapByCtorNode.[cn] <- Map.ofList snaps
                     for site in contInfoByNode.[plan.ContNode].Sites do
                         appSiteByNode.[site.AppNode] <- (site, plan)
 
                 let mutable ctorsDropped = 0L
+                let mutable valueOptionCtorsDropped = 0L
+                let mutable structTupleCtorsDropped = 0L
 
                 // Rebuild the function body applying all selected join plans in a single pass
                 // so both contBody projections and nested/outer LAppCont rewrites apply together.
@@ -1489,8 +2174,13 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                             cur <- b
                         while walking do
                             match cur with
-                            | LLetPrim(v, _, _, body) when dropNodes.Contains cur ->
+                            | LLetPrim(v, prim, _, body) when dropNodes.Contains cur ->
                                 ctorsDropped <- ctorsDropped + 1L
+                                match lprimBuiltinName prim with
+                                | Some name ->
+                                    if isValueOptionConstructorName name then valueOptionCtorsDropped <- valueOptionCtorsDropped + 1L
+                                    elif isTupleConstructorName name then structTupleCtorsDropped <- structTupleCtorsDropped + 1L
+                                | None -> ()
                                 match snapByCtorNode.TryGetValue cur with
                                 | true, snapMap ->
                                     for KeyValue(orig, snap) in snapMap do
@@ -1538,10 +2228,10 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                 let bodyRewrites = Map.remove name activeRewrites
                                 match planByContNode.TryGetValue cur with
                                 | true, plan ->
-                                    let origParam = pars.[plan.ParamIndex]
+                                    let cleared = pars |> List.fold (fun acc x -> Map.remove x acc) bodyRewrites
                                     let contRewrites =
-                                        (pars |> List.fold (fun acc x -> Map.remove x acc) bodyRewrites)
-                                        |> Map.add origParam plan
+                                        (cleared, plan.ParamPlans)
+                                        ||> Map.fold (fun acc _ pp -> Map.add pp.OrigParam pp acc)
                                     fWork.Push(JoinRebuild(LLetCont(name, plan.NewPars, kind, contBody, body), fRes.Count))
                                     fWork.Push(JoinVisit(body, bodyRewrites))
                                     fWork.Push(JoinVisit(contBody, contRewrites))
@@ -1558,28 +2248,29 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                             | LAppCont(cont, args) ->
                                 match appSiteByNode.TryGetValue cur with
                                 | true, (site, plan) ->
-                                    let snapMap =
-                                        match site.ResolvedArgs.[plan.ParamIndex] with
-                                        | Some(ArgCtor c) ->
-                                            match snapByCtorNode.TryGetValue c.CtorNode with
-                                            | true, m -> m
-                                            | false, _ -> Map.empty
-                                        | _ -> Map.empty
-                                    let unpackedArgs =
-                                        plan.SlotPlans
-                                        |> List.map (fun sp ->
-                                            match site.ResolvedArgs.[plan.ParamIndex] with
-                                            | Some(ArgCtor c) when int sp.Slot < c.Elems.Length ->
-                                                match c.Elems.[int sp.Slot] with
-                                                | LVar ev when Map.containsKey ev snapMap -> LVar(Map.find ev snapMap)
-                                                | v -> v
-                                            | Some(ArgImmediateTag tagConst) when sp.Slot = 0L ->
-                                                LConst tagConst
-                                            | _ -> sp.DummyAtom)
                                     let newArgs =
-                                        (args |> List.take plan.ParamIndex)
-                                        @ unpackedArgs
-                                        @ (args |> List.skip (plan.ParamIndex + 1))
+                                        List.mapi2 (fun idx origArg resolvedArg ->
+                                            match Map.tryFind idx plan.ParamPlans with
+                                            | Some pp ->
+                                                let snapMap =
+                                                    match resolvedArg with
+                                                    | Some(ArgCtor c) ->
+                                                        match snapByCtorNode.TryGetValue c.CtorNode with
+                                                        | true, m -> m
+                                                        | false, _ -> Map.empty
+                                                    | _ -> Map.empty
+                                                pp.SlotPlans
+                                                |> List.map (fun sp ->
+                                                    match resolvedArg with
+                                                    | Some(ArgCtor c) when int sp.Slot < c.Elems.Length ->
+                                                        match c.Elems.[int sp.Slot] with
+                                                        | LVar ev when Map.containsKey ev snapMap -> LVar(Map.find ev snapMap)
+                                                        | v -> v
+                                                    | Some(ArgImmediateTag tagConst) when sp.Slot = 0L ->
+                                                        LConst tagConst
+                                                    | _ -> sp.DummyAtom)
+                                            | None -> [ origArg ]) args (Array.toList site.ResolvedArgs)
+                                        |> List.concat
                                     fRes.Add(LAppCont(cont, newArgs))
                                     walking <- false
                                 | false, _ ->
@@ -1611,7 +2302,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                     keep n body
                                 | None -> failwith "join continuation rebuild: unexpected node"
                 verifyJoinContArities fRes.[0]
-                fRes.[0], int64 selectedPlans.Count, ctorsDropped
+                fRes.[0], int64 selectedPlans.Count, ctorsDropped, valueOptionCtorsDropped, structTupleCtorsDropped
 
         let optimizeAggregates (expr: LExpr) =
             let initialIndex = indexOccurrences expr
@@ -1620,18 +2311,21 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
             let mutable totalStats = emptyLinearFSharpAggregateStats
             let mutable iter = 0
             let mutable changed = true
-            while changed && iter < 8 do
+            while changed && iter < 32 do
                 iter <- iter + 1
-                let cur1, joinCount, joinCtorsDropped = scalarizeJoinContinuations idGen cur
+                let cur0, boxCount, boxCtorsDropped, boxValueOptionDropped, boxStructTupleDropped = scalarizeLocalBoxes idGen cur
+                let cur1, joinCount, joinCtorsDropped, joinValueOptionDropped, joinStructTupleDropped = scalarizeJoinContinuations idGen cur0
                 let index = if obj.ReferenceEquals(cur1, expr) then initialIndex else indexOccurrences cur1
                 let cur2, crossStats = optCrossBranchExpr idGen index cur1
                 let iterStats =
                     { crossStats with
-                        ConstructorsRemoved = crossStats.ConstructorsRemoved + joinCtorsDropped
+                        ConstructorsRemoved = crossStats.ConstructorsRemoved + boxCtorsDropped + joinCtorsDropped
+                        ValueOptionCtorsRemoved = crossStats.ValueOptionCtorsRemoved + boxValueOptionDropped + joinValueOptionDropped
+                        StructTupleCtorsRemoved = crossStats.StructTupleCtorsRemoved + boxStructTupleDropped + joinStructTupleDropped
                         JoinContsScalarized = joinCount }
                 totalStats <- addLinearFSharpAggregateStats totalStats iterStats
                 cur <- cur2
-                changed <- iterStats <> emptyLinearFSharpAggregateStats && hasAggregateConstructor cur
+                changed <- (boxCount > 0L || iterStats <> emptyLinearFSharpAggregateStats) && hasAggregateConstructor cur
             cur, totalStats
 
         let optExpr expr =
@@ -1655,8 +2349,10 @@ let private runFreshAggregateElimination (prog: LProgram) : LProgram =
            || aggregateStats.LengthsForwarded <> 0L
            || aggregateStats.JoinContsScalarized <> 0L) then
         eprintfn
-            "[linear-fsharp-agg] constructorsRemoved=%d projectionsForwarded=%d lengthsForwarded=%d joinContsScalarized=%d"
+            "[linear-fsharp-agg] constructorsRemoved=%d valueOptionCtorsRemoved=%d structTupleCtorsRemoved=%d projectionsForwarded=%d lengthsForwarded=%d joinContsScalarized=%d"
             aggregateStats.ConstructorsRemoved
+            aggregateStats.ValueOptionCtorsRemoved
+            aggregateStats.StructTupleCtorsRemoved
             aggregateStats.ProjectionsForwarded
             aggregateStats.LengthsForwarded
             aggregateStats.JoinContsScalarized

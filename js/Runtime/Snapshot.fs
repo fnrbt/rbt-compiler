@@ -14,7 +14,7 @@
 /// File layout (single binary file, little-endian):
 ///
 ///   magic         : 8 bytes  = "BLV4SNAP"
-///   version       : u32      = 17
+///   version       : u32      = 18
 ///   created_unix  : i64      = unix epoch seconds (for staleness checks)
 ///   source_hash   : 32 bytes = SHA-256 over the MVIDs of the assemblies in the
 ///                              application directory and the heap geometry; if the loader
@@ -63,6 +63,20 @@
 ///     segment_idx : u32      = JIT segment index, or sentinel for managed/outside
 ///     offset      : u64      = offset within segment
 ///
+///   static_stack_map_present : u8     // 0 = absent / InlineBitmapFrame, 1 = present
+///   if present:
+///     entry_count            : u32
+///     bitmap_pool_words      : u32
+///     per entry (36 bytes, position-independent):
+///       segment_idx          : u32    // index into jit_segments
+///       code_offset          : u64    // byte offset within segment (< used_size)
+///       base_offset          : i32    // NativeSafepointEntry.BaseOffset  (+8)
+///       slot_count           : u16    // NativeSafepointEntry.SlotCount   (+12)
+///       flags                : u16    // bit 0 = FlagArgsArea (1), bit 1 = FlagInlineBitmap (2) (+14)
+///       bitmap_lo            : u64    // inline word if FlagInlineBitmap else wordCount (+16)
+///       bitmap_off           : u64    // byte offset into bitmap_pool if !FlagInlineBitmap else 0 (+24)
+///     bitmap_pool            : bitmap_pool_words * u64
+///
 ///   runtime_extension_present : u8
 ///   if present:
 ///     func_table snapshot
@@ -86,7 +100,7 @@ open System.Text
 let private MAGIC = "BLV4SNAP"
 
 [<Literal>]
-let private VERSION = 17u
+let private VERSION = 18u
 
 /// Start-up phase marks: the host sets it to time snapshot loading (no-op by default).
 let mutable phaseProbe: string -> unit = ignore
@@ -263,9 +277,15 @@ let private computeSnapshotKey () : byte[] =
         match Js.Asm.Target.current with
         | Js.Asm.Target.X64 -> "X64"
         | Js.Asm.Target.Arm64 -> "Arm64"
+    let stackMapFlag = if Js.Runtime.BuiltinRegistry.staticStackMapEnabled () then "1" else "0"
     let geometry =
         Encoding.UTF8.GetBytes(
-            String.Concat("heap=", heapEnv, " nursery=", nurseryEnv, " arch=", archStr, " page=", string Environment.SystemPageSize))
+            String.Concat(
+                "heap=", heapEnv,
+                " nursery=", nurseryEnv,
+                " arch=", archStr,
+                " page=", string Environment.SystemPageSize,
+                " stackmap=", stackMapFlag))
     ms.Write(geometry, 0, geometry.Length)
     sha.ComputeHash(ms.ToArray())
 
@@ -287,6 +307,7 @@ let private allowStaleSnapshotForFastIteration () =
     | "ON" -> true
     | _ -> false
 
+let private writeU16 (w: BinaryWriter) (v: uint16) = w.Write(v)
 let private writeU32 (w: BinaryWriter) (v: uint32) = w.Write(v)
 let private writeU64 (w: BinaryWriter) (v: uint64) = w.Write(v)
 let private writeI64 (w: BinaryWriter) (v: int64) = w.Write(v)
@@ -946,6 +967,54 @@ let private writeBuiltinRegistry (w: BinaryWriter) (jit: Js.Asm.Jit.JitCompiler)
             writeU32 w (if b.IsManaged then 0xFFFFFFFFu else 0xFFFFFFFEu)
             writeU64 w (uint64 b.Address)
 
+/// Serialize static PC->frame-layout stack maps as position-independent
+/// `(segment_idx, code_offset, base_offset, slot_count, flags, bitmap_lo, bitmap_off)`
+/// records (36 bytes each) followed by the overflow `bitmap_pool`.
+let private writeStaticStackMap (w: BinaryWriter) (jit: Js.Asm.Jit.JitCompiler) =
+    if not (Js.Runtime.BuiltinRegistry.staticStackMapEnabled ()) then
+        writeU8 w 0uy
+    else
+        let records = Js.Runtime.BuiltinRegistry.snapshotStaticStackMapRecords ()
+        if records.Length = 0 then
+            writeU8 w 0uy
+        else
+            let entries = System.Collections.Generic.List<struct (uint32 * uint64 * int32 * uint16 * uint16 * uint64 * uint64)>(records.Length)
+            let pool = System.Collections.Generic.List<uint64>()
+            for (absRetIp, baseOffset, slotCount, bitmapWords, argsArea) in records do
+                match locateAddressInSegments jit (int64 absRetIp) with
+                | Some (segIdx, codeOffset) ->
+                    if slotCount < 0 || slotCount > int UInt16.MaxValue then
+                        failwithf "Snapshot: static stack map slotCount %d out of uint16 range for returnIp 0x%X" slotCount absRetIp
+                    let isInline = slotCount <= 64 && bitmapWords.Length <= 1
+                    let mutable flags = if argsArea then Js.IR.JitConvention.StaticStackMap.FlagArgsArea else 0us
+                    let bitmapLo, bitmapOff =
+                        if isInline then
+                            flags <- flags ||| Js.IR.JitConvention.StaticStackMap.FlagInlineBitmap
+                            let w0 = if bitmapWords.Length = 1 then bitmapWords.[0] else 0UL
+                            w0, 0UL
+                        else
+                            let offBytes = uint64 pool.Count * 8UL
+                            for word in bitmapWords do pool.Add word
+                            uint64 bitmapWords.Length, offBytes
+                    entries.Add(struct (uint32 segIdx, uint64 codeOffset, int32 baseOffset, uint16 slotCount, flags, bitmapLo, bitmapOff))
+                | None -> ()
+            if entries.Count = 0 then
+                writeU8 w 0uy
+            else
+                writeU8 w 1uy
+                writeU32 w (uint32 entries.Count)
+                writeU32 w (uint32 pool.Count)
+                for struct (segIdx, codeOffset, baseOffset, slotCount, flags, bitmapLo, bitmapOff) in entries do
+                    writeU32 w segIdx
+                    writeU64 w codeOffset
+                    writeI32 w baseOffset
+                    writeU16 w slotCount
+                    writeU16 w flags
+                    writeU64 w bitmapLo
+                    writeU64 w bitmapOff
+                for word in pool do
+                    writeU64 w word
+
 let private writeNameSymbolsSnapshot (w: BinaryWriter) (image: Js.Runtime.NameSymbols.Snapshot) =
     writeI32 w image.Capacity
     writeI32 w image.Count
@@ -1048,6 +1117,7 @@ let saveWithRuntimeExtension
     writeImportSlots w jitSegments; p <- mark "importSlots" p
     writeCompileTimeAddrs w; p <- mark "compileTimeAddrs" p
     writeBuiltinRegistry w jit; p <- mark "builtinRegistry" p
+    writeStaticStackMap w jit; p <- mark "staticStackMap" p
     writeRuntimeExtension w fs jit extension; p <- mark "runtimeExt(heap+shapes)" p
     eprintfn "[snap-size] TOTAL %.1f MB" (mb fs.Length)
     fs.Length
@@ -1058,6 +1128,7 @@ let saveWithRuntimeExtension
 let save (path: string) (jit: Js.Asm.Jit.JitCompiler) : int64 =
     saveWithRuntimeExtension path jit None
 
+let private readU16 (r: BinaryReader) : uint16 = r.ReadUInt16()
 let private readU32 (r: BinaryReader) : uint32 = r.ReadUInt32()
 let private readU64 (r: BinaryReader) : uint64 = r.ReadUInt64()
 let private readI64 (r: BinaryReader) : int64 = r.ReadInt64()
@@ -1612,6 +1683,83 @@ let load (path: string) : LoadedSnapshot =
     Js.IR.LowCodeGen.setOldAllocHandler (Js.Runtime.BuiltinRegistry.getAddress "gc_old_alloc")
     Js.IR.LowCodeGen.setHeapExhaustedHandler (Js.Runtime.BuiltinRegistry.getAddress "gc_heap_exhausted")
     phaseProbe "snapshot.load.builtins"
+    let hasStaticStackMap = readU8 r
+    if hasStaticStackMap > 1uy then
+        failwithf "Snapshot: invalid static stack map flag %d" hasStaticStackMap
+    if hasStaticStackMap = 1uy then
+        let entryCount = int (readU32 r)
+        let poolWords = int (readU32 r)
+        let rawEntries =
+            Array.init entryCount (fun _ ->
+                let segIdx = int (readU32 r)
+                let codeOffset = readU64 r
+                let baseOffset = readI32 r
+                let slotCount = readU16 r
+                let flags = readU16 r
+                let bitmapLo = readU64 r
+                let bitmapOff = readU64 r
+                struct (segIdx, codeOffset, baseOffset, slotCount, flags, bitmapLo, bitmapOff))
+        let bitmapPool = Array.init poolWords (fun _ -> readU64 r)
+        if Js.Runtime.BuiltinRegistry.staticStackMapEnabled () then
+            let poolWordsU = uint64 poolWords
+            let relocated =
+                Array.init entryCount (fun i ->
+                    let struct (segIdx, codeOffset, baseOffset, slotCount, flags, bitmapLo, bitmapOff) = rawEntries.[i]
+                    if segIdx < 0 || segIdx >= segCount then
+                        failwithf "Snapshot: static stack map segment index %d out of range" segIdx
+                    if (flags &&& 0xFFFCus) <> 0us then
+                        failwithf "Snapshot: invalid static stack map entry flags 0x%X" flags
+                    if (flags &&& Js.IR.JitConvention.StaticStackMap.FlagInlineBitmap) = 0us then
+                        if bitmapOff % 8UL <> 0UL then
+                            failwithf "Snapshot: unaligned static stack map bitmap offset %d" bitmapOff
+                        let wordOff = bitmapOff / 8UL
+                        if wordOff > poolWordsU || bitmapLo > poolWordsU - wordOff then
+                            failwithf "Snapshot: static stack map bitmap out of bounds (off=%d count=%d pool=%d)" bitmapOff bitmapLo poolWords
+                    let absRetIp = uint64 (int64 segBases.[segIdx] + int64 codeOffset)
+                    struct (absRetIp, baseOffset, slotCount, flags, bitmapLo, bitmapOff))
+            // Re-sort ascending by relocated absRetIp (required for binary search in Builtins.fs
+            // since private-copy fallback segments can reorder relative segment addresses).
+            Array.sortInPlaceBy (fun (struct (absRetIp, _, _, _, _, _)) -> absRetIp) relocated
+            if relocated.Length > 0 then
+                let entriesPtr = Marshal.AllocHGlobal(relocated.Length * Js.IR.JitConvention.StaticStackMap.EntrySize)
+                let bitmapPoolPtr =
+                    if poolWords = 0 then 0n
+                    else Marshal.AllocHGlobal(poolWords * 8)
+                for i = 0 to poolWords - 1 do
+                    Marshal.WriteInt64(bitmapPoolPtr + nativeint (i * 8), int64 bitmapPool.[i])
+                let seedRecords = Array.zeroCreate<uint64 * int * int * uint64[] * bool> relocated.Length
+                for i = 0 to relocated.Length - 1 do
+                    let struct (absRetIp, baseOffset, slotCount, flags, bitmapLo, bitmapOff) = relocated.[i]
+                    let p = entriesPtr + nativeint (i * Js.IR.JitConvention.StaticStackMap.EntrySize)
+                    Marshal.WriteInt64(p + nativeint Js.IR.JitConvention.StaticStackMap.ReturnIpOff, int64 absRetIp)
+                    Marshal.WriteInt32(p + nativeint Js.IR.JitConvention.StaticStackMap.BaseOffsetOff, baseOffset)
+                    Marshal.WriteInt16(p + nativeint Js.IR.JitConvention.StaticStackMap.SlotCountOff, int16 slotCount)
+                    Marshal.WriteInt16(p + nativeint Js.IR.JitConvention.StaticStackMap.FlagsOff, int16 flags)
+                    Marshal.WriteInt64(p + nativeint Js.IR.JitConvention.StaticStackMap.BitmapLoOff, int64 bitmapLo)
+                    Marshal.WriteInt64(p + nativeint Js.IR.JitConvention.StaticStackMap.BitmapOffOff, int64 bitmapOff)
+                    let argsArea = (flags &&& Js.IR.JitConvention.StaticStackMap.FlagArgsArea) <> 0us
+                    let bitmapWords =
+                        if (flags &&& Js.IR.JitConvention.StaticStackMap.FlagInlineBitmap) <> 0us then
+                            if bitmapLo = 0UL then [||] else [| bitmapLo |]
+                        else
+                            let startWord = int (bitmapOff / 8UL)
+                            Array.sub bitmapPool startWord (int bitmapLo)
+                    seedRecords.[i] <- (absRetIp, int baseOffset, int slotCount, bitmapWords, argsArea)
+                let mutable header = Unchecked.defaultof<Js.IR.JitConvention.StaticStackMap.TableHeader>
+                header.EntriesPtr <- entriesPtr
+                header.EntryCount <- int64 relocated.Length
+                header.BitmapPoolPtr <- bitmapPoolPtr
+                let table : Js.IR.JitConvention.StaticStackMap.UnmanagedTable =
+                    { Header = header
+                      EntriesPtr = entriesPtr
+                      EntryCount = relocated.Length
+                      BitmapPoolPtr = bitmapPoolPtr
+                      BitmapPoolWords = poolWords }
+                Js.Runtime.BuiltinRegistry.ensureStaticStackMapPolicy ()
+                Js.Runtime.BuiltinRegistry.setStaticStackMapPublisher Js.Runtime.Builtins.setStaticStackMapTable
+                Js.Runtime.Builtins.setStaticStackMapTable (int64 entriesPtr) (int64 relocated.Length) (int64 bitmapPoolPtr)
+                Js.Runtime.BuiltinRegistry.seedStaticStackMapTable seedRecords table
+    phaseProbe "snapshot.load.static-stack-map"
     let runtimeExtension =
         if fs.Position < fs.Length && readU8 r <> 0uy then
             let funcTable, funcTableRestored =
@@ -1765,6 +1913,30 @@ let validateForPublication (path: string) (requiredThunkLabels: string[]) : unit
         let offset = readU64 r
         if segment <> 0xFFFFFFFFu && segment <> 0xFFFFFFFEu then
             checkLocation segments segment offset
+
+    let hasStaticStackMap = readU8 r
+    if hasStaticStackMap > 1uy then invalid "invalid static stack map flag"
+    if hasStaticStackMap = 1uy then
+        let entryCount = count 36L
+        let poolWords = count 8L
+        let poolWordsU = uint64 poolWords
+        for _ = 1 to entryCount do
+            let segIdx = readU32 r
+            let codeOffset = readU64 r
+            checkLocation segments segIdx codeOffset
+            skip 6L // base_offset (i32) + slot_count (u16)
+            let flags = readU16 r
+            let bitmapLo = readU64 r
+            let bitmapOff = readU64 r
+            if (flags &&& 0xFFFCus) <> 0us then
+                invalid "invalid static stack map entry flags"
+            if (flags &&& Js.IR.JitConvention.StaticStackMap.FlagInlineBitmap) = 0us then
+                if bitmapOff % 8UL <> 0UL then
+                    invalid "unaligned static stack map bitmap offset"
+                let wordOff = bitmapOff / 8UL
+                if wordOff > poolWordsU || bitmapLo > poolWordsU - wordOff then
+                    invalid "static stack map bitmap out of bounds"
+        skip (int64 poolWords * 8L)
 
     if readU8 r <> 1uy then invalid "missing runtime extension"
     let funcCount = readI32 r

@@ -1960,24 +1960,27 @@ let private pushGcBitmapRootFrame (map: GcStackMap) =
     if (GcPolicy.current ()).SafepointMode = StaticStackMapTable then Nil
     else pushGcBitmapRootFrameAlways map
 
+let private popGcBitmapRootFrameAlways (map: GcStackMap) =
+    let frameBytes = gcBitmapOnlyFrameBytesAlways map
+    seqList [
+        if frameBytes <> 0 then
+            if canUseGcBitmap1Leaf map then
+                yield CallLeaf(popGcBitmap1Leaf ())
+            elif canUseGcBitmapNLeaf map then
+                yield Instr(movImmBest Reg.R1 (int64 frameBytes))
+                yield CallLeaf(popGcBitmapNLeaf ())
+            else
+                yield Instr(Mc.ld64 Reg.R2 Reg.SP 0)
+                yield storeContextField Context.GcRootSpillBase Reg.R2
+                yield Instr(Mc.adjustSp frameBytes)
+        if map.ArgsArea then yield (popGcArgsAreaRootFrame ())
+    ]
+
 let private popGcBitmapRootFrame (map: GcStackMap) =
     if (GcPolicy.current ()).SafepointMode = StaticStackMapTable then
         Nil
     else
-        let frameBytes = gcBitmapOnlyFrameBytes map
-        seqList [
-            if frameBytes <> 0 then
-                if canUseGcBitmap1Leaf map then
-                    yield CallLeaf(popGcBitmap1Leaf ())
-                elif canUseGcBitmapNLeaf map then
-                    yield Instr(movImmBest Reg.R1 (int64 frameBytes))
-                    yield CallLeaf(popGcBitmapNLeaf ())
-                else
-                    yield Instr(Mc.ld64 Reg.R2 Reg.SP 0)
-                    yield storeContextField Context.GcRootSpillBase Reg.R2
-                    yield Instr(Mc.adjustSp frameBytes)
-            if map.ArgsArea then yield (popGcArgsAreaRootFrame ())
-        ]
+        popGcBitmapRootFrameAlways map
 
 let private emptyGcStackMap (ctx: AllocCtx) : GcStackMap =
     { RootHomes = [||]
@@ -7074,10 +7077,10 @@ let private preemptPoll ctx =
             (lblCheck, Br(Cond.CZero Reg.R1, lblOk, lblCall))
             (lblCall, seqList [
                 storeRootHomes stackMap
-                pushGcBitmapRootFrame stackMap
+                pushGcBitmapRootFrameAlways stackMap
                 CallLeaf(preemptTrampolineLeaf ())
                 maybeSafepointMark stackMap
-                popGcBitmapRootFrame stackMap
+                popGcBitmapRootFrameAlways stackMap
                 reloadRootHomes stackMap
                 Goto lblOk
             ])
