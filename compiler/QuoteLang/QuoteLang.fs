@@ -279,6 +279,9 @@ let store64i (addr: int64) (value: int64) : int64 = 0L
 /// Memory barrier (mfence) - ensures memory ordering for lock-free data structures
 let memBarrier () : unit = ()
 
+/// Count trailing zero bits in a 64-bit integer (64 when zero).
+let ctz64 (value: int64) : int64 = 0L
+
 // ============================================================================
 // Struct/Array markers
 // ============================================================================

@@ -1698,6 +1698,10 @@ and private lowerExprNode (matches: QuoteScope) (env: TypeEnv) (expr: Expr) : Lo
     | Call(None, mi, []) when mi.Name = "memBarrier" ->
         return (HL.Intrinsic(MemBarrier, []), TInt64, env)
 
+    | Call(None, mi, [valueExpr]) when mi.Name = "ctz64" ->
+        let! (valueImp, _, env') = child env valueExpr
+        return (HL.Intrinsic(ICtz W64, [valueImp]), TInt64, env')
+
     // numToStr - convert heap number to heap string via JIT runtime builtin
     | Call(None, mi, [absPtrExpr]) when mi.Name = "numToStr" ->
         let! (absPtrImp, _, env') = child env absPtrExpr

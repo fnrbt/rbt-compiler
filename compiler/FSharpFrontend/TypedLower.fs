@@ -6882,7 +6882,7 @@ and private tryDocumentWorldNative (mfv: FSharpMemberOrFunctionOrValue) : string
         match mfv.CompiledName with
         | "store64" | "dwIndexOf" | "dwSubstring" | "dwStringEquals" | "dwObjectStringEquals"
         | "dwCreateElement" | "dwCreateTextNode" | "dwAppendChild" | "dwIsNull"
-        | "hostBufferLength" | "hostBufferBytes" | "hostBufferUtf16" | "hostBuilderBegin" | "hostBuilderCodeUnit"
+        | "hostBufferLength" | "hostBufferBytes" | "hostBufferUtf16" | "hostBufferUtf8" | "hostBuilderBegin" | "hostBuilderCodeUnit"
         | "hostBuilderCommit" | "hostBuilderAbort" | "hostBuilderByte" | "hostBuilderBytes" | "hostBufferRelease" | "hostQuery"
         | "hostMark" | "hostFontShmLength" | "hostFontShmBytes"
         | "loadDocumentState" | "storeDocumentState" as name -> Some name
@@ -6998,6 +6998,33 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
                             (sharedAbiValue "browser_buffer_copy_bytes"
                                 [ dwTaggedInt (HL.Var chainId); HL.Var bytesId; dwTaggedInt (HL.Var offsetId) ])
                             (HL.Var bytesId))))
+        | "hostBufferUtf8", [ chain; offset; byteLength ] ->
+            let chainId, offsetId, lenId, subId, countId, strId =
+                freshIdent "host_chain", freshIdent "host_offset", freshIdent "host_byte_len",
+                freshIdent "host_sub", freshIdent "host_char_count", freshIdent "host_str"
+            let! chain = int64Of chain
+            let! offset = int64Of offset
+            let! byteLength = int64Of byteLength
+            return HL.Let(
+                [ chainId ], chain,
+                HL.Let(
+                    [ offsetId ], offset,
+                    HL.Let(
+                        [ lenId ], byteLength,
+                        HL.Let(
+                            [ subId ],
+                            sharedAbiValue "browser_buffer_slice"
+                                [ dwTaggedInt (HL.Var chainId); dwTaggedInt (HL.Var offsetId); dwTaggedInt (HL.Var lenId) ],
+                            HL.Let(
+                                [ countId ], sharedAbiValue "browser_buffer_utf8_len" [ HL.Var subId ],
+                                HL.Let(
+                                    [ strId ], call "fsharp_string_alloc" [ HL.Var countId ],
+                                    emitIgnored
+                                        (sharedAbiValue "browser_buffer_copy_utf8"
+                                            [ HL.Var subId; HL.Var strId; dwTaggedInt (intLit 0L) ])
+                                        (emitIgnored
+                                            (sharedAbiValue "browser_buffer_release" [ HL.Var subId ])
+                                            (HL.Var strId))))))))
         | "hostBufferUtf16", [ chain; offset; count ] ->
             let chainId, offsetId, countId, strId =
                 freshIdent "host_chain", freshIdent "host_offset", freshIdent "host_count", freshIdent "host_str"

@@ -4744,6 +4744,48 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 if tag = forwardMarker then
                     if scanPtr + 4L >= clipLo && scanPtr + 4L < clipHi then
                         gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards (scanPtr + 4L)
+                elif tag = fsharpAggregateTag && magic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic then
+                    // F# aggregate: meta@+4 is a field root bitmap. Legacy
+                    // meta 0xFFFFFFFF keeps the old all-fields-root behavior.
+                    let fieldCount = if slotCount > 0L then slotCount - 1L else 0L
+                    let rootMask = (int64 (load32i (scanPtr + fsharpAggregateMetaOff))) &&& 0xFFFFFFFFL
+                    let scanAll = rootMask = 0xFFFFFFFFL
+                    let mutable fieldIndex = 0L
+                    let mutable bit = 1L
+                    let fastFields = mode = 0L && load64i gcVerifyAddr = 0L
+                    let dataStart = scanPtr + fsharpAggregateDataOff
+                    let dataEnd = dataStart + fieldCount * 4L
+                    let youngLim = load64i (ctxAddr + youngLimitOffset)
+                    if fastFields && clipLo <= dataStart && clipHi >= dataEnd then
+                        // Not clipped (a collection's own walk): gc_next_ref with the root mask.
+                        let mutable p = dataStart
+                        let m = if scanAll then -1L else rootMask
+                        while p < dataEnd do
+                            let hit = gc_next_ref p dataEnd heapBase c0Lo c0Hi c1Lo c1Hi m dataStart
+                            if hit < dataEnd then
+                                let v = int64 (load32i hit)
+                                let nv = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap 0L v
+                                if nv <> v then store32i hit (int32 nv) |> ignore
+                                if markCards <> 0L then gcMarkCardIfYoung heapBase youngLim hit nv
+                                p <- hit + 4L
+                            else
+                                p <- dataEnd
+                        fieldIndex <- fieldCount
+                    while fieldIndex < fieldCount do
+                        let slotAddr = scanPtr + fsharpAggregateDataOff + fieldIndex * 4L
+                        if (scanAll || (rootMask &&& bit) <> 0L) && slotAddr >= clipLo && slotAddr < clipHi then
+                            if fastFields then
+                                let v = int64 (load32i slotAddr)
+                                if v <> 0L && (v &&& 7L) = 0L then
+                                    let a = v + heapBase
+                                    if (a >= c0Lo && a < c0Hi) || (a >= c1Lo && a < c1Hi) then
+                                        let nv = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap 0L v
+                                        if nv <> v then store32i slotAddr (int32 nv) |> ignore
+                                        if markCards <> 0L then gcMarkCardIfYoung heapBase youngLim slotAddr nv
+                            else
+                                gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards slotAddr
+                        fieldIndex <- fieldIndex + 1L
+                        bit <- bit <<< 1
                 elif tag = 6L then
                     if scanPtr + 12L >= clipLo && scanPtr + 12L < clipHi then
                         gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards (scanPtr + 12L)
@@ -4830,48 +4872,6 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         else
                             startOff <- 8L
                             scanCount <- slotCount - 1L
-                    elif tag = fsharpAggregateTag then
-                        // F# aggregate: meta@+4 is a field root bitmap. Legacy
-                        // meta 0xFFFFFFFF keeps the old all-fields-root behavior.
-                        let fieldCount = if slotCount > 0L then slotCount - 1L else 0L
-                        let rootMask = (int64 (load32i (scanPtr + fsharpAggregateMetaOff))) &&& 0xFFFFFFFFL
-                        let scanAll = rootMask = 0xFFFFFFFFL
-                        let mutable fieldIndex = 0L
-                        let mutable bit = 1L
-                        let fastFields = mode = 0L && load64i gcVerifyAddr = 0L
-                        let dataStart = scanPtr + fsharpAggregateDataOff
-                        let dataEnd = dataStart + fieldCount * 4L
-                        let youngLim = load64i (ctxAddr + youngLimitOffset)
-                        if fastFields && clipLo <= dataStart && clipHi >= dataEnd then
-                            // Not clipped (a collection's own walk): gc_next_ref with the root mask.
-                            let mutable p = dataStart
-                            let m = if scanAll then -1L else rootMask
-                            while p < dataEnd do
-                                let hit = gc_next_ref p dataEnd heapBase c0Lo c0Hi c1Lo c1Hi m dataStart
-                                if hit < dataEnd then
-                                    let v = int64 (load32i hit)
-                                    let nv = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap 0L v
-                                    if nv <> v then store32i hit (int32 nv) |> ignore
-                                    if markCards <> 0L then gcMarkCardIfYoung heapBase youngLim hit nv
-                                    p <- hit + 4L
-                                else
-                                    p <- dataEnd
-                            fieldIndex <- fieldCount
-                        while fieldIndex < fieldCount do
-                            let slotAddr = scanPtr + fsharpAggregateDataOff + fieldIndex * 4L
-                            if (scanAll || (rootMask &&& bit) <> 0L) && slotAddr >= clipLo && slotAddr < clipHi then
-                                if fastFields then
-                                    let v = int64 (load32i slotAddr)
-                                    if v <> 0L && (v &&& 7L) = 0L then
-                                        let a = v + heapBase
-                                        if (a >= c0Lo && a < c0Hi) || (a >= c1Lo && a < c1Hi) then
-                                            let nv = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap 0L v
-                                            if nv <> v then store32i slotAddr (int32 nv) |> ignore
-                                            if markCards <> 0L then gcMarkCardIfYoung heapBase youngLim slotAddr nv
-                                else
-                                    gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards slotAddr
-                            fieldIndex <- fieldIndex + 1L
-                            bit <- bit <<< 1
                     elif tag = slotsBlockTag then
                         // A slots block: every slot of its capacity (+4) from +8.
                         startOff <- blockDataOff
@@ -4926,18 +4926,12 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         gcScanObject mode cardAbs clipHi heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards (covering + heapBase)
                 if bits <> 0L then
                     let mutable rem = bits
-                    let mutable bitIdx = 0L
                     while rem <> 0L do
-                        if (rem &&& 0xFFL) = 0L then
-                            rem <- (rem >>> 8) &&& 0x00FFFFFFFFFFFFFFL
-                            bitIdx <- bitIdx + 8L
-                        else
-                            if (rem &&& 1L) <> 0L then
-                                let objAbs = cardAbs + bitIdx * 8L
-                                if objAbs < clipHi then
-                                    gcScanObject mode cardAbs clipHi heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards objAbs
-                            rem <- (rem >>> 1) &&& 0x7FFFFFFFFFFFFFFFL
-                            bitIdx <- bitIdx + 1L
+                        let bitIdx = ctz64 rem
+                        let objAbs = cardAbs + bitIdx * 8L
+                        if objAbs < clipHi then
+                            gcScanObject mode cardAbs clipHi heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd age1Cutoff youngToSurvivorCap markCards objAbs
+                        rem <- rem &&& (rem - 1L)
 
             let rec gcCheneyDrain (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (age1Cutoff: int64) (youngToSurvivorCap: int64) (youngLimit: int64) (markCards: int64) (updateMaps: int64) (allocPtrAddr: int64) (start: int64) : int64 =
                 let fastWalk = load64i gcVerifyAddr = 0L
@@ -4960,7 +4954,12 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     let mutable walkLeaf = false
                     let mutable walkArraySlots = 0L
                     if fastWalk then
-                        if tag = Js.QuoteLang.TypedPtr.HeapTags.Object && magic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic then
+                        if tag = fsharpAggregateTag && magic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic then
+                            walkFrom <- scanPtr + fsharpAggregateDataOff
+                            let rootMask = (int64 (load32i (scanPtr + fsharpAggregateMetaOff))) &&& 0xFFFFFFFFL
+                            walkCount <- if rootMask <> 0L && slotCount > 0L then slotCount - 1L else 0L
+                            walkMask <- if rootMask = 0xFFFFFFFFL then -1L else rootMask
+                        elif tag = Js.QuoteLang.TypedPtr.HeapTags.Object && magic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic then
                             walkFrom <- scanPtr + 8L
                             walkCount <- if slotCount > 0L then slotCount - 1L else 0L
                         elif tag = Js.QuoteLang.TypedPtr.HeapTags.Object && magic = Js.QuoteLang.TypedPtr.HeapHeader.RuntimeMagic then
@@ -4988,11 +4987,6 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                             walkFrom <- scanPtr + dynMapFlagsOff
                             walkCount <- 4L
                             walkSize <- dynMapSize
-                        elif tag = fsharpAggregateTag && magic = Js.QuoteLang.TypedPtr.HeapHeader.StandardMagic then
-                            walkFrom <- scanPtr + fsharpAggregateDataOff
-                            let rootMask = (int64 (load32i (scanPtr + fsharpAggregateMetaOff))) &&& 0xFFFFFFFFL
-                            walkCount <- if rootMask <> 0L && slotCount > 0L then slotCount - 1L else 0L
-                            walkMask <- if rootMask = 0xFFFFFFFFL then -1L else rootMask
                         elif hdr = slotsBlockHeader then
                             walkFrom <- scanPtr + blockDataOff
                             walkCount <- (int64 (load32int (scanPtr + blockLengthOff))) &&& 0xFFFFFFFFL

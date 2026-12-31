@@ -975,22 +975,22 @@ let private testSpillReloadAfterCall () =
                 runLowProgram "spill-reload-call" { (directHelperProgram ()) with Main = main })
         requireEq "spill-reload-call" 141L result.Result
 
-// Keep the allocatable bank occupied. Each subtraction writes R0 but
+// Keep the allocatable bank (8 GPRs after freeing R3/RBX) occupied. Each subtraction writes R0 but
 // preserves the spilled RHS in R1; switching RHS must kill that fact.
 let private testSpilledOperandRuns () =
     let build inputs =
         let rec fold next acc = function
             | [] -> Return acc
             | i :: rest ->
-                let op = if i < 7 then IAdd W64 else ISub W64
+                let op = if i < 8 then IAdd W64 else ISub W64
                 LetPrim(ri next, LowOp op, [acc; Vreg (ri i)],
                     fold (next + 1) (Vreg (ri next)) rest)
-        let body = fold 10 (Vreg (ri 7)) (inputs @ [0 .. 6])
-        [1L .. 7L] @ [104L; 7L; 11L]
+        let body = fold 11 (Vreg (ri 8)) (inputs @ [0 .. 7])
+        [1L .. 8L] @ [96L; 7L; 11L]
         |> List.indexed
         |> List.foldBack (fun (i, n) tail -> LetAtom(ri i, Lit n, tail)) <| body
-    let grouped = build (List.replicate 5 8 @ List.replicate 5 9)
-    let alternating = build (List.replicate 5 [8; 9] |> List.concat)
+    let grouped = build (List.replicate 5 9 @ List.replicate 5 10)
+    let alternating = build (List.replicate 5 [9; 10] |> List.concat)
     for localRa in [false; true] do
         let same = runLow "spill-grouped" localRa grouped
         let switched = runLow "spill-alternating" localRa alternating

@@ -496,9 +496,10 @@ let private testPrefixSuffixPreservesLiveRegs () =
     let f = ident "f"
     let g = ident "g"
     let h = ident "h"
+    let i = ident "i"
     let starts = ident "starts"
     let ends = ident "ends"
-    let vars = [a; b; c; d; e; f; g; h; starts; ends]
+    let vars = [a; b; c; d; e; f; g; h; i; starts; ends]
     let sum =
         vars
         |> List.map HL.Var
@@ -515,10 +516,11 @@ let private testPrefixSuffixPreservesLiveRegs () =
                                         HL.Let([f], intLit 60L,
                                             HL.Let([g], intLit 70L,
                                                 HL.Let([h], intLit 80L,
-                                                    HL.Let([starts], builtin("fsharp_string_starts_with", [HL.Var s; HL.Var p]),
-                                                        HL.Let([ends], builtin("fsharp_string_ends_with", [HL.Var s; HL.Var q]),
-                                                            sum)))))))))))))
-    let expected = 10L + 20L + 30L + 40L + 50L + 60L + 70L + 80L + 1L + 1L
+                                                    HL.Let([i], intLit 90L,
+                                                        HL.Let([starts], builtin("fsharp_string_starts_with", [HL.Var s; HL.Var p]),
+                                                            HL.Let([ends], builtin("fsharp_string_ends_with", [HL.Var s; HL.Var q]),
+                                                                sum))))))))))))))
+    let expected = 10L + 20L + 30L + 40L + 50L + 60L + 70L + 80L + 90L + 1L + 1L
     requireEq "preserve-prefix-suffix-regs" expected (runHighLang "preserve-prefix-suffix-regs" expr)
     printfn "  [string-builtin] %-24s ok result=%d" "preserve-prefix-suffix-regs" expected
 

@@ -448,6 +448,8 @@ type AllocCtx = {
     UsedCalleeSaved: System.Collections.Generic.HashSet<Reg>
     /// VRegs live across at least one call / IC / potentially-calling primop.
     VRegsLiveAcrossCalls: System.Collections.Generic.HashSet<VReg>
+    /// Number of call / IC / potentially-calling primop sites each VReg is live across.
+    CallCrossings: System.Collections.Generic.Dictionary<VReg, int>
     /// VRegs defined inside a try body and live in its catch handler (must stay on Stack).
     ForceStackVRegs: System.Collections.Generic.HashSet<VReg>
     /// FP-relative stack save slots allocated for UsedCalleeSaved after body compilation.
@@ -491,10 +493,11 @@ let private boxValueOffset = Js.IR.LowerToLowIR.BoxLayout.ValueOffset
 /// Allocatable (caller-saved):
 ///   R8, R9, R10, R11 - original set
 ///   RSI, RDI - caller-saved in the engine's fixed internal calling contract
-///   R13 - callee-saved in internal functions (also SysV callee-saved)
+/// Allocatable (callee-saved inside internal functions; saved/restored in prologue/epilogue when used):
+///   RBX (R3), R13, R15 - callee-saved in internal functions and system ABIs (RBX first: shortest encoding)
 let callerSavedAllocatableRegs = [Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.R6; Reg.R7]
 /// Allocatable (callee-saved inside internal functions; saved/restored in prologue/epilogue when used).
-let calleeSavedAllocatableRegs = [Reg.R13; Reg.R15]
+let calleeSavedAllocatableRegs = [Reg.R3; Reg.R13; Reg.R15]
 let allocatableRegs = callerSavedAllocatableRegs @ calleeSavedAllocatableRegs
 
 // IMPORTANT: keep one internal JIT calling convention across platforms.
@@ -1809,11 +1812,11 @@ let private popGcBitmapNLeaf =
                 a.Emit(Mc.add Reg.SP Reg.R1)))
 
 /// Shared leaf: preemption-poll slow path (called after root frame is pushed).
-/// Checks PreemptHandler, syncs AllocPtr, saves all allocatable regs + R3 (and LR on ARM64),
+/// Checks PreemptHandler, syncs AllocPtr, saves all allocatable regs (including R3, and LR on ARM64),
 /// invokes PreemptHandler(framePtr, savedSp), restores regs and reloads AllocPtr.
 let private preemptTrampolineLeaf =
     gcRootLeafCache (fun () ->
-        let saved = Reg.R3 :: allocatableRegs
+        let saved = allocatableRegs
         asmBytes (fun a ->
             let fin = a.NewLabel()
             a.Emit(loadContextFieldBytes Reg.R1 Context.PreemptHandler)
@@ -3408,6 +3411,7 @@ type private SpillLifetime = {
     mutable Join: bool
     Ranges: ResizeArray<struct (int * int)>
     mutable Points: int
+    CallCrossings: int
 }
 
 /// Color potentially large frames and functions with many traced values:
@@ -3446,7 +3450,11 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
         let mutable point = 0
         let mutable peak = 0
         let newLifetime v =
-            { VReg = v; Ranges = ResizeArray(); Points = 0; Join = false }
+            let crossings =
+                match ctx.CallCrossings.TryGetValue v with
+                | true, c -> c
+                | _ -> 0
+            { VReg = v; Ranges = ResizeArray(); Points = 0; Join = false; CallCrossings = crossings }
         let lifetimeOf (v: VReg) =
             let d = ctx.LiveRegisters.Dense v.Id
             if d >= 0 then
@@ -3533,8 +3541,11 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
                 Seq.append (byIndex |> Seq.filter (fun v -> not (isNull (box v)))) others.Values
                 |> Seq.filter (fun v -> not (pinned.Contains v.VReg)) |> Seq.toArray
             System.Array.Sort(values, System.Comparison(fun a b ->
-                let byLength = if a.Join <> b.Join then compare a.Join b.Join else compare b.Points a.Points
-                if byLength <> 0 then byLength else compare a.VReg.Id b.VReg.Id))
+                let byCalls = compare a.CallCrossings b.CallCrossings
+                if byCalls <> 0 then byCalls
+                else
+                    let byLength = if a.Join <> b.Join then compare a.Join b.Join else compare b.Points a.Points
+                    if byLength <> 0 then byLength else compare a.VReg.Id b.VReg.Id))
             // A window (64 registers, or 32 homes per class) uses one word per
             // point, independent of the total number of colors. There is no
             // quadratic interference graph.
@@ -11005,6 +11016,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
         UsedCalleeSaved = System.Collections.Generic.HashSet()
         VRegsLiveAcrossCalls = System.Collections.Generic.HashSet()
+        CallCrossings = System.Collections.Generic.Dictionary()
         ForceStackVRegs = System.Collections.Generic.HashSet()
         CalleeSaveSlots = System.Collections.Generic.Dictionary()
         EpilogueBlock = None
@@ -11323,6 +11335,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 AllocatedCallerSaved = System.Collections.Generic.HashSet()
                 UsedCalleeSaved = System.Collections.Generic.HashSet()
                 VRegsLiveAcrossCalls = System.Collections.Generic.HashSet()
+                CallCrossings = System.Collections.Generic.Dictionary()
                 ForceStackVRegs = System.Collections.Generic.HashSet()
                 CalleeSaveSlots = System.Collections.Generic.Dictionary()
                 EpilogueBlock = None
@@ -11422,6 +11435,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
         UsedCalleeSaved = System.Collections.Generic.HashSet()
         VRegsLiveAcrossCalls = System.Collections.Generic.HashSet()
+        CallCrossings = System.Collections.Generic.Dictionary()
         ForceStackVRegs = System.Collections.Generic.HashSet()
         CalleeSaveSlots = System.Collections.Generic.Dictionary()
         EpilogueBlock = None
@@ -13183,8 +13197,8 @@ let private reportNativeFrame observer frameSize isMain =
 // expression-keyed caches), and the mutable CFG builder are needed only until
 // the final CFunc is built. Keep them out of the frame that emits its bytes.
 [<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
-/// Populate ctx.VRegsLiveAcrossCalls and ctx.ForceStackVRegs before allocation begins.
-let private computeVRegsLiveAcrossCalls (ctx: AllocCtx) (body: Expr) =
+/// Populate ctx.VRegsLiveAcrossCalls, ctx.CallCrossings, and ctx.ForceStackVRegs before allocation begins.
+let private computeVRegsLiveAcrossCalls (builtins: BuiltinRegistry) (ctx: AllocCtx) (body: Expr) =
     let collectBinders (root: Expr) =
         let binders = System.Collections.Generic.HashSet<int>()
         let bw = System.Collections.Generic.Stack<Expr>()
@@ -13220,6 +13234,9 @@ let private computeVRegsLiveAcrossCalls (ctx: AllocCtx) (body: Expr) =
                             let vr = ctx.LiveRegisters.[d]
                             if not (rooted && ctx.CallRootFramesEnabled && isRootReg vr) then
                                 ctx.VRegsLiveAcrossCalls.Add vr |> ignore
+                                match ctx.CallCrossings.TryGetValue vr with
+                                | true, c -> ctx.CallCrossings.[vr] <- c + 1
+                                | false, _ -> ctx.CallCrossings.[vr] <- 1
     let work = System.Collections.Generic.Stack<Expr>()
     work.Push body
     while work.Count > 0 do
@@ -13234,11 +13251,18 @@ let private computeVRegsLiveAcrossCalls (ctx: AllocCtx) (body: Expr) =
         | LetICGet(vr, _, _, _, rest)
         | LetICSet(vr, _, _, _, _, _, _, rest) ->
             mark true vr rest
-        | LetPrim(vr, prim, _, rest) ->
+        | LetPrim(vr, prim, args, rest) ->
             match prim with
             // The poll trampoline preserves all allocatable registers.
             | LowBuiltin "__rbt_preempt_poll"
             | LowOp _ -> ()
+            | LowIntrinsic intr when isPureCoalesceIntrinsic intr -> ()
+            | LowJsOp _ -> mark true vr rest
+            | LowBuiltin name ->
+                // Skip inline-only primops (pure inline ops never clobber caller-saved regs;
+                // inline allocs push allocatedCallerSaved only on the cold slow path).
+                if not (lowBuiltinIsInlineOnlyCodegen name args) then
+                    mark (lowBuiltinEmitsCallSafepoint builtins name args) vr rest
             | _ -> mark false vr rest
         | PushCatch(handlerLabel, tryBody) ->
             match Map.tryFind handlerLabel ctx.LabelLiveIns with
@@ -13395,6 +13419,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             AllocatedCallerSaved = System.Collections.Generic.HashSet()
             UsedCalleeSaved = System.Collections.Generic.HashSet()
             VRegsLiveAcrossCalls = System.Collections.Generic.HashSet()
+            CallCrossings = System.Collections.Generic.Dictionary()
             ForceStackVRegs = System.Collections.Generic.HashSet()
             CalleeSaveSlots = System.Collections.Generic.Dictionary()
             EpilogueBlock = None
@@ -13405,7 +13430,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             LocalRaRegReuses = 0
             LocalRaStackReuses = 0
         }
-        computeVRegsLiveAcrossCalls ctx func.Body
+        computeVRegsLiveAcrossCalls builtins ctx func.Body
         planHomes true ctx func.Params func.Body
         let tCtx = markFunc ()
         // Step 1: allocate params and build loadParams S tree
@@ -13600,6 +13625,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
         UsedCalleeSaved = System.Collections.Generic.HashSet()
         VRegsLiveAcrossCalls = System.Collections.Generic.HashSet()
+        CallCrossings = System.Collections.Generic.Dictionary()
         ForceStackVRegs = System.Collections.Generic.HashSet()
         CalleeSaveSlots = System.Collections.Generic.Dictionary()
         EpilogueBlock = None
@@ -13610,8 +13636,8 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         LocalRaRegReuses = 0
         LocalRaStackReuses = 0
     }
+    computeVRegsLiveAcrossCalls builtins mainCtx prog.Main
     planSpills mainCtx [] prog.Main
-    computeVRegsLiveAcrossCalls mainCtx prog.Main
     let argReg = entryContextReg
     let mainBodyStartBlock = jitNewBlock cfg
     let swMain = System.Diagnostics.Stopwatch.StartNew()
@@ -13894,7 +13920,8 @@ let compileProgramToAotModule
                             | Js.Asm.AotObject.SysVVoid ->
                                 failwithf "LowCodeGen: [<NoAllocSysV>] export '%s' has void parameter" spec.ExportName)
                         |> List.toArray
-                    // Save R13 (the only SysV callee-saved register in allocatableRegs).
+                    // Maintain 16-byte stack alignment before pushing args; internal callees
+                    // save/restore every register in their UsedCalleeSaved set (R3/R13/R15).
                     // On entry rsp % 16 == 8; after push r13, rsp % 16 == 0.
                     textBuf.Add 0x41uy; textBuf.Add 0x55uy // push r13
                     if nArgs % 2 = 1 then
