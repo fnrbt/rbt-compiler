@@ -232,7 +232,7 @@ module Gvn =
                 let h = int (hashKey key) &&& bucketMask
                 let mutable idx = bucketHead.[h]
                 let mutable found = ValueNone
-                while idx >= 0 && ValueOption.isNone found do
+                while idx >= 0 && (match found with ValueNone -> true | ValueSome _ -> false) do
                     if keyEquals traits entryKey.[idx] key then
                         found <- ValueSome entryVal.[idx]
                     else

@@ -355,7 +355,7 @@ module Licm =
                         | ValueNone -> ValueNone
                     else ValueNone
 
-                let needNewBlock = ValueOption.isNone existingPreheader
+                let needNewBlock = match existingPreheader with ValueNone -> true | ValueSome _ -> false
                 let newBlockCount = if needNewBlock then n + 1 else n
                 let newBlocks = DenseMap.createForBlocks newBlockCount
                 let mutable b = 0
