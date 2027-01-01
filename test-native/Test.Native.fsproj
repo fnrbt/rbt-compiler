@@ -30,6 +30,7 @@
     <Compile Include="..\test-cps\PpcTests.fs" Link="PpcTests.fs" />
     <Compile Include="..\test-cps\GeneralizationTests.fs" Link="GeneralizationTests.fs" />
     <Compile Include="..\test-cps\Wave3LinearCpsTests.fs" Link="Wave3LinearCpsTests.fs" />
+    <Compile Include="..\test-cps\Wave4RegAllocTests.fs" Link="Wave4RegAllocTests.fs" />
     <Compile Include="FrontendNativeTests.fs" />
     <Compile Include="IntrinsicStubTests.fs" />
     <Compile Include="NoAllocMarkTests.fs" />
@@ -51,6 +52,7 @@
     <Compile Include="Wave2CFuzzTests.fs" />
     <Compile Include="Wave2FSharpDiffTests.fs" />
     <Compile Include="Wave3E2ETests.fs" />
+    <Compile Include="Wave4AbiRegAllocTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
