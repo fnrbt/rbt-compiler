@@ -44,7 +44,7 @@ let private usage () =
     eprintfn "       rbtc --run [--buffer BYTES] [--dump WORDS] [--entry NAME] [--arg N]... [--define SYM]... FILE..."
     eprintfn "       rbtc --shared [--no-heap] --target x86_64-linux|x86_64-windows [--abi sysv|win64] [--link-object FILE.obj|FILE.lib]... -o OUT.so|OUT.dll [--define SYM]... [--sources-from LISTFILE] FILE..."
     eprintfn "       rbtc --shared [--no-heap] --target x86_64-windows --emit-obj [--abi sysv|win64] -o OUT.obj [--define SYM]... [--sources-from LISTFILE] FILE..."
-    eprintfn "       rbtc --llvm-bc -o OUT.rbo [--target x64|arm64|ppc64|ppc64-be|ppc32|ppc32-be] [--no-opt] FILE.bc"
+    eprintfn "       rbtc --llvm-bc [-o OUT.rbo|--emit-obj -o OUT.o] [--target x64|arm64|ppc64|ppc64-be|ppc32|ppc32-be] [--no-opt] FILE.bc"
     eprintfn "       rbtc --llvm-bc --run [--entry NAME] [--arg N]... [--no-opt] FILE.bc"
     2
 
@@ -166,16 +166,28 @@ let main argv =
                         try
                             let sw = Diagnostics.Stopwatch.StartNew()
                             let bcBytes = File.ReadAllBytes files.[0]
-                            match Rbt.Compiler.Llvm.LlvmCodeGen.compileBitcode (not noOpt) bcBytes with
-                            | Error e ->
-                                eprintfn "rbtc: llvm-bc error: %s" e
-                                1
-                            | Ok (m, _) ->
-                                File.WriteAllBytes(outPath, Js.Asm.AotObject.writeModule m)
-                                printfn "rbtc: llvm-bc %s: arch=%A text=%d rodata=%d data=%d symbols=%d relocs=%d datarelocs=%d (%d ms)"
-                                    outPath m.Arch m.Text.Length m.Rodata.Length m.Data.Length m.Symbols.Length m.Relocations.Length
-                                    m.DataRelocations.Length sw.ElapsedMilliseconds
-                                0
+                            if emitObj || outPath.EndsWith(".o", StringComparison.OrdinalIgnoreCase) then
+                                match Rbt.Compiler.Llvm.LlvmCodeGen.compileBitcodeToElf64 (not noOpt) bcBytes with
+                                | Error e ->
+                                    eprintfn "rbtc: llvm-bc error: %s" e
+                                    1
+                                | Ok (elfBytes, m, lowered, _) ->
+                                    File.WriteAllBytes(outPath, elfBytes)
+                                    printfn "rbtc: llvm-bc-elf64 %s: arch=%A funcs=%d text=%d rodata=%d data=%d symbols=%d relocs=%d datarelocs=%d (%d ms)"
+                                        outPath m.Arch lowered.Functions.Length m.Text.Length m.Rodata.Length m.Data.Length m.Symbols.Length m.Relocations.Length
+                                        m.DataRelocations.Length sw.ElapsedMilliseconds
+                                    0
+                            else
+                                match Rbt.Compiler.Llvm.LlvmCodeGen.compileBitcode (not noOpt) bcBytes with
+                                | Error e ->
+                                    eprintfn "rbtc: llvm-bc error: %s" e
+                                    1
+                                | Ok (m, _) ->
+                                    File.WriteAllBytes(outPath, Js.Asm.AotObject.writeModule m)
+                                    printfn "rbtc: llvm-bc %s: arch=%A text=%d rodata=%d data=%d symbols=%d relocs=%d datarelocs=%d (%d ms)"
+                                        outPath m.Arch m.Text.Length m.Rodata.Length m.Data.Length m.Symbols.Length m.Relocations.Length
+                                        m.DataRelocations.Length sw.ElapsedMilliseconds
+                                    0
                         with ex ->
                             eprintfn "rbtc: llvm-bc error: %s" ex.Message
                             1)

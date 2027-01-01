@@ -466,7 +466,13 @@ module DceCfg =
                                                     m <- m + 1
                                                 newTPhis.[pk] <- { phi with Incoming = finalInc }
                                                 pk <- pk + 1
-                                            DenseMap.set cur.Blocks tId { tBlk with Phis = newTPhis }
+                                            // Re-fetch `tId` because redirecting `bPreds` above may have updated
+                                            // `tId`'s own terminator when `tId` was a predecessor of `bId` (loop T -> B -> T)!
+                                            let updatedTBlk =
+                                                match DenseMap.tryGet cur.Blocks tId with
+                                                | ValueSome blk -> blk
+                                                | ValueNone -> tBlk
+                                            DenseMap.set cur.Blocks tId { updatedTBlk with Phis = newTPhis }
 
                                         DenseMap.remove cur.Blocks bId
                                         cur <- coalesceCopies config.CoalesceCrossClass cur

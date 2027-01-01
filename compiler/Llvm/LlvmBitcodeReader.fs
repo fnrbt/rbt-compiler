@@ -426,11 +426,10 @@ module LlvmBitcodeReader =
                     let op = if ops.Length > 0 then int ops.[0] else 0
                     let src = if ops.Length > 2 then int ops.[2] else 0
                     values.Add(VConst(CExprCast(op, src, curTy)))
-                | 12 | 20 | 21 -> // CST_CODE_CE_GEP_OLD / INBOUNDS_GEP / GEP_WITH_INRANGE_INDEX
+                | 12 | 20 -> // CST_CODE_CE_GEP_OLD / INBOUNDS_GEP
                     let mutable pos = 0
                     let mutable elemTy = curTy
-                    let inb = (code = 20) || (code = 21 && ops.Length > 0 && (ops.[0] &&& 1UL) <> 0UL)
-                    if code = 21 && ops.Length > 0 then pos <- pos + 1
+                    let inb = (code = 20)
                     if ops.Length - pos >= 3 && (ops.Length - pos) % 2 = 1 then
                         elemTy <- getTy (int ops.[pos])
                         pos <- pos + 1
@@ -441,6 +440,10 @@ module LlvmBitcodeReader =
                         idxList.Add(int ops.[pos + 1])
                         pos <- pos + 2
                     values.Add(VConst(CExprGep(inb, elemTy, baseVal, idxList.ToArray(), curTy)))
+                | 21 -> // CST_CODE_BLOCKADDRESS: [fnty, fnval, bb#]
+                    let fnVal = if ops.Length > 1 then int ops.[1] else -1
+                    let bbIdx = if ops.Length > 2 then int ops.[2] else 0
+                    values.Add(VConst(CBlockAddress(fnVal, bbIdx)))
                 | 24 | 26 -> // CST_CODE_CE_GEP (24) / CST_CODE_CE_GEP_WITH_INRANGE (26) (LLVM 15+)
                     // [elemTy, flags, (inrange_lo, inrange_hi if 26), baseTy, baseVal, idxTy0, idxVal0, ...]
                     let mutable pos = 0
@@ -1029,6 +1032,16 @@ module LlvmBitcodeReader =
                         emitTerm (TInvoke(calleeVal, resolvedFnTy, argArr, callAttrs, resId, retTy, normalBB, unwindBB))
                 | 15 | 39 -> // FUNC_CODE_INST_UNREACHABLE (15) / RESUME (39)
                     emitTerm TUnreachable
+                | 31 -> // FUNC_CODE_INST_INDIRECTBR: [opty, addrVal, destBB0, destBB1, ...]
+                    if ops.Length >= 2 then
+                        let addrTy = getTy (int ops.[0])
+                        p <- 1
+                        let addrVal = readValWithKnownTy ops addrTy
+                        let dests = ResizeArray<int>()
+                        while p < ops.Length do
+                            dests.Add(int ops.[p])
+                            p <- p + 1
+                        emitTerm (TIndirectBr(addrVal, dests.ToArray()))
                 | 16 -> // FUNC_CODE_INST_PHI: [ty, (val_signed_rel, bb)...]
                     if ops.Length >= 1 then
                         let ty = getTy (int ops.[0])

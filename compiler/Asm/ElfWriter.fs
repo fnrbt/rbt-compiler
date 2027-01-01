@@ -19,17 +19,19 @@ open Js.Asm.BackendInterface
 open Js.Asm.AotObject
 open Js.Asm.DwarfEmit
 
-/// Optional ELF emission inputs (DWARF debug/unwind metadata + TLS sections).
+/// Optional ELF emission inputs (DWARF debug/unwind metadata + TLS sections + weak symbols).
 type ElfWriteOptions = {
     Debug: DebugInfoBundle option
     Tdata: byte[]
     TbssSize: int
+    WeakSymbols: string[]
 }
 
 let defaultOptions : ElfWriteOptions =
     { Debug = None
       Tdata = [||]
-      TbssSize = 0 }
+      TbssSize = 0
+      WeakSymbols = [||] }
 
 // ELF64 constants
 [<Literal>]
@@ -65,6 +67,8 @@ let private SHF_TLS = 0x400UL
 let private STB_LOCAL = 0uy
 [<Literal>]
 let private STB_GLOBAL = 1uy
+[<Literal>]
+let private STB_WEAK = 2uy
 
 [<Literal>]
 let private STT_NOTYPE = 0uy
@@ -272,10 +276,13 @@ let writeObjectWithOptions (opts: ElfWriteOptions) (m: AotModule) : byte[] =
 #if RBT
     let symNameToLocalIdx = Dictionary<string, int>()
     let symNameToGlobalIdx = Dictionary<string, int>()
+    let weakSet = HashSet<string>()
 #else
     let symNameToLocalIdx = Dictionary<string, int>(StringComparer.Ordinal)
     let symNameToGlobalIdx = Dictionary<string, int>(StringComparer.Ordinal)
+    let weakSet = HashSet<string>(StringComparer.Ordinal)
 #endif
+    for w in opts.WeakSymbols do weakSet.Add w |> ignore
     for s in m.Symbols do
         let shIdx = sectionIdxOf s.Section
         if shIdx > 0 then
@@ -289,7 +296,7 @@ let writeObjectWithOptions (opts: ElfWriteOptions) (m: AotModule) : byte[] =
                     symNameToGlobalIdx.[s.Name] <- globalSyms.Count
                     globalSyms.Add
                         { Name = s.Name
-                          Bind = STB_GLOBAL
+                          Bind = if weakSet.Contains s.Name then STB_WEAK else STB_GLOBAL
                           Type = stype
                           Shndx = uint16 shIdx
                           Value = uint64 s.Offset

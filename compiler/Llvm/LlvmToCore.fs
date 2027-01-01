@@ -118,11 +118,13 @@ type StackSlotInfo =
 type GlobalLayoutInfo =
     { GlobalIdx: int
       SymbolName: string
-      Section: string   // ".rodata", ".data", ".tdata", or ".tbss"
+      Section: string   // ".rodata", ".data", ".tdata", ".tbss", or "" if external declaration
       Offset: int
       Size: int
       Align: int
-      IsConst: bool }
+      IsConst: bool
+      IsExtern: bool
+      Linkage: int }
 
 type GlobalDataRelocInfo =
     { Section: string
@@ -133,6 +135,7 @@ type GlobalDataRelocInfo =
 type LoweredFunc =
     { FuncIdx: int
       Name: string
+      Linkage: int
       RetKind: LlvmValKind
       RetSlots: LlvmValKind[]
       ParamKinds: LlvmValKind[]
@@ -434,10 +437,66 @@ module LlvmToCore =
                 curTy <- nextTy
         off
 
+    type private BlockAddrTable =
+        { FuncToGlobalIdx: Dictionary<int, int>
+          FuncToSymName: Dictionary<int, string>
+          TargetSlot: Dictionary<struct (int * int), int> }
+
+    let private sortIntArray (arr: int[]) =
+        // Pure freestanding Shell sort (#if RBT safe, zero allocations)
+        let n = arr.Length
+        let mutable gap = n / 2
+        while gap > 0 do
+            for i = gap to n - 1 do
+                let tmp = arr.[i]
+                let mutable j = i
+                while j >= gap && arr.[j - gap] > tmp do
+                    arr.[j] <- arr.[j - gap]
+                    j <- j - gap
+                arr.[j] <- tmp
+            gap <- gap / 2
+
+    let private sortU64Pairs (arr: (uint64 * int)[]) =
+        let n = arr.Length
+        let mutable gap = n / 2
+        while gap > 0 do
+            for i = gap to n - 1 do
+                let tmp = arr.[i]
+                let tk = fst tmp
+                let mutable j = i
+                while j >= gap && fst arr.[j - gap] > tk do
+                    arr.[j] <- arr.[j - gap]
+                    j <- j - gap
+                arr.[j] <- tmp
+            gap <- gap / 2
+
+    let private sortIntPairs (arr: (int * int)[]) =
+        let n = arr.Length
+        let mutable gap = n / 2
+        while gap > 0 do
+            for i = gap to n - 1 do
+                let tmp = arr.[i]
+                let tk = fst tmp
+                let mutable j = i
+                while j >= gap && fst arr.[j - gap] > tk do
+                    arr.[j] <- arr.[j - gap]
+                    j <- j - gap
+                arr.[j] <- tmp
+            gap <- gap / 2
+
+    let private resolveFuncIdxFromVal (m: LlvmModule) (fnValId: int) : int =
+        let vid = resolveAliasTarget m fnValId
+        if vid >= 0 && vid < m.ModuleValues.Length then
+            match m.ModuleValues.[vid] with
+            | VFunc fi -> fi
+            | _ -> -1
+        else -1
+
     let rec private tryResolveConstPointer
         (m: LlvmModule)
         (globalSyms: string[])
         (funcSyms: string[])
+        (baTable: BlockAddrTable)
         (valId0: int) : (string * int64) option =
         let vid = resolveAliasTarget m valId0
         if vid < 0 || vid >= m.ModuleValues.Length then None
@@ -445,9 +504,14 @@ module LlvmToCore =
             match m.ModuleValues.[vid] with
             | VGlobal gi when gi >= 0 && gi < globalSyms.Length -> Some (globalSyms.[gi], 0L)
             | VFunc fi when fi >= 0 && fi < funcSyms.Length -> Some (funcSyms.[fi], 0L)
-            | VConst(CExprCast(_, src, _)) -> tryResolveConstPointer m globalSyms funcSyms src
+            | VConst(CBlockAddress(fnValId, bbIdx)) ->
+                let fi = resolveFuncIdxFromVal m fnValId
+                match baTable.FuncToSymName.TryGetValue fi, baTable.TargetSlot.TryGetValue(struct (fi, bbIdx)) with
+                | (true, sym), (true, slot) -> Some (sym, int64 slot)
+                | _ -> None
+            | VConst(CExprCast(_, src, _)) -> tryResolveConstPointer m globalSyms funcSyms baTable src
             | VConst(CExprGep(_, elemTy, baseVal, indices, _)) ->
-                match tryResolveConstPointer m globalSyms funcSyms baseVal with
+                match tryResolveConstPointer m globalSyms funcSyms baTable baseVal with
                 | Some (sym, baseOff) ->
                     let delta = computeConstGepOffset m.ModuleValues elemTy indices
                     Some (sym, baseOff + delta)
@@ -468,78 +532,248 @@ module LlvmToCore =
                 | VConst(CFloat64(0UL, _)) -> true
                 | _ -> false
 
-    let private layoutGlobals (m: LlvmModule) (funcSyms: string[]) : byte[] * byte[] * byte[] * int * GlobalLayoutInfo[] * GlobalDataRelocInfo[] =
+    /// True if LLVM bitcode linkage value is externally visible (STB_GLOBAL or STB_WEAK).
+    let isExportedLinkage (linkage: int) : bool =
+        match linkage with
+        | 0 | 1 | 4 | 5 | 6 | 8 | 10 | 11 | 15 | 16 | 17 | 18 | 19 -> true
+        | _ -> false
+
+    /// True if LLVM bitcode linkage value should be emitted with STB_WEAK binding in ELF.
+    let isWeakLinkage (linkage: int) : bool =
+        match linkage with
+        | 1 | 4 | 8 | 10 | 11 | 15 | 16 | 17 | 18 | 19 -> true
+        | _ -> false
+
+    let private isRelativeDiffExpr (m: LlvmModule) (valId0: int) : bool =
+        let vid = resolveAliasTarget m valId0
+        if vid < 0 || vid >= m.ModuleValues.Length then false
+        else
+            let inner =
+                match m.ModuleValues.[vid] with
+                | VConst (CExprCast(cop, src, _)) when cop = CastTrunc || cop = CastSExt || cop = CastZExt ->
+                    resolveAliasTarget m src
+                | _ -> vid
+            if inner >= 0 && inner < m.ModuleValues.Length then
+                match m.ModuleValues.[inner] with
+                | VConst (CExprBinOp(op, _, _, _)) when op = BinOpSub -> true
+                | _ -> false
+            else false
+
+    let rec private constHasPointerReloc (m: LlvmModule) (valId0: int) : bool =
+        let vid = resolveAliasTarget m valId0
+        if vid < 0 || vid >= m.ModuleValues.Length then false
+        else
+            match m.ModuleValues.[vid] with
+            | VGlobal _ | VFunc _ -> true
+            | VConst (CBlockAddress _) -> true
+            | VConst (CExprGep _) -> true
+            | VConst (CExprCast _) when isRelativeDiffExpr m vid -> false
+            | VConst (CExprCast(_, src, _)) -> constHasPointerReloc m src
+            | VConst (CExprBinOp _) when isRelativeDiffExpr m vid -> false
+            | VConst (CAggregate(_, elemIds)) ->
+                let mutable found = false
+                let mutable k = 0
+                while not found && k < elemIds.Length do
+                    if constHasPointerReloc m elemIds.[k] then found <- true
+                    k <- k + 1
+                found
+            | _ -> false
+
+    let private layoutGlobals (m: LlvmModule) (funcSyms: string[]) : byte[] * byte[] * byte[] * int * GlobalLayoutInfo[] * GlobalDataRelocInfo[] * BlockAddrTable =
         let gCount = m.Globals.Length
         let usedNames = HashSet<string>()
         for fn in funcSyms do usedNames.Add fn |> ignore
 
         let globalSyms = Array.zeroCreate<string> gCount
         for i = 0 to gCount - 1 do
-            let raw = m.Globals.[i].Name
-            let baseName = if raw.Length > 0 then raw else "__llvm_g_" + string i
-            let mutable cand = baseName
-            let mutable suffix = 1
-            while usedNames.Contains cand do
-                cand <- baseName + "__" + string suffix
-                suffix <- suffix + 1
-            usedNames.Add cand |> ignore
-            globalSyms.[i] <- cand
+            let g = m.Globals.[i]
+            let raw = g.Name
+            if g.InitValId < 0 then
+                // External global declaration: preserve exact external symbol name!
+                globalSyms.[i] <- raw
+                if raw.Length > 0 then usedNames.Add raw |> ignore
+            else
+                let baseName = if raw.Length > 0 then raw else "__llvm_g_" + string i
+                let mutable cand = baseName
+                let mutable suffix = 1
+                while usedNames.Contains cand do
+                    cand <- baseName + "__" + string suffix
+                    suffix <- suffix + 1
+                usedNames.Add cand |> ignore
+                globalSyms.[i] <- cand
 
-        // First pass: assign offsets in .rodata / .data / .tdata / .tbss
+        // Scan for CBlockAddress constants and TIndirectBr terminators to build sentinel tables
+        let baTargetsByFunc = Dictionary<int, HashSet<int>>()
+        let addBaTarget (fi: int) (bbIdx: int) =
+            if fi >= 0 && fi < m.Functions.Length then
+                match baTargetsByFunc.TryGetValue fi with
+                | true, s -> s.Add bbIdx |> ignore
+                | _ ->
+                    let s = HashSet<int>()
+                    s.Add bbIdx |> ignore
+                    baTargetsByFunc.[fi] <- s
+        for mv in m.ModuleValues do
+            match mv with
+            | VConst(CBlockAddress(fnValId, bbIdx)) ->
+                addBaTarget (resolveFuncIdxFromVal m fnValId) bbIdx
+            | _ -> ()
+        for fi = 0 to m.Functions.Length - 1 do
+            let fn = m.Functions.[fi]
+            for fv in fn.Values do
+                match fv with
+                | VConst(CBlockAddress(fnValId, bbIdx)) ->
+                    addBaTarget (resolveFuncIdxFromVal m fnValId) bbIdx
+                | _ -> ()
+            for blk in fn.Blocks do
+                match blk.Term with
+                | TIndirectBr(_, dests) ->
+                    for d in dests do addBaTarget fi d
+                | _ -> ()
+
+        // First pass: assign offsets in .rodata / .data / .tdata / .tbss (skipping external declarations!)
         let mutable roLen = 0
         let mutable rwLen = 0
         let mutable tdataLen = 0
         let mutable tbssLen = 0
-        let layouts = Array.zeroCreate<GlobalLayoutInfo> gCount
+        let layoutsList = ResizeArray<GlobalLayoutInfo>(gCount + baTargetsByFunc.Count)
         for i = 0 to gCount - 1 do
             let g = m.Globals.[i]
-            let sz = max 1 (LlvmType.byteSizeOf g.ValueTy)
-            let al = max (max 1 g.Align) (LlvmType.alignOf g.ValueTy)
-            if g.ThreadLocalMode <> 0 then
-                if isZeroConst m g.InitValId then
-                    tbssLen <- alignUp tbssLen al
-                    layouts.[i] <-
-                        { GlobalIdx = i
-                          SymbolName = globalSyms.[i]
-                          Section = ".tbss"
-                          Offset = tbssLen
-                          Size = sz
-                          Align = al
-                          IsConst = false }
-                    tbssLen <- tbssLen + sz
-                else
-                    tdataLen <- alignUp tdataLen al
-                    layouts.[i] <-
-                        { GlobalIdx = i
-                          SymbolName = globalSyms.[i]
-                          Section = ".tdata"
-                          Offset = tdataLen
-                          Size = sz
-                          Align = al
-                          IsConst = false }
-                    tdataLen <- tdataLen + sz
-            elif g.IsConst then
-                roLen <- alignUp roLen al
-                layouts.[i] <-
+            if g.InitValId < 0 then
+                layoutsList.Add
                     { GlobalIdx = i
                       SymbolName = globalSyms.[i]
-                      Section = ".rodata"
-                      Offset = roLen
-                      Size = sz
-                      Align = al
-                      IsConst = true }
-                roLen <- roLen + sz
+                      Section = ""
+                      Offset = 0
+                      Size = 0
+                      Align = max 1 g.Align
+                      IsConst = g.IsConst
+                      IsExtern = true
+                      Linkage = g.Linkage }
             else
-                rwLen <- alignUp rwLen al
-                layouts.[i] <-
-                    { GlobalIdx = i
-                      SymbolName = globalSyms.[i]
-                      Section = ".data"
-                      Offset = rwLen
-                      Size = sz
-                      Align = al
-                      IsConst = false }
-                rwLen <- rwLen + sz
+                let sz = max 1 (LlvmType.byteSizeOf g.ValueTy)
+                let al = max (max 1 g.Align) (LlvmType.alignOf g.ValueTy)
+                if g.ThreadLocalMode <> 0 then
+                    if isZeroConst m g.InitValId then
+                        tbssLen <- alignUp tbssLen al
+                        layoutsList.Add
+                            { GlobalIdx = i
+                              SymbolName = globalSyms.[i]
+                              Section = ".tbss"
+                              Offset = tbssLen
+                              Size = sz
+                              Align = al
+                              IsConst = false
+                              IsExtern = false
+                              Linkage = g.Linkage }
+                        tbssLen <- tbssLen + sz
+                    else
+                        tdataLen <- alignUp tdataLen al
+                        layoutsList.Add
+                            { GlobalIdx = i
+                              SymbolName = globalSyms.[i]
+                              Section = ".tdata"
+                              Offset = tdataLen
+                              Size = sz
+                              Align = al
+                              IsConst = false
+                              IsExtern = false
+                              Linkage = g.Linkage }
+                        tdataLen <- tdataLen + sz
+                elif g.IsConst && not (constHasPointerReloc m g.InitValId) then
+                    roLen <- alignUp roLen al
+                    layoutsList.Add
+                        { GlobalIdx = i
+                          SymbolName = globalSyms.[i]
+                          Section = ".rodata"
+                          Offset = roLen
+                          Size = sz
+                          Align = al
+                          IsConst = true
+                          IsExtern = false
+                          Linkage = g.Linkage }
+                    roLen <- roLen + sz
+                else
+                    // Mutable globals AND constant globals with pointer relocations go into .data
+                    // so PIE ELF64 linking never emits DT_TEXTREL / relocation in read-only .rodata!
+                    rwLen <- alignUp rwLen al
+                    layoutsList.Add
+                        { GlobalIdx = i
+                          SymbolName = globalSyms.[i]
+                          Section = ".data"
+                          Offset = rwLen
+                          Size = sz
+                          Align = al
+                          IsConst = false
+                          IsExtern = false
+                          Linkage = g.Linkage }
+                    rwLen <- rwLen + sz
+
+        // Append synthetic .rodata sentinel tables for blockaddress/indirectbr functions
+        let baTable : BlockAddrTable =
+            { FuncToGlobalIdx = Dictionary<int, int>()
+              FuncToSymName = Dictionary<int, string>()
+              TargetSlot = Dictionary<struct (int * int), int>() }
+        for kv in baTargetsByFunc do
+            let fi = kv.Key
+            let sortedBBs = Array.zeroCreate<int> kv.Value.Count
+            let mutable bi = 0
+            for bb in kv.Value do
+                sortedBBs.[bi] <- bb
+                bi <- bi + 1
+            sortIntArray sortedBBs
+            let baGi = layoutsList.Count
+            let mutable symName = "__llvm_ba_" + string fi
+            let mutable sfx = 1
+            while usedNames.Contains symName do
+                symName <- "__llvm_ba_" + string fi + "_" + string sfx
+                sfx <- sfx + 1
+            usedNames.Add symName |> ignore
+            let sz = max 1 sortedBBs.Length
+            roLen <- alignUp roLen 1
+            layoutsList.Add
+                { GlobalIdx = baGi
+                  SymbolName = symName
+                  Section = ".rodata"
+                  Offset = roLen
+                  Size = sz
+                  Align = 1
+                  IsConst = true
+                  IsExtern = false
+                  Linkage = 9 } // PrivateLinkage -> STB_LOCAL
+            roLen <- roLen + sz
+            baTable.FuncToGlobalIdx.[fi] <- baGi
+            baTable.FuncToSymName.[fi] <- symName
+            for slot = 0 to sortedBBs.Length - 1 do
+                baTable.TargetSlot.[struct (fi, sortedBBs.[slot])] <- slot
+
+        let layouts = layoutsList.ToArray()
+        let symToLayout = Dictionary<string, GlobalLayoutInfo>()
+        for lay in layouts do
+            if not lay.IsExtern && lay.SymbolName.Length > 0 then
+                symToLayout.[lay.SymbolName] <- lay
+
+        let tryEvalConstRelativeDiff (valId0: int) : int64 option =
+            let vid = resolveAliasTarget m valId0
+            if vid < 0 || vid >= m.ModuleValues.Length then None
+            else
+                let inner =
+                    match m.ModuleValues.[vid] with
+                    | VConst (CExprCast(cop, src, _)) when cop = CastTrunc || cop = CastSExt || cop = CastZExt ->
+                        resolveAliasTarget m src
+                    | _ -> vid
+                if inner >= 0 && inner < m.ModuleValues.Length then
+                    match m.ModuleValues.[inner] with
+                    | VConst (CExprBinOp(op, lhsId, rhsId, _)) when op = BinOpSub ->
+                        match tryResolveConstPointer m globalSyms funcSyms baTable lhsId,
+                              tryResolveConstPointer m globalSyms funcSyms baTable rhsId with
+                        | Some (symA, addA), Some (symB, addB) ->
+                            match symToLayout.TryGetValue symA, symToLayout.TryGetValue symB with
+                            | (true, layA), (true, layB) when layA.Section = layB.Section && layA.Section.Length > 0 ->
+                                Some (int64 layA.Offset + addA - int64 layB.Offset - addB)
+                            | _ -> None
+                        | _ -> None
+                    | _ -> None
+                else None
 
         let rodata = Array.zeroCreate<byte> (alignUp roLen 8)
         let data = Array.zeroCreate<byte> (alignUp rwLen 8)
@@ -552,7 +786,7 @@ module LlvmToCore =
             else
                 match m.ModuleValues.[vid] with
                 | VGlobal _ | VFunc _ ->
-                    match tryResolveConstPointer m globalSyms funcSyms vid with
+                    match tryResolveConstPointer m globalSyms funcSyms baTable vid with
                     | Some (sym, addend) ->
                         relocs.Add { Section = secName; Offset = off; TargetSymbol = sym; Addend = addend }
                     | None -> ()
@@ -605,11 +839,24 @@ module LlvmToCore =
                             for k = 0 to elemIds.Length - 1 do
                                 writeConstBytes secName buf (off + k * esz) elemTy elemIds.[k]
                         | _ -> ()
-                    | CExprGep _ | CExprCast _ ->
-                        match tryResolveConstPointer m globalSyms funcSyms vid with
+                    | CBlockAddress _ ->
+                        match tryResolveConstPointer m globalSyms funcSyms baTable vid with
                         | Some (sym, addend) ->
                             relocs.Add { Section = secName; Offset = off; TargetSymbol = sym; Addend = addend }
                         | None -> ()
+                    | CExprGep _ | CExprCast _ | CExprBinOp _ ->
+                        match tryEvalConstRelativeDiff vid with
+                        | Some diff ->
+                            let bsz = LlvmType.byteSizeOf ty
+                            if bsz = 1 && off < buf.Length then buf.[off] <- byte diff
+                            elif bsz = 2 && off + 2 <= buf.Length then writeU16LE buf off (uint16 diff)
+                            elif bsz = 4 && off + 4 <= buf.Length then writeU32LE buf off (uint32 diff)
+                            elif bsz = 8 && off + 8 <= buf.Length then writeU64LE buf off (uint64 diff)
+                        | None ->
+                            match tryResolveConstPointer m globalSyms funcSyms baTable vid with
+                            | Some (sym, addend) ->
+                                relocs.Add { Section = secName; Offset = off; TargetSymbol = sym; Addend = addend }
+                            | None -> ()
                     | _ -> ()
                 | _ -> ()
 
@@ -623,7 +870,7 @@ module LlvmToCore =
                 | ".tdata" -> writeConstBytes ".tdata" tdata lay.Offset g.ValueTy g.InitValId
                 | _ -> ()
 
-        rodata, data, tdata, tbssLen, layouts, relocs.ToArray()
+        rodata, data, tdata, tbssLen, layouts, relocs.ToArray(), baTable
 
     // =========================================================================
     // 3. Intrinsic Recognition
@@ -639,6 +886,8 @@ module LlvmToCore =
         | PinSAddSat of bits: int
         | PinSSubSat of bits: int
         | PinBitReverse of bits: int
+        | PinLoadRelative of idxBits: int
+        | PinOverflowOp of opKind: int * bits: int // 0=uadd,1=sadd,2=usub,3=ssub,4=umul,5=smul
         | PinCore of LlvmIntrinsicKind
 
     let private parseArbitraryBitsSuffix (name: string) (prefix: string) : int option =
@@ -743,6 +992,27 @@ module LlvmToCore =
             match parseArbitraryBitsSuffix name "llvm.bitreverse." with
             | Some b -> Some (PinBitReverse b)
             | None ->
+            match parseBitsSuffix name "llvm.load.relative." with
+            | Some b -> Some (PinLoadRelative b)
+            | None ->
+            match parseBitsSuffix name "llvm.uadd.with.overflow." with
+            | Some b -> Some (PinOverflowOp(0, b))
+            | None ->
+            match parseBitsSuffix name "llvm.sadd.with.overflow." with
+            | Some b -> Some (PinOverflowOp(1, b))
+            | None ->
+            match parseBitsSuffix name "llvm.usub.with.overflow." with
+            | Some b -> Some (PinOverflowOp(2, b))
+            | None ->
+            match parseBitsSuffix name "llvm.ssub.with.overflow." with
+            | Some b -> Some (PinOverflowOp(3, b))
+            | None ->
+            match parseBitsSuffix name "llvm.umul.with.overflow." with
+            | Some b -> Some (PinOverflowOp(4, b))
+            | None ->
+            match parseBitsSuffix name "llvm.smul.with.overflow." with
+            | Some b -> Some (PinOverflowOp(5, b))
+            | None ->
             match parseFloatSuffix name "llvm.fma." with
             | Some true -> Some (PinCore IntrinFma64)
             | Some false -> Some (PinCore IntrinFma32)
@@ -819,6 +1089,7 @@ module LlvmToCore =
 
     let private lowerFunction
         (m: LlvmModule)
+        (baTable: BlockAddrTable)
         (funcIdx: int)
         (fn: LlvmFunc)
         (runOpt: bool) : LoweredFunc =
@@ -1104,6 +1375,12 @@ module LlvmToCore =
                     emitEntry (Custom (F64ConstBits bits)) [||] LlvmRegClass.F64
                 else
                     emitEntry (Const (ConstVal.CFloat d)) [||] LlvmRegClass.F64
+            | CBlockAddress(fnValId, bbIdx) ->
+                let fi = resolveFuncIdxFromVal m fnValId
+                match baTable.FuncToGlobalIdx.TryGetValue fi, baTable.TargetSlot.TryGetValue(struct (fi, bbIdx)) with
+                | (true, baGi), (true, slot) ->
+                    emitEntry (Custom (GlobalAddr(baGi, slot))) [||] LlvmRegClass.Int
+                | _ -> getConstInt 0L
             | CExprCast(cop, src, dstTy) ->
                 let sv = resolveVal src
                 let sty = getValTy src
@@ -1488,6 +1765,111 @@ module LlvmToCore =
                                 let kRem = getConstInt (int64 (64 - bits))
                                 emitIn blkIdx LShr dst [| rev64; kRem |] LlvmRegClass.Int
                         true
+                    | Some (PinLoadRelative idxBits) ->
+                        if VRegId.isValid dst && args.Length >= 2 then
+                            let basePtr = resolveVal args.[0]
+                            let rawOff = resolveVal args.[1]
+                            let off64 =
+                                if idxBits < 64 then emitFresh blkIdx (SExt idxBits) [| rawOff |] LlvmRegClass.Int
+                                else rawOff
+                            let slotPtr = emitFresh blkIdx Add [| basePtr; off64 |] LlvmRegClass.Int
+                            let rel32 = emitFresh blkIdx (Custom (LlvmLoad(4, false, false))) [| slotPtr |] LlvmRegClass.Int
+                            let rel64 = emitFresh blkIdx (SExt 32) [| rel32 |] LlvmRegClass.Int
+                            emitIn blkIdx Add dst [| basePtr; rel64 |] LlvmRegClass.Int
+                        true
+                    | Some (PinOverflowOp(opKind, bits)) ->
+                        if args.Length >= 2 then
+                            let a0 = resolveVal args.[0]
+                            let a1 = resolveVal args.[1]
+                            let zero = getConstInt 0L
+                            let resVal, ovfVal =
+                                match opKind with
+                                | 0 -> // uadd.with.overflow
+                                    if bits = 64 then
+                                        let s = emitFresh blkIdx Add [| a0; a1 |] LlvmRegClass.Int
+                                        s, emitFresh blkIdx UCmpLt [| s; a0 |] LlvmRegClass.Int
+                                    else
+                                        let ua = emitFresh blkIdx (ZExt bits) [| a0 |] LlvmRegClass.Int
+                                        let ub = emitFresh blkIdx (ZExt bits) [| a1 |] LlvmRegClass.Int
+                                        let sum64 = emitFresh blkIdx Add [| ua; ub |] LlvmRegClass.Int
+                                        let r = emitFresh blkIdx (Trunc bits) [| sum64 |] LlvmRegClass.Int
+                                        let hi = emitFresh blkIdx LShr [| sum64; getConstInt (int64 bits) |] LlvmRegClass.Int
+                                        r, emitFresh blkIdx CmpNe [| hi; zero |] LlvmRegClass.Int
+                                | 1 -> // sadd.with.overflow
+                                    if bits = 64 then
+                                        let s = emitFresh blkIdx Add [| a0; a1 |] LlvmRegClass.Int
+                                        let x0 = emitFresh blkIdx Xor [| a0; s |] LlvmRegClass.Int
+                                        let x1 = emitFresh blkIdx Xor [| a1; s |] LlvmRegClass.Int
+                                        let ovb = emitFresh blkIdx And [| x0; x1 |] LlvmRegClass.Int
+                                        s, emitFresh blkIdx CmpLt [| ovb; zero |] LlvmRegClass.Int
+                                    else
+                                        let sa = emitFresh blkIdx (SExt bits) [| a0 |] LlvmRegClass.Int
+                                        let sb = emitFresh blkIdx (SExt bits) [| a1 |] LlvmRegClass.Int
+                                        let sum64 = emitFresh blkIdx Add [| sa; sb |] LlvmRegClass.Int
+                                        let r = emitFresh blkIdx (Trunc bits) [| sum64 |] LlvmRegClass.Int
+                                        let sr = emitFresh blkIdx (SExt bits) [| r |] LlvmRegClass.Int
+                                        r, emitFresh blkIdx CmpNe [| sr; sum64 |] LlvmRegClass.Int
+                                | 2 -> // usub.with.overflow
+                                    if bits = 64 then
+                                        let d = emitFresh blkIdx Sub [| a0; a1 |] LlvmRegClass.Int
+                                        d, emitFresh blkIdx UCmpLt [| a0; a1 |] LlvmRegClass.Int
+                                    else
+                                        let ua = emitFresh blkIdx (ZExt bits) [| a0 |] LlvmRegClass.Int
+                                        let ub = emitFresh blkIdx (ZExt bits) [| a1 |] LlvmRegClass.Int
+                                        let d64 = emitFresh blkIdx Sub [| ua; ub |] LlvmRegClass.Int
+                                        let r = emitFresh blkIdx (Trunc bits) [| d64 |] LlvmRegClass.Int
+                                        r, emitFresh blkIdx UCmpLt [| ua; ub |] LlvmRegClass.Int
+                                | 3 -> // ssub.with.overflow
+                                    if bits = 64 then
+                                        let d = emitFresh blkIdx Sub [| a0; a1 |] LlvmRegClass.Int
+                                        let x0 = emitFresh blkIdx Xor [| a0; a1 |] LlvmRegClass.Int
+                                        let x1 = emitFresh blkIdx Xor [| a0; d |] LlvmRegClass.Int
+                                        let ovb = emitFresh blkIdx And [| x0; x1 |] LlvmRegClass.Int
+                                        d, emitFresh blkIdx CmpLt [| ovb; zero |] LlvmRegClass.Int
+                                    else
+                                        let sa = emitFresh blkIdx (SExt bits) [| a0 |] LlvmRegClass.Int
+                                        let sb = emitFresh blkIdx (SExt bits) [| a1 |] LlvmRegClass.Int
+                                        let d64 = emitFresh blkIdx Sub [| sa; sb |] LlvmRegClass.Int
+                                        let r = emitFresh blkIdx (Trunc bits) [| d64 |] LlvmRegClass.Int
+                                        let sr = emitFresh blkIdx (SExt bits) [| r |] LlvmRegClass.Int
+                                        r, emitFresh blkIdx CmpNe [| sr; d64 |] LlvmRegClass.Int
+                                | 4 -> // umul.with.overflow
+                                    if bits = 64 then
+                                        let r = emitFresh blkIdx Mul [| a0; a1 |] LlvmRegClass.Int
+                                        let hi = emitFresh blkIdx (Custom MulHighU64) [| a0; a1 |] LlvmRegClass.Int
+                                        r, emitFresh blkIdx CmpNe [| hi; zero |] LlvmRegClass.Int
+                                    else
+                                        let ua = emitFresh blkIdx (ZExt bits) [| a0 |] LlvmRegClass.Int
+                                        let ub = emitFresh blkIdx (ZExt bits) [| a1 |] LlvmRegClass.Int
+                                        let prod64 = emitFresh blkIdx Mul [| ua; ub |] LlvmRegClass.Int
+                                        let r = emitFresh blkIdx (Trunc bits) [| prod64 |] LlvmRegClass.Int
+                                        let hi = emitFresh blkIdx LShr [| prod64; getConstInt (int64 bits) |] LlvmRegClass.Int
+                                        r, emitFresh blkIdx CmpNe [| hi; zero |] LlvmRegClass.Int
+                                | _ -> // 5: smul.with.overflow
+                                    if bits = 64 then
+                                        let r = emitFresh blkIdx Mul [| a0; a1 |] LlvmRegClass.Int
+                                        let uHi = emitFresh blkIdx (Custom MulHighU64) [| a0; a1 |] LlvmRegClass.Int
+                                        let k63 = getConstInt 63L
+                                        let aNeg = emitFresh blkIdx AShr [| a0; k63 |] LlvmRegClass.Int
+                                        let bNeg = emitFresh blkIdx AShr [| a1; k63 |] LlvmRegClass.Int
+                                        let sub1 = emitFresh blkIdx And [| aNeg; a1 |] LlvmRegClass.Int
+                                        let sub2 = emitFresh blkIdx And [| bNeg; a0 |] LlvmRegClass.Int
+                                        let hi1 = emitFresh blkIdx Sub [| uHi; sub1 |] LlvmRegClass.Int
+                                        let sHi = emitFresh blkIdx Sub [| hi1; sub2 |] LlvmRegClass.Int
+                                        let rSign = emitFresh blkIdx AShr [| r; k63 |] LlvmRegClass.Int
+                                        r, emitFresh blkIdx CmpNe [| sHi; rSign |] LlvmRegClass.Int
+                                    else
+                                        let sa = emitFresh blkIdx (SExt bits) [| a0 |] LlvmRegClass.Int
+                                        let sb = emitFresh blkIdx (SExt bits) [| a1 |] LlvmRegClass.Int
+                                        let prod64 = emitFresh blkIdx Mul [| sa; sb |] LlvmRegClass.Int
+                                        let r = emitFresh blkIdx (Trunc bits) [| prod64 |] LlvmRegClass.Int
+                                        let sr = emitFresh blkIdx (SExt bits) [| r |] LlvmRegClass.Int
+                                        r, emitFresh blkIdx CmpNe [| sr; prod64 |] LlvmRegClass.Int
+                            if resValId >= 0 then
+                                aggFields.[resValId] <- [| resVal; ovfVal |]
+                            if VRegId.isValid dst then
+                                emitIn blkIdx Copy dst [| resVal |] LlvmRegClass.Int
+                        true
                     | Some (PinCore ik) ->
                         match ik with
                         | IntrinMemcpy | IntrinMemset | IntrinMemmove ->
@@ -1659,13 +2041,13 @@ module LlvmToCore =
                                     let fPtr =
                                         if fOff = 0 then pv
                                         else emitFresh b Add [| pv; getConstInt (int64 fOff) |] LlvmRegClass.Int
-                                    let fSz = max 1 (LlvmType.byteSizeOf fTy)
+                                    let fSz = max 1 (LlvmType.storeSizeOf fTy)
                                     let fIsF = LlvmType.isFloatScalar fTy
                                     fVRs.[fi] <- emitFresh b (Custom (LlvmLoad(fSz, fIsF, isVol))) [| fPtr |] (regClassOfType fTy)
                                 aggFields.[ins.ResultValId] <- fVRs
                                 emitIn b Copy dst [| fVRs.[0] |] (regClassOfType fields.[0])
                             | _ ->
-                                let bsz = max 1 (LlvmType.byteSizeOf elemTy)
+                                let bsz = max 1 (LlvmType.storeSizeOf elemTy)
                                 let isF = LlvmType.isFloatScalar elemTy
                                 emitIn b (Custom (LlvmLoad(bsz, isF, isVol))) dst [| pv |] resRc
                 | IStore(ptrVal, valId, _, isVol, atomicOrd) ->
@@ -1675,7 +2057,7 @@ module LlvmToCore =
                         let vty = getValTy valId
                         if atomicOrd > 0 then
                             let vv = resolveVal valId
-                            let bsz = max 1 (LlvmType.byteSizeOf vty)
+                            let bsz = max 1 (LlvmType.storeSizeOf vty)
                             emitIn b (Custom (AtomicStore(bsz, atomicOrd))) VRegId.invalid [| pv; vv |] LlvmRegClass.Int
                         else
                             match vty with
@@ -1692,12 +2074,12 @@ module LlvmToCore =
                                     let fPtr =
                                         if fOff = 0 then pv
                                         else emitFresh b Add [| pv; getConstInt (int64 fOff) |] LlvmRegClass.Int
-                                    let fSz = max 1 (LlvmType.byteSizeOf fTy)
+                                    let fSz = max 1 (LlvmType.storeSizeOf fTy)
                                     let fIsF = LlvmType.isFloatScalar fTy
                                     emitIn b (Custom (LlvmStore(fSz, fIsF, isVol))) VRegId.invalid [| fPtr; fVRs.[fi] |] LlvmRegClass.Int
                             | _ ->
                                 let vv = resolveVal valId
-                                let bsz = max 1 (LlvmType.byteSizeOf vty)
+                                let bsz = max 1 (LlvmType.storeSizeOf vty)
                                 let isF = LlvmType.isFloatScalar vty
                                 emitIn b (Custom (LlvmStore(bsz, isF, isVol))) VRegId.invalid [| pv; vv |] LlvmRegClass.Int
                 | IGep(_, sourceElemTy, basePtr, indices) ->
@@ -2141,7 +2523,7 @@ module LlvmToCore =
                 if cases.Length = 0 then
                     recordEdgePred b defB b
                     ssaTerms.[b] <- Jump (BlockId.ofIndex defB)
-                else
+                elif cases.Length < 8 then
                     let mutable curBlk = b
                     for ci = 0 to cases.Length - 1 do
                         let cval, cbb = cases.[ci]
@@ -2160,6 +2542,109 @@ module LlvmToCore =
                         recordEdgePred b cbb curBlk
                         ssaTerms.[curBlk] <- Branch(cmpVr, BlockId.ofIndex cbb, BlockId.ofIndex nextFalse)
                         curBlk <- nextFalse
+                else
+                    // O(log N) balanced binary search tree for large switches (e.g., VMs, parsers, SQLite VDBE)
+                    let cvU64 =
+                        if condBits < 64 then emitFresh b (ZExt condBits) [| cv |] LlvmRegClass.Int
+                        else cv
+                    let sorted = Array.init cases.Length (fun ci ->
+                        let v, tgt = cases.[ci]
+                        uint64 (maskBits condBits v), tgt)
+                    sortU64Pairs sorted
+                    let rec emitSwitchTree (curBlk: int) (lo: int) (hi: int) =
+                        if lo > hi then
+                            recordEdgePred b defB curBlk
+                            ssaTerms.[curBlk] <- Jump (BlockId.ofIndex defB)
+                        elif lo = hi then
+                            let cval, cbb = sorted.[lo]
+                            let cmpEq = emitFresh curBlk CmpEq [| cvU64; getConstInt (int64 cval) |] LlvmRegClass.Int
+                            recordEdgePred b cbb curBlk
+                            recordEdgePred b defB curBlk
+                            ssaTerms.[curBlk] <- Branch(cmpEq, BlockId.ofIndex cbb, BlockId.ofIndex defB)
+                        else
+                            let mid = (lo + hi) / 2
+                            let midVal, midBB = sorted.[mid]
+                            let kMid = getConstInt (int64 midVal)
+                            let cmpEq = emitFresh curBlk CmpEq [| cvU64; kMid |] LlvmRegClass.Int
+                            let neqBlk = addBlock ()
+                            recordEdgePred b midBB curBlk
+                            ssaTerms.[curBlk] <- Branch(cmpEq, BlockId.ofIndex midBB, BlockId.ofIndex neqBlk)
+                            let cmpLt = emitFresh neqBlk UCmpLt [| cvU64; kMid |] LlvmRegClass.Int
+                            let leftTarget =
+                                if lo <= mid - 1 then
+                                    let lb = addBlock ()
+                                    emitSwitchTree lb lo (mid - 1)
+                                    lb
+                                else
+                                    recordEdgePred b defB neqBlk
+                                    defB
+                            let rightTarget =
+                                if mid + 1 <= hi then
+                                    let rb = addBlock ()
+                                    emitSwitchTree rb (mid + 1) hi
+                                    rb
+                                else
+                                    recordEdgePred b defB neqBlk
+                                    defB
+                            ssaTerms.[neqBlk] <- Branch(cmpLt, BlockId.ofIndex leftTarget, BlockId.ofIndex rightTarget)
+                    emitSwitchTree b 0 (sorted.Length - 1)
+            | TIndirectBr(addr, destBBs) ->
+                // Deduplicate target blocks and emit an O(log N) balanced binary search tree
+                // over the function's contiguous .rodata blockaddress sentinel slots!
+                let seenDest = HashSet<int>()
+                let destPairs = ResizeArray<int * int>()
+                for d in destBBs do
+                    if seenDest.Add d then
+                        let slot =
+                            match baTable.TargetSlot.TryGetValue(struct (funcIdx, d)) with
+                            | true, s -> s
+                            | _ -> d
+                        destPairs.Add(slot, d)
+                if destPairs.Count = 0 then
+                    ssaTerms.[b] <- Unreachable
+                elif destPairs.Count = 1 then
+                    let _, d = destPairs.[0]
+                    recordEdgePred b d b
+                    ssaTerms.[b] <- Jump (BlockId.ofIndex d)
+                else
+                    let sortedDests = destPairs.ToArray()
+                    sortIntPairs sortedDests
+                    let addrVr = resolveVal addr
+                    let idxVr =
+                        match baTable.FuncToGlobalIdx.TryGetValue funcIdx with
+                        | true, baGi ->
+                            let basePtr = emitFresh b (Custom (GlobalAddr(baGi, 0))) [||] LlvmRegClass.Int
+                            emitFresh b Sub [| addrVr; basePtr |] LlvmRegClass.Int
+                        | _ -> addrVr
+                    let rec emitIndirectTree (curBlk: int) (lo: int) (hi: int) =
+                        if lo = hi then
+                            let _, d = sortedDests.[lo]
+                            recordEdgePred b d curBlk
+                            ssaTerms.[curBlk] <- Jump (BlockId.ofIndex d)
+                        else
+                            let mid = (lo + hi) / 2
+                            let midSlot = int64 (fst sortedDests.[mid])
+                            let cmp = emitFresh curBlk UCmpLe [| idxVr; getConstInt midSlot |] LlvmRegClass.Int
+                            let tTarget =
+                                if lo = mid then
+                                    let _, d = sortedDests.[lo]
+                                    recordEdgePred b d curBlk
+                                    d
+                                else
+                                    let lb = addBlock ()
+                                    emitIndirectTree lb lo mid
+                                    lb
+                            let fTarget =
+                                if mid + 1 = hi then
+                                    let _, d = sortedDests.[hi]
+                                    recordEdgePred b d curBlk
+                                    d
+                                else
+                                    let rb = addBlock ()
+                                    emitIndirectTree rb (mid + 1) hi
+                                    rb
+                            ssaTerms.[curBlk] <- Branch(cmp, BlockId.ofIndex tTarget, BlockId.ofIndex fTarget)
+                    emitIndirectTree b 0 (sortedDests.Length - 1)
             | TInvoke(calleeValId, fnTyOpt, args, callAttrs, resId, resTy, normalBB, _) ->
                 emitCallCore b calleeValId fnTyOpt args callAttrs resId resTy
                 recordEdgePred b normalBB b
@@ -2290,6 +2775,7 @@ module LlvmToCore =
         let retSlotsFinal = classifyReturnSlots fn.RetTy
         { FuncIdx = funcIdx
           Name = fn.Name
+          Linkage = fn.Linkage
           RetKind = if retSlotsFinal.Length > 0 then retSlotsFinal.[0] else VKVoid
           RetSlots = retSlotsFinal
           ParamKinds = paramKinds
@@ -2306,12 +2792,12 @@ module LlvmToCore =
         let funcSyms = Array.init m.Functions.Length (fun i ->
             if m.Functions.[i].Name.Length > 0 then m.Functions.[i].Name
             else "__llvm_fn_" + string i)
-        let rodata, data, tdata, tbssSize, globalLayouts, dataRelocs = layoutGlobals m funcSyms
+        let rodata, data, tdata, tbssSize, globalLayouts, dataRelocs, baTable = layoutGlobals m funcSyms
         let loweredFuncs = ResizeArray<LoweredFunc>()
         for i = 0 to m.Functions.Length - 1 do
             let fn = m.Functions.[i]
             if not fn.IsProto && fn.Blocks.Length > 0 then
-                loweredFuncs.Add(lowerFunction m i fn runOpt)
+                loweredFuncs.Add(lowerFunction m baTable i fn runOpt)
         { Source = m
           Rodata = rodata
           Data = data

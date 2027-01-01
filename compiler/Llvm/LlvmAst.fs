@@ -409,6 +409,13 @@ module LlvmType =
             if sa > 1 && (off % sa) <> 0 then off <- off + (sa - (off % sa))
             off
 
+    /// Exact memory store/load width in bytes (LLVM DataLayout::getTypeStoreSize).
+    /// Critical for non-power-of-2 bitfield integers: i24=3B, i40=5B, i48=6B, i56=7B!
+    let storeSizeOf (ty: LlvmType) : int =
+        match ty with
+        | TyInt bits -> max 1 ((bits + 7) / 8)
+        | _ -> byteSizeOf ty
+
     let structFieldOffset (ty: LlvmType) (fieldIdx: int) : int * LlvmType =
         match ty with
         | TyStruct (_, isPacked, fields) ->
@@ -443,6 +450,7 @@ type LlvmConst =
     | CExprGep of inbounds: bool * elemTy: LlvmType * baseVal: int * indices: int[] * resTy: LlvmType
     | CExprCmp of isFloat: bool * pred: int * lhs: int * rhs: int
     | CExprSelect of cond: int * trueVal: int * falseVal: int * ty: LlvmType
+    | CBlockAddress of funcValId: int * bbIdx: int
 
 type LlvmParamAttr =
     { ByValTy: LlvmType option
@@ -520,6 +528,7 @@ type LlvmTerm =
     | TBr of targetBB: int
     | TCondBr of condVal: int * trueBB: int * falseBB: int
     | TSwitch of condVal: int * defaultBB: int * cases: (int64 * int)[]
+    | TIndirectBr of addrVal: int * destBBs: int[]
     | TInvoke of calleeValId: int * fnTy: LlvmType option * args: int[] * argAttrs: LlvmParamAttr[] * resultValId: int * resultTy: LlvmType * normalBB: int * unwindBB: int
     | TUnreachable
 
@@ -596,6 +605,7 @@ module LlvmAst =
             | CExprBinOp(_, _, _, t) -> t
             | CExprCmp _ -> TyInt 1
             | CExprSelect(_, _, _, t) -> t
+            | CBlockAddress _ -> TyPtr(None, 0)
         | VParam(_, t) | VInstr t | VForward t -> t
 
     let instUses (op: LlvmInstOp) : int[] =
@@ -620,7 +630,7 @@ module LlvmAst =
 
     let termUses (term: LlvmTerm) : int[] =
         match term with
-        | TRet (Some v) | TCondBr(v, _, _) | TSwitch(v, _, _) -> [| v |]
+        | TRet (Some v) | TCondBr(v, _, _) | TSwitch(v, _, _) | TIndirectBr(v, _) -> [| v |]
         | TInvoke(callee, _, args, _, _, _, _, _) ->
             let arr = Array.zeroCreate<int> (1 + args.Length)
             arr.[0] <- callee
@@ -640,6 +650,13 @@ module LlvmAst =
                 if not found then out.Add x
             addU defB
             for _, cb in cases do addU cb
+            out.ToArray()
+        | TIndirectBr(_, dests) ->
+            let out = ResizeArray<int>(dests.Length)
+            for d in dests do
+                let mutable found = false
+                for i = 0 to out.Count - 1 do if out.[i] = d then found <- true
+                if not found then out.Add d
             out.ToArray()
         | TInvoke(_, _, _, _, _, _, normalBB, unwindBB) ->
             if normalBB = unwindBB then [| normalBB |] else [| normalBB; unwindBB |]

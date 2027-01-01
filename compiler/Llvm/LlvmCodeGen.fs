@@ -466,7 +466,9 @@ module LlvmCodeGen =
         elif bits > 0 && bits < 32 then
             a.Alu(And, W32, reg, reg, Imm ((1L <<< bits) - 1L))
         elif bits > 32 && bits < 64 then
-            a.Alu(And, W64, reg, reg, Imm ((1L <<< bits) - 1L))
+            let sh = int64 (64 - bits)
+            a.Alu(AluOp.Shl, W64, reg, reg, Imm sh)
+            a.Alu(AluOp.Shr, W64, reg, reg, Imm sh)
 
     let private emitSignExtendFromBits (a: Asm) (bits: int) (dst: Reg) (src: Reg) =
         if bits = 8 then
@@ -1389,7 +1391,8 @@ module LlvmCodeGen =
                                     a.Alu(aop, W32, d, lr, Rg rr)
                                 finishGp dstV d
                             else
-                                // Narrow integer (< 32 bits: i1, i8, i16, or custom)
+                                // Non-native integer width (i1..i31 or i33..i63, e.g. bitfields i24/i40/i48/i56)
+                                let opW = if bits > 32 then W64 else W32
                                 loadGpInto ins.Args.[0] gpScratch1
                                 loadGpInto ins.Args.[1] gpScratch2
                                 let d = gpDstReg dstV
@@ -1399,24 +1402,24 @@ module LlvmCodeGen =
                                     emitSignExtendFromBits a bits gpScratch2 gpScratch2
                                     let qOpt = if bop = BinOpSDiv then ValueSome d else ValueNone
                                     let rOpt = if bop = BinOpSRem then ValueSome d else ValueNone
-                                    a.Emit(Masm.divRem true W32 qOpt rOpt gpScratch1 gpScratch2)
+                                    a.Emit(Masm.divRem true opW qOpt rOpt gpScratch1 gpScratch2)
                                     emitMaskToBits a bits d
                                 | BinOpUDiv | BinOpURem ->
                                     emitMaskToBits a bits gpScratch1
                                     emitMaskToBits a bits gpScratch2
                                     let qOpt = if bop = BinOpUDiv then ValueSome d else ValueNone
                                     let rOpt = if bop = BinOpURem then ValueSome d else ValueNone
-                                    a.Emit(Masm.divRem false W32 qOpt rOpt gpScratch1 gpScratch2)
+                                    a.Emit(Masm.divRem false opW qOpt rOpt gpScratch1 gpScratch2)
                                     emitMaskToBits a bits d
                                 | BinOpAShr ->
                                     emitSignExtendFromBits a bits gpScratch1 gpScratch1
                                     emitMaskToBits a bits gpScratch2
-                                    a.Alu(AluOp.Sar, W32, d, gpScratch1, Rg gpScratch2)
+                                    a.Alu(AluOp.Sar, opW, d, gpScratch1, Rg gpScratch2)
                                     emitMaskToBits a bits d
                                 | BinOpLShr ->
                                     emitMaskToBits a bits gpScratch1
                                     emitMaskToBits a bits gpScratch2
-                                    a.Alu(AluOp.Shr, W32, d, gpScratch1, Rg gpScratch2)
+                                    a.Alu(AluOp.Shr, opW, d, gpScratch1, Rg gpScratch2)
                                     emitMaskToBits a bits d
                                 | _ ->
                                     let aop =
@@ -1424,7 +1427,7 @@ module LlvmCodeGen =
                                         | BinOpAdd -> AluOp.Add | BinOpSub -> AluOp.Sub | BinOpMul -> AluOp.Mul
                                         | BinOpShl -> AluOp.Shl | BinOpAnd -> AluOp.And | BinOpOr -> AluOp.Or
                                         | BinOpXor -> AluOp.Xor | _ -> AluOp.Add
-                                    a.Alu(aop, W32, d, gpScratch1, Rg gpScratch2)
+                                    a.Alu(aop, opW, d, gpScratch1, Rg gpScratch2)
                                     emitMaskToBits a bits d
                                 finishGp dstV d
                         | Custom (ICmpExact(bits, pred)) ->
@@ -1439,6 +1442,7 @@ module LlvmCodeGen =
                                 let rr = loadGp ins.Args.[1] gpScratch2
                                 a.Emit(Masm.setCond (CCmp(cmp, W32, lr, Rg rr)) d)
                             else
+                                let opW = if bits > 32 then W64 else W32
                                 loadGpInto ins.Args.[0] gpScratch1
                                 loadGpInto ins.Args.[1] gpScratch2
                                 if isSignedICmp pred then
@@ -1447,7 +1451,7 @@ module LlvmCodeGen =
                                 else
                                     emitMaskToBits a bits gpScratch1
                                     emitMaskToBits a bits gpScratch2
-                                a.Emit(Masm.setCond (CCmp(cmp, W32, gpScratch1, Rg gpScratch2)) d)
+                                a.Emit(Masm.setCond (CCmp(cmp, opW, gpScratch1, Rg gpScratch2)) d)
                             finishGp dstV d
                         | Custom (F32BinOp bop) ->
                             let lr = loadFp ins.Args.[0] false fpScratch1
@@ -1627,7 +1631,33 @@ module LlvmCodeGen =
                                 finishFp dstV is64 d
                             else
                                 let d = gpDstReg dstV
-                                a.Load(widthForBytes bsz, false, d, Mem.at pr 0)
+                                match bsz with
+                                | 3 ->
+                                    // Exact 3-byte (i24) bitfield load without over-reading byte +3!
+                                    a.Load(W16, false, gpScratch0, Mem.at pr 0)
+                                    a.Load(W8, false, gpScratch2, Mem.at pr 2)
+                                    a.Alu(AluOp.Shl, W64, gpScratch2, gpScratch2, Imm 16L)
+                                    a.Alu(AluOp.Or, W64, d, gpScratch0, Rg gpScratch2)
+                                | 5 ->
+                                    a.Load(W32, false, gpScratch0, Mem.at pr 0)
+                                    a.Load(W8, false, gpScratch2, Mem.at pr 4)
+                                    a.Alu(AluOp.Shl, W64, gpScratch2, gpScratch2, Imm 32L)
+                                    a.Alu(AluOp.Or, W64, d, gpScratch0, Rg gpScratch2)
+                                | 6 ->
+                                    a.Load(W32, false, gpScratch0, Mem.at pr 0)
+                                    a.Load(W16, false, gpScratch2, Mem.at pr 4)
+                                    a.Alu(AluOp.Shl, W64, gpScratch2, gpScratch2, Imm 32L)
+                                    a.Alu(AluOp.Or, W64, d, gpScratch0, Rg gpScratch2)
+                                | 7 ->
+                                    a.Load(W32, false, gpScratch0, Mem.at pr 0)
+                                    a.Load(W16, false, gpScratch2, Mem.at pr 4)
+                                    a.Alu(AluOp.Shl, W64, gpScratch2, gpScratch2, Imm 32L)
+                                    a.Alu(AluOp.Or, W64, gpScratch0, gpScratch0, Rg gpScratch2)
+                                    a.Load(W8, false, gpScratch2, Mem.at pr 6)
+                                    a.Alu(AluOp.Shl, W64, gpScratch2, gpScratch2, Imm 48L)
+                                    a.Alu(AluOp.Or, W64, d, gpScratch0, Rg gpScratch2)
+                                | _ ->
+                                    a.Load(widthForBytes bsz, false, d, Mem.at pr 0)
                                 finishGp dstV d
                         | Custom (LlvmStore(bsz, isF, _)) ->
                             let pr = loadGp ins.Args.[0] gpScratch1
@@ -1637,7 +1667,28 @@ module LlvmCodeGen =
                                 a.Emit(Masm.fStore (if is64 then Double else Single) (Mem.at pr 0) vr)
                             else
                                 let vr = loadGp ins.Args.[1] gpScratch2
-                                a.Store(widthForBytes bsz, Mem.at pr 0, vr)
+                                match bsz with
+                                | 3 ->
+                                    // Exact 3-byte (i24) bitfield store without clobbering adjacent struct fields!
+                                    a.Store(W16, Mem.at pr 0, vr)
+                                    a.Alu(AluOp.Shr, W64, gpScratch0, vr, Imm 16L)
+                                    a.Store(W8, Mem.at pr 2, gpScratch0)
+                                | 5 ->
+                                    a.Store(W32, Mem.at pr 0, vr)
+                                    a.Alu(AluOp.Shr, W64, gpScratch0, vr, Imm 32L)
+                                    a.Store(W8, Mem.at pr 4, gpScratch0)
+                                | 6 ->
+                                    a.Store(W32, Mem.at pr 0, vr)
+                                    a.Alu(AluOp.Shr, W64, gpScratch0, vr, Imm 32L)
+                                    a.Store(W16, Mem.at pr 4, gpScratch0)
+                                | 7 ->
+                                    a.Store(W32, Mem.at pr 0, vr)
+                                    a.Alu(AluOp.Shr, W64, gpScratch0, vr, Imm 32L)
+                                    a.Store(W16, Mem.at pr 4, gpScratch0)
+                                    a.Alu(AluOp.Shr, W64, gpScratch0, vr, Imm 48L)
+                                    a.Store(W8, Mem.at pr 6, gpScratch0)
+                                | _ ->
+                                    a.Store(widthForBytes bsz, Mem.at pr 0, vr)
                         | Custom (AtomicLoad(bsz, ord)) ->
                             let pr = loadGp ins.Args.[0] gpScratch1
                             let d = gpDstReg dstV
@@ -2186,7 +2237,7 @@ module LlvmCodeGen =
                   Section = ".text"
                   Offset = startOff
                   Size = size
-                  IsExported = true
+                  IsExported = LlvmToCore.isExportedLinkage lf.Linkage
                   IsNoAllocSysV = false
                   IsNoAllocSysVHelper = false
                   Align = 16 }
@@ -2223,17 +2274,18 @@ module LlvmCodeGen =
 
         a.CheckResolved()
 
-        // Add global data symbols (.rodata, .data, .tdata, .tbss)
+        // Add defined global data symbols (.rodata, .data, .tdata, .tbss); leave extern declarations undefined!
         for g in lm.Globals do
-            symbols.Add
-                { Name = g.SymbolName
-                  Section = g.Section
-                  Offset = g.Offset
-                  Size = g.Size
-                  IsExported = false
-                  IsNoAllocSysV = false
-                  IsNoAllocSysVHelper = false
-                  Align = g.Align }
+            if not g.IsExtern then
+                symbols.Add
+                    { Name = g.SymbolName
+                      Section = g.Section
+                      Offset = g.Offset
+                      Size = g.Size
+                      IsExported = LlvmToCore.isExportedLinkage g.Linkage
+                      IsNoAllocSysV = false
+                      IsNoAllocSysVHelper = false
+                      Align = g.Align }
 
         let dataRelocs =
             lm.DataRelocs
@@ -2287,9 +2339,20 @@ module LlvmCodeGen =
         match compileBitcodeWithDebug runOpt bytes with
         | Error e -> Error e
         | Ok (aot, lowered, dbg) ->
+            let weakSyms = ResizeArray<string>()
+            for lf in lowered.Functions do
+                if LlvmToCore.isWeakLinkage lf.Linkage then
+                    let symName =
+                        if lf.FuncIdx >= 0 && lf.FuncIdx < lowered.FuncSymbolNames.Length then lowered.FuncSymbolNames.[lf.FuncIdx]
+                        else lf.Name
+                    weakSyms.Add symName
+            for g in lowered.Globals do
+                if not g.IsExtern && LlvmToCore.isWeakLinkage g.Linkage then
+                    weakSyms.Add g.SymbolName
             let elfOpts : ElfWriter.ElfWriteOptions =
                 { Debug = Some dbg
                   Tdata = lowered.Tdata
-                  TbssSize = lowered.TbssSize }
+                  TbssSize = lowered.TbssSize
+                  WeakSymbols = weakSyms.ToArray() }
             let elfBytes = ElfWriter.writeObjectWithOptions elfOpts aot
             Ok (elfBytes, aot, lowered, dbg)
