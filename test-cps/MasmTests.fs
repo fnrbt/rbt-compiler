@@ -646,15 +646,26 @@ let atomicCases =
           for src in [ Reg.R0; Reg.R2 ] do
             yield { case (sprintf "atomicStore %A [%A] %A" w b src) (ins2 b scratchAddr src 0x1111_2222_3333_4444L) (fun m -> m.Emit(atomicStore w (Mem.at b 32) src)) []
                       with Mem = [ 32, word ]; MemOut = [ 32, keep (if src = b then scratchAddr else 0x1111_2222_3333_4444L) ] }
-        for op in [ AAdd; ASub; AAnd; AOr; AXor; AXchg ] do
+        for op in [ AAdd; ASub; AAnd; ANand; AOr; AXor; AXchg; AMax; AMin; AUMax; AUMin ] do
           for old in [ Reg.R0; Reg.R1; Reg.R6 ] do
             for src in [ Reg.R0; Reg.R2 ] do
               for b in [ Reg.R0; Reg.R3 ] do
                 if old <> src && old <> b then
                   let sv = if src = b then scratchAddr else 0x0303_0505_7777_1111L
+                  let sextW (x: int64) =
+                      match w with
+                      | W8 -> int64 (sbyte x)
+                      | W16 -> int64 (int16 x)
+                      | W32 -> int64 (int32 x)
+                      | W64 -> x
                   let nv =
                       match op with
-                      | AAdd -> word + sv | ASub -> word - sv | AAnd -> word &&& sv | AOr -> word ||| sv | AXor -> word ^^^ sv | AXchg -> sv
+                      | AAdd -> word + sv | ASub -> word - sv | AAnd -> word &&& sv | ANand -> ~~~(word &&& sv)
+                      | AOr -> word ||| sv | AXor -> word ^^^ sv | AXchg -> sv
+                      | AMax -> if sextW word > sextW sv then word else sv
+                      | AMin -> if sextW word < sextW sv then word else sv
+                      | AUMax -> if uint64 (mask w word) > uint64 (mask w sv) then word else sv
+                      | AUMin -> if uint64 (mask w word) < uint64 (mask w sv) then word else sv
                   yield { case (sprintf "atomicRmw %A %A old=%A src=%A base=%A" op w old src b) (ins2 b scratchAddr src sv)
                                 (fun m -> m.Emit(atomicRmw op w old (Mem.at b 40) src)) [ old, mask w word ]
                             with Mem = [ 40, word ]; MemOut = [ 40, keep nv ] }

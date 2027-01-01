@@ -37,6 +37,8 @@ let main args =
         let a = guard "Wave5CoreIselTests" TestCps.Wave5CoreIselTests.runAll
         let b = guard "Wave5E2ETests" TestNative.Wave5E2ETests.runAll
         if a + b = 0 then 0 else 1
+    elif args = [| "--wave6" |] then
+        guard "Wave6AbiDwarfAtomicsTests" TestNative.Wave6AbiDwarfAtomicsTests.runAll
     else
         let groups =
             [ "CfgAssemblyTests", TestCps.CfgAssemblyTests.runAll
@@ -75,7 +77,8 @@ let main args =
               "Wave2FSharpDiffTests", TestNative.Wave2FSharpDiffTests.runAll
               "Wave3E2ETests", TestNative.Wave3E2ETests.runAll
               "Wave4AbiRegAllocTests", TestNative.Wave4AbiRegAllocTests.runAll
-              "Wave5E2ETests", TestNative.Wave5E2ETests.runAll ]
+              "Wave5E2ETests", TestNative.Wave5E2ETests.runAll
+              "Wave6AbiDwarfAtomicsTests", TestNative.Wave6AbiDwarfAtomicsTests.runAll ]
         let failed = groups |> List.filter (fun (name, run) -> guard name run <> 0) |> List.map fst
         if failed.IsEmpty then
             printfn "test-native: ALL %d GROUPS PASSED" groups.Length

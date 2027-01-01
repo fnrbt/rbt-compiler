@@ -55,6 +55,7 @@
     <Compile Include="Wave3E2ETests.fs" />
     <Compile Include="Wave4AbiRegAllocTests.fs" />
     <Compile Include="Wave5E2ETests.fs" />
+    <Compile Include="Wave6AbiDwarfAtomicsTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
