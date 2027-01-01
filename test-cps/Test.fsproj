@@ -45,6 +45,7 @@
     <Compile Include="PpcEmulator.fs" />
     <Compile Include="PpcTests.fs" />
     <Compile Include="GeneralizationTests.fs" />
+    <Compile Include="Wave3LinearCpsTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

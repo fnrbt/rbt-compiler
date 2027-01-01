@@ -25,6 +25,10 @@ let main args =
         guard "Wave2CFuzzTests" TestNative.Wave2CFuzzTests.runAll
     elif args = [| "--wave2-fsdiff" |] then
         guard "Wave2FSharpDiffTests" TestNative.Wave2FSharpDiffTests.runAll
+    elif args = [| "--wave3" |] then
+        let a = guard "Wave3LinearCpsTests" TestCps.Wave3LinearCpsTests.runAll
+        let b = guard "Wave3E2ETests" TestNative.Wave3E2ETests.runAll
+        if a + b = 0 then 0 else 1
     else
         let groups =
             [ "CfgAssemblyTests", TestCps.CfgAssemblyTests.runAll
@@ -39,6 +43,7 @@ let main args =
               "Arm64EncodingTests", TestCps.Arm64EncodingTests.runAll
               "PpcTests", TestCps.PpcTests.runAll
               "GeneralizationTests", TestCps.GeneralizationTests.runAll
+              "Wave3LinearCpsTests", TestCps.Wave3LinearCpsTests.runAll
               "FrontendNativeTests", TestNative.FrontendNativeTests.runAll
               "IntrinsicStubTests", TestNative.IntrinsicStubTests.runAll
               "NoAllocMarkTests", TestNative.NoAllocMarkTests.runAll
@@ -57,7 +62,8 @@ let main args =
               "OsPreludeProbeTests", TestNative.OsPreludeProbeTests.runAll
               "LlvmFrontendTests", TestNative.LlvmFrontendTests.runAll
               "Wave2CFuzzTests", TestNative.Wave2CFuzzTests.runAll
-              "Wave2FSharpDiffTests", TestNative.Wave2FSharpDiffTests.runAll ]
+              "Wave2FSharpDiffTests", TestNative.Wave2FSharpDiffTests.runAll
+              "Wave3E2ETests", TestNative.Wave3E2ETests.runAll ]
         let failed = groups |> List.filter (fun (name, run) -> guard name run <> 0) |> List.map fst
         if failed.IsEmpty then
             printfn "test-native: ALL %d GROUPS PASSED" groups.Length
