@@ -65,6 +65,13 @@ type CoreOp<'CustomOp> =
     | FCmpGt
     | FCmpGe
     | Select
+    | Min
+    | Max
+    | FMin
+    | FMax
+    | FClamp
+    | Trunc of bits: int
+    | Cast of typeTag: int
     | Load
     | Store
     | Call of calleeTag: int
@@ -149,7 +156,8 @@ module SsaGraph =
 
     let isCommutative (traits: OpTraits<'CustomOp>) (op: CoreOp<'CustomOp>) : bool =
         match op with
-        | Add | Mul | FAdd | FMul | And | Or | Xor | CmpEq | CmpNe | FCmpEq | FCmpNe -> true
+        | Add | Mul | FAdd | FMul | And | Or | Xor | CmpEq | CmpNe | FCmpEq | FCmpNe
+        | Min | Max | FMin | FMax -> true
         | Custom c -> traits.IsCommutative c
         | _ -> false
 
@@ -630,6 +638,39 @@ module SsaGraph =
             | CBool false -> ValueSome args.[2]
             | CInt c -> ValueSome (if c <> 0L then args.[1] else args.[2])
             | _ -> ValueNone
+        | Min when args.Length = 2 ->
+            match args.[0], args.[1] with
+            | CInt a, CInt b -> ValueSome (CInt (if a < b then a else b))
+            | _ -> ValueNone
+        | Max when args.Length = 2 ->
+            match args.[0], args.[1] with
+            | CInt a, CInt b -> ValueSome (CInt (if a > b then a else b))
+            | _ -> ValueNone
+        | FMin when args.Length = 2 ->
+            match args.[0], args.[1] with
+            | CFloat a, CFloat b when not (isFloatNan a) && not (isFloatNan b) ->
+                ValueSome (CFloat (if a < b then a else b))
+            | _ -> ValueNone
+        | FMax when args.Length = 2 ->
+            match args.[0], args.[1] with
+            | CFloat a, CFloat b when not (isFloatNan a) && not (isFloatNan b) ->
+                ValueSome (CFloat (if a > b then a else b))
+            | _ -> ValueNone
+        | FClamp when args.Length = 3 ->
+            match args.[0], args.[1], args.[2] with
+            | CFloat x, CFloat lo, CFloat hi when not (isFloatNan x) && not (isFloatNan lo) && not (isFloatNan hi) ->
+                let t = if x < lo then lo else x
+                ValueSome (CFloat (if t > hi then hi else t))
+            | _ -> ValueNone
+        | Trunc bits when args.Length = 1 ->
+            match args.[0] with
+            | CInt v ->
+                let r =
+                    if bits <= 0 then 0L
+                    elif bits >= 64 then v
+                    else v &&& ((1L <<< bits) - 1L)
+                ValueSome (CInt r)
+            | _ -> ValueNone
         | Custom c -> traits.EvalConst c args
         | _ -> ValueNone
 
@@ -648,7 +689,9 @@ module SsaGraph =
             | CmpEq -> 24 | CmpNe -> 25 | CmpLt -> 26 | CmpLe -> 27 | CmpGt -> 28 | CmpGe -> 29
             | FCmpEq -> 30 | FCmpNe -> 31 | FCmpLt -> 32 | FCmpLe -> 33 | FCmpGt -> 34 | FCmpGe -> 35
             | Select -> 36 | Load -> 37 | Store -> 38 | Call tag -> 1000 + tag
-            | Fence -> 39 | Custom c -> 100000 + traits.OpTag c
+            | Fence -> 39 | Min -> 40 | Max -> 41 | FMin -> 42 | FMax -> 43 | FClamp -> 44
+            | Trunc bits -> 2000 + bits | Cast tag -> 3000 + tag
+            | Custom c -> 100000 + traits.OpTag c
 
         mix (uint64 (BlockId.index fn.Entry))
         let cfg = toCfgView fn

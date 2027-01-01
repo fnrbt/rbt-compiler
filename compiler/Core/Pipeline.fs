@@ -3,8 +3,9 @@ namespace Rbt.Compiler.Core
 // =============================================================================
 // Rbt.Compiler.Core.Pipeline — Composable À La Carte Pass Combinators
 // =============================================================================
-// Lets rbtc (x64/ARM64/Thumb-2), lib/dbt/, and rbt-gpu freely compose Core
-// SSA optimization passes and interleave target/SIMT passes at any point!
+// Lets any backend freely compose general-purpose Core SSA optimization passes
+// (SCCP, InstCombine, GVN, LICM, MemOpt, DCE+CFG, Schedule) and interleave
+// target-specific lowering/analysis passes at any point in the pipeline!
 // =============================================================================
 
 type Pass<'IR> = 'IR -> 'IR
@@ -16,9 +17,14 @@ type NamedPass<'IR> =
 type OptPipelineConfig<'CustomOp> =
     { Traits: OpTraits<'CustomOp>
       SccpConfig: SccpConfig
+      InstCombineConfig: InstCombineConfig<'CustomOp>
       GvnConfig: GvnConfig
       LicmConfig: LicmConfig
+      MemOptConfig: MemOptConfig<'CustomOp>
       DceCfgConfig: DceCfgConfig
+      EnableInstCombine: bool
+      EnableMemOpt: bool
+      CostModel: CostModel<CoreOp<'CustomOp>> voption
       ScheduleCostModel: OpCostModel<'CustomOp> voption
       MaxFixpointIters: int }
 
@@ -26,11 +32,82 @@ module Pipeline =
     let defaultOptConfig (traits: OpTraits<'CustomOp>) : OptPipelineConfig<'CustomOp> =
         { Traits = traits
           SccpConfig = Sccp.defaultConfig
+          InstCombineConfig = InstCombine.defaultConfig<'CustomOp>
           GvnConfig = Gvn.defaultConfig
           LicmConfig = Licm.defaultConfig
+          MemOptConfig = MemOpt.defaultConfig<'CustomOp>
           DceCfgConfig = DceCfg.defaultConfig
+          EnableInstCombine = true
+          EnableMemOpt = true
+          CostModel = ValueNone
           ScheduleCostModel = ValueNone
           MaxFixpointIters = 4 }
+
+    // =========================================================================
+    // Composable À La Carte Pass Constructors
+    // =========================================================================
+
+    /// Sparse Conditional Constant Propagation (default config).
+    let sccp (traits: OpTraits<'CustomOp>) : Pass<SsaFunc<'CustomOp>> =
+        Sccp.run traits
+
+    /// Sparse Conditional Constant Propagation (explicit config).
+    let sccpWith (traits: OpTraits<'CustomOp>) (cfg: SccpConfig) : Pass<SsaFunc<'CustomOp>> =
+        Sccp.runWithConfig traits cfg
+
+    /// General Algebraic Simplification, Reassociation & FMA Fusion (strict IEEE-754 default).
+    let instCombine (traits: OpTraits<'CustomOp>) : Pass<SsaFunc<'CustomOp>> =
+        InstCombine.run traits
+
+    /// General Algebraic Simplification, Reassociation & FMA Fusion (explicit config, e.g. Contract/Fast).
+    let instCombineWith
+        (traits: OpTraits<'CustomOp>)
+        (cfg: InstCombineConfig<'CustomOp>) : Pass<SsaFunc<'CustomOp>> =
+        InstCombine.runWithConfig traits cfg
+
+    /// Dominator-Tree Global Value Numbering / CSE (default config).
+    let gvn (traits: OpTraits<'CustomOp>) : Pass<SsaFunc<'CustomOp>> =
+        Gvn.run traits
+
+    /// Dominator-Tree Global Value Numbering / CSE (explicit config).
+    let gvnWith (traits: OpTraits<'CustomOp>) (cfg: GvnConfig) : Pass<SsaFunc<'CustomOp>> =
+        Gvn.runWithConfig traits cfg
+
+    /// Loop-Invariant Code Motion (default config).
+    let licm (traits: OpTraits<'CustomOp>) : Pass<SsaFunc<'CustomOp>> =
+        Licm.run traits
+
+    /// Loop-Invariant Code Motion (explicit config).
+    let licmWith (traits: OpTraits<'CustomOp>) (cfg: LicmConfig) : Pass<SsaFunc<'CustomOp>> =
+        Licm.runWithConfig traits cfg
+
+    /// Dominator-Based Load/Store Forwarding, Redundant Load Elim & Dead Store Elim (default config).
+    let memOpt<'CustomOp> : Pass<SsaFunc<'CustomOp>> =
+        MemOpt.run
+
+    /// Dominator-Based Load/Store Forwarding, Redundant Load Elim & Dead Store Elim (explicit config).
+    let memOptWith (cfg: MemOptConfig<'CustomOp>) : Pass<SsaFunc<'CustomOp>> =
+        MemOpt.runWithConfig cfg
+
+    /// Aggressive SSA DCE + CFG Cleanup + Copy Coalescing (default config).
+    let dceCfg (traits: OpTraits<'CustomOp>) : Pass<SsaFunc<'CustomOp>> =
+        DceCfg.run traits
+
+    /// Aggressive SSA DCE + CFG Cleanup + Copy Coalescing (explicit config).
+    let dceCfgWith (traits: OpTraits<'CustomOp>) (cfg: DceCfgConfig) : Pass<SsaFunc<'CustomOp>> =
+        DceCfg.runWithConfig traits cfg
+
+    /// Parameterized Latency-Hiding & Register-Pressure-Aware List Scheduler (`CostModel`).
+    let scheduleWith (costModel: CostModel<CoreOp<'CustomOp>>) : Pass<SsaFunc<'CustomOp>> =
+        Schedule.runWithCostModel costModel
+
+    /// List Scheduler using extended `OpCostModel`.
+    let scheduleOpCost (costModel: OpCostModel<'CustomOp>) : Pass<SsaFunc<'CustomOp>> =
+        Schedule.run costModel
+
+    // =========================================================================
+    // Pipeline Combinators
+    // =========================================================================
 
     /// Identity pass (no-op).
     let identity : Pass<'IR> = fun ir -> ir
@@ -102,43 +179,61 @@ module Pipeline =
                 iter <- iter + 1
             cur
 
-    /// Interleave a target/SIMT pass between two arrays of core passes.
+    /// Interleave a target pass between two arrays of core passes.
     let interleave (beforePasses: Pass<'IR>[]) (targetPass: Pass<'IR>) (afterPasses: Pass<'IR>[]) : Pass<'IR> =
         compose (compose (composeAll beforePasses) targetPass) (composeAll afterPasses)
 
     /// Standard à la carte Core SSA optimization pass list:
-    /// SCCP -> DCE+CFG -> GVN -> LICM -> DCE+CFG (+ optional Schedule).
-    /// Consumers can slice, reorder, or interleave target/SIMT passes between any elements!
+    /// SCCP -> [InstCombine] -> DCE+CFG -> GVN -> LICM -> [MemOpt] -> DCE+CFG (+ optional Schedule).
+    /// Consumers can slice, reorder, or interleave target passes between any elements!
     let standardOptPasses (cfg: OptPipelineConfig<'CustomOp>) : NamedPass<SsaFunc<'CustomOp>>[] =
-        let basePasses =
-            [| named "SCCP" (Sccp.runWithConfig cfg.Traits cfg.SccpConfig)
-               named "DCE+CFG" (DceCfg.runWithConfig cfg.Traits cfg.DceCfgConfig)
-               named "GVN" (Gvn.runWithConfig cfg.Traits cfg.GvnConfig)
-               named "LICM" (Licm.runWithConfig cfg.Traits cfg.LicmConfig)
-               named "DCE+CFG (post-LICM)" (DceCfg.runWithConfig cfg.Traits cfg.DceCfgConfig) |]
-        match cfg.ScheduleCostModel with
-        | ValueNone -> basePasses
-        | ValueSome cm ->
-            let out = Array.zeroCreate<NamedPass<SsaFunc<'CustomOp>>> (basePasses.Length + 1)
-            let mutable i = 0
-            while i < basePasses.Length do
-                out.[i] <- basePasses.[i]
-                i <- i + 1
-            out.[basePasses.Length] <- named "Schedule" (Schedule.run cm)
-            out
+        let buf = Array.zeroCreate<NamedPass<SsaFunc<'CustomOp>>> 9
+        let mutable len = 0
+        let push (np: NamedPass<SsaFunc<'CustomOp>>) =
+            buf.[len] <- np
+            len <- len + 1
+
+        push (named "SCCP" (sccpWith cfg.Traits cfg.SccpConfig))
+        if cfg.EnableInstCombine then
+            push (named "InstCombine" (instCombineWith cfg.Traits cfg.InstCombineConfig))
+        push (named "DCE+CFG" (dceCfgWith cfg.Traits cfg.DceCfgConfig))
+        push (named "GVN" (gvnWith cfg.Traits cfg.GvnConfig))
+        push (named "LICM" (licmWith cfg.Traits cfg.LicmConfig))
+        if cfg.EnableMemOpt then
+            push (named "MemOpt" (memOptWith cfg.MemOptConfig))
+        push (named "DCE+CFG (post-opt)" (dceCfgWith cfg.Traits cfg.DceCfgConfig))
+
+        match cfg.CostModel with
+        | ValueSome cm -> push (named "Schedule" (scheduleWith cm))
+        | ValueNone ->
+            match cfg.ScheduleCostModel with
+            | ValueSome cm -> push (named "Schedule" (scheduleOpCost cm))
+            | ValueNone -> ()
+
+        let out = Array.zeroCreate<NamedPass<SsaFunc<'CustomOp>>> len
+        let mutable i = 0
+        while i < len do
+            out.[i] <- buf.[i]
+            i <- i + 1
+        out
 
     /// Standard end-to-end Core SSA optimization pipeline:
-    /// Runs `fixpoint MaxFixpointIters` over (SCCP -> DCE+CFG -> GVN -> LICM -> DCE+CFG),
-    /// followed by instruction scheduling if `ScheduleCostModel` is configured.
+    /// Runs `fixpoint MaxFixpointIters` over (SCCP -> InstCombine -> DCE+CFG -> GVN -> LICM -> MemOpt -> DCE+CFG),
+    /// followed by instruction scheduling if `CostModel` or `ScheduleCostModel` is configured.
     let standardOptPipeline (cfg: OptPipelineConfig<'CustomOp>) : Pass<SsaFunc<'CustomOp>> =
         let coreRound =
             composeAll
-                [| Sccp.runWithConfig cfg.Traits cfg.SccpConfig
-                   DceCfg.runWithConfig cfg.Traits cfg.DceCfgConfig
-                   Gvn.runWithConfig cfg.Traits cfg.GvnConfig
-                   Licm.runWithConfig cfg.Traits cfg.LicmConfig
-                   DceCfg.runWithConfig cfg.Traits cfg.DceCfgConfig |]
+                [| sccpWith cfg.Traits cfg.SccpConfig
+                   whenEnabled cfg.EnableInstCombine (instCombineWith cfg.Traits cfg.InstCombineConfig)
+                   dceCfgWith cfg.Traits cfg.DceCfgConfig
+                   gvnWith cfg.Traits cfg.GvnConfig
+                   licmWith cfg.Traits cfg.LicmConfig
+                   whenEnabled cfg.EnableMemOpt (memOptWith cfg.MemOptConfig)
+                   dceCfgWith cfg.Traits cfg.DceCfgConfig |]
         let optFixpoint = fixpointByFingerprint cfg.MaxFixpointIters (SsaGraph.fingerprint cfg.Traits) coreRound
-        match cfg.ScheduleCostModel with
-        | ValueNone -> optFixpoint
-        | ValueSome cm -> compose optFixpoint (Schedule.run cm)
+        match cfg.CostModel with
+        | ValueSome cm -> compose optFixpoint (scheduleWith cm)
+        | ValueNone ->
+            match cfg.ScheduleCostModel with
+            | ValueSome cm -> compose optFixpoint (scheduleOpCost cm)
+            | ValueNone -> optFixpoint

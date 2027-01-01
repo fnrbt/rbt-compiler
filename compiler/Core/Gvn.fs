@@ -81,6 +81,13 @@ module Gvn =
         | Load -> 37
         | Store -> 38
         | Fence -> 39
+        | Min -> 40
+        | Max -> 41
+        | FMin -> 42
+        | FMax -> 43
+        | FClamp -> 44
+        | Trunc bits -> 2000 + bits
+        | Cast tag -> 3000 + tag
         | Call tag -> 1000 + tag
         | Custom c -> 100000 + traits.OpTag c
 
