@@ -37,7 +37,8 @@ let private runTests () =
     let generalizationFailures = guard "GeneralizationTests" TestCps.GeneralizationTests.runAll
     let wave3Failures = guard "Wave3LinearCpsTests" TestCps.Wave3LinearCpsTests.runAll
     let wave4Failures = guard "Wave4RegAllocTests" TestCps.Wave4RegAllocTests.runAll
-    if cpsEmitFailures = 0 && cfgAssemblyFailures = 0 && structuredAsmFailures = 0 && gcBitmapFailures = 0 && safepointPassFailures = 0 && stringBuiltinFailures = 0 && fsharpAggregateFailures = 0 && arrayBuiltinFailures = 0 && localRaFailures = 0 && highLangScopeFailures = 0 && highLangOptimizeFailures = 0 && lowIROptimizeFailures = 0 && cpsOptimizeFailures = 0 && linearCpsOptimizeFailures = 0 && ssaFailures = 0 && dominatorsFailures = 0 && coreOptFailures = 0 && rawFloatBoxFailures = 0 && funConvFailures = 0 && masmFailures = 0 && arm64EncodingFailures = 0 && ppcFailures = 0 && generalizationFailures = 0 && wave3Failures = 0 && wave4Failures = 0 then 0 else 1
+    let wave5Failures = guard "Wave5CoreIselTests" TestCps.Wave5CoreIselTests.runAll
+    if cpsEmitFailures = 0 && cfgAssemblyFailures = 0 && structuredAsmFailures = 0 && gcBitmapFailures = 0 && safepointPassFailures = 0 && stringBuiltinFailures = 0 && fsharpAggregateFailures = 0 && arrayBuiltinFailures = 0 && localRaFailures = 0 && highLangScopeFailures = 0 && highLangOptimizeFailures = 0 && lowIROptimizeFailures = 0 && cpsOptimizeFailures = 0 && linearCpsOptimizeFailures = 0 && ssaFailures = 0 && dominatorsFailures = 0 && coreOptFailures = 0 && rawFloatBoxFailures = 0 && funConvFailures = 0 && masmFailures = 0 && arm64EncodingFailures = 0 && ppcFailures = 0 && generalizationFailures = 0 && wave3Failures = 0 && wave4Failures = 0 && wave5Failures = 0 then 0 else 1
 
 [<EntryPoint>]
 let main args =
@@ -67,6 +68,9 @@ let main args =
     elif args = [| "--wave4-test" |] then
         Js.Runtime.FSharpRuntimeBuiltins.install ()
         TestCps.Wave4RegAllocTests.runAll ()
+    elif args = [| "--wave5-test" |] then
+        Js.Runtime.FSharpRuntimeBuiltins.install ()
+        TestCps.Wave5CoreIselTests.runAll ()
     elif args = [| "--current-stack-module-test" |] then
         TestCps.FunConvTests.runCurrentStackModuleEntry ()
     elif args |> Array.contains "--cfg-assembly-bench" then
