@@ -43,15 +43,15 @@ let private mockTraits : OpTraits<MockTargetOp> =
         match op with
         | IMad when args.Length = 3 ->
             match args.[0], args.[1], args.[2] with
-            | CInt a, CInt b, CInt c -> ValueSome (CInt (a * b + c))
+            | ConstVal.CInt a, ConstVal.CInt b, ConstVal.CInt c -> ValueSome (ConstVal.CInt (a * b + c))
             | _ -> ValueNone
         | UniformScale when args.Length = 1 ->
             match args.[0] with
-            | CInt a -> ValueSome (CInt (a * 3L + 1L))
+            | ConstVal.CInt a -> ValueSome (ConstVal.CInt (a * 3L + 1L))
             | _ -> ValueNone
         | CustomFma when args.Length = 3 ->
             match args.[0], args.[1], args.[2] with
-            | CFloat a, CFloat b, CFloat c -> ValueSome (CFloat (a * b + c))
+            | ConstVal.CFloat a, ConstVal.CFloat b, ConstVal.CFloat c -> ValueSome (ConstVal.CFloat (a * b + c))
             | _ -> ValueNone
         | _ -> ValueNone
       TryFuse = fun op args lookupDef ->
@@ -160,7 +160,7 @@ let private evalSsaFunc
     (paramVals: ConstVal[])
     (initMem: int64[]) : EvalResult =
     let mem = Array.copy initMem
-    let env = Array.create (max 1 fn.VRegCount) (CInt 0L)
+    let env = Array.create (max 1 fn.VRegCount) (ConstVal.CInt 0L)
     let log = ResizeArray<string>()
 
     for i = 0 to min fn.Params.Length paramVals.Length - 1 do
@@ -168,15 +168,15 @@ let private evalSsaFunc
 
     let asInt (v: ConstVal) =
         match v with
-        | CInt x -> x
-        | CBool b -> if b then 1L else 0L
-        | CFloat f -> int64 f
+        | ConstVal.CInt x -> x
+        | ConstVal.CBool b -> if b then 1L else 0L
+        | ConstVal.CFloat f -> int64 f
 
     let asBool (v: ConstVal) =
         match v with
-        | CBool b -> b
-        | CInt x -> x <> 0L
-        | CFloat f -> f <> 0.0
+        | ConstVal.CBool b -> b
+        | ConstVal.CInt x -> x <> 0L
+        | ConstVal.CFloat f -> f <> 0.0
 
     let mutable curBlk = fn.Entry
     let mutable prevBlk = BlockId.invalid
@@ -211,7 +211,7 @@ let private evalSsaFunc
                 | Load ->
                     let idx = int (asInt argVals.[0])
                     let loaded = if idx >= 0 && idx < mem.Length then mem.[idx] else 0L
-                    if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- CInt loaded
+                    if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CInt loaded
                 | Store ->
                     let idx = int (asInt argVals.[0])
                     let v = asInt argVals.[1]
@@ -221,7 +221,7 @@ let private evalSsaFunc
                     let s = argVals |> Array.map (fun x -> sprintf "%d" (asInt x)) |> String.concat ","
                     log.Add(sprintf "CALL(%d:%s)" tag s)
                     let res = (int64 tag) + (argVals |> Array.sumBy asInt)
-                    if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- CInt res
+                    if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CInt res
                 | Fence ->
                     log.Add("FENCE")
                 | Custom CustomBarrier ->
@@ -231,32 +231,32 @@ let private evalSsaFunc
                 | Custom TexFetch ->
                     let idx = int (asInt argVals.[0])
                     let tex = if idx >= 0 && idx < mem.Length then mem.[idx] * 2L + 7L else 7L
-                    if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- CInt tex
+                    if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CInt tex
                 | _ ->
                     match SsaGraph.evalConstOp traits ins.Op argVals with
                     | ValueSome cv ->
                         if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- cv
                     | ValueNone ->
                         match ins.Op, argVals with
-                        | FAdd, [| CFloat a; CFloat b |] ->
-                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- CFloat (a + b)
-                        | FSub, [| CFloat a; CFloat b |] ->
-                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- CFloat (a - b)
-                        | FMul, [| CFloat a; CFloat b |] ->
-                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- CFloat (a * b)
-                        | FDiv, [| CFloat a; CFloat b |] ->
-                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- CFloat (a / b)
-                        | FNeg, [| CFloat a |] ->
-                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- CFloat (-a)
-                        | Fma, [| CFloat a; CFloat b; CFloat c |] ->
-                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- CFloat (a * b + c)
-                        | FMin, [| CFloat a; CFloat b |] ->
-                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- CFloat (if a < b then a else b)
-                        | FMax, [| CFloat a; CFloat b |] ->
-                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- CFloat (if a > b then a else b)
-                        | FClamp, [| CFloat x; CFloat lo; CFloat hi |] ->
+                        | FAdd, [| ConstVal.CFloat a; ConstVal.CFloat b |] ->
+                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (a + b)
+                        | FSub, [| ConstVal.CFloat a; ConstVal.CFloat b |] ->
+                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (a - b)
+                        | FMul, [| ConstVal.CFloat a; ConstVal.CFloat b |] ->
+                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (a * b)
+                        | FDiv, [| ConstVal.CFloat a; ConstVal.CFloat b |] ->
+                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (a / b)
+                        | FNeg, [| ConstVal.CFloat a |] ->
+                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (-a)
+                        | Fma, [| ConstVal.CFloat a; ConstVal.CFloat b; ConstVal.CFloat c |] ->
+                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (a * b + c)
+                        | FMin, [| ConstVal.CFloat a; ConstVal.CFloat b |] ->
+                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (if a < b then a else b)
+                        | FMax, [| ConstVal.CFloat a; ConstVal.CFloat b |] ->
+                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (if a > b then a else b)
+                        | FClamp, [| ConstVal.CFloat x; ConstVal.CFloat lo; ConstVal.CFloat hi |] ->
                             let t = if x < lo then lo else x
-                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- CFloat (if t > hi then hi else t)
+                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (if t > hi then hi else t)
                         | _ ->
                             failwithf "Eval failed for op %A" ins.Op
 
@@ -336,17 +336,17 @@ let private testSccpBranchAndPhiFolding () =
     // B3: res = phi [B1: v1, B2: v2]; ret res
     let b = FuncBuilder(mockTraits, 4)
     let p0 = b.Param()
-    let c1 = b.Emit(0, Const (CInt 2L), [||])
-    let c2 = b.Emit(0, Const (CInt 3L), [||])
+    let c1 = b.Emit(0, Const (ConstVal.CInt 2L), [||])
+    let c2 = b.Emit(0, Const (ConstVal.CInt 3L), [||])
     let s = b.Emit(0, Add, [| c1; c2 |])
-    let c5 = b.Emit(0, Const (CInt 5L), [||])
+    let c5 = b.Emit(0, Const (ConstVal.CInt 5L), [||])
     let cmp = b.Emit(0, CmpEq, [| s; c5 |])
     b.Term(0, Branch(cmp, BlockId.ofIndex 1, BlockId.ofIndex 2))
 
-    let v1 = b.Emit(1, Const (CInt 42L), [||])
+    let v1 = b.Emit(1, Const (ConstVal.CInt 42L), [||])
     b.Term(1, Jump (BlockId.ofIndex 3))
 
-    let c99 = b.Emit(2, Const (CInt 99L), [||])
+    let c99 = b.Emit(2, Const (ConstVal.CInt 99L), [||])
     let v2 = b.Emit(2, Mul, [| p0; c99 |])
     b.Term(2, Jump (BlockId.ofIndex 3))
 
@@ -367,10 +367,10 @@ let private testSccpBranchAndPhiFolding () =
     let semEq =
         [ -7L; 0L; 123L ]
         |> List.forall (fun x ->
-            let r0 = evalSsaFunc mockTraits fn [| CInt x |] [||]
-            let r1 = evalSsaFunc mockTraits opt [| CInt x |] [||]
-            let r2 = evalSsaFunc mockTraits cleaned [| CInt x |] [||]
-            evalResultsEqual r0 r1 && evalResultsEqual r0 r2 && r2.RetVal = Some (CInt 42L))
+            let r0 = evalSsaFunc mockTraits fn [| ConstVal.CInt x |] [||]
+            let r1 = evalSsaFunc mockTraits opt [| ConstVal.CInt x |] [||]
+            let r2 = evalSsaFunc mockTraits cleaned [| ConstVal.CInt x |] [||]
+            evalResultsEqual r0 r1 && evalResultsEqual r0 r2 && r2.RetVal = Some (ConstVal.CInt 42L))
 
     expect "SCCP: constant branch folding, unreachable block pruning, executable-edge phi fold"
         (okSsa && b2Pruned && b0IsJump && noPhisLeft && semEq)
@@ -380,13 +380,13 @@ let private testSccpAlgebraicAndStrengthReduction () =
     //           shl(shl(x, 2), 3) -> shl(x, 5), and(and(x, 0xFF), 0x0F) -> and(x, 0x0F)
     let b = FuncBuilder(mockTraits, 1)
     let x = b.Param()
-    let c0 = b.Emit(0, Const (CInt 0L), [||])
-    let c1 = b.Emit(0, Const (CInt 1L), [||])
-    let c8 = b.Emit(0, Const (CInt 8L), [||])
-    let c2 = b.Emit(0, Const (CInt 2L), [||])
-    let c3 = b.Emit(0, Const (CInt 3L), [||])
-    let cFF = b.Emit(0, Const (CInt 0xFFL), [||])
-    let c0F = b.Emit(0, Const (CInt 0x0FL), [||])
+    let c0 = b.Emit(0, Const (ConstVal.CInt 0L), [||])
+    let c1 = b.Emit(0, Const (ConstVal.CInt 1L), [||])
+    let c8 = b.Emit(0, Const (ConstVal.CInt 8L), [||])
+    let c2 = b.Emit(0, Const (ConstVal.CInt 2L), [||])
+    let c3 = b.Emit(0, Const (ConstVal.CInt 3L), [||])
+    let cFF = b.Emit(0, Const (ConstVal.CInt 0xFFL), [||])
+    let c0F = b.Emit(0, Const (ConstVal.CInt 0x0FL), [||])
 
     let a1 = b.Emit(0, Add, [| x; c0 |])             // -> x
     let a2 = b.Emit(0, Mul, [| a1; c1 |])            // -> x
@@ -421,19 +421,19 @@ let private testSccpAlgebraicAndStrengthReduction () =
     let hasShl5 =
         blk0.Instrs |> Array.exists (fun ins ->
             match ins.Op with
-            | Const (CInt 5L) -> true
+            | Const (ConstVal.CInt 5L) -> true
             | _ -> false)
     let hasMask0F =
         blk0.Instrs |> Array.exists (fun ins ->
             match ins.Op with
-            | Const (CInt 0x0FL) -> true
+            | Const (ConstVal.CInt 0x0FL) -> true
             | _ -> false)
 
     let semEq =
         [ 0L; 1L; 7L; 42L; -19L; 0x12345L ]
         |> List.forall (fun v ->
-            let r0 = evalSsaFunc mockTraits fn [| CInt v |] [||]
-            let r1 = evalSsaFunc mockTraits opt [| CInt v |] [||]
+            let r0 = evalSsaFunc mockTraits fn [| ConstVal.CInt v |] [||]
+            let r1 = evalSsaFunc mockTraits opt [| ConstVal.CInt v |] [||]
             evalResultsEqual r0 r1)
 
     expect "SCCP: algebraic identities, strength reduction (mul->shl), shift & mask folding"
@@ -457,9 +457,9 @@ let private testSccpFmaAndCustomFusionAndDivZeroSafety () =
         | ValueSome blk -> blk.Instrs |> Array.exists (fun i -> i.Op = Fma)
         | ValueNone -> false
     let fmaEq =
-        let r0 = evalSsaFunc mockTraits fmaFn [| CFloat 2.5; CFloat 4.0; CFloat 1.25 |] [||]
-        let r1 = evalSsaFunc mockTraits fmaOpt [| CFloat 2.5; CFloat 4.0; CFloat 1.25 |] [||]
-        evalResultsEqual r0 r1 && r1.RetVal = Some (CFloat 11.25)
+        let r0 = evalSsaFunc mockTraits fmaFn [| ConstVal.CFloat 2.5; ConstVal.CFloat 4.0; ConstVal.CFloat 1.25 |] [||]
+        let r1 = evalSsaFunc mockTraits fmaOpt [| ConstVal.CFloat 2.5; ConstVal.CFloat 4.0; ConstVal.CFloat 1.25 |] [||]
+        evalResultsEqual r0 r1 && r1.RetVal = Some (ConstVal.CFloat 11.25)
 
     let b2 = FuncBuilder(mockTraits, 1)
     let ix = b2.Param()
@@ -475,14 +475,14 @@ let private testSccpFmaAndCustomFusionAndDivZeroSafety () =
         | ValueSome blk -> blk.Instrs |> Array.exists (fun i -> i.Op = Custom IMad)
         | ValueNone -> false
     let imadEq =
-        let r0 = evalSsaFunc mockTraits imadFn [| CInt 6L; CInt 7L; CInt 5L |] [||]
-        let r1 = evalSsaFunc mockTraits imadOpt [| CInt 6L; CInt 7L; CInt 5L |] [||]
-        evalResultsEqual r0 r1 && r1.RetVal = Some (CInt 47L)
+        let r0 = evalSsaFunc mockTraits imadFn [| ConstVal.CInt 6L; ConstVal.CInt 7L; ConstVal.CInt 5L |] [||]
+        let r1 = evalSsaFunc mockTraits imadOpt [| ConstVal.CInt 6L; ConstVal.CInt 7L; ConstVal.CInt 5L |] [||]
+        evalResultsEqual r0 r1 && r1.RetVal = Some (ConstVal.CInt 47L)
 
     // Div by zero safety: must not throw during SCCP!
     let b3 = FuncBuilder(mockTraits, 1)
-    let c10 = b3.Emit(0, Const (CInt 10L), [||])
-    let c0 = b3.Emit(0, Const (CInt 0L), [||])
+    let c10 = b3.Emit(0, Const (ConstVal.CInt 10L), [||])
+    let c0 = b3.Emit(0, Const (ConstVal.CInt 0L), [||])
     let badDiv = b3.Emit(0, SDiv, [| c10; c0 |])
     b3.Term(0, Return (ValueSome badDiv))
     let divFn = b3.Build(0)
@@ -501,9 +501,9 @@ let private testSccpOptimisticLoopConstantPhi () =
     // Optimistic lattice starts k at Top -> meets 7 -> stays 7!
     let b = FuncBuilder(mockTraits, 3)
     let n = b.Param()
-    let c0 = b.Emit(0, Const (CInt 0L), [||])
-    let c1 = b.Emit(0, Const (CInt 1L), [||])
-    let c7 = b.Emit(0, Const (CInt 7L), [||])
+    let c0 = b.Emit(0, Const (ConstVal.CInt 0L), [||])
+    let c1 = b.Emit(0, Const (ConstVal.CInt 1L), [||])
+    let c7 = b.Emit(0, Const (ConstVal.CInt 7L), [||])
     b.Term(0, Jump (BlockId.ofIndex 1))
 
     let iPhi = b.NewVReg()
@@ -523,15 +523,15 @@ let private testSccpOptimisticLoopConstantPhi () =
     let analysis, _, _, _ = Sccp.analyze mockTraits fn
     let kFolded =
         match DenseMap.tryGet analysis.Lattice kPhi with
-        | ValueSome (LatticeVal.Const (CInt 7L)) -> true
+        | ValueSome (LatticeVal.Const (ConstVal.CInt 7L)) -> true
         | _ -> false
     let opt = DceCfg.run mockTraits (Sccp.run mockTraits fn)
     let semEq =
         [ 1L; 4L; 9L ]
         |> List.forall (fun nv ->
-            let r0 = evalSsaFunc mockTraits fn [| CInt nv |] [||]
-            let r1 = evalSsaFunc mockTraits opt [| CInt nv |] [||]
-            evalResultsEqual r0 r1 && r1.RetVal = Some (CInt (nv * 7L)))
+            let r0 = evalSsaFunc mockTraits fn [| ConstVal.CInt nv |] [||]
+            let r1 = evalSsaFunc mockTraits opt [| ConstVal.CInt nv |] [||]
+            evalResultsEqual r0 r1 && r1.RetVal = Some (ConstVal.CInt (nv * 7L)))
     expect "SCCP: optimistic lattice folds loop-invariant constant phi (Top meet 7 = 7)"
         (kFolded && SsaGraph.verify opt && countPhis opt = 2 && semEq)
 
@@ -600,8 +600,8 @@ let private testGvnCrossBlockCommutativeAndScoping () =
     let semEq =
         [ (3L, 5L); (10L, 4L); (0L, 0L); (-4L, 9L) ]
         |> List.forall (fun (x, y) ->
-            let r0 = evalSsaFunc mockTraits fn [| CInt x; CInt y |] [||]
-            let r1 = evalSsaFunc mockTraits opt [| CInt x; CInt y |] [||]
+            let r0 = evalSsaFunc mockTraits fn [| ConstVal.CInt x; ConstVal.CInt y |] [||]
+            let r1 = evalSsaFunc mockTraits opt [| ConstVal.CInt x; ConstVal.CInt y |] [||]
             evalResultsEqual r0 r1)
 
     expect "GVN: cross-block commutative CSE, relational mirror CSE, and strict dom-tree sibling scoping"
@@ -611,7 +611,7 @@ let private testGvnPreservesMemoryOrdering () =
     // Load(addr), Store(addr, 99), Load(addr) -> the two loads MUST NOT be CSE'd across Store!
     let b = FuncBuilder(mockTraits, 1)
     let addr = b.Param()
-    let c99 = b.Emit(0, Const (CInt 99L), [||])
+    let c99 = b.Emit(0, Const (ConstVal.CInt 99L), [||])
     let l1 = b.Emit(0, Load, [| addr |])
     b.EmitVoid(0, Store, [| addr; c99 |])
     let l2 = b.Emit(0, Load, [| addr |])
@@ -622,16 +622,16 @@ let private testGvnPreservesMemoryOrdering () =
     let optDefault = Gvn.run mockTraits fn
     let optIntraRead = Gvn.runWithConfig mockTraits { Gvn.defaultConfig with CseBlockReadsBetweenWrites = true } fn
 
-    let rOrig = evalSsaFunc mockTraits fn [| CInt 0L |] [| 10L |]
-    let rDef = evalSsaFunc mockTraits optDefault [| CInt 0L |] [| 10L |]
-    let rIntra = evalSsaFunc mockTraits optIntraRead [| CInt 0L |] [| 10L |]
+    let rOrig = evalSsaFunc mockTraits fn [| ConstVal.CInt 0L |] [| 10L |]
+    let rDef = evalSsaFunc mockTraits optDefault [| ConstVal.CInt 0L |] [| 10L |]
+    let rIntra = evalSsaFunc mockTraits optIntraRead [| ConstVal.CInt 0L |] [| 10L |]
 
     expect "GVN: preserves Load/Store memory ordering (never CSEs Load across Store)"
         (SsaGraph.verify optDefault
          && SsaGraph.verify optIntraRead
          && evalResultsEqual rOrig rDef
          && evalResultsEqual rOrig rIntra
-         && rDef.RetVal = Some (CInt 109L))
+         && rDef.RetVal = Some (ConstVal.CInt 109L))
 
 let private testGvnDuplicatePhisAndCrossLoopCse () =
     // B0: br cond ? B1 : B2
@@ -645,8 +645,8 @@ let private testGvnDuplicatePhisAndCrossLoopCse () =
     let a = b.Param()
     let bp = b.Param()
     let n = b.Param()
-    let c0 = b.Emit(0, Const (CInt 0L), [||])
-    let c1 = b.Emit(0, Const (CInt 1L), [||])
+    let c0 = b.Emit(0, Const (ConstVal.CInt 0L), [||])
+    let c1 = b.Emit(0, Const (ConstVal.CInt 1L), [||])
     let e0 = b.Emit(0, Add, [| a; bp |])
     let flag = b.Emit(0, CmpGt, [| a; bp |])
     b.Term(0, Branch(flag, BlockId.ofIndex 1, BlockId.ofIndex 2))
@@ -684,7 +684,7 @@ let private testGvnDuplicatePhisAndCrossLoopCse () =
     let semEq =
         [ (8L, 3L, 4L); (2L, 9L, 3L) ]
         |> List.forall (fun (av, bv, nv) ->
-            let args = [| CInt av; CInt bv; CInt nv |]
+            let args = [| ConstVal.CInt av; ConstVal.CInt bv; ConstVal.CInt nv |]
             evalResultsEqual (evalSsaFunc mockTraits fn args [||]) (evalSsaFunc mockTraits opt args [||]))
 
     expect "GVN: duplicate phi deduplication (order-independent) + cross-loop CSE"
@@ -716,8 +716,8 @@ let private testLicmHoistingAndPreheaderSynthesis () =
     let a = b.Param()
     let bp = b.Param()
     let c = b.Param()
-    let c0 = b.Emit(0, Const (CInt 0L), [||])
-    let c1 = b.Emit(0, Const (CInt 1L), [||])
+    let c0 = b.Emit(0, Const (ConstVal.CInt 0L), [||])
+    let c1 = b.Emit(0, Const (ConstVal.CInt 1L), [||])
     let pos = b.Emit(0, CmpGt, [| n; c0 |])
     b.Term(0, Branch(pos, BlockId.ofIndex 1, BlockId.ofIndex 3))
 
@@ -755,7 +755,7 @@ let private testLicmHoistingAndPreheaderSynthesis () =
     let semEq =
         [ (0L, 3L, 4L, 5L); (1L, 3L, 4L, 5L); (6L, 3L, 4L, 5L); (-2L, 3L, 4L, 5L) ]
         |> List.forall (fun (nv, av, bv, cv) ->
-            let args = [| CInt nv; CInt av; CInt bv; CInt cv |]
+            let args = [| ConstVal.CInt nv; ConstVal.CInt av; ConstVal.CInt bv; ConstVal.CInt cv |]
             let r0 = evalSsaFunc mockTraits fn args [||]
             let r1 = evalSsaFunc mockTraits opt args [||]
             evalResultsEqual r0 r1)
@@ -770,9 +770,9 @@ let private testLicmNestedLoopAndSafetyAndPressureCap () =
     let b = FuncBuilder(mockTraits, 6)
     let a = b.Param()
     let bp = b.Param()
-    let c0 = b.Emit(0, Const (CInt 0L), [||])
-    let c1 = b.Emit(0, Const (CInt 1L), [||])
-    let c3 = b.Emit(0, Const (CInt 3L), [||])
+    let c0 = b.Emit(0, Const (ConstVal.CInt 0L), [||])
+    let c1 = b.Emit(0, Const (ConstVal.CInt 1L), [||])
+    let c3 = b.Emit(0, Const (ConstVal.CInt 3L), [||])
     b.Term(0, Jump (BlockId.ofIndex 1))
 
     let outerI = b.NewVReg()
@@ -821,17 +821,17 @@ let private testLicmNestedLoopAndSafetyAndPressureCap () =
         (b3.Instrs |> Array.exists (fun i -> i.Op = SDiv))
         && (b3.Instrs |> Array.exists (fun i -> i.Op = Store))
     let nestedEq =
-        let r0 = evalSsaFunc mockTraits nestedFn [| CInt 12L; CInt 4L |] [| 0L |]
-        let r1 = evalSsaFunc mockTraits nestedOpt [| CInt 12L; CInt 4L |] [| 0L |]
+        let r0 = evalSsaFunc mockTraits nestedFn [| ConstVal.CInt 12L; ConstVal.CInt 4L |] [| 0L |]
+        let r1 = evalSsaFunc mockTraits nestedOpt [| ConstVal.CInt 12L; ConstVal.CInt 4L |] [| 0L |]
         evalResultsEqual r0 r1
 
     // Part B: Register-pressure hoist cap throttles hoisting when cap is tight
     let bp2 = FuncBuilder(mockTraits, 3)
     let x = bp2.Param()
     let y = bp2.Param()
-    let z0 = bp2.Emit(0, Const (CInt 0L), [||])
-    let z1 = bp2.Emit(0, Const (CInt 1L), [||])
-    let z4 = bp2.Emit(0, Const (CInt 4L), [||])
+    let z0 = bp2.Emit(0, Const (ConstVal.CInt 0L), [||])
+    let z1 = bp2.Emit(0, Const (ConstVal.CInt 1L), [||])
+    let z4 = bp2.Emit(0, Const (ConstVal.CInt 4L), [||])
     bp2.Term(0, Jump (BlockId.ofIndex 1))
 
     let li = bp2.NewVReg()
@@ -868,9 +868,9 @@ let private testLicmNestedLoopAndSafetyAndPressureCap () =
 
     let capThrottled = phCount capped = phCount capFn + 2 && phCount uncapped = phCount capFn + 5
     let capEq =
-        let r0 = evalSsaFunc mockTraits capFn [| CInt 5L; CInt 9L |] [||]
-        let r1 = evalSsaFunc mockTraits uncapped [| CInt 5L; CInt 9L |] [||]
-        let r2 = evalSsaFunc mockTraits capped [| CInt 5L; CInt 9L |] [||]
+        let r0 = evalSsaFunc mockTraits capFn [| ConstVal.CInt 5L; ConstVal.CInt 9L |] [||]
+        let r1 = evalSsaFunc mockTraits uncapped [| ConstVal.CInt 5L; ConstVal.CInt 9L |] [||]
+        let r2 = evalSsaFunc mockTraits capped [| ConstVal.CInt 5L; ConstVal.CInt 9L |] [||]
         evalResultsEqual r0 r1 && evalResultsEqual r0 r2
 
     expect "LICM: nested-loop multi-level hoisting, MayTrap/Store safety, and register-pressure hoist cap"
@@ -884,15 +884,15 @@ let private testLicmMultiEntryPreheaderSplitAndInvariantLoads () =
     let flag = b.Param()
     let a = b.Param()
     let bp = b.Param()
-    let c0 = b.Emit(0, Const (CInt 0L), [||])
-    let c1 = b.Emit(0, Const (CInt 1L), [||])
-    let c3 = b.Emit(0, Const (CInt 3L), [||])
+    let c0 = b.Emit(0, Const (ConstVal.CInt 0L), [||])
+    let c1 = b.Emit(0, Const (ConstVal.CInt 1L), [||])
+    let c3 = b.Emit(0, Const (ConstVal.CInt 3L), [||])
     b.Term(0, Branch(flag, BlockId.ofIndex 1, BlockId.ofIndex 2))
 
-    let init1 = b.Emit(1, Const (CInt 10L), [||])
+    let init1 = b.Emit(1, Const (ConstVal.CInt 10L), [||])
     b.Term(1, Jump (BlockId.ofIndex 3))
 
-    let init2 = b.Emit(2, Const (CInt 20L), [||])
+    let init2 = b.Emit(2, Const (ConstVal.CInt 20L), [||])
     b.Term(2, Jump (BlockId.ofIndex 3))
 
     let iPhi = b.NewVReg()
@@ -917,16 +917,16 @@ let private testLicmMultiEntryPreheaderSplitAndInvariantLoads () =
     let multiEq =
         [ (true, 4L, 5L); (false, 4L, 5L) ]
         |> List.forall (fun (f, av, bv) ->
-            let args = [| CBool f; CInt av; CInt bv |]
+            let args = [| ConstVal.CBool f; ConstVal.CInt av; ConstVal.CInt bv |]
             evalResultsEqual (evalSsaFunc mockTraits multiFn args [||]) (evalSsaFunc mockTraits multiOpt args [||]))
 
     // Part B: HoistInvariantLoads=true hoists Load from store-free loop, refuses when loop has Store!
     let mkLoadLoop (withStore: bool) =
         let lb = FuncBuilder(mockTraits, 3)
         let addr = lb.Param()
-        let z0 = lb.Emit(0, Const (CInt 0L), [||])
-        let z1 = lb.Emit(0, Const (CInt 1L), [||])
-        let z3 = lb.Emit(0, Const (CInt 3L), [||])
+        let z0 = lb.Emit(0, Const (ConstVal.CInt 0L), [||])
+        let z1 = lb.Emit(0, Const (ConstVal.CInt 1L), [||])
+        let z3 = lb.Emit(0, Const (ConstVal.CInt 3L), [||])
         lb.Term(0, Jump (BlockId.ofIndex 1))
 
         let li = lb.NewVReg()
@@ -957,8 +957,8 @@ let private testLicmMultiEntryPreheaderSplitAndInvariantLoads () =
         | ValueSome blk -> blk.Instrs |> Array.exists (fun i -> i.Op = Load)
         | ValueNone -> false
     let loadEq =
-        evalResultsEqual (evalSsaFunc mockTraits pureLoadLoop [| CInt 0L |] [| 11L |]) (evalSsaFunc mockTraits optPureLoad [| CInt 0L |] [| 11L |])
-        && evalResultsEqual (evalSsaFunc mockTraits storeLoadLoop [| CInt 0L |] [| 11L |]) (evalSsaFunc mockTraits optStoreLoad [| CInt 0L |] [| 11L |])
+        evalResultsEqual (evalSsaFunc mockTraits pureLoadLoop [| ConstVal.CInt 0L |] [| 11L |]) (evalSsaFunc mockTraits optPureLoad [| ConstVal.CInt 0L |] [| 11L |])
+        && evalResultsEqual (evalSsaFunc mockTraits storeLoadLoop [| ConstVal.CInt 0L |] [| 11L |]) (evalSsaFunc mockTraits optStoreLoad [| ConstVal.CInt 0L |] [| 11L |])
 
     expect "LICM: multi-entry preheader phi splitting + HoistInvariantLoads store-safety"
         (SsaGraph.verify multiOpt && phCreatedWithPhis && multiEq
@@ -983,9 +983,9 @@ let private testDceDeadCyclicPhiAndCfgCleanupAndCoalescing () =
     // B6: unreachable block
     let b = FuncBuilder(mockTraits, 7)
     let p = b.Param()
-    let c0 = b.Emit(0, Const (CInt 0L), [||])
-    let c1 = b.Emit(0, Const (CInt 1L), [||])
-    let c100 = b.Emit(0, Const (CInt 100L), [||])
+    let c0 = b.Emit(0, Const (ConstVal.CInt 0L), [||])
+    let c1 = b.Emit(0, Const (ConstVal.CInt 1L), [||])
+    let c100 = b.Emit(0, Const (ConstVal.CInt 100L), [||])
     let pCopy1 = b.Emit(0, Copy, [| p |])
     let pCopy2 = b.Emit(0, Copy, [| pCopy1 |])
     let unused = b.Emit(0, Mul, [| pCopy2; c100 |])
@@ -1013,7 +1013,7 @@ let private testDceDeadCyclicPhiAndCfgCleanupAndCoalescing () =
     b.Term(5, Return (ValueSome retCopy))
 
     // Unreachable block B6
-    let u = b.Emit(6, Const (CInt 999L), [||])
+    let u = b.Emit(6, Const (ConstVal.CInt 999L), [||])
     b.Term(6, Return (ValueSome u))
 
     let fn = b.Build(0)
@@ -1033,9 +1033,9 @@ let private testDceDeadCyclicPhiAndCfgCleanupAndCoalescing () =
     let semEq =
         [ 1L; 5L; 12L ]
         |> List.forall (fun x ->
-            let r0 = evalSsaFunc mockTraits fn [| CInt x |] [||]
-            let r1 = evalSsaFunc mockTraits opt [| CInt x |] [||]
-            evalResultsEqual r0 r1 && r1.RetVal = Some (CInt x))
+            let r0 = evalSsaFunc mockTraits fn [| ConstVal.CInt x |] [||]
+            let r1 = evalSsaFunc mockTraits opt [| ConstVal.CInt x |] [||]
+            evalResultsEqual r0 r1 && r1.RetVal = Some (ConstVal.CInt x))
 
     expect "DCE+CFG: dead cyclic phi elimination, empty-block jump-threading, block merging, copy coalescing"
         (okSsa && onlyOnePhiLeft && blocksCompacted && noCopiesLeft && semEq)
@@ -1090,10 +1090,10 @@ let private testScheduleLatencyHidingLoadHoist () =
     let b = FuncBuilder(mockTraits, 1)
     let x = b.Param()
     let idx = b.Param()
-    let c1 = b.Emit(0, Const (CInt 1L), [||])
-    let c2 = b.Emit(0, Const (CInt 2L), [||])
-    let c3 = b.Emit(0, Const (CInt 3L), [||])
-    let c4 = b.Emit(0, Const (CInt 4L), [||])
+    let c1 = b.Emit(0, Const (ConstVal.CInt 1L), [||])
+    let c2 = b.Emit(0, Const (ConstVal.CInt 2L), [||])
+    let c3 = b.Emit(0, Const (ConstVal.CInt 3L), [||])
+    let c4 = b.Emit(0, Const (ConstVal.CInt 4L), [||])
     let a0 = b.Emit(0, Add, [| x; c1 |])
     let a1 = b.Emit(0, Add, [| a0; c2 |])
     let a2 = b.Emit(0, Add, [| a1; c3 |])
@@ -1119,8 +1119,8 @@ let private testScheduleLatencyHidingLoadHoist () =
     let texPosSched = schedBlk.Instrs |> Array.findIndex (fun i -> i.Op = Custom TexFetch)
     let dagOk = verifyDagOrder cm fn.VRegCount origBlk.Instrs schedBlk.Instrs
     let semEq =
-        let r0 = evalSsaFunc mockTraits fn [| CInt 10L; CInt 1L |] [| 5L; 20L |]
-        let r1 = evalSsaFunc mockTraits schedFn [| CInt 10L; CInt 1L |] [| 5L; 20L |]
+        let r0 = evalSsaFunc mockTraits fn [| ConstVal.CInt 10L; ConstVal.CInt 1L |] [| 5L; 20L |]
+        let r1 = evalSsaFunc mockTraits schedFn [| ConstVal.CInt 10L; ConstVal.CInt 1L |] [| 5L; 20L |]
         evalResultsEqual r0 r1
 
     expect "Schedule: hoists 400-cycle TexFetch early to hide latency under independent ALU"
@@ -1136,10 +1136,10 @@ let private testSchedulePressureThrottlingVsLatency () =
     //   strictly lower PeakLiveRegs while maintaining 100% DAG validity and semantic equivalence!
     let b = FuncBuilder(mockTraits, 1)
     let baseIdx = b.Param()
-    let c1 = b.Emit(0, Const (CInt 1L), [||])
-    let mutable acc = b.Emit(0, Const (CInt 0L), [||])
+    let c1 = b.Emit(0, Const (ConstVal.CInt 1L), [||])
+    let mutable acc = b.Emit(0, Const (ConstVal.CInt 0L), [||])
     for k = 0 to 7 do
-        let ck = b.Emit(0, Const (CInt (int64 k)), [||])
+        let ck = b.Emit(0, Const (ConstVal.CInt (int64 k)), [||])
         let addr = b.Emit(0, Add, [| baseIdx; ck |])
         let tex = b.Emit(0, Custom TexFetch, [| addr |], effect = Pure)
         let sq = b.Emit(0, Mul, [| tex; tex |])
@@ -1172,9 +1172,9 @@ let private testSchedulePressureThrottlingVsLatency () =
     let pressureThrottled = tightStats.PeakLiveRegs < wideStats.PeakLiveRegs
 
     let mem = [| 1L; 2L; 3L; 4L; 5L; 6L; 7L; 8L; 9L; 10L |]
-    let rOrig = evalSsaFunc mockTraits fn [| CInt 0L |] mem
-    let rWide = evalSsaFunc mockTraits wideFn [| CInt 0L |] mem
-    let rTight = evalSsaFunc mockTraits tightFn [| CInt 0L |] mem
+    let rOrig = evalSsaFunc mockTraits fn [| ConstVal.CInt 0L |] mem
+    let rWide = evalSsaFunc mockTraits wideFn [| ConstVal.CInt 0L |] mem
+    let rTight = evalSsaFunc mockTraits tightFn [| ConstVal.CInt 0L |] mem
 
     expect "Schedule: tight-budget pressure throttling strictly reduces PeakLiveRegs vs wide latency-hiding"
         (SsaGraph.verify wideFn && SsaGraph.verify tightFn && dagWide && dagTight
@@ -1184,7 +1184,7 @@ let private testScheduleBarrierAndMemorySafety () =
     // Verify Load -> Store -> Barrier -> Load never reorders across Store or Barrier!
     let b = FuncBuilder(mockTraits, 1)
     let addr = b.Param()
-    let c5 = b.Emit(0, Const (CInt 5L), [||])
+    let c5 = b.Emit(0, Const (ConstVal.CInt 5L), [||])
     let l1 = b.Emit(0, Load, [| addr |])
     b.EmitVoid(0, Store, [| addr; c5 |])
     b.EmitVoid(0, Fence, [||])
@@ -1198,11 +1198,11 @@ let private testScheduleBarrierAndMemorySafety () =
     let origBlk = match DenseMap.tryGet fn.Blocks (BlockId.ofIndex 0) with ValueSome x -> x | ValueNone -> failwith "missing"
     let schedBlk = match DenseMap.tryGet schedFn.Blocks (BlockId.ofIndex 0) with ValueSome x -> x | ValueNone -> failwith "missing"
 
-    let r0 = evalSsaFunc mockTraits fn [| CInt 0L |] [| 10L |]
-    let r1 = evalSsaFunc mockTraits schedFn [| CInt 0L |] [| 10L |]
+    let r0 = evalSsaFunc mockTraits fn [| ConstVal.CInt 0L |] [| 10L |]
+    let r1 = evalSsaFunc mockTraits schedFn [| ConstVal.CInt 0L |] [| 10L |]
 
     expect "Schedule: respects Load/Store/Barrier DAG ordering edges"
-        (verifyDagOrder cm fn.VRegCount origBlk.Instrs schedBlk.Instrs && evalResultsEqual r0 r1 && r1.RetVal = Some (CInt 15L))
+        (verifyDagOrder cm fn.VRegCount origBlk.Instrs schedBlk.Instrs && evalResultsEqual r0 r1 && r1.RetVal = Some (ConstVal.CInt 15L))
 
 let private testScheduleWarWawEdges () =
     // Non-SSA block reusing v0:
@@ -1214,9 +1214,9 @@ let private testScheduleWarWawEdges () =
     let v1 = VRegId.ofIndex 1
     let v2 = VRegId.ofIndex 2
     let instrs : SsaInstr<MockTargetOp>[] =
-        [| { Id = InstrId.ofIndex 0; Op = Const (CInt 1L); Dst = v0; Args = [||]; Effect = Pure; RegClass = 0 }
+        [| { Id = InstrId.ofIndex 0; Op = Const (ConstVal.CInt 1L); Dst = v0; Args = [||]; Effect = Pure; RegClass = 0 }
            { Id = InstrId.ofIndex 1; Op = Add; Dst = v1; Args = [| v0; v0 |]; Effect = Pure; RegClass = 0 }
-           { Id = InstrId.ofIndex 2; Op = Const (CInt 2L); Dst = v0; Args = [||]; Effect = Pure; RegClass = 0 }
+           { Id = InstrId.ofIndex 2; Op = Const (ConstVal.CInt 2L); Dst = v0; Args = [||]; Effect = Pure; RegClass = 0 }
            { Id = InstrId.ofIndex 3; Op = Add; Dst = v2; Args = [| v0; v1 |]; Effect = Pure; RegClass = 0 } |]
     let cm = Schedule.defaultCpuCostModel
     let dag = Schedule.buildBlockDag cm 3 instrs
@@ -1372,11 +1372,11 @@ let private testInterleavedCoreAndTargetPipeline () =
     let bp = b.Param(regClass = 0)
     let c = b.Param(regClass = 0)
 
-    let c0 = b.Emit(0, Const (CInt 0L), [||])
-    let c1 = b.Emit(0, Const (CInt 1L), [||])
-    let c2 = b.Emit(0, Const (CInt 2L), [||])
-    let c4 = b.Emit(0, Const (CInt 4L), [||])
-    let c10 = b.Emit(0, Const (CInt 10L), [||])
+    let c0 = b.Emit(0, Const (ConstVal.CInt 0L), [||])
+    let c1 = b.Emit(0, Const (ConstVal.CInt 1L), [||])
+    let c2 = b.Emit(0, Const (ConstVal.CInt 2L), [||])
+    let c4 = b.Emit(0, Const (ConstVal.CInt 4L), [||])
+    let c10 = b.Emit(0, Const (ConstVal.CInt 10L), [||])
     let baseVal = b.Emit(0, Add, [| a; bp |])
     let diff = b.Emit(0, Sub, [| c10; c10 |])
     let deadFlag = b.Emit(0, CmpEq, [| diff; c0 |])
@@ -1409,7 +1409,7 @@ let private testInterleavedCoreAndTargetPipeline () =
 
     b.Term(4, Return (ValueSome accPhi))
 
-    let dead99 = b.Emit(5, Const (CInt 99L), [||])
+    let dead99 = b.Emit(5, Const (ConstVal.CInt 99L), [||])
     b.Term(5, Jump (BlockId.ofIndex 2))
 
     b.AddPhi(2, iPhi, [ (1, c0); (3, iNext); (5, c0) ])
@@ -1507,7 +1507,7 @@ let private testInterleavedCoreAndTargetPipeline () =
     let semEq =
         [ (0L, 2L, 3L, 5L); (1L, 4L, 6L, 10L); (5L, 2L, 7L, -3L); (7L, -1L, 8L, 12L) ]
         |> List.forall (fun (nv, av, bv, cv) ->
-            let args = [| CInt nv; CInt av; CInt bv; CInt cv |]
+            let args = [| ConstVal.CInt nv; ConstVal.CInt av; ConstVal.CInt bv; ConstVal.CInt cv |]
             let rOrig = evalSsaFunc mockTraits origFn args mem
             let rOpt = evalSsaFunc mockTraits optFn args mem
             let rStd = evalSsaFunc mockTraits stdOptFn args mem
@@ -1531,7 +1531,7 @@ let private evalRetAndMemEqual (a: EvalResult) (b: EvalResult) : bool =
 
 let private evalFloatClose (eps: float) (a: EvalResult) (b: EvalResult) : bool =
     match a.RetVal, b.RetVal with
-    | Some (CFloat x), Some (CFloat y) -> abs (x - y) <= eps
+    | Some (ConstVal.CFloat x), Some (ConstVal.CFloat y) -> abs (x - y) <= eps
     | _ -> false
 
 let private verifyDagOrderWith (costModel: CostModel<CoreOp<'Op>>) (vregCount: int) (orig: SsaInstr<'Op>[]) (sched: SsaInstr<'Op>[]) : bool =
@@ -1560,10 +1560,10 @@ let private testInstCombineIntBitwiseSelectCmpAndCasts () =
     let y = b.Param()
     let cond = b.Param()
 
-    let c0 = b.Emit(0, Const (CInt 0L), [||])
-    let c1 = b.Emit(0, Const (CInt 1L), [||])
-    let cm1 = b.Emit(0, Const (CInt -1L), [||])
-    let c16 = b.Emit(0, Const (CInt 16L), [||])
+    let c0 = b.Emit(0, Const (ConstVal.CInt 0L), [||])
+    let c1 = b.Emit(0, Const (ConstVal.CInt 1L), [||])
+    let cm1 = b.Emit(0, Const (ConstVal.CInt -1L), [||])
+    let c16 = b.Emit(0, Const (ConstVal.CInt 16L), [||])
 
     // Integer & bitwise identities
     let t1 = b.Emit(0, Add, [| x; c0 |])            // -> x
@@ -1624,8 +1624,8 @@ let private testInstCombineIntBitwiseSelectCmpAndCasts () =
     let semEq =
         [ (0L, 0L, true); (7L, 300L, false); (-13L, 511L, true); (4095L, -99L, false) ]
         |> List.forall (fun (xv, yv, cv) ->
-            let r0 = evalSsaFunc mockTraits origFn [| CInt xv; CInt yv; CBool cv |] [||]
-            let r1 = evalSsaFunc mockTraits optFn [| CInt xv; CInt yv; CBool cv |] [||]
+            let r0 = evalSsaFunc mockTraits origFn [| ConstVal.CInt xv; ConstVal.CInt yv; ConstVal.CBool cv |] [||]
+            let r1 = evalSsaFunc mockTraits optFn [| ConstVal.CInt xv; ConstVal.CInt yv; ConstVal.CBool cv |] [||]
             evalResultsEqual r0 r1)
 
     expect "InstCombine: integer/bitwise identities, pow2 shl, double-neg, trunc/cast, select(!c), cmp(x,x)"
@@ -1635,15 +1635,15 @@ let private testInstCombineIntBitwiseSelectCmpAndCasts () =
 let private testInstCombineReassociationChains () =
     let b = FuncBuilder(mockTraits, 1)
     let x = b.Param()
-    let c3 = b.Emit(0, Const (CInt 3L), [||])
-    let c7 = b.Emit(0, Const (CInt 7L), [||])
-    let c5 = b.Emit(0, Const (CInt 5L), [||])
-    let cm5 = b.Emit(0, Const (CInt -5L), [||])
-    let c4 = b.Emit(0, Const (CInt 4L), [||])
-    let c2 = b.Emit(0, Const (CInt 2L), [||])
-    let cFF = b.Emit(0, Const (CInt 0xFFL), [||])
-    let c0F = b.Emit(0, Const (CInt 0x0FL), [||])
-    let c55 = b.Emit(0, Const (CInt 0x55L), [||])
+    let c3 = b.Emit(0, Const (ConstVal.CInt 3L), [||])
+    let c7 = b.Emit(0, Const (ConstVal.CInt 7L), [||])
+    let c5 = b.Emit(0, Const (ConstVal.CInt 5L), [||])
+    let cm5 = b.Emit(0, Const (ConstVal.CInt -5L), [||])
+    let c4 = b.Emit(0, Const (ConstVal.CInt 4L), [||])
+    let c2 = b.Emit(0, Const (ConstVal.CInt 2L), [||])
+    let cFF = b.Emit(0, Const (ConstVal.CInt 0xFFL), [||])
+    let c0F = b.Emit(0, Const (ConstVal.CInt 0x0FL), [||])
+    let c55 = b.Emit(0, Const (ConstVal.CInt 0x55L), [||])
 
     // (x + 3) + 7 -> x + 10
     let a1 = b.Emit(0, Add, [| x; c3 |])
@@ -1678,8 +1678,8 @@ let private testInstCombineReassociationChains () =
     let semEq =
         [ -100L; -1L; 0L; 1L; 17L; 255L; 1024L; 987654L ]
         |> List.forall (fun xv ->
-            let r0 = evalSsaFunc mockTraits origFn [| CInt xv |] [||]
-            let r1 = evalSsaFunc mockTraits optFn [| CInt xv |] [||]
+            let r0 = evalSsaFunc mockTraits origFn [| ConstVal.CInt xv |] [||]
+            let r1 = evalSsaFunc mockTraits optFn [| ConstVal.CInt xv |] [||]
             evalResultsEqual r0 r1)
 
     expect "InstCombine: associative chain reassociation (Add/Mul/And/Xor/Shl) & full cancellation"
@@ -1697,13 +1697,13 @@ let private testInstCombineFpStrictVsContractVsFastAndFmaAndClamp () =
     let x = b.Param()
     let y = b.Param()
 
-    let f0 = b.Emit(0, Const (CFloat 0.0), [||])
-    let f1 = b.Emit(0, Const (CFloat 1.0), [||])
-    let f2 = b.Emit(0, Const (CFloat 2.0), [||])
-    let f4 = b.Emit(0, Const (CFloat 4.0), [||])
-    let f5 = b.Emit(0, Const (CFloat 5.0), [||])
-    let f8 = b.Emit(0, Const (CFloat 8.0), [||])
-    let f10 = b.Emit(0, Const (CFloat 10.0), [||])
+    let f0 = b.Emit(0, Const (ConstVal.CFloat 0.0), [||])
+    let f1 = b.Emit(0, Const (ConstVal.CFloat 1.0), [||])
+    let f2 = b.Emit(0, Const (ConstVal.CFloat 2.0), [||])
+    let f4 = b.Emit(0, Const (ConstVal.CFloat 4.0), [||])
+    let f5 = b.Emit(0, Const (ConstVal.CFloat 5.0), [||])
+    let f8 = b.Emit(0, Const (ConstVal.CFloat 8.0), [||])
+    let f10 = b.Emit(0, Const (ConstVal.CFloat 10.0), [||])
 
     let na1 = b.Emit(0, FNeg, [| a |])
     let na2 = b.Emit(0, FNeg, [| na1 |])                // IEEE-strict involution -> a
@@ -1742,14 +1742,14 @@ let private testInstCombineFpStrictVsContractVsFastAndFmaAndClamp () =
     let negZeroTest =
         let b2 = FuncBuilder(mockTraits, 1)
         let p = b2.Param()
-        let pz = b2.Emit(0, Const (CFloat 0.0), [||])
+        let pz = b2.Emit(0, Const (ConstVal.CFloat 0.0), [||])
         let r = b2.Emit(0, FAdd, [| p; pz |])
         b2.Term(0, Return (ValueSome r))
         let f2orig = b2.Build(0)
         let f2strict = InstCombine.run mockTraits f2orig
-        let rStrict = evalSsaFunc mockTraits f2strict [| CFloat -0.0 |] [||]
+        let rStrict = evalSsaFunc mockTraits f2strict [| ConstVal.CFloat -0.0 |] [||]
         match rStrict.RetVal with
-        | Some (CFloat v) -> v = 0.0 && not (SsaGraph.isFloatNegZero v)
+        | Some (ConstVal.CFloat v) -> v = 0.0 && not (SsaGraph.isFloatNegZero v)
         | _ -> false
 
     // 2. Contract mode with custom MakeFmaOp hook: fuses BOTH add(mul) and sub(mul), keeps FDiv!
@@ -1774,7 +1774,7 @@ let private testInstCombineFpStrictVsContractVsFastAndFmaAndClamp () =
     let semEq =
         [ (2.5, 3.0, 1.5, 4.0, 0.5); (-1.5, 4.0, 2.0, -3.0, 7.0); (0.5, -2.0, -0.25, 12.0, -1.0) ]
         |> List.forall (fun (av, bv, cv, xv, yv) ->
-            let args = [| CFloat av; CFloat bv; CFloat cv; CFloat xv; CFloat yv |]
+            let args = [| ConstVal.CFloat av; ConstVal.CFloat bv; ConstVal.CFloat cv; ConstVal.CFloat xv; ConstVal.CFloat yv |]
             let r0 = evalSsaFunc mockTraits origFn args [||]
             let rS = evalSsaFunc mockTraits strictFn args [||]
             let rC = evalSsaFunc mockTraits contractFn args [||]
@@ -1803,7 +1803,7 @@ let private testInstCombinePropertyFuzz () =
         pool.Add(x)
         pool.Add(y)
         for k in [| 0L; 1L; -1L; 2L; 3L; 4L; 8L; 15L; 16L; 255L |] do
-            pool.Add(b.Emit(0, Const (CInt k), [||]))
+            pool.Add(b.Emit(0, Const (ConstVal.CInt k), [||]))
 
         for _ = 1 to 18 do
             let pick () = pool.[nextRand () % pool.Count]
@@ -1832,8 +1832,8 @@ let private testInstCombinePropertyFuzz () =
         let optFn = Pipeline.compose (Pipeline.instCombine mockTraits) (Pipeline.dceCfg mockTraits) fn
         if not (SsaGraph.verify optFn) then allOk <- false
         for (xv, yv) in [ (0L, 0L); (13L, -7L); (-42L, 99L); (1023L, 256L) ] do
-            let r0 = evalSsaFunc mockTraits fn [| CInt xv; CInt yv |] [||]
-            let r1 = evalSsaFunc mockTraits optFn [| CInt xv; CInt yv |] [||]
+            let r0 = evalSsaFunc mockTraits fn [| ConstVal.CInt xv; ConstVal.CInt yv |] [||]
+            let r1 = evalSsaFunc mockTraits optFn [| ConstVal.CInt xv; ConstVal.CInt yv |] [||]
             if not (evalResultsEqual r0 r1) then allOk <- false
 
     expect "InstCombine: property fuzz (40 randomized expression DAGs x 4 inputs, 100% SSA + semantic equivalence)" allOk
@@ -1872,10 +1872,10 @@ let private testMemOptForwardingRleAndDse () =
     let v3 = b.Param()
     let cond = b.Param()
 
-    let c0 = b.Emit(0, Const (CInt 0L), [||])
-    let c1 = b.Emit(0, Const (CInt 1L), [||])
-    let c2 = b.Emit(0, Const (CInt 2L), [||])
-    let c3 = b.Emit(0, Const (CInt 3L), [||])
+    let c0 = b.Emit(0, Const (ConstVal.CInt 0L), [||])
+    let c1 = b.Emit(0, Const (ConstVal.CInt 1L), [||])
+    let c2 = b.Emit(0, Const (ConstVal.CInt 2L), [||])
+    let c3 = b.Emit(0, Const (ConstVal.CInt 3L), [||])
     let a0 = b.Emit(0, Add, [| p; c0 |])
     let a1 = b.Emit(0, Add, [| p; c1 |])
     let a2 = b.Emit(0, Add, [| p; c2 |])
@@ -1927,7 +1927,7 @@ let private testMemOptForwardingRleAndDse () =
         [ (0L, 10L, 20L, 30L, true); (0L, 10L, 20L, 30L, false); (1L, 7L, -5L, 99L, true); (1L, 7L, -5L, 99L, false) ]
         |> List.forall (fun (pv, x1, x2, x3, cv) ->
             let mem = [| 100L; 200L; 300L; 400L; 500L; 600L |]
-            let args = [| CInt pv; CInt x1; CInt x2; CInt x3; CBool cv |]
+            let args = [| ConstVal.CInt pv; ConstVal.CInt x1; ConstVal.CInt x2; ConstVal.CInt x3; ConstVal.CBool cv |]
             let r0 = evalSsaFunc mockTraits origFn args mem
             let r1 = evalSsaFunc mockTraits optFn args mem
             evalRetAndMemEqual r0 r1)
@@ -1963,12 +1963,12 @@ let private testMemOptSoundnessNegativesAliasBarrierAndLoop () =
         b.Term(3, Return (ValueSome loaded))
         let fn = b.Build(0)
         let opt = Pipeline.memOpt fn
-        let rTrueOrig = evalSsaFunc mockTraits fn [| CInt 0L; CInt 0L; CInt 11L; CInt 22L; CBool true |] [| 0L; 0L |]
-        let rTrueOpt = evalSsaFunc mockTraits opt [| CInt 0L; CInt 0L; CInt 11L; CInt 22L; CBool true |] [| 0L; 0L |]
-        let rFalseOrig = evalSsaFunc mockTraits fn [| CInt 0L; CInt 0L; CInt 11L; CInt 22L; CBool false |] [| 0L; 0L |]
-        let rFalseOpt = evalSsaFunc mockTraits opt [| CInt 0L; CInt 0L; CInt 11L; CInt 22L; CBool false |] [| 0L; 0L |]
+        let rTrueOrig = evalSsaFunc mockTraits fn [| ConstVal.CInt 0L; ConstVal.CInt 0L; ConstVal.CInt 11L; ConstVal.CInt 22L; ConstVal.CBool true |] [| 0L; 0L |]
+        let rTrueOpt = evalSsaFunc mockTraits opt [| ConstVal.CInt 0L; ConstVal.CInt 0L; ConstVal.CInt 11L; ConstVal.CInt 22L; ConstVal.CBool true |] [| 0L; 0L |]
+        let rFalseOrig = evalSsaFunc mockTraits fn [| ConstVal.CInt 0L; ConstVal.CInt 0L; ConstVal.CInt 11L; ConstVal.CInt 22L; ConstVal.CBool false |] [| 0L; 0L |]
+        let rFalseOpt = evalSsaFunc mockTraits opt [| ConstVal.CInt 0L; ConstVal.CInt 0L; ConstVal.CInt 11L; ConstVal.CInt 22L; ConstVal.CBool false |] [| 0L; 0L |]
         SsaGraph.verify opt && countOp Load opt = 1
-        && rTrueOpt.RetVal = Some (CInt 22L) && rFalseOpt.RetVal = Some (CInt 11L)
+        && rTrueOpt.RetVal = Some (ConstVal.CInt 22L) && rFalseOpt.RetVal = Some (ConstVal.CInt 11L)
         && evalRetAndMemEqual rTrueOrig rTrueOpt && evalRetAndMemEqual rFalseOrig rFalseOpt
 
     // Negative 2: Fence & custom IsBarrier callback block BOTH forwarding and DSE!
@@ -2006,17 +2006,17 @@ let private testMemOptSoundnessNegativesAliasBarrierAndLoop () =
         b.Term(0, Return (ValueSome y))
         let fn = b.Build(0)
         let opt = Pipeline.memOpt fn
-        let r0 = evalSsaFunc mockTraits fn [| CInt 0L; CInt 0L; CInt 77L; CInt 88L |] [| 0L; 0L |]
-        let r1 = evalSsaFunc mockTraits opt [| CInt 0L; CInt 0L; CInt 77L; CInt 88L |] [| 0L; 0L |]
-        SsaGraph.verify opt && countOp Store opt = 2 && r1.RetVal = Some (CInt 77L) && evalRetAndMemEqual r0 r1
+        let r0 = evalSsaFunc mockTraits fn [| ConstVal.CInt 0L; ConstVal.CInt 0L; ConstVal.CInt 77L; ConstVal.CInt 88L |] [| 0L; 0L |]
+        let r1 = evalSsaFunc mockTraits opt [| ConstVal.CInt 0L; ConstVal.CInt 0L; ConstVal.CInt 77L; ConstVal.CInt 88L |] [| 0L; 0L |]
+        SsaGraph.verify opt && countOp Store opt = 2 && r1.RetVal = Some (ConstVal.CInt 77L) && evalRetAndMemEqual r0 r1
 
     // Negative 4: Loop-clobbered store MUST NOT forward pre-loop store into loop header!
     let neg4Ok =
         let b = FuncBuilder(mockTraits, 3)
         let p = b.Param()
-        let c10 = b.Emit(0, Const (CInt 10L), [||])
-        let c1 = b.Emit(0, Const (CInt 1L), [||])
-        let c15 = b.Emit(0, Const (CInt 15L), [||])
+        let c10 = b.Emit(0, Const (ConstVal.CInt 10L), [||])
+        let c1 = b.Emit(0, Const (ConstVal.CInt 1L), [||])
+        let c15 = b.Emit(0, Const (ConstVal.CInt 15L), [||])
         b.EmitVoid(0, Store, [| p; c10 |])
         b.Term(0, Jump (BlockId.ofIndex 1))
 
@@ -2029,9 +2029,9 @@ let private testMemOptSoundnessNegativesAliasBarrierAndLoop () =
         b.Term(2, Return (ValueSome cur))
         let fn = b.Build(0)
         let opt = Pipeline.memOpt fn
-        let r0 = evalSsaFunc mockTraits fn [| CInt 0L |] [| 0L |]
-        let r1 = evalSsaFunc mockTraits opt [| CInt 0L |] [| 0L |]
-        SsaGraph.verify opt && countOp Load opt = 1 && r1.RetVal = Some (CInt 14L) && r1.Memory.[0] = 15L && evalRetAndMemEqual r0 r1
+        let r0 = evalSsaFunc mockTraits fn [| ConstVal.CInt 0L |] [| 0L |]
+        let r1 = evalSsaFunc mockTraits opt [| ConstVal.CInt 0L |] [| 0L |]
+        SsaGraph.verify opt && countOp Load opt = 1 && r1.RetVal = Some (ConstVal.CInt 14L) && r1.Memory.[0] = 15L && evalRetAndMemEqual r0 r1
 
     // Positive 5: Custom MayAlias proving disjoint base pointers unlocks forwarding & DSE!
     let pos5Ok =
@@ -2049,8 +2049,8 @@ let private testMemOptSoundnessNegativesAliasBarrierAndLoop () =
             { MemOpt.defaultConfig<MockTargetOp> with
                 MayAlias = fun a b -> VRegId.index a.Base = VRegId.index b.Base && a.Offset = b.Offset }
         let opt = Pipeline.memOptWith noAliasCfg fn
-        let r0 = evalSsaFunc mockTraits fn [| CInt 0L; CInt 1L; CInt 55L; CInt 66L |] [| 0L; 0L |]
-        let r1 = evalSsaFunc mockTraits opt [| CInt 0L; CInt 1L; CInt 55L; CInt 66L |] [| 0L; 0L |]
+        let r0 = evalSsaFunc mockTraits fn [| ConstVal.CInt 0L; ConstVal.CInt 1L; ConstVal.CInt 55L; ConstVal.CInt 66L |] [| 0L; 0L |]
+        let r1 = evalSsaFunc mockTraits opt [| ConstVal.CInt 0L; ConstVal.CInt 1L; ConstVal.CInt 55L; ConstVal.CInt 66L |] [| 0L; 0L |]
         SsaGraph.verify opt && countOp Load opt = 0 && evalRetAndMemEqual r0 r1
 
     expect "MemOpt: sound negative tests (diamond aliasing store, Fence/custom barrier, aliasing read, loop clobber) + custom MayAlias"
@@ -2067,12 +2067,12 @@ let private testScheduleCostModelStallReductionSlackAndPressure () =
     let b = FuncBuilder(mockTraits, 1)
     let basePtr = b.Param()
     let x = b.Param()
-    let c1 = b.Emit(0, Const (CInt 1L), [||])
-    let c3 = b.Emit(0, Const (CInt 3L), [||])
+    let c1 = b.Emit(0, Const (ConstVal.CInt 1L), [||])
+    let c3 = b.Emit(0, Const (ConstVal.CInt 3L), [||])
 
     let useVals = Array.zeroCreate<VRegId> 4
     for k = 0 to 3 do
-        let ck = b.Emit(0, Const (CInt (int64 k)), [||])
+        let ck = b.Emit(0, Const (ConstVal.CInt (int64 k)), [||])
         let addr = b.Emit(0, Add, [| basePtr; ck |])
         let ld = b.Emit(0, Load, [| addr |])
         let m = b.Emit(0, Mul, [| ld; c3 |])
@@ -2132,8 +2132,8 @@ let private testScheduleCostModelStallReductionSlackAndPressure () =
     let underPressureLimit = stats.PeakLiveRegs <= costModel.PressureLimit
 
     let mem = [| 10L; 20L; 30L; 40L; 50L |]
-    let r0 = evalSsaFunc mockTraits fn [| CInt 0L; CInt 7L |] mem
-    let r1 = evalSsaFunc mockTraits schedFn [| CInt 0L; CInt 7L |] mem
+    let r0 = evalSsaFunc mockTraits fn [| ConstVal.CInt 0L; ConstVal.CInt 7L |] mem
+    let r1 = evalSsaFunc mockTraits schedFn [| ConstVal.CInt 0L; ConstVal.CInt 7L |] mem
 
     // Custom IsBarrier test: CustomBarrier (even with Effect = Pure!) MUST NOT be crossed!
     let barrierOk =
@@ -2168,11 +2168,11 @@ let private testPipelineBatch2ComposableInterleaving () =
     let bp = b.Param()
     let c = b.Param()
 
-    let c0 = b.Emit(0, Const (CInt 0L), [||])
-    let c1 = b.Emit(0, Const (CInt 1L), [||])
-    let c10 = b.Emit(0, Const (CInt 10L), [||])
-    let f4 = b.Emit(0, Const (CFloat 4.0), [||])
-    let f0 = b.Emit(0, Const (CFloat 0.0), [||])
+    let c0 = b.Emit(0, Const (ConstVal.CInt 0L), [||])
+    let c1 = b.Emit(0, Const (ConstVal.CInt 1L), [||])
+    let c10 = b.Emit(0, Const (ConstVal.CInt 10L), [||])
+    let f4 = b.Emit(0, Const (ConstVal.CFloat 4.0), [||])
+    let f0 = b.Emit(0, Const (ConstVal.CFloat 0.0), [||])
     let p0 = b.Emit(0, Add, [| p; c0 |])
     let p1 = b.Emit(0, Add, [| p; c1 |])
 
@@ -2218,8 +2218,8 @@ let private testPipelineBatch2ComposableInterleaving () =
     let storeCount = blk.Instrs |> Array.filter (fun i -> i.Op = Store) |> Array.length
 
     let mem = [| 0L; 42L; 99L |]
-    let r0 = evalSsaFunc mockTraits origFn [| CInt 0L; CFloat 8.0; CFloat 3.0; CFloat 5.0 |] mem
-    let r1 = evalSsaFunc mockTraits optFn [| CInt 0L; CFloat 8.0; CFloat 3.0; CFloat 5.0 |] mem
+    let r0 = evalSsaFunc mockTraits origFn [| ConstVal.CInt 0L; ConstVal.CFloat 8.0; ConstVal.CFloat 3.0; ConstVal.CFloat 5.0 |] mem
+    let r1 = evalSsaFunc mockTraits optFn [| ConstVal.CInt 0L; ConstVal.CFloat 8.0; ConstVal.CFloat 3.0; ConstVal.CFloat 5.0 |] mem
 
     expect "Pipeline Batch 2: Sccp -> InstCombine -> Gvn -> Licm -> MemOpt -> [Target] -> DceCfg -> ScheduleWith"
         (SsaGraph.verify optFn && targetPassRan && hasFma && noFDiv

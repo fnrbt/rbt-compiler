@@ -173,24 +173,24 @@ module InstCombine =
 
             let tryIntConst (v: VRegId) : int64 voption =
                 match lookupConst v with
-                | ValueSome (CInt k) -> ValueSome k
+                | ValueSome (ConstVal.CInt k) -> ValueSome k
                 | _ -> ValueNone
 
             let tryBoolConst (v: VRegId) : bool voption =
                 match lookupConst v with
-                | ValueSome (CBool b) -> ValueSome b
+                | ValueSome (ConstVal.CBool b) -> ValueSome b
                 | _ -> ValueNone
 
             let tryFloatConst (v: VRegId) : float voption =
                 match lookupConst v with
-                | ValueSome (CFloat f) -> ValueSome f
+                | ValueSome (ConstVal.CFloat f) -> ValueSome f
                 | _ -> ValueNone
 
             let isKnownBool (v: VRegId) : bool =
                 match lookupDef v with
                 | ValueSome d ->
                     match d.Op with
-                    | Const (CBool _)
+                    | Const (ConstVal.CBool _)
                     | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe
                     | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe -> true
                     | _ -> false
@@ -373,7 +373,7 @@ module InstCombine =
                                     match lookupDef a1 with
                                     | ValueSome d1 when d1.Op = Neg && d1.Args.Length = 1 ->
                                         if sameVReg a0 d1.Args.[0] then
-                                            cur <- { cur with Op = Const (CInt 0L); Args = [||]; Effect = Pure }
+                                            cur <- { cur with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
                                             didRewrite <- true
                                             handled <- true
                                         else
@@ -385,7 +385,7 @@ module InstCombine =
                                         match lookupDef a0 with
                                         | ValueSome d0 when d0.Op = Neg && d0.Args.Length = 1 ->
                                             if sameVReg a1 d0.Args.[0] then
-                                                cur <- { cur with Op = Const (CInt 0L); Args = [||]; Effect = Pure }
+                                                cur <- { cur with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
                                                 didRewrite <- true
                                                 handled <- true
                                             else
@@ -405,7 +405,7 @@ module InstCombine =
                                                     if sum = 0L then
                                                         elided <- ValueSome d0.Args.[0]
                                                     else
-                                                        let cNew = emitConst (CInt sum) cur.RegClass
+                                                        let cNew = emitConst (ConstVal.CInt sum) cur.RegClass
                                                         cur <- { cur with Args = [| d0.Args.[0]; cNew |] }
                                                         didRewrite <- true
                                                 | ValueNone ->
@@ -415,7 +415,7 @@ module InstCombine =
                                                         if sum = 0L then
                                                             elided <- ValueSome d0.Args.[1]
                                                         else
-                                                            let cNew = emitConst (CInt sum) cur.RegClass
+                                                            let cNew = emitConst (ConstVal.CInt sum) cur.RegClass
                                                             cur <- { cur with Args = [| d0.Args.[1]; cNew |] }
                                                             didRewrite <- true
                                                     | ValueNone -> ()
@@ -426,7 +426,7 @@ module InstCombine =
                                                     if diff = 0L then
                                                         elided <- ValueSome d0.Args.[0]
                                                     else
-                                                        let cNew = emitConst (CInt diff) cur.RegClass
+                                                        let cNew = emitConst (ConstVal.CInt diff) cur.RegClass
                                                         cur <- { cur with Args = [| d0.Args.[0]; cNew |] }
                                                         didRewrite <- true
                                                 | ValueNone -> ()
@@ -438,7 +438,7 @@ module InstCombine =
                                 let a0 = cur.Args.[0]
                                 let a1 = cur.Args.[1]
                                 if sameVReg a0 a1 then
-                                    cur <- { cur with Op = Const (CInt 0L); Args = [||]; Effect = Pure }
+                                    cur <- { cur with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
                                     didRewrite <- true
                                 else
                                     match tryIntConst a0, tryIntConst a1 with
@@ -476,7 +476,7 @@ module InstCombine =
                                                         let diff = c1 - c2
                                                         if diff = 0L then elided <- ValueSome d0.Args.[0]
                                                         else
-                                                            let cNew = emitConst (CInt diff) cur.RegClass
+                                                            let cNew = emitConst (ConstVal.CInt diff) cur.RegClass
                                                             cur <- { cur with Op = Add; Args = [| d0.Args.[0]; cNew |] }
                                                             didRewrite <- true
                                                     | ValueNone -> ()
@@ -486,7 +486,7 @@ module InstCombine =
                                                         let sum = c1 + c2
                                                         if sum = 0L then elided <- ValueSome d0.Args.[0]
                                                         else
-                                                            let cNew = emitConst (CInt sum) cur.RegClass
+                                                            let cNew = emitConst (ConstVal.CInt sum) cur.RegClass
                                                             cur <- { cur with Op = Sub; Args = [| d0.Args.[0]; cNew |] }
                                                             didRewrite <- true
                                                     | ValueNone -> ()
@@ -499,7 +499,7 @@ module InstCombine =
                                 let a1 = cur.Args.[1]
                                 match tryIntConst a0, tryIntConst a1 with
                                 | ValueSome 0L, _ | _, ValueSome 0L ->
-                                    cur <- { cur with Op = Const (CInt 0L); Args = [||]; Effect = Pure }
+                                    cur <- { cur with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
                                     didRewrite <- true
                                 | _, ValueSome 1L -> elided <- ValueSome a0
                                 | ValueSome 1L, _ -> elided <- ValueSome a1
@@ -518,11 +518,11 @@ module InstCombine =
                                             | ValueSome c1 ->
                                                 let prod = c1 * k
                                                 if prod = 0L then
-                                                    cur <- { cur with Op = Const (CInt 0L); Args = [||]; Effect = Pure }
+                                                    cur <- { cur with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
                                                 elif prod = 1L then
                                                     elided <- ValueSome d0.Args.[0]
                                                 else
-                                                    let cNew = emitConst (CInt prod) cur.RegClass
+                                                    let cNew = emitConst (ConstVal.CInt prod) cur.RegClass
                                                     cur <- { cur with Args = [| d0.Args.[0]; cNew |] }
                                                 didRewrite <- true
                                                 reassociated <- true
@@ -531,14 +531,14 @@ module InstCombine =
                                     if not reassociated then
                                         match pow2Shift k with
                                         | ValueSome sh ->
-                                            let shReg = emitConst (CInt (int64 sh)) cur.RegClass
+                                            let shReg = emitConst (ConstVal.CInt (int64 sh)) cur.RegClass
                                             cur <- { cur with Op = Shl; Args = [| a0; shReg |] }
                                             didRewrite <- true
                                         | ValueNone -> ()
                                 | ValueSome k, ValueNone ->
                                     match pow2Shift k with
                                     | ValueSome sh ->
-                                        let shReg = emitConst (CInt (int64 sh)) cur.RegClass
+                                        let shReg = emitConst (ConstVal.CInt (int64 sh)) cur.RegClass
                                         cur <- { cur with Op = Shl; Args = [| a1; shReg |] }
                                         didRewrite <- true
                                     | ValueNone ->
@@ -556,7 +556,7 @@ module InstCombine =
                             | SRem | URem when cur.Args.Length = 2 ->
                                 match tryIntConst cur.Args.[1] with
                                 | ValueSome 1L ->
-                                    cur <- { cur with Op = Const (CInt 0L); Args = [||]; Effect = Pure }
+                                    cur <- { cur with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
                                     didRewrite <- true
                                 | _ -> ()
 
@@ -569,7 +569,7 @@ module InstCombine =
                                 else
                                     match tryIntConst a0, tryIntConst a1 with
                                     | ValueSome 0L, _ | _, ValueSome 0L ->
-                                        cur <- { cur with Op = Const (CInt 0L); Args = [||]; Effect = Pure }
+                                        cur <- { cur with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
                                         didRewrite <- true
                                     | _, ValueSome -1L -> elided <- ValueSome a0
                                     | ValueSome -1L, _ -> elided <- ValueSome a1
@@ -582,7 +582,7 @@ module InstCombine =
                                             match tryIntConst d0.Args.[1] with
                                             | ValueSome c1 ->
                                                 let comb = c1 &&& c2
-                                                let cNew = emitConst (CInt comb) cur.RegClass
+                                                let cNew = emitConst (ConstVal.CInt comb) cur.RegClass
                                                 cur <- { cur with Args = [| d0.Args.[0]; cNew |] }
                                                 didRewrite <- true
                                             | ValueNone -> ()
@@ -590,7 +590,7 @@ module InstCombine =
                                     | _ ->
                                         match tryBoolConst a0, tryBoolConst a1 with
                                         | ValueSome false, _ | _, ValueSome false ->
-                                            cur <- { cur with Op = Const (CBool false); Args = [||]; Effect = Pure }
+                                            cur <- { cur with Op = Const (ConstVal.CBool false); Args = [||]; Effect = Pure }
                                             didRewrite <- true
                                         | _, ValueSome true -> elided <- ValueSome a0
                                         | ValueSome true, _ -> elided <- ValueSome a1
@@ -607,7 +607,7 @@ module InstCombine =
                                     | _, ValueSome 0L -> elided <- ValueSome a0
                                     | ValueSome 0L, _ -> elided <- ValueSome a1
                                     | ValueSome -1L, _ | _, ValueSome -1L ->
-                                        cur <- { cur with Op = Const (CInt -1L); Args = [||]; Effect = Pure }
+                                        cur <- { cur with Op = Const (ConstVal.CInt -1L); Args = [||]; Effect = Pure }
                                         didRewrite <- true
                                     | ValueSome _, ValueNone ->
                                         cur <- { cur with Args = [| a1; a0 |] }
@@ -618,7 +618,7 @@ module InstCombine =
                                             match tryIntConst d0.Args.[1] with
                                             | ValueSome c1 ->
                                                 let comb = c1 ||| c2
-                                                let cNew = emitConst (CInt comb) cur.RegClass
+                                                let cNew = emitConst (ConstVal.CInt comb) cur.RegClass
                                                 cur <- { cur with Args = [| d0.Args.[0]; cNew |] }
                                                 didRewrite <- true
                                             | ValueNone -> ()
@@ -628,7 +628,7 @@ module InstCombine =
                                         | _, ValueSome false -> elided <- ValueSome a0
                                         | ValueSome false, _ -> elided <- ValueSome a1
                                         | ValueSome true, _ | _, ValueSome true ->
-                                            cur <- { cur with Op = Const (CBool true); Args = [||]; Effect = Pure }
+                                            cur <- { cur with Op = Const (ConstVal.CBool true); Args = [||]; Effect = Pure }
                                             didRewrite <- true
                                         | _ -> ()
 
@@ -637,7 +637,7 @@ module InstCombine =
                                 let a0 = cur.Args.[0]
                                 let a1 = cur.Args.[1]
                                 if sameVReg a0 a1 then
-                                    let zeroConst = if isKnownBool a0 then CBool false else CInt 0L
+                                    let zeroConst = if isKnownBool a0 then ConstVal.CBool false else ConstVal.CInt 0L
                                     cur <- { cur with Op = Const zeroConst; Args = [||]; Effect = Pure }
                                     didRewrite <- true
                                 else
@@ -661,7 +661,7 @@ module InstCombine =
                                                 let comb = c1 ^^^ c2
                                                 if comb = 0L then elided <- ValueSome d0.Args.[0]
                                                 else
-                                                    let cNew = emitConst (CInt comb) cur.RegClass
+                                                    let cNew = emitConst (ConstVal.CInt comb) cur.RegClass
                                                     cur <- { cur with Args = [| d0.Args.[0]; cNew |] }
                                                     didRewrite <- true
                                             | ValueNone -> ()
@@ -685,14 +685,14 @@ module InstCombine =
                                 match tryIntConst a0, tryIntConst a1 with
                                 | _, ValueSome 0L -> elided <- ValueSome a0
                                 | ValueSome 0L, _ ->
-                                    cur <- { cur with Op = Const (CInt 0L); Args = [||]; Effect = Pure }
+                                    cur <- { cur with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
                                     didRewrite <- true
                                 | _, ValueSome c2 when config.EnableReassociation && c2 >= 0L && c2 < 64L ->
                                     match lookupDef a0 with
                                     | ValueSome d0 when d0.Op = cur.Op && d0.Args.Length = 2 ->
                                         match tryIntConst d0.Args.[1] with
                                         | ValueSome c1 when c1 >= 0L && c1 + c2 < 64L ->
-                                            let cNew = emitConst (CInt (c1 + c2)) cur.RegClass
+                                            let cNew = emitConst (ConstVal.CInt (c1 + c2)) cur.RegClass
                                             cur <- { cur with Args = [| d0.Args.[0]; cNew |] }
                                             didRewrite <- true
                                         | _ -> ()
@@ -708,9 +708,9 @@ module InstCombine =
                                     elided <- ValueSome tVal
                                 else
                                     match lookupConst c with
-                                    | ValueSome (CBool true) -> elided <- ValueSome tVal
-                                    | ValueSome (CBool false) -> elided <- ValueSome fVal
-                                    | ValueSome (CInt k) -> elided <- ValueSome (if k <> 0L then tVal else fVal)
+                                    | ValueSome (ConstVal.CBool true) -> elided <- ValueSome tVal
+                                    | ValueSome (ConstVal.CBool false) -> elided <- ValueSome fVal
+                                    | ValueSome (ConstVal.CInt k) -> elided <- ValueSome (if k <> 0L then tVal else fVal)
                                     | _ ->
                                         // select(!c, a, b) -> select(c, b, a)
                                         match lookupDef c with
@@ -722,11 +722,11 @@ module InstCombine =
                             // --- Integer Comparisons cmp(x, x) ---
                             | CmpEq | CmpLe | CmpGe when cur.Args.Length = 2 ->
                                 if sameVReg cur.Args.[0] cur.Args.[1] then
-                                    cur <- { cur with Op = Const (CBool true); Args = [||]; Effect = Pure }
+                                    cur <- { cur with Op = Const (ConstVal.CBool true); Args = [||]; Effect = Pure }
                                     didRewrite <- true
                             | CmpNe | CmpLt | CmpGt when cur.Args.Length = 2 ->
                                 if sameVReg cur.Args.[0] cur.Args.[1] then
-                                    cur <- { cur with Op = Const (CBool false); Args = [||]; Effect = Pure }
+                                    cur <- { cur with Op = Const (ConstVal.CBool false); Args = [||]; Effect = Pure }
                                     didRewrite <- true
 
                             // --- Integer Min / Max absorption ---
@@ -748,7 +748,7 @@ module InstCombine =
                                         elif d0.Op = Min then
                                             match tryIntConst a1, tryIntConst d0.Args.[1] with
                                             | ValueSome c2, ValueSome c1 ->
-                                                let cNew = emitConst (CInt (if c1 < c2 then c1 else c2)) cur.RegClass
+                                                let cNew = emitConst (ConstVal.CInt (if c1 < c2 then c1 else c2)) cur.RegClass
                                                 cur <- { cur with Args = [| d0.Args.[0]; cNew |] }
                                                 didRewrite <- true
                                                 handled <- true
@@ -781,7 +781,7 @@ module InstCombine =
                                         elif d0.Op = Max then
                                             match tryIntConst a1, tryIntConst d0.Args.[1] with
                                             | ValueSome c2, ValueSome c1 ->
-                                                let cNew = emitConst (CInt (if c1 > c2 then c1 else c2)) cur.RegClass
+                                                let cNew = emitConst (ConstVal.CInt (if c1 > c2 then c1 else c2)) cur.RegClass
                                                 cur <- { cur with Args = [| d0.Args.[0]; cNew |] }
                                                 didRewrite <- true
                                                 handled <- true
@@ -838,7 +838,7 @@ module InstCombine =
                                                 let sum = c1 + c2
                                                 if sum = 0.0 then elided <- ValueSome d0.Args.[0]
                                                 else
-                                                    let cNew = emitConst (CFloat sum) cur.RegClass
+                                                    let cNew = emitConst (ConstVal.CFloat sum) cur.RegClass
                                                     cur <- { cur with Args = [| d0.Args.[0]; cNew |] }
                                                     didRewrite <- true
                                             | _ -> ()
@@ -848,7 +848,7 @@ module InstCombine =
                                                 let diff = c2 - c1
                                                 if diff = 0.0 then elided <- ValueSome d0.Args.[0]
                                                 else
-                                                    let cNew = emitConst (CFloat diff) cur.RegClass
+                                                    let cNew = emitConst (ConstVal.CFloat diff) cur.RegClass
                                                     cur <- { cur with Args = [| d0.Args.[0]; cNew |] }
                                                     didRewrite <- true
                                             | _ -> ()
@@ -862,7 +862,7 @@ module InstCombine =
                                 let mutable handled = false
                                 if allowFastFp then
                                     if sameVReg a0 a1 then
-                                        cur <- { cur with Op = Const (CFloat 0.0); Args = [||]; Effect = Pure }
+                                        cur <- { cur with Op = Const (ConstVal.CFloat 0.0); Args = [||]; Effect = Pure }
                                         didRewrite <- true
                                         handled <- true
                                     else
@@ -885,7 +885,7 @@ module InstCombine =
                                             | _ ->
                                                 match tryFloatConst a1 with
                                                 | ValueSome fc when not (SsaGraph.isFloatNan fc) ->
-                                                    emitConst (CFloat (-fc)) cur.RegClass
+                                                    emitConst (ConstVal.CFloat (-fc)) cur.RegClass
                                                 | _ ->
                                                     emitNewHelper FNeg [| a1 |] cur.RegClass
                                         let newOp, newArgs = makeFma d0.Args.[0] d0.Args.[1] negC
@@ -902,7 +902,7 @@ module InstCombine =
                                                 | _ ->
                                                     match tryFloatConst d1.Args.[0] with
                                                     | ValueSome fa when not (SsaGraph.isFloatNan fa) ->
-                                                        emitConst (CFloat (-fa)) cur.RegClass
+                                                        emitConst (ConstVal.CFloat (-fa)) cur.RegClass
                                                     | _ ->
                                                         emitNewHelper FNeg [| d1.Args.[0] |] cur.RegClass
                                             let newOp, newArgs = makeFma negA d1.Args.[1] a0
@@ -918,7 +918,7 @@ module InstCombine =
                                             let diff = c1 - c2
                                             if diff = 0.0 then elided <- ValueSome d0.Args.[0]
                                             else
-                                                let cNew = emitConst (CFloat diff) cur.RegClass
+                                                let cNew = emitConst (ConstVal.CFloat diff) cur.RegClass
                                                 cur <- { cur with Op = FAdd; Args = [| d0.Args.[0]; cNew |] }
                                                 didRewrite <- true
                                         | _ -> ()
@@ -930,10 +930,10 @@ module InstCombine =
                                 let a1 = cur.Args.[1]
                                 match tryFloatConst a0, tryFloatConst a1 with
                                 | ValueSome f0, _ when f0 = 0.0 ->
-                                    cur <- { cur with Op = Const (CFloat 0.0); Args = [||]; Effect = Pure }
+                                    cur <- { cur with Op = Const (ConstVal.CFloat 0.0); Args = [||]; Effect = Pure }
                                     didRewrite <- true
                                 | _, ValueSome f1 when f1 = 0.0 ->
-                                    cur <- { cur with Op = Const (CFloat 0.0); Args = [||]; Effect = Pure }
+                                    cur <- { cur with Op = Const (ConstVal.CFloat 0.0); Args = [||]; Effect = Pure }
                                     didRewrite <- true
                                 | _, ValueSome f1 when f1 = 1.0 -> elided <- ValueSome a0
                                 | ValueSome f0, _ when f0 = 1.0 -> elided <- ValueSome a1
@@ -954,7 +954,7 @@ module InstCombine =
                                             let prod = c1 * c2
                                             if prod = 1.0 then elided <- ValueSome d0.Args.[0]
                                             else
-                                                let cNew = emitConst (CFloat prod) cur.RegClass
+                                                let cNew = emitConst (ConstVal.CFloat prod) cur.RegClass
                                                 cur <- { cur with Args = [| d0.Args.[0]; cNew |] }
                                                 didRewrite <- true
                                         | _ -> ()
@@ -973,7 +973,7 @@ module InstCombine =
                                 | ValueSome c when c <> 0.0 && isFiniteFloat c ->
                                     let recip = 1.0 / c
                                     if isFiniteFloat recip && recip <> 0.0 then
-                                        let rReg = emitConst (CFloat recip) cur.RegClass
+                                        let rReg = emitConst (ConstVal.CFloat recip) cur.RegClass
                                         cur <- { cur with Op = FMul; Args = [| a0; rReg |] }
                                         didRewrite <- true
                                 | _ -> ()
@@ -981,11 +981,11 @@ module InstCombine =
                             // --- Floating-Point Comparisons (Fast only) ---
                             | FCmpEq | FCmpLe | FCmpGe when allowFastFp && cur.Args.Length = 2 ->
                                 if sameVReg cur.Args.[0] cur.Args.[1] then
-                                    cur <- { cur with Op = Const (CBool true); Args = [||]; Effect = Pure }
+                                    cur <- { cur with Op = Const (ConstVal.CBool true); Args = [||]; Effect = Pure }
                                     didRewrite <- true
                             | FCmpNe | FCmpLt | FCmpGt when allowFastFp && cur.Args.Length = 2 ->
                                 if sameVReg cur.Args.[0] cur.Args.[1] then
-                                    cur <- { cur with Op = Const (CBool false); Args = [||]; Effect = Pure }
+                                    cur <- { cur with Op = Const (ConstVal.CBool false); Args = [||]; Effect = Pure }
                                     didRewrite <- true
 
                             // --- Floating-Point Min / Max / Clamp Absorption (Fast only) ---
@@ -1006,7 +1006,7 @@ module InstCombine =
                                                 else
                                                     match tryFloatConst other, tryFloatConst d.Args.[1] with
                                                     | ValueSome c2, ValueSome c1 when isFiniteFloat c1 && isFiniteFloat c2 ->
-                                                        let cNew = emitConst (CFloat (if c1 < c2 then c1 else c2)) cur.RegClass
+                                                        let cNew = emitConst (ConstVal.CFloat (if c1 < c2 then c1 else c2)) cur.RegClass
                                                         cur <- { cur with Args = [| d.Args.[0]; cNew |] }
                                                         didRewrite <- true
                                                         handled <- true
@@ -1050,7 +1050,7 @@ module InstCombine =
                                                 else
                                                     match tryFloatConst other, tryFloatConst d.Args.[1] with
                                                     | ValueSome c2, ValueSome c1 when isFiniteFloat c1 && isFiniteFloat c2 ->
-                                                        let cNew = emitConst (CFloat (if c1 > c2 then c1 else c2)) cur.RegClass
+                                                        let cNew = emitConst (ConstVal.CFloat (if c1 > c2 then c1 else c2)) cur.RegClass
                                                         cur <- { cur with Args = [| d.Args.[0]; cNew |] }
                                                         didRewrite <- true
                                                         handled <- true

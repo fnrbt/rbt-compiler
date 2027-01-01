@@ -261,9 +261,9 @@ module Sccp =
                     | Select when ins.Args.Length = 3 ->
                         match argVal 0 with
                         | LatticeVal.Top -> LatticeVal.Top
-                        | LatticeVal.Const (CBool true) -> argVal 1
-                        | LatticeVal.Const (CBool false) -> argVal 2
-                        | LatticeVal.Const (CInt c) -> if c <> 0L then argVal 1 else argVal 2
+                        | LatticeVal.Const (ConstVal.CBool true) -> argVal 1
+                        | LatticeVal.Const (ConstVal.CBool false) -> argVal 2
+                        | LatticeVal.Const (ConstVal.CInt c) -> if c <> 0L then argVal 1 else argVal 2
                         | _ -> meet (argVal 1) (argVal 2)
                     | _ when ins.Effect <> Pure && ins.Effect <> MayTrap -> LatticeVal.Bottom
                     | _ ->
@@ -274,18 +274,18 @@ module Sccp =
                         let absorbed =
                             if sameBin then
                                 match ins.Op with
-                                | Sub | Xor -> ValueSome (LatticeVal.Const (CInt 0L))
-                                | CmpEq | CmpLe | CmpGe -> ValueSome (LatticeVal.Const (CBool true))
-                                | CmpNe | CmpLt | CmpGt -> ValueSome (LatticeVal.Const (CBool false))
+                                | Sub | Xor -> ValueSome (LatticeVal.Const (ConstVal.CInt 0L))
+                                | CmpEq | CmpLe | CmpGe -> ValueSome (LatticeVal.Const (ConstVal.CBool true))
+                                | CmpNe | CmpLt | CmpGt -> ValueSome (LatticeVal.Const (ConstVal.CBool false))
                                 | _ -> ValueNone
                             elif ins.Args.Length = 2 then
                                 match ins.Op, argVal 0, argVal 1 with
-                                | Mul, LatticeVal.Const (CInt 0L), _ | Mul, _, LatticeVal.Const (CInt 0L) -> ValueSome (LatticeVal.Const (CInt 0L))
-                                | And, LatticeVal.Const (CInt 0L), _ | And, _, LatticeVal.Const (CInt 0L) -> ValueSome (LatticeVal.Const (CInt 0L))
-                                | And, LatticeVal.Const (CBool false), _ | And, _, LatticeVal.Const (CBool false) -> ValueSome (LatticeVal.Const (CBool false))
-                                | Or, LatticeVal.Const (CInt -1L), _ | Or, _, LatticeVal.Const (CInt -1L) -> ValueSome (LatticeVal.Const (CInt -1L))
-                                | Or, LatticeVal.Const (CBool true), _ | Or, _, LatticeVal.Const (CBool true) -> ValueSome (LatticeVal.Const (CBool true))
-                                | Shl, LatticeVal.Const (CInt 0L), _ | LShr, LatticeVal.Const (CInt 0L), _ | AShr, LatticeVal.Const (CInt 0L), _ -> ValueSome (LatticeVal.Const (CInt 0L))
+                                | Mul, LatticeVal.Const (ConstVal.CInt 0L), _ | Mul, _, LatticeVal.Const (ConstVal.CInt 0L) -> ValueSome (LatticeVal.Const (ConstVal.CInt 0L))
+                                | And, LatticeVal.Const (ConstVal.CInt 0L), _ | And, _, LatticeVal.Const (ConstVal.CInt 0L) -> ValueSome (LatticeVal.Const (ConstVal.CInt 0L))
+                                | And, LatticeVal.Const (ConstVal.CBool false), _ | And, _, LatticeVal.Const (ConstVal.CBool false) -> ValueSome (LatticeVal.Const (ConstVal.CBool false))
+                                | Or, LatticeVal.Const (ConstVal.CInt -1L), _ | Or, _, LatticeVal.Const (ConstVal.CInt -1L) -> ValueSome (LatticeVal.Const (ConstVal.CInt -1L))
+                                | Or, LatticeVal.Const (ConstVal.CBool true), _ | Or, _, LatticeVal.Const (ConstVal.CBool true) -> ValueSome (LatticeVal.Const (ConstVal.CBool true))
+                                | Shl, LatticeVal.Const (ConstVal.CInt 0L), _ | LShr, LatticeVal.Const (ConstVal.CInt 0L), _ | AShr, LatticeVal.Const (ConstVal.CInt 0L), _ -> ValueSome (LatticeVal.Const (ConstVal.CInt 0L))
                                 | _ -> ValueNone
                             else ValueNone
 
@@ -325,9 +325,9 @@ module Sccp =
                         if vi >= 0 && vi < vCount then lat.[vi] else LatticeVal.Bottom
                     match cv with
                     | LatticeVal.Top -> ()
-                    | LatticeVal.Const (CBool true) -> enqueueEdge blkIdx ti
-                    | LatticeVal.Const (CBool false) -> enqueueEdge blkIdx fi
-                    | LatticeVal.Const (CInt v) -> if v <> 0L then enqueueEdge blkIdx ti else enqueueEdge blkIdx fi
+                    | LatticeVal.Const (ConstVal.CBool true) -> enqueueEdge blkIdx ti
+                    | LatticeVal.Const (ConstVal.CBool false) -> enqueueEdge blkIdx fi
+                    | LatticeVal.Const (ConstVal.CInt v) -> if v <> 0L then enqueueEdge blkIdx ti else enqueueEdge blkIdx fi
                     | _ ->
                         enqueueEdge blkIdx ti
                         enqueueEdge blkIdx fi
@@ -430,12 +430,12 @@ module Sccp =
 
         let tryGetIntConst (v: VRegId) : int64 voption =
             match DenseMap.tryGet constOf (SsaGraph.resolveAlias repl v) with
-            | ValueSome (CInt c) -> ValueSome c
+            | ValueSome (ConstVal.CInt c) -> ValueSome c
             | _ -> ValueNone
 
         let tryGetBoolConst (v: VRegId) : bool voption =
             match DenseMap.tryGet constOf (SsaGraph.resolveAlias repl v) with
-            | ValueSome (CBool b) -> ValueSome b
+            | ValueSome (ConstVal.CBool b) -> ValueSome b
             | _ -> ValueNone
 
         let cfg = SsaGraph.toCfgView fn
@@ -609,7 +609,7 @@ module Sccp =
                                         | _ -> ()
                                     | Sub when rewritten.Args.Length = 2 ->
                                         if VRegId.index rewritten.Args.[0] = VRegId.index rewritten.Args.[1] then
-                                            rewritten <- { rewritten with Op = Const (CInt 0L); Args = [||]; Effect = Pure }
+                                            rewritten <- { rewritten with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
                                         else
                                             match tryGetIntConst rewritten.Args.[1] with
                                             | ValueSome 0L -> elidedToCopy <- ValueSome rewritten.Args.[0]
@@ -617,7 +617,7 @@ module Sccp =
                                     | Mul when rewritten.Args.Length = 2 ->
                                         match tryGetIntConst rewritten.Args.[0], tryGetIntConst rewritten.Args.[1] with
                                         | ValueSome 0L, _ | _, ValueSome 0L ->
-                                            rewritten <- { rewritten with Op = Const (CInt 0L); Args = [||]; Effect = Pure }
+                                            rewritten <- { rewritten with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
                                         | _, ValueSome 1L -> elidedToCopy <- ValueSome rewritten.Args.[0]
                                         | ValueSome 1L, _ -> elidedToCopy <- ValueSome rewritten.Args.[1]
                                         | _, ValueSome -1L ->
@@ -627,13 +627,13 @@ module Sccp =
                                         | _, ValueSome c when config.EnableStrengthReduction ->
                                             match pow2Shift c with
                                             | ValueSome sh ->
-                                                let shReg = emitConst (CInt (int64 sh)) rewritten.RegClass
+                                                let shReg = emitConst (ConstVal.CInt (int64 sh)) rewritten.RegClass
                                                 rewritten <- { rewritten with Op = Shl; Args = [| rewritten.Args.[0]; shReg |]; Effect = Pure }
                                             | ValueNone -> ()
                                         | ValueSome c, _ when config.EnableStrengthReduction ->
                                             match pow2Shift c with
                                             | ValueSome sh ->
-                                                let shReg = emitConst (CInt (int64 sh)) rewritten.RegClass
+                                                let shReg = emitConst (ConstVal.CInt (int64 sh)) rewritten.RegClass
                                                 rewritten <- { rewritten with Op = Shl; Args = [| rewritten.Args.[1]; shReg |]; Effect = Pure }
                                             | ValueNone -> ()
                                         | _ -> ()
@@ -644,7 +644,7 @@ module Sccp =
                                     | SRem | URem when rewritten.Args.Length = 2 ->
                                         match tryGetIntConst rewritten.Args.[1] with
                                         | ValueSome 1L ->
-                                            rewritten <- { rewritten with Op = Const (CInt 0L); Args = [||]; Effect = Pure }
+                                            rewritten <- { rewritten with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
                                         | _ -> ()
                                     | And when rewritten.Args.Length = 2 ->
                                         if VRegId.index rewritten.Args.[0] = VRegId.index rewritten.Args.[1] then
@@ -652,7 +652,7 @@ module Sccp =
                                         else
                                             match tryGetIntConst rewritten.Args.[0], tryGetIntConst rewritten.Args.[1] with
                                             | ValueSome 0L, _ | _, ValueSome 0L ->
-                                                rewritten <- { rewritten with Op = Const (CInt 0L); Args = [||]; Effect = Pure }
+                                                rewritten <- { rewritten with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
                                             | _, ValueSome -1L -> elidedToCopy <- ValueSome rewritten.Args.[0]
                                             | ValueSome -1L, _ -> elidedToCopy <- ValueSome rewritten.Args.[1]
                                             | _, ValueSome m2 ->
@@ -663,9 +663,9 @@ module Sccp =
                                                     | ValueSome m1 ->
                                                         let folded = m1 &&& m2
                                                         if folded = 0L then
-                                                            rewritten <- { rewritten with Op = Const (CInt 0L); Args = [||]; Effect = Pure }
+                                                            rewritten <- { rewritten with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
                                                         else
-                                                            let mReg = emitConst (CInt folded) rewritten.RegClass
+                                                            let mReg = emitConst (ConstVal.CInt folded) rewritten.RegClass
                                                             rewritten <- { rewritten with Op = And; Args = [| d.Args.[0]; mReg |]; Effect = Pure }
                                                     | ValueNone -> ()
                                                 | _ -> ()
@@ -676,7 +676,7 @@ module Sccp =
                                         else
                                             match tryGetIntConst rewritten.Args.[0], tryGetIntConst rewritten.Args.[1] with
                                             | ValueSome -1L, _ | _, ValueSome -1L ->
-                                                rewritten <- { rewritten with Op = Const (CInt -1L); Args = [||]; Effect = Pure }
+                                                rewritten <- { rewritten with Op = Const (ConstVal.CInt -1L); Args = [||]; Effect = Pure }
                                             | _, ValueSome 0L -> elidedToCopy <- ValueSome rewritten.Args.[0]
                                             | ValueSome 0L, _ -> elidedToCopy <- ValueSome rewritten.Args.[1]
                                             | _, ValueSome m2 ->
@@ -685,14 +685,14 @@ module Sccp =
                                                     match tryGetIntConst d.Args.[1] with
                                                     | ValueSome m1 ->
                                                         let folded = m1 ||| m2
-                                                        let mReg = emitConst (CInt folded) rewritten.RegClass
+                                                        let mReg = emitConst (ConstVal.CInt folded) rewritten.RegClass
                                                         rewritten <- { rewritten with Op = Or; Args = [| d.Args.[0]; mReg |]; Effect = Pure }
                                                     | ValueNone -> ()
                                                 | _ -> ()
                                             | _ -> ()
                                     | Xor when rewritten.Args.Length = 2 ->
                                         if VRegId.index rewritten.Args.[0] = VRegId.index rewritten.Args.[1] then
-                                            rewritten <- { rewritten with Op = Const (CInt 0L); Args = [||]; Effect = Pure }
+                                            rewritten <- { rewritten with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
                                         else
                                             match tryGetIntConst rewritten.Args.[0], tryGetIntConst rewritten.Args.[1] with
                                             | _, ValueSome 0L -> elidedToCopy <- ValueSome rewritten.Args.[0]
@@ -707,7 +707,7 @@ module Sccp =
                                             | ValueSome d when d.Op = shiftOp && d.Args.Length = 2 ->
                                                 match tryGetIntConst d.Args.[1] with
                                                 | ValueSome k1 when k1 >= 0L && k1 + k2 < 64L ->
-                                                    let sReg = emitConst (CInt (k1 + k2)) rewritten.RegClass
+                                                    let sReg = emitConst (ConstVal.CInt (k1 + k2)) rewritten.RegClass
                                                     rewritten <- { rewritten with Op = shiftOp; Args = [| d.Args.[0]; sReg |]; Effect = Pure }
                                                 | _ -> ()
                                             | _ -> ()

@@ -90,7 +90,7 @@ module MemOpt =
         match lookupDef v with
         | ValueSome d ->
             match d.Op with
-            | Const (CInt k) -> ValueSome k
+            | Const (ConstVal.CInt k) -> ValueSome k
             | _ -> ValueNone
         | ValueNone -> ValueNone
 
@@ -107,7 +107,7 @@ module MemOpt =
                 | Copy when d.Args.Length = 1 ->
                     cur <- d.Args.[0]
                     steps <- steps + 1
-                | Const (CInt k) ->
+                | Const (ConstVal.CInt k) ->
                     off <- off + k
                     cur <- VRegId.invalid
                     running <- false

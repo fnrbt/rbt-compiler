@@ -131,9 +131,9 @@ module Gvn =
 
         let cKind, cInt, cFlt =
             match effOp with
-            | Const (CInt v) -> 1uy, v, 0.0
-            | Const (CBool b) -> 2uy, (if b then 1L else 0L), 0.0
-            | Const (CFloat f) -> 3uy, 0L, f
+            | Const (ConstVal.CInt v) -> 1uy, v, 0.0
+            | Const (ConstVal.CBool b) -> 2uy, (if b then 1L else 0L), 0.0
+            | Const (ConstVal.CFloat f) -> 3uy, 0L, f
             | _ -> 0uy, 0L, 0.0
 
         let customOpt =
@@ -178,7 +178,7 @@ module Gvn =
         else
             let floatOk =
                 if a.ConstKind = 3uy then
-                    SsaGraph.constEquals (CFloat a.ConstFloat) (CFloat b.ConstFloat)
+                    SsaGraph.constEquals (ConstVal.CFloat a.ConstFloat) (ConstVal.CFloat b.ConstFloat)
                 else true
             if not floatOk then false
             else

@@ -9,7 +9,7 @@ namespace Rbt.Compiler.Core
 // operate natively on a single shared IR parameterized by target `'CustomOp`.
 // =============================================================================
 
-[<Struct>]
+[<Struct; RequireQualifiedAccess>]
 type ConstVal =
     | CInt of intVal: int64
     | CBool of boolVal: bool
@@ -137,9 +137,9 @@ module SsaGraph =
     /// Exact constant equality (IEEE-754 safe: NaN <> NaN, +0.0 <> -0.0).
     let constEquals (a: ConstVal) (b: ConstVal) : bool =
         match a, b with
-        | CInt x, CInt y -> x = y
-        | CBool x, CBool y -> x = y
-        | CFloat x, CFloat y ->
+        | ConstVal.CInt x, ConstVal.CInt y -> x = y
+        | ConstVal.CBool x, ConstVal.CBool y -> x = y
+        | ConstVal.CFloat x, ConstVal.CFloat y ->
             if isFloatNan x || isFloatNan y then false
             elif x = 0.0 && y = 0.0 then isFloatNegZero x = isFloatNegZero y
             else x = y
@@ -486,190 +486,190 @@ module SsaGraph =
         | Copy when args.Length = 1 -> ValueSome args.[0]
         | Neg when args.Length = 1 ->
             match args.[0] with
-            | CInt a -> ValueSome (CInt (-a))
+            | ConstVal.CInt a -> ValueSome (ConstVal.CInt (-a))
             | _ -> ValueNone
         | BitNot when args.Length = 1 ->
             match args.[0] with
-            | CInt a -> ValueSome (CInt (~~~a))
-            | CBool b -> ValueSome (CBool (not b))
+            | ConstVal.CInt a -> ValueSome (ConstVal.CInt (~~~a))
+            | ConstVal.CBool b -> ValueSome (ConstVal.CBool (not b))
             | _ -> ValueNone
         | FNeg when args.Length = 1 ->
             match args.[0] with
-            | CFloat a -> if isFloatNan a then ValueNone else ValueSome (CFloat (-a))
+            | ConstVal.CFloat a -> if isFloatNan a then ValueNone else ValueSome (ConstVal.CFloat (-a))
             | _ -> ValueNone
         | Add when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b -> ValueSome (CInt (a + b))
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CInt (a + b))
             | _ -> ValueNone
         | Sub when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b -> ValueSome (CInt (a - b))
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CInt (a - b))
             | _ -> ValueNone
         | Mul when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b -> ValueSome (CInt (a * b))
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CInt (a * b))
             | _ -> ValueNone
         | SDiv when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b when b <> 0L && not (a = int64Min && b = -1L) -> ValueSome (CInt (a / b))
+            | ConstVal.CInt a, ConstVal.CInt b when b <> 0L && not (a = int64Min && b = -1L) -> ValueSome (ConstVal.CInt (a / b))
             | _ -> ValueNone
         | SRem when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b when b <> 0L && not (a = int64Min && b = -1L) -> ValueSome (CInt (a % b))
+            | ConstVal.CInt a, ConstVal.CInt b when b <> 0L && not (a = int64Min && b = -1L) -> ValueSome (ConstVal.CInt (a % b))
             | _ -> ValueNone
         | UDiv when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b when b <> 0L -> ValueSome (CInt (int64 (uint64 a / uint64 b)))
+            | ConstVal.CInt a, ConstVal.CInt b when b <> 0L -> ValueSome (ConstVal.CInt (int64 (uint64 a / uint64 b)))
             | _ -> ValueNone
         | URem when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b when b <> 0L -> ValueSome (CInt (int64 (uint64 a % uint64 b)))
+            | ConstVal.CInt a, ConstVal.CInt b when b <> 0L -> ValueSome (ConstVal.CInt (int64 (uint64 a % uint64 b)))
             | _ -> ValueNone
         | And when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b -> ValueSome (CInt (a &&& b))
-            | CBool a, CBool b -> ValueSome (CBool (a && b))
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CInt (a &&& b))
+            | ConstVal.CBool a, ConstVal.CBool b -> ValueSome (ConstVal.CBool (a && b))
             | _ -> ValueNone
         | Or when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b -> ValueSome (CInt (a ||| b))
-            | CBool a, CBool b -> ValueSome (CBool (a || b))
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CInt (a ||| b))
+            | ConstVal.CBool a, ConstVal.CBool b -> ValueSome (ConstVal.CBool (a || b))
             | _ -> ValueNone
         | Xor when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b -> ValueSome (CInt (a ^^^ b))
-            | CBool a, CBool b -> ValueSome (CBool (a <> b))
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CInt (a ^^^ b))
+            | ConstVal.CBool a, ConstVal.CBool b -> ValueSome (ConstVal.CBool (a <> b))
             | _ -> ValueNone
         | Shl when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b when b >= 0L && b < 64L -> ValueSome (CInt (a <<< int b))
+            | ConstVal.CInt a, ConstVal.CInt b when b >= 0L && b < 64L -> ValueSome (ConstVal.CInt (a <<< int b))
             | _ -> ValueNone
         | LShr when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b when b >= 0L && b < 64L -> ValueSome (CInt (int64 (uint64 a >>> int b)))
+            | ConstVal.CInt a, ConstVal.CInt b when b >= 0L && b < 64L -> ValueSome (ConstVal.CInt (int64 (uint64 a >>> int b)))
             | _ -> ValueNone
         | AShr when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b when b >= 0L && b < 64L -> ValueSome (CInt (a >>> int b))
+            | ConstVal.CInt a, ConstVal.CInt b when b >= 0L && b < 64L -> ValueSome (ConstVal.CInt (a >>> int b))
             | _ -> ValueNone
         | CmpEq when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b -> ValueSome (CBool (a = b))
-            | CBool a, CBool b -> ValueSome (CBool (a = b))
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CBool (a = b))
+            | ConstVal.CBool a, ConstVal.CBool b -> ValueSome (ConstVal.CBool (a = b))
             | _ -> ValueNone
         | CmpNe when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b -> ValueSome (CBool (a <> b))
-            | CBool a, CBool b -> ValueSome (CBool (a <> b))
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CBool (a <> b))
+            | ConstVal.CBool a, ConstVal.CBool b -> ValueSome (ConstVal.CBool (a <> b))
             | _ -> ValueNone
         | CmpLt when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b -> ValueSome (CBool (a < b))
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CBool (a < b))
             | _ -> ValueNone
         | CmpLe when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b -> ValueSome (CBool (a <= b))
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CBool (a <= b))
             | _ -> ValueNone
         | CmpGt when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b -> ValueSome (CBool (a > b))
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CBool (a > b))
             | _ -> ValueNone
         | CmpGe when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b -> ValueSome (CBool (a >= b))
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CBool (a >= b))
             | _ -> ValueNone
         | FAdd when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CFloat a, CFloat b when not (isFloatNan a) && not (isFloatNan b) ->
+            | ConstVal.CFloat a, ConstVal.CFloat b when not (isFloatNan a) && not (isFloatNan b) ->
                 let r = a + b
-                if isFloatNan r then ValueNone else ValueSome (CFloat r)
+                if isFloatNan r then ValueNone else ValueSome (ConstVal.CFloat r)
             | _ -> ValueNone
         | FSub when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CFloat a, CFloat b when not (isFloatNan a) && not (isFloatNan b) ->
+            | ConstVal.CFloat a, ConstVal.CFloat b when not (isFloatNan a) && not (isFloatNan b) ->
                 let r = a - b
-                if isFloatNan r then ValueNone else ValueSome (CFloat r)
+                if isFloatNan r then ValueNone else ValueSome (ConstVal.CFloat r)
             | _ -> ValueNone
         | FMul when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CFloat a, CFloat b when not (isFloatNan a) && not (isFloatNan b) ->
+            | ConstVal.CFloat a, ConstVal.CFloat b when not (isFloatNan a) && not (isFloatNan b) ->
                 let r = a * b
-                if isFloatNan r then ValueNone else ValueSome (CFloat r)
+                if isFloatNan r then ValueNone else ValueSome (ConstVal.CFloat r)
             | _ -> ValueNone
         | FDiv when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CFloat a, CFloat b when not (isFloatNan a) && not (isFloatNan b) && b <> 0.0 ->
+            | ConstVal.CFloat a, ConstVal.CFloat b when not (isFloatNan a) && not (isFloatNan b) && b <> 0.0 ->
                 let r = a / b
-                if isFloatNan r then ValueNone else ValueSome (CFloat r)
+                if isFloatNan r then ValueNone else ValueSome (ConstVal.CFloat r)
             | _ -> ValueNone
         | Fma when args.Length = 3 ->
             match args.[0], args.[1], args.[2] with
-            | CFloat a, CFloat b, CFloat c when not (isFloatNan a) && not (isFloatNan b) && not (isFloatNan c) ->
+            | ConstVal.CFloat a, ConstVal.CFloat b, ConstVal.CFloat c when not (isFloatNan a) && not (isFloatNan b) && not (isFloatNan c) ->
                 let r = a * b + c
-                if isFloatNan r then ValueNone else ValueSome (CFloat r)
+                if isFloatNan r then ValueNone else ValueSome (ConstVal.CFloat r)
             | _ -> ValueNone
         | FCmpEq when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CFloat a, CFloat b -> ValueSome (CBool (a = b))
+            | ConstVal.CFloat a, ConstVal.CFloat b -> ValueSome (ConstVal.CBool (a = b))
             | _ -> ValueNone
         | FCmpNe when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CFloat a, CFloat b -> ValueSome (CBool (a <> b))
+            | ConstVal.CFloat a, ConstVal.CFloat b -> ValueSome (ConstVal.CBool (a <> b))
             | _ -> ValueNone
         | FCmpLt when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CFloat a, CFloat b -> ValueSome (CBool (a < b))
+            | ConstVal.CFloat a, ConstVal.CFloat b -> ValueSome (ConstVal.CBool (a < b))
             | _ -> ValueNone
         | FCmpLe when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CFloat a, CFloat b -> ValueSome (CBool (a <= b))
+            | ConstVal.CFloat a, ConstVal.CFloat b -> ValueSome (ConstVal.CBool (a <= b))
             | _ -> ValueNone
         | FCmpGt when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CFloat a, CFloat b -> ValueSome (CBool (a > b))
+            | ConstVal.CFloat a, ConstVal.CFloat b -> ValueSome (ConstVal.CBool (a > b))
             | _ -> ValueNone
         | FCmpGe when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CFloat a, CFloat b -> ValueSome (CBool (a >= b))
+            | ConstVal.CFloat a, ConstVal.CFloat b -> ValueSome (ConstVal.CBool (a >= b))
             | _ -> ValueNone
         | Select when args.Length = 3 ->
             match args.[0] with
-            | CBool true -> ValueSome args.[1]
-            | CBool false -> ValueSome args.[2]
-            | CInt c -> ValueSome (if c <> 0L then args.[1] else args.[2])
+            | ConstVal.CBool true -> ValueSome args.[1]
+            | ConstVal.CBool false -> ValueSome args.[2]
+            | ConstVal.CInt c -> ValueSome (if c <> 0L then args.[1] else args.[2])
             | _ -> ValueNone
         | Min when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b -> ValueSome (CInt (if a < b then a else b))
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CInt (if a < b then a else b))
             | _ -> ValueNone
         | Max when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CInt a, CInt b -> ValueSome (CInt (if a > b then a else b))
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CInt (if a > b then a else b))
             | _ -> ValueNone
         | FMin when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CFloat a, CFloat b when not (isFloatNan a) && not (isFloatNan b) ->
-                ValueSome (CFloat (if a < b then a else b))
+            | ConstVal.CFloat a, ConstVal.CFloat b when not (isFloatNan a) && not (isFloatNan b) ->
+                ValueSome (ConstVal.CFloat (if a < b then a else b))
             | _ -> ValueNone
         | FMax when args.Length = 2 ->
             match args.[0], args.[1] with
-            | CFloat a, CFloat b when not (isFloatNan a) && not (isFloatNan b) ->
-                ValueSome (CFloat (if a > b then a else b))
+            | ConstVal.CFloat a, ConstVal.CFloat b when not (isFloatNan a) && not (isFloatNan b) ->
+                ValueSome (ConstVal.CFloat (if a > b then a else b))
             | _ -> ValueNone
         | FClamp when args.Length = 3 ->
             match args.[0], args.[1], args.[2] with
-            | CFloat x, CFloat lo, CFloat hi when not (isFloatNan x) && not (isFloatNan lo) && not (isFloatNan hi) ->
+            | ConstVal.CFloat x, ConstVal.CFloat lo, ConstVal.CFloat hi when not (isFloatNan x) && not (isFloatNan lo) && not (isFloatNan hi) ->
                 let t = if x < lo then lo else x
-                ValueSome (CFloat (if t > hi then hi else t))
+                ValueSome (ConstVal.CFloat (if t > hi then hi else t))
             | _ -> ValueNone
         | Trunc bits when args.Length = 1 ->
             match args.[0] with
-            | CInt v ->
+            | ConstVal.CInt v ->
                 let r =
                     if bits <= 0 then 0L
                     elif bits >= 64 then v
                     else v &&& ((1L <<< bits) - 1L)
-                ValueSome (CInt r)
+                ValueSome (ConstVal.CInt r)
             | _ -> ValueNone
         | Custom c -> traits.EvalConst c args
         | _ -> ValueNone
@@ -721,9 +721,9 @@ module SsaGraph =
                     let ins = blk.Instrs.[ii]
                     mix (uint64 (opTag ins.Op))
                     match ins.Op with
-                    | Const (CInt v) -> mix (uint64 v)
-                    | Const (CBool b) -> mix (if b then 0xBEEFUL else 0xCAFEUL)
-                    | Const (CFloat f) -> mix (uint64 (int64 (f * 1048576.0)))
+                    | Const (ConstVal.CInt v) -> mix (uint64 v)
+                    | Const (ConstVal.CBool b) -> mix (if b then 0xBEEFUL else 0xCAFEUL)
+                    | Const (ConstVal.CFloat f) -> mix (uint64 (int64 (f * 1048576.0)))
                     | _ -> ()
                     mix (uint64 (VRegId.index ins.Dst))
                     let mutable j = 0
