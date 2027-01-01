@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Freestanding pure-F# LLVM Bitcode (.bc) AST, Bitcode v3.7..v21 Reader,
+       Rbt.Compiler.Core SsaFunc lowering + Batch 1+2 optimization pipeline,
+       and Js.Asm.Masm / AotObject native code generator.
+       100% #if RBT clean (zero FCS, zero host/BCL-only dependencies) so both
+       rbt-gpu (DXIL/Apple AIR) and rbtc (C/C++/Rust) share one bitcode reader. -->
+
+  <PropertyGroup>
+    <AssemblyName>Rbt.Compiler.Llvm</AssemblyName>
+    <PackageId>Rbt.Compiler.Llvm</PackageId>
+    <Description>Freestanding pure-F# LLVM Bitcode AST, Bitcode Reader, Rbt.Compiler.Core SSA lowering, and native codegen frontend.</Description>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="LlvmAst.fs" />
+    <Compile Include="LlvmBitcodeReader.fs" />
+    <Compile Include="LlvmToCore.fs" />
+    <Compile Include="LlvmCodeGen.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Core\Compiler.Core.fsproj" />
+    <ProjectReference Include="..\Asm\Asm.fsproj" />
+  </ItemGroup>
+
+</Project>

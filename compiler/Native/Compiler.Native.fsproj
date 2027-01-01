@@ -17,10 +17,12 @@
     <Compile Include="SharedExports.fs" />
     <Compile Include="SharedNoHeap.fs" />
     <Compile Include="SharedLibrary.fs" />
+    <Compile Include="LlvmNativeRunner.fs" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\FSharpFrontend\Core\Compiler.FSharpFrontend.Core.fsproj" />
+    <ProjectReference Include="..\Llvm\Compiler.Llvm.fsproj" />
     <ProjectReference Include="..\Machine\Compiler.Machine.fsproj" />
     <ProjectReference Include="..\Crypto\Compiler.Crypto.fsproj" />
     <ProjectReference Include="..\NativeHost\Compiler.NativeHost.fsproj" />

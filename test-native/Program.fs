@@ -19,6 +19,8 @@ let main args =
         let a = guard "PpcTests" TestCps.PpcTests.runAll
         let b = guard "PpcEmuTests" TestNative.PpcEmuTests.runAll
         if a + b = 0 then 0 else 1
+    elif args = [| "--llvm-test" |] then
+        guard "LlvmFrontendTests" TestNative.LlvmFrontendTests.runAll
     else
         let groups =
             [ "CfgAssemblyTests", TestCps.CfgAssemblyTests.runAll
@@ -47,7 +49,8 @@ let main args =
               "NativeBuiltinsTests", TestNative.NativeBuiltinsTests.runAll
               "NativeHostTests", TestNative.NativeHostTests.runAll
               "PpcEmuTests", TestNative.PpcEmuTests.runAll
-              "OsPreludeProbeTests", TestNative.OsPreludeProbeTests.runAll ]
+              "OsPreludeProbeTests", TestNative.OsPreludeProbeTests.runAll
+              "LlvmFrontendTests", TestNative.LlvmFrontendTests.runAll ]
         let failed = groups |> List.filter (fun (name, run) -> guard name run <> 0) |> List.map fst
         if failed.IsEmpty then
             printfn "test-native: ALL %d GROUPS PASSED" groups.Length

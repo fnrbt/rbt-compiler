@@ -45,6 +45,7 @@
     <Compile Include="StaticScalarGlobalsTests.fs" />
     <Compile Include="HeapEntryRootsTests.fs" />
     <Compile Include="SpanMemoryTests.fs" />
+    <Compile Include="LlvmFrontendTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

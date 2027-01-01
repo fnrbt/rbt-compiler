@@ -44,6 +44,8 @@ let private usage () =
     eprintfn "       rbtc --run [--buffer BYTES] [--dump WORDS] [--entry NAME] [--arg N]... [--define SYM]... FILE..."
     eprintfn "       rbtc --shared [--no-heap] --target x86_64-linux|x86_64-windows [--abi sysv|win64] [--link-object FILE.obj|FILE.lib]... -o OUT.so|OUT.dll [--define SYM]... [--sources-from LISTFILE] FILE..."
     eprintfn "       rbtc --shared [--no-heap] --target x86_64-windows --emit-obj [--abi sysv|win64] -o OUT.obj [--define SYM]... [--sources-from LISTFILE] FILE..."
+    eprintfn "       rbtc --llvm-bc -o OUT.rbo [--target x64|arm64|ppc64|ppc64-be|ppc32|ppc32-be] [--no-opt] FILE.bc"
+    eprintfn "       rbtc --llvm-bc --run [--entry NAME] [--arg N]... [--no-opt] FILE.bc"
     2
 
 /// Options of the other modes, which --shared rejects.
@@ -81,6 +83,8 @@ let main argv =
     let mutable abi = None
     let linkObjects = ResizeArray<string>()
     let mutable emitObj = false
+    let mutable llvmBc = false
+    let mutable noOpt = false
     let mutable nonShared = false
     let mutable i = 0
     let next () =
@@ -109,6 +113,8 @@ let main argv =
             | ".obj" | ".lib" -> linkObjects.Add path
             | _ -> bad <- true
         | "--emit-obj" -> emitObj <- true
+        | "--llvm-bc" -> llvmBc <- true
+        | "--no-opt" -> noOpt <- true
         | "--target" -> target <- Some (next ())
         | "--abi" -> abi <- Some (next ())
         | "--buffer" ->
@@ -131,6 +137,49 @@ let main argv =
         i <- i + 1
     // An unlinked object has no link step to add objects to.
     if emitObj && Array.contains "--link-object" argv then bad <- true
+    if llvmBc then
+        if bad || files.Count <> 1 then usage ()
+        elif run then
+            try
+                let bcBytes = File.ReadAllBytes files.[0]
+                use loaded = LlvmNativeRunner.loadBitcode (not noOpt) bcBytes
+                let r = LlvmNativeRunner.invokeInt64 loaded entry (List.ofSeq args)
+                printfn "result %d" r
+                0
+            with ex ->
+                eprintfn "rbtc: llvm-bc error: %s" ex.Message
+                1
+        else
+            match out with
+            | None -> usage ()
+            | Some outPath ->
+                let parsedArch =
+                    match target with
+                    | None -> Some Js.Asm.Target.current
+                    | Some t -> Js.Asm.Target.parseArch t
+                match parsedArch with
+                | None ->
+                    eprintfn "rbtc: error: unknown --target '%s'" (Option.defaultValue "" target)
+                    2
+                | Some arch ->
+                    Js.Asm.Target.withTarget arch (fun () ->
+                        try
+                            let sw = Diagnostics.Stopwatch.StartNew()
+                            let bcBytes = File.ReadAllBytes files.[0]
+                            match Rbt.Compiler.Llvm.LlvmCodeGen.compileBitcode (not noOpt) bcBytes with
+                            | Error e ->
+                                eprintfn "rbtc: llvm-bc error: %s" e
+                                1
+                            | Ok (m, _) ->
+                                File.WriteAllBytes(outPath, Js.Asm.AotObject.writeModule m)
+                                printfn "rbtc: llvm-bc %s: arch=%A text=%d rodata=%d data=%d symbols=%d relocs=%d datarelocs=%d (%d ms)"
+                                    outPath m.Arch m.Text.Length m.Rodata.Length m.Data.Length m.Symbols.Length m.Relocations.Length
+                                    m.DataRelocations.Length sw.ElapsedMilliseconds
+                                0
+                        with ex ->
+                            eprintfn "rbtc: llvm-bc error: %s" ex.Message
+                            1)
+    else
     match out with
     | _ when bad || files.Count = 0 -> usage ()
     | _ when shared ->
