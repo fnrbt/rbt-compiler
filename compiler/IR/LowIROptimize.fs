@@ -3004,7 +3004,14 @@ let private canHoistLicmPrim (dst: VReg) prim (args: Atom list) =
               | "fsharp_ucd_data_length") -> true
         | _ -> false
 
-let private hoistLoopInvariants expr =
+let private coreLicmDisabled =
+    System.Environment.GetEnvironmentVariable("RBT_DISABLE_CORE_LICM") = "1"
+let private licmStatsEnabled =
+    System.Environment.GetEnvironmentVariable("JS_LICM_STATS") = "1"
+let mutable private coreLicmHoistedCount = 0L
+let mutable private coreLicmPreheadersCreated = 0L
+
+let private hoistLoopInvariantsLegacy expr =
     if not (licmEnabled()) then
         expr
     else
@@ -3113,12 +3120,407 @@ let private hoistLoopInvariants expr =
                         wrapped
         rewriteLabelGroups hoistGroup expr
 
+/// Multi-level natural-loop LICM powered by Rbt.Compiler.Core.Cfg.naturalLoops
+/// and Dominators.computeChk. Hoists safe ValueKind.Int + length-builtin invariants
+/// innermost-first with a strict per-loop hoist cap (6), single-entry reducibility
+/// guards, shadowing-aware nested traversal, and dominance-ordered preheaders.
+let private hoistLoopInvariants (pars: VReg list) expr =
+    if not (licmEnabled()) then
+        expr
+    elif coreLicmDisabled then
+        hoistLoopInvariantsLegacy expr
+    else
+        let maxHoistedPerLoop = 6
+        let mutable nextVRegId = -1
+        let freshLike (src: VReg) =
+            if nextVRegId < 0 then
+                nextVRegId <- 1 + List.fold (fun m (p: VReg) -> max m p.Id) (exprMaxVReg expr) pars
+            let v = VReg.like nextVRegId src
+            nextVRegId <- nextVRegId + 1
+            v
+        let usedNames = lazy (
+            let names = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+            let st = System.Collections.Generic.Stack<Expr>()
+            st.Push expr
+            while st.Count > 0 do
+                match st.Pop() with
+                | Label(n, b) ->
+                    names.Add n |> ignore
+                    st.Push b
+                | MultiLabel inner ->
+                    for n, _, b in inner do
+                        names.Add n |> ignore
+                        st.Push b
+                | Goto t | GotoArgs(t, _) | Throw(t, _) ->
+                    names.Add t |> ignore
+                | PushCatch(h, b) ->
+                    names.Add h |> ignore
+                    st.Push b
+                | PushCatchFrame(_, h, b, after) ->
+                    names.Add h |> ignore
+                    st.Push after
+                    st.Push b
+                | node -> iterExprSteps (fun c -> st.Push c) node
+            names)
+        let mutable preCounter = 0
+        let rec freshPreName baseName =
+            let cand = baseName + "$licm" + string preCounter
+            preCounter <- preCounter + 1
+            if usedNames.Value.Add cand then cand else freshPreName baseName
+        let hasCatchOrThrow (e: Expr) =
+            let st = System.Collections.Generic.Stack<Expr>()
+            st.Push e
+            let mutable found = false
+            while not found && st.Count > 0 do
+                match st.Pop() with
+                | PushCatch _ | PushCatchFrame _ | Throw _ | ThrowWithUnwind _ -> found <- true
+                | node -> iterExprSteps (fun c -> st.Push c) node
+            found
+        let rec prefixHasCandidate = function
+            | LetPrim(v, prim, args, rest) -> canHoistLicmPrim v prim args || prefixHasCandidate rest
+            | LetAtom(_, _, rest) -> prefixHasCandidate rest
+            | _ -> false
+        let collectDirectSuccs (idxOfName: System.Collections.Generic.Dictionary<string, int>) (body: Expr) =
+            let seen = System.Collections.Generic.HashSet<int>()
+            let out = ResizeArray<int>()
+            let st = System.Collections.Generic.Stack<struct (Expr * Set<string>)>()
+            st.Push(struct (body, Set.empty))
+            while st.Count > 0 do
+                let struct (node, shadowed) = st.Pop()
+                match node with
+                | Goto t | GotoArgs(t, _) ->
+                    if not (shadowed.Contains t) then
+                        match idxOfName.TryGetValue t with
+                        | true, bi when seen.Add bi -> out.Add bi
+                        | _ -> ()
+                | Label(n, b) ->
+                    st.Push(struct (b, shadowed.Add n))
+                | MultiLabel inner ->
+                    let mutable sh = shadowed
+                    for n, _, _ in inner do sh <- sh.Add n
+                    for _, _, b in inner do st.Push(struct (b, sh))
+                | _ ->
+                    iterExprSteps (fun c -> st.Push(struct (c, shadowed))) node
+            out.ToArray()
+        let bodyReferencesTarget (target: string) (body: Expr) =
+            let st = System.Collections.Generic.Stack<struct (Expr * Set<string>)>()
+            st.Push(struct (body, Set.empty))
+            let mutable found = false
+            while not found && st.Count > 0 do
+                let struct (node, shadowed) = st.Pop()
+                match node with
+                | Goto t | GotoArgs(t, _) | Throw(t, _) | PushCatch(t, _) ->
+                    if t = target && not (shadowed.Contains t) then found <- true
+                    else iterExprSteps (fun c -> st.Push(struct (c, shadowed))) node
+                | PushCatchFrame(_, h, b, after) ->
+                    if h = target && not (shadowed.Contains h) then found <- true
+                    else
+                        st.Push(struct (after, shadowed))
+                        st.Push(struct (b, shadowed))
+                | Label(n, b) ->
+                    st.Push(struct (b, shadowed.Add n))
+                | MultiLabel inner ->
+                    let mutable sh = shadowed
+                    for n, _, _ in inner do sh <- sh.Add n
+                    for _, _, b in inner do st.Push(struct (b, sh))
+                | _ ->
+                    iterExprSteps (fun c -> st.Push(struct (c, shadowed))) node
+            found
+        let rewriteGotoTarget (fromName: string) (toName: string) (body: Expr) =
+            let rec go e =
+                match e with
+                | Goto t when t = fromName -> Goto toName
+                | GotoArgs(t, args) when t = fromName -> GotoArgs(toName, args)
+                | Label(n, b) ->
+                    if n = fromName then e
+                    else
+                        let b' = go b
+                        if obj.ReferenceEquals(b, b') then e else Label(n, b')
+                | MultiLabel inner ->
+                    if inner |> List.exists (fun (n, _, _) -> n = fromName) then e
+                    else
+                        let mutable anyChanged = false
+                        let inner' =
+                            inner |> List.map (fun (n, ps, b) ->
+                                let b' = go b
+                                if not (obj.ReferenceEquals(b, b')) then anyChanged <- true
+                                (n, ps, b'))
+                        if anyChanged then MultiLabel inner' else e
+                | LetAtom(v, a, b) -> LetAtom(v, a, go b)
+                | LetPrim(v, p, args, b) -> LetPrim(v, p, args, go b)
+                | LetLoad(v, w, p, b) -> LetLoad(v, w, p, go b)
+                | Store(w, p, vl, b) -> Store(w, p, vl, go b)
+                | LetPtrAdd(v, p, off, b) -> LetPtrAdd(v, p, off, go b)
+                | LetHeapLoad(v, w, p, off, b) -> LetHeapLoad(v, w, p, off, go b)
+                | HeapStore(w, p, off, vl, b) -> HeapStore(w, p, off, vl, go b)
+                | LetICGet(v, o, h, ic, b) -> LetICGet(v, o, h, ic, go b)
+                | LetICSet(v, o, k, vl, h, ic, s, b) -> LetICSet(v, o, k, vl, h, ic, s, go b)
+                | LetFuncAddr(v, fn, b) -> LetFuncAddr(v, fn, go b)
+                | LetArgCount(v, b) -> LetArgCount(v, go b)
+                | LetArgsBase(v, b) -> LetArgsBase(v, go b)
+                | LetAllocPtr(v, b) -> LetAllocPtr(v, go b)
+                | SetAllocPtr(a, b) -> SetAllocPtr(a, go b)
+                | LetJsNewArray(v, elems, b) -> LetJsNewArray(v, elems, go b)
+                | LetHeapRecord(v, recd, elems, b) -> LetHeapRecord(v, recd, elems, go b)
+                | Call(v, fn, args, b) -> Call(v, fn, args, go b)
+                | CallIndirect(v, fn, args, b) -> CallIndirect(v, fn, args, go b)
+                | CallDirect(v, fn, args, b) -> CallDirect(v, fn, args, go b)
+                | JsCall(v, fn, th, args, b) -> JsCall(v, fn, th, args, go b)
+                | JsCallIndirect(v, fn, th, args, b) -> JsCallIndirect(v, fn, th, args, go b)
+                | PushCatch(h, b) -> PushCatch(h, go b)
+                | PopCatch b -> PopCatch(go b)
+                | CaseTaggedBool(c, t, f) -> CaseTaggedBool(c, go t, go f)
+                | CaseRawBool(c, t, f) -> CaseRawBool(c, go t, go f)
+                | Loop(vars, inits, cond, b, after) -> Loop(vars, inits, cond, go b, go after)
+                | PushCatchFrame(ctx, h, b, after) -> PushCatchFrame(ctx, h, go b, go after)
+                | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> e
+            go body
+        let hoistGroup group blocks =
+            match blocks with
+            | [] -> group
+            | _ when not (blocks |> List.exists (fun (_, _, b) -> prefixHasCandidate b)) -> group
+            | _ when blocks |> List.exists (fun (_, _, b) -> hasCatchOrThrow b) -> group
+            | _ ->
+                let n = blocks.Length
+                let idxOfName = System.Collections.Generic.Dictionary<string, int>(n, System.StringComparer.Ordinal)
+                let curBlocks = List.toArray blocks
+                for i = 0 to n - 1 do
+                    let name, _, _ = curBlocks.[i]
+                    if not (idxOfName.ContainsKey name) then idxOfName.[name] <- i
+                let blockSuccs = Array.zeroCreate<int[]> n
+                let succsMap = Rbt.Compiler.Core.DenseMap.createForBlocks n
+                for i = 0 to n - 1 do
+                    let _, _, body = curBlocks.[i]
+                    let s = collectDirectSuccs idxOfName body
+                    blockSuccs.[i] <- s
+                    Rbt.Compiler.Core.DenseMap.set succsMap (Rbt.Compiler.Core.BlockId.ofIndex i) (s |> Array.map Rbt.Compiler.Core.BlockId.ofIndex)
+                let cfg : Rbt.Compiler.Core.CfgView =
+                    { Entry = Rbt.Compiler.Core.BlockId.ofIndex 0
+                      BlockCount = n
+                      Succs = succsMap }
+                let dom = Rbt.Compiler.Core.Dominators.computeChk cfg
+                let loops = Rbt.Compiler.Core.Cfg.naturalLoops cfg dom
+                if loops.Length = 0 then
+                    group
+                else
+                    System.Array.Sort(loops, System.Comparison(fun (a: Rbt.Compiler.Core.NaturalLoop) (b: Rbt.Compiler.Core.NaturalLoop) ->
+                        compare (Rbt.Compiler.Core.DenseBitset.count a.Body) (Rbt.Compiler.Core.DenseBitset.count b.Body)))
+                    let preheadersBefore = Array.init n (fun _ -> ResizeArray<string * VReg list * Expr>())
+                    let allExtraBlocks = ResizeArray<string * VReg list * Expr>()
+                    let outerHoisted = ResizeArray<VReg * Primop * Atom list>()
+                    let mutable changed = false
+                    let entryTrampolineTarget =
+                        match curBlocks.[0] with
+                        | (_, [], Goto target) -> Some target
+                        | _ -> None
+                    let entryTrampolineName =
+                        let eName, _, _ = curBlocks.[0]
+                        eName
+                    let entryTrampolineReferenced =
+                        entryTrampolineTarget.IsSome
+                        && (curBlocks |> Array.exists (fun (_, _, b) -> bodyReferencesTarget entryTrampolineName b))
+                    for lp in loops do
+                        let hIdx = Rbt.Compiler.Core.BlockId.index lp.Header
+                        if hIdx >= 0 && hIdx < n then
+                            let headerName, headerParams, _ = curBlocks.[hIdx]
+                            let inLoop = Array.init n (fun bi ->
+                                Rbt.Compiler.Core.DenseBitset.contains lp.Body (Rbt.Compiler.Core.BlockId.ofIndex bi))
+                            // Single-entry (reducible) check: no non-loop block or preheader
+                            // may jump to a loop member other than the header itself.
+                            let mutable hasSideEntry = false
+                            for bi = 0 to n - 1 do
+                                if not inLoop.[bi] then
+                                    for s in blockSuccs.[bi] do
+                                        if inLoop.[s] && s <> hIdx then hasSideEntry <- true
+                            if not hasSideEntry && allExtraBlocks.Count > 0 then
+                                for _, _, eb in allExtraBlocks do
+                                    for s in collectDirectSuccs idxOfName eb do
+                                        if inLoop.[s] && s <> hIdx then hasSideEntry <- true
+                            // Also require entry block 0 to be outside the loop if hIdx > 0.
+                            if hIdx > 0 && inLoop.[0] then hasSideEntry <- true
+                            if not hasSideEntry then
+                                let mutable extPredCount = 0
+                                let mutable extPredOnlyTrampoline = true
+                                for bi = 0 to n - 1 do
+                                    if not inLoop.[bi] then
+                                        let _, _, b = curBlocks.[bi]
+                                        if bodyReferencesTarget headerName b then
+                                            extPredCount <- extPredCount + 1
+                                            if bi <> 0 || entryTrampolineTarget <> Some headerName || entryTrampolineReferenced then
+                                                extPredOnlyTrampoline <- false
+                                for _, _, eb in allExtraBlocks do
+                                    if bodyReferencesTarget headerName eb then
+                                        extPredCount <- extPredCount + 1
+                                        extPredOnlyTrampoline <- false
+                                let canPlaceAtOuter =
+                                    (hIdx = 0 && extPredCount = 0)
+                                    || (hIdx > 0 && extPredCount = 1 && extPredOnlyTrampoline)
+                                let canSynthesizePreheader = false
+                                if canPlaceAtOuter || canSynthesizePreheader then
+                                    let curList = Array.toList curBlocks
+                                    let defCounts = System.Collections.Generic.Dictionary<VReg, int>()
+                                    iterMultiLabelDefinedVRegs curList (fun v ->
+                                        match defCounts.TryGetValue v with
+                                        | true, count -> defCounts.[v] <- count + 1
+                                        | false, _ -> defCounts.[v] <- 1)
+                                    for _, (ps: VReg list), b in allExtraBlocks do
+                                        for p in ps do
+                                            match defCounts.TryGetValue p with
+                                            | true, count -> defCounts.[p] <- count + 1
+                                            | false, _ -> defCounts.[p] <- 1
+                                        iterMultiLabelDefinedVRegs [("", [], b)] (fun v ->
+                                            match defCounts.TryGetValue v with
+                                            | true, count -> defCounts.[v] <- count + 1
+                                            | false, _ -> defCounts.[v] <- 1)
+                                    let allParams = System.Collections.Generic.HashSet<VReg>()
+                                    for _, (ps: VReg list), _ in curBlocks do
+                                        for p in ps do allParams.Add p |> ignore
+                                    for _, (ps: VReg list), _ in allExtraBlocks do
+                                        for p in ps do allParams.Add p |> ignore
+                                    let loopDefined = System.Collections.Generic.HashSet<VReg>()
+                                    for bi = 0 to n - 1 do
+                                        if inLoop.[bi] then
+                                            let _, ps, b = curBlocks.[bi]
+                                            for p in ps do loopDefined.Add p |> ignore
+                                            iterMultiLabelDefinedVRegs [("", [], b)] (fun v -> loopDefined.Add v |> ignore)
+                                    // Synthesized inner-loop preheaders live inside the MultiLabel and
+                                    // may execute inside enclosing outer loops; treat their defs as loop-defined.
+                                    for _, (ps: VReg list), b in allExtraBlocks do
+                                        for p in ps do loopDefined.Add p |> ignore
+                                        iterMultiLabelDefinedVRegs [("", [], b)] (fun v -> loopDefined.Add v |> ignore)
+                                    let loopHoisted = ResizeArray<VReg * Primop * Atom list>()
+                                    let loopHoistedDefs = System.Collections.Generic.HashSet<VReg>()
+                                    let blockUpdates = ResizeArray<int * Expr>()
+                                    let scanOrder =
+                                        let ord = ResizeArray<int>()
+                                        ord.Add hIdx
+                                        for bi = 0 to n - 1 do
+                                            if inLoop.[bi] && bi <> hIdx then ord.Add bi
+                                        ord
+                                    for bi in scanOrder do
+                                        let _, _, body = curBlocks.[bi]
+                                        if loopHoisted.Count < maxHoistedPerLoop && prefixHasCandidate body then
+                                            let skipped = ResizeArray<Expr -> Expr>()
+                                            let skippedDefs = System.Collections.Generic.HashSet<VReg>()
+                                            let skippedUses = System.Collections.Generic.HashSet<VReg>()
+                                            let mutable sawNonTotalSkipped = false
+                                            let mutable hoistedHere = 0
+                                            let rec scan cur =
+                                                match cur with
+                                                | LetPrim(v, prim, args, rest) ->
+                                                    let isTotal = purePrimitiveCanDrop prim
+                                                    let allowedByBlock =
+                                                        if bi = hIdx then isTotal || not sawNonTotalSkipped
+                                                        else isTotal
+                                                    let argsInvariant =
+                                                        args |> List.forall (function
+                                                            | Lit _ -> true
+                                                            | Vreg a ->
+                                                                loopHoistedDefs.Contains a
+                                                                || (not (loopDefined.Contains a) && not (skippedDefs.Contains a)))
+                                                    let selfRef = args |> List.exists (function Vreg a -> a = v | Lit _ -> false)
+                                                    let uniqueDef =
+                                                        match defCounts.TryGetValue v with
+                                                        | true, 1 -> true
+                                                        | _ -> false
+                                                    let vSafe =
+                                                        uniqueDef
+                                                        && not (allParams.Contains v)
+                                                        && not (skippedDefs.Contains v)
+                                                        && not (skippedUses.Contains v)
+                                                        && not selfRef
+                                                    if loopHoisted.Count < maxHoistedPerLoop
+                                                       && allowedByBlock
+                                                       && canHoistLicmPrim v prim args
+                                                       && argsInvariant
+                                                       && vSafe then
+                                                        loopHoisted.Add(v, prim, args)
+                                                        loopHoistedDefs.Add v |> ignore
+                                                        hoistedHere <- hoistedHere + 1
+                                                        scan rest
+                                                    else
+                                                        if not isTotal then sawNonTotalSkipped <- true
+                                                        skippedDefs.Add v |> ignore
+                                                        for a in args do
+                                                            match a with Vreg r -> skippedUses.Add r |> ignore | Lit _ -> ()
+                                                        skipped.Add(fun b -> LetPrim(v, prim, args, b))
+                                                        scan rest
+                                                | LetAtom(v, atom, rest) ->
+                                                    skippedDefs.Add v |> ignore
+                                                    match atom with Vreg r -> skippedUses.Add r |> ignore | Lit _ -> ()
+                                                    skipped.Add(fun b -> LetAtom(v, atom, b))
+                                                    scan rest
+                                                | other -> other
+                                            let tail = scan body
+                                            if hoistedHere > 0 then
+                                                let mutable rebuilt = tail
+                                                for i = skipped.Count - 1 downto 0 do
+                                                    rebuilt <- skipped.[i] rebuilt
+                                                blockUpdates.Add(bi, rebuilt)
+                                    if loopHoisted.Count > 0 then
+                                        changed <- true
+                                        coreLicmHoistedCount <- coreLicmHoistedCount + int64 loopHoisted.Count
+                                        for (bi, rebuilt) in blockUpdates do
+                                            let bn, bp, _ = curBlocks.[bi]
+                                            curBlocks.[bi] <- (bn, bp, rebuilt)
+                                        if canPlaceAtOuter then
+                                            for item in loopHoisted do outerHoisted.Add item
+                                        else
+                                            let preName = freshPreName headerName
+                                            let preParams = headerParams |> List.map freshLike
+                                            let mutable preBody =
+                                                if preParams.IsEmpty then Goto headerName
+                                                else GotoArgs(headerName, preParams |> List.map Vreg)
+                                            for i = loopHoisted.Count - 1 downto 0 do
+                                                let v, prim, args = loopHoisted.[i]
+                                                preBody <- LetPrim(v, prim, args, preBody)
+                                            for bi = 0 to n - 1 do
+                                                if not inLoop.[bi] then
+                                                    let bn, bp, bb = curBlocks.[bi]
+                                                    let bb' = rewriteGotoTarget headerName preName bb
+                                                    if not (obj.ReferenceEquals(bb, bb')) then
+                                                        curBlocks.[bi] <- (bn, bp, bb')
+                                            for ei = 0 to allExtraBlocks.Count - 1 do
+                                                let en, ep, eb = allExtraBlocks.[ei]
+                                                let eb' = rewriteGotoTarget headerName preName eb
+                                                if not (obj.ReferenceEquals(eb, eb')) then
+                                                    allExtraBlocks.[ei] <- (en, ep, eb')
+                                            for pj = 0 to n - 1 do
+                                                let phs = preheadersBefore.[pj]
+                                                for ei = 0 to phs.Count - 1 do
+                                                    let en, ep, eb = phs.[ei]
+                                                    let eb' = rewriteGotoTarget headerName preName eb
+                                                    if not (obj.ReferenceEquals(eb, eb')) then
+                                                        phs.[ei] <- (en, ep, eb')
+                                            let phBlock = (preName, preParams, preBody)
+                                            preheadersBefore.[hIdx].Add phBlock
+                                            allExtraBlocks.Add phBlock
+                                            coreLicmPreheadersCreated <- coreLicmPreheadersCreated + 1L
+                    if not changed then
+                        group
+                    else
+                        let allBlocks =
+                            let out = ResizeArray<string * VReg list * Expr>(n + allExtraBlocks.Count)
+                            for i = 0 to n - 1 do
+                                for ph in preheadersBefore.[i] do out.Add ph
+                                out.Add curBlocks.[i]
+                            out |> Seq.toList
+                        let mutable wrapped = MultiLabel allBlocks
+                        for i = outerHoisted.Count - 1 downto 0 do
+                            let v, prim, args = outerHoisted.[i]
+                            wrapped <- LetPrim(v, prim, args, wrapped)
+                        wrapped
+        let result = rewriteLabelGroups hoistGroup expr
+        if licmStatsEnabled && (coreLicmHoistedCount > 0L || coreLicmPreheadersCreated > 0L) then
+            eprintfn "[core-licm] hoisted=%d preheaders=%d" coreLicmHoistedCount coreLicmPreheadersCreated
+        result
+
 let private optimizeBodyOnce (switches: BodyPassSwitches) pars body =
     let preCseBody, preCseStats = runPackPasses packPassesBeforeCse body
     let cseBody, cseStats =
         if switches.PrimitiveCse then
             let c, cs = cseExpr switches.CseBuiltinRules switches.FoldSignClean switches.DevirtClosureTargets preCseBody
-            hoistLoopInvariants c, cs
+            hoistLoopInvariants pars c, cs
         else
             preCseBody, emptyStats
     let postCseBody, postCseStats = runPackPasses packPassesAfterCse cseBody

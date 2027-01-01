@@ -3463,13 +3463,173 @@ let private labelLiveInsForEdges lowered (expr: Expr) : LabelLiveness =
 
 let private computeLabelLiveIns expr = labelLiveInsForEdges false expr
 
+let private loopDepthRaDisabled =
+    System.Environment.GetEnvironmentVariable("RBT_DISABLE_LOOP_DEPTH_RA") = "1"
+
 type private SpillLifetime = {
     VReg: VReg
     mutable Join: bool
+    mutable LoopDepth: int
     Ranges: ResizeArray<struct (int * int)>
     mutable Points: int
     CallCrossings: int
 }
+
+/// Computes per-VReg maximum natural-loop nesting depth using Rbt.Compiler.Core
+/// Cfg.naturalLoops + Dominators.computeChk. Only bumps VRegs that are bound or
+/// directly used inside a loop block (never live-through values untouched by the loop).
+let private annotateLoopDepths (expr: Expr) (lifetimeOf: VReg -> SpillLifetime) =
+    let defs = ResizeArray<string * VReg list * Expr>()
+    let entryTargets = ResizeArray<string>()
+    let work = System.Collections.Generic.Stack<struct (bool * Expr)>()
+    work.Push(struct (true, expr))
+    while work.Count > 0 do
+        let struct (isTop, start) = work.Pop()
+        let mutable cur = start
+        let mutable linear = true
+        while linear do
+            match cur with
+            | Label(name, body) ->
+                defs.Add(name, [], body)
+                if isTop then entryTargets.Add name
+                cur <- body
+            | MultiLabel blocks ->
+                match blocks with
+                | (firstName, _, _) :: _ when isTop -> entryTargets.Add firstName
+                | _ -> ()
+                for (name, pars, body) in blocks do
+                    defs.Add(name, pars, body)
+                    work.Push(struct (false, body))
+                linear <- false
+            | CaseTaggedBool(_, thn, els)
+            | CaseRawBool(_, thn, els) ->
+                work.Push(struct (isTop, els))
+                cur <- thn
+            | Loop(_, _, _, body, after) ->
+                work.Push(struct (false, after))
+                cur <- body
+            | PushCatchFrame(_, handler, body, afterBody) ->
+                if isTop then entryTargets.Add handler
+                work.Push(struct (false, afterBody))
+                cur <- body
+            | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
+            | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
+            | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+            | LetArgCount(_, b) | LetArgsBase(_, b)
+            | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
+            | LetICGet(_, _, _, _, b) | LetICSet(_, _, _, _, _, _, _, b)
+            | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
+            | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
+            | PushCatch(_, b) | PopCatch(b) | LetFuncAddr(_, _, b) ->
+                cur <- b
+            | Js.IR.LowIR.Goto target | Js.IR.LowIR.GotoArgs(target, _) | Throw(target, _) ->
+                if isTop then entryTargets.Add target
+                linear <- false
+            | Js.IR.LowIR.Return _ | ThrowWithUnwind _ ->
+                linear <- false
+    if defs.Count > 0 then
+        let idxByName = System.Collections.Generic.Dictionary<string, int>(defs.Count, System.StringComparer.Ordinal)
+        for i = 0 to defs.Count - 1 do
+            let name, _, _ = defs.[i]
+            if not (idxByName.ContainsKey name) then idxByName.[name] <- i + 1
+        let blockCount = defs.Count + 1
+        let collectDirectSuccs (body: Expr) : Rbt.Compiler.Core.BlockId[] =
+            let seen = System.Collections.Generic.HashSet<int>()
+            let out = ResizeArray<Rbt.Compiler.Core.BlockId>()
+            let st = System.Collections.Generic.Stack<Expr>()
+            st.Push body
+            while st.Count > 0 do
+                let mutable node = st.Pop()
+                let mutable walkLin = true
+                while walkLin do
+                    match node with
+                    | Js.IR.LowIR.Goto t | Js.IR.LowIR.GotoArgs(t, _) | Throw(t, _) ->
+                        match idxByName.TryGetValue t with
+                        | true, bi when seen.Add bi -> out.Add(Rbt.Compiler.Core.BlockId.ofIndex bi)
+                        | _ -> ()
+                        walkLin <- false
+                    | MultiLabel blocks ->
+                        match blocks with
+                        | (firstName, _, _) :: _ ->
+                            match idxByName.TryGetValue firstName with
+                            | true, bi when seen.Add bi -> out.Add(Rbt.Compiler.Core.BlockId.ofIndex bi)
+                            | _ -> ()
+                        | [] -> ()
+                        walkLin <- false
+                    | Label(name, b) ->
+                        match idxByName.TryGetValue name with
+                        | true, bi when seen.Add bi -> out.Add(Rbt.Compiler.Core.BlockId.ofIndex bi)
+                        | _ -> ()
+                        walkLin <- false
+                    | CaseTaggedBool(_, thn, els) | CaseRawBool(_, thn, els) ->
+                        st.Push els
+                        node <- thn
+                    | Loop(_, _, _, b, after) ->
+                        st.Push after
+                        node <- b
+                    | PushCatchFrame(_, handler, b, after) ->
+                        match idxByName.TryGetValue handler with
+                        | true, bi when seen.Add bi -> out.Add(Rbt.Compiler.Core.BlockId.ofIndex bi)
+                        | _ -> ()
+                        st.Push after
+                        node <- b
+                    | PushCatch(handler, b) ->
+                        match idxByName.TryGetValue handler with
+                        | true, bi when seen.Add bi -> out.Add(Rbt.Compiler.Core.BlockId.ofIndex bi)
+                        | _ -> ()
+                        node <- b
+                    | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
+                    | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
+                    | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+                    | LetArgCount(_, b) | LetArgsBase(_, b)
+                    | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
+                    | LetICGet(_, _, _, _, b) | LetICSet(_, _, _, _, _, _, _, b)
+                    | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
+                    | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
+                    | PopCatch b | LetFuncAddr(_, _, b) ->
+                        node <- b
+                    | Js.IR.LowIR.Return _ | ThrowWithUnwind _ ->
+                        walkLin <- false
+            out.ToArray()
+        let succsMap = Rbt.Compiler.Core.DenseMap.createForBlocks blockCount
+        let entrySeen = System.Collections.Generic.HashSet<int>()
+        let entrySuccs = ResizeArray<Rbt.Compiler.Core.BlockId>()
+        for t in entryTargets do
+            match idxByName.TryGetValue t with
+            | true, bi when entrySeen.Add bi -> entrySuccs.Add(Rbt.Compiler.Core.BlockId.ofIndex bi)
+            | _ -> ()
+        Rbt.Compiler.Core.DenseMap.set succsMap (Rbt.Compiler.Core.BlockId.ofIndex 0) (entrySuccs.ToArray())
+        for i = 0 to defs.Count - 1 do
+            let _, _, body = defs.[i]
+            Rbt.Compiler.Core.DenseMap.set succsMap (Rbt.Compiler.Core.BlockId.ofIndex (i + 1)) (collectDirectSuccs body)
+        let cfg : Rbt.Compiler.Core.CfgView =
+            { Entry = Rbt.Compiler.Core.BlockId.ofIndex 0
+              BlockCount = blockCount
+              Succs = succsMap }
+        let dom = Rbt.Compiler.Core.Dominators.computeChk cfg
+        let loops = Rbt.Compiler.Core.Cfg.naturalLoops cfg dom
+        if loops.Length > 0 then
+            let blockDepth = Array.zeroCreate<int> blockCount
+            for lp in loops do
+                for bi = 0 to blockCount - 1 do
+                    if Rbt.Compiler.Core.DenseBitset.contains lp.Body (Rbt.Compiler.Core.BlockId.ofIndex bi) then
+                        blockDepth.[bi] <- blockDepth.[bi] + 1
+            for i = 0 to defs.Count - 1 do
+                let d = blockDepth.[i + 1]
+                if d > 0 then
+                    let _, pars, body = defs.[i]
+                    let bump (v: VReg) =
+                        let lt = lifetimeOf v
+                        if d > lt.LoopDepth then lt.LoopDepth <- d
+                    for p in pars do bump p
+                    let st = System.Collections.Generic.Stack<Expr>()
+                    st.Push body
+                    while st.Count > 0 do
+                        let node = st.Pop()
+                        LowIR.nodeRegisters node bump
+                        match node with
+                        | MultiLabel _ | Label _ -> ()
+                        | _ -> LowIR.iterExprSteps (fun c -> st.Push c) node
 
 /// Color potentially large frames and functions with many traced values:
 /// even a sub-page frame can need a multiword root bitmap. Each binding is a write
@@ -3511,7 +3671,7 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
                 match ctx.CallCrossings.TryGetValue v with
                 | true, c -> c
                 | _ -> 0
-            { VReg = v; Ranges = ResizeArray(); Points = 0; Join = false; CallCrossings = crossings }
+            { VReg = v; Ranges = ResizeArray(); Points = 0; Join = false; LoopDepth = 0; CallCrossings = crossings }
         let lifetimeOf (v: VReg) =
             let d = ctx.LiveRegisters.Dense v.Id
             if d >= 0 then
@@ -3594,15 +3754,28 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
         // Empty groups fall through to the emitter continuation, which has no
         // explicit LowIR edge. Don't overlay slots without a liveness proof.
         if not hasImplicitFallthrough then
+            if globalHomes && not loopDepthRaDisabled then
+                annotateLoopDepths expr lifetimeOf
             let values =
                 Seq.append (byIndex |> Seq.filter (fun v -> not (isNull (box v)))) others.Values
                 |> Seq.filter (fun v -> not (pinned.Contains v.VReg)) |> Seq.toArray
             System.Array.Sort(values, System.Comparison(fun a b ->
-                let byCalls = compare a.CallCrossings b.CallCrossings
-                if byCalls <> 0 then byCalls
+                // Keep call-crossing and non-call-crossing values grouped by bank
+                // (callee vs caller registers are disjoint), then pack from the end
+                // so higher LoopDepth values claim registers before outer/cold ones.
+                let aCalls = if a.CallCrossings > 0 then 1 else 0
+                let bCalls = if b.CallCrossings > 0 then 1 else 0
+                let byBank = compare aCalls bCalls
+                if byBank <> 0 then byBank
                 else
-                    let byLength = if a.Join <> b.Join then compare a.Join b.Join else compare b.Points a.Points
-                    if byLength <> 0 then byLength else compare a.VReg.Id b.VReg.Id))
+                    let byDepth = compare a.LoopDepth b.LoopDepth
+                    if byDepth <> 0 then byDepth
+                    else
+                        let byCalls = compare a.CallCrossings b.CallCrossings
+                        if byCalls <> 0 then byCalls
+                        else
+                            let byLength = if a.Join <> b.Join then compare a.Join b.Join else compare b.Points a.Points
+                            if byLength <> 0 then byLength else compare a.VReg.Id b.VReg.Id))
             // A window (64 registers, or 32 homes per class) uses one word per
             // point, independent of the total number of colors. There is no
             // quadratic interference graph.
