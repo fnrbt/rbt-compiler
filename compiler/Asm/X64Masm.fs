@@ -263,6 +263,19 @@ let private shiftCl (e: E) (w: Width) (ext: int) (r: Reg) = ins1 e 0 (is64 w) 0x
 let private noSp (what: string) (rs: Reg list) =
     if List.contains RSP rs then invalidArg "reg" (sprintf "X64Masm.%s: SP is not a legal operand here" what)
 
+/// VEX 3-byte register-register instruction (BMI1 / BMI2: SHLX, SHRX, SARX, RORX, ANDN).
+let private vex3RR (e: E) (w64: bool) (mmmmm: int) (pp: int) (vvvv: int) (opc: int) (reg: int) (rm: int) =
+    e.Byte 0xC4
+    let rBit = if reg >= 8 then 0 else 0x80
+    let xBit = 0x40
+    let bBit = if rm >= 8 then 0 else 0x20
+    e.Byte(rBit ||| xBit ||| bBit ||| (mmmmm &&& 0x1F))
+    let wBit = if w64 then 0x80 else 0
+    let vBits = ((~~~vvvv) &&& 0xF) <<< 3
+    e.Byte(wBit ||| vBits ||| (pp &&& 3))
+    e.Byte opc
+    e.Byte(0xC0 ||| ((reg &&& 7) <<< 3) ||| (rm &&& 7))
+
 /// dst := a op b. `flags`: the condition flags must be those of the operation
 /// itself (CAddOverflows & co.).
 let rec private alu (e: E) (flags: bool) (op: AluOp) (w: Width) (dst: Reg) (a: Reg) (b: Operand) =
@@ -292,18 +305,27 @@ let rec private alu (e: E) (flags: bool) (op: AluOp) (w: Width) (dst: Reg) (a: R
                     aluRR e w opc t r
                     mov64 e dst t
                     pop e t
+            elif op = Add && not flags && dst <> a && dst <> RSP && a <> RSP && r <> RSP then
+                // Single 3-operand LEA: `lea dst, [a + r]` (1 cycle, 0 extra mov!)
+                ins1 e 0 w64 0x8D (ri dst) (Rm.M(Mem.idx a r 1 0))
             else
                 movRR e w dst a
                 aluRR e w opc dst r
         | Imm i ->
             if not (bigImm i) then
-                if dst <> a then movRR e w dst a
                 let v = if w = W32 then int64 (int32 i) else i
-                if w = W32 && dst = RAX && not (fits8 v) then
-                    // accumulator form (05/0D/25/2D/35 id), as the emitters' aluEaxImm
-                    e.Byte(opc + 4)
-                    e.I32(int v)
-                else aluRI e w ext (Rm.R(ri dst)) i
+                if w64 && not flags && dst <> a && dst <> RSP && a <> RSP
+                   && (op = Add || (op = Sub && v <> Int64.MinValue && v <> int64 Int32.MinValue && fits32 (-v))) then
+                    // Single 3-operand LEA: `lea dst, [a + disp]` / `lea dst, [a - disp]`
+                    let disp = if op = Add then int v else int (-v)
+                    ins1 e 0 w64 0x8D (ri dst) (Rm.M(Mem.at a disp))
+                else
+                    if dst <> a then movRR e w dst a
+                    if w = W32 && dst = RAX && not (fits8 v) then
+                        // accumulator form (05/0D/25/2D/35 id), as the emitters' aluEaxImm
+                        e.Byte(opc + 4)
+                        e.I32(int v)
+                    else aluRI e w ext (Rm.R(ri dst)) i
             elif dst = RSP then invalidArg "b" "X64Masm.Alu: SP adjustment beyond 32 bits"
             elif dst <> a && commut then
                 movabs e dst (uint64 i)
@@ -327,6 +349,10 @@ let rec private alu (e: E) (flags: bool) (op: AluOp) (w: Width) (dst: Reg) (a: R
             else
                 movRR e w dst a
                 imulRR e w dst r
+        | Imm i when not flags && (i = 3L || i = 5L || i = 9L) ->
+            // Single 1-cycle LEA: `lea dst, [a + a*2/4/8]` instead of 3-cycle IMUL!
+            let scale = int (i - 1L)
+            ins1 e 0 w64 0x8D (ri dst) (Rm.M(Mem.idx a a scale 0))
         | Imm i when not (bigImm i) ->
             let v = if w64 then i else int64 (int32 i)
             if fits8 v then
@@ -350,15 +376,29 @@ let rec private alu (e: E) (flags: bool) (op: AluOp) (w: Width) (dst: Reg) (a: R
         let ext = shiftExt op
         match b with
         | Imm i ->
-            let c = int (i &&& int64 (Width.bits w - 1))
-            if dst <> a then movRR e w dst a
-            if c = 0 then (if dst = a && w = W32 then movRR e W32 dst dst)
+            let bits = Width.bits w
+            let c = int (i &&& int64 (bits - 1))
+            if c = 0 then
+                if dst <> a || w = W32 then movRR e w dst a
+            elif op = Shl && c = 1 && dst <> a && not flags then
+                // Single 3-operand LEA: `lea dst, [a + a]`
+                ins1 e 0 w64 0x8D (ri dst) (Rm.M(Mem.idx a a 1 0))
+            elif (op = Ror || op = Rol) && dst <> a && not flags && Js.Asm.Target.x64Bmi2Enabled then
+                // BMI2 non-destructive 3-operand `RORX dst, a, #imm8`!
+                let rotAmt = if op = Ror then c else (bits - c) &&& (bits - 1)
+                vex3RR e w64 3 3 0 0xF0 (ri dst) (ri a)
+                e.Byte rotAmt
             else
+                if dst <> a then movRR e w dst a
                 ins1 e 0 w64 0xC1 ext (Rm.R(ri dst))
                 e.Byte c
         | Rg rc ->
             noSp "Alu" [ rc ]
-            if rc = RCX then
+            if (op = Shl || op = Shr || op = Sar) && not flags && Js.Asm.Target.x64Bmi2Enabled then
+                // BMI2 3-operand `SHLX`/`SHRX`/`SARX dst, a, rc` — ZERO RCX push/pop!
+                let pp = match op with Shl -> 1 | Sar -> 2 | _ -> 3
+                vex3RR e w64 2 pp (ri rc) 0xF7 (ri dst) (ri a)
+            elif rc = RCX then
                 if dst <> RCX then
                     if dst <> a then movRR e w dst a
                     shiftCl e w ext dst
@@ -876,14 +916,14 @@ let private siteIndex (codeOffset: int) (site: Site) = codeOffset + site.Pos
 
 let private relFor (site: Site) (siteAddr: int64) (targetAddr: int64) =
     match site.Kind with
-    | ShortBranch -> targetAddr - (siteAddr + 1L)
+    | ShortBranch | TinyBranch -> targetAddr - (siteAddr + 1L)
     | LongBranch | AddressOf -> targetAddr - (siteAddr + 4L)
     | Imm64 -> 0L
 
 let private reaches (site: Site) (siteAddr: int64) (targetAddr: int64) =
     let rel = relFor site siteAddr targetAddr
     match site.Kind with
-    | ShortBranch -> fits8 rel
+    | ShortBranch | TinyBranch -> fits8 rel
     | LongBranch | AddressOf -> fits32 rel
     | Imm64 -> true
 
@@ -915,6 +955,28 @@ let inline private bytesOf (f: E -> unit) =
     let e = E.Scratch()
     f e
     e.ToArray()
+
+/// BMI1 `ANDN dst, invertedSrc, otherSrc` (`dst = (~invertedSrc) & otherSrc`),
+/// with safe baseline x86_64 `mov + not + and` fallback when `Target.x64Bmi1Enabled = false`.
+let andn (w: Width) (dst: Reg) (invertedSrc: Reg) (otherSrc: Reg) : byte[] =
+    bytesOf (fun e ->
+        checkIntWidth w
+        noSp "Andn" [ dst; invertedSrc; otherSrc ]
+        let w64 = is64 w
+        if Js.Asm.Target.x64Bmi1Enabled then
+            vex3RR e w64 2 0 (ri invertedSrc) 0xF2 (ri dst) (ri otherSrc)
+        else
+            if dst = otherSrc && dst <> invertedSrc then
+                let t = pickTemp [ dst; invertedSrc ]
+                push e t
+                movRR e w t invertedSrc
+                ins1 e 0 w64 0xF7 2 (Rm.R(ri t)) // not t
+                aluRR e w 0x21 dst t             // and dst, t
+                pop e t
+            else
+                if dst <> invertedSrc then movRR e w dst invertedSrc
+                ins1 e 0 w64 0xF7 2 (Rm.R(ri dst)) // not dst
+                aluRR e w 0x21 dst otherSrc)       // and dst, otherSrc
 
 let inline private withSite (kind: SiteKind) (fieldLen: int) (f: E -> unit) =
     let e = E.Scratch()
@@ -1092,8 +1154,37 @@ type X64Masm() =
                     checkIntWidth w
                     if dst <> src then movRR e w dst src
                     ins1 e 0 w64 0xF7 (if op = Neg then 3 else 2) (Rm.R(ri dst))
-                | Clz -> bitCount 0xBD // lzcnt
-                | Ctz -> bitCount 0xBC // tzcnt
+                | Clz ->
+                    checkIntWidth w
+                    if Js.Asm.Target.x64LzcntEnabled then
+                        bitCount 0xBD // lzcnt
+                    else
+                        // Safe baseline x86_64 fallback: bsr + xor (bits-1), with 0 -> bits
+                        let bits = Width.bits w
+                        let zeroLbl = e.NewLabel()
+                        let doneLbl = e.NewLabel()
+                        ins2 e 0 w64 0x0F 0xBD (ri dst) (Rm.R(ri src)) // bsr dst, src (sets ZF=1 iff src==0)
+                        e.Jcc8(0x4, zeroLbl) // je zeroLbl
+                        aluRI e w 6 (Rm.R(ri dst)) (int64 (bits - 1))  // xor dst, (bits - 1)
+                        e.Jmp8 doneLbl
+                        e.Bind zeroLbl
+                        movImm e w dst (int64 bits)
+                        e.Bind doneLbl
+                | Ctz ->
+                    checkIntWidth w
+                    if Js.Asm.Target.x64Bmi1Enabled then
+                        bitCount 0xBC // tzcnt
+                    else
+                        // Safe baseline x86_64 fallback: bsf, with 0 -> bits
+                        let bits = Width.bits w
+                        let zeroLbl = e.NewLabel()
+                        let doneLbl = e.NewLabel()
+                        ins2 e 0 w64 0x0F 0xBC (ri dst) (Rm.R(ri src)) // bsf dst, src
+                        e.Jcc8(0x4, zeroLbl)
+                        e.Jmp8 doneLbl
+                        e.Bind zeroLbl
+                        movImm e w dst (int64 bits)
+                        e.Bind doneLbl
                 | Popcnt -> bitCount 0xB8
                 | Bswap ->
                     match w with
@@ -1362,7 +1453,7 @@ type X64Masm() =
 #else
                 BinaryPrimitives.WriteUInt64LittleEndian(code.AsSpan(i + 2, 8), uint64 targetAddr)
 #endif
-            | ShortBranch ->
+            | ShortBranch | TinyBranch ->
                 let rel = relFor site siteAddr targetAddr
                 if not (fits8 rel) then failwithf "X64Masm.PatchSite: short branch at 0x%X cannot reach 0x%X (%d)" siteAddr targetAddr rel
                 code.[i] <- byte (sbyte rel)
@@ -1390,7 +1481,7 @@ type X64Masm() =
 #else
                 int64 (BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlySpan(code, i + 2, 8)))
 #endif
-            | ShortBranch -> siteAddr + 1L + int64 (sbyte code.[i])
+            | ShortBranch | TinyBranch -> siteAddr + 1L + int64 (sbyte code.[i])
             | LongBranch | AddressOf ->
 #if RBT
                 let v =

@@ -425,11 +425,37 @@ let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : 
             if missing = "" then missing <- s
         failwithf "Undefined label '%s' in %s" missing ctx.FuncName
 
+    // A TopLevelLabels block is a separate placement root only if it is NOT targeted by
+    // an intra-function jump/branch (e.g., an independent entry stub in NativeHostStubs),
+    // OR if it is explicitly referenced via CallLabel / LeaLabel.
+    // Intra-function blocks jumped to via CJmp/CJcc/CJumpTable stay under their enclosing
+    // root so Hot/Cold block layout keeps hot loops contiguous and sinks cold tails!
+    let blocksArr = ctx.Blocks.ToArray()
+    let hasIncomingJump = Array.zeroCreate<bool> blocksArr.Length
+    let isCallOrAddrTarget = Array.zeroCreate<bool> blocksArr.Length
+    for bi = 0 to blocksArr.Length - 1 do
+        let blk = blocksArr.[bi]
+        for k = 0 to blk.Insns.Count - 1 do
+            match blk.Insns.[k] with
+            | CCallLabel t | CLeaLabel(_, t) when t >= 0 && t < blocksArr.Length ->
+                isCallOrAddrTarget.[t] <- true
+            | _ -> ()
+        match blk.Term with
+        | Some (CJmp t) when t >= 0 && t < blocksArr.Length -> hasIncomingJump.[t] <- true
+        | Some (CJcc(_, t, f)) ->
+            if t >= 0 && t < blocksArr.Length then hasIncomingJump.[t] <- true
+            if f >= 0 && f < blocksArr.Length then hasIncomingJump.[f] <- true
+        | Some (CJumpTable(_, _, _, tgts)) ->
+            for k = 0 to tgts.Length - 1 do
+                let t = tgts.[k]
+                if t >= 0 && t < blocksArr.Length then hasIncomingJump.[t] <- true
+        | _ -> ()
     let mutable roots = Set.empty
     for v in ctx.TopLevelLabels.Values do
-        roots <- Set.add v roots
+        if v >= 0 && v < blocksArr.Length && (not hasIncomingJump.[v] || isCallOrAddrTarget.[v]) then
+            roots <- Set.add v roots
     let labelMap: IReadOnlyDictionary<string, int> = ctx.TopLevelLabels
-    { Blocks = ctx.Blocks.ToArray()
+    { Blocks = blocksArr
       Entry = entry
       LabelMap = labelMap
       PlacementRoots = roots }
@@ -496,13 +522,82 @@ let private runBranchFolding (func: CFunc) (isRoot: bool[]) =
                 blocks.[i].Term <- Some (CJumpTable(idxReg, tblReg, tmpReg, targets))
         | _ -> ()
 
-/// P2: Block placement and fall-through formation
+/// P2: Block placement, Hot/Cold Splitting, and fall-through formation
+let mutable hotColdLayoutEnabled : bool =
+#if RBT
+    true
+#else
+    match System.Environment.GetEnvironmentVariable("RBT_HOT_COLD_LAYOUT") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+#endif
+
+let mutable arm64PeepholeEnabled : bool =
+#if RBT
+    true
+#else
+    match System.Environment.GetEnvironmentVariable("RBT_ARM64_PEEPHOLE") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+#endif
+
+let mutable diagColdBlocksSunk : int64 = 0L
+let mutable diagHotFallthroughInversions : int64 = 0L
+let mutable diagArm64PeepholeBytesSaved : int64 = 0L
+
+let private containsAsciiCI (haystack: string) (needle: string) : bool =
+    let hLen = haystack.Length
+    let nLen = needle.Length
+    if nLen = 0 then true
+    elif nLen > hLen then false
+    else
+        let mutable found = false
+        let mutable i = 0
+        while not found && i <= hLen - nLen do
+            let mutable eq = true
+            let mutable j = 0
+            while eq && j < nLen do
+                let hc = int haystack.[i + j]
+                let nc = int needle.[j]
+                let hl = if hc >= int 'A' && hc <= int 'Z' then hc + 32 else hc
+                let nl = if nc >= int 'A' && nc <= int 'Z' then nc + 32 else nc
+                if hl <> nl then eq <- false
+                j <- j + 1
+            if eq then found <- true
+            i <- i + 1
+        found
+
+let private isColdName (name: string) : bool =
+    containsAsciiCI name "gc_trig"
+    || containsAsciiCI name "rt_gc"
+    || containsAsciiCI name "rt_oom"
+    || containsAsciiCI name "oom"
+    || containsAsciiCI name "panic"
+    || containsAsciiCI name "bounds"
+    || containsAsciiCI name "throw"
+    || containsAsciiCI name "unwind"
+    || containsAsciiCI name "overflow"
+    || containsAsciiCI name "undef"
+    || containsAsciiCI name "slow"
+    || containsAsciiCI name "trap"
+    || containsAsciiCI name "cold"
+    || containsAsciiCI name "fail"
+    || containsAsciiCI name "err_"
+    || containsAsciiCI name "_err"
+    || containsAsciiCI name "bad"
+
+let private isNegatableCond (c: Cond) : bool =
+    match Cond.normalize c with
+    | CAddOverflows _ | CSubOverflows _ | CMulOverflows _ -> false
+    | _ -> true
+
 type private BlockOrder = {
     Order: int[]           // Block indices in emission order
     FallsThrough: bool[]   // FallsThrough.[i] = true if block i falls into i+1
 }
 
 let private blockPlacement (func: CFunc) (isRoot: bool[]) : BlockOrder =
+    let n = func.Blocks.Length
     let calls index =
         let insns = func.Blocks.[index].Insns
         let mutable found = false
@@ -513,67 +608,153 @@ let private blockPlacement (func: CFunc) (isRoot: bool[]) : BlockOrder =
             | _ -> ()
             i <- i + 1
         found
-    // Iterative DFS ordering from entry
-    let n = func.Blocks.Length
+
+    // Classify cold blocks (rt_gc, rt_oom, panic, bounds-fail, throw, slow paths)
+    let isCold = Array.zeroCreate<bool> n
+    if hotColdLayoutEnabled then
+        for kv in func.LabelMap do
+            let bi = kv.Value
+            if bi >= 0 && bi < n && not isRoot.[bi] && isColdName kv.Key then
+                isCold.[bi] <- true
+        for bi = 0 to n - 1 do
+            if not isRoot.[bi] && not isCold.[bi] then
+                let insns = func.Blocks.[bi].Insns
+                let mutable i = 0
+                while not isCold.[bi] && i < insns.Count do
+                    match insns.[i] with
+                    | CCallExternalSym sym when isColdName sym -> isCold.[bi] <- true
+                    | CCallSym sym when isColdName sym -> isCold.[bi] <- true
+                    | CSafepointMark _ ->
+                        // Only treat safepoint-only slow paths (not loop headers/normal call blocks)
+                        // as cold if their label already suggested cold OR they have no back-edges;
+                        // handled below via sibling branch call asymmetry!
+                        ()
+                    | _ -> ()
+                    i <- i + 1
+        // Also identify sibling-call cold arms: if a conditional branch has one arm that calls
+        // (or has a safepoint) and the other arm does NOT call, and the calling arm doesn't jump
+        // to itself, mark the calling arm cold ONLY if it's a single-predecessor slow path
+        // (e.g., inline GC trigger / bounds-fail / IC miss).
+        let inDeg = Array.zeroCreate<int> n
+        for bi = 0 to n - 1 do
+            match func.Blocks.[bi].Term with
+            | Some (CJmp t) when t >= 0 && t < n -> inDeg.[t] <- inDeg.[t] + 1
+            | Some (CJcc(_, t, f)) ->
+                if t >= 0 && t < n then inDeg.[t] <- inDeg.[t] + 1
+                if f >= 0 && f < n then inDeg.[f] <- inDeg.[f] + 1
+            | Some (CJumpTable(_, _, _, tgts)) ->
+                for k = 0 to tgts.Length - 1 do
+                    let t = tgts.[k]
+                    if t >= 0 && t < n then inDeg.[t] <- inDeg.[t] + 1
+            | _ -> ()
+        for bi = 0 to n - 1 do
+            match func.Blocks.[bi].Term with
+            | Some (CJcc(_, t, f)) when t >= 0 && t < n && f >= 0 && f < n && t <> f ->
+                let tc = calls t
+                let fc = calls f
+                if fc && not tc && not isRoot.[f] && inDeg.[f] = 1 then
+                    isCold.[f] <- true
+                elif tc && not fc && not isRoot.[t] && inDeg.[t] = 1 then
+                    isCold.[t] <- true
+            | _ -> ()
+
+    // Iterative Hot-First / Cold-Tail DFS ordering per placement root!
+    // Keeping hot blocks contiguous per root (including hot loop bodies) and
+    // deferring cold blocks to the cold tail of that same function root preserves
+    // symbol extents / return PCs while guaranteeing 0 cold blocks inside hot loops!
     let visited = Array.zeroCreate<bool> n
     let order = ResizeArray<int>(n)
-    let stack = Stack<int>(256)
-    // Reusable successor buffer to avoid per-iteration allocation
+    let hotStack = Stack<int>(256)
+    let coldQueue = ResizeArray<int>(32)
     let succs = ResizeArray<int>(8)
 
-    let inline processBlock () =
-        while stack.Count > 0 do
-            let idx = stack.Pop()
-            if idx < n && not visited.[idx] then
-                visited.[idx] <- true
-                order.Add(idx)
+    let enqueueTarget (tgt: int) =
+        if tgt >= 0 && tgt < n && not isRoot.[tgt] && not visited.[tgt] then
+            if hotColdLayoutEnabled && isCold.[tgt] then
+                coldQueue.Add(tgt)
+            else
+                hotStack.Push(tgt)
 
-                succs.Clear()
-                for tgt in func.Blocks.[idx].BlockRefs do
-                    succs.Add(tgt)
-                let mutable lo = 0
-                let mutable hi = succs.Count - 1
-                while lo < hi do
-                    let tmp = succs.[lo]
-                    succs.[lo] <- succs.[hi]
-                    succs.[hi] <- tmp
-                    lo <- lo + 1
-                    hi <- hi - 1
+    let processRoot (rootIdx: int) =
+        coldQueue.Clear()
+        hotStack.Push(rootIdx)
 
-                match func.Blocks.[idx].Term with
-                | Some (CJmp tgt) -> succs.Add(tgt)
-                | Some (CJcc(((CCmp _ | CMemEq _ | CTest _) as cond), t, f))
-                    when not visited.[t] && not isRoot.[t] && calls f && not (calls t) ->
-                    // Keep a call-free path contiguous past a slow call.
-                    func.Blocks.[idx].Term <- Some(CJcc(Cond.negate cond, f, t))
-                    succs.Add(t)
-                    succs.Add(f)
-                | Some (CJcc(_, t, f)) ->
-                    // Prefer the false arm next so conditional branches can
-                    // fall through on the common miss path in test chains.
-                    succs.Add(f)
-                    succs.Add(t)
-                | Some (CJumpTable(_, _, _, targets)) ->
-                    for k = 0 to targets.Length - 1 do
-                        succs.Add(targets.[k])
-                | Some CRet | None -> ()
+        let drainHot (allowColdPush: bool) =
+            while hotStack.Count > 0 do
+                let idx = hotStack.Pop()
+                if idx < n && not visited.[idx] then
+                    visited.[idx] <- true
+                    order.Add(idx)
 
-                // Defer every other entry to the outer loop, even for tail
-                // jumps (notably throw-with-unwind), so a function's return
-                // PCs all precede the next symbol. Keep local DFS order.
-                for i = succs.Count - 1 downto 0 do
-                    let tgt = succs.[i]
-                    if not isRoot.[tgt] then stack.Push(tgt)
+                    succs.Clear()
+                    for tgt in func.Blocks.[idx].BlockRefs do
+                        succs.Add(tgt)
+                    let mutable lo = 0
+                    let mutable hi = succs.Count - 1
+                    while lo < hi do
+                        let tmp = succs.[lo]
+                        succs.[lo] <- succs.[hi]
+                        succs.[hi] <- tmp
+                        lo <- lo + 1
+                        hi <- hi - 1
 
-    stack.Push(func.Entry)
-    processBlock()
+                    match func.Blocks.[idx].Term with
+                    | Some (CJmp tgt) -> succs.Add(tgt)
+                    | Some (CJcc(cond, t, f))
+                        when hotColdLayoutEnabled && not visited.[t] && not isRoot.[t]
+                             && isNegatableCond cond
+                             && ((isCold.[f] && not isCold.[t]) || (calls f && not (calls t))) ->
+                        // Invert branch so the HOT arm `t` becomes the fall-through (`f` slot)!
+                        func.Blocks.[idx].Term <- Some(CJcc(Cond.negate cond, f, t))
+                        diagHotFallthroughInversions <- diagHotFallthroughInversions + 1L
+                        succs.Add(t)
+                        succs.Add(f)
+                    | Some (CJcc(((CCmp _ | CMemEq _ | CTest _) as cond), t, f))
+                        when not visited.[t] && not isRoot.[t] && calls f && not (calls t) ->
+                        // Keep a call-free path contiguous past a slow call.
+                        func.Blocks.[idx].Term <- Some(CJcc(Cond.negate cond, f, t))
+                        succs.Add(t)
+                        succs.Add(f)
+                    | Some (CJcc(_, t, f)) ->
+                        // Prefer the false arm next so conditional branches can
+                        // fall through on the common path.
+                        succs.Add(f)
+                        succs.Add(t)
+                    | Some (CJumpTable(_, _, _, targets)) ->
+                        for k = 0 to targets.Length - 1 do
+                            succs.Add(targets.[k])
+                    | Some CRet | None -> ()
+
+                    for i = succs.Count - 1 downto 0 do
+                        let tgt = succs.[i]
+                        if tgt >= 0 && tgt < n && not isRoot.[tgt] && not visited.[tgt] then
+                            if allowColdPush && hotColdLayoutEnabled && isCold.[tgt] then
+                                coldQueue.Add(tgt)
+                            else
+                                hotStack.Push(tgt)
+
+        // Phase A: emit ALL hot blocks of this function root contiguously first!
+        drainHot true
+
+        // Phase B: emit ALL cold blocks of this function root at the cold tail!
+        let mutable ci = 0
+        while ci < coldQueue.Count do
+            let cIdx = coldQueue.[ci]
+            ci <- ci + 1
+            if cIdx >= 0 && cIdx < n && not visited.[cIdx] && not isRoot.[cIdx] then
+                diagColdBlocksSunk <- diagColdBlocksSunk + 1L
+                hotStack.Push(cIdx)
+                drainHot false
+
+    processRoot func.Entry
 
     // Also visit placement roots such as top-level functions that might only be
     // called, not jumped to. Diagnostic labels are intentionally not roots.
     for blockIdx in func.PlacementRoots do
         if blockIdx >= n || not visited.[blockIdx] then
-            stack.Push(blockIdx)
-            processBlock()
+            processRoot blockIdx
+
+    ignore enqueueTarget
 
     // Mark fall-through opportunities
     let orderArr = order.ToArray()
@@ -784,6 +965,23 @@ let private emitCore (backend: IBackend) (func: CFunc) : byte[] * ResizeArray<Ma
     let t0 = sw.ElapsedMilliseconds
 #endif
     let ordering = blockPlacement func isRoot
+    // Run shared freestanding ARM64 Peephole pass on compacted CRaw instruction runs
+    // BEFORE sizing & jump relaxation (preserves exact internal PC-rel branch targets!).
+    if arm64PeepholeEnabled && Js.Asm.Target.isArm64 () then
+        for idx in ordering.Order do
+            let block = func.Blocks.[idx]
+            compactBlockInstructions block
+            let insns = block.Insns
+            for k = 0 to insns.Count - 1 do
+                match insns.[k] with
+                | CRaw bytes when bytes.Length >= 8 && (bytes.Length &&& 3) = 0 ->
+                    let opt = Rbt.Compiler.Core.Arm64Peephole.optimizeBytes bytes
+                    if opt.Length < bytes.Length then
+                        diagArm64PeepholeBytesSaved <- diagArm64PeepholeBytesSaved + int64 (bytes.Length - opt.Length)
+                        insns.[k] <- CRaw opt
+                    elif not (obj.ReferenceEquals(opt, bytes)) then
+                        insns.[k] <- CRaw opt
+                | _ -> ()
     // The instructions and branch encodings do not change during relaxation.
     // Encode/size each block once instead of rescanning it on every pass.
     let bodySizes = Array.zeroCreate<int> func.Blocks.Length

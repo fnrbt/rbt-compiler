@@ -826,6 +826,7 @@ let private relocKindNameOf =
 let private siteKindNameOf =
     function
     | ShortBranch -> "ShortBranch"
+    | TinyBranch -> "TinyBranch"
     | LongBranch -> "LongBranch"
     | AddressOf -> "AddressOf"
     | Imm64 -> "Imm64"
@@ -1007,7 +1008,7 @@ let lowerToPurePicGot (perInstanceSlots: string list) (m: AotModule) : AotModule
                 writeI32 finalText r.Site.Pos (int64 stubOff - int64 (r.Site.Pos + 4)) r.Symbol
             | PatchLocalText(r, targetOff) ->
                 match r.Kind, r.Site.Kind with
-                | CallRel, ShortBranch ->
+                | CallRel, ShortBranch | CallRel, TinyBranch ->
                     let disp = int64 targetOff - int64 (r.Site.Pos + 1)
                     if disp < -128L || disp > 127L then
                         failwithf "AotObject.lowerToPurePicGot: short branch overflow (%d) to '%s'" disp r.Symbol
@@ -1124,6 +1125,7 @@ let private siteKindCode =
     | LongBranch -> 1uy
     | AddressOf -> 2uy
     | Imm64 -> 3uy
+    | TinyBranch -> 4uy
 
 let private siteKindOfCode =
     function
@@ -1131,6 +1133,7 @@ let private siteKindOfCode =
     | 1uy -> LongBranch
     | 2uy -> AddressOf
     | 3uy -> Imm64
+    | 4uy -> TinyBranch
     | b -> failwithf "AotObject.readModule: unknown site kind %d" b
 
 let private relocKindCode =

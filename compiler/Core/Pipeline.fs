@@ -21,12 +21,30 @@ type OptPipelineConfig<'CustomOp> =
       GvnConfig: GvnConfig
       LicmConfig: LicmConfig
       MemOptConfig: MemOptConfig<'CustomOp>
+      BceConfig: BceConfig<'CustomOp>
+      LsrConfig: LsrConfig
+      AliasConfig: AliasConfig<'CustomOp> voption
       DceCfgConfig: DceCfgConfig
       EnableInstCombine: bool
       EnableMemOpt: bool
+      EnableBce: bool
+      EnableLsr: bool
       VerifyAfterEveryPass: bool
       CostModel: CostModel<CoreOp<'CustomOp>> voption
       ScheduleCostModel: OpCostModel<'CustomOp> voption
+      MaxFixpointIters: int }
+
+/// Lean, composable hot-loop optimization configuration tailored for JIT/DBT
+/// consumers (such as `rbt-os`'s `lib/dbt/X64Tier2Ssa.fs` on hot Crysis/Edge loops).
+type DbtHotLoopConfig<'CustomOp> =
+    { Traits: OpTraits<'CustomOp>
+      AliasConfig: AliasConfig<'CustomOp> voption
+      MaxHoistPressure: int voption
+      MaxLsrPhisPerLoop: int
+      EnableBce: bool
+      EnableLsr: bool
+      EnableMemOpt: bool
+      VerifyAfterEveryPass: bool
       MaxFixpointIters: int }
 
 module Pipeline =
@@ -37,13 +55,29 @@ module Pipeline =
           GvnConfig = Gvn.defaultConfig
           LicmConfig = Licm.defaultConfig
           MemOptConfig = MemOpt.defaultConfig<'CustomOp>
+          BceConfig = Bce.defaultConfig<'CustomOp>
+          LsrConfig = Lsr.defaultConfig
+          AliasConfig = ValueNone
           DceCfgConfig = DceCfg.defaultConfig
           EnableInstCombine = true
           EnableMemOpt = true
+          EnableBce = false
+          EnableLsr = false
           VerifyAfterEveryPass = false
           CostModel = ValueNone
           ScheduleCostModel = ValueNone
           MaxFixpointIters = 4 }
+
+    let defaultDbtHotLoopConfig (traits: OpTraits<'CustomOp>) : DbtHotLoopConfig<'CustomOp> =
+        { Traits = traits
+          AliasConfig = ValueSome AliasAnalysis.defaultConfig<'CustomOp>
+          MaxHoistPressure = ValueSome 16
+          MaxLsrPhisPerLoop = 4
+          EnableBce = true
+          EnableLsr = true
+          EnableMemOpt = true
+          VerifyAfterEveryPass = false
+          MaxFixpointIters = 2 }
 
     /// Run `SsaGraph.verifyDetailed` and throw a detailed failure if any invariant is violated.
     let verifyOrFail (stageName: string) (fn: SsaFunc<'CustomOp>) : SsaFunc<'CustomOp> =
@@ -108,6 +142,29 @@ module Pipeline =
     /// Loop-Invariant Code Motion (explicit config).
     let licmWith (traits: OpTraits<'CustomOp>) (cfg: LicmConfig) : Pass<SsaFunc<'CustomOp>> =
         Licm.runWithConfig traits cfg
+
+    /// Loop-Invariant Code Motion wired with BasicAA + TBAA alias analysis.
+    let licmWithAlias
+        (traits: OpTraits<'CustomOp>)
+        (cfg: LicmConfig)
+        (aliasCfg: AliasConfig<'CustomOp> voption) : Pass<SsaFunc<'CustomOp>> =
+        Licm.runWithAlias traits cfg aliasCfg
+
+    /// Natural-Loop Bounds-Check Elimination (default config).
+    let bce<'CustomOp> : Pass<SsaFunc<'CustomOp>> =
+        Bce.run
+
+    /// Natural-Loop Bounds-Check Elimination (explicit config).
+    let bceWith (cfg: BceConfig<'CustomOp>) : Pass<SsaFunc<'CustomOp>> =
+        Bce.runWithConfig cfg
+
+    /// Natural-Loop Strength Reduction (default config).
+    let lsrPass<'CustomOp> : Pass<SsaFunc<'CustomOp>> =
+        Lsr.run
+
+    /// Natural-Loop Strength Reduction (explicit config).
+    let lsrWith (cfg: LsrConfig) : Pass<SsaFunc<'CustomOp>> =
+        Lsr.runWithConfig cfg
 
     /// Dominator-Based Load/Store Forwarding, Redundant Load Elim & Dead Store Elim (default config).
     let memOpt<'CustomOp> : Pass<SsaFunc<'CustomOp>> =
@@ -212,23 +269,32 @@ module Pipeline =
         compose (compose (composeAll beforePasses) targetPass) (composeAll afterPasses)
 
     /// Standard à la carte Core SSA optimization pass list:
-    /// SCCP -> [InstCombine] -> DCE+CFG -> GVN -> LICM -> [MemOpt] -> DCE+CFG (+ optional Schedule).
+    /// SCCP -> [InstCombine] -> DCE+CFG -> GVN -> LICM -> [BCE] -> [MemOpt] -> [LSR] -> DCE+CFG (+ optional Schedule).
     /// Consumers can slice, reorder, or interleave target passes between any elements!
     let standardOptPasses (cfg: OptPipelineConfig<'CustomOp>) : NamedPass<SsaFunc<'CustomOp>>[] =
-        let buf = Array.zeroCreate<NamedPass<SsaFunc<'CustomOp>>> 9
+        let buf = Array.zeroCreate<NamedPass<SsaFunc<'CustomOp>>> 11
         let mutable len = 0
         let push (np: NamedPass<SsaFunc<'CustomOp>>) =
             buf.[len] <- np
             len <- len + 1
+
+        let effMemOptCfg =
+            match cfg.AliasConfig with
+            | ValueSome aa when cfg.MemOptConfig.AliasConfig.IsNone -> MemOpt.withAliasAnalysis aa cfg.MemOptConfig
+            | _ -> cfg.MemOptConfig
 
         push (named "SCCP" (sccpWith cfg.Traits cfg.SccpConfig))
         if cfg.EnableInstCombine then
             push (named "InstCombine" (instCombineWith cfg.Traits cfg.InstCombineConfig))
         push (named "DCE+CFG" (dceCfgWith cfg.Traits cfg.DceCfgConfig))
         push (named "GVN" (gvnWith cfg.Traits cfg.GvnConfig))
-        push (named "LICM" (licmWith cfg.Traits cfg.LicmConfig))
+        push (named "LICM" (licmWithAlias cfg.Traits cfg.LicmConfig cfg.AliasConfig))
+        if cfg.EnableBce then
+            push (named "BCE" (bceWith cfg.BceConfig))
         if cfg.EnableMemOpt then
-            push (named "MemOpt" (memOptWith cfg.MemOptConfig))
+            push (named "MemOpt" (memOptWith effMemOptCfg))
+        if cfg.EnableLsr then
+            push (named "LSR" (lsrWith cfg.LsrConfig))
         push (named "DCE+CFG (post-opt)" (dceCfgWith cfg.Traits cfg.DceCfgConfig))
 
         match cfg.CostModel with
@@ -246,7 +312,7 @@ module Pipeline =
         out
 
     /// Standard end-to-end Core SSA optimization pipeline:
-    /// Runs `fixpoint MaxFixpointIters` over (SCCP -> InstCombine -> DCE+CFG -> GVN -> LICM -> MemOpt -> DCE+CFG),
+    /// Runs `fixpoint MaxFixpointIters` over (SCCP -> InstCombine -> DCE+CFG -> GVN -> LICM -> BCE -> MemOpt -> LSR -> DCE+CFG),
     /// followed by instruction scheduling if `CostModel` or `ScheduleCostModel` is configured.
     /// When `cfg.VerifyAfterEveryPass = true`, runs `SsaGraph.verifyDetailed` before & after EVERY pass
     /// and fails loudly with the exact pass name and `VerifyError` list.
@@ -254,14 +320,20 @@ module Pipeline =
         let verify = cfg.VerifyAfterEveryPass
         let wrap (name: string) (p: Pass<SsaFunc<'CustomOp>>) : Pass<SsaFunc<'CustomOp>> =
             if verify then withVerify name p else p
+        let effMemOptCfg =
+            match cfg.AliasConfig with
+            | ValueSome aa when cfg.MemOptConfig.AliasConfig.IsNone -> MemOpt.withAliasAnalysis aa cfg.MemOptConfig
+            | _ -> cfg.MemOptConfig
         let coreRound =
             composeAll
                 [| wrap "SCCP" (sccpWith cfg.Traits cfg.SccpConfig)
                    whenEnabled cfg.EnableInstCombine (wrap "InstCombine" (instCombineWith cfg.Traits cfg.InstCombineConfig))
                    wrap "DCE+CFG" (dceCfgWith cfg.Traits cfg.DceCfgConfig)
                    wrap "GVN" (gvnWith cfg.Traits cfg.GvnConfig)
-                   wrap "LICM" (licmWith cfg.Traits cfg.LicmConfig)
-                   whenEnabled cfg.EnableMemOpt (wrap "MemOpt" (memOptWith cfg.MemOptConfig))
+                   wrap "LICM" (licmWithAlias cfg.Traits cfg.LicmConfig cfg.AliasConfig)
+                   whenEnabled cfg.EnableBce (wrap "BCE" (bceWith cfg.BceConfig))
+                   whenEnabled cfg.EnableMemOpt (wrap "MemOpt" (memOptWith effMemOptCfg))
+                   whenEnabled cfg.EnableLsr (wrap "LSR" (lsrWith cfg.LsrConfig))
                    wrap "DCE+CFG (post-opt)" (dceCfgWith cfg.Traits cfg.DceCfgConfig) |]
         let optFixpoint = fixpointByFingerprint cfg.MaxFixpointIters (SsaGraph.fingerprint cfg.Traits) coreRound
         let full =
@@ -275,3 +347,39 @@ module Pipeline =
             fun fn -> full (verifyOrFail "input" fn)
         else
             full
+
+    /// Dedicated à la carte hot-loop optimization pipeline for JIT/DBT engines
+    /// (e.g., `rbt-os`'s `lib/dbt/X64Tier2Ssa.fs` optimizing hot x86_64 loops lifted to `SsaFunc`).
+    /// Runs: SCCP -> InstCombine -> GVN -> LICM (BasicAA + invariant load hoisting + pressure cap)
+    /// -> [BCE] -> [MemOpt (BasicAA)] -> [LSR] -> DCE+CFG with optional per-pass SSA verification.
+    let dbtHotLoopPipeline (cfg: DbtHotLoopConfig<'CustomOp>) : Pass<SsaFunc<'CustomOp>> =
+        let licmCfg : LicmConfig =
+            { MaxHoistPressure = cfg.MaxHoistPressure
+              HoistInvariantLoads = true
+              MaxLoopPasses = 4 }
+        let memCfg =
+            let baseCfg = { MemOpt.defaultConfig<'CustomOp> with MaxIters = 2 }
+            match cfg.AliasConfig with
+            | ValueSome aa -> MemOpt.withAliasAnalysis aa baseCfg
+            | ValueNone -> baseCfg
+        let lsrCfg : LsrConfig =
+            { Lsr.defaultConfig with
+                MaxNewPhisPerLoop = cfg.MaxLsrPhisPerLoop
+                MaxPasses = 1 }
+        let dceCfg : DceCfgConfig =
+            { DceCfg.defaultConfig with
+                CoalesceCrossClass = false
+                MaxIters = 2 }
+        let optCfg : OptPipelineConfig<'CustomOp> =
+            { defaultOptConfig cfg.Traits with
+                LicmConfig = licmCfg
+                MemOptConfig = memCfg
+                LsrConfig = lsrCfg
+                AliasConfig = cfg.AliasConfig
+                DceCfgConfig = dceCfg
+                EnableMemOpt = cfg.EnableMemOpt
+                EnableBce = cfg.EnableBce
+                EnableLsr = cfg.EnableLsr
+                VerifyAfterEveryPass = cfg.VerifyAfterEveryPass
+                MaxFixpointIters = cfg.MaxFixpointIters }
+        standardOptPipeline optCfg

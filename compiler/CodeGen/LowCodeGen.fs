@@ -1184,6 +1184,30 @@ let resetWave4CodegenDiagCounters () =
     diagWave4UnlockedRegVRegs <- 0L
     diagWave4SplitHotVRegs <- 0L
 
+/// Wave 5 backend idiom ISel toggles & diagnostic counters.
+let private wave5IselEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_WAVE5_ISEL") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+
+let private wave5SelectEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_WAVE5_SELECT") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> wave5IselEnabled ()
+
+let mutable diagWave5SelectsEmitted : int64 = 0L
+let mutable diagWave5LeaFused : int64 = 0L
+let mutable diagWave5AndnBicEmitted : int64 = 0L
+let mutable diagWave5MaddMsubEmitted : int64 = 0L
+let mutable diagWave5ShiftedAluEmitted : int64 = 0L
+
+let resetWave5CodegenDiagCounters () =
+    diagWave5SelectsEmitted <- 0L
+    diagWave5LeaFused <- 0L
+    diagWave5AndnBicEmitted <- 0L
+    diagWave5MaddMsubEmitted <- 0L
+    diagWave5ShiftedAluEmitted <- 0L
+
 let private isUnlockedExtraReg (r: Reg) =
     r = Reg.R12 || r = Reg.R14 || r = Reg.R2 || int r >= int Reg.R16
 
@@ -14166,6 +14190,27 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             | CoalescedPureStep(stepExpr, _, _, _) ->
                 emitPureStep stepExpr
         current <- group.Tail
+    let isInR0Atom (a: Atom) =
+        match a with
+        | Vreg vr ->
+            match ctx.VRegLoc.TryGetValue vr with
+            | true, InReg r -> r = Reg.R0
+            | _ -> false
+        | Lit _ -> false
+    /// Load two operands into `(regA, regB)` using at most `(Reg.R0, Reg.R1)` without ever
+    /// clobbering a forwarded value live in `Reg.R0` if `bAtom` lives in `Reg.R0`!
+    let jitLoadTwoOperandsSafe (aAtom: Atom) (bAtom: Atom) : Reg * Reg =
+        if isInR0Atom bAtom then
+            if isInR0Atom aAtom then
+                Reg.R0, Reg.R0
+            else
+                jitLoadAtomTo ctx cfg block bAtom Reg.R1
+                let aReg = jitOperand ctx cfg block aAtom Reg.R0
+                aReg, Reg.R1
+        else
+            let aReg = jitOperand ctx cfg block aAtom Reg.R0
+            let bReg = jitOperand ctx cfg block bAtom Reg.R1
+            aReg, bReg
     while running do
         noteSafepointNode current
         match tryFusedJsBranch ctx builtins current with
@@ -14269,6 +14314,200 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitWriteReg cfg block Reg.R0 (Mc.sext32 Reg.R0 Reg.R0)
             if forward then bindForwardedRax ctx v2 else jitStoreResult cfg block loc
             advance body [src]
+        // Wave 5 ISel: Fuse `base + (idx << 1|2|3) [+ disp]` or `base + (idx * 2|4|8) [+ disp]`
+        // into a SINGLE 3-operand LEA (`lea dst, [base + idx*scale + disp]`)!
+        | LetPrim(vScaled, LowOp(IShl W64 | IMul W64 as scaleOp), [idxAtom; Lit scaleLit],
+                  LetPrim(vAddr, LowOp(IAdd W64), addArgs, afterAdd))
+            when wave5IselEnabled ()
+                 && not (isRootReg vScaled)
+                 && not (ctx.ReleaseProtected.Contains vScaled)
+                 && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx afterAdd) vScaled)
+                 && (match scaleOp, scaleLit with
+                     | IShl W64, (1L | 2L | 3L) -> true
+                     | IMul W64, (2L | 4L | 8L) -> true
+                     | _ -> false)
+                 && (match addArgs with
+                     | [b; Vreg s] when s = vScaled -> not (b = Vreg vScaled)
+                     | [Vreg s; b] when s = vScaled -> not (b = Vreg vScaled)
+                     | _ -> false) ->
+            let scale =
+                match scaleOp with
+                | IShl _ -> 1 <<< int scaleLit
+                | _ -> int scaleLit
+            let baseAtom =
+                match addArgs with
+                | [b; Vreg s] when s = vScaled -> b
+                | [Vreg _; b] -> b
+                | _ -> failwith "unreachable"
+            // Optionally absorb trailing `+ disp` into the SAME single LEA!
+            let finalVr, disp, finalBody =
+                match afterAdd with
+                | LetPrim(vDisp, LowOp(IAdd W64), [Vreg a; Lit d], body2)
+                | LetPrim(vDisp, LowOp(IAdd W64), [Lit d; Vreg a], body2)
+                    when a = vAddr && d >= int64 System.Int32.MinValue && d <= int64 System.Int32.MaxValue
+                         && not (isRootReg vAddr) && not (ctx.ReleaseProtected.Contains vAddr)
+                         && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx body2) vAddr) ->
+                    vDisp, int d, body2
+                | LetPrim(vDisp, LowOp(ISub W64), [Vreg a; Lit d], body2)
+                    when a = vAddr && d > int64 System.Int32.MinValue && d <= int64 System.Int32.MaxValue
+                         && not (isRootReg vAddr) && not (ctx.ReleaseProtected.Contains vAddr)
+                         && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx body2) vAddr) ->
+                    vDisp, int (-d), body2
+                | _ -> vAddr, 0, afterAdd
+            let forward = canForwardRaxResult ctx finalVr finalBody
+            let loc = if forward then InReg Reg.R0 else allocate ctx finalVr
+            setKnownYoungHeapRef ctx finalVr false
+            let baseReg, idxReg0 = jitLoadTwoOperandsSafe baseAtom idxAtom
+            let idxReg =
+                if idxReg0 = Reg.SP then
+                    jitMoveReg cfg block Reg.R1 Reg.SP
+                    Reg.R1
+                else idxReg0
+            let dst = match loc with InReg r -> r | _ -> Reg.R0
+            jitWriteReg cfg block dst (Masm.lea dst (Mem.idx baseReg idxReg scale disp))
+            System.Threading.Interlocked.Increment(&diagWave5LeaFused) |> ignore
+            if forward then bindForwardedRax ctx finalVr
+            elif dst = Reg.R0 then jitStoreResult cfg block loc
+            advance finalBody [baseAtom; idxAtom]
+        // Wave 5 ISel: Fuse `IAnd(y, IXor(x, -1))` (i.e. `y &&& ~~~x`) -> x86_64 BMI1 `ANDN` / ARM64 `BIC`!
+        | LetPrim(vNot, LowOp(IXor w), notArgs, LetPrim(vDst, LowOp(IAnd w2), andArgs, body))
+            when wave5IselEnabled ()
+                 && w = w2 && (w = W64 || w = W32)
+                 && (Js.Asm.Target.isArm64 () || (Js.Asm.Target.isX64 () && Js.Asm.Target.x64Bmi1Enabled))
+                 && not (isRootReg vNot) && not (ctx.ReleaseProtected.Contains vNot)
+                 && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx body) vNot)
+                 && (match notArgs with
+                     | [_; Lit m] | [Lit m; _] -> m = -1L || (w = W32 && (m &&& 0xFFFFFFFFL) = 0xFFFFFFFFL)
+                     | _ -> false)
+                 && (match andArgs with
+                     | [y; Vreg n] when n = vNot -> y <> Vreg vNot
+                     | [Vreg n; y] when n = vNot -> y <> Vreg vNot
+                     | _ -> false) ->
+            let xAtom =
+                match notArgs with
+                | [x; Lit m] when m = -1L || (w = W32 && (m &&& 0xFFFFFFFFL) = 0xFFFFFFFFL) -> x
+                | [Lit _; x] -> x
+                | _ -> failwith "unreachable"
+            let yAtom =
+                match andArgs with
+                | [y; Vreg n] when n = vNot -> y
+                | [Vreg _; y] -> y
+                | _ -> failwith "unreachable"
+            let mw = if w = W32 then Machine.W32 else Machine.W64
+            let forward = canForwardRaxResult ctx vDst body
+            let loc = if forward then InReg Reg.R0 else allocate ctx vDst
+            setKnownFactsFromPrim ctx vDst (LowOp(IAnd w)) andArgs
+            let xReg, yReg = jitLoadTwoOperandsSafe xAtom yAtom
+            let dst = match loc with InReg r -> r | _ -> Reg.R0
+            jitWriteReg cfg block dst (Masm.andn mw dst xReg yReg)
+            System.Threading.Interlocked.Increment(&diagWave5AndnBicEmitted) |> ignore
+            if forward then bindForwardedRax ctx vDst
+            elif dst = Reg.R0 then jitStoreResult cfg block loc
+            advance body [xAtom; yAtom]
+        // Wave 5 ISel (ARM64): Fuse `IAdd/ISub(c, IMul(a, b))` -> single `MADD`/`MSUB`!
+        | LetPrim(vMul, LowOp(IMul w), [aAtom; bAtom], LetPrim(vDst, LowOp(IAdd w2 | ISub w2 as addSubOp), opArgs, body))
+            when wave5IselEnabled () && Js.Asm.Target.isArm64 ()
+                 && not (isInR0Atom aAtom || isInR0Atom bAtom)
+                 && w = w2 && (w = W64 || w = W32)
+                 && not (isRootReg vMul) && not (ctx.ReleaseProtected.Contains vMul)
+                 && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx body) vMul)
+                 && (match addSubOp, opArgs with
+                     | IAdd _, [c; Vreg m] when m = vMul -> c <> Vreg vMul && not (isInR0Atom c)
+                     | IAdd _, [Vreg m; c] when m = vMul -> c <> Vreg vMul && not (isInR0Atom c)
+                     | ISub _, [c; Vreg m] when m = vMul -> c <> Vreg vMul && not (isInR0Atom c)
+                     | _ -> false) ->
+            let isSub = match addSubOp with ISub _ -> true | _ -> false
+            let cAtom =
+                match opArgs with
+                | [c; Vreg m] when m = vMul -> c
+                | [Vreg _; c] -> c
+                | _ -> failwith "unreachable"
+            let mw = if w = W32 then Machine.W32 else Machine.W64
+            let forward = canForwardRaxResult ctx vDst body
+            let loc = if forward then InReg Reg.R0 else allocate ctx vDst
+            setKnownFactsFromPrim ctx vDst (LowOp addSubOp) opArgs
+            // Need up to 3 input regs; check if at least one operand is already in an allocated InReg
+            let tryInReg atom =
+                match atom with
+                | Vreg vr -> match ctx.VRegLoc.TryGetValue vr with true, InReg r when r <> Reg.R0 && r <> Reg.R1 -> Some r | _ -> None
+                | Lit _ -> None
+            let aIn = tryInReg aAtom
+            let bIn = tryInReg bAtom
+            let cIn = tryInReg cAtom
+            let r2Free = not (List.contains Reg.R2 ctx.AllocatableRegs)
+            let neededScratch = (if aIn.IsNone then 1 else 0) + (if bIn.IsNone then 1 else 0) + (if cIn.IsNone then 1 else 0)
+            if neededScratch <= (if r2Free then 3 else 2) then
+                let scratchPool = if r2Free then [| Reg.R0; Reg.R1; Reg.R2 |] else [| Reg.R0; Reg.R1 |]
+                let mutable si = 0
+                let loadOrReg atom inOpt =
+                    match inOpt with
+                    | Some r -> r
+                    | None ->
+                        let sr = scratchPool.[si]
+                        si <- si + 1
+                        jitLoadAtomTo ctx cfg block atom sr
+                        sr
+                let aReg = loadOrReg aAtom aIn
+                let bReg = loadOrReg bAtom bIn
+                let cReg = loadOrReg cAtom cIn
+                let dst = match loc with InReg r -> r | _ -> Reg.R0
+                jitWriteReg cfg block dst (Masm.arm64MaddMsub isSub mw dst aReg bReg cReg)
+                System.Threading.Interlocked.Increment(&diagWave5MaddMsubEmitted) |> ignore
+                if forward then bindForwardedRax ctx vDst
+                elif dst = Reg.R0 then jitStoreResult cfg block loc
+                advance body [aAtom; bAtom; cAtom]
+            else
+                emitPureStep current
+        // Wave 5 ISel (ARM64): Fuse `ADD/SUB/AND/OR/XOR(a, SHL/SHR/SHRU/ROTR(b, #k))` -> shifted-register ALU!
+        | LetPrim(vSh, shiftPrim, [bAtom; Lit shLit], LetPrim(vDst, LowOp aluOp, aluArgs, body))
+            when wave5IselEnabled () && Js.Asm.Target.isArm64 ()
+                 && not (isRootReg vSh) && not (ctx.ReleaseProtected.Contains vSh)
+                 && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx body) vSh)
+                 && (match shiftPrim, aluOp with
+                     | (LowOp(IShl w | IShr w | IShrU w) | LowIntrinsic(IRotr w)), (IAdd w2 | ISub w2 | IAnd w2 | IOr w2 | IXor w2)
+                         when w = w2 && (w = W64 || w = W32) ->
+                         let isRor = match shiftPrim with LowIntrinsic(IRotr _) -> true | _ -> false
+                         let isAddSub = match aluOp with IAdd _ | ISub _ -> true | _ -> false
+                         not (isRor && isAddSub)
+                     | _ -> false)
+                 && (match aluOp, aluArgs with
+                     | ISub _, [a; Vreg s] when s = vSh -> a <> Vreg vSh
+                     | (IAdd _ | IAnd _ | IOr _ | IXor _), [a; Vreg s] when s = vSh -> a <> Vreg vSh
+                     | (IAdd _ | IAnd _ | IOr _ | IXor _), [Vreg s; a] when s = vSh -> a <> Vreg vSh
+                     | _ -> false) ->
+            let w, armShift =
+                match shiftPrim with
+                | LowOp(IShl w) -> w, Js.Asm.Arm64Asm.Shift.LSL
+                | LowOp(IShrU w) -> w, Js.Asm.Arm64Asm.Shift.LSR
+                | LowOp(IShr w) -> w, Js.Asm.Arm64Asm.Shift.ASR
+                | LowIntrinsic(IRotr w) -> w, Js.Asm.Arm64Asm.Shift.ROR
+                | _ -> failwith "unreachable"
+            let aAtom =
+                match aluArgs with
+                | [a; Vreg s] when s = vSh -> a
+                | [Vreg _; a] -> a
+                | _ -> failwith "unreachable"
+            let mw = if w = W32 then Machine.W32 else Machine.W64
+            let wBits = if w = W32 then 32 else 64
+            let amt = int (shLit &&& int64 (wBits - 1))
+            let mAlu =
+                match aluOp with
+                | IAdd _ -> Machine.AluOp.Add
+                | ISub _ -> Machine.AluOp.Sub
+                | IAnd _ -> Machine.AluOp.And
+                | IOr _ -> Machine.AluOp.Or
+                | IXor _ -> Machine.AluOp.Xor
+                | _ -> failwith "unreachable"
+            let forward = canForwardRaxResult ctx vDst body
+            let loc = if forward then InReg Reg.R0 else allocate ctx vDst
+            setKnownFactsFromPrim ctx vDst (LowOp aluOp) aluArgs
+            let aReg, bReg = jitLoadTwoOperandsSafe aAtom bAtom
+            let dst = match loc with InReg r -> r | _ -> Reg.R0
+            jitWriteReg cfg block dst (Masm.arm64ShiftedAlu mAlu mw dst aReg bReg armShift amt)
+            System.Threading.Interlocked.Increment(&diagWave5ShiftedAluEmitted) |> ignore
+            if forward then bindForwardedRax ctx vDst
+            elif dst = Reg.R0 then jitStoreResult cfg block loc
+            advance body [aAtom; bAtom]
         | LetPrim _ ->
             emitPureStep current
         | LetLoad _ ->
@@ -14732,7 +14971,160 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
 
                 match terminal with
                 | TerminalBranch(test, thenBranch, elseBranch) ->
-                    emitBranchChain liveYoung test thenBranch elseBranch
+                    // Wave 5 ISel: Fuse simple diamond select / `If` returning or joining pure GPR atoms
+                    // into branchless `CMOVcc` (x86_64) / `CSEL` (ARM64) — zero branch mispredictions!
+                    let tryEmitDiamondSelect () : bool =
+                        if not (wave5SelectEnabled ()) || ctx.IsMainEntry then false
+                        elif Js.Asm.Target.isPpc () then false
+                        else
+                            let isNonFloatGprAtom (a: Atom) =
+                                match a with
+                                | Lit _ -> true
+                                | Vreg vr ->
+                                    if ctx.DoubleFloatVRegs.Contains vr then false
+                                    else
+                                        match ctx.VRegLoc.TryGetValue vr with
+                                        | true, InFReg _ -> false
+                                        | _ -> true
+                            let rec matchDiamond (tE: Expr) (eE: Expr) =
+                                match tE, eE with
+                                | Return ta, Return ea when not ctx.ReturnsFloat && isNonFloatGprAtom ta && isNonFloatGprAtom ea ->
+                                    Some([], None, ta, ea, None)
+                                | LetAtom(p1, ta, tail1), LetAtom(p2, ea, tail2)
+                                    when p1 = p2 && ta = ea && not (ctx.DoubleFloatVRegs.Contains p1) ->
+                                    match matchDiamond tail1 tail2 with
+                                    | Some(prefix, dstOpt, tSel, eSel, tailOpt) ->
+                                        Some((p1, ta) :: prefix, dstOpt, tSel, eSel, tailOpt)
+                                    | None -> None
+                                | LetAtom(p1, ta, tail1), LetAtom(p2, ea, tail2)
+                                    when p1 = p2 && tail1 = tail2 && not (ctx.DoubleFloatVRegs.Contains p1)
+                                         && isNonFloatGprAtom ta && isNonFloatGprAtom ea ->
+                                    match tail1 with
+                                    | LowIR.Goto _ -> Some([], Some p1, ta, ea, Some tail1)
+                                    | LetAtom _ ->
+                                        // Only accept short pure LetAtom tail ending in Goto (e.g. multi-param join!)
+                                        let rec isSimpleGotoTail d = function
+                                            | LowIR.Goto _ -> true
+                                            | LetAtom(p, a, rest) when d < 16 && not (ctx.DoubleFloatVRegs.Contains p) && isNonFloatGprAtom a ->
+                                                isSimpleGotoTail (d + 1) rest
+                                            | _ -> false
+                                        if isSimpleGotoTail 0 tail1 then Some([], Some p1, ta, ea, Some tail1)
+                                        else None
+                                    | _ -> None
+                                | _ -> None
+                            let condPlanOpt =
+                                match test with
+                                | BranchIntCmp(w, cc, lhs, rhs) ->
+                                    Some (comparePlan ctx w cc lhs rhs)
+                                | BranchRawBool condAtom ->
+                                    match condAtom with
+                                    | Lit _ -> None
+                                    | Vreg _ ->
+                                        match tryAtomInOtherReg ctx condAtom with
+                                        | Some r -> Some (struct (ValueNone, ValueNone, CTest(false, Machine.W64, r, Rg r)))
+                                        | None -> Some (struct (ValueSome condAtom, ValueNone, CTest(false, Machine.W64, Reg.R0, Rg Reg.R0)))
+                                | _ -> None
+                            match condPlanOpt, matchDiamond thenBranch elseBranch with
+                            | Some (struct (lOpt, rOpt, cond)), Some(prefixCopies, dstVOpt, tAtom, eAtom, tailOpt) ->
+                                let dstLocOk =
+                                    match dstVOpt with
+                                    | None -> true
+                                    | Some p ->
+                                        match ctx.VRegLoc.TryGetValue p with
+                                        | true, (InFReg _ | RematConst _ | RematFrameAddr _) -> false
+                                        | _ -> true
+                                if not dstLocOk then false
+                                else
+                                    // Determine which scratch registers are free for loading tAtom / eAtom
+                                    let condUsesReg (r: Reg) =
+                                        match cond with
+                                        | CCmp(_, _, a, Rg b) -> a = r || b = r
+                                        | CCmp(_, _, a, Imm _) -> a = r
+                                        | CTest(_, _, a, Rg b) -> a = r || b = r
+                                        | CTest(_, _, a, Imm _) -> a = r
+                                        | _ -> true
+                                    let r0Free = lOpt.IsNone && not (condUsesReg Reg.R0)
+                                    let r1Free = rOpt.IsNone && not (condUsesReg Reg.R1)
+                                    let r2Free = not (List.contains Reg.R2 ctx.AllocatableRegs) && not (condUsesReg Reg.R2)
+                                    let tryAllocatedReg (a: Atom) =
+                                        match a with
+                                        | Vreg vr ->
+                                            match ctx.VRegLoc.TryGetValue vr with
+                                            | true, InReg r when r <> Reg.R0 && r <> Reg.R1 && (not r2Free || r <> Reg.R2) -> Some r
+                                            | _ -> None
+                                        | Lit _ -> None
+                                    let tRegOpt = tryAllocatedReg tAtom
+                                    let eRegOpt = tryAllocatedReg eAtom
+                                    let freeScratches =
+                                        [ if r2Free then yield Reg.R2
+                                          if r0Free then yield Reg.R0
+                                          if r1Free then yield Reg.R1 ]
+                                    let isR0Atom = function
+                                        | Vreg vr -> match ctx.VRegLoc.TryGetValue vr with true, InReg r -> r = Reg.R0 | _ -> false
+                                        | Lit _ -> false
+                                    let anyR0Clobber =
+                                        isR0Atom tAtom || isR0Atom eAtom
+                                        || (match rOpt with ValueSome a -> isR0Atom a | ValueNone -> false)
+                                        || (match lOpt with ValueSome a -> isR0Atom a | ValueNone -> false)
+                                    let needed = (if tRegOpt.IsNone then 1 else 0) + (if eRegOpt.IsNone then 1 else 0)
+                                    if anyR0Clobber || needed > freeScratches.Length || not (List.isEmpty prefixCopies) then
+                                        false
+                                    else
+                                        let mutable si = 0
+                                        let tReg, tLoad =
+                                            match tRegOpt with
+                                            | Some r -> r, Nil
+                                            | None ->
+                                                let sr = freeScratches.[si]
+                                                si <- si + 1
+                                                sr, loadAtomTo ctx tAtom sr
+                                        let eReg, eLoad =
+                                            match eRegOpt with
+                                            | Some r -> r, Nil
+                                            | None ->
+                                                let sr = freeScratches.[si]
+                                                si <- si + 1
+                                                sr, loadAtomTo ctx eAtom sr
+                                        // Load condition operands (uses at most R0 / R1, disjoint from tReg / eReg!)
+                                        match lOpt with
+                                        | ValueSome a -> jitFlattenS cfg curBlock (loadAtomTo ctx a Reg.R0) |> ignore
+                                        | ValueNone -> ()
+                                        match rOpt with
+                                        | ValueSome a -> jitFlattenS cfg curBlock (loadAtomTo ctx a Reg.R1) |> ignore
+                                        | ValueNone -> ()
+                                        if tLoad <> Nil then jitFlattenS cfg curBlock tLoad |> ignore
+                                        if eLoad <> Nil then jitFlattenS cfg curBlock eLoad |> ignore
+                                        match dstVOpt, tailOpt with
+                                        | None, None ->
+                                            // Branchless `Return` select: result directly in Reg.R0!
+                                            jitEmit cfg curBlock (CRaw (Masm.select cond Machine.W64 Reg.R0 tReg eReg))
+                                            System.Threading.Interlocked.Increment(&diagWave5SelectsEmitted) |> ignore
+                                            match ctx.EpilogueBlock with
+                                            | Some epi -> jitTerm cfg curBlock (CJmp epi)
+                                            | None ->
+                                                jitFlattenS cfg curBlock (restoreEntryExnChain ctx) |> ignore
+                                                jitFlattenS cfg curBlock (Frame.leave ()) |> ignore
+                                                jitTerm cfg curBlock CRet
+                                            deliver itemCont (jitNewBlock cfg)
+                                            iterating <- false
+                                            true
+                                        | Some dstV, Some tailExpr ->
+                                            let loc = allocate ctx dstV
+                                            match loc with
+                                            | InReg dstR ->
+                                                jitEmit cfg curBlock (CRaw (Masm.select cond Machine.W64 dstR tReg eReg))
+                                            | Stack slot ->
+                                                jitEmit cfg curBlock (CRaw (Masm.select cond Machine.W64 Reg.R0 tReg eReg))
+                                                jitFlattenS cfg curBlock (storeRegToStackSlot slot Reg.R0) |> ignore
+                                            | _ -> failwith "unreachable select dst loc"
+                                            System.Threading.Interlocked.Increment(&diagWave5SelectsEmitted) |> ignore
+                                            iterBlock <- curBlock
+                                            iterExpr <- tailExpr
+                                            true
+                                        | _ -> false
+                            | _ -> false
+                    if not (tryEmitDiamondSelect ()) then
+                        emitBranchChain liveYoung test thenBranch elseBranch
 
                 | TerminalExpr(Return(atom)) ->
                     if ctx.IsMainEntry then

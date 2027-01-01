@@ -767,8 +767,16 @@ module LlvmCodeGen =
                 match DenseMap.tryGet ssa.Blocks bid with
                 | ValueNone -> ()
                 | ValueSome blk ->
+                    let blkInstrStart = a.Position
+                    let relocsBefore = relocs.Count
+                    let mutable blkHasLocalCallOrLabel = false
                     for ii = 0 to blk.Instrs.Length - 1 do
                         let ins = blk.Instrs.[ii]
+                        match ins.Op with
+                        | Call _ | Custom (DirectCall _ | IndirectCall _ | GlobalAddr _)
+                        | Custom (Intrinsic (IntrinMemcpy | IntrinMemset | IntrinMemmove)) ->
+                            blkHasLocalCallOrLabel <- true
+                        | _ -> ()
                         let dstV = ins.Dst
                         match ins.Op with
                         | Const (ConstVal.CInt v) ->
@@ -1555,6 +1563,17 @@ module LlvmCodeGen =
                                 a.Emit(Masm.regToFBits prec d gpScratch1)
                                 finishFp dstV is64 d
                         | Load | Store | Call _ | Cast _ | FClamp -> ()
+
+                    // Shared freestanding ARM64 Peephole pass on the emitted block body
+                    // (runs whenever the block has no external relocations/call labels).
+                    if Target.isArm64 () && not blkHasLocalCallOrLabel && relocs.Count = relocsBefore then
+                        let blkInstrLen = a.Position - blkInstrStart
+                        if blkInstrLen >= 8 && (blkInstrLen &&& 3) = 0 then
+                            let raw = a.Buffer.Slice(blkInstrStart, blkInstrLen)
+                            let opt = Rbt.Compiler.Core.Arm64Peephole.optimizeBytes raw
+                            if not (obj.ReferenceEquals(opt, raw)) then
+                                a.Buffer.Rewind(blkInstrStart)
+                                a.Emit(opt)
 
                     // ---- Terminator + Edge Phi Parallel Copies ----
                     match blk.Term with

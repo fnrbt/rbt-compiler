@@ -107,6 +107,8 @@ module Cond =
 type SiteKind =
     /// Branch with the short reach (`IMasm.ShortReach`).
     | ShortBranch
+    /// Branch with the tiny reach (e.g. ARM64 TBZ/TBNZ ±32 KiB; same as ShortBranch on x64/PPC).
+    | TinyBranch
     /// Branch / jump / call with the long reach (`IMasm.LongReach`).
     | LongBranch
     /// PC-relative address materialization (`IMasm.LeaRel`): reach `LeaReach`.

@@ -10,6 +10,7 @@
     <Compile Include="Target.fs" />
     <Compile Include="Machine.fs" />
     <Compile Include="Arm64Asm.fs" />
+    <Compile Include="Arm64Peephole.fs" />
     <Compile Include="PpcAsm.fs" />
     <Compile Include="Abi.fs" />
     <Compile Include="Encoding.fs" />

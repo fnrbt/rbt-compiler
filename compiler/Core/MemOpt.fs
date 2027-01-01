@@ -17,29 +17,6 @@ namespace Rbt.Compiler.Core
 // 100% sound.
 // =============================================================================
 
-[<Struct>]
-type MemLoc =
-    { Base: VRegId
-      Offset: int64
-      Space: int
-      Size: int }
-
-/// Memory location paired with the value's register class / type tag so store-to-load
-/// forwarding and redundant load elimination NEVER forward across mismatched RegClasses
-/// (e.g., i64 store -> f64 load at the same address & size requires an explicit BitCast).
-[<Struct>]
-type TypedMemLoc =
-    { Loc: MemLoc
-      RegClass: int }
-
-[<Struct>]
-type MemAccess =
-    | MemLoad of loadLoc: MemLoc
-    | MemStore of storeLoc: MemLoc * storeValue: VRegId
-    | MemUnknownRead
-    | MemUnknownWrite
-    | MemNone
-
 type MemOptConfig<'CustomOp> =
     { /// Optional custom instruction memory classifier.
       /// When ValueNone, built-in classifier handles CoreOp.Load/Store (peeling Base +/- Const offsets)
@@ -47,6 +24,10 @@ type MemOptConfig<'CustomOp> =
       ClassifyAccess: (SsaInstr<'CustomOp> -> (VRegId -> SsaInstr<'CustomOp> voption) -> MemAccess) voption
       /// Sound alias predicate: must return true whenever `a` and `b` may overlap in memory.
       MayAlias: MemLoc -> MemLoc -> bool
+      /// Optional BasicAA + TBAA configuration. When `ValueSome`, MemOpt automatically builds an
+      /// `AliasContext` per iteration and uses BasicAA + TBAA (provenance, disjoint allocs, type
+      /// tags, read-only metadata) to prove non-aliasing across stores and loads!
+      AliasConfig: AliasConfig<'CustomOp> voption
       /// Sound barrier predicate: returns true for fences, calls, atomics, or synchronization barriers.
       IsBarrier: SsaInstr<'CustomOp> -> bool
       /// Default access width in address units for built-in CoreOp.Load/Store classification.
@@ -94,12 +75,25 @@ module MemOpt =
     let defaultConfig<'CustomOp> : MemOptConfig<'CustomOp> =
         { ClassifyAccess = ValueNone
           MayAlias = defaultMayAlias
+          AliasConfig = ValueNone
           IsBarrier = defaultIsBarrier
           DefaultAccessSize = 1
           EnableStoreToLoadForwarding = true
           EnableRedundantLoadElim = true
           EnableDeadStoreElim = true
           MaxIters = 4 }
+
+    /// Helper: attach BasicAA + TBAA analysis to a `MemOptConfig`.
+    let withAliasAnalysis (aaCfg: AliasConfig<'CustomOp>) (cfg: MemOptConfig<'CustomOp>) : MemOptConfig<'CustomOp> =
+        { cfg with
+            AliasConfig = ValueSome aaCfg
+            ClassifyAccess =
+                match cfg.ClassifyAccess with
+                | ValueSome _ as c -> c
+                | ValueNone -> aaCfg.ClassifyAccess
+            DefaultAccessSize =
+                if cfg.DefaultAccessSize = 1 && aaCfg.DefaultAccessSize > 1 then aaCfg.DefaultAccessSize
+                else cfg.DefaultAccessSize }
 
     let private tryConstInt (lookupDef: VRegId -> SsaInstr<'CustomOp> voption) (v: VRegId) : int64 voption =
         match lookupDef v with
@@ -206,8 +200,17 @@ module MemOpt =
     [<Struct>]
     type private AvailEntry =
         { Loc: TypedMemLoc
+          Tbaa: TbaaTag
           Val: VRegId
           FromStore: bool }
+
+    [<Struct>]
+    type private BlockStoreEntry =
+        { Loc: MemLoc
+          Tbaa: TbaaTag
+          RegClass: int }
+
+    let private emptyStoreEntries : BlockStoreEntry[] = [||]
 
     /// Part A: Dominator-based Store-to-Load Forwarding & Redundant Load Elimination.
     /// Uses an exact CFG backward reachability check from `targetBlk` to `idom(targetBlk)`
@@ -238,10 +241,32 @@ module MemOpt =
                     if not (VRegId.isValid v) then -1
                     else DenseMap.getOr vregClasses v -1
 
+                let aliasCtxOpt =
+                    match config.AliasConfig with
+                    | ValueSome aaCfg -> ValueSome (AliasAnalysis.analyze aaCfg fn)
+                    | ValueNone -> ValueNone
+
+                let tbaaOf (ins: SsaInstr<'CustomOp>) : TbaaTag =
+                    match aliasCtxOpt with
+                    | ValueSome aa -> AliasAnalysis.classifyTbaa aa ins
+                    | ValueNone -> TbaaTag.universal
+
+                let mayAliasTyped (aLoc: MemLoc) (aRc: int) (aTag: TbaaTag) (bLoc: MemLoc) (bRc: int) (bTag: TbaaTag) : bool =
+                    if aTag.IsReadOnly then false
+                    else
+                        match aliasCtxOpt with
+                        | ValueSome aa ->
+                            let ai : MemAccessInfo = { Loc = aLoc; RegClass = aRc; Tbaa = aTag }
+                            let bi : MemAccessInfo = { Loc = bLoc; RegClass = bRc; Tbaa = bTag }
+                            AliasAnalysis.aliasInfo aa ai bi <> AliasResult.NoAlias
+                        | ValueNone ->
+                            if not (TbaaTag.mayAliasTags aTag bTag) then false
+                            else config.MayAlias aLoc bLoc
+
                 // Precompute per-block clobber summaries (barriers, unknown writes, store locations)
                 let blkHasBarrier = Array.zeroCreate<byte> n
                 let blkHasUnknownWrite = Array.zeroCreate<byte> n
-                let blkStoreLocs = Array.create n emptyLocs
+                let blkStoreLocs = Array.create n emptyStoreEntries
 
                 oi <- 0
                 while oi < dom.RpoOrder.Length do
@@ -249,7 +274,7 @@ module MemOpt =
                     let bi = BlockId.index bid
                     match DenseMap.tryGet fn.Blocks bid with
                     | ValueSome blk ->
-                        let tmpLocs = Array.zeroCreate<MemLoc> blk.Instrs.Length
+                        let tmpLocs = Array.zeroCreate<BlockStoreEntry> blk.Instrs.Length
                         let mutable lc = 0
                         let mutable ii = 0
                         while ii < blk.Instrs.Length do
@@ -258,15 +283,15 @@ module MemOpt =
                                 blkHasBarrier.[bi] <- 1uy
                             else
                                 match classifyInstr config lookupDef ins with
-                                | MemStore (loc, _) ->
-                                    tmpLocs.[lc] <- loc
+                                | MemStore (loc, storeVal) ->
+                                    tmpLocs.[lc] <- { Loc = loc; Tbaa = tbaaOf ins; RegClass = regClassOf storeVal }
                                     lc <- lc + 1
                                 | MemUnknownWrite ->
                                     blkHasUnknownWrite.[bi] <- 1uy
                                 | _ -> ()
                             ii <- ii + 1
                         if lc > 0 then
-                            let arr = Array.zeroCreate<MemLoc> lc
+                            let arr = Array.zeroCreate<BlockStoreEntry> lc
                             let mutable k = 0
                             while k < lc do
                                 arr.[k] <- tmpLocs.[k]
@@ -381,7 +406,8 @@ module MemOpt =
                                             let stores = blkStoreLocs.[interveningBlks.[ib]]
                                             let mutable si = 0
                                             while not clobbered && si < stores.Length do
-                                                if config.MayAlias entry.Loc.Loc stores.[si] then
+                                                let st = stores.[si]
+                                                if mayAliasTyped entry.Loc.Loc entry.Loc.RegClass entry.Tbaa st.Loc st.RegClass st.Tbaa then
                                                     clobbered <- true
                                                 si <- si + 1
                                             ib <- ib + 1
@@ -410,6 +436,7 @@ module MemOpt =
                             else
                                 match classifyInstr config lookupDefResolved ins with
                                 | MemLoad loadLoc ->
+                                    let loadTag = tbaaOf ins
                                     let loadTypedLoc : TypedMemLoc =
                                         { Loc = loadLoc; RegClass = ins.RegClass }
                                     let mutable foundIdx = -1
@@ -432,27 +459,38 @@ module MemOpt =
                                         keptLen <- keptLen + 1
                                         if VRegId.isValid ins.Dst then
                                             if foundIdx >= 0 then
-                                                avail.[foundIdx] <- { Loc = loadTypedLoc; Val = ins.Dst; FromStore = false }
+                                                avail.[foundIdx] <- { Loc = loadTypedLoc; Tbaa = loadTag; Val = ins.Dst; FromStore = false }
                                             else
-                                                pushAvail { Loc = loadTypedLoc; Val = ins.Dst; FromStore = false }
+                                                pushAvail { Loc = loadTypedLoc; Tbaa = loadTag; Val = ins.Dst; FromStore = false }
                                 | MemStore (storeLoc, storeVal) ->
+                                    let storeTag = tbaaOf ins
+                                    let resolvedVal = SsaGraph.resolveAlias repl storeVal
+                                    let storeRc = regClassOf resolvedVal
                                     // Invalidate all aliasing entries across ALL register classes
                                     let mutable writePos = 0
                                     let mutable k = 0
                                     while k < availLen do
-                                        if not (config.MayAlias avail.[k].Loc.Loc storeLoc) then
+                                        let ae = avail.[k]
+                                        if not (mayAliasTyped ae.Loc.Loc ae.Loc.RegClass ae.Tbaa storeLoc storeRc storeTag) then
+                                            avail.[writePos] <- ae
+                                            writePos <- writePos + 1
+                                        k <- k + 1
+                                    availLen <- writePos
+                                    let storeTypedLoc : TypedMemLoc =
+                                        { Loc = storeLoc; RegClass = storeRc }
+                                    pushAvail { Loc = storeTypedLoc; Tbaa = storeTag; Val = resolvedVal; FromStore = true }
+                                    keptInstrs.[keptLen] <- ins
+                                    keptLen <- keptLen + 1
+                                | MemUnknownWrite ->
+                                    // Preserve ReadOnly TBAA entries across unknown writes (only Barriers invalidate them)
+                                    let mutable writePos = 0
+                                    let mutable k = 0
+                                    while k < availLen do
+                                        if avail.[k].Tbaa.IsReadOnly then
                                             avail.[writePos] <- avail.[k]
                                             writePos <- writePos + 1
                                         k <- k + 1
                                     availLen <- writePos
-                                    let resolvedVal = SsaGraph.resolveAlias repl storeVal
-                                    let storeTypedLoc : TypedMemLoc =
-                                        { Loc = storeLoc; RegClass = regClassOf resolvedVal }
-                                    pushAvail { Loc = storeTypedLoc; Val = resolvedVal; FromStore = true }
-                                    keptInstrs.[keptLen] <- ins
-                                    keptLen <- keptLen + 1
-                                | MemUnknownWrite ->
-                                    availLen <- 0
                                     keptInstrs.[keptLen] <- ins
                                     keptLen <- keptLen + 1
                                 | MemUnknownRead | MemNone ->
@@ -501,6 +539,14 @@ module MemOpt =
                 let n = fn.BlockCount
                 let defOf = buildDefMap fn order
                 let lookupDef (v: VRegId) = DenseMap.tryGet defOf v
+                let aliasCtxOpt =
+                    match config.AliasConfig with
+                    | ValueSome aaCfg -> ValueSome (AliasAnalysis.analyze aaCfg fn)
+                    | ValueNone -> ValueNone
+                let mayAliasDse (a: MemLoc) (b: MemLoc) : bool =
+                    match aliasCtxOpt with
+                    | ValueSome aa -> AliasAnalysis.aliasLoc aa a b <> AliasResult.NoAlias
+                    | ValueNone -> config.MayAlias a b
 
                 // 1. Collect unique MemStore locations across reachable blocks
                 let mutable locCap = 16
@@ -596,7 +642,7 @@ module MemOpt =
                                 | MemLoad loadLoc ->
                                     let mutable s = 0
                                     while s < locCount do
-                                        if DenseBitset.contains cur s && config.MayAlias locs.[s] loadLoc then
+                                        if DenseBitset.contains cur s && mayAliasDse locs.[s] loadLoc then
                                             DenseBitset.remove cur s
                                         s <- s + 1
                                 | MemUnknownRead | MemUnknownWrite ->

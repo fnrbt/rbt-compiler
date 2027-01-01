@@ -66,7 +66,7 @@ let inline splitHaLo (delta: int64) : int16 * int16 =
 
 let reaches (kind: SiteKind) (delta: int64) : bool =
     match kind with
-    | ShortBranch -> (delta &&& 3L) = 0L && delta >= ShortBranchMin && delta <= ShortBranchMax
+    | ShortBranch | TinyBranch -> (delta &&& 3L) = 0L && delta >= ShortBranchMin && delta <= ShortBranchMax
     | LongBranch -> (delta &&& 3L) = 0L && delta >= LongBranchMin && delta <= LongBranchMax
     | AddressOf ->
         let adj = delta - 8L
@@ -207,7 +207,7 @@ let patchSite (is64: bool) (code: byte[]) (codeOffset: int) (site: Site) (siteAd
     | Imm64 ->
         if is64 then patchMovImm64Fixed code idx (uint64 targetAddr)
         else patchMovImm64Fixed32 code idx (uint64 targetAddr)
-    | ShortBranch -> patchBranch14 code idx (targetAddr - siteAddr)
+    | ShortBranch | TinyBranch -> patchBranch14 code idx (targetAddr - siteAddr)
     | LongBranch -> patchBranch24 code idx (targetAddr - siteAddr)
     | AddressOf -> patchLeaRel code idx (targetAddr - siteAddr)
 
@@ -218,7 +218,7 @@ let readSite (is64: bool) (code: byte[]) (codeOffset: int) (site: Site) (siteAdd
     | Imm64 ->
         if is64 then int64 (readMovImm64Fixed code idx)
         else int64 (readMovImm64Fixed32 code idx)
-    | ShortBranch -> siteAddr + readBranch14 code idx
+    | ShortBranch | TinyBranch -> siteAddr + readBranch14 code idx
     | LongBranch -> siteAddr + readBranch24 code idx
     | AddressOf -> siteAddr + readLeaRel code idx
 

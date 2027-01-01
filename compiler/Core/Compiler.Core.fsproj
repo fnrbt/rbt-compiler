@@ -14,11 +14,14 @@
   <ItemGroup>
     <Compile Include="RbtCompilerCore.fs" />
     <Compile Include="SsaGraph.fs" />
+    <Compile Include="AliasAnalysis.fs" />
     <Compile Include="Sccp.fs" />
     <Compile Include="InstCombine.fs" />
     <Compile Include="Gvn.fs" />
     <Compile Include="Licm.fs" />
     <Compile Include="MemOpt.fs" />
+    <Compile Include="Bce.fs" />
+    <Compile Include="Lsr.fs" />
     <Compile Include="DceCfg.fs" />
     <Compile Include="Schedule.fs" />
     <Compile Include="Pipeline.fs" />

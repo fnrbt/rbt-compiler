@@ -366,8 +366,25 @@ let private cbzForm (cond: Cond) =
         Some((k = Eq), (w = W64), phys a)
     | _ -> None
 
+/// tbz/tbnz candidate: (branch-if-zero, reg, bitIndex) when testing a single power-of-2 bit!
+let private tbzForm (cond: Cond) =
+    match Cond.normalize cond with
+    | CTest(z, w, a, Imm i) when a <> Reg.SP ->
+        let bits = Width.bits w
+        let mask = if bits = 64 then uint64 i else uint64 i &&& ((1UL <<< bits) - 1UL)
+        if mask <> 0UL && (mask &&& (mask - 1UL)) = 0UL then
+            let mutable b = 0
+            let mutable v = mask
+            while (v &&& 1UL) = 0UL do
+                v <- v >>> 1
+                b <- b + 1
+            if b < bits then Some(z, phys a, b) else None
+        else None
+    | _ -> None
+
 // ---- reaches ----
 
+let private tinyLim = 1L <<< 15    // imm14 * 4 (TBZ/TBNZ ±32 KiB)
 let private shortLim = 1L <<< 20   // imm19 * 4
 let private longLim = 1L <<< 27    // imm26 * 4
 let private adrLim = 1L <<< 20     // imm21
@@ -376,6 +393,7 @@ let private reaches (kind: SiteKind) (off: int64) =
     match kind with
     | Imm64 -> true
     | AddressOf -> off >= -adrLim && off < adrLim
+    | TinyBranch -> off &&& 3L = 0L && off >= -tinyLim && off < tinyLim
     | ShortBranch -> off &&& 3L = 0L && off >= -shortLim && off < shortLim
     | LongBranch -> off &&& 3L = 0L && off >= -longLim && off < longLim
 
@@ -939,16 +957,28 @@ type Arm64Masm() =
                     c.E(if z then A.cbz is64 r 0 else A.cbnz is64 r 0)
                     c.Bytes, { Kind = ShortBranch; Pos = pos }
             | None ->
-                let cc = emitFlags c cond
-                if long then
-                    c.E(A.bcond (A.Cond.invert cc) 8)
-                    let pos = c.Count * 4
-                    c.E(A.b 0)
-                    c.Bytes, { Kind = LongBranch; Pos = pos }
-                else
-                    let pos = c.Count * 4
-                    c.E(A.bcond cc 0)
-                    c.Bytes, { Kind = ShortBranch; Pos = pos }
+                match tbzForm cond with
+                | Some(z, r, bit) ->
+                    if long then
+                        c.E(if z then A.tbnz r bit 8 else A.tbz r bit 8)
+                        let pos = c.Count * 4
+                        c.E(A.b 0)
+                        c.Bytes, { Kind = LongBranch; Pos = pos }
+                    else
+                        let pos = c.Count * 4
+                        c.E(if z then A.tbz r bit 0 else A.tbnz r bit 0)
+                        c.Bytes, { Kind = TinyBranch; Pos = pos }
+                | None ->
+                    let cc = emitFlags c cond
+                    if long then
+                        c.E(A.bcond (A.Cond.invert cc) 8)
+                        let pos = c.Count * 4
+                        c.E(A.b 0)
+                        c.Bytes, { Kind = LongBranch; Pos = pos }
+                    else
+                        let pos = c.Count * 4
+                        c.E(A.bcond cc 0)
+                        c.Bytes, { Kind = ShortBranch; Pos = pos }
 
         member _.Jump(_long) = single (A.b 0), { Kind = LongBranch; Pos = 0 }
         member _.CallRel() = single (A.bl 0), { Kind = LongBranch; Pos = 0 }
@@ -968,7 +998,7 @@ type Arm64Masm() =
             | kind ->
                 let off = targetAddr - siteAddr
                 if not (reaches kind off) then
-                    let kindName = match kind with ShortBranch -> "ShortBranch" | LongBranch -> "LongBranch" | AddressOf -> "AddressOf" | Imm64 -> "Imm64"
+                    let kindName = match kind with ShortBranch -> "ShortBranch" | TinyBranch -> "TinyBranch" | LongBranch -> "LongBranch" | AddressOf -> "AddressOf" | Imm64 -> "Imm64"
                     invalidArg "targetAddr" (sprintf "Arm64Masm.PatchSite: %s site at 0x%X cannot reach 0x%X (offset %d)" kindName siteAddr targetAddr off)
                 A.patchPcRel code idx (int off)
 
@@ -1028,5 +1058,27 @@ type Arm64Masm() =
                 A.ldstPost A.LdSt.Store 1 X16 pd 1            // 11
                 A.subsImm true pc pc 1                        // 12
                 A.bcond AC.NE (-2 * 4) |]                     // 13 -> 11
+
+/// Direct ARM64 `BIC dst, otherSrc, invertedSrc` (`dst = otherSrc & ~invertedSrc`).
+let bic (w: Width) (dst: Reg) (invertedSrc: Reg) (otherSrc: Reg) : byte[] =
+    single (A.bicReg (is64of w) (gp dst) (gp otherSrc) (gp invertedSrc))
+
+/// Direct ARM64 `MADD/MSUB dst, mulA, mulB, acc` (`dst = acc +/- mulA * mulB`).
+let maddMsub (isSub: bool) (w: Width) (dst: Reg) (mulA: Reg) (mulB: Reg) (acc: Reg) : byte[] =
+    let f = if isSub then A.msub else A.madd
+    single (f (is64of w) (gp dst) (gp mulA) (gp mulB) (gp acc))
+
+/// Direct ARM64 shifted-register ALU (`dst = a op (b shift #amt)`).
+let shiftedAlu (op: AluOp) (w: Width) (dst: Reg) (a: Reg) (b: Reg) (sh: A.Shift) (amt: int) : byte[] =
+    let is64 = is64of w
+    let rd, rn, rm = gp dst, gp a, gp b
+    single (
+        match op with
+        | Add -> A.addRegS is64 rd rn rm sh amt
+        | Sub -> A.subRegS is64 rd rn rm sh amt
+        | And -> A.andRegS is64 rd rn rm sh amt
+        | Or  -> A.orrRegS is64 rd rn rm sh amt
+        | Xor -> A.eorRegS is64 rd rn rm sh amt
+        | _ -> invalidArg "op" "Arm64Masm.shiftedAlu: unsupported op")
 
 let instance = Arm64Masm() :> IMasm

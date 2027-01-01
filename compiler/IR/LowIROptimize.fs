@@ -3783,14 +3783,16 @@ let private hoistLoopInvariants (pars: VReg list) expr =
             eprintfn "[core-licm] hoisted=%d preheaders=%d" coreLicmHoistedCount coreLicmPreheadersCreated
         result
 
-let private optimizeBodyOnce (switches: BodyPassSwitches) pars body =
+let private optimizeBodyOnce (switches: BodyPassSwitches) funcName pars body =
     let preCseBody, preCseStats = runPackPasses packPassesBeforeCse body
+    let coreBody = LowIrToCore.optimizeBody funcName pars preCseBody
+    let coreOptimized = not (obj.ReferenceEquals(coreBody, preCseBody))
     let cseBody, cseStats =
         if switches.PrimitiveCse then
-            let c, cs = cseExpr switches.CseBuiltinRules switches.FoldSignClean switches.DevirtClosureTargets preCseBody
-            hoistLoopInvariants pars c, cs
+            let c, cs = cseExpr switches.CseBuiltinRules switches.FoldSignClean switches.DevirtClosureTargets coreBody
+            (if coreOptimized then c else hoistLoopInvariants pars c), cs
         else
-            preCseBody, emptyStats
+            coreBody, emptyStats
     let postCseBody, postCseStats = runPackPasses packPassesAfterCse cseBody
     let specialized, labelStats = specializeLabelParams switches.BoolLabelParams pars postCseBody
     let body0, bodyStats = optimizeExpr switches.FoldBranches switches.PurePrimDce switches.LiteralAtoms specialized
@@ -3808,13 +3810,13 @@ let private optimizeProgramOnce (switches: BodyPassSwitches) (previous: Program 
     let mutable visited = 0L
     let mutable rewritten = 0L
     let mutable reused = 0L
-    let optimize pars old body =
+    let optimize funcName pars old body =
         if old |> Option.exists (fun prior -> obj.ReferenceEquals(prior, body)) then
             reused <- reused + 1L
             body, emptyStats
         else
             visited <- visited + 1L
-            let result, stats = optimizeBodyOnce switches pars body
+            let result, stats = optimizeBodyOnce switches funcName pars body
             if obj.ReferenceEquals(result, body) then reused <- reused + 1L
             else rewritten <- rewritten + 1L
             result, stats
@@ -3831,7 +3833,7 @@ let private optimizeProgramOnce (switches: BodyPassSwitches) (previous: Program 
                 prior <- Some rest
                 Some p.Body
             | _ -> None
-        let body, stats = optimize f.Params old f.Body
+        let body, stats = optimize f.Name f.Params old f.Body
         if not (obj.ReferenceEquals(body, f.Body)) then
             functionRebuilds <- functionRebuilds + 1L
             if isNull functions then
@@ -3844,7 +3846,7 @@ let private optimizeProgramOnce (switches: BodyPassSwitches) (previous: Program 
         elif not (isNull functions) then functions.Add f
         funStats <- addStats funStats stats
         remaining <- remaining.Tail
-    let main, mainStats = optimize [] (previous |> Option.map (fun p -> p.Main)) program.Main
+    let main, mainStats = optimize "<main>" [] (previous |> Option.map (fun p -> p.Main)) program.Main
     if profile then
         System.Console.Error.WriteLine($"[lowir-opt-profile] bodyVisits={visited} bodyRewrites={rewritten} functionRebuilds={functionRebuilds} bodyReuses={reused}")
     (if isNull functions && obj.ReferenceEquals(main, program.Main) then program

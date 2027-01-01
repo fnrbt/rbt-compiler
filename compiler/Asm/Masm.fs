@@ -100,6 +100,31 @@ let readCycleCounter dst = (current ()).ReadCycleCounter(dst)
 let copyBytes dstPtr srcPtr count = (current ()).CopyBytes(dstPtr, srcPtr, count)
 let fillBytes dstPtr value count = (current ()).FillBytes(dstPtr, value, count)
 
+/// Target-idiomatic `dst = (~invertedSrc) & otherSrc`:
+///   - x86_64: BMI1 `ANDN` when `Target.x64Bmi1Enabled`, safe `not+and` fallback otherwise.
+///   - ARM64:  single `BIC dst, otherSrc, invertedSrc`.
+///   - PPC:    fallback `not+and`.
+let andn (w: Width) (dst: Reg) (invertedSrc: Reg) (otherSrc: Reg) : byte[] =
+    match Target.current with
+    | Target.X64 -> X64Masm.andn w dst invertedSrc otherSrc
+    | Target.Arm64 -> Arm64Masm.bic w dst invertedSrc otherSrc
+    | Target.Ppc64BE | Target.Ppc32BE ->
+        let m = current ()
+        if dst = otherSrc && dst <> invertedSrc then
+            Array.concat [ m.Push [ otherSrc ]; m.Unary(Not, w, dst, invertedSrc); m.Alu(And, w, dst, dst, Rg otherSrc); m.Pop [ otherSrc ] ]
+        else
+            Array.concat [ m.Unary(Not, w, dst, invertedSrc); m.Alu(And, w, dst, dst, Rg otherSrc) ]
+
+/// ARM64 fused multiply-add / multiply-sub (`dst = acc +/- mulA * mulB`).
+/// Only call when `Target.isArm64 ()`.
+let arm64MaddMsub (isSub: bool) (w: Width) (dst: Reg) (mulA: Reg) (mulB: Reg) (acc: Reg) : byte[] =
+    Arm64Masm.maddMsub isSub w dst mulA mulB acc
+
+/// ARM64 shifted-register ALU (`dst = a op (b shift #amt)`).
+/// Only call when `Target.isArm64 ()`.
+let arm64ShiftedAlu (op: AluOp) (w: Width) (dst: Reg) (a: Reg) (b: Reg) (sh: Arm64Asm.Shift) (amt: int) : byte[] =
+    Arm64Masm.shiftedAlu op w dst a b sh amt
+
 // ============================================================================
 // Label-based emission
 // ============================================================================

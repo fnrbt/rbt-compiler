@@ -99,6 +99,52 @@ let withTarget (arch: Arch) (f: unit -> 'T) : 'T =
     current <- arch
     try f () finally current <- saved
 
+// ============================================================================
+// x86_64 ISA Feature Flags (BMI1 / BMI2 / LZCNT) with Safe Baseline Fallback
+// ============================================================================
+
+let private parseFeatureEnv (name: string) (defaultVal: bool) : bool =
+#if RBT
+    ignore name
+    defaultVal
+#else
+    match Environment.GetEnvironmentVariable name with
+    | "0" | "false" | "FALSE" -> false
+    | "1" | "true" | "TRUE" -> true
+    | _ -> defaultVal
+#endif
+
+let mutable x64Bmi1Enabled : bool =
+#if RBT
+    false
+#else
+    parseFeatureEnv "RBT_X64_BMI1" (processArch = X64 && System.Runtime.Intrinsics.X86.Bmi1.IsSupported)
+#endif
+
+let mutable x64Bmi2Enabled : bool =
+#if RBT
+    false
+#else
+    parseFeatureEnv "RBT_X64_BMI2" (processArch = X64 && System.Runtime.Intrinsics.X86.Bmi2.IsSupported)
+#endif
+
+let mutable x64LzcntEnabled : bool =
+#if RBT
+    false
+#else
+    parseFeatureEnv "RBT_X64_LZCNT" (processArch = X64 && System.Runtime.Intrinsics.X86.Lzcnt.IsSupported)
+#endif
+
+/// Run `f` with x86_64 BMI1/BMI2 feature flags temporarily overridden (tests/benchmarks).
+let withX64Bmi (bmi1: bool) (bmi2: bool) (f: unit -> 'T) : 'T =
+    let s1 = x64Bmi1Enabled
+    let s2 = x64Bmi2Enabled
+    x64Bmi1Enabled <- bmi1
+    x64Bmi2Enabled <- bmi2
+    try f () finally
+        x64Bmi1Enabled <- s1
+        x64Bmi2Enabled <- s2
+
 #if RBT
 let isMacOS = false
 let isLinux = false

@@ -16,8 +16,8 @@ type LicmConfig =
       /// instructions that would push loop live-in register count above `limit` are
       /// NOT hoisted (preventing CPU spills or GPU occupancy loss).
       MaxHoistPressure: int voption
-      /// Allow hoisting invariant ReadMemory ops when the loop contains zero
-      /// WriteMemory/Barrier ops and the block dominates all loop exits.
+      /// Allow hoisting invariant ReadMemory ops when no store/barrier in the loop
+      /// may alias the load and the block dominates all loop exits.
       HoistInvariantLoads: bool
       /// Maximum number of loop-hoist iterations across nested loops.
       MaxLoopPasses: int }
@@ -64,9 +64,14 @@ module Licm =
         order
 
     /// Attempt to hoist loop-invariant instructions from one natural loop.
+    /// When `aliasCtxOpt` is provided (BasicAA + TBAA), invariant `ReadMemory` loads
+    /// can be hoisted EVEN across `WriteMemory` instructions in the loop as long as
+    /// the loop contains NO `Barrier` and NO `WriteMemory` instruction may clobber
+    /// the load (e.g., `arr.Length` with ReadOnly TBAA or loads from disjoint allocs!).
     /// Returns (updatedFunc, hoistedCount).
     let private hoistOneLoop
         (config: LicmConfig)
+        (aliasCtxOpt: AliasContext<'CustomOp> voption)
         (fn: SsaFunc<'CustomOp>)
         (cfg: CfgView)
         (dom: DomInfo)
@@ -98,9 +103,26 @@ module Licm =
             let bodyBlocksBuf = Array.zeroCreate<BlockId> dom.RpoOrder.Length
             let mutable bodyLen = 0
             let defInLoop = DenseBitset.createForVRegs vCount
-            let mutable loopHasWriteOrBarrier = false
+            let mutable loopHasWrite = false
+            let mutable loopHasBarrier = false
+            let mutable loopWriteCap = 16
+            let mutable loopWrites = Array.zeroCreate<SsaInstr<'CustomOp>> loopWriteCap
+            let mutable loopWriteCount = 0
             let exitBlocksBuf = Array.zeroCreate<BlockId> dom.RpoOrder.Length
             let mutable exitLen = 0
+
+            let pushLoopWrite (ins: SsaInstr<'CustomOp>) =
+                if loopWriteCount >= loopWriteCap then
+                    let nc = loopWriteCap * 2
+                    let na = Array.zeroCreate<SsaInstr<'CustomOp>> nc
+                    let mutable k = 0
+                    while k < loopWriteCount do
+                        na.[k] <- loopWrites.[k]
+                        k <- k + 1
+                    loopWrites <- na
+                    loopWriteCap <- nc
+                loopWrites.[loopWriteCount] <- ins
+                loopWriteCount <- loopWriteCount + 1
 
             let mutable oi = 0
             while oi < dom.RpoOrder.Length do
@@ -121,7 +143,11 @@ module Licm =
                             if VRegId.isValid ins.Dst then
                                 DenseBitset.add defInLoop ins.Dst
                             match ins.Effect with
-                            | WriteMemory | Barrier -> loopHasWriteOrBarrier <- true
+                            | WriteMemory ->
+                                loopHasWrite <- true
+                                pushLoopWrite ins
+                            | Barrier ->
+                                loopHasBarrier <- true
                             | _ -> ()
                             ii <- ii + 1
                         let succs = DenseMap.getOr cfg.Succs bid emptyBlocks
@@ -156,6 +182,26 @@ module Licm =
                     DenseBitset.add invariantVRegs vr
                 v <- v + 1
 
+            let loadSafeAcrossLoop (loadIns: SsaInstr<'CustomOp>) : bool =
+                if loopHasBarrier then
+                    // ReadOnly TBAA loads (e.g., immutable array length headers) cannot be modified
+                    // even across calls/GC safepoints!
+                    match aliasCtxOpt with
+                    | ValueSome aa -> (AliasAnalysis.classifyTbaa aa loadIns).IsReadOnly
+                    | ValueNone -> false
+                elif not loopHasWrite then true
+                else
+                    match aliasCtxOpt with
+                    | ValueNone -> false
+                    | ValueSome aa ->
+                        let mutable clobbered = false
+                        let mutable wi = 0
+                        while not clobbered && wi < loopWriteCount do
+                            if AliasAnalysis.mayClobberLoad aa loadIns loopWrites.[wi] then
+                                clobbered <- true
+                            wi <- wi + 1
+                        not clobbered
+
             let canHoistInstr (bid: BlockId) (ins: SsaInstr<'CustomOp>) : bool =
                 if not (VRegId.isValid ins.Dst) then false
                 else
@@ -164,7 +210,7 @@ module Licm =
                         | Pure -> true
                         | ReadMemory ->
                             config.HoistInvariantLoads
-                            && not loopHasWriteOrBarrier
+                            && loadSafeAcrossLoop ins
                             && dominatesAllExits bid
                         | WriteMemory | MayTrap | Barrier -> false
                     if not effectOk then false
@@ -522,8 +568,13 @@ module Licm =
                     VRegCount = nextVReg
                     Blocks = newBlocks }, hoistedCount
 
-    /// Run Loop-Invariant Code Motion over all natural loops (innermost-first).
-    let runWithConfig (_traits: OpTraits<'CustomOp>) (config: LicmConfig) (fn: SsaFunc<'CustomOp>) : SsaFunc<'CustomOp> =
+    /// Run Loop-Invariant Code Motion with optional BasicAA + TBAA alias analysis
+    /// (enabling hoisting of loop-invariant loads across non-aliasing stores, e.g., `arr.Length`!).
+    let runWithAlias
+        (_traits: OpTraits<'CustomOp>)
+        (config: LicmConfig)
+        (aliasConfigOpt: AliasConfig<'CustomOp> voption)
+        (fn: SsaFunc<'CustomOp>) : SsaFunc<'CustomOp> =
         let mutable cur = fn
         let mutable pass = 0
         let mutable anyHoisted = true
@@ -550,7 +601,11 @@ module Licm =
                         if BlockId.index curLoops.[k].Header = targetHeader then matched <- k
                         k <- k + 1
                     if matched >= 0 then
-                        let nextFn, cnt = hoistOneLoop config cur curCfg curDom preds curLoops.[matched]
+                        let aliasCtxOpt =
+                            match aliasConfigOpt with
+                            | ValueSome aaCfg when config.HoistInvariantLoads -> ValueSome (AliasAnalysis.analyze aaCfg cur)
+                            | _ -> ValueNone
+                        let nextFn, cnt = hoistOneLoop config aliasCtxOpt cur curCfg curDom preds curLoops.[matched]
                         if cnt > 0 then
                             cur <- nextFn
                             anyHoisted <- true
@@ -559,6 +614,10 @@ module Licm =
                     li <- li + 1
             pass <- pass + 1
         cur
+
+    /// Run Loop-Invariant Code Motion over all natural loops (innermost-first).
+    let runWithConfig (traits: OpTraits<'CustomOp>) (config: LicmConfig) (fn: SsaFunc<'CustomOp>) : SsaFunc<'CustomOp> =
+        runWithAlias traits config ValueNone fn
 
     /// Run LICM with default configuration.
     let run (traits: OpTraits<'CustomOp>) (fn: SsaFunc<'CustomOp>) : SsaFunc<'CustomOp> =

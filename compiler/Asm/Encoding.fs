@@ -107,6 +107,20 @@ type CodeBuffer(?capacity: int, ?pooled: bool) =
         buffer.[position + 3] <- b3
         position <- position + 4
     member _.Position = position
+    /// Rewind the buffer cursor (used by post-emission block peephole passes).
+    member _.Rewind(newPos: int) =
+        if newPos < 0 || newPos > position then
+            invalidArg "newPos" (sprintf "CodeBuffer.Rewind: %d outside [0..%d]" newPos position)
+        position <- newPos
+    /// Copy a byte slice [startPos .. startPos + len - 1] out of the buffer.
+    member _.Slice(startPos: int, len: int) =
+        let result = Array.zeroCreate<byte> len
+#if RBT
+        copyBytes buffer startPos result 0 len
+#else
+        System.Array.Copy(buffer, startPos, result, 0, len)
+#endif
+        result
     member _.ToArray() =
         let result = Array.zeroCreate<byte> position
 #if RBT
