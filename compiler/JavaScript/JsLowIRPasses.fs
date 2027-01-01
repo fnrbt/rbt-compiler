@@ -890,6 +890,12 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
                 work.Push(FoldEnterPlain els)
                 work.Push(FoldEnterPlain thn)
 
+            | Switch(_, _, cases, def) ->
+                pushChildren e (cases.Length + 1)
+                work.Push(FoldEnterPlain def)
+                for _, arm in List.rev cases do
+                    work.Push(FoldEnterPlain arm)
+
             | MultiLabel blocks ->
                 // A backedge can reassign a register in any block, not just
                 // via a label parameter. Do not import its pre-loop value.
@@ -1072,6 +1078,9 @@ let private envWrites (expr: Expr) =
         | CaseRawBool(_, thn, els) ->
             work.Push els
             work.Push thn
+        | Switch(_, _, cases, def) ->
+            work.Push def
+            for _, arm in List.rev cases do work.Push arm
         | Loop(_, _, _, body, after) ->
             work.Push after
             work.Push body
@@ -1079,11 +1088,11 @@ let private envWrites (expr: Expr) =
             for (_, _, body) in blocks do work.Push body
         | Return _ | Goto _ | GotoArgs _ -> ()
         // Calls, ICs, other stores, allocs, and catch/throw are barriers.
-        | Call _ | CallIndirect _ | CallDirect _
+        | Call _ | TailCall _ | CallIndirect _ | CallDirect _
         | JsCall _ | JsCallIndirect _
         | LetICGet _ | LetICSet _
         | Store _ | HeapStore _
-        | LetAllocPtr _ | SetAllocPtr _
+        | LetAllocPtr _ | SetAllocPtr _ | LetStackAlloc _
         | LetJsNewArray _ | LetHeapRecord _
         | PushCatch _ | PushCatchFrame _ | PopCatch _
         | Throw _ | ThrowWithUnwind _ ->
@@ -1406,6 +1415,7 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
             | LetICGet(v, _, _, _, body)
             | LetICSet(v, _, _, _, _, _, _, body)
             | LetAllocPtr(v, body)
+            | LetStackAlloc(v, _, body)
             | LetJsNewArray(v, _, body)
             | LetHeapRecord(v, _, _, body) ->
                 bind v.Id
@@ -1427,6 +1437,12 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                 pushChildren e 2 []
                 work.Push(LicmEnterBranch els)
                 work.Push(LicmEnterBranch thn)
+
+            | Switch(_, _, cases, def) ->
+                pushChildren e (cases.Length + 1) []
+                work.Push(LicmEnterBranch def)
+                for _, arm in List.rev cases do
+                    work.Push(LicmEnterBranch arm)
 
             | PushCatchFrame(_, _, body, afterBody) ->
                 pushChildren e 2 []

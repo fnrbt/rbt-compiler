@@ -2341,6 +2341,492 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
         { Functions = List.rev functions; Main = main },
             addLinearFSharpAggregateStats functionStats mainStats
 
+// ============================================================================
+// Wave 3: Escape-Driven Worker/Wrapper Unboxing Pass (Peyton Jones & Launchbury)
+// ============================================================================
+
+type WorkerWrapperStats = {
+    WorkersCreated: int64
+    CallSitesUnboxed: int64
+    ParamsUnboxed: int64
+}
+
+let mutable lastWorkerWrapperStats : WorkerWrapperStats =
+    { WorkersCreated = 0L; CallSitesUnboxed = 0L; ParamsUnboxed = 0L }
+
+let private workerWrapperEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_WORKER_WRAPPER") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+
+type private WwSlotSpec = {
+    Slot: int64
+    Kind: ValueKind
+    IsRoot: bool
+    ParamIdent: Ident
+    DummyAtom: LValue
+}
+
+type private WwParamPlan = {
+    ParamIndex: int
+    OrigParam: Ident
+    Slots: WwSlotSpec list
+    SlotMap: Map<int64, Ident>
+}
+
+type private WwFuncPlan = {
+    OrigFunc: LFunDef
+    WorkerName: Ident
+    WorkerParams: Ident list
+    ParamPlans: Map<int, WwParamPlan>
+    DropOriginal: bool
+}
+
+let mutable private wwCounter = 0
+
+let private freshWwIdent (prefix: string) (kind: ValueKind) : Ident =
+    let n = System.Threading.Interlocked.Increment(&wwCounter)
+    Ident.genStated (sprintf "%s_%d" prefix n) kind
+
+let private valueKindIsRoot = function
+    | ValueKind.Value | ValueKind.Ref -> true
+    | ValueKind.Int | ValueKind.RawAddr | ValueKind.Float -> false
+
+/// Inspect a single function body to verify that `param` is ONLY ever aliased or
+/// projected via fixed-slot projections, collecting exact slot -> ValueKind requirements.
+let private analyzeWorkerWrapperParam (param: Ident) (body: LExpr) : Map<int64, ValueKind> option =
+    let mutable slots = Map.empty<int64, ValueKind>
+    let mutable ok = true
+    let work = System.Collections.Generic.Stack<Set<Ident> * LExpr>()
+    work.Push(Set.singleton param, body)
+    while ok && work.Count > 0 do
+        let mutable aliases, cur = work.Pop()
+        let isAlias id = aliases.Contains id
+        let mutable walking = true
+        while walking && ok do
+            if Set.isEmpty aliases then
+                walking <- false
+            else
+                match cur with
+                | LLetVal(alias, LVar src, nextBody) when isAlias src ->
+                    aliases <- Set.add alias aliases
+                    cur <- nextBody
+                | LLetPrim(res, prim, args, nextBody) ->
+                    match tryFreshAggregateProjectionShapeAndSlot isAlias prim args with
+                    | Some(primName, _, slot, None) when slot >= 0L && slot <= 16L ->
+                        let resKindOpt =
+                            match Ident.kind res with
+                            | ValueSome k -> Some k
+                            | ValueNone ->
+                                match Js.IR.BuiltinMetadata.resultValueKind primName with
+                                | Some k -> Some k
+                                | None -> None
+                        match resKindOpt with
+                        | Some rk ->
+                            match Map.tryFind slot slots with
+                            | None -> slots <- Map.add slot rk slots
+                            | Some prev when prev = rk -> ()
+                            | Some _ -> ok <- false
+                            aliases <- Set.remove res aliases
+                            cur <- nextBody
+                        | None -> ok <- false
+                    | _ ->
+                        if valuesUseAny isAlias args then ok <- false
+                        else
+                            aliases <- Set.remove res aliases
+                            cur <- nextBody
+                | LLetCont(name, pars, kind, contBody, nextBody) ->
+                    let aliasesBody = Set.remove name aliases
+                    let aliasesCont =
+                        match kind with
+                        | Escaping _ -> Set.empty
+                        | OneShot -> pars |> List.fold (fun acc p -> Set.remove p acc) aliasesBody
+                    if (match kind with Escaping _ -> exprMentionsAliases aliasesBody contBody | OneShot -> false) then
+                        ok <- false
+                    else
+                        work.Push(aliasesBody, nextBody)
+                        aliases <- aliasesCont
+                        cur <- contBody
+                | LIfTaggedBool(cond, thn, els)
+                | LIfRawBool(cond, thn, els) ->
+                    if valueUsesAny isAlias cond then ok <- false
+                    else
+                        work.Push(aliases, els)
+                        cur <- thn
+                | LTry(tBody, catches, catchAll) ->
+                    Option.iter (fun h -> work.Push(aliases, h)) catchAll
+                    for (_, ps, h) in List.rev catches do
+                        work.Push(ps |> List.fold (fun acc p -> Set.remove p acc) aliases, h)
+                    cur <- tBody
+                | LAppCont _ | LThrow _ | LHalt _ ->
+                    if exprMentionsAliases aliases cur then ok <- false
+                    walking <- false
+                | node ->
+                    match tryChainInspect node with
+                    | Some(boundOpt, uses, nextBody) ->
+                        if uses isAlias then ok <- false
+                        else
+                            match boundOpt with
+                            | Some v -> aliases <- Set.remove v aliases
+                            | None -> ()
+                            cur <- nextBody
+                    | None -> ok <- false
+    if ok && not (Map.isEmpty slots) && slots.Count <= 4 then Some slots
+    else None
+
+type private CallerCtorInfo = {
+    CtorName: string
+    Elems: LValue[]
+}
+
+/// Collect non-shadowed, immutable aggregate constructors in a single function body.
+let private collectCallerFreshCtors (expr: LExpr) : System.Collections.Generic.Dictionary<Ident, CallerCtorInfo> * System.Collections.Generic.HashSet<Ident> =
+    let ctors = System.Collections.Generic.Dictionary<Ident, CallerCtorInfo>()
+    let seenBinders = System.Collections.Generic.HashSet<Ident>()
+    let dupBinders = System.Collections.Generic.HashSet<Ident>()
+    let mutated = System.Collections.Generic.HashSet<Ident>()
+    let noteBinder v =
+        if not (seenBinders.Add v) then dupBinders.Add v |> ignore
+    iterLExpr (fun node ->
+        match node with
+        | LLetVal(v, _, _) | LLetLoad(v, _, _, _, _) | LLetAllocBox(v, _, _)
+        | LLetLoadBox(v, _, _) | LLetMakeClosure(v, _, _, _) | LLetEnvGet(v, _, _, _)
+        | LLetJsPropGet(v, _, _, _) | LLetJsPropGetDyn(v, _, _, _) | LLetJsNewArray(v, _, _)
+        | LLetFuncAddr(v, _, _) | LLetICGet(v, _, _, _, _)
+        | LCall(v, _, _, _) | LCallIndirect(v, _, _, _) | LJsCall(v, _, _, _)
+        | LJsCallIndirect(v, _, _, _) | LJsClosureCall(v, _, _, _) | LInternalClosureCall(v, _, _, _) ->
+            noteBinder v
+        | LLetPrim(v, prim, args, _) ->
+            noteBinder v
+            match lprimBuiltinName prim with
+            | Some name when isMutatingAggregateBuiltinName name ->
+                match args with LVar target :: _ -> mutated.Add target |> ignore | _ -> ()
+            | _ -> ()
+        | LLetCont(_, pars, _, _, _) -> for p in pars do noteBinder p
+        | LTry(_, catches, _) -> for _, pars, _ in catches do for p in pars do noteBinder p
+        | _ -> ()) expr
+
+    let aliases = System.Collections.Generic.Dictionary<Ident, Ident>()
+    iterLExpr (fun node ->
+        match node with
+        | LLetPrim(v, BuiltinName name, args, _)
+            when (isRecordOrTupleConstructorName name || isUnionConstructorName name || isListConsConstructorName name)
+                 && not (dupBinders.Contains v)
+                 && not (mutated.Contains v) ->
+            let elemsOk =
+                args |> List.forall (function
+                    | LConst _ -> true
+                    | LVar ev -> not (dupBinders.Contains ev))
+            if elemsOk then
+                ctors.[v] <- { CtorName = name; Elems = List.toArray args }
+        | LLetVal(v, LVar src, _) when not (dupBinders.Contains v) && not (mutated.Contains v) ->
+            let root =
+                match aliases.TryGetValue src with
+                | true, r -> r
+                | false, _ -> src
+            if ctors.ContainsKey root then
+                aliases.[v] <- root
+                ctors.[v] <- ctors.[root]
+        | _ -> ()) expr
+    ctors, dupBinders
+
+let private elemMatchesSlotSpec (ctor: CallerCtorInfo) (spec: WwSlotSpec) : LValue option =
+    let idx = int spec.Slot
+    if idx < 0 || idx >= ctor.Elems.Length then
+        if isUnionConstructorName ctor.CtorName && idx > 0 then Some spec.DummyAtom
+        else None
+    else
+        let elem = ctor.Elems.[idx]
+        let ctorSlotIsRoot = slotIsGcRootFromCtor ctor.CtorName ctor.Elems.Length spec.Slot
+        match elem with
+        | LVar ev ->
+            match Ident.kind ev with
+            | ValueSome ek when ek = spec.Kind -> Some elem
+            | ValueSome _ -> None
+            | ValueNone when ctorSlotIsRoot = spec.IsRoot -> Some elem
+            | ValueNone -> None
+        | LConst c ->
+            if spec.IsRoot then
+                if isBoxSafeRootConst c then Some elem else None
+            elif spec.Kind = ValueKind.Int then
+                Some elem
+            else
+                None
+
+let private runWorkerWrapperUnboxing (prog: LProgram) : LProgram =
+    if not (workerWrapperEnabled ()) || prog.Functions.IsEmpty then
+        lastWorkerWrapperStats <- { WorkersCreated = 0L; CallSitesUnboxed = 0L; ParamsUnboxed = 0L }
+        prog
+    else
+        let analysis = Linearity.analyzeProgram prog
+        let funsArr = List.toArray prog.Functions
+        let funByName = System.Collections.Generic.Dictionary<Ident, int>(funsArr.Length)
+        let dupFunNames = System.Collections.Generic.HashSet<Ident>()
+        for i = 0 to funsArr.Length - 1 do
+            if not (funByName.TryAdd(funsArr.[i].Name, i)) then
+                dupFunNames.Add funsArr.[i].Name |> ignore
+
+        let isBatch =
+            prog.Functions.Length > 1
+            && match prog.Main with LHalt(LConst _) -> true | _ -> false
+
+        // Pre-index fresh constructors per function body and Main.
+        let funcCtors = Array.init funsArr.Length (fun i -> collectCallerFreshCtors funsArr.[i].Body |> fst)
+        let mainCtors = collectCallerFreshCtors prog.Main |> fst
+
+        // Collect all direct LCall sites targeting each function: (callerIdx (-1=Main), args)
+        let callSites = Array.init funsArr.Length (fun _ -> ResizeArray<struct (int * LValue list)>())
+        let badArity = Array.create funsArr.Length false
+        let scanCalls callerIdx expr =
+            iterLExpr (fun node ->
+                match node with
+                | LCall(_, fn, args, _) ->
+                    match funByName.TryGetValue fn with
+                    | true, fi ->
+                        if args.Length <> funsArr.[fi].Params.Length then badArity.[fi] <- true
+                        else callSites.[fi].Add(struct (callerIdx, args))
+                    | false, _ -> ()
+                | _ -> ()) expr
+        scanCalls -1 prog.Main
+        for i = 0 to funsArr.Length - 1 do scanCalls i funsArr.[i].Body
+
+        let plans = System.Collections.Generic.Dictionary<Ident, WwFuncPlan>()
+        let mutable totalParamsUnboxed = 0L
+
+        for i = 0 to funsArr.Length - 1 do
+            let f = funsArr.[i]
+            let sites = callSites.[i]
+            if sites.Count > 0
+               && not badArity.[i]
+               && not (dupFunNames.Contains f.Name)
+               && not (analysis.FuncEscapes.Contains f.Name)
+               && not f.Conv.HasThis && not f.Conv.HasEnv
+               && not (Js.IR.CpsOptimize.keepOutOfLine f.Name) then
+                match analysis.Functions.TryGetValue f.Name with
+                | true, fnAnalysis ->
+                    let mutable paramPlans = Map.empty<int, WwParamPlan>
+                    let mutable totalNewParams = f.Params.Length
+                    f.Params |> List.iteri (fun pIdx p ->
+                        match fnAnalysis.Bindings.TryGetValue p with
+                        | true, pInfo when pInfo.Escape = EscapeState.LocalNonEscaping && pInfo.IsReadOnly ->
+                            match analyzeWorkerWrapperParam p f.Body with
+                            | Some slotKinds ->
+                                let sortedSlots = slotKinds |> Map.toList |> List.sortBy fst
+                                let addedParams = sortedSlots.Length - 1
+                                if totalNewParams + addedParams <= 6 then
+                                    let specs =
+                                        sortedSlots |> List.map (fun (slot, kind) ->
+                                            let isRoot = valueKindIsRoot kind
+                                            let dummy = if isRoot then LConst Tag.Undefined else LConst 0L
+                                            { Slot = slot
+                                              Kind = kind
+                                              IsRoot = isRoot
+                                              ParamIdent = freshWwIdent (sprintf "ww_%s_s%d" (Ident.name p) slot) kind
+                                              DummyAtom = dummy })
+                                    // Verify EVERY call site passes a compatible fresh ctor (or immediate union tag)
+                                    // for this parameter so we can unbox ALL calls cleanly with zero wrapper overhead!
+                                    let allSitesUnboxable =
+                                        sites |> Seq.forall (fun (struct (callerIdx, args)) ->
+                                            let ctorsMap = if callerIdx = -1 then mainCtors else funcCtors.[callerIdx]
+                                            match args.[pIdx] with
+                                            | LVar v ->
+                                                match ctorsMap.TryGetValue v with
+                                                | true, ctor ->
+                                                    specs |> List.forall (fun sp -> (elemMatchesSlotSpec ctor sp).IsSome)
+                                                | false, _ -> false
+                                            | LConst c when isNonHeapConst c ->
+                                                // Immediate union tag (e.g. None / [])
+                                                specs |> List.forall (fun sp ->
+                                                    if sp.Slot = 0L then (not sp.IsRoot) || isBoxSafeRootConst c
+                                                    else true)
+                                            | _ -> false)
+                                    if allSitesUnboxable then
+                                        let slotMap = specs |> List.map (fun sp -> sp.Slot, sp.ParamIdent) |> Map.ofList
+                                        paramPlans <-
+                                            Map.add pIdx
+                                                { ParamIndex = pIdx
+                                                  OrigParam = p
+                                                  Slots = specs
+                                                  SlotMap = slotMap }
+                                                paramPlans
+                                        totalNewParams <- totalNewParams + addedParams
+                                        totalParamsUnboxed <- totalParamsUnboxed + 1L
+                            | None -> ()
+                        | _ -> ())
+                    if not (Map.isEmpty paramPlans) then
+                        let workerParams =
+                            f.Params
+                            |> List.mapi (fun idx p ->
+                                match Map.tryFind idx paramPlans with
+                                | Some pp -> pp.Slots |> List.map _.ParamIdent
+                                | None -> [ p ])
+                            |> List.concat
+                        let workerName =
+                            Ident.renamed f.Name (sprintf "%s_ww_%d" (Ident.name f.Name) (System.Threading.Interlocked.Increment(&wwCounter))) Ident.Gen
+                        let dropOrig = not isBatch && not (Js.IR.CpsOptimize.keepLive f.Name)
+                        plans.[f.Name] <-
+                            { OrigFunc = f
+                              WorkerName = workerName
+                              WorkerParams = workerParams
+                              ParamPlans = paramPlans
+                              DropOriginal = dropOrig }
+                | false, _ -> ()
+
+        if plans.Count = 0 then
+            lastWorkerWrapperStats <- { WorkersCreated = 0L; CallSitesUnboxed = 0L; ParamsUnboxed = 0L }
+            prog
+        else
+            let mutable callSitesUnboxed = 0L
+
+            let unboxCallArgs (ctorsMap: System.Collections.Generic.Dictionary<Ident, CallerCtorInfo>) (plan: WwFuncPlan) (args: LValue list) : LValue list option =
+                let out = ResizeArray<LValue>(plan.WorkerParams.Length)
+                let mutable ok = true
+                args |> List.iteri (fun idx arg ->
+                    if ok then
+                        match Map.tryFind idx plan.ParamPlans with
+                        | None -> out.Add arg
+                        | Some pp ->
+                            match arg with
+                            | LVar v ->
+                                match ctorsMap.TryGetValue v with
+                                | true, ctor ->
+                                    for sp in pp.Slots do
+                                        match elemMatchesSlotSpec ctor sp with
+                                        | Some ev -> out.Add ev
+                                        | None -> ok <- false
+                                | false, _ -> ok <- false
+                            | LConst c when isNonHeapConst c ->
+                                for sp in pp.Slots do
+                                    if sp.Slot = 0L then out.Add (LConst c)
+                                    else out.Add sp.DummyAtom
+                            | _ -> ok <- false)
+                if ok then Some (List.ofSeq out) else None
+
+            // Rewrite calls to planned functions AND rewrite projections inside a worker body (iterative, stack-safe).
+            let rewriteExpr (ctorsMap: System.Collections.Generic.Dictionary<Ident, CallerCtorInfo>) (initialParamMap: Map<Ident, WwParamPlan>) (expr: LExpr) : LExpr =
+                let work = System.Collections.Generic.Stack<struct (LExpr * Map<Ident, WwParamPlan> * int)>()
+                let results = ResizeArray<LExpr>()
+                let heads = ResizeArray<LExpr>()
+                work.Push(struct (expr, initialParamMap, -1))
+                while work.Count > 0 do
+                    let struct (node, pMap, first) = work.Pop()
+                    if first < 0 then
+                        let f0 = results.Count
+                        let isAlias id = pMap.ContainsKey id
+                        match node with
+                        | LLetVal(alias, LVar src, body) when Map.containsKey src pMap ->
+                            let pMap' = Map.add alias (Map.find src pMap) pMap
+                            work.Push(struct (body, pMap', -1))
+                        | LLetPrim(res, prim, args, body) when not (Map.isEmpty pMap) ->
+                            match tryFreshAggregateProjectionShapeAndSlot isAlias prim args with
+                            | Some(_, agg, slot, None) ->
+                                let pp = Map.find agg pMap
+                                let slotIdent = Map.find slot pp.SlotMap
+                                let head = LLetVal(res, LVar slotIdent, body)
+                                heads.Add head
+                                work.Push(struct (head, pMap, f0))
+                                work.Push(struct (body, Map.remove res pMap, -1))
+                            | _ ->
+                                heads.Add node
+                                work.Push(struct (node, pMap, f0))
+                                work.Push(struct (body, Map.remove res pMap, -1))
+                        | LCall(res, fn, args, body) ->
+                            let head =
+                                match plans.TryGetValue fn with
+                                | true, plan ->
+                                    match unboxCallArgs ctorsMap plan args with
+                                    | Some unboxedArgs ->
+                                        callSitesUnboxed <- callSitesUnboxed + 1L
+                                        LCall(res, plan.WorkerName, unboxedArgs, body)
+                                    | None -> node
+                                | false, _ -> node
+                            heads.Add head
+                            work.Push(struct (head, pMap, f0))
+                            work.Push(struct (body, Map.remove res pMap, -1))
+                        | LLetCont(name, pars, kind, contBody, body) ->
+                            let bodyMap = Map.remove name pMap
+                            let contMap =
+                                match kind with
+                                | Escaping _ -> Map.empty
+                                | OneShot -> pars |> List.fold (fun m p -> Map.remove p m) bodyMap
+                            heads.Add node
+                            work.Push(struct (node, pMap, f0))
+                            work.Push(struct (body, bodyMap, -1))
+                            work.Push(struct (contBody, contMap, -1))
+                        | LIfTaggedBool(_, thn, els) | LIfRawBool(_, thn, els) ->
+                            heads.Add node
+                            work.Push(struct (node, pMap, f0))
+                            work.Push(struct (els, pMap, -1))
+                            work.Push(struct (thn, pMap, -1))
+                        | LTry(tBody, catches, catchAll) ->
+                            heads.Add node
+                            work.Push(struct (node, pMap, f0))
+                            Option.iter (fun h -> work.Push(struct (h, pMap, -1))) catchAll
+                            for _, ps, h in List.rev catches do
+                                let hMap = ps |> List.fold (fun m p -> Map.remove p m) pMap
+                                work.Push(struct (h, hMap, -1))
+                            work.Push(struct (tBody, pMap, -1))
+                        | LAppCont _ | LThrow _ | LHalt _ ->
+                            results.Add node
+                        | other ->
+                            match tryChainInspect other with
+                            | Some(boundOpt, _, body) ->
+                                let nextMap = match boundOpt with Some v -> Map.remove v pMap | None -> pMap
+                                heads.Add other
+                                work.Push(struct (other, pMap, f0))
+                                work.Push(struct (body, nextMap, -1))
+                            | None -> results.Add other
+                    else
+                        let headIdx = heads.Count - 1
+                        let head = heads.[headIdx]
+                        heads.RemoveAt headIdx
+                        let mutable i = first
+                        let next () = let c = results.[i] in i <- i + 1; c
+                        let rebuilt =
+                            match head with
+                            | LLetCont(name, pars, kind, _, _) -> LLetCont(name, pars, kind, next(), next())
+                            | LIfTaggedBool(c, _, _) -> LIfTaggedBool(c, next(), next())
+                            | LIfRawBool(c, _, _) -> LIfRawBool(c, next(), next())
+                            | LTry(_, cs, ca) ->
+                                let b = next()
+                                let hs = cs |> List.map (fun (t, ps, _) -> t, ps, next())
+                                LTry(b, hs, Option.map (fun _ -> next()) ca)
+                            | _ ->
+                                let c = next()
+                                match tryChainBody head with
+                                | Some old when obj.ReferenceEquals(c, old) -> head
+                                | _ -> withChainBody head c
+                        results.RemoveRange(first, results.Count - first)
+                        results.Add rebuilt
+                results.[0]
+
+            let outFuns = ResizeArray<LFunDef>(funsArr.Length + plans.Count)
+            for i = 0 to funsArr.Length - 1 do
+                let f = funsArr.[i]
+                match plans.TryGetValue f.Name with
+                | true, plan ->
+                    let initParamMap =
+                        plan.ParamPlans
+                        |> Map.toList
+                        |> List.map (fun (_, pp) -> pp.OrigParam, pp)
+                        |> Map.ofList
+                    let workerBody = rewriteExpr funcCtors.[i] initParamMap f.Body
+                    outFuns.Add
+                        { Name = plan.WorkerName
+                          Params = plan.WorkerParams
+                          Conv = f.Conv
+                          Body = workerBody }
+                    if not plan.DropOriginal then
+                        outFuns.Add { f with Body = rewriteExpr funcCtors.[i] Map.empty f.Body }
+                | false, _ ->
+                    outFuns.Add { f with Body = rewriteExpr funcCtors.[i] Map.empty f.Body }
+            let newMain = rewriteExpr mainCtors Map.empty prog.Main
+            lastWorkerWrapperStats <-
+                { WorkersCreated = int64 plans.Count
+                  CallSitesUnboxed = callSitesUnboxed
+                  ParamsUnboxed = totalParamsUnboxed }
+            { Functions = List.ofSeq outFuns; Main = newMain }
+
 let private runFreshAggregateElimination (prog: LProgram) : LProgram =
     let optimized, aggregateStats = optimizeLinearFSharpAggregates prog
     if shouldTraceLinearFSharpAggregateOptimize()
@@ -2359,5 +2845,7 @@ let private runFreshAggregateElimination (prog: LProgram) : LProgram =
     optimized
 
 let programPasses : ProgramPass list =
-    [ { Name = "fsharp-fresh-aggregate-elimination"
+    [ { Name = "fsharp-worker-wrapper-unboxing"
+        Run = runWorkerWrapperUnboxing }
+      { Name = "fsharp-fresh-aggregate-elimination"
         Run = runFreshAggregateElimination } ]

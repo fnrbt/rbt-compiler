@@ -27,6 +27,10 @@ type OptimizeStats = {
     LetBindingsRemoved: int64
     PrimitiveBindingsRemoved: int64
     BranchesFolded: int64
+    FunctionsContified: int64
+    FunctionsInlined: int64
+    CommutingConversions: int64
+    ConstructorsFolded: int64
 }
 
 type OptimizeOptions = {
@@ -39,12 +43,24 @@ type OptimizeOptions = {
     FoldConstantBranches: bool
     PurePrimitiveDce: bool
     RemoveUnusedContinuations: bool
+    ContifyFunctions: bool
+    InlineFunctions: bool
+    DropDeadFunctions: bool
+    CommuteContinuations: bool
+    FoldConstructors: bool
+    VerifyAfterEveryPass: bool
     MaxIterations: int
     MaxInlineNodes: int64
     MaxMultiInlineNodes: int64
     MaxMultiInlineTotalNodes: int64
     MaxMultiInlineUses: int
 }
+
+/// Functions a front-end requires kept out of line (e.g. `[<NoAlloc>]`, `[<NoPreempt>]`, shared exports).
+let mutable keepOutOfLine : Ident -> bool = fun _ -> false
+
+/// Functions a front-end requires kept alive even when all internal calls are contified/inlined.
+let mutable keepLive : Ident -> bool = fun _ -> false
 
 type private PassStats = {
     AdminContinuationsRemoved: int64
@@ -60,6 +76,10 @@ type private PassStats = {
     LetBindingsRemoved: int64
     PrimitiveBindingsRemoved: int64
     BranchesFolded: int64
+    FunctionsContified: int64
+    FunctionsInlined: int64
+    CommutingConversions: int64
+    ConstructorsFolded: int64
 }
 
 let private emptyPassStats = {
@@ -76,6 +96,10 @@ let private emptyPassStats = {
     LetBindingsRemoved = 0L
     PrimitiveBindingsRemoved = 0L
     BranchesFolded = 0L
+    FunctionsContified = 0L
+    FunctionsInlined = 0L
+    CommutingConversions = 0L
+    ConstructorsFolded = 0L
 }
 
 let private tryRawBoolLiteral =
@@ -104,6 +128,10 @@ let private addPassStats a b = {
     LetBindingsRemoved = a.LetBindingsRemoved + b.LetBindingsRemoved
     PrimitiveBindingsRemoved = a.PrimitiveBindingsRemoved + b.PrimitiveBindingsRemoved
     BranchesFolded = a.BranchesFolded + b.BranchesFolded
+    FunctionsContified = a.FunctionsContified + b.FunctionsContified
+    FunctionsInlined = a.FunctionsInlined + b.FunctionsInlined
+    CommutingConversions = a.CommutingConversions + b.CommutingConversions
+    ConstructorsFolded = a.ConstructorsFolded + b.ConstructorsFolded
 }
 
 let private passStatsChanged s =
@@ -120,6 +148,10 @@ let private passStatsChanged s =
     || s.LetBindingsRemoved <> 0L
     || s.PrimitiveBindingsRemoved <> 0L
     || s.BranchesFolded <> 0L
+    || s.FunctionsContified <> 0L
+    || s.FunctionsInlined <> 0L
+    || s.CommutingConversions <> 0L
+    || s.ConstructorsFolded <> 0L
 
 let private continuationTopologyChanged s =
     s.AdminContinuationsRemoved <> 0L
@@ -130,6 +162,10 @@ let private continuationTopologyChanged s =
     || s.ContinuationsMultiInlined <> 0L
     || s.ContinuationMultiBetaSubstitutions <> 0L
     || s.ContinuationsRemoved <> 0L
+    || s.FunctionsContified <> 0L
+    || s.FunctionsInlined <> 0L
+    || s.CommutingConversions <> 0L
+    || s.ConstructorsFolded <> 0L
 
 let private residualCleanupProgress s =
     s.ContinuationParamsRemoved
@@ -1137,14 +1173,22 @@ let private forwardJumpContinuations factsFor (program: CpsProgram) =
 
 let private removeUnusedContinuations factsFor (program: CpsProgram) =
     let facts = factsFor program
+    // A dead normal-return continuation may still enclose a live catch-handler CpsLetCont
+    // referenced by an enclosing CpsPushCatch (when the try body always throws). Never drop
+    // an outer continuation if its contBody defines an Unsafe/catch-referenced continuation.
+    let definesUnsafeCont (expr: CpsExpr) =
+        existsNode (function CpsLetCont(k, _, _, _, _) -> facts.Unsafe.Contains k | _ -> false) expr
+    let canDrop name kind contBody =
+        safeOneShotContinuation facts name kind
+        && directCallCount facts name = 0
+        && not (definesUnsafeCont contBody)
     let hasCandidate =
-        facts.Defs |> Seq.exists (fun (KeyValue(name, def)) ->
-            safeOneShotContinuation facts name def.Kind && directCallCount facts name = 0)
+        facts.Defs |> Seq.exists (fun (KeyValue(name, def)) -> canDrop name def.Kind def.Body)
     let mutable removed = 0L
     let rec enter e =
         match e with
-        | CpsLetCont(name, _, kind, _, body)
-            when safeOneShotContinuation facts name kind && directCallCount facts name = 0 ->
+        | CpsLetCont(name, _, kind, contBody, body)
+            when canDrop name kind contBody ->
             removed <- removed + 1L
             enter body
         | _ -> struct (e, true)
@@ -1152,8 +1196,17 @@ let private removeUnusedContinuations factsFor (program: CpsProgram) =
         if not hasCandidate then program else mapProgramBodies (rewriteTree enter id >> fst) program
     result, removed
 
+let private isCpsAggregateCtorName (name: string) =
+    name = "fsharp_tuple_new"
+    || name.StartsWith("fsharp_tuple_new:", System.StringComparison.Ordinal)
+    || name.StartsWith("fsharp_record_new:", System.StringComparison.Ordinal)
+    || name.StartsWith("fsharp_union_new:", System.StringComparison.Ordinal)
+    || name = "fsharp_list_cons"
+    || name.StartsWith("fsharp_list_cons:", System.StringComparison.Ordinal)
+
 let private purePrimitiveCanDrop = function
     | CpsOp op -> Op.isTotal op
+    | CpsSemanticBuiltin sb -> isCpsAggregateCtorName sb.Name
     | _ ->
         false
 
@@ -1515,6 +1568,1346 @@ let private inlineSmallMultiUseContinuations factsFor maxInlineNodes maxTotalNod
         if candidates.Count = 0 then program else mapProgramBodies (rewriteTree descendAll rewrite >> fst) program
     result, inlined, substitutions
 
+// ============================================================================
+// Wave 3: CPS IR Verifier + Kennedy-Style Functional CPS Passes
+//   - CPS IR structural verifier (lexical cont/value scoping + arity)
+//   - Alpha-renaming (stack-safe, Kind-preserving)
+//   - Fluet-Weeks Contification (CpsProgram.Functions + CpsLetRec -> CpsLetCont)
+//   - Non-recursive function beta-inlining in CPS
+//   - Commuting conversions (pushing OneShot continuations into If branches)
+//   - CPS constructor/projection/tag fusion
+// ============================================================================
+
+/// Verify CPS IR structural well-formedness on a single expression:
+/// - Every CpsAppCont(k, args) refers to a CpsLetCont in lexical scope with exact arity.
+/// - Every CpsPushCatch(h, _) refers to a CpsLetCont in lexical scope.
+/// - When `checkValueScope` is true, every CpsVar x is bound in lexical scope (or in `initialValues`).
+let verifyCpsExpr (checkValueScope: bool) (initialValues: Set<Ident>) (context: string) (expr: CpsExpr) : Result<unit, string list> =
+    let errors = ResizeArray<string>()
+    let addErr msg =
+        if errors.Count < 32 then errors.Add(sprintf "%s: %s" context msg)
+    // Pre-scan all CpsLetCont names in `expr` for CpsPushCatch forward handler references
+    // (CpsEmit may emit CpsPushCatch before the handler CpsLetCont is lexically defined,
+    // which LowerToLowIR.preRegisterHandlerConts resolves across the function body).
+    let allContsInExpr = System.Collections.Generic.HashSet<Ident>()
+    let scanConts = ExprStack.Rent()
+    scanConts.Push expr
+    while scanConts.Count > 0 do
+        let n = scanConts.Pop()
+        match n with
+        | CpsLetCont(k, _, _, _, _) -> allContsInExpr.Add k |> ignore
+        | _ -> ()
+        pushChildren scanConts.Push n
+    ExprStack.Return scanConts
+    let work = System.Collections.Generic.Stack<struct (CpsExpr * Map<Ident, int> * Set<Ident>)>()
+    let checkVal (vals: Set<Ident>) = function
+        | CpsConst _ -> ()
+        | CpsVar v ->
+            if checkValueScope && not (Set.contains v vals) then
+                addErr (sprintf "unbound value variable '%s'" (Ident.toLabel v))
+    let checkVals vals vs = for v in vs do checkVal vals v
+    let checkCont (conts: Map<Ident, int>) (k: Ident) (argCount: int) =
+        match Map.tryFind k conts with
+        | Some expected when expected <> argCount ->
+            addErr (sprintf "continuation '%s' arity mismatch: got %d args, expected %d" (Ident.toLabel k) argCount expected)
+        | None ->
+            addErr (sprintf "unbound continuation '%s'" (Ident.toLabel k))
+        | Some _ -> ()
+
+    work.Push(struct (expr, Map.empty, initialValues))
+    while work.Count > 0 do
+        let struct (node, conts, vals) = work.Pop()
+        let mutable cur = node
+        let mutable curConts = conts
+        let mutable curVals = vals
+        let mutable looping = true
+        while looping do
+            match cur with
+            | CpsLetVal(v, value, body) ->
+                checkVal curVals value
+                curVals <- Set.add v curVals
+                cur <- body
+            | CpsLetPrim(v, _, args, body) ->
+                checkVals curVals args
+                curVals <- Set.add v curVals
+                cur <- body
+            | CpsLetLoad(v, _, _, ptr, body) ->
+                checkVal curVals ptr
+                curVals <- Set.add v curVals
+                cur <- body
+            | CpsStore(_, ptr, value, body) ->
+                checkVal curVals ptr
+                checkVal curVals value
+                cur <- body
+            | CpsLetAllocBox(v, initial, body) ->
+                checkVal curVals initial
+                curVals <- Set.add v curVals
+                cur <- body
+            | CpsLetLoadBox(v, bx, body) ->
+                checkVal curVals bx
+                curVals <- Set.add v curVals
+                cur <- body
+            | CpsStoreBox(bx, value, body) ->
+                checkVal curVals bx
+                checkVal curVals value
+                cur <- body
+            | CpsLetMakeClosure(v, _, captures, body) ->
+                checkVals curVals captures
+                curVals <- Set.add v curVals
+                cur <- body
+            | CpsLetEnvGet(v, _, body) ->
+                curVals <- Set.add v curVals
+                cur <- body
+            | CpsLetJsPropGet(v, obj, _, body) ->
+                checkVal curVals obj
+                curVals <- Set.add v curVals
+                cur <- body
+            | CpsJsPropSet(obj, _, value, body) ->
+                checkVal curVals obj
+                checkVal curVals value
+                cur <- body
+            | CpsLetJsPropGetDyn(v, obj, key, body) ->
+                checkVal curVals obj
+                checkVal curVals key
+                curVals <- Set.add v curVals
+                cur <- body
+            | CpsJsPropSetDyn(obj, key, value, body) ->
+                checkVal curVals obj
+                checkVal curVals key
+                checkVal curVals value
+                cur <- body
+            | CpsLetJsNewArray(v, elems, body) ->
+                checkVals curVals elems
+                curVals <- Set.add v curVals
+                cur <- body
+            | CpsLetFuncAddr(v, _, body) ->
+                curVals <- Set.add v curVals
+                cur <- body
+            | CpsLetICGet(v, obj, _, _, body) ->
+                checkVal curVals obj
+                curVals <- Set.add v curVals
+                cur <- body
+            | CpsPushCatch(handler, body) ->
+                if not (Map.containsKey handler curConts || allContsInExpr.Contains handler) then
+                    addErr (sprintf "CpsPushCatch references unbound handler continuation '%s'" (Ident.toLabel handler))
+                cur <- body
+            | CpsPopCatch body ->
+                cur <- body
+            | CpsLetCont(name, pars, _, contBody, body) ->
+                let conts' = Map.add name pars.Length curConts
+                let valsForCont = pars |> List.fold (fun s p -> Set.add p s) curVals
+                work.Push(struct (body, conts', curVals))
+                curConts <- conts'
+                curVals <- valsForCont
+                cur <- contBody
+            | CpsAppCont(k, args) ->
+                checkCont curConts k args.Length
+                checkVals curVals args
+                looping <- false
+            | CpsIfTaggedBool(cond, thn, els)
+            | CpsIfRawBool(cond, thn, els) ->
+                checkVal curVals cond
+                work.Push(struct (els, curConts, curVals))
+                cur <- thn
+            | CpsAppFun(_, args, k)
+            | CpsAppJsFun(_, args, k) ->
+                checkVals curVals args
+                checkCont curConts k 1
+                looping <- false
+            | CpsAppFunIndirect(addr, args, k)
+            | CpsAppJsFunIndirect(addr, args, k)
+            | CpsAppJsClosure(addr, args, k)
+            | CpsAppInternalClosure(addr, args, k) ->
+                checkVal curVals addr
+                checkVals curVals args
+                checkCont curConts k 1
+                looping <- false
+            | CpsTry(body, catches, catchAll) ->
+                catchAll |> Option.iter (fun h -> work.Push(struct (h, curConts, curVals)))
+                for _, pars, h in List.rev catches do
+                    let hVals = pars |> List.fold (fun s p -> Set.add p s) curVals
+                    work.Push(struct (h, curConts, hVals))
+                cur <- body
+            | CpsThrow(_, payload) ->
+                checkVals curVals payload
+                looping <- false
+            | CpsLetRec(funs, body) ->
+                let valsWithFuns = funs |> List.fold (fun s f -> Set.add f.Name s) curVals
+                work.Push(struct (body, curConts, valsWithFuns))
+                for f in List.rev funs do
+                    let fVals = f.Params |> List.fold (fun s p -> Set.add p s) valsWithFuns
+                    work.Push(struct (f.Body, Map.empty, fVals))
+                looping <- false
+            | CpsHalt v ->
+                checkVal curVals v
+                looping <- false
+    if errors.Count = 0 then Ok () else Error (List.ofSeq errors)
+
+/// Verify CPS IR well-formedness across an entire CpsProgram.
+let verifyCpsProgram (checkValueScope: bool) (program: CpsProgram) : Result<unit, string list> =
+    let errors = ResizeArray<string>()
+    let funNames = program.Functions |> List.map _.Name |> Set.ofList
+    for f in program.Functions do
+        let initVals = f.Params |> List.fold (fun s p -> Set.add p s) funNames
+        match verifyCpsExpr checkValueScope initVals (Ident.toLabel f.Name) f.Body with
+        | Ok () -> ()
+        | Error errs -> for e in errs do errors.Add e
+    match verifyCpsExpr checkValueScope funNames "<main>" program.Main with
+    | Ok () -> ()
+    | Error errs -> for e in errs do errors.Add e
+    if errors.Count = 0 then Ok () else Error (List.ofSeq errors)
+
+let mutable private alphaRenameCounter = 0
+
+let private freshIdentLike (old: Ident) (tag: string) : Ident =
+    let n = System.Threading.Interlocked.Increment(&alphaRenameCounter)
+    Ident.renamed old (sprintf "%s_%s_%d" (Ident.name old) tag n) Ident.Gen
+
+/// Stack-safe alpha-renaming of all locally bound value and continuation names inside `expr`.
+/// Preserves free variables, external function references, and every binder's `Ident.kind`.
+let private alphaRenameExpr (initialValMap: Map<Ident, Ident>) (initialContMap: Map<Ident, Ident>) (tag: string) (expr: CpsExpr) : CpsExpr =
+    let work = Pooled<struct (CpsExpr * Map<Ident, Ident> * Map<Ident, Ident> * int)>.Rent()
+    let results = ExprStack.Rent()
+    let rVal (vm: Map<Ident, Ident>) (v: CpsValue) =
+        match v with
+        | CpsConst _ -> v
+        | CpsVar id ->
+            match Map.tryFind id vm with
+            | Some id' -> CpsVar id'
+            | None -> v
+    let rVals vm vs = vs |> List.map (rVal vm)
+    let rCont (cm: Map<Ident, Ident>) (k: Ident) =
+        match Map.tryFind k cm with
+        | Some k' -> k'
+        | None -> k
+    let bindOne (vm: Map<Ident, Ident>) (id: Ident) =
+        let id' = freshIdentLike id tag
+        id', Map.add id id' vm
+    let bindMany (vm: Map<Ident, Ident>) (ids: Ident list) =
+        let mutable cur = vm
+        let out = ResizeArray<Ident>(ids.Length)
+        for id in ids do
+            let id' = freshIdentLike id tag
+            cur <- Map.add id id' cur
+            out.Add id'
+        List.ofSeq out, cur
+
+    // Store renamed head nodes so rebuild only plugs in renamed children.
+    let heads = ExprStack.Rent()
+    work.Push(struct (expr, initialValMap, initialContMap, -1))
+    while work.Count <> 0 do
+        let struct (node, vm, cm, first) = work.Pop()
+        if first < 0 then
+            let f0 = results.Count
+            let inline pushSingle (head: CpsExpr) (child: CpsExpr) vm' cm' =
+                heads.Push head
+                work.Push(struct (head, vm, cm, f0))
+                work.Push(struct (child, vm', cm', -1))
+            match node with
+            | CpsLetVal(v, value, body) ->
+                let v', vm' = bindOne vm v
+                pushSingle (CpsLetVal(v', rVal vm value, body)) body vm' cm
+            | CpsLetPrim(v, prim, args, body) ->
+                let v', vm' = bindOne vm v
+                pushSingle (CpsLetPrim(v', prim, rVals vm args, body)) body vm' cm
+            | CpsLetLoad(v, w, lk, ptr, body) ->
+                let v', vm' = bindOne vm v
+                pushSingle (CpsLetLoad(v', w, lk, rVal vm ptr, body)) body vm' cm
+            | CpsStore(w, ptr, value, body) ->
+                pushSingle (CpsStore(w, rVal vm ptr, rVal vm value, body)) body vm cm
+            | CpsLetAllocBox(v, initial, body) ->
+                let v', vm' = bindOne vm v
+                pushSingle (CpsLetAllocBox(v', rVal vm initial, body)) body vm' cm
+            | CpsLetLoadBox(v, bx, body) ->
+                let v', vm' = bindOne vm v
+                pushSingle (CpsLetLoadBox(v', rVal vm bx, body)) body vm' cm
+            | CpsStoreBox(bx, value, body) ->
+                pushSingle (CpsStoreBox(rVal vm bx, rVal vm value, body)) body vm cm
+            | CpsLetMakeClosure(v, fn, caps, body) ->
+                let v', vm' = bindOne vm v
+                pushSingle (CpsLetMakeClosure(v', fn, rVals vm caps, body)) body vm' cm
+            | CpsLetEnvGet(v, slot, body) ->
+                let v', vm' = bindOne vm v
+                pushSingle (CpsLetEnvGet(v', slot, body)) body vm' cm
+            | CpsLetJsPropGet(v, obj, prop, body) ->
+                let v', vm' = bindOne vm v
+                pushSingle (CpsLetJsPropGet(v', rVal vm obj, prop, body)) body vm' cm
+            | CpsJsPropSet(obj, prop, value, body) ->
+                pushSingle (CpsJsPropSet(rVal vm obj, prop, rVal vm value, body)) body vm cm
+            | CpsLetJsPropGetDyn(v, obj, key, body) ->
+                let v', vm' = bindOne vm v
+                pushSingle (CpsLetJsPropGetDyn(v', rVal vm obj, rVal vm key, body)) body vm' cm
+            | CpsJsPropSetDyn(obj, key, value, body) ->
+                pushSingle (CpsJsPropSetDyn(rVal vm obj, rVal vm key, rVal vm value, body)) body vm cm
+            | CpsLetJsNewArray(v, elems, body) ->
+                let v', vm' = bindOne vm v
+                pushSingle (CpsLetJsNewArray(v', rVals vm elems, body)) body vm' cm
+            | CpsLetFuncAddr(v, fn, body) ->
+                let v', vm' = bindOne vm v
+                pushSingle (CpsLetFuncAddr(v', fn, body)) body vm' cm
+            | CpsLetICGet(v, obj, h, ic, body) ->
+                let v', vm' = bindOne vm v
+                pushSingle (CpsLetICGet(v', rVal vm obj, h, ic, body)) body vm' cm
+            | CpsPushCatch(h, body) ->
+                pushSingle (CpsPushCatch(rCont cm h, body)) body vm cm
+            | CpsPopCatch body ->
+                pushSingle (CpsPopCatch body) body vm cm
+            | CpsLetCont(k, pars, kind, contBody, body) ->
+                let k' = freshIdentLike k tag
+                let cm' = Map.add k k' cm
+                let pars', vmCont = bindMany vm pars
+                let head = CpsLetCont(k', pars', kind, contBody, body)
+                heads.Push head
+                work.Push(struct (head, vm, cm, f0))
+                work.Push(struct (body, vm, cm', -1))
+                work.Push(struct (contBody, vmCont, cm', -1))
+            | CpsIfTaggedBool(cond, thn, els) ->
+                let head = CpsIfTaggedBool(rVal vm cond, thn, els)
+                heads.Push head
+                work.Push(struct (head, vm, cm, f0))
+                work.Push(struct (els, vm, cm, -1))
+                work.Push(struct (thn, vm, cm, -1))
+            | CpsIfRawBool(cond, thn, els) ->
+                let head = CpsIfRawBool(rVal vm cond, thn, els)
+                heads.Push head
+                work.Push(struct (head, vm, cm, f0))
+                work.Push(struct (els, vm, cm, -1))
+                work.Push(struct (thn, vm, cm, -1))
+            | CpsTry(body, catches, catchAll) ->
+                let catchesWithRenamed =
+                    catches |> List.map (fun (t, ps, h) ->
+                        let ps', vmH = bindMany vm ps
+                        t, ps', h, vmH)
+                let head = CpsTry(body, catchesWithRenamed |> List.map (fun (t, ps', h, _) -> t, ps', h), catchAll)
+                heads.Push head
+                work.Push(struct (head, vm, cm, f0))
+                catchAll |> Option.iter (fun h -> work.Push(struct (h, vm, cm, -1)))
+                for (_, _, h, vmH) in List.rev catchesWithRenamed do
+                    work.Push(struct (h, vmH, cm, -1))
+                work.Push(struct (body, vm, cm, -1))
+            | CpsLetRec(funs, body) ->
+                let funPairs =
+                    funs |> List.map (fun f ->
+                        let ps', vmF = bindMany vm f.Params
+                        { f with Params = ps' }, vmF)
+                let head = CpsLetRec(funPairs |> List.map fst, body)
+                heads.Push head
+                work.Push(struct (head, vm, cm, f0))
+                work.Push(struct (body, vm, cm, -1))
+                for (f', vmF) in List.rev funPairs do
+                    work.Push(struct (f'.Body, vmF, cm, -1))
+            | CpsAppCont(k, args) ->
+                results.Push(CpsAppCont(rCont cm k, rVals vm args))
+            | CpsAppFun(fn, args, k) ->
+                results.Push(CpsAppFun(fn, rVals vm args, rCont cm k))
+            | CpsAppFunIndirect(addr, args, k) ->
+                results.Push(CpsAppFunIndirect(rVal vm addr, rVals vm args, rCont cm k))
+            | CpsAppJsFun(fn, args, k) ->
+                results.Push(CpsAppJsFun(fn, rVals vm args, rCont cm k))
+            | CpsAppJsFunIndirect(addr, args, k) ->
+                results.Push(CpsAppJsFunIndirect(rVal vm addr, rVals vm args, rCont cm k))
+            | CpsAppJsClosure(clo, args, k) ->
+                results.Push(CpsAppJsClosure(rVal vm clo, rVals vm args, rCont cm k))
+            | CpsAppInternalClosure(clo, args, k) ->
+                results.Push(CpsAppInternalClosure(rVal vm clo, rVals vm args, rCont cm k))
+            | CpsThrow(t, payload) ->
+                results.Push(CpsThrow(t, rVals vm payload))
+            | CpsHalt v ->
+                results.Push(CpsHalt(rVal vm v))
+        else
+            let head = heads.Pop()
+            let mutable cursor = first
+            let next () =
+                let c = results.[cursor]
+                cursor <- cursor + 1
+                c
+            let rebuilt = rebuildChildren next head
+            results.Truncate first
+            results.Push rebuilt
+
+    let out = results.[0]
+    ExprStack.Return heads
+    ExprStack.Return results
+    Pooled<_>.Return work
+    out
+
+/// Check whether `expr` contains any exception handling, env-get, or nested LetRec.
+let private hasContifyBlockingForm (expr: CpsExpr) : bool =
+    existsNode (function
+        | CpsTry _ | CpsPushCatch _ | CpsPopCatch _ | CpsLetEnvGet _ | CpsLetRec _ -> true
+        | _ -> false) expr
+
+/// Find all OneShot continuations in `expr` whose body is trivially `CpsHalt(CpsVar p)` for its sole parameter `p`.
+let private collectHaltConts (expr: CpsExpr) : System.Collections.Generic.HashSet<Ident> =
+    let haltConts = System.Collections.Generic.HashSet<Ident>()
+    let work = ExprStack.Rent()
+    work.Push expr
+    while work.Count > 0 do
+        let node = work.Pop()
+        match node with
+        | CpsLetCont(k, [p], OneShot, CpsHalt(CpsVar r), _) when p = r ->
+            haltConts.Add k |> ignore
+        | _ -> ()
+        pushChildren work.Push node
+    ExprStack.Return work
+    haltConts
+
+/// Rewrite all `CpsHalt v` inside `expr` to `CpsAppCont(targetCont, [v])` (and optionally
+/// rewrite self tail-calls `CpsAppFun(selfName, args, k)` where `k` is in `selfHaltConts`
+/// to `CpsAppCont(selfContName, args)`).
+let private rewriteHaltAndSelfCalls
+    (targetContOpt: Ident option)
+    (selfTargetOpt: (Ident * Ident * System.Collections.Generic.HashSet<Ident>) option)
+    (expr: CpsExpr) : CpsExpr =
+    let rewrite node =
+        match node with
+        | CpsHalt v ->
+            match targetContOpt with
+            | Some k -> CpsAppCont(k, [v])
+            | None -> node
+        | CpsAppFun(fn, args, k) ->
+            match selfTargetOpt with
+            | Some(selfName, selfCont, selfHaltConts) when fn = selfName && selfHaltConts.Contains k ->
+                CpsAppCont(selfCont, args)
+            | _ -> node
+        | _ -> node
+    fst (rewriteTree descendAll rewrite expr)
+
+/// Detect whether `program` is a runtime/library batch where Main is a trivial constant halt
+/// and all functions in `program.Functions` are external entry points.
+let private isLibraryBatchProgram (program: CpsProgram) : bool =
+    program.Functions.Length > 1
+    && match program.Main with
+       | CpsHalt(CpsConst _) -> true
+       | _ -> false
+
+type private ContifyTarget =
+    | ContifyToTailReturn of callerIdx: int   // -1 = Main, >= 0 = program.Functions.[callerIdx]
+    | ContifyToSingleCont of callerIdx: int * targetCont: Ident
+
+/// Compute the set of function indices reachable from `Main` (and `keepLive` roots, or all
+/// functions in a library batch) so dead uncalled functions left in open-world `prog.Functions`
+/// do not block further contification/inlining iterations.
+let private computeReachableFunctionIndices
+    (isBatch: bool)
+    (funsArr: CpsFunDef[])
+    (funIndex: System.Collections.Generic.Dictionary<Ident, int>)
+    (mainExpr: CpsExpr) : bool[] =
+    let reachable = Array.create funsArr.Length isBatch
+    if isBatch then reachable
+    else
+        let q = System.Collections.Generic.Queue<int>()
+        let enqueueFun (fn: Ident) =
+            match funIndex.TryGetValue fn with
+            | true, fi when not reachable.[fi] ->
+                reachable.[fi] <- true
+                q.Enqueue fi
+            | _ -> ()
+        let scanExpr (expr: CpsExpr) =
+            let w = ExprStack.Rent()
+            w.Push expr
+            while w.Count > 0 do
+                let node = w.Pop()
+                match node with
+                | CpsAppFun(fn, _, _) | CpsAppJsFun(fn, _, _)
+                | CpsLetFuncAddr(_, fn, _) | CpsLetMakeClosure(_, fn, _, _) ->
+                    enqueueFun fn
+                | _ -> ()
+                visitOperands (function CpsVar v -> enqueueFun v | _ -> ()) ignore node
+                pushChildren w.Push node
+            ExprStack.Return w
+        scanExpr mainExpr
+        for i = 0 to funsArr.Length - 1 do
+            if keepLive funsArr.[i].Name && not reachable.[i] then
+                reachable.[i] <- true
+                q.Enqueue i
+        while q.Count > 0 do
+            let fi = q.Dequeue()
+            scanExpr funsArr.[fi].Body
+        reachable
+
+/// Fluet-Weeks Contification on `CpsProgram.Functions` and `CpsLetRec`:
+/// Converts non-escaping module-internal functions (including recursive loops!) whose
+/// external calls all originate from a single caller and share a single return continuation
+/// (either a shared OneShot `CpsLetCont` or the caller's tail-return) into local `CpsLetCont`s!
+let private contifyFunctions (dropDeadFunctions: bool) (program: CpsProgram) : CpsProgram * int64 =
+    let isBatch = isLibraryBatchProgram program
+    let funsArr = List.toArray program.Functions
+    let funIndex = System.Collections.Generic.Dictionary<Ident, int>(funsArr.Length)
+    let dupFunNames = System.Collections.Generic.HashSet<Ident>()
+    for i = 0 to funsArr.Length - 1 do
+        let name = funsArr.[i].Name
+        if not (funIndex.TryAdd(name, i)) then
+            dupFunNames.Add name |> ignore
+
+    let reachable = computeReachableFunctionIndices isBatch funsArr funIndex program.Main
+
+    // Collect escaping function references, arity mismatches, and per-function call sites.
+    let escaped = System.Collections.Generic.HashSet<Ident>()
+    // External calls to funIdx: list of (callerIdx, contIdent, isTailCall)
+    let externalCalls = Array.init funsArr.Length (fun _ -> ResizeArray<struct (int * Ident * bool)>())
+    let selfNonTail = Array.create funsArr.Length false
+    let haltContsByCaller = Array.init (funsArr.Length + 1) (fun i ->
+        if i = 0 then collectHaltConts program.Main
+        elif reachable.[i - 1] then collectHaltConts funsArr.[i - 1].Body
+        else System.Collections.Generic.HashSet<Ident>())
+
+    let scanBody (callerIdx: int) (expr: CpsExpr) =
+        let callerHaltConts = haltContsByCaller.[callerIdx + 1]
+        let work = ExprStack.Rent()
+        work.Push expr
+        while work.Count > 0 do
+            let node = work.Pop()
+            match node with
+            | CpsLetFuncAddr(_, fn, _)
+            | CpsLetMakeClosure(_, fn, _, _)
+            | CpsAppJsFun(fn, _, _) ->
+                if funIndex.ContainsKey fn then escaped.Add fn |> ignore
+            | CpsAppFun(fn, args, k) ->
+                match funIndex.TryGetValue fn with
+                | true, fi ->
+                    if args.Length <> funsArr.[fi].Params.Length then
+                        escaped.Add fn |> ignore
+                    else
+                        let isTail = callerHaltConts.Contains k
+                        if callerIdx = fi then
+                            if not isTail then selfNonTail.[fi] <- true
+                        else
+                            externalCalls.[fi].Add(struct (callerIdx, k, isTail))
+                | false, _ -> ()
+            | _ -> ()
+            visitOperands (function CpsVar v when funIndex.ContainsKey v -> escaped.Add v |> ignore | _ -> ()) ignore node
+            pushChildren work.Push node
+        ExprStack.Return work
+
+    scanBody -1 program.Main
+    for i = 0 to funsArr.Length - 1 do
+        if reachable.[i] then scanBody i funsArr.[i].Body
+
+    // Collect safe OneShot single-param continuation definitions per caller to validate Case B.
+    let safeOneShotSingleParamConts (expr: CpsExpr) =
+        let defs = System.Collections.Generic.Dictionary<Ident, int>()
+        let bad = System.Collections.Generic.HashSet<Ident>()
+        let work = ExprStack.Rent()
+        work.Push expr
+        while work.Count > 0 do
+            let node = work.Pop()
+            match node with
+            | CpsLetCont(k, pars, kind, _, _) ->
+                if defs.ContainsKey k || kind <> OneShot || pars.Length <> 1 then
+                    bad.Add k |> ignore
+                else
+                    defs.[k] <- pars.Length
+            | CpsPushCatch(h, _) ->
+                bad.Add h |> ignore
+            | _ -> ()
+            pushChildren work.Push node
+        ExprStack.Return work
+        let ok = System.Collections.Generic.HashSet<Ident>()
+        for kv in defs do
+            if not (bad.Contains kv.Key) then ok.Add kv.Key |> ignore
+        ok
+
+    let callerSafeConts = System.Collections.Generic.Dictionary<int, System.Collections.Generic.HashSet<Ident>>()
+    let getCallerSafeConts (callerIdx: int) =
+        match callerSafeConts.TryGetValue callerIdx with
+        | true, s -> s
+        | false, _ ->
+            let body = if callerIdx = -1 then program.Main else funsArr.[callerIdx].Body
+            let s = safeOneShotSingleParamConts body
+            callerSafeConts.[callerIdx] <- s
+            s
+
+    // Verify that every call `CpsAppFun(fn, _, targetK)` inside `callerBody` occurs strictly
+    // inside the scope (`body` arm) of `CpsLetCont(targetK, ...)` with no intervening Try/PushCatch.
+    let allCallsInsideContScope (fn: Ident) (targetK: Ident) (callerBody: CpsExpr) : bool =
+        let mutable ok = true
+        let mutable sawCall = false
+        let work = System.Collections.Generic.Stack<struct (CpsExpr * bool * int)>()
+        work.Push(struct (callerBody, false, 0))
+        while ok && work.Count > 0 do
+            let struct (node, inKScope, tryDepth) = work.Pop()
+            match node with
+            | CpsLetCont(k, _, OneShot, contBody, body) when k = targetK ->
+                // targetK is only valid inside `body` (at tryDepth 0 relative to its definition)
+                work.Push(struct (body, true, 0))
+                work.Push(struct (contBody, false, tryDepth))
+            | CpsLetCont(_, _, _, contBody, body) ->
+                work.Push(struct (body, inKScope, tryDepth))
+                work.Push(struct (contBody, inKScope, tryDepth))
+            | CpsTry(b, catches, catchAll) ->
+                Option.iter (fun h -> work.Push(struct (h, inKScope, tryDepth + 1))) catchAll
+                for _, _, h in catches do work.Push(struct (h, inKScope, tryDepth + 1))
+                work.Push(struct (b, inKScope, tryDepth + 1))
+            | CpsPushCatch(_, b) ->
+                work.Push(struct (b, inKScope, tryDepth + 1))
+            | CpsPopCatch b ->
+                work.Push(struct (b, inKScope, max 0 (tryDepth - 1)))
+            | CpsAppFun(f, _, k) when f = fn ->
+                sawCall <- true
+                if not inKScope || k <> targetK || tryDepth <> 0 then ok <- false
+            | _ ->
+                pushChildren (fun c -> work.Push(struct (c, inKScope, tryDepth))) node
+        ok && sawCall
+
+    // Verify all tail calls to `fn` in `callerBody` occur at tryDepth 0 (not inside a Try/PushCatch).
+    let allTailCallsCatchFree (fn: Ident) (callerBody: CpsExpr) : bool =
+        let mutable ok = true
+        let work = System.Collections.Generic.Stack<struct (CpsExpr * int)>()
+        work.Push(struct (callerBody, 0))
+        while ok && work.Count > 0 do
+            let struct (node, tryDepth) = work.Pop()
+            match node with
+            | CpsTry(b, catches, catchAll) ->
+                Option.iter (fun h -> work.Push(struct (h, tryDepth + 1))) catchAll
+                for _, _, h in catches do work.Push(struct (h, tryDepth + 1))
+                work.Push(struct (b, tryDepth + 1))
+            | CpsPushCatch(_, b) ->
+                work.Push(struct (b, tryDepth + 1))
+            | CpsPopCatch b ->
+                work.Push(struct (b, max 0 (tryDepth - 1)))
+            | CpsAppFun(f, _, _) when f = fn ->
+                if tryDepth <> 0 then ok <- false
+            | _ ->
+                pushChildren (fun c -> work.Push(struct (c, tryDepth))) node
+        ok
+
+    // Select eligible functions to contify (one wave per fixpoint iteration so caller bodies
+    // don't race against being themselves contified in the same step).
+    let chosenTargets = System.Collections.Generic.Dictionary<int, ContifyTarget>()
+    let claimedCallers = System.Collections.Generic.HashSet<int>()
+    for i = 0 to funsArr.Length - 1 do
+        let f = funsArr.[i]
+        let calls = externalCalls.[i]
+        if calls.Count > 0
+           && not (dupFunNames.Contains f.Name)
+           && not (escaped.Contains f.Name)
+           && not (keepOutOfLine f.Name)
+           && not f.Conv.HasThis
+           && not f.Conv.HasEnv
+           && not selfNonTail.[i]
+           && not (hasContifyBlockingForm f.Body) then
+            let struct (firstCaller, firstCont, _) = calls.[0]
+            let sameCaller =
+                let mutable allSame = true
+                for c = 1 to calls.Count - 1 do
+                    let struct (ci, _, _) = calls.[c]
+                    if ci <> firstCaller then allSame <- false
+                allSame
+            if sameCaller
+               && not (chosenTargets.ContainsKey firstCaller)
+               && (firstCaller = -1 || not (keepOutOfLine funsArr.[firstCaller].Name)) then
+                let allTail =
+                    let mutable ok = true
+                    for c = 0 to calls.Count - 1 do
+                        let struct (_, _, isTail) = calls.[c]
+                        if not isTail then ok <- false
+                    ok
+                let allSameCont =
+                    let mutable ok = true
+                    for c = 1 to calls.Count - 1 do
+                        let struct (_, k, _) = calls.[c]
+                        if k <> firstCont then ok <- false
+                    ok
+                let callerBody = if firstCaller = -1 then program.Main else funsArr.[firstCaller].Body
+                if allTail && allTailCallsCatchFree f.Name callerBody then
+                    chosenTargets.[i] <- ContifyToTailReturn firstCaller
+                    claimedCallers.Add firstCaller |> ignore
+                elif allSameCont
+                     && (getCallerSafeConts firstCaller).Contains firstCont
+                     && allCallsInsideContScope f.Name firstCont callerBody then
+                    chosenTargets.[i] <- ContifyToSingleCont(firstCaller, firstCont)
+                    claimedCallers.Add firstCaller |> ignore
+
+    // Do not contify a function that is ITSELF a caller receiving another contified function in the same wave.
+    let toRemove = ResizeArray<int>()
+    for kv in chosenTargets do
+        if claimedCallers.Contains kv.Key then toRemove.Add kv.Key
+    for k in toRemove do chosenTargets.Remove k |> ignore
+
+    let mutable contifiedCount = 0L
+
+    // Apply contifications into callers.
+    let mutable mainExpr = program.Main
+    let updatedFuns = Array.copy funsArr
+    let dropFunc = Array.create funsArr.Length false
+
+    let applyContifyInto (callerExpr: CpsExpr) (fi: int) (target: ContifyTarget) : CpsExpr =
+        let f = funsArr.[fi]
+        let k_f = freshIdentLike f.Name "contify"
+        let selfHaltConts = haltContsByCaller.[fi + 1]
+        // First rewrite self tail-calls and halts inside f.Body before alpha-renaming.
+        let targetContOpt =
+            match target with
+            | ContifyToTailReturn _ -> None
+            | ContifyToSingleCont(_, targetK) -> Some targetK
+        let rawBody = rewriteHaltAndSelfCalls targetContOpt (Some(f.Name, k_f, selfHaltConts)) f.Body
+        // Alpha-rename f's params and body so local binders/continuations cannot clash with caller's.
+        let paramMap =
+            f.Params
+            |> List.map (fun p -> p, freshIdentLike p "cp")
+            |> Map.ofList
+        let fParams' = f.Params |> List.map (fun p -> Map.find p paramMap)
+        let fBody' = alphaRenameExpr paramMap Map.empty "cf" rawBody
+        match target with
+        | ContifyToTailReturn _ ->
+            let rewriteCall = function
+                | CpsAppFun(fn, args, _) when fn = f.Name -> CpsAppCont(k_f, args)
+                | node -> node
+            let callerBody' = fst (rewriteTree descendAll rewriteCall callerExpr)
+            CpsLetCont(k_f, fParams', OneShot, fBody', callerBody')
+        | ContifyToSingleCont(_, targetK) ->
+            let rewriteCall = function
+                | CpsAppFun(fn, args, k) when fn = f.Name && k = targetK -> CpsAppCont(k_f, args)
+                | node -> node
+            let insertAtTargetK = function
+                | CpsLetCont(k, pars, OneShot, kBody, scope) when k = targetK ->
+                    let scope' = fst (rewriteTree descendAll rewriteCall scope)
+                    CpsLetCont(k, pars, OneShot, kBody, CpsLetCont(k_f, fParams', OneShot, fBody', scope'))
+                | node -> node
+            fst (rewriteTree descendAll insertAtTargetK callerExpr)
+
+    if chosenTargets.Count > 0 then
+        for kv in chosenTargets do
+            let fi = kv.Key
+            let target = kv.Value
+            let callerIdx =
+                match target with
+                | ContifyToTailReturn ci -> ci
+                | ContifyToSingleCont(ci, _) -> ci
+            if callerIdx = -1 then
+                mainExpr <- applyContifyInto mainExpr fi target
+            else
+                updatedFuns.[callerIdx] <- { updatedFuns.[callerIdx] with Body = applyContifyInto updatedFuns.[callerIdx].Body fi target }
+            contifiedCount <- contifiedCount + 1L
+            if dropDeadFunctions && not isBatch && not (keepLive funsArr.[fi].Name) then
+                dropFunc.[fi] <- true
+
+    // Also contify single-function non-escaping local `CpsLetRec([f], body)` nodes!
+    let contifyLetRecExpr (expr: CpsExpr) : CpsExpr =
+        if not (existsNode (function CpsLetRec _ -> true | _ -> false) expr) then expr
+        else
+            let rewrite node =
+                match node with
+                | CpsLetRec([f], scope)
+                    when not (keepOutOfLine f.Name)
+                         && not f.Conv.HasThis && not f.Conv.HasEnv
+                         && not (hasContifyBlockingForm f.Body) ->
+                    let scopeHalts = collectHaltConts scope
+                    let selfHalts = collectHaltConts f.Body
+                    let mutable ok = true
+                    let mutable escapedLocal = false
+                    let mutable callCount = 0
+                    let mutable allTail = true
+                    let mutable sharedCont : Ident option = None
+                    let mutable sameCont = true
+                    // Check self-calls in f.Body
+                    let wSelf = ExprStack.Rent()
+                    wSelf.Push f.Body
+                    while wSelf.Count > 0 do
+                        let n = wSelf.Pop()
+                        match n with
+                        | CpsAppFun(fn, args, k) when fn = f.Name ->
+                            if args.Length <> f.Params.Length || not (selfHalts.Contains k) then ok <- false
+                        | CpsLetFuncAddr(_, fn, _) | CpsLetMakeClosure(_, fn, _, _) | CpsAppJsFun(fn, _, _) when fn = f.Name ->
+                            escapedLocal <- true
+                        | _ -> ()
+                        visitOperands (function CpsVar v when v = f.Name -> escapedLocal <- true | _ -> ()) ignore n
+                        pushChildren wSelf.Push n
+                    ExprStack.Return wSelf
+                    // Check calls in scope
+                    let wScope = ExprStack.Rent()
+                    wScope.Push scope
+                    while wScope.Count > 0 do
+                        let n = wScope.Pop()
+                        match n with
+                        | CpsAppFun(fn, args, k) when fn = f.Name ->
+                            callCount <- callCount + 1
+                            if args.Length <> f.Params.Length then ok <- false
+                            if not (scopeHalts.Contains k) then allTail <- false
+                            match sharedCont with
+                            | None -> sharedCont <- Some k
+                            | Some prev when prev <> k -> sameCont <- false
+                            | _ -> ()
+                        | CpsLetFuncAddr(_, fn, _) | CpsLetMakeClosure(_, fn, _, _) | CpsAppJsFun(fn, _, _) when fn = f.Name ->
+                            escapedLocal <- true
+                        | _ -> ()
+                        visitOperands (function CpsVar v when v = f.Name -> escapedLocal <- true | _ -> ()) ignore n
+                        pushChildren wScope.Push n
+                    ExprStack.Return wScope
+                    if ok && not escapedLocal && callCount > 0 then
+                        if allTail && allTailCallsCatchFree f.Name scope then
+                            let k_f = freshIdentLike f.Name "contify"
+                            let rawBody = rewriteHaltAndSelfCalls None (Some(f.Name, k_f, selfHalts)) f.Body
+                            let paramMap = f.Params |> List.map (fun p -> p, freshIdentLike p "cp") |> Map.ofList
+                            let fParams' = f.Params |> List.map (fun p -> Map.find p paramMap)
+                            let fBody' = alphaRenameExpr paramMap Map.empty "cf" rawBody
+                            let scope' = fst (rewriteTree descendAll (function CpsAppFun(fn, args, _) when fn = f.Name -> CpsAppCont(k_f, args) | x -> x) scope)
+                            contifiedCount <- contifiedCount + 1L
+                            CpsLetCont(k_f, fParams', OneShot, fBody', scope')
+                        elif sameCont && sharedCont.IsSome && (safeOneShotSingleParamConts scope).Contains sharedCont.Value && allCallsInsideContScope f.Name sharedCont.Value scope then
+                            let targetK = sharedCont.Value
+                            let k_f = freshIdentLike f.Name "contify"
+                            let rawBody = rewriteHaltAndSelfCalls (Some targetK) (Some(f.Name, k_f, selfHalts)) f.Body
+                            let paramMap = f.Params |> List.map (fun p -> p, freshIdentLike p "cp") |> Map.ofList
+                            let fParams' = f.Params |> List.map (fun p -> Map.find p paramMap)
+                            let fBody' = alphaRenameExpr paramMap Map.empty "cf" rawBody
+                            let rewriteCall = function CpsAppFun(fn, args, k) when fn = f.Name && k = targetK -> CpsAppCont(k_f, args) | x -> x
+                            let insertAtK = function
+                                | CpsLetCont(k, pars, OneShot, kBody, kScope) when k = targetK ->
+                                    CpsLetCont(k, pars, OneShot, kBody, CpsLetCont(k_f, fParams', OneShot, fBody', fst (rewriteTree descendAll rewriteCall kScope)))
+                                | x -> x
+                            contifiedCount <- contifiedCount + 1L
+                            fst (rewriteTree descendAll insertAtK scope)
+                        else node
+                    else node
+                | _ -> node
+            fst (rewriteTree descendAll rewrite expr)
+
+    let mutable anyLetRecChange = false
+    for i = 0 to updatedFuns.Length - 1 do
+        if not dropFunc.[i] then
+            let b' = contifyLetRecExpr updatedFuns.[i].Body
+            if not (obj.ReferenceEquals(b', updatedFuns.[i].Body)) then
+                updatedFuns.[i] <- { updatedFuns.[i] with Body = b' }
+                anyLetRecChange <- true
+    let mainExpr' = contifyLetRecExpr mainExpr
+    if not (obj.ReferenceEquals(mainExpr', mainExpr)) then
+        mainExpr <- mainExpr'
+        anyLetRecChange <- true
+
+    if contifiedCount = 0L && not anyLetRecChange then
+        program, 0L
+    else
+        let finalFuns =
+            [ for i = 0 to updatedFuns.Length - 1 do
+                if not dropFunc.[i] then yield updatedFuns.[i] ]
+        { Functions = finalFuns; Main = mainExpr }, contifiedCount
+
+/// Beta-inline small or single-use non-recursive module-internal functions in CPS.
+/// Replaces `CpsAppFun(f, args, k)` with alpha-renamed `f.Body` where `CpsHalt v` -> `CpsAppCont(k, [v])`.
+let private inlineCpsFunctions (dropDeadFunctions: bool) (program: CpsProgram) : CpsProgram * int64 =
+    if program.Functions.IsEmpty then program, 0L
+    else
+    let isBatch = isLibraryBatchProgram program
+    let funsArr = List.toArray program.Functions
+    let funIndex = System.Collections.Generic.Dictionary<Ident, int>(funsArr.Length)
+    let dupNames = System.Collections.Generic.HashSet<Ident>()
+    for i = 0 to funsArr.Length - 1 do
+        if not (funIndex.TryAdd(funsArr.[i].Name, i)) then
+            dupNames.Add funsArr.[i].Name |> ignore
+
+    let reachable = computeReachableFunctionIndices isBatch funsArr funIndex program.Main
+    let callCounts = Array.zeroCreate<int> funsArr.Length
+    let escaped = System.Collections.Generic.HashSet<Ident>()
+    let adj = Array.init funsArr.Length (fun _ -> ResizeArray<int>())
+    let scanCalls (callerIdx: int) (expr: CpsExpr) =
+        let work = ExprStack.Rent()
+        work.Push expr
+        while work.Count > 0 do
+            let node = work.Pop()
+            match node with
+            | CpsLetFuncAddr(_, fn, _) | CpsLetMakeClosure(_, fn, _, _) | CpsAppJsFun(fn, _, _) ->
+                if funIndex.ContainsKey fn then escaped.Add fn |> ignore
+            | CpsAppFun(fn, args, _) ->
+                match funIndex.TryGetValue fn with
+                | true, fi ->
+                    if args.Length <> funsArr.[fi].Params.Length then
+                        escaped.Add fn |> ignore
+                    else
+                        callCounts.[fi] <- callCounts.[fi] + 1
+                        if callerIdx >= 0 then adj.[callerIdx].Add fi
+                | false, _ -> ()
+            | _ -> ()
+            visitOperands (function CpsVar v when funIndex.ContainsKey v -> escaped.Add v |> ignore | _ -> ()) ignore node
+            pushChildren work.Push node
+        ExprStack.Return work
+
+    scanCalls -1 program.Main
+    for i = 0 to funsArr.Length - 1 do
+        if reachable.[i] then scanCalls i funsArr.[i].Body
+
+    // Detect whether function `fi` can reach itself in the call graph (avoid inlining recursive/mutual cycles).
+    let isInCycle (start: int) : bool =
+        let visited = System.Collections.Generic.HashSet<int>()
+        let st = System.Collections.Generic.Stack<int>()
+        for nxt in adj.[start] do
+            if visited.Add nxt then st.Push nxt
+        let mutable cyc = false
+        while not cyc && st.Count > 0 do
+            let u = st.Pop()
+            if u = start then cyc <- true
+            else
+                for nxt in adj.[u] do
+                    if visited.Add nxt then st.Push nxt
+        cyc
+
+    let inlineable = System.Collections.Generic.Dictionary<Ident, int>()
+    for i = 0 to funsArr.Length - 1 do
+        let f = funsArr.[i]
+        let cc = callCounts.[i]
+        if cc > 0
+           && not (dupNames.Contains f.Name)
+           && not (keepOutOfLine f.Name)
+           && not f.Conv.HasThis && not f.Conv.HasEnv
+           && not (hasContifyBlockingForm f.Body)
+           && not (isInCycle i) then
+            let singleUse = cc = 1 && not (escaped.Contains f.Name)
+            let budget = if singleUse then 96L elif cc <= 6 then 28L else 0L
+            if budget > 0L && withinNodeBudget budget f.Body then
+                inlineable.[f.Name] <- i
+
+    if inlineable.Count = 0 then program, 0L
+    else
+        // To guarantee bounded growth per pass, avoid inlining a callee into a caller if the callee
+        // itself calls another inlineable function in the same pass (subsequent iterations handle chains).
+        let toSkip = ResizeArray<Ident>()
+        for kv in inlineable do
+            let fi = kv.Value
+            let callsInlineable = adj.[fi] |> Seq.exists (fun dst -> inlineable.ContainsKey funsArr.[dst].Name)
+            if callsInlineable then toSkip.Add kv.Key
+        for k in toSkip do inlineable.Remove k |> ignore
+
+        if inlineable.Count = 0 then program, 0L
+        else
+            let mutable inlinedCount = 0L
+            let inlinedCallsByFun = Array.zeroCreate<int> funsArr.Length
+            let rewriteCall = function
+                | CpsAppFun(fn, args, k) as node ->
+                    match inlineable.TryGetValue fn with
+                    | true, fi ->
+                        let f = funsArr.[fi]
+                        if args.Length = f.Params.Length then
+                            let paramMap = f.Params |> List.map (fun p -> p, freshIdentLike p "ip") |> Map.ofList
+                            let fParams' = f.Params |> List.map (fun p -> Map.find p paramMap)
+                            let bodyWithK = rewriteHaltAndSelfCalls (Some k) None f.Body
+                            let body' = alphaRenameExpr paramMap Map.empty "in" bodyWithK
+                            let bound = List.foldBack2 (fun p a acc -> CpsLetVal(p, a, acc)) fParams' args body'
+                            inlinedCount <- inlinedCount + 1L
+                            inlinedCallsByFun.[fi] <- inlinedCallsByFun.[fi] + 1
+                            bound
+                        else node
+                    | false, _ -> node
+                | node -> node
+
+            let newMain = fst (rewriteTree descendAll rewriteCall program.Main)
+            let newFuns =
+                funsArr |> Array.mapi (fun i f ->
+                    if not reachable.[i] || inlineable.ContainsKey f.Name then f
+                    else { f with Body = fst (rewriteTree descendAll rewriteCall f.Body) })
+            if inlinedCount = 0L then program, 0L
+            else
+                let keptFuns =
+                    [ for i = 0 to newFuns.Length - 1 do
+                        let f = newFuns.[i]
+                        let drop =
+                            dropDeadFunctions
+                            && not isBatch
+                            && not (keepLive f.Name)
+                            && not (escaped.Contains f.Name)
+                            && inlineable.ContainsKey f.Name
+                            && inlinedCallsByFun.[i] = callCounts.[i]
+                        if not drop then yield f ]
+                { Functions = keptFuns; Main = newMain }, inlinedCount
+
+/// Kennedy-style Commuting Conversions:
+/// Pushes a small non-recursive OneShot continuation `k` into `If` branches when at least one
+/// call site passes a constant literal or fresh aggregate constructor to `k`, enabling immediate
+/// branch folding and constructor/destructor cancellation (e.g. `match (if c then Some x else None) ...`).
+let private commuteContinuations factsFor (program: CpsProgram) : CpsProgram * int64 =
+    let facts = factsFor program
+    let maxCommuteNodes = 56L
+    let maxCommuteUses = 4
+
+    // Identify candidates: safe OneShot, 2..4 calls, non-recursive, within budget, and at least
+    // one call site in its scope passes a constant or fresh aggregate ctor!
+    let scopeHasCommuteTrigger (k: Ident) (scope: CpsExpr) : bool =
+        let ctors = System.Collections.Generic.HashSet<Ident>()
+        let mutable triggered = false
+        let work = ExprStack.Rent()
+        work.Push scope
+        while not triggered && work.Count > 0 do
+            let node = work.Pop()
+            match node with
+            | CpsLetPrim(v, CpsSemanticBuiltin sb, _, body) ->
+                if isCpsAggregateCtorName sb.Name then ctors.Add v |> ignore
+                work.Push body
+            | CpsLetVal(v, CpsVar src, body) ->
+                if ctors.Contains src then ctors.Add v |> ignore
+                work.Push body
+            | CpsLetVal(v, CpsConst _, body) ->
+                ctors.Add v |> ignore
+                work.Push body
+            | CpsAppCont(cont, args) when cont = k ->
+                let hasTriggerArg =
+                    args |> List.exists (function
+                        | CpsConst _ -> true
+                        | CpsVar v -> ctors.Contains v)
+                if hasTriggerArg then triggered <- true
+            | _ -> pushChildren work.Push node
+        ExprStack.Return work
+        triggered
+
+    let candidates = System.Collections.Generic.HashSet<Ident>()
+    for KeyValue(name, def) in facts.Defs do
+        let calls = directCallCount facts name
+        if safeOneShotContinuation facts name def.Kind
+           && calls >= 2 && calls <= maxCommuteUses
+           && not def.Params.IsEmpty
+           && withinNodeBudget maxCommuteNodes def.Body
+           && not (recExprUsesContOrValue name def.Body)
+           && not (hasContifyBlockingForm def.Body)
+           && scopeHasCommuteTrigger name def.Entry then
+            candidates.Add name |> ignore
+
+    if candidates.Count = 0 then program, 0L
+    else
+        let mutable commuted = 0L
+        let rewrite = function
+            | CpsLetCont(name, pars, OneShot, contBody, scope) as node when candidates.Contains name ->
+                let calls = directCallCount facts name
+                let replace (args: CpsValue list) =
+                    if args.Length <> pars.Length then None
+                    else
+                        let paramMap = pars |> List.map (fun p -> p, freshIdentLike p "cm") |> Map.ofList
+                        let pars' = pars |> List.map (fun p -> Map.find p paramMap)
+                        let body' = alphaRenameExpr paramMap Map.empty "cc" contBody
+                        Some (List.foldBack2 (fun p a acc -> CpsLetVal(p, a, acc)) pars' args body')
+                let count, result = rewriteApps name System.Int32.MaxValue replace scope
+                if count = calls then
+                    commuted <- commuted + 1L
+                    result
+                else node
+            | node -> node
+        let result = mapProgramBodies (rewriteTree descendAll rewrite >> fst) program
+        result, commuted
+
+let private tryCpsProjectionSlot (ctorName: string) (primName: string) (args: CpsValue list) : (Ident * int) option =
+    match primName, args with
+    | ("fsharp_union_tag" | "fsharp_private_union_tag"), [CpsVar agg]
+        when ctorName.StartsWith("fsharp_union_new:", System.StringComparison.Ordinal) ->
+        Some(agg, 0)
+    | "fsharp_list_head", [CpsVar agg]
+        when ctorName = "fsharp_list_cons" || ctorName.StartsWith("fsharp_list_cons:", System.StringComparison.Ordinal) ->
+        Some(agg, 0)
+    | "fsharp_list_tail", [CpsVar agg]
+        when ctorName = "fsharp_list_cons" || ctorName.StartsWith("fsharp_list_cons:", System.StringComparison.Ordinal) ->
+        Some(agg, 1)
+    | ("fsharp_compact_field_get"
+      | "fsharp_compact_field_get_smi"
+      | "fsharp_private_field_get_smi"
+      | "fsharp_private_field_get_smi_unchecked"
+      | "fsharp_private_immutable_field_get"
+      | "fsharp_private_immutable_field_get_unchecked"
+      | "fsharp_private_immutable_field_get_raw"
+      | "fsharp_private_immutable_field_get_smi"), [CpsVar agg; CpsConst slot]
+        when slot >= 0L && slot <= 64L ->
+        Some(agg, int slot)
+    | _ -> None
+
+let private isCpsImmutableCtorName (name: string) =
+    name = "fsharp_tuple_new"
+    || name.StartsWith("fsharp_tuple_new:", System.StringComparison.Ordinal)
+    || name.StartsWith("fsharp_union_new:", System.StringComparison.Ordinal)
+    || name = "fsharp_list_cons"
+    || name.StartsWith("fsharp_list_cons:", System.StringComparison.Ordinal)
+
+let private isCpsMutatingBuiltin (name: string) =
+    name.Contains("_set", System.StringComparison.Ordinal)
+    || name.Contains("_add_smi", System.StringComparison.Ordinal)
+    || name = "fsharp_private_field_set_unchecked"
+
+/// Constructor/projection/tag fusion directly in CPS:
+/// Folds `Proj(i, Ctor(v0..vn)) -> vi` and `UnionTag(Union(tag, payload...)) -> tag`
+/// for immutable, non-shadowed fresh aggregates. Combined with dead constructor DCE and
+/// constant branch folding, this cancels intermediate Option/Result/tuple/record allocations!
+let private foldCpsConstructors (program: CpsProgram) : CpsProgram * int64 =
+    let mutable folded = 0L
+    let foldBody (expr: CpsExpr) : CpsExpr =
+        let hasCtor =
+            existsNode (function
+                | CpsLetPrim(_, CpsSemanticBuiltin sb, _, _) -> isCpsAggregateCtorName sb.Name
+                | _ -> false) expr
+        if not hasCtor then expr
+        else
+            // Find any duplicate binders (shadowed variables) and any potentially-mutated
+            // aggregate roots. Tuples/unions/list_cons are always immutable in F#; records
+            // may contain `mutable` fields, so any record passed to a mutating op, call,
+            // store, closure, or unknown builtin is conservatively marked mutated.
+            let seenBinders = System.Collections.Generic.HashSet<Ident>()
+            let dupBinders = System.Collections.Generic.HashSet<Ident>()
+            let mutatedVars = System.Collections.Generic.HashSet<Ident>()
+            let aliasToRoot = System.Collections.Generic.Dictionary<Ident, Ident>()
+            let rec resolveRoot v =
+                match aliasToRoot.TryGetValue v with
+                | true, r when r <> v -> resolveRoot r
+                | _ -> v
+            let markMutatedVal = function
+                | CpsVar v ->
+                    mutatedVars.Add v |> ignore
+                    mutatedVars.Add (resolveRoot v) |> ignore
+                | CpsConst _ -> ()
+            let noteBinder v =
+                if not (seenBinders.Add v) then dupBinders.Add v |> ignore
+            let wScan = ExprStack.Rent()
+            wScan.Push expr
+            while wScan.Count > 0 do
+                let node = wScan.Pop()
+                match node with
+                | CpsLetVal(v, CpsVar src, _) ->
+                    noteBinder v
+                    if not (aliasToRoot.ContainsKey v) then aliasToRoot.[v] <- resolveRoot src
+                | CpsLetVal(v, _, _) | CpsLetLoad(v, _, _, _, _) | CpsLetAllocBox(v, _, _)
+                | CpsLetLoadBox(v, _, _) | CpsLetEnvGet(v, _, _)
+                | CpsLetJsPropGet(v, _, _, _) | CpsLetJsPropGetDyn(v, _, _, _) | CpsLetJsNewArray(v, _, _)
+                | CpsLetFuncAddr(v, _, _) | CpsLetICGet(v, _, _, _, _) ->
+                    noteBinder v
+                | CpsLetMakeClosure(v, _, caps, _) ->
+                    noteBinder v
+                    for c in caps do markMutatedVal c
+                | CpsLetPrim(v, prim, args, _) ->
+                    noteBinder v
+                    match prim with
+                    | CpsSemanticBuiltin sb ->
+                        if isCpsMutatingBuiltin sb.Name then
+                            for a in args do markMutatedVal a
+                        elif not (isCpsAggregateCtorName sb.Name)
+                             && (tryCpsProjectionSlot "fsharp_record_new:" sb.Name args).IsNone
+                             && sb.Name <> "fsharp_union_tag"
+                             && sb.Name <> "fsharp_private_union_tag"
+                             && sb.Name <> "fsharp_list_head"
+                             && sb.Name <> "fsharp_list_tail" then
+                            for a in args do markMutatedVal a
+                    | CpsOp _ -> ()
+                    | _ ->
+                        for a in args do markMutatedVal a
+                | CpsStore(_, ptr, value, _) ->
+                    markMutatedVal ptr; markMutatedVal value
+                | CpsStoreBox(bx, value, _) ->
+                    markMutatedVal bx; markMutatedVal value
+                | CpsJsPropSet(obj, _, value, _) ->
+                    markMutatedVal obj; markMutatedVal value
+                | CpsJsPropSetDyn(obj, key, value, _) ->
+                    markMutatedVal obj; markMutatedVal key; markMutatedVal value
+                | CpsAppFun(_, args, _) | CpsAppJsFun(_, args, _) ->
+                    for a in args do markMutatedVal a
+                | CpsAppFunIndirect(addr, args, _) | CpsAppJsFunIndirect(addr, args, _)
+                | CpsAppJsClosure(addr, args, _) | CpsAppInternalClosure(addr, args, _) ->
+                    markMutatedVal addr
+                    for a in args do markMutatedVal a
+                | CpsAppCont(_, args) ->
+                    for a in args do markMutatedVal a
+                | CpsThrow(_, payload) ->
+                    for a in payload do markMutatedVal a
+                | CpsLetCont(_, pars, _, _, _) ->
+                    for p in pars do noteBinder p
+                | CpsTry(_, catches, _) ->
+                    for _, pars, _ in catches do
+                        for p in pars do noteBinder p
+                | CpsLetRec(funs, _) ->
+                    for f in funs do
+                        noteBinder f.Name
+                        for p in f.Params do noteBinder p
+                | _ -> ()
+                pushChildren wScan.Push node
+            ExprStack.Return wScan
+
+            // Scoped top-down rewrite with explicit stack.
+            // Tracks both fresh aggregate constructors (`env`) and known constants (`constEnv`)
+            // so folded tags immediately fold `ICmp` and `CpsIfRawBool`, unlocking dead-branch
+            // and dead-constructor elimination in the same pass.
+            let evalConst (cenv: Map<Ident, int64>) = function
+                | CpsConst n -> Some n
+                | CpsVar v -> Map.tryFind v cenv
+            let tryFoldConstCmp (cenv: Map<Ident, int64>) (op: Op) (args: CpsValue list) : int64 option =
+                match op, args with
+                | ICmp(W64, cmp), [a; b] ->
+                    match evalConst cenv a, evalConst cenv b with
+                    | Some x, Some y ->
+                        let ok =
+                            match cmp with
+                            | Eq -> x = y | Ne -> x <> y | Lt -> x < y
+                            | Le -> x <= y | Gt -> x > y | Ge -> x >= y
+                        Some (if ok then 1L else 0L)
+                    | _ -> None
+                | ICmpU(W64, cmp), [a; b] ->
+                    match evalConst cenv a, evalConst cenv b with
+                    | Some x, Some y ->
+                        let ux, uy = uint64 x, uint64 y
+                        let ok =
+                            match cmp with
+                            | Eq -> ux = uy | Ne -> ux <> uy | Lt -> ux < uy
+                            | Le -> ux <= uy | Gt -> ux > uy | Ge -> ux >= uy
+                        Some (if ok then 1L else 0L)
+                    | _ -> None
+                | _ -> None
+
+            let work = Pooled<struct (CpsExpr * Map<Ident, string * CpsValue[]> * Map<Ident, int64> * int)>.Rent()
+            let results = ExprStack.Rent()
+            let heads = ExprStack.Rent()
+            work.Push(struct (expr, Map.empty, Map.empty, -1))
+            while work.Count > 0 do
+                let struct (node, env, cenv, first) = work.Pop()
+                if first < 0 then
+                    let f0 = results.Count
+                    match node with
+                    | CpsLetPrim(v, CpsSemanticBuiltin sb, args, body) ->
+                        let tryFolded =
+                            match args with
+                            | CpsVar agg :: _ ->
+                                match Map.tryFind agg env with
+                                | Some(ctorName, elems) ->
+                                    match tryCpsProjectionSlot ctorName sb.Name args with
+                                    | Some(_, slot) when slot >= 0 && slot < elems.Length ->
+                                        let elemVal = elems.[slot]
+                                        let safeElem =
+                                            match elemVal with
+                                            | CpsConst _ -> true
+                                            | CpsVar ev -> not (dupBinders.Contains ev)
+                                        if safeElem then Some elemVal else None
+                                    | _ -> None
+                                | None -> None
+                            | _ -> None
+                        match tryFolded with
+                        | Some repl ->
+                            folded <- folded + 1L
+                            let env' =
+                                match repl with
+                                | CpsVar src when Map.containsKey src env -> Map.add v (Map.find src env) env
+                                | _ -> Map.remove v env
+                            let cenv' =
+                                match evalConst cenv repl with
+                                | Some n when not (dupBinders.Contains v) -> Map.add v n cenv
+                                | _ -> Map.remove v cenv
+                            let head = CpsLetVal(v, repl, body)
+                            heads.Push head
+                            work.Push(struct (head, env, cenv, f0))
+                            work.Push(struct (body, env', cenv', -1))
+                        | None ->
+                            let canTrack =
+                                isCpsAggregateCtorName sb.Name
+                                && not (dupBinders.Contains v)
+                                && (isCpsImmutableCtorName sb.Name || not (mutatedVars.Contains v))
+                            let env' =
+                                if canTrack then
+                                    Map.add v (sb.Name, List.toArray args) env
+                                else
+                                    Map.remove v env
+                            heads.Push node
+                            work.Push(struct (node, env, cenv, f0))
+                            work.Push(struct (body, env', Map.remove v cenv, -1))
+                    | CpsLetPrim(v, CpsOp op, args, body) ->
+                        match tryFoldConstCmp cenv op args with
+                        | Some foldedVal ->
+                            folded <- folded + 1L
+                            let cenv' = if not (dupBinders.Contains v) then Map.add v foldedVal cenv else Map.remove v cenv
+                            let head = CpsLetVal(v, CpsConst foldedVal, body)
+                            heads.Push head
+                            work.Push(struct (head, env, cenv, f0))
+                            work.Push(struct (body, Map.remove v env, cenv', -1))
+                        | None ->
+                            heads.Push node
+                            work.Push(struct (node, env, cenv, f0))
+                            work.Push(struct (body, Map.remove v env, Map.remove v cenv, -1))
+                    | CpsLetVal(v, CpsConst n, body) ->
+                        let cenv' = if not (dupBinders.Contains v) then Map.add v n cenv else Map.remove v cenv
+                        heads.Push node
+                        work.Push(struct (node, env, cenv, f0))
+                        work.Push(struct (body, Map.remove v env, cenv', -1))
+                    | CpsLetVal(v, CpsVar src, body) ->
+                        let env' =
+                            match Map.tryFind src env with
+                            | Some((ctorName, _) as entry) when not (dupBinders.Contains v) && (isCpsImmutableCtorName ctorName || not (mutatedVars.Contains v)) ->
+                                Map.add v entry env
+                            | _ -> Map.remove v env
+                        let cenv' =
+                            match Map.tryFind src cenv with
+                            | Some n when not (dupBinders.Contains v) -> Map.add v n cenv
+                            | _ -> Map.remove v cenv
+                        heads.Push node
+                        work.Push(struct (node, env, cenv, f0))
+                        work.Push(struct (body, env', cenv', -1))
+                    | CpsLetPrim(v, _, _, body) | CpsLetLoad(v, _, _, _, body)
+                    | CpsLetAllocBox(v, _, body) | CpsLetLoadBox(v, _, body) | CpsLetMakeClosure(v, _, _, body)
+                    | CpsLetEnvGet(v, _, body) | CpsLetJsPropGet(v, _, _, body) | CpsLetJsPropGetDyn(v, _, _, body)
+                    | CpsLetJsNewArray(v, _, body) | CpsLetFuncAddr(v, _, body) | CpsLetICGet(v, _, _, _, body) ->
+                        heads.Push node
+                        work.Push(struct (node, env, cenv, f0))
+                        work.Push(struct (body, Map.remove v env, Map.remove v cenv, -1))
+                    | CpsStore(_, _, _, body) | CpsStoreBox(_, _, body) | CpsJsPropSet(_, _, _, body)
+                    | CpsJsPropSetDyn(_, _, _, body) | CpsPushCatch(_, body) | CpsPopCatch body ->
+                        heads.Push node
+                        work.Push(struct (node, env, cenv, f0))
+                        work.Push(struct (body, env, cenv, -1))
+                    | CpsLetCont(_, pars, kind, contBody, body) ->
+                        let contEnv =
+                            match kind with
+                            | Escaping -> Map.empty
+                            | OneShot -> pars |> List.fold (fun m p -> Map.remove p m) env
+                        let contCenv =
+                            match kind with
+                            | Escaping -> Map.empty
+                            | OneShot -> pars |> List.fold (fun m p -> Map.remove p m) cenv
+                        heads.Push node
+                        work.Push(struct (node, env, cenv, f0))
+                        work.Push(struct (body, env, cenv, -1))
+                        work.Push(struct (contBody, contEnv, contCenv, -1))
+                    | CpsIfRawBool(cond, thn, els) ->
+                        match evalConst cenv cond |> Option.bind tryRawBoolLiteral with
+                        | Some taken ->
+                            folded <- folded + 1L
+                            work.Push(struct ((if taken then thn else els), env, cenv, -1))
+                        | None ->
+                            heads.Push node
+                            work.Push(struct (node, env, cenv, f0))
+                            work.Push(struct (els, env, cenv, -1))
+                            work.Push(struct (thn, env, cenv, -1))
+                    | CpsIfTaggedBool(cond, thn, els) ->
+                        match evalConst cenv cond |> Option.bind tryTaggedBoolLiteral with
+                        | Some taken ->
+                            folded <- folded + 1L
+                            work.Push(struct ((if taken then thn else els), env, cenv, -1))
+                        | None ->
+                            heads.Push node
+                            work.Push(struct (node, env, cenv, f0))
+                            work.Push(struct (els, env, cenv, -1))
+                            work.Push(struct (thn, env, cenv, -1))
+                    | CpsTry(body, catches, catchAll) ->
+                        heads.Push node
+                        work.Push(struct (node, env, cenv, f0))
+                        catchAll |> Option.iter (fun h -> work.Push(struct (h, env, cenv, -1)))
+                        for _, pars, h in List.rev catches do
+                            let hEnv = pars |> List.fold (fun m p -> Map.remove p m) env
+                            let hCenv = pars |> List.fold (fun m p -> Map.remove p m) cenv
+                            work.Push(struct (h, hEnv, hCenv, -1))
+                        work.Push(struct (body, env, cenv, -1))
+                    | CpsLetRec(funs, body) ->
+                        heads.Push node
+                        work.Push(struct (node, env, cenv, f0))
+                        work.Push(struct (body, env, cenv, -1))
+                        for f in List.rev funs do
+                            work.Push(struct (f.Body, Map.empty, Map.empty, -1))
+                    | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _
+                    | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppCont _ | CpsThrow _ | CpsHalt _ ->
+                        results.Push node
+                else
+                    let head = heads.Pop()
+                    let mutable cursor = first
+                    let next () =
+                        let c = results.[cursor]
+                        cursor <- cursor + 1
+                        c
+                    let rebuilt = rebuildChildren next head
+                    results.Truncate first
+                    results.Push rebuilt
+            let out = results.[0]
+            ExprStack.Return heads
+            ExprStack.Return results
+            Pooled<_>.Return work
+            out
+    let result = mapProgramBodies foldBody program
+    result, folded
+
 let optionsFromEnvironment () =
     { AdminContinuations = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_ADMIN") <> "0"
       ForwardContinuations = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_FORWARD") <> "0"
@@ -1525,6 +2918,12 @@ let optionsFromEnvironment () =
       FoldConstantBranches = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_FOLD_BRANCHES") <> "0"
       PurePrimitiveDce = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_PRIM_DCE") <> "0"
       RemoveUnusedContinuations = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_UNUSED_CONTS") <> "0"
+      ContifyFunctions = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_CONTIFY") <> "0"
+      InlineFunctions = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_INLINE_FUNS") <> "0"
+      DropDeadFunctions = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_DROP_DEAD_FUNS") = "1"
+      CommuteContinuations = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_COMMUTE") <> "0"
+      FoldConstructors = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_FOLD_CTORS") <> "0"
+      VerifyAfterEveryPass = System.Environment.GetEnvironmentVariable("JS_CPS_VERIFY") = "1"
       MaxIterations =
         match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("JS_CPS_OPT_MAX_ITERATIONS")) with
         | true, n when n > 0 -> n
@@ -1542,6 +2941,10 @@ let private anyPassEnabled options =
     || options.PruneContinuationParams
     || options.Cleanup
     || options.RemoveUnusedContinuations
+    || options.ContifyFunctions
+    || options.InlineFunctions
+    || options.CommuteContinuations
+    || options.FoldConstructors
 
 let private optTraceEnabled () =
     System.Environment.GetEnvironmentVariable("JS_CPS_OPT_TRACE") = "1"
@@ -1571,6 +2974,34 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
         | None -> ()
         result
 
+    let verifyPass (passName: string) (p: CpsProgram) =
+        if options.VerifyAfterEveryPass then
+            match verifyCpsProgram false p with
+            | Ok () -> ()
+            | Error errs ->
+                failwithf "CPS IR verification failed after pass '%s' (iter %d):\n%s"
+                    passName iteration (String.concat "\n" (errs |> List.truncate 16))
+
+    if options.ContifyFunctions then
+        let optimized, contified =
+            runPass
+                "contify"
+                (fun () -> contifyFunctions options.DropDeadFunctions current)
+                (fun (_, contified) -> sprintf "contified=%d" contified)
+        current <- optimized
+        verifyPass "contify" current
+        stats <- addPassStats stats { emptyPassStats with FunctionsContified = contified }
+
+    if options.InlineFunctions then
+        let optimized, inlinedFuns =
+            runPass
+                "inline-funs"
+                (fun () -> inlineCpsFunctions options.DropDeadFunctions current)
+                (fun (_, inlinedFuns) -> sprintf "inlined=%d" inlinedFuns)
+        current <- optimized
+        verifyPass "inline-funs" current
+        stats <- addPassStats stats { emptyPassStats with FunctionsInlined = inlinedFuns }
+
     if options.AdminContinuations then
         let optimized, removed =
             runPass
@@ -1578,6 +3009,7 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
                 (fun () -> eliminateAdminContinuations current)
                 (fun (_, removed) -> sprintf "removed=%d" removed)
         current <- optimized
+        verifyPass "admin" current
         stats <- addPassStats stats { emptyPassStats with AdminContinuationsRemoved = removed }
 
     if options.ForwardContinuations then
@@ -1587,6 +3019,7 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
                 (fun () -> forwardJumpContinuations factsFor current)
                 (fun (_, forwarded, retargeted) -> $"forwarded={forwarded} retargeted={retargeted}")
         current <- optimized
+        verifyPass "forward" current
         stats <- addPassStats stats { emptyPassStats with ContinuationsForwarded = forwarded; ContinuationAppsRetargeted = retargeted }
 
     if options.InlineSingleUseContinuations then
@@ -1596,6 +3029,7 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
                 (fun () -> inlineSingleUseContinuations factsFor options.MaxInlineNodes current)
                 (fun (_, inlined, substitutions) -> $"inlined={inlined} substitutions={substitutions}")
         current <- optimized
+        verifyPass "inline" current
         stats <- addPassStats stats { emptyPassStats with ContinuationsInlined = inlined; ContinuationBetaSubstitutions = substitutions }
 
     if options.InlineSmallMultiUseContinuations then
@@ -1610,7 +3044,28 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
                         current)
                 (fun (_, inlined, substitutions) -> $"inlined={inlined} substitutions={substitutions}")
         current <- optimized
+        verifyPass "multi-inline" current
         stats <- addPassStats stats { emptyPassStats with ContinuationsMultiInlined = inlined; ContinuationMultiBetaSubstitutions = substitutions }
+
+    if options.CommuteContinuations then
+        let optimized, commuted =
+            runPass
+                "commute"
+                (fun () -> commuteContinuations factsFor current)
+                (fun (_, commuted) -> sprintf "commuted=%d" commuted)
+        current <- optimized
+        verifyPass "commute" current
+        stats <- addPassStats stats { emptyPassStats with CommutingConversions = commuted }
+
+    if options.FoldConstructors then
+        let optimized, folded =
+            runPass
+                "fold-ctors"
+                (fun () -> foldCpsConstructors current)
+                (fun (_, folded) -> sprintf "folded=%d" folded)
+        current <- optimized
+        verifyPass "fold-ctors" current
+        stats <- addPassStats stats { emptyPassStats with ConstructorsFolded = folded }
 
     if options.PruneContinuationParams then
         let optimized, prunedParams, prunedArgs =
@@ -1619,6 +3074,7 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
                 (fun () -> pruneContinuationParams substituteExpr factsFor current)
                 (fun (_, prunedParams, prunedArgs) -> $"params={prunedParams} args={prunedArgs}")
         current <- optimized
+        verifyPass "prune" current
         stats <- addPassStats stats { emptyPassStats with ContinuationParamsRemoved = prunedParams; ContinuationArgsRemoved = prunedArgs }
 
     if options.Cleanup then
@@ -1629,6 +3085,7 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
                 (fun (_, letsRemoved, primsRemoved, branchesFolded, visits) ->
                     $"lets={letsRemoved} prims={primsRemoved} branches={branchesFolded} visits={visits}")
         current <- optimized
+        verifyPass "cleanup" current
         stats <- addPassStats stats {
             emptyPassStats with
                 LetBindingsRemoved = letsRemoved
@@ -1643,6 +3100,7 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
                 (fun () -> removeUnusedContinuations factsFor current)
                 (fun (_, removed) -> sprintf "removed=%d" removed)
         current <- optimized
+        verifyPass "unused" current
         stats <- addPassStats stats { emptyPassStats with ContinuationsRemoved = removed }
 
     current, stats
@@ -1728,7 +3186,11 @@ let optimizeProgramWithOptions (options: OptimizeOptions) (program: CpsProgram) 
       ContinuationsRemoved = totalStats.ContinuationsRemoved
       LetBindingsRemoved = totalStats.LetBindingsRemoved
       PrimitiveBindingsRemoved = totalStats.PrimitiveBindingsRemoved
-      BranchesFolded = totalStats.BranchesFolded }
+      BranchesFolded = totalStats.BranchesFolded
+      FunctionsContified = totalStats.FunctionsContified
+      FunctionsInlined = totalStats.FunctionsInlined
+      CommutingConversions = totalStats.CommutingConversions
+      ConstructorsFolded = totalStats.ConstructorsFolded }
 
 let optimizeProgramWithStats (program: CpsProgram) : CpsProgram * OptimizeStats =
     optimizeProgramWithOptions (optionsFromEnvironment()) program

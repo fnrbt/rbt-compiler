@@ -92,6 +92,7 @@ let private analyzeFuncFacts (builtins: BuiltinRegistry) (allowIndirectCalls: bo
         | LetICGet _ ->
             violations.Add "inline cache lookup may call slow path / allocate"
         | Call(_, target, _, _)
+        | TailCall(target, _)
         | JsCall(_, target, _, _, _) ->
             addCall target
         | CallIndirect _ ->
@@ -198,7 +199,8 @@ let private analyzeHeapIndependentFacts (expr: Expr) : FuncFacts =
                 violations.Add (sprintf "runtime/heap builtin '%s' forbidden in NoAllocSysV" name)
             | LowSemanticBuiltin sb ->
                 violations.Add (sprintf "semantic builtin '%s' forbidden in NoAllocSysV" sb.Name)
-        | Call(_, target, _, _) ->
+        | Call(_, target, _, _)
+        | TailCall(target, _) ->
             addCall target
         | JsCall(_, target, _, _, _) ->
             violations.Add (sprintf "JS call to '%s' forbidden in NoAllocSysV" target)

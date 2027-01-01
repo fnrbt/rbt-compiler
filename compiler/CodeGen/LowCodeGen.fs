@@ -456,6 +456,9 @@ type AllocCtx = {
     CalleeSaveSlots: System.Collections.Generic.Dictionary<Reg, int>
     /// Shared epilogue block (JIT direct-CFG path, non-main functions).
     mutable EpilogueBlock: int option
+    /// Wave 3: Sibling tail-call trampolines (trampBlock -> calleeEntryBlock) populated
+    /// with restoreCalleeRegs + Frame.leave + CJmp callee once callee-save slots are finalized.
+    TailCallTrampolines: ResizeArray<int * int>
     /// The function reads the caller-pushed JS argument area at run time
     /// (`LetArgsBase`: variadic runtime functions). Its declared parameters are
     /// copied into rooted vregs by the prologue like everyone's, but the rest of the
@@ -2772,12 +2775,24 @@ let private exnChainSlotPruningEnabled () =
     System.Environment.GetEnvironmentVariable("JS_CODEGEN_PRUNE_EXN_CHAIN_SLOT") <> "0"
 
 // Schedule children in source order without allocating a one-element list on
+/// Wave 3 diagnostic counters (readable by tests/benchmarks).
+let mutable diagTailCallsEmitted : int64 = 0L
+let mutable diagSwitchJumpTablesEmitted : int64 = 0L
+let mutable diagSwitchDecisionTreesEmitted : int64 = 0L
+let mutable diagStackAllocsEmitted : int64 = 0L
+
+let resetWave3CodegenDiagCounters () =
+    diagTailCallsEmitted <- 0L
+    diagSwitchJumpTablesEmitted <- 0L
+    diagSwitchDecisionTreesEmitted <- 0L
+    diagStackAllocsEmitted <- 0L
+
 // each linear instruction. The stack is LIFO.
 let inline private pushCodegenChildren push (node: Expr) =
     match node with
     | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
     | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
-    | LetAllocPtr(_, b) | SetAllocPtr(_, b) | LetArgCount(_, b) | LetArgsBase(_, b)
+    | LetAllocPtr(_, b) | SetAllocPtr(_, b) | LetStackAlloc(_, _, b) | LetArgCount(_, b) | LetArgsBase(_, b)
     | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b) | LetICGet(_, _, _, _, b)
     | LetICSet(_, _, _, _, _, _, _, b)
     | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
@@ -2785,8 +2800,11 @@ let inline private pushCodegenChildren push (node: Expr) =
     | PushCatch(_, b) | PopCatch b | LetFuncAddr(_, _, b) -> push b
     | CaseTaggedBool(_, a, b) | CaseRawBool(_, a, b)
     | Loop(_, _, _, a, b) | PushCatchFrame(_, _, a, b) -> push b; push a
+    | Switch(_, _, cases, def) ->
+        push def
+        for _, arm in List.rev cases do push arm
     | MultiLabel blocks -> for _, _, b in List.rev blocks do push b
-    | LowIR.Return _ | LowIR.Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ()
+    | LowIR.Return _ | TailCall _ | LowIR.Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ()
 
 [<Struct>]
 type private CodegenScanWork =
@@ -2872,6 +2890,7 @@ let private computeLabelRefCounts (expr: Expr) : System.Collections.Generic.Dict
         | HeapStore(_, _, _, _, body)
         | LetAllocPtr(_, body)
         | SetAllocPtr(_, body)
+        | LetStackAlloc(_, _, body)
         | LetFuncAddr(_, _, body)
         | LetArgCount(_, body)
         | LetArgsBase(_, body)
@@ -2904,12 +2923,16 @@ let private computeLabelRefCounts (expr: Expr) : System.Collections.Generic.Dict
         | CaseRawBool(_, thn, els) ->
             work.Push els
             work.Push thn
+        | Switch(_, _, cases, def) ->
+            work.Push def
+            for _, arm in cases do work.Push arm
         | MultiLabel blocks ->
             blocks |> List.iter (fun (_, _, body) -> work.Push body)
         | Loop(_, _, _, body, after) ->
             work.Push after
             work.Push body
         | Return _
+        | TailCall _
         | ThrowWithUnwind _ ->
             ()
 
@@ -3047,7 +3070,7 @@ let private freeVRegsWithLabelsCached
                         useAtom a
                         useAtom offset
                         r.Result()
-                    | LetAllocPtr(v, b) | LetFuncAddr(v, _, b) | LetArgCount(v, b) | LetArgsBase(v, b) ->
+                    | LetAllocPtr(v, b) | LetStackAlloc(v, _, b) | LetFuncAddr(v, _, b) | LetArgCount(v, b) | LetArgsBase(v, b) ->
                         r.Start(live b)
                         unbind v
                         r.Result()
@@ -3055,6 +3078,11 @@ let private freeVRegsWithLabelsCached
                         r.Start(live t)
                         r.Union(live f)
                         useAtom c
+                        r.Result()
+                    | Switch(_, scrut, cases, def) ->
+                        r.Start(live def)
+                        for _, arm in cases do r.Union(live arm)
+                        useAtom scrut
                         r.Result()
                     // Only the first block has an entry edge from here. Other
                     // blocks' live-ins arrive through their jumps.
@@ -3087,6 +3115,10 @@ let private freeVRegsWithLabelsCached
                     | Js.IR.LowIR.Return a ->
                         r.Start(ix.Empty)
                         useAtom a
+                        r.Result()
+                    | TailCall(_, args) ->
+                        r.Start(ix.Empty)
+                        uses args
                         r.Result()
                     | Throw(name, a) ->
                         r.Start(label name)
@@ -3140,6 +3172,10 @@ let private collectLabelDefs (registers: System.Collections.Generic.Dictionary<i
             | CaseRawBool(_, thn, els) ->
                 work.Push els
                 cur <- thn
+            | Switch(_, _, cases, def) ->
+                work.Push def
+                for _, arm in cases do work.Push arm
+                linear <- false
             | Loop(_, _, _, body, after) ->
                 work.Push after
                 cur <- body
@@ -3148,7 +3184,7 @@ let private collectLabelDefs (registers: System.Collections.Generic.Dictionary<i
                 cur <- body
             | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
             | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
-            | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+            | LetAllocPtr(_, b) | SetAllocPtr(_, b) | LetStackAlloc(_, _, b)
             | LetArgCount(_, b) | LetArgsBase(_, b)
             | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
             | LetICGet(_, _, _, _, b) | LetICSet(_, _, _, _, _, _, _, b)
@@ -3156,7 +3192,7 @@ let private collectLabelDefs (registers: System.Collections.Generic.Dictionary<i
             | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
             | PushCatch(_, b) | PopCatch(b) | LetFuncAddr(_, _, b) ->
                 cur <- b
-            | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Js.IR.LowIR.GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
+            | Js.IR.LowIR.Return _ | TailCall _ | Js.IR.LowIR.Goto _ | Js.IR.LowIR.GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
                 linear <- false
     defs |> Seq.toList
 
@@ -3258,7 +3294,7 @@ let private summarizeLabelFree (ix: LiveIndex) (expr: Expr) : LabelFreeSummary =
             useAtom ptr
             useAtom offset
             bind v body
-        | LetAllocPtr(v, body) | LetFuncAddr(v, _, body)
+        | LetAllocPtr(v, body) | LetStackAlloc(v, _, body) | LetFuncAddr(v, _, body)
         | LetArgCount(v, body) | LetArgsBase(v, body) ->
             bind v body
         | Store(_, ptr, value, body) | HeapStore(_, ptr, _, value, body) ->
@@ -3273,6 +3309,10 @@ let private summarizeLabelFree (ix: LiveIndex) (expr: Expr) : LabelFreeSummary =
             useAtom cond
             visit els
             visit thn
+        | Switch(_, scrut, cases, def) ->
+            useAtom scrut
+            visit def
+            for _, arm in List.rev cases do visit arm
         | MultiLabel ((name, _, _) :: _) -> edge ImplicitEntry name
         | MultiLabel [] -> ()
         | Loop(vars, init, cond, body, after) ->
@@ -3289,6 +3329,7 @@ let private summarizeLabelFree (ix: LiveIndex) (expr: Expr) : LabelFreeSummary =
             visit body
         | PopCatch body -> visit body
         | Js.IR.LowIR.Return atom -> useAtom atom
+        | TailCall(_, args) -> useAtoms args
         | ThrowWithUnwind(ctxAddr, atom) ->
             useAtom ctxAddr
             useAtom atom
@@ -3524,6 +3565,10 @@ let private annotateLoopDepths (expr: Expr) (lifetimeOf: VReg -> SpillLifetime) 
             | CaseRawBool(_, thn, els) ->
                 work.Push(struct (isTop, els))
                 cur <- thn
+            | Switch(_, _, cases, def) ->
+                work.Push(struct (isTop, def))
+                for _, arm in cases do work.Push(struct (isTop, arm))
+                linear <- false
             | Loop(_, _, _, body, after) ->
                 work.Push(struct (false, after))
                 cur <- body
@@ -3533,7 +3578,7 @@ let private annotateLoopDepths (expr: Expr) (lifetimeOf: VReg -> SpillLifetime) 
                 cur <- body
             | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
             | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
-            | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+            | LetAllocPtr(_, b) | SetAllocPtr(_, b) | LetStackAlloc(_, _, b)
             | LetArgCount(_, b) | LetArgsBase(_, b)
             | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
             | LetICGet(_, _, _, _, b) | LetICSet(_, _, _, _, _, _, _, b)
@@ -3544,7 +3589,7 @@ let private annotateLoopDepths (expr: Expr) (lifetimeOf: VReg -> SpillLifetime) 
             | Js.IR.LowIR.Goto target | Js.IR.LowIR.GotoArgs(target, _) | Throw(target, _) ->
                 if isTop then entryTargets.Add target
                 linear <- false
-            | Js.IR.LowIR.Return _ | ThrowWithUnwind _ ->
+            | Js.IR.LowIR.Return _ | TailCall _ | ThrowWithUnwind _ ->
                 linear <- false
     if defs.Count > 0 then
         let idxByName = System.Collections.Generic.Dictionary<string, int>(defs.Count, System.StringComparer.Ordinal)
@@ -3583,6 +3628,10 @@ let private annotateLoopDepths (expr: Expr) (lifetimeOf: VReg -> SpillLifetime) 
                     | CaseTaggedBool(_, thn, els) | CaseRawBool(_, thn, els) ->
                         st.Push els
                         node <- thn
+                    | Switch(_, _, cases, def) ->
+                        st.Push def
+                        for _, arm in cases do st.Push arm
+                        walkLin <- false
                     | Loop(_, _, _, b, after) ->
                         st.Push after
                         node <- b
@@ -3599,7 +3648,7 @@ let private annotateLoopDepths (expr: Expr) (lifetimeOf: VReg -> SpillLifetime) 
                         node <- b
                     | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
                     | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
-                    | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+                    | LetAllocPtr(_, b) | SetAllocPtr(_, b) | LetStackAlloc(_, _, b)
                     | LetArgCount(_, b) | LetArgsBase(_, b)
                     | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
                     | LetICGet(_, _, _, _, b) | LetICSet(_, _, _, _, _, _, _, b)
@@ -3607,7 +3656,7 @@ let private annotateLoopDepths (expr: Expr) (lifetimeOf: VReg -> SpillLifetime) 
                     | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
                     | PopCatch b | LetFuncAddr(_, _, b) ->
                         node <- b
-                    | Js.IR.LowIR.Return _ | ThrowWithUnwind _ ->
+                    | Js.IR.LowIR.Return _ | TailCall _ | ThrowWithUnwind _ ->
                         walkLin <- false
             out.ToArray()
         let succsMap = Rbt.Compiler.Core.DenseMap.createForBlocks blockCount
@@ -5009,6 +5058,7 @@ let private computeVRegBindCountsWithCapacity (capacity: int) (nonRefs: System.C
             | LetPtrAdd(v, _, _, body)
             | LetHeapLoad(v, _, _, _, body)
             | LetAllocPtr(v, body)
+            | LetStackAlloc(v, _, body)
             | LetFuncAddr(v, _, body)
             | LetArgCount(v, body)
             | LetArgsBase(v, body)
@@ -5034,6 +5084,10 @@ let private computeVRegBindCountsWithCapacity (capacity: int) (nonRefs: System.C
             | CaseRawBool(_, thn, els) ->
                 work.Push(els)
                 cur <- thn
+            | Switch(_, _, cases, def) ->
+                work.Push(def)
+                for _, arm in cases do work.Push(arm)
+                linear <- false
             | MultiLabel blocks ->
                 for (_, pars, body) in blocks do
                     for p in pars do
@@ -5052,6 +5106,7 @@ let private computeVRegBindCountsWithCapacity (capacity: int) (nonRefs: System.C
                 lowered <- false
                 linear <- false
             | LowIR.Return _
+            | TailCall _
             | LowIR.Goto _
             | Throw _
             | ThrowWithUnwind _ ->
@@ -5499,8 +5554,10 @@ let private analyseRawHeapAddresses (pars: VReg list) (paramClasses: AddrClass o
              | _ -> resolver.Define v)
             addDef v (Some prim) args; countPlain v; work.Push b
         | LetAllocPtr(v, b) -> addDef v (Some (LowBuiltin "AllocPtr")) []; countPlain v; work.Push b
+        | LetStackAlloc(v, _, b) -> countPlain v; work.Push b
         | LetPtrAdd(v, ptr, off, b) -> resolver.DefineSum(v, ptr, off); addDef v (Some (LowOp (IAdd W64))) [ptr; off]; countPlain v; work.Push b
         | Call(v, name, args, b) -> calls.Add((name, args)); countPlain v; work.Push b
+        | TailCall(name, args) -> calls.Add((name, args))
         | LetLoad(v, w, ptr, b) -> loads.Add((v, w, ptr)); countPlain v; work.Push b
         | LetHeapLoad(v, _, _, _, b) -> countPlain v; work.Push b
         | HeapStore(_, _, _, _, b) -> work.Push b
@@ -5512,6 +5569,9 @@ let private analyseRawHeapAddresses (pars: VReg list) (paramClasses: AddrClass o
         | Label(_, b) | SetAllocPtr(_, b) | Store(_, _, _, b)
         | PushCatch(_, b) | PopCatch b -> work.Push b
         | CaseTaggedBool(_, t, e) | CaseRawBool(_, t, e) -> work.Push t; work.Push e
+        | Switch(_, _, cases, def) ->
+            work.Push def
+            for _, arm in cases do work.Push arm
         | MultiLabel blocks ->
             for (name, pars, body) in blocks do
                 labelParams.[name] <- pars
@@ -5780,13 +5840,20 @@ let private rematerializeAddressesInBody
             | LetHeapLoad(v, w, ptr, off, b) -> line "%O = heapload %A [%s+%d]" v w (atom ptr) off; dump depth b
             | LetPtrAdd(v, ptr, off, b) -> line "%O = %s + %s" v (atom ptr) (atom off); dump depth b
             | LetAllocPtr(v, b) -> line "%O = allocptr" v; dump depth b
+            | LetStackAlloc(v, bytes, b) -> line "%O = stackalloc %d" v bytes; dump depth b
             | Store(w, ptr, value, b) -> line "store %A [%s] <- %s" w (atom ptr) (atom value); dump depth b
             | HeapStore(w, ptr, off, value, b) -> line "heapstore %A [%s+%d] <- %s" w (atom ptr) off (atom value); dump depth b
             | Call(v, name, args, b) -> line "%O = call %s(%s)" v name (atoms args); dump depth b
+            | TailCall(name, args) -> line "tailcall %s(%s)" name (atoms args)
             | CallIndirect(v, addr, args, b) -> line "%O = callindirect %s(%s)" v (atom addr) (atoms args); dump depth b
             | CaseRawBool(c, t, f) | CaseTaggedBool(c, t, f) ->
                 line "if %s" (atom c)
                 dump (depth + 2) f; later depth "else"; dump (depth + 2) t
+            | Switch(w, s, cases, def) ->
+                line "switch[%A] %s" w (atom s)
+                dump (depth + 2) def; later depth "default:"
+                for (k, arm) in List.rev cases do
+                    dump (depth + 2) arm; later depth (sprintf "case %d:" k)
             | MultiLabel blocks ->
                 for (name, pars, body) in List.rev blocks do
                     dump (depth + 2) body
@@ -5969,7 +6036,7 @@ let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Progra
                 || lowBuiltinEmitsCallSafepoint builtins name args
                 || isHeapRecordConstructorName name
                 || (match tryPackInlineBuiltin name with Some entry -> entry.Allocates | None -> false)
-            | Call(_, name, _, _) | JsCall(_, name, _, _, _) -> functionMaySafepoint known name
+            | Call(_, name, _, _) | TailCall(name, _) | JsCall(_, name, _, _, _) -> functionMaySafepoint known name
             | LetICGet _ | LetICSet _ | LetAllocPtr _ | LetJsNewArray _ | LetHeapRecord _
             | CallIndirect _ | CallDirect _ | JsCallIndirect _ -> true
             | _ -> false) expr
@@ -9616,6 +9683,19 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 acc.Add(Instr(storeBytes))
             acc.Add(storeBarrierAfter ctx width ptr value)
             advance body [ptr; value]
+        | LetStackAlloc(vr, bytes, body) ->
+            System.Threading.Interlocked.Increment(&diagStackAllocsEmitted) |> ignore
+            let aligned = max 8 ((bytes + 7) &&& ~~~7)
+            let baseOff = ctx.StackOffset - aligned + 8
+            ctx.StackOffset <- ctx.StackOffset - aligned
+            let loc = allocate ctx vr
+            match loc with
+            | InReg reg ->
+                acc.Add(Instr(Masm.lea reg (Mem.at framePtr baseOff)))
+            | Stack offset ->
+                acc.Add(Instr(Masm.lea Reg.R0 (Mem.at framePtr baseOff)))
+                acc.Add(storeRegToStackSlot offset Reg.R0)
+            current <- body
         | LetAllocPtr(vr, body) ->
             clearKnownYoungHeapRefs ctx
             setKnownAllocPtr ctx vr true
@@ -10818,6 +10898,144 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
         | CaseRawBool(cond, thenBranch, elseBranch) ->
             emitBranchChain false (BranchRawBool cond) thenBranch elseBranch
 
+        | TailCall(funcName, args) ->
+            System.Threading.Interlocked.Increment(&diagTailCallsEmitted) |> ignore
+            for i, arg in List.indexed args do
+                acc.Add(loadAtom ctx arg)
+                acc.Add(Instr(Mc.st64 framePtr (16 + i * 8) Reg.R0))
+            acc.Add(restoreEntryExnChain ctx)
+            acc.Add(Frame.leave ())
+            acc.Add(Js.Asm.StructuredAsm.Goto funcName)
+
+        | Switch(width, scrutinee, cases, defaultBranch) ->
+            let sorted = cases |> List.sortBy fst |> List.toArray
+            let defLbl = freshGuardLabel "sw_def"
+            let doneLbl = freshGuardLabel "sw_done"
+            let armLbls = Array.init sorted.Length (fun i -> freshGuardLabel (sprintf "sw_arm_%d" i))
+            // Partition sorted cases into dense clusters (>= 4 cases, stride 1 or SMI stride 8) and sparse singles.
+            let segments = ResizeArray<struct (int * int * int64 * int)>()
+            let mutable si = 0
+            while si < sorted.Length do
+                let mutable bestHi = -1
+                let mutable bestStride = 1L
+                let mutable bestSpan = 0
+                for stride in [| 1L; 8L |] do
+                    let k0 = fst sorted.[si]
+                    let mutable validHi = si
+                    let mutable k = si + 1
+                    while k < sorted.Length do
+                        let kn = fst sorted.[k]
+                        let diff = uint64 (kn - k0)
+                        if kn >= k0 && diff <= uint64 (512L * stride) && (kn - k0) % stride = 0L then
+                            let span = int (diff / uint64 stride) + 1
+                            let count = k - si + 1
+                            if span <= 512 && span <= count * 2 + 4 then
+                                validHi <- k
+                            k <- k + 1
+                        else
+                            k <- sorted.Length
+                    let count = validHi - si + 1
+                    if count >= 4 && validHi > bestHi then
+                        bestHi <- validHi
+                        bestStride <- stride
+                        bestSpan <- int (uint64 (fst sorted.[validHi] - k0) / uint64 stride) + 1
+                if bestHi >= si + 3 then
+                    segments.Add(struct (si, bestHi, bestStride, bestSpan))
+                    si <- bestHi + 1
+                else
+                    segments.Add(struct (si, si, 0L, 1))
+                    si <- si + 1
+            let segArr = segments.ToArray()
+            let dispatchBlocks = ResizeArray<string * S>()
+            let entryLbl = freshGuardLabel "sw_entry"
+            let emitCluster (lbl: string) (lo: int) (hi: int) (stride: int64) (span: int) =
+                System.Threading.Interlocked.Increment(&diagSwitchJumpTablesEmitted) |> ignore
+                let minKey = fst sorted.[lo]
+                let targets = Array.create span defLbl
+                for k = lo to hi do
+                    let slot = int (uint64 (fst sorted.[k] - minKey) / uint64 stride)
+                    targets.[slot] <- armLbls.[k]
+                let jtLbl = freshGuardLabel "sw_jt"
+                let stmts = ResizeArray<S>()
+                if minKey <> 0L then
+                    stmts.Add(Instr(movImmBest Reg.R1 minKey))
+                    stmts.Add(Instr(Masm.alu Machine.AluOp.Sub Machine.W64 Reg.R0 Reg.R0 (Rg Reg.R1)))
+                if stride = 8L then
+                    let alignedLbl = freshGuardLabel "sw_smi_ok"
+                    stmts.Add(Br(Cond.CTest(true, Machine.W64, Reg.R0, Imm 7L), alignedLbl, defLbl))
+                    dispatchBlocks.Add(lbl, seqList (List.ofSeq stmts))
+                    dispatchBlocks.Add(alignedLbl, seqList [
+                        Instr(Masm.alu Machine.AluOp.Shr Machine.W64 Reg.R0 Reg.R0 (Imm 3L))
+                        Instr(movImmBest Reg.R1 (int64 span))
+                        Br(Cond.CBelow(Reg.R0, Reg.R1), jtLbl, defLbl)
+                    ])
+                else
+                    stmts.Add(Instr(movImmBest Reg.R1 (int64 span)))
+                    stmts.Add(Br(Cond.CBelow(Reg.R0, Reg.R1), jtLbl, defLbl))
+                    dispatchBlocks.Add(lbl, seqList (List.ofSeq stmts))
+                dispatchBlocks.Add(jtLbl, JumpTable(Reg.R0, Reg.R1, Reg.R2, targets))
+            let rec buildTree (lbl: string) (lo: int) (hi: int) =
+                if lo > hi then
+                    dispatchBlocks.Add(lbl, Goto defLbl)
+                elif lo = hi then
+                    let struct (cLo, cHi, stride, span) = segArr.[lo]
+                    if stride <> 0L then emitCluster lbl cLo cHi stride span
+                    else
+                        let k = fst sorted.[cLo]
+                        dispatchBlocks.Add(lbl, seqList [
+                            Instr(movImmBest Reg.R1 k)
+                            Br(Cond.CEqual(Reg.R0, Reg.R1), armLbls.[cLo], defLbl)
+                        ])
+                else
+                    let mid = (lo + hi) / 2
+                    let struct (cLo, cHi, stride, span) = segArr.[mid]
+                    let leftLbl = freshGuardLabel "sw_l"
+                    let rightLbl = freshGuardLabel "sw_r"
+                    if stride <> 0L then
+                        let geMinLbl = freshGuardLabel "sw_ge"
+                        let inClusterLbl = freshGuardLabel "sw_cl"
+                        let minKey = fst sorted.[cLo]
+                        let maxKey = fst sorted.[cHi]
+                        dispatchBlocks.Add(lbl, seqList [
+                            Instr(movImmBest Reg.R1 minKey)
+                            Br(Cond.CLess(Reg.R0, Reg.R1), leftLbl, geMinLbl)
+                        ])
+                        dispatchBlocks.Add(geMinLbl, seqList [
+                            Instr(movImmBest Reg.R1 maxKey)
+                            Br(Cond.CGreater(Reg.R0, Reg.R1), rightLbl, inClusterLbl)
+                        ])
+                        emitCluster inClusterLbl cLo cHi stride span
+                    else
+                        let neLbl = freshGuardLabel "sw_ne"
+                        let k = fst sorted.[cLo]
+                        dispatchBlocks.Add(lbl, seqList [
+                            Instr(movImmBest Reg.R1 k)
+                            Br(Cond.CEqual(Reg.R0, Reg.R1), armLbls.[cLo], neLbl)
+                        ])
+                        dispatchBlocks.Add(neLbl, Br(Cond.CLess(Reg.R0, Reg.R1), leftLbl, rightLbl))
+                    buildTree leftLbl lo (mid - 1)
+                    buildTree rightLbl (mid + 1) hi
+            if segArr.Length > 1 || (segArr.Length = 1 && (let struct (_, _, s, _) = segArr.[0] in s = 0L)) then
+                System.Threading.Interlocked.Increment(&diagSwitchDecisionTreesEmitted) |> ignore
+            let initStmts =
+                match width with
+                | W32 -> seqList [ loadAtomTo ctx scrutinee Reg.R0; Instr(Masm.extend true Machine.W32 Reg.R0 Reg.R0); Goto entryLbl ]
+                | _ -> seqList [ loadAtomTo ctx scrutinee Reg.R0; Goto entryLbl ]
+            acc.Add(initStmts)
+            buildTree entryLbl 0 (segArr.Length - 1)
+            let compiledArms = ResizeArray<string * S>()
+            let rec compileArm i =
+                if i >= sorted.Length then
+                    push defaultBranch (fun defCode ->
+                        compiledArms.Add(defLbl, seqList [defCode; Goto doneLbl])
+                        compiledArms.Add(doneLbl, Nil)
+                        acc.Add(LabelBlock ((List.ofSeq dispatchBlocks) @ (List.ofSeq compiledArms))))
+                else
+                    push (snd sorted.[i]) (fun armCode ->
+                        compiledArms.Add(armLbls.[i], seqList [armCode; Goto doneLbl])
+                        compileArm (i + 1))
+            compileArm 0
+
         | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
             let exnChainOffset = Context.ExceptionHandlerChain
             let handlerLive = freeVRegsCached ctx afterBody
@@ -11186,7 +11404,8 @@ let private referenceUses (functionsByName: Map<string, FunDef>) (body: Expr) =
         | LetAtom(v, (Vreg _ as src), _) when isRootReg v -> need "copied into a JS value" src
         | LetHeapLoad(_, _, ptr, _, _) -> need "heap load" ptr
         | HeapStore(_, ptr, _, _, _) -> need "heap store" ptr
-        | Call(_, f, args, _) -> needByParams f args
+        | Call(_, f, args, _)
+        | TailCall(f, args) -> needByParams f args
         | JsCall(_, f, thisArg, args, _) ->
             (match Map.tryFind f functionsByName with
              | Some callee when callee.ThisParam -> needByParams f (thisArg :: args)
@@ -11287,6 +11506,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         ForceStackVRegs = System.Collections.Generic.HashSet()
         CalleeSaveSlots = System.Collections.Generic.Dictionary()
         EpilogueBlock = None
+        TailCallTrampolines = ResizeArray()
         GcStackMapCount = 0
         GcStackMapRootSlots = 0
         GcStackMapBitmapWords = 0
@@ -11447,7 +11667,8 @@ let private directRegCallAbiFunctionsForProgram (prog: Program) =
                 | LetHeapRecord(_, { Kind = BuiltinMetadata.ClosureSlots _; Ctor = fn }, _, _)
                 | JsCall(_, fn, _, _, _) ->
                     indirectlyCallable.Add fn |> ignore
-                | Call(_, fn, args, _) ->
+                | Call(_, fn, args, _)
+                | TailCall(fn, args) ->
                     match paramsByName.TryGetValue fn with
                     | true, paramCount when args.Length <> paramCount ->
                         indirectlyCallable.Add fn |> ignore
@@ -11490,6 +11711,14 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
     // Self tail calls become jumps (a join block with GotoArgs), before the passes that read joins.
     let prog = LowIR.selfTailCallsToLoops prog
     let prog =
+        if System.Environment.GetEnvironmentVariable("JS_LOWIR_SIBLING_TCO") <> "0" then
+            LowIR.rewriteSiblingTailCalls jsCallConvention Set.empty prog
+        else prog
+    let prog =
+        if System.Environment.GetEnvironmentVariable("JS_LOWIR_SWITCH") <> "0" then
+            LowIR.recognizeSwitches prog
+        else prog
+    let prog =
         match preemptPollSkip with
         | Some skip -> LowIR.insertPreemptPolls skip prog
         | None -> prog
@@ -11513,7 +11742,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 match cur with
                 | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
                 | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
-                | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+                | LetAllocPtr(_, b) | SetAllocPtr(_, b) | LetStackAlloc(_, _, b)
                 | LetArgCount(_, b) | LetArgsBase(_, b)
                 | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
                 | LetICGet(_, _, _, _, b) | LetICSet(_, _, _, _, _, _, _, b) | CallIndirect(_, _, _, b)
@@ -11526,12 +11755,19 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 | Call(_, fn, _, b) | JsCall(_, fn, _, _, b) ->
                     refs.Add(fn) |> ignore
                     cur <- b
+                | TailCall(fn, _) ->
+                    refs.Add(fn) |> ignore
+                    linear <- false
                 | Label(_, b) ->
                     cur <- b
                 | CaseTaggedBool(_, thn, els)
                 | CaseRawBool(_, thn, els) ->
                     work.Push(els)
                     cur <- thn
+                | Switch(_, _, cases, def) ->
+                    work.Push(def)
+                    for _, arm in cases do work.Push(arm)
+                    linear <- false
                 | MultiLabel blocks ->
                     for (_, _, b) in blocks do work.Push(b)
                     linear <- false
@@ -11606,6 +11842,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 ForceStackVRegs = System.Collections.Generic.HashSet()
                 CalleeSaveSlots = System.Collections.Generic.Dictionary()
                 EpilogueBlock = None
+                TailCallTrampolines = ResizeArray()
                 GcStackMapCount = 0
                 GcStackMapRootSlots = 0
                 GcStackMapBitmapWords = 0
@@ -11706,6 +11943,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         ForceStackVRegs = System.Collections.Generic.HashSet()
         CalleeSaveSlots = System.Collections.Generic.Dictionary()
         EpilogueBlock = None
+        TailCallTrampolines = ResizeArray()
         GcStackMapCount = 0
         GcStackMapRootSlots = 0
         GcStackMapBitmapWords = 0
@@ -11763,7 +12001,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                     match work.Pop() with
                     | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
                     | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
-                    | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+                    | LetAllocPtr(_, b) | SetAllocPtr(_, b) | LetStackAlloc(_, _, b)
                     | LetArgCount(_, b) | LetArgsBase(_, b)
                     | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
                     | LetICGet(_, _, _, _, b) | LetICSet(_, _, _, _, _, _, _, b) | CallIndirect(_, _, _, b)
@@ -11776,12 +12014,17 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                     | Call(_, fn, _, b) ->
                         if fn = target then sources.Add(sprintf "%s:Call" owner)
                         work.Push(b)
+                    | TailCall(fn, _) ->
+                        if fn = target then sources.Add(sprintf "%s:TailCall" owner)
                     | JsCall(_, fn, _, _, b) ->
                         if fn = target then sources.Add(sprintf "%s:JsCall" owner)
                         work.Push(b)
                     | CaseTaggedBool(_, thn, els)
                     | CaseRawBool(_, thn, els) ->
                         work.Push(thn); work.Push(els)
+                    | Switch(_, _, cases, def) ->
+                        work.Push(def)
+                        for _, arm in cases do work.Push(arm)
                     | MultiLabel blocks ->
                         for (_, _, b) in blocks do work.Push(b)
                     | Loop(_, _, _, body, after) ->
@@ -12180,6 +12423,10 @@ let private jitLowerS (cfg: JitCfg) (block: int) (s: S) : int =
                 let t = jitResolveLabelScoped cfg scopes tLabel
                 let f = jitResolveLabelScoped cfg scopes fLabel
                 jitTerm cfg cur (CJcc(cond, t, f))
+                cur <- jitNewBlock cfg
+            | JumpTable(idxReg, tblReg, tmpReg, targets) ->
+                let resolved = Array.init targets.Length (fun i -> jitResolveLabelScoped cfg scopes targets.[i])
+                jitTerm cfg cur (CJumpTable(idxReg, tblReg, tmpReg, resolved))
                 cur <- jitNewBlock cfg
             | LabelBlock [] -> ()
             | LabelBlock items ->
@@ -12809,6 +13056,19 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             // a tagged value in RAX, which is no address of old space.
             jitFlattenLeaf cfg block (storeBarrierAfter ctx width ptr value) |> ignore
             advance body [ptr; value]
+        | LetStackAlloc(vr, bytes, body) ->
+            System.Threading.Interlocked.Increment(&diagStackAllocsEmitted) |> ignore
+            let aligned = max 8 ((bytes + 7) &&& ~~~7)
+            let baseOff = ctx.StackOffset - aligned + 8
+            ctx.StackOffset <- ctx.StackOffset - aligned
+            let loc = allocate ctx vr
+            match loc with
+            | InReg reg ->
+                block <- jitFlattenS cfg block (Instr(Masm.lea reg (Mem.at framePtr baseOff)))
+            | Stack offset ->
+                block <- jitFlattenS cfg block (Instr(Masm.lea Reg.R0 (Mem.at framePtr baseOff)))
+                block <- jitFlattenS cfg block (storeRegToStackSlot offset Reg.R0)
+            current <- body
         | LetAllocPtr(vr, body) ->
             CodegenThread.DiagLetAllocPtr <- CodegenThread.DiagLetAllocPtr + 1
             clearKnownYoungHeapRefs ctx
@@ -13253,6 +13513,140 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                 | TerminalExpr(CaseRawBool(cond, thenBranch, elseBranch)) ->
                     emitBranchChain liveYoung (BranchRawBool cond) thenBranch elseBranch
 
+                | TerminalExpr(TailCall(funcName, args)) ->
+                    System.Threading.Interlocked.Increment(&diagTailCallsEmitted) |> ignore
+                    let useRegArgs =
+                        Set.contains funcName ctx.DirectRegCallAbiFunctions
+                        && args.Length <= directCallArgRegs.Length
+                    let tailBlock =
+                        if useRegArgs then
+                            jitLoadDirectCallRegisterArgs ctx cfg curBlock args
+                        else
+                            for i, arg in List.indexed args do
+                                jitFlattenS cfg curBlock (loadAtom ctx arg) |> ignore
+                                jitFlattenS cfg curBlock (Instr(Mc.st64 framePtr (16 + i * 8) Reg.R0)) |> ignore
+                            curBlock
+                    let trampBlock = jitNewBlock cfg
+                    jitTerm cfg tailBlock (CJmp trampBlock)
+                    ctx.TailCallTrampolines.Add((trampBlock, jitLabel cfg funcName))
+                    deliver itemCont (jitNewBlock cfg)
+                    iterating <- false
+
+                | TerminalExpr(Switch(width, scrutinee, cases, defaultBranch)) ->
+                    let sorted = cases |> List.sortBy fst |> List.toArray
+                    let defaultBlock = jitNewBlock cfg
+                    let armBlocks = Array.init sorted.Length (fun _ -> jitNewBlock cfg)
+                    // Partition sorted cases into dense O(1) jump-table clusters (>= 4 cases,
+                    // stride 1 for raw ints/DU tags or stride 8 for F# SMI-tagged ints) and sparse singles.
+                    let segments = ResizeArray<struct (int * int * int64 * int)>()
+                    let mutable si = 0
+                    while si < sorted.Length do
+                        let mutable bestHi = -1
+                        let mutable bestStride = 1L
+                        let mutable bestSpan = 0
+                        for stride in [| 1L; 8L |] do
+                            let k0 = fst sorted.[si]
+                            let mutable validHi = si
+                            let mutable k = si + 1
+                            while k < sorted.Length do
+                                let kn = fst sorted.[k]
+                                let diff = uint64 (kn - k0)
+                                if kn >= k0 && diff <= uint64 (512L * stride) && (kn - k0) % stride = 0L then
+                                    let span = int (diff / uint64 stride) + 1
+                                    let count = k - si + 1
+                                    if span <= 512 && span <= count * 2 + 4 then
+                                        validHi <- k
+                                    k <- k + 1
+                                else
+                                    k <- sorted.Length
+                            let count = validHi - si + 1
+                            if count >= 4 && validHi > bestHi then
+                                bestHi <- validHi
+                                bestStride <- stride
+                                bestSpan <- int (uint64 (fst sorted.[validHi] - k0) / uint64 stride) + 1
+                        if bestHi >= si + 3 then
+                            segments.Add(struct (si, bestHi, bestStride, bestSpan))
+                            si <- bestHi + 1
+                        else
+                            segments.Add(struct (si, si, 0L, 1))
+                            si <- si + 1
+                    let segArr = segments.ToArray()
+                    // Load scrutinee into Reg.R0 (sign-extending W32 to W64 so all comparisons & offsets are uniform).
+                    jitLoadAtomTo ctx cfg curBlock scrutinee Reg.R0
+                    match width with
+                    | W32 -> jitEmit cfg curBlock (CRaw (Masm.extend true Machine.W32 Reg.R0 Reg.R0))
+                    | _ -> ()
+                    let emitClusterBlock (b: int) (lo: int) (hi: int) (stride: int64) (span: int) =
+                        System.Threading.Interlocked.Increment(&diagSwitchJumpTablesEmitted) |> ignore
+                        let minKey = fst sorted.[lo]
+                        let targets = Array.create span defaultBlock
+                        for k = lo to hi do
+                            let slot = int (uint64 (fst sorted.[k] - minKey) / uint64 stride)
+                            targets.[slot] <- armBlocks.[k]
+                        let mutable cur = b
+                        if minKey <> 0L then
+                            jitEmit cfg cur (CRaw (movImmBest Reg.R1 minKey))
+                            jitEmit cfg cur (CRaw (Masm.alu Machine.AluOp.Sub Machine.W64 Reg.R0 Reg.R0 (Rg Reg.R1)))
+                        if stride = 8L then
+                            let alignedBlk = jitNewBlock cfg
+                            jitTerm cfg cur (CJcc(Cond.CTest(true, Machine.W64, Reg.R0, Imm 7L), alignedBlk, defaultBlock))
+                            cur <- alignedBlk
+                            jitEmit cfg cur (CRaw (Masm.alu Machine.AluOp.Shr Machine.W64 Reg.R0 Reg.R0 (Imm 3L)))
+                        let jtBlk = jitNewBlock cfg
+                        jitEmit cfg cur (CRaw (movImmBest Reg.R1 (int64 span)))
+                        jitTerm cfg cur (CJcc(Cond.CBelow(Reg.R0, Reg.R1), jtBlk, defaultBlock))
+                        jitTerm cfg jtBlk (CJumpTable(Reg.R0, Reg.R1, Reg.R2, targets))
+                    let rec emitDecisionTree (b: int) (lo: int) (hi: int) =
+                        if lo > hi then
+                            jitTerm cfg b (CJmp defaultBlock)
+                        elif lo = hi then
+                            let struct (cLo, cHi, stride, span) = segArr.[lo]
+                            if stride <> 0L then
+                                emitClusterBlock b cLo cHi stride span
+                            else
+                                jitEmit cfg b (CRaw (movImmBest Reg.R1 (fst sorted.[cLo])))
+                                jitTerm cfg b (CJcc(Cond.CEqual(Reg.R0, Reg.R1), armBlocks.[cLo], defaultBlock))
+                        else
+                            let mid = (lo + hi) / 2
+                            let struct (cLo, cHi, stride, span) = segArr.[mid]
+                            let leftBlk = jitNewBlock cfg
+                            let rightBlk = jitNewBlock cfg
+                            if stride <> 0L then
+                                let geMinBlk = jitNewBlock cfg
+                                let inClusterBlk = jitNewBlock cfg
+                                jitEmit cfg b (CRaw (movImmBest Reg.R1 (fst sorted.[cLo])))
+                                jitTerm cfg b (CJcc(Cond.CLess(Reg.R0, Reg.R1), leftBlk, geMinBlk))
+                                jitEmit cfg geMinBlk (CRaw (movImmBest Reg.R1 (fst sorted.[cHi])))
+                                jitTerm cfg geMinBlk (CJcc(Cond.CGreater(Reg.R0, Reg.R1), rightBlk, inClusterBlk))
+                                emitClusterBlock inClusterBlk cLo cHi stride span
+                            else
+                                let neBlk = jitNewBlock cfg
+                                jitEmit cfg b (CRaw (movImmBest Reg.R1 (fst sorted.[cLo])))
+                                jitTerm cfg b (CJcc(Cond.CEqual(Reg.R0, Reg.R1), armBlocks.[cLo], neBlk))
+                                jitTerm cfg neBlk (CJcc(Cond.CLess(Reg.R0, Reg.R1), leftBlk, rightBlk))
+                            emitDecisionTree leftBlk lo (mid - 1)
+                            emitDecisionTree rightBlk (mid + 1) hi
+                    if segArr.Length > 1 || (segArr.Length = 1 && (let struct (_, _, s, _) = segArr.[0] in s = 0L)) then
+                        System.Threading.Interlocked.Increment(&diagSwitchDecisionTreesEmitted) |> ignore
+                    emitDecisionTree curBlock 0 (segArr.Length - 1)
+                    let doneBlock = jitNewBlock cfg
+                    let mutable anyFallthrough = false
+                    let rec enqueueArm i =
+                        if i >= sorted.Length then
+                            pushProtected defaultBlock defaultBranch (fun defCont ->
+                                if cfg.Blocks.[defCont].Term.IsNone then
+                                    jitTerm cfg defCont (CJmp doneBlock)
+                                    anyFallthrough <- true
+                                deliver itemCont (if anyFallthrough then doneBlock else jitNewBlock cfg))
+                        else
+                            pushProtected armBlocks.[i] (snd sorted.[i]) (fun armCont ->
+                                if cfg.Blocks.[armCont].Term.IsNone then
+                                    jitTerm cfg armCont (CJmp doneBlock)
+                                    anyFallthrough <- true
+                                enqueueArm (i + 1))
+                    enqueueArm 0
+                    iterating <- false
+
                 | TerminalExpr(PushCatchFrame(ctxAddr, handlerLabel, body, afterBody)) ->
                     let exnChainOffset = Context.ExceptionHandlerChain
                     let bodyLocalLabels = collectLabelsInExpr body
@@ -13450,6 +13844,9 @@ let private reportCodeCounts (cfg: JitCfg) (roots: System.Collections.Generic.Ha
             branches <- branches + 1
             visit t
             visit f
+        | Some(CJumpTable(_, _, _, targets)) ->
+            branches <- branches + 1
+            for k = 0 to targets.Length - 1 do visit targets.[k]
         | Some CRet | None -> ()
     // The name comes last: it may contain anything.
     System.Console.Error.WriteLine(
@@ -13552,6 +13949,15 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     let prog = LowIR.normalizeSemanticBuiltinProgram prog
     // Self tail calls become jumps (a join block with GotoArgs), before the passes that read joins.
     let prog = LowIR.selfTailCallsToLoops prog
+    let directRegCallAbiFunctionsPre = directRegCallAbiFunctionsForProgram prog
+    let prog =
+        if System.Environment.GetEnvironmentVariable("JS_LOWIR_SIBLING_TCO") <> "0" then
+            LowIR.rewriteSiblingTailCalls jsCallConvention directRegCallAbiFunctionsPre prog
+        else prog
+    let prog =
+        if System.Environment.GetEnvironmentVariable("JS_LOWIR_SWITCH") <> "0" then
+            LowIR.recognizeSwitches prog
+        else prog
     let prog =
         match preemptPollSkip with
         | Some skip -> LowIR.insertPreemptPolls skip prog
@@ -13697,6 +14103,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             ForceStackVRegs = System.Collections.Generic.HashSet()
             CalleeSaveSlots = System.Collections.Generic.Dictionary()
             EpilogueBlock = None
+            TailCallTrampolines = ResizeArray()
             GcStackMapCount = 0
             GcStackMapRootSlots = 0
             GcStackMapBitmapWords = 0
@@ -13834,6 +14241,12 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         jitFlattenS cfg epilogueBlock restoreCalleeRegs |> ignore
         jitFlattenS cfg epilogueBlock (Frame.leave ()) |> ignore
         jitTerm cfg epilogueBlock CRet
+        // Populate sibling tail-call trampolines (restore callee-saved regs + leave frame + direct JMP callee)
+        for (trampBlock, calleeBlock) in ctx.TailCallTrampolines do
+            jitFlattenS cfg trampBlock (restoreEntryExnChain ctx) |> ignore
+            jitFlattenS cfg trampBlock restoreCalleeRegs |> ignore
+            jitFlattenS cfg trampBlock (Frame.leave ()) |> ignore
+            jitTerm cfg trampBlock (CJmp calleeBlock)
         // Step 5: emit prologue + loadParams to entry block, connect to body
         let funcEntryBlock = cfg.Labels.[func.Name]
         let afterPrologue = jitFlattenS cfg funcEntryBlock prologue
@@ -13931,6 +14344,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         ForceStackVRegs = System.Collections.Generic.HashSet()
         CalleeSaveSlots = System.Collections.Generic.Dictionary()
         EpilogueBlock = None
+        TailCallTrampolines = ResizeArray()
         GcStackMapCount = 0
         GcStackMapRootSlots = 0
         GcStackMapBitmapWords = 0
@@ -14064,6 +14478,7 @@ let private collectDirectRefs (expr: Expr) : string list =
         let node = work.Pop()
         match node with
         | Call(_, target, _, _)
+        | TailCall(target, _)
         | JsCall(_, target, _, _, _)
         | LetFuncAddr(_, target, _) ->
             addRef target

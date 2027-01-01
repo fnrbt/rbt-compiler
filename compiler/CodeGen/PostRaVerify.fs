@@ -521,7 +521,7 @@ let flattenX64Effects (stmt: S) : RegEffect list =
     let mutable step = 0
     let rec walk (s: S) =
         match s with
-        | Nil | Goto _ | Br _ | Ret | SafepointMark _ -> ()
+        | Nil | Goto _ | Br _ | JumpTable _ | Ret | SafepointMark _ -> ()
         | Seq(a, b) -> walk a; walk b
         | LabelBlock items ->
             for _, body in items do walk body

@@ -869,17 +869,17 @@ let private tryEvalLiteralLowOp op args =
 let private anyOperand test = function
     | LetAtom(_, a, _) | LetLoad(_, _, a, _) | LetHeapLoad(_, _, a, _, _)
     | SetAllocPtr(a, _) | LetICGet(_, a, _, _, _) | Return a | Throw(_, a)
-    | CaseRawBool(a, _, _) | CaseTaggedBool(a, _, _) | PushCatchFrame(a, _, _, _) -> test a
+    | CaseRawBool(a, _, _) | CaseTaggedBool(a, _, _) | Switch(_, a, _, _) | PushCatchFrame(a, _, _, _) -> test a
     | Store(_, a, b, _) | HeapStore(_, a, _, b, _) | LetPtrAdd(_, a, b, _) | ThrowWithUnwind(a, b) ->
         test a || test b
     | LetICSet(_, a, b, c, _, _, _, _) -> test a || test b || test c
-    | Call(_, _, args, _) | CallDirect(_, _, args, _) | LetPrim(_, _, args, _)
+    | Call(_, _, args, _) | TailCall(_, args) | CallDirect(_, _, args, _) | LetPrim(_, _, args, _)
     | LetJsNewArray(_, args, _) | LetHeapRecord(_, _, args, _) | GotoArgs(_, args) -> List.exists test args
     | Loop(_, args, a, _, _) -> List.exists test args || test a
     | CallIndirect(_, a, args, _) | JsCall(_, _, a, args, _) ->
         test a || List.exists test args
     | JsCallIndirect(_, a, b, args, _) -> test a || test b || List.exists test args
-    | LetAllocPtr _ | LetFuncAddr _ | LetArgCount _ | LetArgsBase _ | Label _ | PushCatch _ | PopCatch _
+    | LetAllocPtr _ | LetStackAlloc _ | LetFuncAddr _ | LetArgCount _ | LetArgsBase _ | Label _ | PushCatch _ | PopCatch _
     | MultiLabel _ | Goto _ -> false
 
 // Unlike exprStep, this view does not allocate a list of children for every
@@ -893,7 +893,7 @@ type private Successors =
 
 let private successors = function
     | LetAtom(v, _, b) | LetPrim(v, _, _, b) | LetLoad(v, _, _, b) | LetHeapLoad(v, _, _, _, b)
-    | LetPtrAdd(v, _, _, b) | LetAllocPtr(v, b) | LetFuncAddr(v, _, b) | LetArgsBase(v, b)
+    | LetPtrAdd(v, _, _, b) | LetAllocPtr(v, b) | LetStackAlloc(v, _, b) | LetFuncAddr(v, _, b) | LetArgsBase(v, b)
     | LetArgCount(v, b) | LetICGet(v, _, _, _, b) | LetICSet(v, _, _, _, _, _, _, b) | LetJsNewArray(v, _, b) | LetHeapRecord(v, _, _, b)
     | Call(v, _, _, b) | CallIndirect(v, _, _, b) | CallDirect(v, _, _, b) | JsCall(v, _, _, _, b)
     | JsCallIndirect(v, _, _, _, b) -> OneBody(ValueSome v, b)
@@ -901,8 +901,10 @@ let private successors = function
     | Label(_, b) -> OneBody(ValueNone, b)
     | CaseTaggedBool(_, a, b) | CaseRawBool(_, a, b) | PushCatchFrame(_, _, a, b) | Loop(_, _, _, a, b) ->
         TwoBodies(a, b)
+    | Switch(_, _, cases, def) ->
+        BlockBodies ((cases |> List.map (fun (_, b) -> "", [], b)) @ [ ("", [], def) ])
     | MultiLabel blocks -> BlockBodies blocks
-    | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> NoBodies
+    | Return _ | TailCall _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> NoBodies
 
 [<Struct>]
 type private ScanWork =
@@ -1318,6 +1320,12 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                 frames.Add(fun b -> LetAllocPtr(v, b))
                 current <- body
 
+            | LetStackAlloc(v, bytes, body) ->
+                bind v
+                clearEffectFacts()
+                frames.Add(fun b -> LetStackAlloc(v, bytes, b))
+                current <- body
+
             | SetAllocPtr(atom, body) ->
                 let atom' = subst atom
                 clearEffectFacts()
@@ -1496,6 +1504,23 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                     (withRollback (fun () -> go aliasState pureCseState mutableCseState aggregateState closureState closureDispatchState rangeState thn))
                     (fun () -> go aliasState pureCseState mutableCseState aggregateState closureState closureDispatchState rangeState els)
 
+            | Switch(width, scrut, cases, def) ->
+                let scrut' = subst scrut
+                let revCases = List.rev cases
+                work.Push(fun () ->
+                    let def' = results.Pop()
+                    let mutable rebuiltCases = []
+                    for (k, _) in revCases do
+                        rebuiltCases <- (k, results.Pop()) :: rebuiltCases
+                    finish (Switch(width, scrut', rebuiltCases, def')))
+                work.Push(withRollback (fun () -> go aliasState pureCseState mutableCseState aggregateState closureState closureDispatchState rangeState def))
+                for (_, arm) in revCases do
+                    work.Push(withRollback (fun () -> go aliasState pureCseState mutableCseState aggregateState closureState closureDispatchState rangeState arm))
+
+            | TailCall(fn, args) ->
+                let args' = substList args
+                finish (TailCall(fn, args'))
+
             | Label(name, body) ->
                 work.Push(fun () -> finish (Label(name, results.Pop())))
                 work.Push(fun () -> fresh body)
@@ -1602,6 +1627,7 @@ let private collectReferencedLabels includeJumps expr =
         | HeapStore(_, _, _, _, body)
         | LetAllocPtr(_, body)
         | SetAllocPtr(_, body)
+        | LetStackAlloc(_, _, body)
         | LetFuncAddr(_, _, body)
         | LetArgCount(_, body)
         | LetArgsBase(_, body)
@@ -1630,6 +1656,9 @@ let private collectReferencedLabels includeJumps expr =
         | CaseRawBool(_, thn, els) ->
             work.Push els
             work.Push thn
+        | Switch(_, _, cases, def) ->
+            work.Push def
+            for _, arm in cases do work.Push arm
         | MultiLabel blocks ->
             blocks |> List.iter (fun (_, _, body) -> work.Push body)
         | Loop(_, _, _, body, after) ->
@@ -1637,6 +1666,7 @@ let private collectReferencedLabels includeJumps expr =
             work.Push body
         | Goto name | GotoArgs(name, _) when includeJumps -> labels.Add name |> ignore
         | Return _
+        | TailCall _
         | Goto _
         | GotoArgs _
         | ThrowWithUnwind _ ->
@@ -1802,12 +1832,14 @@ let private rebuildLiteralNode facts (children: ResizeArray<Expr>) node =
     | HeapStore(w, p, off, a, _) -> HeapStore(w, atom p, off, atom a, child())
     | LetAllocPtr(v, _) -> LetAllocPtr(v, child())
     | SetAllocPtr(a, _) -> SetAllocPtr(atom a, child())
+    | LetStackAlloc(v, bytes, _) -> LetStackAlloc(v, bytes, child())
     | LetFuncAddr(v, f, _) -> LetFuncAddr(v, f, child())
     | LetArgCount(v, _) -> LetArgCount(v, child())
     | LetArgsBase(v, _) -> LetArgsBase(v, child())
     | LetICGet(v, a, h, ic, _) -> LetICGet(v, atom a, h, ic, child())
     | LetICSet(v, o, k, valAtom, h, ic, isStrict, _) -> LetICSet(v, atom o, atom k, atom valAtom, h, ic, isStrict, child())
     | Call(v, f, args, _) -> Call(v, f, atoms args, child())
+    | TailCall(f, args) -> TailCall(f, atoms args)
     | CallDirect(v, addr, args, _) -> CallDirect(v, addr, atoms args, child())
     | CallIndirect(v, a, args, _) -> CallIndirect(v, atom a, atoms args, child())
     | JsCall(v, f, t, args, _) -> JsCall(v, f, atom t, atoms args, child())
@@ -1816,6 +1848,9 @@ let private rebuildLiteralNode facts (children: ResizeArray<Expr>) node =
     | LetHeapRecord(v, record, args, _) -> LetHeapRecord(v, record, atoms args, child())
     | CaseTaggedBool(c, _, _) -> CaseTaggedBool(atom c, child(), child())
     | CaseRawBool(c, _, _) -> CaseRawBool(atom c, child(), child())
+    | Switch(w, s, cases, _) ->
+        let cases' = cases |> List.map (fun (k, _) -> k, child())
+        Switch(w, atom s, cases', child())
     | Label(name, _) -> Label(name, child())
     | Goto _ -> node
     | GotoArgs(name, args) -> GotoArgs(name, atoms args)
@@ -2496,6 +2531,7 @@ let private collectProtectedVRegs expr =
         | HeapStore(_, _, _, _, b)
         | LetAllocPtr(_, b)
         | SetAllocPtr(_, b)
+        | LetStackAlloc(_, _, b)
         | LetFuncAddr(_, _, b)
         | LetArgCount(_, b)
         | LetArgsBase(_, b)
@@ -2516,10 +2552,14 @@ let private collectProtectedVRegs expr =
         | CaseRawBool(_, thn, els) ->
             work.Push els
             work.Push thn
+        | Switch(_, _, cases, def) ->
+            work.Push def
+            for _, arm in cases do work.Push arm
         | PushCatchFrame(_, _, body, afterBody) ->
             work.Push afterBody
             work.Push body
         | Return _
+        | TailCall _
         | Goto _
         | GotoArgs _
         | Throw _
@@ -2711,6 +2751,10 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
                 bind v
                 frames.Add(fun (body', bodyFree) -> LetAllocPtr(v, body'), removeFree v.Id bodyFree)
                 current <- body
+            | LetStackAlloc(v, bytes, body) ->
+                bind v
+                frames.Add(fun (body', bodyFree) -> LetStackAlloc(v, bytes, body'), removeFree v.Id bodyFree)
+                current <- body
             | SetAllocPtr(atom, body) ->
                 let atom' = subst atom
                 frames.Add(fun (body', bodyFree) -> SetAllocPtr(atom', body'), addAtomFree atom' bodyFree)
@@ -2825,6 +2869,24 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
         | Return atom ->
             let atom' = subst atom
             finish (Return atom', atomUses atom')
+        | TailCall(fn, args) ->
+            let args' = substList args
+            finish (TailCall(fn, args'), addAtomsFree args' Set.empty)
+        | Switch(width, scrut, cases, def) ->
+            let scrut' = subst scrut
+            let revCases = List.rev cases
+            work.Push(fun () ->
+                let def', defFree = results.Pop()
+                let mutable free = addAtomFree scrut' defFree
+                let mutable rebuiltCases = []
+                for (k, _) in revCases do
+                    let arm', armFree = results.Pop()
+                    free <- unionFree free armFree
+                    rebuiltCases <- (k, arm') :: rebuiltCases
+                finish (Switch(width, scrut', rebuiltCases, def'), free))
+            work.Push(withRollback (fun () -> goWithAliases aliases def))
+            for (_, arm) in revCases do
+                work.Push(withRollback (fun () -> goWithAliases aliases arm))
         | Goto _ -> finish (current, Set.empty)
         | GotoArgs(name, args) ->
             let args' = substList args
@@ -2944,6 +3006,7 @@ let private exprReferencesLabel (target: string) (expr: Expr) : bool =
         | HeapStore(_, _, _, _, body)
         | LetAllocPtr(_, body)
         | SetAllocPtr(_, body)
+        | LetStackAlloc(_, _, body)
         | LetFuncAddr(_, _, body)
         | LetArgCount(_, body)
         | LetArgsBase(_, body)
@@ -2973,12 +3036,16 @@ let private exprReferencesLabel (target: string) (expr: Expr) : bool =
         | CaseRawBool(_, thn, els) ->
             work.Push els
             work.Push thn
+        | Switch(_, _, cases, def) ->
+            work.Push def
+            for _, arm in cases do work.Push arm
         | MultiLabel blocks ->
             for _, _, body in blocks do work.Push body
         | Loop(_, _, _, body, after) ->
             work.Push after
             work.Push body
         | Return _
+        | TailCall _
         | ThrowWithUnwind _ ->
             ()
     found
@@ -3260,6 +3327,7 @@ let private hoistLoopInvariants (pars: VReg list) expr =
                 | LetArgsBase(v, b) -> LetArgsBase(v, go b)
                 | LetAllocPtr(v, b) -> LetAllocPtr(v, go b)
                 | SetAllocPtr(a, b) -> SetAllocPtr(a, go b)
+                | LetStackAlloc(v, bytes, b) -> LetStackAlloc(v, bytes, go b)
                 | LetJsNewArray(v, elems, b) -> LetJsNewArray(v, elems, go b)
                 | LetHeapRecord(v, recd, elems, b) -> LetHeapRecord(v, recd, elems, go b)
                 | Call(v, fn, args, b) -> Call(v, fn, args, go b)
@@ -3271,9 +3339,10 @@ let private hoistLoopInvariants (pars: VReg list) expr =
                 | PopCatch b -> PopCatch(go b)
                 | CaseTaggedBool(c, t, f) -> CaseTaggedBool(c, go t, go f)
                 | CaseRawBool(c, t, f) -> CaseRawBool(c, go t, go f)
+                | Switch(w, s, cases, def) -> Switch(w, s, cases |> List.map (fun (k, arm) -> k, go arm), go def)
                 | Loop(vars, inits, cond, b, after) -> Loop(vars, inits, cond, go b, go after)
                 | PushCatchFrame(ctx, h, b, after) -> PushCatchFrame(ctx, h, go b, go after)
-                | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> e
+                | Return _ | TailCall _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> e
             go body
         let checkHeaderJumps (target: string) (expectedArity: int) (body: Expr) : bool =
             let st = System.Collections.Generic.Stack<struct (Expr * Set<string>)>()
@@ -3339,6 +3408,7 @@ let private hoistLoopInvariants (pars: VReg list) expr =
                 | LetArgsBase(v, b) -> LetArgsBase(v, go b)
                 | LetAllocPtr(v, b) -> LetAllocPtr(v, go b)
                 | SetAllocPtr(a, b) -> SetAllocPtr(a, go b)
+                | LetStackAlloc(v, bytes, b) -> LetStackAlloc(v, bytes, go b)
                 | LetJsNewArray(v, elems, b) -> LetJsNewArray(v, elems, go b)
                 | LetHeapRecord(v, recd, elems, b) -> LetHeapRecord(v, recd, elems, go b)
                 | Call(v, fn, args, b) -> Call(v, fn, args, go b)
@@ -3350,9 +3420,10 @@ let private hoistLoopInvariants (pars: VReg list) expr =
                 | PopCatch b -> PopCatch(go b)
                 | CaseTaggedBool(c, t, f) -> CaseTaggedBool(c, go t, go f)
                 | CaseRawBool(c, t, f) -> CaseRawBool(c, go t, go f)
+                | Switch(w, s, cases, def) -> Switch(w, s, cases |> List.map (fun (k, arm) -> k, go arm), go def)
                 | Loop(vars, inits, cond, b, after) -> Loop(vars, inits, cond, go b, go after)
                 | PushCatchFrame(ctx, h, b, after) -> PushCatchFrame(ctx, h, go b, go after)
-                | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> e
+                | Return _ | TailCall _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> e
             go body
         let renameVRegs (subst: System.Collections.Generic.Dictionary<VReg, VReg>) (body: Expr) : Expr =
             let rAtom a =
@@ -3376,7 +3447,9 @@ let private hoistLoopInvariants (pars: VReg list) expr =
                 | LetPrim(v, p, args, b) -> LetPrim(v, p, rAtoms args, go b)
                 | CaseTaggedBool(c, t, f) -> CaseTaggedBool(rAtom c, go t, go f)
                 | CaseRawBool(c, t, f) -> CaseRawBool(rAtom c, go t, go f)
+                | Switch(w, s, cases, def) -> Switch(w, rAtom s, cases |> List.map (fun (k, arm) -> k, go arm), go def)
                 | Return a -> Return(rAtom a)
+                | TailCall(fn, args) -> TailCall(fn, rAtoms args)
                 | Label(n, b) -> Label(n, go b)
                 | Goto _ -> e
                 | GotoArgs(t, args) -> GotoArgs(t, rAtoms args)
@@ -3391,6 +3464,7 @@ let private hoistLoopInvariants (pars: VReg list) expr =
                 | JsCallIndirect(v, fn, th, args, b) -> JsCallIndirect(v, rAtom fn, rAtom th, rAtoms args, go b)
                 | LetAllocPtr(v, b) -> LetAllocPtr(v, go b)
                 | SetAllocPtr(a, b) -> SetAllocPtr(rAtom a, go b)
+                | LetStackAlloc(v, bytes, b) -> LetStackAlloc(v, bytes, go b)
                 | LetLoad(v, w, p, b) -> LetLoad(v, w, rAtom p, go b)
                 | Store(w, p, vl, b) -> Store(w, rAtom p, rAtom vl, go b)
                 | LetPtrAdd(v, p, off, b) -> LetPtrAdd(v, rAtom p, rAtom off, go b)

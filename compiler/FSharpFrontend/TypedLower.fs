@@ -12243,10 +12243,14 @@ let private buildEntryMainCore shared stateless (persistentModule: bool) (entryN
     exportInternalNames.Clear()
     noAllocSysVSpecs.Clear()
     // [<NoAlloc>] / [<NoPreempt>] functions stay out of line, so checks see each body as its own function.
-    HighLangOptimize.keepOutOfLine <- fun id ->
+    let keepOutOfLinePred (id: Ident.Ident) =
         noAllocNames.Contains id.Name || noPreemptNames.Contains id.Name || sharedContinuations.Contains id.Name
         || (shared && exportInternalNames.Contains id.Name)
-    HighLangOptimize.keepLive <- fun id -> exportInternalNames.Contains id.Name
+    let keepLivePred (id: Ident.Ident) = exportInternalNames.Contains id.Name
+    HighLangOptimize.keepOutOfLine <- keepOutOfLinePred
+    HighLangOptimize.keepLive <- keepLivePred
+    CpsOptimize.keepOutOfLine <- keepOutOfLinePred
+    CpsOptimize.keepLive <- keepLivePred
     noAllocActive <- false
     noPreemptActive <- false
     noAllocLambdas.Clear()

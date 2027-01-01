@@ -148,6 +148,9 @@ type Expr =
     // Nested control flow
     | CaseTaggedBool of Atom * Expr * Expr
     | CaseRawBool of Atom * Expr * Expr
+    /// Multi-way integer/tag switch: lowered to balanced binary decision tree (sparse)
+    /// or PIC-safe O(1) indirect jump table (dense >= 4 cases).
+    | Switch of width:Width * scrutinee:Atom * cases:(int64 * Expr) list * defaultBranch:Expr
     | Return of Atom
 
     // Loop label and jump (for while loops)
@@ -168,6 +171,10 @@ type Expr =
     // Simple internal call - no this/argCount
     | Call of VReg * func:string * args:Atom list * body:Expr
 
+    /// Direct sibling / mutual tail call: restores caller's callee-saved regs & frame
+    /// and jumps directly to `func` in O(1) stack space.
+    | TailCall of func:string * args:Atom list
+
     // Indirect call through function pointer: Let vreg = call_indirect addr(args) in body
     | CallIndirect of VReg * addr:Atom * args:Atom list * body:Expr
 
@@ -184,6 +191,11 @@ type Expr =
     // Allocation pointer (pinned to R12)
     | LetAllocPtr of VReg * body:Expr               // vreg aliases R12
     | SetAllocPtr of Atom * body:Expr               // write to R12
+
+    /// Non-escaping stack-frame allocation: binds `vreg` (ValueKind.RawAddr) to a
+    /// contiguous 8-byte-aligned `bytes`-byte region in the current function frame.
+    /// Zero GC heap allocation; valid in both GC and --no-heap / [<NoAlloc>] modes.
+    | LetStackAlloc of VReg * bytes:int * body:Expr
 
     // Memory operations (first-class nodes)
     | LetLoad of VReg * Width * ptr:Atom * body:Expr        // vreg = load[width] ptr
@@ -250,7 +262,7 @@ type Program = {
 let exprBinder (e: Expr) : VReg voption =
     match e with
     | LetAtom(v, _, _) | LetPrim(v, _, _, _) | LetLoad(v, _, _, _) | LetHeapLoad(v, _, _, _, _)
-    | LetPtrAdd(v, _, _, _) | LetAllocPtr(v, _) | LetFuncAddr(v, _, _) | LetArgsBase(v, _)
+    | LetPtrAdd(v, _, _, _) | LetAllocPtr(v, _) | LetStackAlloc(v, _, _) | LetFuncAddr(v, _, _) | LetArgsBase(v, _)
     | LetArgCount(v, _) | LetICGet(v, _, _, _, _) | LetICSet(v, _, _, _, _, _, _, _) | LetJsNewArray(v, _, _) | LetHeapRecord(v, _, _, _)
     | Call(v, _, _, _) | CallIndirect(v, _, _, _) | CallDirect(v, _, _, _) | JsCall(v, _, _, _, _)
     | JsCallIndirect(v, _, _, _, _) -> ValueSome v
@@ -260,7 +272,7 @@ let exprBinder (e: Expr) : VReg voption =
 let inline iterExprSteps ([<InlineIfLambda>] f: Expr -> unit) (e: Expr) =
     match e with
     | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | LetHeapLoad(_, _, _, _, b)
-    | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | LetFuncAddr(_, _, b) | LetArgsBase(_, b)
+    | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | LetStackAlloc(_, _, b) | LetFuncAddr(_, _, b) | LetArgsBase(_, b)
     | LetArgCount(_, b) | LetICGet(_, _, _, _, b) | LetICSet(_, _, _, _, _, _, _, b) | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
     | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b) | JsCall(_, _, _, _, b)
     | JsCallIndirect(_, _, _, _, b)
@@ -269,13 +281,20 @@ let inline iterExprSteps ([<InlineIfLambda>] f: Expr -> unit) (e: Expr) =
     | CaseTaggedBool(_, a, b) | CaseRawBool(_, a, b) | PushCatchFrame(_, _, a, b) | Loop(_, _, _, a, b) ->
         f a
         f b
+    | Switch(_, _, cases, def) ->
+        let mutable rest = cases
+        while not rest.IsEmpty do
+            let (_, b) = rest.Head
+            f b
+            rest <- rest.Tail
+        f def
     | MultiLabel blocks ->
         let mutable rest = blocks
         while not rest.IsEmpty do
             let (_, _, b) = rest.Head
             f b
             rest <- rest.Tail
-    | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ()
+    | Return _ | TailCall _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ()
 
 /// The register a node binds (if it binds one) and the expressions control goes on with.
 let exprStep (e: Expr) : VReg voption * Expr list =
@@ -286,8 +305,8 @@ let exprStep (e: Expr) : VReg voption * Expr list =
 /// The only continuation of a node that has exactly one (exprStep's `[body]`), without allocating.
 let exprSingleStep (e: Expr) : Expr voption =
     match e with
-    | CaseTaggedBool _ | CaseRawBool _ | PushCatchFrame _ | Loop _ | MultiLabel _
-    | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
+    | CaseTaggedBool _ | CaseRawBool _ | Switch _ | PushCatchFrame _ | Loop _ | MultiLabel _
+    | Return _ | TailCall _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
         match e with
         | MultiLabel [ (_, _, b) ] -> ValueSome b
         | _ -> ValueNone
@@ -302,6 +321,7 @@ let inline private mapNodeWith reg regs atom atoms child (e: Expr) =
     | LetPrim(v, p, args, b) -> LetPrim(reg v, p, atoms args, child b)
     | CaseTaggedBool(c, t, f) -> CaseTaggedBool(atom c, child t, child f)
     | CaseRawBool(c, t, f) -> CaseRawBool(atom c, child t, child f)
+    | Switch(w, s, cases, def) -> Switch(w, atom s, cases |> List.map (fun (k, b) -> k, child b), child def)
     | Return a -> Return(atom a)
     | Label(name, b) -> Label(name, child b)
     | Goto _ -> e
@@ -309,12 +329,14 @@ let inline private mapNodeWith reg regs atom atoms child (e: Expr) =
     | MultiLabel blocks -> MultiLabel(blocks |> List.map (fun (name, pars, b) -> name, regs pars, child b))
     | Loop(vars, inits, cond, b, after) -> Loop(regs vars, atoms inits, atom cond, child b, child after)
     | Call(v, f, args, b) -> Call(reg v, f, atoms args, child b)
+    | TailCall(f, args) -> TailCall(f, atoms args)
     | CallIndirect(v, addr, args, b) -> CallIndirect(reg v, atom addr, atoms args, child b)
     | CallDirect(v, addr, args, b) -> CallDirect(reg v, addr, atoms args, child b)
     | JsCall(v, f, t, args, b) -> JsCall(reg v, f, atom t, atoms args, child b)
     | JsCallIndirect(v, addr, t, args, b) -> JsCallIndirect(reg v, atom addr, atom t, atoms args, child b)
     | LetAllocPtr(v, b) -> LetAllocPtr(reg v, child b)
     | SetAllocPtr(a, b) -> SetAllocPtr(atom a, child b)
+    | LetStackAlloc(v, bytes, b) -> LetStackAlloc(reg v, bytes, child b)
     | LetLoad(v, w, ptr, b) -> LetLoad(reg v, w, atom ptr, child b)
     | Store(w, ptr, value, b) -> Store(w, atom ptr, atom value, child b)
     | LetPtrAdd(v, ptr, off, b) -> LetPtrAdd(reg v, atom ptr, atom off, child b)
@@ -350,15 +372,15 @@ let nodeRegisters (e: Expr) (visit: VReg -> unit) =
     | LetAtom(v, a, _) -> visit v; atom a
     | LetPrim(v, _, args, _) | Call(v, _, args, _) | CallDirect(v, _, args, _)
     | LetJsNewArray(v, args, _) | LetHeapRecord(v, _, args, _) -> visit v; atoms args
-    | CaseTaggedBool(c, _, _) | CaseRawBool(c, _, _) | Return c | SetAllocPtr(c, _) | Throw(_, c) -> atom c
+    | CaseTaggedBool(c, _, _) | CaseRawBool(c, _, _) | Switch(_, c, _, _) | Return c | SetAllocPtr(c, _) | Throw(_, c) -> atom c
     | Label _ | Goto _ | PushCatch _ | PopCatch _ -> ()
-    | GotoArgs(_, args) -> atoms args
+    | GotoArgs(_, args) | TailCall(_, args) -> atoms args
     | MultiLabel blocks -> for (_, pars, _) in blocks do List.iter visit pars
     | Loop(vars, inits, cond, _, _) -> List.iter visit vars; atoms inits; atom cond
     | CallIndirect(v, addr, args, _) -> visit v; atom addr; atoms args
     | JsCall(v, _, t, args, _) -> visit v; atom t; atoms args
     | JsCallIndirect(v, addr, t, args, _) -> visit v; atom addr; atom t; atoms args
-    | LetAllocPtr(v, _) | LetFuncAddr(v, _, _) | LetArgCount(v, _) | LetArgsBase(v, _) -> visit v
+    | LetAllocPtr(v, _) | LetStackAlloc(v, _, _) | LetFuncAddr(v, _, _) | LetArgCount(v, _) | LetArgsBase(v, _) -> visit v
     | LetLoad(v, _, ptr, _) | LetHeapLoad(v, _, ptr, _, _) | LetICGet(v, ptr, _, _, _) -> visit v; atom ptr
     | LetICSet(v, obj, keyStr, value, _, _, _, _) -> visit v; atom obj; atom keyStr; atom value
     | Store(_, ptr, value, _) | HeapStore(_, ptr, _, value, _) -> atom ptr; atom value
@@ -530,7 +552,7 @@ let private lowerJumpArgs (functionParams: VReg list) (expr: Expr) : Expr =
                 results.Add(buildJump scope label args)
             | _ ->
                 match e with
-                | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ | MultiLabel [] -> results.Add e
+                | Return _ | TailCall _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ | MultiLabel [] -> results.Add e
                 | _ ->
                     let nested =
                         match e with
@@ -543,6 +565,9 @@ let private lowerJumpArgs (functionParams: VReg list) (expr: Expr) : Expr =
                     | PushCatchFrame(_, _, first, second) | Loop(_, _, _, first, second) ->
                         visit nested second
                         visit nested first
+                    | Switch(_, _, cases, def) ->
+                        visit nested def
+                        for (_, child) in List.rev cases do visit nested child
                     | MultiLabel blocks ->
                         for (_, _, child) in List.rev blocks do visit nested child
                     | _ ->
@@ -655,6 +680,7 @@ let validateSemanticBuiltinDomains (expr: Expr) : string list =
         | HeapStore(_, _, _, _, body)
         | LetAllocPtr(_, body)
         | SetAllocPtr(_, body)
+        | LetStackAlloc(_, _, body)
         | LetFuncAddr(_, _, body)
         | LetArgCount(_, body)
         | LetArgsBase(_, body)
@@ -698,7 +724,14 @@ let validateSemanticBuiltinDomains (expr: Expr) : string list =
             current <- body
             path <- DomainBranch(parent, "catch-body")
             bodyCount <- 0
+        | Switch(_, _, cases, def) ->
+            let parent = if bodyCount = 0 then path else DomainBodies(path, bodyCount)
+            work.Add(DomainVisit(def, DomainBranch(parent, "default")))
+            for (k, arm) in List.rev cases do
+                work.Add(DomainVisit(arm, DomainBranch(parent, "case_" + string k)))
+            resume ()
         | Return _
+        | TailCall _
         | Goto _
         | GotoArgs _
         | Throw _
@@ -741,7 +774,7 @@ let rewriteBottomUp rewrite expr =
             let inline push n = work.Push(struct (e, n))
             match e with
             | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | LetHeapLoad(_, _, _, _, b)
-            | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | LetFuncAddr(_, _, b) | LetArgsBase(_, b)
+            | LetPtrAdd(_, _, _, b) | LetAllocPtr(_, b) | LetStackAlloc(_, _, b) | LetFuncAddr(_, _, b) | LetArgsBase(_, b)
             | LetArgCount(_, b) | LetICGet(_, _, _, _, b) | LetICSet(_, _, _, _, _, _, _, b) | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
             | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b) | JsCall(_, _, _, _, b)
             | JsCallIndirect(_, _, _, _, b) | Store(_, _, _, b) | HeapStore(_, _, _, _, b)
@@ -752,10 +785,14 @@ let rewriteBottomUp rewrite expr =
                 push 2
                 visit a
                 visit b
+            | Switch(_, _, cases, def) ->
+                push (cases.Length + 1)
+                for _, arm in cases do visit arm
+                visit def
             | MultiLabel blocks ->
                 push blocks.Length
                 for _, _, b in blocks do visit b
-            | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> push 0
+            | Return _ | TailCall _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> push 0
         else
             cursor <- results.Count
             let start = cursor - count
@@ -846,6 +883,120 @@ let selfTailCallsToLoops (program: Program) : Program =
             { f with Body = MultiLabel [ ("__self_tail_entry_" + f.Name, [], entry); (loopLabel, fresh, body) ] }
     { program with Functions = program.Functions |> List.map convert }
 
+// ============================================================================
+// Wave 3: General Sibling & Mutual Tail-Call Optimization (TCO)
+// ============================================================================
+
+/// Rewrite remaining tail-position direct calls (`Call(r, callee, args, Return(Vreg r))`)
+/// into first-class `TailCall(callee, args)` nodes when caller & callee have compatible
+/// direct-call ABIs and stack layouts (so mutual recursion like `even`/`odd` or multi-state
+/// FSMs executes via direct `JMP` in O(1) stack space!).
+let rewriteSiblingTailCalls (jsCallConvention: bool) (directRegCallFuncs: Set<string>) (program: Program) : Program =
+    let hasCatch (body: Expr) =
+        let mutable found = false
+        let work = System.Collections.Generic.Stack<Expr>()
+        work.Push body
+        while not found && work.Count <> 0 do
+            match work.Pop() with
+            | PushCatch _ | PushCatchFrame _ | PopCatch _ -> found <- true
+            | e -> iterExprSteps work.Push e
+        found
+    let rec tailResult (v: VReg) (e: Expr) =
+        match e with
+        | Return(Vreg r) -> r = v
+        | LetAtom(w, Vreg r, rest) when r = v -> tailResult w rest
+        | _ -> false
+    let usesDirect (f: FunDef) = (not jsCallConvention) || f.DirectCallAbi
+    let funcsByName = System.Collections.Generic.Dictionary<string, FunDef>(System.StringComparer.Ordinal)
+    for f in program.Functions do funcsByName.[f.Name] <- f
+    let canTailCallFrom (caller: FunDef) (calleeName: string) (argCount: int) =
+        match funcsByName.TryGetValue calleeName with
+        | true, callee ->
+            not callee.ThisParam
+            && usesDirect callee
+            && argCount = callee.Params.Length
+            && (Set.contains callee.Name directRegCallFuncs
+                || (not (Set.contains caller.Name directRegCallFuncs) && argCount <= caller.Params.Length))
+        | false, _ -> false
+    let convert (f: FunDef) =
+        if f.ThisParam || not (usesDirect f) || hasCatch f.Body then f
+        else
+            let body' =
+                f.Body |> rewriteBottomUp (fun changed child e ->
+                    match e with
+                    | Call(v, calleeName, args, rest) when tailResult v rest && canTailCallFrom f calleeName args.Length ->
+                        TailCall(calleeName, args)
+                    | _ when changed -> mapChildren child e
+                    | _ -> e)
+            if obj.ReferenceEquals(body', f.Body) then f else { f with Body = body' }
+    { program with Functions = program.Functions |> List.map convert }
+
+// ============================================================================
+// Wave 3: Switch Recognition (CaseRawBool equality chains -> LowIR.Switch)
+// ============================================================================
+
+/// Collapse linear chains of >= 3 `CaseRawBool` equality comparisons against distinct
+/// constant integer literals on the same `VReg` into `LowIR.Switch(Vreg scrutinee, cases, default)`.
+/// LowCodeGen lowers `Switch` to O(1) PIC jump tables (dense >= 4 cases) or O(log N) balanced
+/// binary decision trees (sparse cases).
+let recognizeSwitchesInExpr (expr: Expr) : Expr =
+    // Count uses of each VReg so we only elide the temporary compare VReg when single-use.
+    let useCounts = System.Collections.Generic.Dictionary<int, int>()
+    iterRegisters (fun v ->
+        match useCounts.TryGetValue v.Id with
+        | true, n -> useCounts.[v.Id] <- n + 1
+        | false, _ -> useCounts.[v.Id] <- 1) expr
+
+    let tryExtractEqTest (e: Expr) : (VReg * Width * int64 * Expr * Expr) option =
+        match e with
+        | LetPrim(c, LowOp(ICmp((W64 | W32 as w), (Eq | Ne as cmp))), [Vreg x; Lit k], CaseRawBool(Vreg c2, thn, els))
+        | LetPrim(c, LowOp(ICmp((W64 | W32 as w), (Eq | Ne as cmp))), [Lit k; Vreg x], CaseRawBool(Vreg c2, thn, els))
+            when c = c2 && c <> x && useCounts.[c.Id] = 2 ->
+            if cmp = Eq then Some(x, w, k, thn, els)
+            else Some(x, w, k, els, thn)
+        | _ -> None
+
+    let normalizeKey (w: Width) (k: int64) =
+        match w with
+        | W32 -> int64 (int32 k)
+        | _ -> k
+
+    let rec tryCollectChain (target: VReg) (width: Width) (seen: System.Collections.Generic.HashSet<int64>) (acc: ResizeArray<int64 * Expr>) (cur: Expr) : Expr =
+        match cur with
+        | Switch(w2, Vreg x2, innerCases, innerDef) when x2 = target && w2 = width ->
+            for (k, arm) in innerCases do
+                let key = normalizeKey w2 k
+                if seen.Add key then acc.Add(key, arm)
+            tryCollectChain target width seen acc innerDef
+        | _ ->
+            match tryExtractEqTest cur with
+            | Some(x, w, k, matchedArm, fallthrough) when x = target && w = width ->
+                let key = normalizeKey w k
+                if seen.Add key then
+                    acc.Add(key, matchedArm)
+                tryCollectChain target width seen acc fallthrough
+            | _ -> cur
+
+    expr |> rewriteBottomUp (fun changed child e ->
+        let e' = if changed then mapChildren child e else e
+        match tryExtractEqTest e' with
+        | Some(x, w, k, arm0, rest0) ->
+            let seen = System.Collections.Generic.HashSet<int64>()
+            let cases = ResizeArray<int64 * Expr>()
+            let k0 = normalizeKey w k
+            seen.Add k0 |> ignore
+            cases.Add(k0, arm0)
+            let defBranch = tryCollectChain x w seen cases rest0
+            if cases.Count >= 3 then
+                Switch(w, Vreg x, List.ofSeq cases, defBranch)
+            else
+                e'
+        | _ -> e')
+
+let recognizeSwitches (program: Program) : Program =
+    { Functions = program.Functions |> List.map (fun f -> { f with Body = recognizeSwitchesInExpr f.Body })
+      Main = recognizeSwitchesInExpr program.Main }
+
 /// Insert safe-point preemption polls (`LowBuiltin "__rbt_preempt_poll"`) at
 /// loop back-edges and entries of non-leaf functions, skipping any function
 /// matched by `skipFunc` (e.g. `[<NoAlloc>]`, `[<NoPreempt>]`, SysV exports).
@@ -856,7 +1007,7 @@ let insertPreemptPolls (skipFunc: string -> bool) (program: Program) : Program =
         let rec scan (seen: Set<string>) (e: Expr) =
             if not found then
                 match e with
-                | Call _ | CallIndirect _ | CallDirect _ | JsCall _ | JsCallIndirect _ ->
+                | Call _ | TailCall _ | CallIndirect _ | CallDirect _ | JsCall _ | JsCallIndirect _ ->
                     found <- true
                 | Goto target when seen.Contains target -> found <- true
                 | GotoArgs(target, _) when seen.Contains target -> found <- true
@@ -920,6 +1071,7 @@ let insertPreemptPolls (skipFunc: string -> bool) (program: Program) : Program =
                 | HeapStore(w, ptr, off, vl, b) -> HeapStore(w, ptr, off, vl, rw seen b)
                 | LetAllocPtr(v, b) -> LetAllocPtr(v, rw seen b)
                 | SetAllocPtr(a, b) -> SetAllocPtr(a, rw seen b)
+                | LetStackAlloc(v, bytes, b) -> LetStackAlloc(v, bytes, rw seen b)
                 | LetFuncAddr(v, n, b) -> LetFuncAddr(v, n, rw seen b)
                 | LetArgCount(v, b) -> LetArgCount(v, rw seen b)
                 | LetArgsBase(v, b) -> LetArgsBase(v, rw seen b)
@@ -937,6 +1089,7 @@ let insertPreemptPolls (skipFunc: string -> bool) (program: Program) : Program =
                 | PopCatch b -> PopCatch(rw seen b)
                 | CaseTaggedBool(c, t, fl) -> CaseTaggedBool(c, rw seen t, rw seen fl)
                 | CaseRawBool(c, t, fl) -> CaseRawBool(c, rw seen t, rw seen fl)
+                | Switch(w, s, cases, def) -> Switch(w, s, cases |> List.map (fun (k, arm) -> k, rw seen arm), rw seen def)
                 | Loop(vars, inits, cond, b, after) -> Loop(vars, inits, cond, rw seen b, rw seen after)
                 | Label(name, b) -> Label(name, rw (seen.Add name) b)
                 | MultiLabel blocks ->
@@ -946,6 +1099,7 @@ let insertPreemptPolls (skipFunc: string -> bool) (program: Program) : Program =
                             s <- s.Add name
                             (name, pars, rw s b))
                     MultiLabel outBlocks
+                | TailCall _ -> wrapPoll e
                 | Return _ | Throw _ | ThrowWithUnwind _ | Goto _ | GotoArgs _ -> e
             let body = rw Set.empty f.Body
             let entry =

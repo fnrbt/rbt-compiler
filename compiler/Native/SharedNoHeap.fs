@@ -78,10 +78,11 @@ let private inspect (callbacks: Set<string>) (f: FunDef) =
             | LowBuiltin name -> builtin name
             | LowSemanticBuiltin b -> builtin b.Name
             | LowJsOp op -> problems.Add(sprintf "needs the heap runtime (%A)" op)
-        | Call(_, target, _, _) -> calls.Add target
+        | Call(_, target, _, _)
+        | TailCall(target, _) -> calls.Add target
         | CallIndirect(_, target, args, _) -> indirect.Add(struct (target, args.Length))
-        | LetAtom _ | LetLoad _ | Store _ | LetPtrAdd _
-        | CaseTaggedBool _ | CaseRawBool _ | Return _
+        | LetAtom _ | LetLoad _ | Store _ | LetPtrAdd _ | LetStackAlloc _
+        | CaseTaggedBool _ | CaseRawBool _ | Switch _ | Return _
         | Label _ | Goto _ | GotoArgs _ | MultiLabel _ -> ()
         | LetHeapRecord(_, record, _, _) -> problems.Add(sprintf "allocates on the heap (%s)" record.Ctor)
         | LetAllocPtr _ | SetAllocPtr _ | LetJsNewArray _ -> problems.Add "allocates on the heap"

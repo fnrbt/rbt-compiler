@@ -1,12 +1,10 @@
-/// CpsExpr -> LExpr.
+/// CpsExpr -> LExpr + Real Affine / Single-Use & Escape Analysis.
 ///
-/// Despite the name, this module no longer enforces linearity: variable names
-/// carry over from CPS unchanged and may be referenced at any number of use
-/// sites. The dup/drop nodes that made every variable single-use were erased
-/// again by LowerToLowIR (LetDup aliased both names to one vreg; Drop lowered
-/// to nothing) and fed nothing else -- GC stack maps are built in LowCodeGen
-/// from per-vreg root classification and liveness -- so they were removed.
-/// The module name is kept only to avoid churning every call site.
+/// Variable names carry over from CPS unchanged (without redundant dup/drop nodes),
+/// and this module provides exact, sound usage-multiplicity (`Zero | One | Many`)
+/// and escape analysis (`LocalNonEscaping | ContOnly | Escaping`) plus a structural
+/// soundness verifier over `LExpr` and `LProgram` for downstream functional passes
+/// (worker/wrapper unboxing, SROA, non-escaping stack allocation, and LowIR lowering).
 module Js.IR.Linearity
 
 open Js.IR.Ident
@@ -315,7 +313,7 @@ let internal existsLExpr includeDefinitions predicate (expr: LExpr) =
         | ScanHandlers [] -> ()
     found
 
-let internal iterLExpr action expr =
+let iterLExpr action expr =
     existsLExpr true (fun node -> action node; false) expr |> ignore
 
 let private containsEnvGet expr =
@@ -632,6 +630,776 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
     match result with
     | Some l -> l
     | None -> failwith "linearize produced no result"
+
+// ============================================================================
+// Wave 3: Real Affine / Single-Use & Escape Analysis + Structural Verifier
+// ============================================================================
+
+/// Syntactic usage multiplicity of a value or continuation binding.
+[<Struct>]
+type UsageMultiplicity =
+    | Zero
+    | One
+    | Many
+
+/// Escape classification of a value binding within a function/program.
+/// Ordered lattice: LocalNonEscaping < ContOnly < Escaping.
+[<Struct; RequireQualifiedAccess>]
+type EscapeState =
+    | LocalNonEscaping
+    | ContOnly
+    | Escaping
+
+/// Origin classification of a bound variable.
+type ValueOrigin =
+    | OriginParam
+    | OriginConst
+    | OriginClosure of funcName: Ident * captureCount: int
+    | OriginAggregate of ctorName: string * arity: int
+    | OriginBox
+    | OriginJsArray of arity: int
+    | OriginOther
+
+/// Analyzed usage and escape facts for a single binding.
+type BindingInfo = {
+    Var: Ident
+    Origin: ValueOrigin
+    Uses: UsageMultiplicity
+    ExactUseCount: int
+    Escape: EscapeState
+    IsReadOnly: bool
+}
+
+/// Complete intra-procedural affine/usage and escape analysis for one LExpr.
+type LinearityAnalysis = {
+    Bindings: Dictionary<Ident, BindingInfo>
+    ContUses: Dictionary<Ident, UsageMultiplicity>
+    ContExactUses: Dictionary<Ident, int>
+    EscapingConts: HashSet<Ident>
+    DuplicateBinders: HashSet<Ident>
+}
+
+/// Interprocedural affine/usage and escape analysis for an entire LProgram.
+type ProgramLinearityAnalysis = {
+    Functions: Dictionary<Ident, LinearityAnalysis>
+    Main: LinearityAnalysis
+    /// Per-function parameter escape summaries (index -> EscapeState).
+    ParamEscapes: Dictionary<Ident, EscapeState[]>
+    /// Functions whose address is taken, captured in a closure, or called dynamically.
+    FuncEscapes: HashSet<Ident>
+}
+
+let private joinEscape (a: EscapeState) (b: EscapeState) : EscapeState =
+    match a, b with
+    | EscapeState.Escaping, _ | _, EscapeState.Escaping -> EscapeState.Escaping
+    | EscapeState.ContOnly, _ | _, EscapeState.ContOnly -> EscapeState.ContOnly
+    | EscapeState.LocalNonEscaping, EscapeState.LocalNonEscaping -> EscapeState.LocalNonEscaping
+
+let private multiplicityOfCount (n: int) : UsageMultiplicity =
+    if n <= 0 then Zero
+    elif n = 1 then One
+    else Many
+
+let isAggregateCtorName (name: string) : bool =
+    name = "fsharp_tuple_new"
+    || name.StartsWith("fsharp_tuple_new:", System.StringComparison.Ordinal)
+    || name.StartsWith("fsharp_record_new:", System.StringComparison.Ordinal)
+    || name.StartsWith("fsharp_union_new:", System.StringComparison.Ordinal)
+    || name = "fsharp_list_cons"
+    || name.StartsWith("fsharp_list_cons:", System.StringComparison.Ordinal)
+    || name = "fsharp_array_new"
+    || name.StartsWith("fsharp_array_new:", System.StringComparison.Ordinal)
+
+let isAggregateCtorPrim (prim: LPrim) : string option =
+    match lprimBuiltinName prim with
+    | Some name when isAggregateCtorName name -> Some name
+    | _ -> None
+
+let isMutatingAggregateBuiltinName (name: string) : bool =
+    name.Contains("_set", System.StringComparison.Ordinal)
+    || name.Contains("_add_smi", System.StringComparison.Ordinal)
+
+let isNonEscapingReadBuiltinName (name: string) : bool =
+    name = "fsharp_private_field_get"
+    || name = "fsharp_private_field_get_unchecked"
+    || name = "fsharp_private_field_get_smi"
+    || name = "fsharp_private_field_get_smi_unchecked"
+    || name = "fsharp_private_immutable_field_get"
+    || name = "fsharp_private_immutable_field_get_unchecked"
+    || name = "fsharp_private_immutable_field_get_raw"
+    || name = "fsharp_private_immutable_field_get_smi"
+    || name = "fsharp_compact_field_get"
+    || name = "fsharp_compact_field_get_smi"
+    || name = "fsharp_field_get"
+    || name = "fsharp_tuple_get"
+    || name = "fsharp_record_get"
+    || name = "fsharp_private_union_tag"
+    || name = "fsharp_union_tag"
+    || name = "fsharp_private_union_field"
+    || name = "fsharp_union_field"
+    || name = "fsharp_list_head"
+    || name = "fsharp_list_tail"
+    || name = "fsharp_list_is_empty"
+    || name = "arr_len_smi"
+    || name = "arr_get_index"
+    || name = "fsharp_array_len"
+    || name = "fsharp_array_len_smi"
+    || name = "fsharp_array_get"
+    || name = "fsharp_array_get_unchecked"
+    || name = "fsharp_array_get_index"
+    || name = "fsharp_array_get_index_raw"
+    || name = "fsharp_array_get_index_raw_unchecked"
+    || name = "fsharp_array_get_index_raw_known_length"
+    || name = "fsharp_byte_array_len"
+    || name = "fsharp_byte_array_len_smi"
+    || name = "fsharp_byte_array_get"
+    || name = "fsharp_byte_array_get_unchecked"
+    || name = "fsharp_string_length_value"
+    || name = "fsharp_string_length_unchecked_value"
+    || name = "fsharp_string_length_smi"
+    || name = "fsharp_string_char_code_at"
+    || name = "fsharp_string_char_code_at_unchecked"
+    || name = "fsharp_private_ref_get"
+
+type private MutableBindingState = {
+    Var: Ident
+    mutable Origin: ValueOrigin
+    mutable UseCount: int
+    mutable Escape: EscapeState
+    mutable IsReadOnly: bool
+}
+
+/// Analyze an LExpr with optional interprocedural callee parameter escape summaries.
+let private analyzeExprCore
+    (paramEscapesOpt: Dictionary<Ident, EscapeState[]> option)
+    (pars: Ident list)
+    (expr: LExpr)
+    : LinearityAnalysis =
+    let states = Dictionary<Ident, MutableBindingState>()
+    let dupBinders = HashSet<Ident>()
+    let contDefs = Dictionary<Ident, LambdaKind * Ident list>()
+    let contUses = Dictionary<Ident, int>()
+    let escapingConts = HashSet<Ident>()
+    // Flow edges: if dst.Escape increases, src.Escape must be at least dst.Escape.
+    // Stored as reverse adjacency: dst -> list of src (for O(V+E) worklist propagation).
+    let reverseFlow = Dictionary<Ident, ResizeArray<Ident>>()
+    let addFlowEdge (src: Ident) (dst: Ident) =
+        if src <> dst then
+            match reverseFlow.TryGetValue dst with
+            | true, list -> list.Add src
+            | false, _ ->
+                let list = ResizeArray<Ident>(2)
+                list.Add src
+                reverseFlow.[dst] <- list
+
+    let ensureState (v: Ident) (origin: ValueOrigin) (isBinder: bool) =
+        match states.TryGetValue v with
+        | true, st ->
+            if isBinder then
+                dupBinders.Add v |> ignore
+                st.Escape <- EscapeState.Escaping
+                st.IsReadOnly <- false
+            st
+        | false, _ ->
+            let st = { Var = v; Origin = origin; UseCount = 0; Escape = EscapeState.LocalNonEscaping; IsReadOnly = true }
+            states.[v] <- st
+            st
+
+    let noteUse (v: Ident) =
+        match states.TryGetValue v with
+        | true, st -> st.UseCount <- st.UseCount + 1
+        | false, _ ->
+            let st = { Var = v; Origin = OriginOther; UseCount = 1; Escape = EscapeState.Escaping; IsReadOnly = false }
+            states.[v] <- st
+
+    let noteUseVal = function
+        | LVar v -> noteUse v
+        | LConst _ -> ()
+
+    let raiseEscape (v: Ident) (level: EscapeState) =
+        let st =
+            match states.TryGetValue v with
+            | true, s -> s
+            | false, _ ->
+                let s = { Var = v; Origin = OriginOther; UseCount = 0; Escape = EscapeState.LocalNonEscaping; IsReadOnly = true }
+                states.[v] <- s
+                s
+        st.Escape <- joinEscape st.Escape level
+
+    let raiseEscapeVal (level: EscapeState) = function
+        | LVar v -> raiseEscape v level
+        | LConst _ -> ()
+
+    let markMutatedVal = function
+        | LVar v ->
+            match states.TryGetValue v with
+            | true, st -> st.IsReadOnly <- false
+            | false, _ -> ()
+        | LConst _ -> ()
+
+    let noteContUse (k: Ident) =
+        match contUses.TryGetValue k with
+        | true, n -> contUses.[k] <- n + 1
+        | false, _ -> contUses.[k] <- 1
+
+    for p in pars do
+        ensureState p OriginParam true |> ignore
+
+    // Pass 1: Collect all continuation definitions (so forward/recursive LAppCont resolves cleanly)
+    let workScan = Stack<LExpr>()
+    workScan.Push expr
+    while workScan.Count > 0 do
+        let node = workScan.Pop()
+        match node with
+        | LLetCont(name, cPars, kind, contBody, body) ->
+            if contDefs.ContainsKey name then
+                dupBinders.Add name |> ignore
+                escapingConts.Add name |> ignore
+            else
+                contDefs.[name] <- (kind, cPars)
+                match kind with
+                | Escaping _ -> escapingConts.Add name |> ignore
+                | OneShot -> ()
+            workScan.Push body
+            workScan.Push contBody
+        | LPushCatch(handler, body) ->
+            escapingConts.Add handler |> ignore
+            workScan.Push body
+        | LLetVal(_, _, b) | LLetPrim(_, _, _, b) | LLetLoad(_, _, _, _, b) | LStore(_, _, _, b)
+        | LLetAllocBox(_, _, b) | LLetLoadBox(_, _, b) | LStoreBox(_, _, b)
+        | LLetMakeClosure(_, _, _, b) | LLetEnvGet(_, _, _, b)
+        | LLetJsPropGet(_, _, _, b) | LJsPropSet(_, _, _, b)
+        | LLetJsPropGetDyn(_, _, _, b) | LJsPropSetDyn(_, _, _, b)
+        | LLetJsNewArray(_, _, b) | LLetFuncAddr(_, _, b) | LLetICGet(_, _, _, _, b)
+        | LCall(_, _, _, b) | LCallIndirect(_, _, _, b)
+        | LJsCall(_, _, _, b) | LJsCallIndirect(_, _, _, b)
+        | LJsClosureCall(_, _, _, b) | LInternalClosureCall(_, _, _, b)
+        | LPopCatch b ->
+            workScan.Push b
+        | LIfTaggedBool(_, t, f) | LIfRawBool(_, t, f) ->
+            workScan.Push f
+            workScan.Push t
+        | LTry(b, catches, catchAll) ->
+            Option.iter workScan.Push catchAll
+            for _, _, h in List.rev catches do workScan.Push h
+            workScan.Push b
+        | LAppCont _ | LThrow _ | LHalt _ -> ()
+
+    // Pass 2: Walk all expressions, count uses, classify origins, record escape sinks & flow edges.
+    let work = Stack<LExpr>()
+    work.Push expr
+    while work.Count > 0 do
+        let node = work.Pop()
+        match node with
+        | LLetVal(v, value, body) ->
+            let orig = match value with LConst _ -> OriginConst | LVar _ -> OriginOther
+            ensureState v orig true |> ignore
+            noteUseVal value
+            match value with
+            | LVar src -> addFlowEdge src v
+            | LConst _ -> ()
+            work.Push body
+        | LLetPrim(v, prim, args, body) ->
+            let orig =
+                match isAggregateCtorPrim prim with
+                | Some ctorName -> OriginAggregate(ctorName, args.Length)
+                | None -> OriginOther
+            ensureState v orig true |> ignore
+            for a in args do noteUseVal a
+            match prim with
+            | LOp _ ->
+                // Pure integer/bitwise/compare ops never escape their operands.
+                ()
+            | _ ->
+                match lprimBuiltinName prim with
+                | Some name when isAggregateCtorName name ->
+                    // Elements escape iff the constructed aggregate escapes.
+                    for a in args do
+                        match a with
+                        | LVar elem -> addFlowEdge elem v
+                        | LConst _ -> ()
+                | Some name when isNonEscapingReadBuiltinName name ->
+                    // Reading a field, tag, or length does not escape the aggregate itself.
+                    ()
+                | Some name when isMutatingAggregateBuiltinName name ->
+                    // Target aggregate is mutated (not read-only); stored value conservatively escapes.
+                    match args with
+                    | target :: rest ->
+                        markMutatedVal target
+                        for a in rest do raiseEscapeVal EscapeState.Escaping a
+                    | [] -> ()
+                | _ ->
+                    // Unknown/effectful builtin, LJsOp, or LIntrinsic: conservatively escape all args.
+                    for a in args do raiseEscapeVal EscapeState.Escaping a
+            work.Push body
+        | LLetLoad(v, _, _, ptr, body) ->
+            ensureState v OriginOther true |> ignore
+            noteUseVal ptr
+            work.Push body
+        | LStore(_, ptr, value, body) ->
+            noteUseVal ptr
+            noteUseVal value
+            markMutatedVal ptr
+            raiseEscapeVal EscapeState.Escaping value
+            work.Push body
+        | LLetAllocBox(v, initial, body) ->
+            ensureState v OriginBox true |> ignore
+            noteUseVal initial
+            match initial with
+            | LVar src -> addFlowEdge src v
+            | LConst _ -> ()
+            work.Push body
+        | LLetLoadBox(v, box, body) ->
+            ensureState v OriginOther true |> ignore
+            noteUseVal box
+            work.Push body
+        | LStoreBox(box, value, body) ->
+            noteUseVal box
+            noteUseVal value
+            markMutatedVal box
+            match box, value with
+            | LVar bx, LVar src -> addFlowEdge src bx
+            | _, LVar src -> raiseEscape src EscapeState.Escaping
+            | _ -> ()
+            work.Push body
+        | LLetMakeClosure(v, funcName, captures, body) ->
+            ensureState v (OriginClosure(funcName, captures.Length)) true |> ignore
+            for c in captures do
+                noteUseVal c
+                match c with
+                | LVar cap -> addFlowEdge cap v
+                | LConst _ -> ()
+            work.Push body
+        | LLetEnvGet(v, env, _, body) ->
+            ensureState v OriginOther true |> ignore
+            noteUse env
+            work.Push body
+        | LLetJsPropGet(v, obj, _, body) ->
+            ensureState v OriginOther true |> ignore
+            noteUseVal obj
+            raiseEscapeVal EscapeState.Escaping obj
+            work.Push body
+        | LJsPropSet(obj, _, value, body) ->
+            noteUseVal obj
+            noteUseVal value
+            markMutatedVal obj
+            raiseEscapeVal EscapeState.Escaping obj
+            raiseEscapeVal EscapeState.Escaping value
+            work.Push body
+        | LLetJsPropGetDyn(v, obj, key, body) ->
+            ensureState v OriginOther true |> ignore
+            noteUseVal obj
+            noteUseVal key
+            raiseEscapeVal EscapeState.Escaping obj
+            raiseEscapeVal EscapeState.Escaping key
+            work.Push body
+        | LJsPropSetDyn(obj, key, value, body) ->
+            noteUseVal obj
+            noteUseVal key
+            noteUseVal value
+            markMutatedVal obj
+            raiseEscapeVal EscapeState.Escaping obj
+            raiseEscapeVal EscapeState.Escaping key
+            raiseEscapeVal EscapeState.Escaping value
+            work.Push body
+        | LLetJsNewArray(v, elems, body) ->
+            ensureState v (OriginJsArray elems.Length) true |> ignore
+            for e in elems do
+                noteUseVal e
+                match e with
+                | LVar elem -> addFlowEdge elem v
+                | LConst _ -> ()
+            work.Push body
+        | LLetFuncAddr(v, _, body) ->
+            ensureState v OriginOther true |> ignore
+            work.Push body
+        | LLetICGet(v, obj, _, _, body) ->
+            ensureState v OriginOther true |> ignore
+            noteUseVal obj
+            raiseEscapeVal EscapeState.Escaping obj
+            work.Push body
+        | LLetCont(name, cPars, kind, contBody, body) ->
+            for p in cPars do
+                let st = ensureState p OriginParam true
+                match kind with
+                | Escaping _ -> st.Escape <- EscapeState.Escaping
+                | OneShot -> ()
+            if escapingConts.Contains name then
+                for p in cPars do raiseEscape p EscapeState.Escaping
+            work.Push body
+            work.Push contBody
+        | LAppCont(cont, args) ->
+            noteContUse cont
+            for a in args do noteUseVal a
+            match contDefs.TryGetValue cont with
+            | true, (OneShot, cPars) when not (escapingConts.Contains cont) && cPars.Length = args.Length ->
+                List.iter2 (fun p a ->
+                    match a with
+                    | LVar src ->
+                        raiseEscape src EscapeState.ContOnly
+                        addFlowEdge src p
+                    | LConst _ -> ()) cPars args
+            | _ ->
+                escapingConts.Add cont |> ignore
+                for a in args do raiseEscapeVal EscapeState.Escaping a
+        | LIfTaggedBool(cond, thn, els)
+        | LIfRawBool(cond, thn, els) ->
+            noteUseVal cond
+            work.Push els
+            work.Push thn
+        | LCall(v, func, args, body) ->
+            ensureState v OriginOther true |> ignore
+            for a in args do noteUseVal a
+            match paramEscapesOpt with
+            | Some summaries ->
+                match summaries.TryGetValue func with
+                | true, pEscs when pEscs.Length = args.Length ->
+                    args |> List.iteri (fun i a ->
+                        match pEscs.[i] with
+                        | EscapeState.Escaping -> raiseEscapeVal EscapeState.Escaping a
+                        | EscapeState.ContOnly -> raiseEscapeVal EscapeState.ContOnly a
+                        | EscapeState.LocalNonEscaping -> ())
+                | _ ->
+                    for a in args do raiseEscapeVal EscapeState.Escaping a
+            | None ->
+                for a in args do raiseEscapeVal EscapeState.Escaping a
+            work.Push body
+        | LCallIndirect(v, addr, args, body)
+        | LJsCallIndirect(v, addr, args, body)
+        | LJsClosureCall(v, addr, args, body) ->
+            ensureState v OriginOther true |> ignore
+            noteUseVal addr
+            raiseEscapeVal EscapeState.Escaping addr
+            for a in args do
+                noteUseVal a
+                raiseEscapeVal EscapeState.Escaping a
+            work.Push body
+        | LInternalClosureCall(v, closure, args, body) ->
+            ensureState v OriginOther true |> ignore
+            noteUseVal closure
+            // Calling a closure via LInternalClosureCall passes closure as env unless proven safe.
+            raiseEscapeVal EscapeState.Escaping closure
+            for a in args do
+                noteUseVal a
+                raiseEscapeVal EscapeState.Escaping a
+            work.Push body
+        | LJsCall(v, _, args, body) ->
+            ensureState v OriginOther true |> ignore
+            for a in args do
+                noteUseVal a
+                raiseEscapeVal EscapeState.Escaping a
+            work.Push body
+        | LPushCatch(handler, body) ->
+            noteContUse handler
+            escapingConts.Add handler |> ignore
+            work.Push body
+        | LPopCatch body ->
+            work.Push body
+        | LTry(tryBody, catches, catchAll) ->
+            Option.iter work.Push catchAll
+            for _, cPars, h in List.rev catches do
+                for p in cPars do
+                    let st = ensureState p OriginParam true
+                    st.Escape <- EscapeState.Escaping
+                work.Push h
+            work.Push tryBody
+        | LThrow(_, payload) ->
+            for a in payload do
+                noteUseVal a
+                raiseEscapeVal EscapeState.Escaping a
+        | LHalt value ->
+            noteUseVal value
+            raiseEscapeVal EscapeState.Escaping value
+
+    // Pass 3: Monotone worklist fixpoint propagation over reverseFlow edges.
+    let q = Queue<Ident>()
+    let inQueue = HashSet<Ident>()
+    for kv in states do
+        if kv.Value.Escape <> EscapeState.LocalNonEscaping && reverseFlow.ContainsKey kv.Key then
+            if inQueue.Add kv.Key then q.Enqueue kv.Key
+    while q.Count > 0 do
+        let dst = q.Dequeue()
+        inQueue.Remove dst |> ignore
+        let dstEsc = states.[dst].Escape
+        match reverseFlow.TryGetValue dst with
+        | true, srcs ->
+            for src in srcs do
+                match states.TryGetValue src with
+                | true, srcSt ->
+                    let nextEsc = joinEscape srcSt.Escape dstEsc
+                    if nextEsc <> srcSt.Escape then
+                        srcSt.Escape <- nextEsc
+                        if reverseFlow.ContainsKey src && inQueue.Add src then
+                            q.Enqueue src
+                | false, _ -> ()
+        | false, _ -> ()
+
+    // Materialize immutable results
+    let bindings = Dictionary<Ident, BindingInfo>(states.Count)
+    for kv in states do
+        let st = kv.Value
+        let isDup = dupBinders.Contains kv.Key
+        bindings.[kv.Key] <- {
+            Var = st.Var
+            Origin = st.Origin
+            Uses = if isDup then Many else multiplicityOfCount st.UseCount
+            ExactUseCount = st.UseCount
+            Escape = if isDup then EscapeState.Escaping else st.Escape
+            IsReadOnly = (not isDup) && st.IsReadOnly
+        }
+    let contMult = Dictionary<Ident, UsageMultiplicity>(contUses.Count)
+    for kv in contUses do
+        contMult.[kv.Key] <- multiplicityOfCount kv.Value
+    for kv in contDefs do
+        if not (contUses.ContainsKey kv.Key) then
+            contUses.[kv.Key] <- 0
+            contMult.[kv.Key] <- Zero
+    { Bindings = bindings
+      ContUses = contMult
+      ContExactUses = contUses
+      EscapingConts = escapingConts
+      DuplicateBinders = dupBinders }
+
+/// Intra-procedural affine usage-multiplicity and escape analysis on a single LExpr.
+let analyzeExpr (pars: Ident list) (expr: LExpr) : LinearityAnalysis =
+    analyzeExprCore None pars expr
+
+/// Interprocedural affine usage-multiplicity and escape analysis on an LProgram.
+/// Computes parameter escape summaries to a bounded fixpoint so passing a local
+/// aggregate to an internal read-only helper preserves non-escaping status.
+let analyzeProgram (prog: LProgram) : ProgramLinearityAnalysis =
+    let funcEscapes = HashSet<Ident>()
+    let scanFuncEscapes (expr: LExpr) =
+        iterLExpr (function
+            | LLetFuncAddr(_, fn, _)
+            | LLetMakeClosure(_, fn, _, _)
+            | LJsCall(_, fn, _, _) -> funcEscapes.Add fn |> ignore
+            | _ -> ()) expr
+    for f in prog.Functions do scanFuncEscapes f.Body
+    scanFuncEscapes prog.Main
+
+    // Seed parameter escape summaries optimistically as LocalNonEscaping (monotone upward!).
+    let paramEscapes = Dictionary<Ident, EscapeState[]>()
+    for f in prog.Functions do
+        let initial =
+            if f.Conv.HasThis || f.Conv.HasEnv then Array.create f.Params.Length EscapeState.Escaping
+            else Array.create f.Params.Length EscapeState.LocalNonEscaping
+        paramEscapes.[f.Name] <- initial
+
+    let funcAnalyses = Dictionary<Ident, LinearityAnalysis>()
+    let mutable changed = true
+    let mutable round = 0
+    while changed && round < 8 do
+        changed <- false
+        round <- round + 1
+        for f in prog.Functions do
+            let an = analyzeExprCore (Some paramEscapes) f.Params f.Body
+            funcAnalyses.[f.Name] <- an
+            let summary = paramEscapes.[f.Name]
+            f.Params |> List.iteri (fun i p ->
+                let pEsc =
+                    match an.Bindings.TryGetValue p with
+                    | true, info -> info.Escape
+                    | false, _ -> EscapeState.Escaping
+                let joined = joinEscape summary.[i] pEsc
+                if joined <> summary.[i] then
+                    summary.[i] <- joined
+                    changed <- true)
+    let mainAnalysis = analyzeExprCore (Some paramEscapes) [] prog.Main
+    { Functions = funcAnalyses
+      Main = mainAnalysis
+      ParamEscapes = paramEscapes
+      FuncEscapes = funcEscapes }
+
+/// Independent structural soundness verifier for LinearityAnalysis.
+/// Confirms every `Zero`, `One`, `LocalNonEscaping`, and `ContOnly` claim in `analysis`
+/// against an independent walk of `expr`.
+let verifyAnalysisWithSummaries
+    (paramEscapesOpt: Dictionary<Ident, EscapeState[]> option)
+    (pars: Ident list)
+    (expr: LExpr)
+    (analysis: LinearityAnalysis)
+    : Result<unit, string list> =
+    let errors = ResizeArray<string>()
+    let addErr msg =
+        if errors.Count < 32 then errors.Add msg
+
+    // Collect independent use counts and cont definitions.
+    let actualUses = Dictionary<Ident, int>()
+    let contDefs = Dictionary<Ident, LambdaKind * Ident list>()
+    let catchHandlers = HashSet<Ident>()
+    iterLExpr (function
+        | LLetCont(k, cPars, kind, _, _) -> contDefs.[k] <- (kind, cPars)
+        | LPushCatch(h, _) -> catchHandlers.Add h |> ignore
+        | _ -> ()) expr
+
+    let countUse (v: Ident) =
+        match actualUses.TryGetValue v with
+        | true, n -> actualUses.[v] <- n + 1
+        | false, _ -> actualUses.[v] <- 1
+    let countVal = function LVar v -> countUse v | LConst _ -> ()
+
+    let assertNotLocal (context: string) (v: Ident) =
+        match analysis.Bindings.TryGetValue v with
+        | true, info when info.Escape = EscapeState.LocalNonEscaping ->
+            addErr (sprintf "Unsound LocalNonEscaping on '%s': %s" (Ident.toLabel v) context)
+        | _ -> ()
+
+    let assertEscaping (context: string) (v: Ident) =
+        match analysis.Bindings.TryGetValue v with
+        | true, info when info.Escape <> EscapeState.Escaping ->
+            addErr (sprintf "Unsound %A on '%s' (must be Escaping): %s" info.Escape (Ident.toLabel v) context)
+        | _ -> ()
+
+    let assertEscapingVal (context: string) = function
+        | LVar v -> assertEscaping context v
+        | LConst _ -> ()
+
+    let assertFlowSound (context: string) (src: Ident) (dst: Ident) =
+        match analysis.Bindings.TryGetValue src, analysis.Bindings.TryGetValue dst with
+        | (true, sInfo), (true, dInfo) ->
+            let required = joinEscape sInfo.Escape dInfo.Escape
+            if required <> sInfo.Escape then
+                addErr (sprintf "Unsound escape flow '%s' (%A) -> '%s' (%A): %s"
+                    (Ident.toLabel src) sInfo.Escape (Ident.toLabel dst) dInfo.Escape context)
+        | _ -> ()
+
+    // Independent walk checking every single node's escape & use constraints.
+    iterLExpr (fun node ->
+        match node with
+        | LLetVal(v, value, _) ->
+            countVal value
+            match value with LVar src -> assertFlowSound "LLetVal alias" src v | LConst _ -> ()
+        | LLetPrim(v, prim, args, _) ->
+            for a in args do countVal a
+            match prim with
+            | LOp _ -> ()
+            | _ ->
+                match lprimBuiltinName prim with
+                | Some name when isAggregateCtorName name ->
+                    for a in args do
+                        match a with LVar elem -> assertFlowSound ("ctor " + name) elem v | LConst _ -> ()
+                | Some name when isNonEscapingReadBuiltinName name -> ()
+                | Some name when isMutatingAggregateBuiltinName name ->
+                    match args with
+                    | _ :: rest -> for a in rest do assertEscapingVal ("mutating prim " + name) a
+                    | [] -> ()
+                | _ ->
+                    for a in args do assertEscapingVal "escaping prim arg" a
+        | LLetLoad(_, _, _, ptr, _) -> countVal ptr
+        | LStore(_, ptr, value, _) ->
+            countVal ptr; countVal value
+            assertEscapingVal "LStore value" value
+        | LLetAllocBox(v, init, _) ->
+            countVal init
+            match init with LVar src -> assertFlowSound "LLetAllocBox init" src v | LConst _ -> ()
+        | LLetLoadBox(_, bx, _) -> countVal bx
+        | LStoreBox(bx, value, _) ->
+            countVal bx; countVal value
+            match bx, value with
+            | LVar b, LVar src -> assertFlowSound "LStoreBox" src b
+            | _, LVar src -> assertEscaping "LStoreBox into non-var" src
+            | _ -> ()
+        | LLetMakeClosure(v, _, caps, _) ->
+            for c in caps do
+                countVal c
+                match c with LVar cap -> assertFlowSound "LLetMakeClosure capture" cap v | LConst _ -> ()
+        | LLetEnvGet(_, env, _, _) -> countUse env
+        | LLetJsPropGet(_, obj, _, _) | LLetICGet(_, obj, _, _, _) ->
+            countVal obj; assertEscapingVal "JS prop/IC get" obj
+        | LJsPropSet(obj, _, value, _) ->
+            countVal obj; countVal value
+            assertEscapingVal "JS prop set obj" obj
+            assertEscapingVal "JS prop set val" value
+        | LLetJsPropGetDyn(_, obj, key, _) ->
+            countVal obj; countVal key
+            assertEscapingVal "JS dyn prop get obj" obj
+            assertEscapingVal "JS dyn prop get key" key
+        | LJsPropSetDyn(obj, key, value, _) ->
+            countVal obj; countVal key; countVal value
+            assertEscapingVal "JS dyn prop set obj" obj
+            assertEscapingVal "JS dyn prop set key" key
+            assertEscapingVal "JS dyn prop set val" value
+        | LLetJsNewArray(v, elems, _) ->
+            for e in elems do
+                countVal e
+                match e with LVar elem -> assertFlowSound "LLetJsNewArray elem" elem v | LConst _ -> ()
+        | LLetFuncAddr _ | LPushCatch _ | LPopCatch _ | LLetCont _ | LTry _ -> ()
+        | LAppCont(cont, args) ->
+            for a in args do countVal a
+            match contDefs.TryGetValue cont with
+            | true, (OneShot, cPars) when not (catchHandlers.Contains cont) && cPars.Length = args.Length ->
+                List.iter2 (fun p a ->
+                    match a with
+                    | LVar src ->
+                        assertNotLocal ("passed to OneShot cont " + Ident.toLabel cont) src
+                        assertFlowSound ("LAppCont " + Ident.toLabel cont) src p
+                    | LConst _ -> ()) cPars args
+            | _ ->
+                for a in args do assertEscapingVal ("LAppCont escaping/unknown " + Ident.toLabel cont) a
+        | LIfTaggedBool(cond, _, _) | LIfRawBool(cond, _, _) -> countVal cond
+        | LCall(_, func, args, _) ->
+            for a in args do countVal a
+            match paramEscapesOpt with
+            | Some summaries ->
+                match summaries.TryGetValue func with
+                | true, pEscs when pEscs.Length = args.Length ->
+                    args |> List.iteri (fun i a ->
+                        match a, pEscs.[i] with
+                        | LVar v, EscapeState.Escaping -> assertEscaping ("LCall escaping param " + Ident.toLabel func) v
+                        | LVar v, EscapeState.ContOnly -> assertNotLocal ("LCall cont-only param " + Ident.toLabel func) v
+                        | _ -> ())
+                | _ ->
+                    for a in args do assertEscapingVal ("LCall unknown " + Ident.toLabel func) a
+            | None ->
+                for a in args do assertEscapingVal ("LCall " + Ident.toLabel func) a
+        | LCallIndirect(_, addr, args, _)
+        | LJsCallIndirect(_, addr, args, _)
+        | LJsClosureCall(_, addr, args, _)
+        | LInternalClosureCall(_, addr, args, _) ->
+            countVal addr; assertEscapingVal "indirect/closure callee" addr
+            for a in args do countVal a; assertEscapingVal "indirect/closure arg" a
+        | LJsCall(_, _, args, _) ->
+            for a in args do countVal a; assertEscapingVal "LJsCall arg" a
+        | LThrow(_, payload) ->
+            for a in payload do countVal a; assertEscapingVal "LThrow payload" a
+        | LHalt v ->
+            countVal v; assertEscapingVal "LHalt return" v) expr
+
+    // Verify usage multiplicity claims against actual syntactic use counts.
+    for kv in analysis.Bindings do
+        let v = kv.Key
+        let info = kv.Value
+        let actual = match actualUses.TryGetValue v with true, n -> n | false, _ -> 0
+        match info.Uses with
+        | Zero when actual <> 0 ->
+            addErr (sprintf "Unsound Zero multiplicity on '%s': actual syntactic uses = %d" (Ident.toLabel v) actual)
+        | One when actual > 1 ->
+            addErr (sprintf "Unsound One multiplicity on '%s': actual syntactic uses = %d" (Ident.toLabel v) actual)
+        | _ -> ()
+
+    ignore pars
+    if errors.Count = 0 then Ok () else Error (List.ofSeq errors)
+
+let verifyAnalysis (pars: Ident list) (expr: LExpr) (analysis: LinearityAnalysis) : Result<unit, string list> =
+    verifyAnalysisWithSummaries None pars expr analysis
+
+let verifyProgramAnalysis (prog: LProgram) (analysis: ProgramLinearityAnalysis) : Result<unit, string list> =
+    let errors = ResizeArray<string>()
+    for f in prog.Functions do
+        match analysis.Functions.TryGetValue f.Name with
+        | true, an ->
+            match verifyAnalysisWithSummaries (Some analysis.ParamEscapes) f.Params f.Body an with
+            | Ok () -> ()
+            | Error errs ->
+                for e in errs do errors.Add (sprintf "[%s] %s" (Ident.toLabel f.Name) e)
+        | false, _ ->
+            errors.Add (sprintf "Missing LinearityAnalysis for function '%s'" (Ident.toLabel f.Name))
+    match verifyAnalysisWithSummaries (Some analysis.ParamEscapes) [] prog.Main analysis.Main with
+    | Ok () -> ()
+    | Error errs ->
+        for e in errs do errors.Add ("[main] " + e)
+    if errors.Count = 0 then Ok () else Error (List.ofSeq errors)
 
 // ============================================================================
 // Entry points

@@ -21,6 +21,9 @@ type S =
     | SpillStore of int * Reg
     | Goto of string
     | Br of Cond * tLabel:string * fLabel:string
+    /// PIC-safe indirect jump table: `indexReg` holds 0-based index (bounds-checked by caller),
+    /// `tableReg` and `tmpReg` are distinct scratch registers, and `targets` are label names.
+    | JumpTable of indexReg: Reg * tableReg: Reg * tmpReg: Reg * targets: string[]
     | Ret
     | LabelBlock of (string * S) list
     | CallSym of string
@@ -72,6 +75,8 @@ type CInstr =
 type CTerm =
     | CJmp of int               // Jump to block index
     | CJcc of Cond * t:int * f:int  // Conditional: true block, false block
+    /// PIC-safe inline int32 PC-relative jump table (0 .text relocs; works on x64/ARM64/PPC64/PPC32).
+    | CJumpTable of indexReg: Reg * tableReg: Reg * tmpReg: Reg * targets: int[]
     | CRet
 
 type CBlock = {
@@ -321,6 +326,10 @@ let private lowerStmt (ctx: LowerCtx) (stmt: S) (cur: int) : int =
                 let f = resolveLabel ctx fLabel
                 setTerm ctx c (CJcc(cond, t, f))
                 c <- newDeadBlock ctx
+            | JumpTable(indexReg, tableReg, tmpReg, targets) ->
+                let resolved = Array.init targets.Length (fun i -> resolveLabel ctx targets.[i])
+                setTerm ctx c (CJumpTable(indexReg, tableReg, tmpReg, resolved))
+                c <- newDeadBlock ctx
             | LabelBlock [] -> ()
             | LabelBlock items ->
                 let items = List.toArray items
@@ -367,7 +376,7 @@ let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : 
         match countStack.Pop() with
         | Nil | Instr _ | SpillLoad _ | SpillStore _ | Goto _ | Ret | CallSym _ | CallLabel _ | CallLeaf _ | CallAddr _ | CallRelative _ | MovAddrSlot _ | LeaLabel _
         | CallExternalSym _ | LeaExternalSym _ | MovSymAddr _ | SafepointMark _ -> ()
-        | Br _ -> ()
+        | Br _ | JumpTable _ -> ()
         | Seq(a, b) -> countStack.Push(a); countStack.Push(b)
         | LabelBlock items ->
             sLabelBlockCount <- sLabelBlockCount + 1
@@ -476,6 +485,15 @@ let private runBranchFolding (func: CFunc) (isRoot: bool[]) =
                 blocks.[i].Term <- Some CRet
             elif rt <> t || rf <> f then
                 blocks.[i].Term <- Some (CJcc(cond, rt, rf))
+        | Some (CJumpTable(idxReg, tblReg, tmpReg, targets)) ->
+            let mutable changed = false
+            for k = 0 to targets.Length - 1 do
+                let r = resolved.[targets.[k]]
+                if r <> targets.[k] then
+                    targets.[k] <- r
+                    changed <- true
+            if changed then
+                blocks.[i].Term <- Some (CJumpTable(idxReg, tblReg, tmpReg, targets))
         | _ -> ()
 
 /// P2: Block placement and fall-through formation
@@ -535,6 +553,9 @@ let private blockPlacement (func: CFunc) (isRoot: bool[]) : BlockOrder =
                     // fall through on the common miss path in test chains.
                     succs.Add(f)
                     succs.Add(t)
+                | Some (CJumpTable(_, _, _, targets)) ->
+                    for k = 0 to targets.Length - 1 do
+                        succs.Add(targets.[k])
                 | Some CRet | None -> ()
 
                 // Defer every other entry to the outer loop, even for tail
@@ -635,12 +656,41 @@ let private setJumpSizes (sizes: BranchJumpSizes[]) blockIdx next =
 let private reaches (masm: IMasm) (enc: Encoded) (start: int) (target: int) =
     masm.SiteReaches(enc.Site, int64 (start + enc.Site.Pos), int64 target)
 
+/// Pre-encoded PIC jump-table dispatch code (position-independent size; table offsets
+/// are filled once final block offsets are known).
+type private JumpTableForm = {
+    Lea: Encoded
+    DispatchTail: byte[]
+    EntryCount: int
+}
+
+let private buildJumpTableForm (masm: IMasm) (indexReg: Reg) (tableReg: Reg) (tmpReg: Reg) (entryCount: int) : JumpTableForm =
+    let lea = encoded (masm.LeaRel tableReg)
+    let shl = masm.Alu(AluOp.Shl, W64, tmpReg, indexReg, Imm 2L)
+    let add1 = masm.Alu(AluOp.Add, W64, tmpReg, tableReg, Rg tmpReg)
+    let load = masm.Load(W32, true, tmpReg, Mem.at tmpReg 0)
+    let add2 = masm.Alu(AluOp.Add, W64, tmpReg, tableReg, Rg tmpReg)
+    let jmp = masm.JumpReg tmpReg
+    let tailLen = shl.Length + add1.Length + load.Length + add2.Length + jmp.Length
+    let tail = Array.zeroCreate<byte> tailLen
+    let mutable p = 0
+    copyByteSlice shl 0 tail p shl.Length; p <- p + shl.Length
+    copyByteSlice add1 0 tail p add1.Length; p <- p + add1.Length
+    copyByteSlice load 0 tail p load.Length; p <- p + load.Length
+    copyByteSlice add2 0 tail p add2.Length; p <- p + add2.Length
+    copyByteSlice jmp 0 tail p jmp.Length
+    { Lea = lea; DispatchTail = tail; EntryCount = entryCount }
+
+let private jumpTableTotalSize (jt: JumpTableForm) : int =
+    checkedCodeSize (checkedCodeSize jt.Lea.Bytes.Length jt.DispatchTail.Length) (jt.EntryCount * 4)
+
 type private Forms =
     { Masm: IMasm
       Ret: byte[]
       JmpShort: Encoded
       JmpLong: Encoded
-      Branches: BranchForms voption[] }
+      Branches: BranchForms voption[]
+      JumpTables: JumpTableForm voption[] }
 
 let private jmpForm (forms: Forms) size = match size with Short -> forms.JmpShort | Near -> forms.JmpLong
 let private branchForm (forms: Forms) idx size =
@@ -674,6 +724,8 @@ let private computeBlockOffsets
                 let useFallThrough = ordering.FallsThrough.[i] && Some f = nextBlock
                 let falseJumpSize = if useFallThrough then 0 else (jmpForm forms j.Secondary).Bytes.Length
                 checkedCodeSize (branchForm forms idx j.Primary).Bytes.Length falseJumpSize
+            | Some (CJumpTable _) ->
+                jumpTableTotalSize forms.JumpTables.[idx].Value
             | None -> forms.Ret.Length
         pos <- checkedCodeSize pos termSize
     blockOffsets, pos
@@ -736,19 +788,23 @@ let private emitCore (backend: IBackend) (func: CFunc) : byte[] * ResizeArray<Ma
     // Encode/size each block once instead of rescanning it on every pass.
     let bodySizes = Array.zeroCreate<int> func.Blocks.Length
     let branches = Array.create func.Blocks.Length ValueNone
+    let jumpTables = Array.create func.Blocks.Length ValueNone
     for idx in ordering.Order do
         let block = func.Blocks.[idx]
         bodySizes.[idx] <- blockInsnSize masm block
         match block.Term with
         | Some (CJcc(cond, _, _)) ->
             branches.[idx] <- ValueSome { ShortForm = encoded (masm.Branch(cond, false)); LongForm = encoded (masm.Branch(cond, true)) }
+        | Some (CJumpTable(idxReg, tblReg, tmpReg, targets)) ->
+            jumpTables.[idx] <- ValueSome (buildJumpTableForm masm idxReg tblReg tmpReg targets.Length)
         | _ -> ()
     let forms =
         { Masm = masm
           Ret = masm.Ret()
           JmpShort = encoded (masm.Jump false)
           JmpLong = encoded (masm.Jump true)
-          Branches = branches }
+          Branches = branches
+          JumpTables = jumpTables }
     let jumpSizes = jumpRelaxation forms func ordering bodySizes
     let blockOffsets, estimatedCodeSize = computeBlockOffsets forms func ordering jumpSizes bodySizes
     let externals = ResizeArray<Masm.ExternalSite>()
@@ -832,6 +888,29 @@ let private emitCore (backend: IBackend) (func: CFunc) : byte[] * ResizeArray<Ma
             place (branchForm forms idx sizes.Primary) t
             if not useFallThrough then
                 place (jmpForm forms sizes.Secondary) f
+        | Some (CJumpTable(_, _, _, targets)) ->
+            let jt = forms.JumpTables.[idx].Value
+            let leaStart = appendBytes jt.Lea.Bytes
+            appendBytes jt.DispatchTail |> ignore
+            let tableStart = cursor
+            let leaPos = leaStart + jt.Lea.Site.Pos
+            masm.PatchSite(code, 0, { jt.Lea.Site with Pos = leaPos }, int64 leaPos, int64 tableStart)
+            let isBig = Js.Asm.Target.isBigEndian ()
+            for k = 0 to targets.Length - 1 do
+                let targetOff = blockOffsets.[targets.[k]]
+                if targetOff < 0 then failwithf "JumpTable target block %d is unreachable" targets.[k]
+                let delta = targetOff - tableStart
+                let p = reserveBytes 4
+                if isBig then
+                    code.[p]     <- byte ((delta >>> 24) &&& 0xFF)
+                    code.[p + 1] <- byte ((delta >>> 16) &&& 0xFF)
+                    code.[p + 2] <- byte ((delta >>> 8) &&& 0xFF)
+                    code.[p + 3] <- byte (delta &&& 0xFF)
+                else
+                    code.[p]     <- byte (delta &&& 0xFF)
+                    code.[p + 1] <- byte ((delta >>> 8) &&& 0xFF)
+                    code.[p + 2] <- byte ((delta >>> 16) &&& 0xFF)
+                    code.[p + 3] <- byte ((delta >>> 24) &&& 0xFF)
         | None ->
 #if !RBT
             eprintfn "[structured-asm] block %d reached without terminator; emitting implicit ret" idx

@@ -739,3 +739,86 @@ let runNative (opts: Options) (extraArgs: int64 list) : int64 =
     let result, _, _ =
         Js.Runtime.SemispaceRuntime.compileAndRunNativeWithLiterals semispace true None BuiltinRegistry.empty runtimeBuiltins literals table low
     result
+
+/// Measured native execution metrics for benchmarks and allocation-collapse verification.
+type NativeRunMetrics = {
+    Result: int64
+    HeapBytesAllocated: int64
+    GcCollections: int
+    ElapsedMs: float
+    CodeBytes: int
+}
+
+/// Compile F# sources via the native pipeline, measure exact heap bytes allocated on a single
+/// execution inside an isolated `SemispaceRuntime`, and measure average execution time (ms)
+/// across `timedRuns` invocations after `warmupRuns` warmups.
+let runNativeWithMetrics (opts: Options) (extraArgs: int64 list) (warmupRuns: int) (timedRuns: int) : NativeRunMetrics =
+    installPacks ()
+    TL.setSourcePaths opts.Sources
+    let savedDefines = Rbt.Compiler.FSharpFrontend.TypedFrontend.defines
+    Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- CompilerDefine :: opts.Defines
+    let main =
+        try TL.buildEntryMain opts.Entry ((extraArgs @ opts.EntryArgs) |> List.map (fun n -> HL.Lit(HL.LInt n))) |> partitionInitializers
+        finally Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- savedDefines
+    use table = new Js.Runtime.NativeFuncTable.NativeFuncTable(4096)
+    let pool = lazy (LiteralPool(8L, Js.QuoteLang.TypedPtr.StringObject.encode))
+    let low =
+        lowerWithLiteralPool pool (fun () ->
+            Js.Runtime.NativeFuncTable.withLoweringHooks table (fun () ->
+                let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
+                let cps = Pipeline.compile m
+                LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false))
+    let literals = pool.Value.Bytes
+    let semispace = 16 <<< 20
+    let target = { CompileTarget.Arch = Js.Asm.Target.current; Gc = GcPolicy.semispaceCheney; Link = JitAbsolute }
+    use runtime = new Js.Runtime.SemispaceRuntime.SemispaceRuntime(semispace, true, literals)
+    use jit = new Js.Asm.Jit.JitCompiler(2 * 1024 * 1024)
+    let savedGc = LowCodeGen.getGcTrampoline ()
+    let savedExhausted = LowCodeGen.getHeapExhaustedHandler ()
+    CompileTarget.withTarget target (fun () ->
+        try
+            LowCodeGen.setGcTrampoline runtime.GcTrampolineAddress
+            LowCodeGen.setHeapExhaustedHandler runtime.HeapExhaustedAddress
+            let builtins = Js.Runtime.NativeBuiltins.compileJit (Js.Asm.Backend.current ()) jit BuiltinRegistry.empty
+            LowCodeGen.resetWave3CodegenDiagCounters ()
+            let code, sites, labels =
+                LowCodeGen.compileProgramToBytesWithSites (Js.Asm.Backend.current ()) builtins low false
+            let baseAddr = jit.WriteCodeWithSites(code, sites)
+            Js.Runtime.NativeFuncTable.patchFromLabels table (int64 baseAddr) labels |> ignore
+            let entryAddr = baseAddr + nativeint (Map.find "<main>" labels)
+
+            // Exact single-run allocation measurement:
+            let gcBefore = runtime.CollectionCount
+            let allocBefore = runtime.CurrentAllocOffset
+            let mutable bytesDuringGcs = 0L
+            let mutable lastPostGcOffset = allocBefore
+            runtime.SetPostCollectionHook(Some (fun toStart free ->
+                bytesDuringGcs <- bytesDuringGcs + int64 semispace
+                lastPostGcOffset <- free - runtime.HeapBase
+                ignore toStart))
+            let result = runtime.RunEntry(entryAddr)
+            let gcAfter = runtime.CollectionCount
+            let allocAfter = runtime.CurrentAllocOffset
+            runtime.SetPostCollectionHook(None)
+            let gcs = gcAfter - gcBefore
+            let heapBytes =
+                if gcs = 0 then max 0L (allocAfter - allocBefore)
+                else bytesDuringGcs + max 0L (allocAfter - lastPostGcOffset)
+
+            // Warmup & timed runs:
+            for _ = 1 to max 0 warmupRuns do
+                ignore (runtime.RunEntry(entryAddr))
+            let runs = max 1 timedRuns
+            let sw = System.Diagnostics.Stopwatch.StartNew()
+            for _ = 1 to runs do
+                ignore (runtime.RunEntry(entryAddr))
+            sw.Stop()
+            let avgMs = sw.Elapsed.TotalMilliseconds / float runs
+            { Result = result
+              HeapBytesAllocated = heapBytes
+              GcCollections = gcs
+              ElapsedMs = avgMs
+              CodeBytes = code.Length }
+        finally
+            LowCodeGen.setGcTrampoline savedGc
+            LowCodeGen.setHeapExhaustedHandler savedExhausted)

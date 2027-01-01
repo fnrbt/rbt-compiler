@@ -246,6 +246,12 @@ type LowerCtx = {
     /// Decisions for original continuation nodes, shared by relocated and
     /// lifted continuation bodies.
     OneShotCanInline: System.Collections.Generic.Dictionary<LExpr, bool>
+    /// Wave 3: LocalNonEscaping read-only boxes whose initial atom is forwarded directly
+    /// (zero heap allocation, GC-moving-safe).
+    ReadOnlyBoxes: System.Collections.Generic.HashSet<Ident>
+    ReadOnlyBoxValues: System.Collections.Generic.Dictionary<Ident, Low.Atom>
+    /// Wave 3: LocalNonEscaping mutable non-root boxes lowered to `Low.LetStackAlloc(8)`.
+    StackBoxes: System.Collections.Generic.HashSet<Ident>
 }
 
 type private LinearPrimCseKey = {
@@ -661,6 +667,54 @@ let private computeDirectCallAbiCandidates (prog: LProgram) =
             | _ -> ()
     result
 
+let private analyzeNonEscapingBoxes (pars: Ident list) (expr: LExpr) : System.Collections.Generic.HashSet<Ident> * System.Collections.Generic.HashSet<Ident> =
+    let roBoxes = System.Collections.Generic.HashSet<Ident>()
+    let stackBoxes = System.Collections.Generic.HashSet<Ident>()
+    let hasBox = existsLExpr true (function LLetAllocBox _ -> true | _ -> false) expr
+    let touchesAllocPtr =
+        hasBox && existsLExpr true (function
+            | LLetPrim(_, LBuiltin "AllocPtr", _, _) -> true
+            | LLetPrim(_, LSemanticBuiltin sb, _, _) when sb.Name = "AllocPtr" -> true
+            | _ -> false) expr
+    if not hasBox || touchesAllocPtr then roBoxes, stackBoxes
+    else
+        let analysis = Linearity.analyzeExpr pars expr
+        let isNonRootValue = function
+            | LConst c -> c = 0L || (c &&& 7L) <> 0L
+            | LVar x ->
+                match Ident.kind x with
+                | ValueSome (ValueKind.Int | ValueKind.Float | ValueKind.RawAddr) -> true
+                | _ -> false
+        let aliased = System.Collections.Generic.HashSet<Ident>()
+        let hasRootStore = System.Collections.Generic.HashSet<Ident>()
+        let initByBox = System.Collections.Generic.Dictionary<Ident, LValue>()
+        iterLExpr (fun node ->
+            match node with
+            | LLetAllocBox(v, init, _) ->
+                initByBox.[v] <- init
+                if not (isNonRootValue init) then hasRootStore.Add v |> ignore
+            | LLetVal(_, LVar src, _) ->
+                aliased.Add src |> ignore
+            | LStoreBox(LVar bx, v, _) ->
+                if not (isNonRootValue v) then hasRootStore.Add bx |> ignore
+            | _ -> ()) expr
+        for kv in initByBox do
+            let bx = kv.Key
+            let initVal = kv.Value
+            if not (aliased.Contains bx) && not (analysis.DuplicateBinders.Contains bx) then
+                match analysis.Bindings.TryGetValue bx with
+                | true, info when info.Escape = EscapeState.LocalNonEscaping ->
+                    let initSafe =
+                        match initVal with
+                        | LConst _ -> true
+                        | LVar iv -> not (analysis.DuplicateBinders.Contains iv)
+                    if info.IsReadOnly && initSafe then
+                        roBoxes.Add bx |> ignore
+                    elif not (hasRootStore.Contains bx) then
+                        stackBoxes.Add bx |> ignore
+                | _ -> ()
+        roBoxes, stackBoxes
+
 let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
     let linearCse = linearPrimCseEnabled()
     let inlineOneShot = inlineSingleUseOneShotContsEnabled()
@@ -832,30 +886,55 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let valAtom = lowerValue ctx value
                     frames.Add(fun b -> Low.Store(width, ptrAtom, valAtom, b)); cur <- body
                 | LLetAllocBox(var, initial, body) ->
-                    clearLinearPrimCse cse
-                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Ref)
                     let initAtom = lowerValue ctx initial
-                    let allocPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
-                    let newAllocPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
-                    frames.Add(fun b ->
-                        Low.LetAllocPtr(allocPtrReg,
-                            Low.LetPrim(vreg, Low.runtimeLowBuiltin "heap_ref_from_abs_ptr", [Low.Vreg allocPtrReg],
-                                Low.LetPtrAdd(newAllocPtrReg, Low.Vreg allocPtrReg, Low.Lit BoxLayout.Size,
-                                    Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
-                                        Low.HeapStore(W32, Low.Vreg vreg, BoxLayout.HeaderOffset, Low.Lit BoxLayout.Header,
-                                            Low.HeapStore(W32, Low.Vreg vreg, BoxLayout.ValueOffset, initAtom, b)))))))
-                    cur <- body
+                    if ctx.ReadOnlyBoxes.Contains var then
+                        ctx.ReadOnlyBoxValues.[var] <- initAtom
+                        cur <- body
+                    elif ctx.StackBoxes.Contains var then
+                        clearLinearPrimCse cse
+                        let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+                        frames.Add(fun b ->
+                            Low.LetStackAlloc(vreg, 8, Low.Store(W64, Low.Vreg vreg, initAtom, b)))
+                        cur <- body
+                    else
+                        clearLinearPrimCse cse
+                        let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Ref)
+                        let allocPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+                        let newAllocPtrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+                        frames.Add(fun b ->
+                            Low.LetAllocPtr(allocPtrReg,
+                                Low.LetPrim(vreg, Low.runtimeLowBuiltin "heap_ref_from_abs_ptr", [Low.Vreg allocPtrReg],
+                                    Low.LetPtrAdd(newAllocPtrReg, Low.Vreg allocPtrReg, Low.Lit BoxLayout.Size,
+                                        Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
+                                            Low.HeapStore(W32, Low.Vreg vreg, BoxLayout.HeaderOffset, Low.Lit BoxLayout.Header,
+                                                Low.HeapStore(W32, Low.Vreg vreg, BoxLayout.ValueOffset, initAtom, b)))))))
+                        cur <- body
                 | LLetLoadBox(var, box, body) ->
                     let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Value)
-                    let boxAtom = lowerValue ctx box
-                    frames.Add(fun b -> Low.LetHeapLoad(vreg, W32, boxAtom, BoxLayout.ValueOffset, b))
-                    cur <- body
+                    match box with
+                    | LVar bx when ctx.ReadOnlyBoxValues.ContainsKey bx ->
+                        let initAtom = ctx.ReadOnlyBoxValues.[bx]
+                        frames.Add(fun b -> Low.LetAtom(vreg, initAtom, b))
+                        cur <- body
+                    | LVar bx when ctx.StackBoxes.Contains bx ->
+                        let boxAtom = lowerValue ctx box
+                        frames.Add(fun b -> Low.LetLoad(vreg, W64, boxAtom, b))
+                        cur <- body
+                    | _ ->
+                        let boxAtom = lowerValue ctx box
+                        frames.Add(fun b -> Low.LetHeapLoad(vreg, W32, boxAtom, BoxLayout.ValueOffset, b))
+                        cur <- body
                 | LStoreBox(box, value, body) ->
                     clearLinearPrimCse cse
                     let boxAtom = lowerValue ctx box
                     let valAtom = lowerValue ctx value
-                    frames.Add(fun b -> Low.HeapStore(W32, boxAtom, BoxLayout.ValueOffset, valAtom, b))
-                    cur <- body
+                    match box with
+                    | LVar bx when ctx.StackBoxes.Contains bx ->
+                        frames.Add(fun b -> Low.Store(W64, boxAtom, valAtom, b))
+                        cur <- body
+                    | _ ->
+                        frames.Add(fun b -> Low.HeapStore(W32, boxAtom, BoxLayout.ValueOffset, valAtom, b))
+                        cur <- body
                 | LLetMakeClosure(var, funcName, captures, body) ->
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Ref)
@@ -1252,6 +1331,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         CatchHandlerConts = scanCatchHandlers contBody
                         ForceOneShotLabels = ctx.ForceOneShotLabels
                         OneShotCanInline = ctx.OneShotCanInline
+                        ReadOnlyBoxes = System.Collections.Generic.HashSet<Ident>()
+                        ReadOnlyBoxValues = System.Collections.Generic.Dictionary<Ident, Low.Atom>()
+                        StackBoxes = System.Collections.Generic.HashSet<Ident>()
                     }
                     // The closure env of an escaping continuation is its closure; the others
                     // receive what the continuation is applied to.
@@ -1476,6 +1558,7 @@ let lowerProgramWithBudget
 
     let lowerFun (f: LFunDef) : Low.FunDef =
         let fNameLabel = Ident.toLabel f.Name
+        let roBoxes, stackBoxes = analyzeNonEscapingBoxes f.Params f.Body
         let ctx = {
             FuncName = fNameLabel
             Vars = System.Collections.Generic.Dictionary<Ident, Low.VReg>()
@@ -1501,6 +1584,9 @@ let lowerProgramWithBudget
             OneShotCanInline =
                 if not forceOneShotLabels && inlineOneShotConts then indexOneShotContinuationUses f.Body
                 else System.Collections.Generic.Dictionary<LExpr, bool>(HashIdentity.Reference)
+            ReadOnlyBoxes = roBoxes
+            ReadOnlyBoxValues = System.Collections.Generic.Dictionary<Ident, Low.Atom>()
+            StackBoxes = stackBoxes
         }
         let callConvention = ctx.JsCallConvention
         let hasThisParam = callConvention && f.Conv.HasThis
@@ -1540,6 +1626,7 @@ let lowerProgramWithBudget
           Low.DirectCallAbi = directCallAbi
           Low.Body = prependUninitInits ctx body }
 
+    let mainRoBoxes, mainStackBoxes = analyzeNonEscapingBoxes [] prog.Main
     let mainCtx = {
         FuncName = "<main>"
         Vars = System.Collections.Generic.Dictionary<Ident, Low.VReg>()
@@ -1565,6 +1652,9 @@ let lowerProgramWithBudget
         OneShotCanInline =
             if not forceOneShotLabels && inlineOneShotConts then indexOneShotContinuationUses prog.Main
             else System.Collections.Generic.Dictionary<LExpr, bool>(HashIdentity.Reference)
+        ReadOnlyBoxes = mainRoBoxes
+        ReadOnlyBoxValues = System.Collections.Generic.Dictionary<Ident, Low.Atom>()
+        StackBoxes = mainStackBoxes
     }
 
     let loweredFunctions =
