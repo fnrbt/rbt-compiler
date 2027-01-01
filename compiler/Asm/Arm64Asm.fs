@@ -577,9 +577,14 @@ let strFpReg (bytes: int) vt rn rm (scaled: bool) =
 
 let ldar (bytes: int) rt rn = (sizeBits bytes <<< 30) ||| 0x08DFFC00u ||| (r5 rn <<< 5) ||| r5 rt
 let stlr (bytes: int) rt rn = (sizeBits bytes <<< 30) ||| 0x089FFC00u ||| (r5 rn <<< 5) ||| r5 rt
+let ldxr (bytes: int) rt rn = (sizeBits bytes <<< 30) ||| 0x085F7C00u ||| (r5 rn <<< 5) ||| r5 rt
+/// STXR Ws, Rt, [Rn] : Ws = 0 on success.
+let stxr (bytes: int) rs rt rn = (sizeBits bytes <<< 30) ||| 0x08007C00u ||| (r5 rs <<< 16) ||| (r5 rn <<< 5) ||| r5 rt
 let ldaxr (bytes: int) rt rn = (sizeBits bytes <<< 30) ||| 0x085FFC00u ||| (r5 rn <<< 5) ||| r5 rt
 /// STLXR Ws, Rt, [Rn] : Ws = 0 on success.
 let stlxr (bytes: int) rs rt rn = (sizeBits bytes <<< 30) ||| 0x0800FC00u ||| (r5 rs <<< 16) ||| (r5 rn <<< 5) ||| r5 rt
+/// CLREX: clear exclusive monitor.
+let clrex () = 0xD5033F5Fu
 /// CASAL Rs, Rt, [Rn]: compare [Rn] with Rs, store Rt if equal; Rs receives the old value.
 let casal (bytes: int) rs rt rn = (sizeBits bytes <<< 30) ||| 0x08E0FC00u ||| (r5 rs <<< 16) ||| (r5 rn <<< 5) ||| r5 rt
 let private lseOp (opc: uint32) (bytes: int) rs rt rn =
@@ -637,6 +642,19 @@ let adr rd (off: int) =
     if not (fitsSigned 21 (int64 off)) then invalidArg "off" "ADR offset out of range"
     let v = u off
     0x10000000u ||| ((v &&& 3u) <<< 29) ||| (((v >>> 2) &&& 0x7FFFFu) <<< 5) ||| r5 rd
+
+/// ADRP Rd, #pageDelta (±4 GiB, `pageDelta` is in bytes and must be a multiple of 4096).
+let adrp rd (pageDelta: int64) =
+    if (pageDelta &&& 0xFFFL) <> 0L then invalidArg "pageDelta" "ADRP pageDelta must be 4096-byte aligned"
+    let pages = pageDelta >>> 12
+    if not (fitsSigned 21 pages) then invalidArg "pageDelta" "ADRP pageDelta out of range"
+    let v = uint32 pages
+    0x90000000u ||| ((v &&& 3u) <<< 29) ||| (((v >>> 2) &&& 0x7FFFFu) <<< 5) ||| r5 rd
+
+/// ADD (immediate, shifted left by 12 bits): Rd = Rn + (imm12 << 12).
+let addImm12Shift is64 rd rn (imm12: int) =
+    if imm12 < 0 || imm12 > 4095 then invalidArg "imm12" "addImm12Shift out of range"
+    sfBit is64 ||| 0x11400000u ||| (u imm12 <<< 10) ||| (r5 rn <<< 5) ||| r5 rd
 
 /// Kinds of PC-relative instruction `setPcRelOffset` can retarget.
 type PcRel =
@@ -706,6 +724,8 @@ let yieldHint () = 0xD503203Fu
 let mrsCntvct rt = 0xD53BE040u ||| r5 rt
 /// MRS Xt, CNTFRQ_EL0
 let mrsCntfrq rt = 0xD53BE000u ||| r5 rt
+/// MRS Xt, TPIDR_EL0 (ARM64 thread pointer register for TLS)
+let mrsTpidrEl0 rt = 0xD53BD040u ||| r5 rt
 
 // ============================================================================
 // Floating point (scalar). `dbl` = true for D (double), false for S (single).

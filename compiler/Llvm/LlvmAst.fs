@@ -432,6 +432,7 @@ type LlvmConst =
     | CUndef of LlvmType
     | CPoison of LlvmType
     | CInt of bits: int * value: int64
+    | CInt128 of lo: uint64 * hi: uint64
     | CFloat32 of bits: uint32 * value: float32
     | CFloat64 of bits: uint64 * value: float
     | CAggregate of LlvmType * elemValIds: int[]
@@ -443,12 +444,27 @@ type LlvmConst =
     | CExprCmp of isFloat: bool * pred: int * lhs: int * rhs: int
     | CExprSelect of cond: int * trueVal: int * falseVal: int * ty: LlvmType
 
+type LlvmParamAttr =
+    { ByValTy: LlvmType option
+      SRetTy: LlvmType option }
+
+[<Struct>]
+type LlvmDebugLoc =
+    { FileIdx: int
+      Line: int
+      Column: int }
+
 type LlvmMetadata =
     | MdNull
     | MdString of string
     | MdValue of ty: LlvmType * valId: int
     | MdNode of int[]
     | MdDistinctNode of int[]
+    | MdFile of fileNameMd: int * dirNameMd: int
+    | MdCompileUnit of fileMd: int
+    | MdSubprogram of scopeMd: int * nameMd: int * fileMd: int * line: int
+    | MdLexicalBlock of scopeMd: int * fileMd: int * line: int
+    | MdLocation of line: int * col: int * scopeMd: int
 
 type LlvmGlobal =
     { ValueId: int
@@ -459,7 +475,8 @@ type LlvmGlobal =
       InitValId: int
       Align: int
       Linkage: int
-      Section: string }
+      Section: string
+      ThreadLocalMode: int }
 
 type LlvmAlias =
     { ValueId: int
@@ -480,13 +497,14 @@ type LlvmInstOp =
     | IExtractVal of agg: int * indices: int[]
     | IInsertVal of agg: int * elt: int * indices: int[]
     | IAlloca of elemTy: LlvmType * countVal: int option * align: int
-    | ILoad of ptrVal: int * elemTy: LlvmType * align: int * isVolatile: bool
-    | IStore of ptrVal: int * valId: int * align: int * isVolatile: bool
+    | ILoad of ptrVal: int * elemTy: LlvmType * align: int * isVolatile: bool * atomicOrder: int
+    | IStore of ptrVal: int * valId: int * align: int * isVolatile: bool * atomicOrder: int
     | IGep of inbounds: bool * sourceElemTy: LlvmType * basePtr: int * indices: int[]
-    | IAtomicRmw of binOp: int * ptrVal: int * valId: int
-    | ICmpXchg of ptrVal: int * cmpVal: int * newVal: int
-    | IFence
-    | ICall of calleeValId: int * fnTy: LlvmType option * args: int[]
+    | IAtomicRmw of binOp: int * ptrVal: int * valId: int * order: int
+    | ICmpXchg of ptrVal: int * cmpVal: int * newVal: int * succOrder: int * failOrder: int * isWeak: bool
+    | IFence of order: int
+    | IVaArg of vaListPtr: int * elemTy: LlvmType
+    | ICall of calleeValId: int * fnTy: LlvmType option * args: int[] * argAttrs: LlvmParamAttr[]
     | IFreeze of srcVal: int
     | IPhi of ty: LlvmType * incoming: (int * int)[]
 
@@ -494,14 +512,15 @@ type LlvmInst =
     { Index: int
       ResultValId: int        // -1 for void instructions
       ResultTy: LlvmType
-      Op: LlvmInstOp }
+      Op: LlvmInstOp
+      mutable DebugLoc: LlvmDebugLoc }
 
 type LlvmTerm =
     | TRet of valOpt: int option
     | TBr of targetBB: int
     | TCondBr of condVal: int * trueBB: int * falseBB: int
     | TSwitch of condVal: int * defaultBB: int * cases: (int64 * int)[]
-    | TInvoke of calleeValId: int * fnTy: LlvmType option * args: int[] * resultValId: int * resultTy: LlvmType * normalBB: int * unwindBB: int
+    | TInvoke of calleeValId: int * fnTy: LlvmType option * args: int[] * argAttrs: LlvmParamAttr[] * resultValId: int * resultTy: LlvmType * normalBB: int * unwindBB: int
     | TUnreachable
 
 type LlvmBlock =
@@ -523,6 +542,7 @@ type LlvmFunc =
       mutable Name: string
       RetTy: LlvmType
       ParamTys: LlvmType[]
+      ParamAttrs: LlvmParamAttr[]
       IsVarArg: bool
       IsProto: bool
       Linkage: int
@@ -542,9 +562,13 @@ type LlvmModule =
       Functions: LlvmFunc[]
       ModuleValues: LlvmValueDef[]
       Metadata: LlvmMetadata[]
-      NamedMetadata: Dictionary<string, int[]> }
+      NamedMetadata: Dictionary<string, int[]>
+      SourceFiles: string[] }
 
 module LlvmAst =
+    let emptyParamAttr : LlvmParamAttr = { ByValTy = None; SRetTy = None }
+    let noDebugLoc : LlvmDebugLoc = { FileIdx = -1; Line = 0; Column = 0 }
+
     let valueDefType (v: LlvmValueDef) (globals: LlvmGlobal[]) (aliases: LlvmAlias[]) (funcs: LlvmFunc[]) : LlvmType =
         match v with
         | VGlobal gi ->
@@ -563,6 +587,7 @@ module LlvmAst =
             match c with
             | CZero t | CUndef t | CPoison t | CAggregate(t, _) | CDataVec(t, _) -> t
             | CInt(b, _) -> TyInt b
+            | CInt128 _ -> TyInt 128
             | CFloat32 _ -> TyFloat
             | CFloat64 _ -> TyDouble
             | CString bs -> TyArray(bs.Length, TyInt 8)
@@ -575,18 +600,18 @@ module LlvmAst =
 
     let instUses (op: LlvmInstOp) : int[] =
         match op with
-        | IBinOp(_, a, b, _) | ICmp(_, _, a, b) | IExtractElt(a, b) | IAtomicRmw(_, a, b) -> [| a; b |]
-        | IUnOp(_, a, _) | ICast(_, a, _) | IExtractVal(a, _) | ILoad(a, _, _, _) | IFreeze a -> [| a |]
-        | ISelect(c, t, f) | IInsertElt(c, t, f) | IShuffleVec(c, t, f) | ICmpXchg(c, t, f) -> [| c; t; f |]
-        | IInsertVal(a, e, _) | IStore(a, e, _, _) -> [| a; e |]
+        | IBinOp(_, a, b, _) | ICmp(_, _, a, b) | IExtractElt(a, b) | IAtomicRmw(_, a, b, _) -> [| a; b |]
+        | IUnOp(_, a, _) | ICast(_, a, _) | IExtractVal(a, _) | ILoad(a, _, _, _, _) | IFreeze a | IVaArg(a, _) -> [| a |]
+        | ISelect(c, t, f) | IInsertElt(c, t, f) | IShuffleVec(c, t, f) | ICmpXchg(c, t, f, _, _, _) -> [| c; t; f |]
+        | IInsertVal(a, e, _) | IStore(a, e, _, _, _) -> [| a; e |]
         | IAlloca(_, Some cnt, _) -> [| cnt |]
-        | IAlloca(_, None, _) | IFence -> [||]
+        | IAlloca(_, None, _) | IFence _ -> [||]
         | IGep(_, _, bp, idxs) ->
             let arr = Array.zeroCreate<int> (1 + idxs.Length)
             arr.[0] <- bp
             for i = 0 to idxs.Length - 1 do arr.[1 + i] <- idxs.[i]
             arr
-        | ICall(callee, _, args) ->
+        | ICall(callee, _, args, _) ->
             let arr = Array.zeroCreate<int> (1 + args.Length)
             arr.[0] <- callee
             for i = 0 to args.Length - 1 do arr.[1 + i] <- args.[i]
@@ -596,7 +621,7 @@ module LlvmAst =
     let termUses (term: LlvmTerm) : int[] =
         match term with
         | TRet (Some v) | TCondBr(v, _, _) | TSwitch(v, _, _) -> [| v |]
-        | TInvoke(callee, _, args, _, _, _, _) ->
+        | TInvoke(callee, _, args, _, _, _, _, _) ->
             let arr = Array.zeroCreate<int> (1 + args.Length)
             arr.[0] <- callee
             for i = 0 to args.Length - 1 do arr.[1 + i] <- args.[i]
@@ -616,6 +641,6 @@ module LlvmAst =
             addU defB
             for _, cb in cases do addU cb
             out.ToArray()
-        | TInvoke(_, _, _, _, _, normalBB, unwindBB) ->
+        | TInvoke(_, _, _, _, _, _, normalBB, unwindBB) ->
             if normalBB = unwindBB then [| normalBB |] else [| normalBB; unwindBB |]
         | TRet _ | TUnreachable -> [||]

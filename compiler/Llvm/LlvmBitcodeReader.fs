@@ -31,6 +31,10 @@ module LlvmBitcodeReader =
     [<Literal>]
     let private ModuleBlockId = 8
     [<Literal>]
+    let private ParamAttrBlockId = 9
+    [<Literal>]
+    let private ParamAttrGroupBlockId = 10
+    [<Literal>]
     let private ConstantsBlockId = 11
     [<Literal>]
     let private FunctionBlockId = 12
@@ -376,11 +380,19 @@ module LlvmBitcodeReader =
                 | 4 -> // CST_CODE_INTEGER
                     let v = if ops.Length > 0 then decodeSignRotated ops.[0] else 0L
                     let bits = match curTy with TyInt b -> b | _ -> 32
-                    values.Add(VConst(CInt(bits, v)))
+                    if bits > 64 then
+                        let hi = if v < 0L then 0xFFFFFFFFFFFFFFFFUL else 0UL
+                        values.Add(VConst(CInt128(uint64 v, hi)))
+                    else
+                        values.Add(VConst(CInt(bits, v)))
                 | 5 -> // CST_CODE_WIDE_INTEGER
-                    let v = if ops.Length > 0 then decodeSignRotated ops.[0] else 0L
-                    let bits = match curTy with TyInt b -> b | _ -> 64
-                    values.Add(VConst(CInt(bits, v)))
+                    let lo = if ops.Length > 0 then decodeSignRotated ops.[0] else 0L
+                    let hi = if ops.Length > 1 then decodeSignRotated ops.[1] else 0L
+                    let bits = match curTy with TyInt b -> b | _ -> 128
+                    if bits > 64 then
+                        values.Add(VConst(CInt128(uint64 lo, uint64 hi)))
+                    else
+                        values.Add(VConst(CInt(bits, lo)))
                 | 6 -> // CST_CODE_FLOAT
                     let raw = if ops.Length > 0 then ops.[0] else 0UL
                     match curTy with
@@ -500,6 +512,33 @@ module LlvmBitcodeReader =
                     let refs = Array.init ops.Length (fun i -> int ops.[i])
                     namedMds.[pendingName] <- refs
                     pendingName <- ""
+                | 12 -> // METADATA_LOCATION: [isDistinct, line, col, scope(+1), ...]
+                    let line = if ops.Length > 1 then int ops.[1] else 0
+                    let col = if ops.Length > 2 then int ops.[2] else 0
+                    let scope = if ops.Length > 3 then int ops.[3] - 1 else -1
+                    mds.Add(MdLocation(line, col, scope))
+                | 16 -> // METADATA_FILE: [isDistinct, filename(+1), directory(+1), ...]
+                    let fnMd = if ops.Length > 1 then int ops.[1] - 1 else -1
+                    let dirMd = if ops.Length > 2 then int ops.[2] - 1 else -1
+                    mds.Add(MdFile(fnMd, dirMd))
+                | 17 -> // METADATA_COMPILE_UNIT: [isDistinct, lang, file(+1), ...]
+                    let fileMd = if ops.Length > 2 then int ops.[2] - 1 else -1
+                    mds.Add(MdCompileUnit fileMd)
+                | 18 -> // METADATA_SUBPROGRAM: [isDistinct, scope(+1), name(+1), linkageName(+1), file(+1), line, ...]
+                    let scopeMd = if ops.Length > 1 then int ops.[1] - 1 else -1
+                    let nameMd = if ops.Length > 2 then int ops.[2] - 1 else -1
+                    let fileMd = if ops.Length > 4 then int ops.[4] - 1 else -1
+                    let line = if ops.Length > 5 then int ops.[5] else 0
+                    mds.Add(MdSubprogram(scopeMd, nameMd, fileMd, line))
+                | 19 -> // METADATA_LEXICAL_BLOCK: [isDistinct, scope(+1), file(+1), line, col]
+                    let scopeMd = if ops.Length > 1 then int ops.[1] - 1 else -1
+                    let fileMd = if ops.Length > 2 then int ops.[2] - 1 else -1
+                    let line = if ops.Length > 3 then int ops.[3] else 0
+                    mds.Add(MdLexicalBlock(scopeMd, fileMd, line))
+                | 20 -> // METADATA_LEXICAL_BLOCK_FILE: [isDistinct, scope(+1), file(+1), discriminator]
+                    let scopeMd = if ops.Length > 1 then int ops.[1] - 1 else -1
+                    let fileMd = if ops.Length > 2 then int ops.[2] - 1 else -1
+                    mds.Add(MdLexicalBlock(scopeMd, fileMd, 0))
                 | 35 -> // METADATA_STRINGS
                     if ops.Length >= 2 then
                         let count = int ops.[0]
@@ -518,6 +557,120 @@ module LlvmBitcodeReader =
                 | _ -> mds.Add(MdNull)
             | BsSubBlock _ -> ()
 
+    let private parseParamAttrGroupBlock
+        (events: BsEvent[])
+        (types: LlvmType[])
+        (groups: Dictionary<int, int * LlvmParamAttr>) =
+        let getTy (idx: int) = if idx >= 0 && idx < types.Length then types.[idx] else TyVoid
+        for ev in events do
+            match ev with
+            | BsRecord(3, ops, _) when ops.Length >= 2 -> // PARAMATTR_GROUP_CODE_ENTRY
+                let grpId = int ops.[0]
+                let paramIdx = int (int32 (uint32 ops.[1]))
+                let mutable byValTy : LlvmType option = None
+                let mutable sretTy : LlvmType option = None
+                let mutable k = 2
+                while k < ops.Length do
+                    let kind = int ops.[k]
+                    k <- k + 1
+                    match kind with
+                    | 0 -> // Enum attr: [0, key]
+                        if k < ops.Length then
+                            let key = int ops.[k]
+                            if key = 3 then byValTy <- Some TyVoid
+                            elif key = 28 then sretTy <- Some TyVoid
+                            k <- k + 1
+                    | 1 -> // Int attr: [1, key, val]
+                        k <- k + 2
+                    | 3 -> // String attr: null-terminated
+                        while k < ops.Length && ops.[k] <> 0UL do k <- k + 1
+                        k <- k + 1
+                    | 4 -> // String + value attr: two null-terminated strings
+                        while k < ops.Length && ops.[k] <> 0UL do k <- k + 1
+                        k <- k + 1
+                        while k < ops.Length && ops.[k] <> 0UL do k <- k + 1
+                        k <- k + 1
+                    | 5 -> // Type attr (no explicit type): [5, key]
+                        if k < ops.Length then
+                            let key = int ops.[k]
+                            if key = 3 then byValTy <- Some TyVoid
+                            elif key = 28 then sretTy <- Some TyVoid
+                            k <- k + 1
+                    | 6 -> // Type attr (with explicit type): [6, key, tyIdx]
+                        if k + 1 < ops.Length then
+                            let key = int ops.[k]
+                            let ty = getTy (int ops.[k + 1])
+                            if key = 3 then byValTy <- Some ty
+                            elif key = 28 then sretTy <- Some ty
+                        k <- k + 2
+                    | _ ->
+                        // Unknown attr encoding (ConstantRange etc.): stop scanning this group safely
+                        k <- ops.Length
+                groups.[grpId] <- (paramIdx, { ByValTy = byValTy; SRetTy = sretTy })
+            | _ -> ()
+
+    let private parseParamAttrBlock
+        (events: BsEvent[])
+        (groups: Dictionary<int, int * LlvmParamAttr>)
+        (attrLists: ResizeArray<Dictionary<int, LlvmParamAttr>>) =
+        for ev in events do
+            match ev with
+            | BsRecord(2, ops, _) -> // PARAMATTR_CODE_ENTRY: [grpId0, grpId1, ...]
+                let m = Dictionary<int, LlvmParamAttr>()
+                for i = 0 to ops.Length - 1 do
+                    let gid = int ops.[i]
+                    match groups.TryGetValue gid with
+                    | true, (pIdx, attr) when pIdx >= 1 ->
+                        // Param indices in PARAMATTR_GROUP are 1-based for args (0 = return, -1 = func)
+                        m.[pIdx - 1] <- attr
+                    | _ -> ()
+                attrLists.Add m
+            | BsRecord(1, _, _) -> // PARAMATTR_CODE_ENTRY_OLD
+                attrLists.Add(Dictionary<int, LlvmParamAttr>())
+            | _ -> ()
+
+    let private extractParamAttrs (attrLists: ResizeArray<Dictionary<int, LlvmParamAttr>>) (attrListIdx1: int) (argCount: int) : LlvmParamAttr[] =
+        if attrListIdx1 <= 0 || attrListIdx1 > attrLists.Count || argCount <= 0 then [||]
+        else
+            let d = attrLists.[attrListIdx1 - 1]
+            if d.Count = 0 then [||]
+            else
+                Array.init argCount (fun i ->
+                    match d.TryGetValue i with
+                    | true, a -> a
+                    | _ -> LlvmAst.emptyParamAttr)
+
+    let private resolveDebugFileIdx
+        (mds: LlvmMetadata[])
+        (fileIdxByMd: Dictionary<int, int>)
+        (scopeMd0: int) : int =
+        let mutable cur = scopeMd0
+        let mutable depth = 0
+        let mutable found = -1
+        while found < 0 && depth < 16 && cur >= 0 && cur < mds.Length do
+            match mds.[cur] with
+            | MdFile _ ->
+                match fileIdxByMd.TryGetValue cur with
+                | true, fi -> found <- fi
+                | _ -> depth <- 16
+            | MdSubprogram(scopeMd, _, fileMd, _) ->
+                match fileIdxByMd.TryGetValue fileMd with
+                | true, fi -> found <- fi
+                | _ -> cur <- scopeMd
+            | MdLexicalBlock(scopeMd, fileMd, _) ->
+                match fileIdxByMd.TryGetValue fileMd with
+                | true, fi -> found <- fi
+                | _ -> cur <- scopeMd
+            | MdCompileUnit fileMd ->
+                match fileIdxByMd.TryGetValue fileMd with
+                | true, fi -> found <- fi
+                | _ -> depth <- 16
+            | MdLocation(_, _, scopeMd) ->
+                cur <- scopeMd
+            | _ -> depth <- 16
+            depth <- depth + 1
+        found
+
     // =========================================================================
     // 4. FUNCTION_BLOCK Decoder
     // =========================================================================
@@ -530,7 +683,10 @@ module LlvmBitcodeReader =
         (globals: LlvmGlobal[])
         (aliases: LlvmAlias[])
         (funcs: LlvmFunc[])
-        (modValues: ResizeArray<LlvmValueDef>) =
+        (modValues: ResizeArray<LlvmValueDef>)
+        (attrLists: ResizeArray<Dictionary<int, LlvmParamAttr>>)
+        (mds: LlvmMetadata[])
+        (fileIdxByMd: Dictionary<int, int>) =
         let getTy (idx: int) = if idx >= 0 && idx < types.Length then types.[idx] else TyVoid
         let values = ResizeArray<LlvmValueDef>(modValues.Count + fn.ParamTys.Length + 64)
         for i = 0 to modValues.Count - 1 do values.Add(modValues.[i])
@@ -620,17 +776,21 @@ module LlvmBitcodeReader =
 
         let mutable curBB = 0
         let mutable totalInstrs = 0
+        let mutable lastInst : LlvmInst option = None
+        let mutable lastDebugLoc = LlvmAst.noDebugLoc
 
         let emitInst (resId: int) (resTy: LlvmType) (op: LlvmInstOp) =
             ensureBlocks (curBB + 1)
-            let ins = { Index = totalInstrs; ResultValId = resId; ResultTy = resTy; Op = op }
+            let ins = { Index = totalInstrs; ResultValId = resId; ResultTy = resTy; Op = op; DebugLoc = LlvmAst.noDebugLoc }
             totalInstrs <- totalInstrs + 1
             bbInstrs.[curBB].Add(ins)
+            lastInst <- Some ins
 
         let emitTerm (term: LlvmTerm) =
             ensureBlocks (curBB + 1)
             bbTerms.[curBB] <- term
             curBB <- curBB + 1
+            lastInst <- None
 
         for ev in events do
             match ev with
@@ -816,7 +976,8 @@ module LlvmBitcodeReader =
                         emitTerm (TSwitch(condVal, defaultBB, cases.ToArray()))
                 | 13 -> // FUNC_CODE_INST_INVOKE: [attr, ccInfo, normalBB, unwindBB, (fnty?), callee, args...]
                     if ops.Length >= 5 then
-                        p <- 1 // skip paramAttr
+                        let attrListIdx = int ops.[0]
+                        p <- 1
                         let ccInfo = ops.[p]
                         p <- p + 1
                         let normalBB = int ops.[p]
@@ -863,7 +1024,9 @@ module LlvmBitcodeReader =
                             match retTy with
                             | TyVoid -> -1
                             | _ -> assignInstrValue retTy
-                        emitTerm (TInvoke(calleeVal, resolvedFnTy, args.ToArray(), resId, retTy, normalBB, unwindBB))
+                        let argArr = args.ToArray()
+                        let callAttrs = extractParamAttrs attrLists attrListIdx argArr.Length
+                        emitTerm (TInvoke(calleeVal, resolvedFnTy, argArr, callAttrs, resId, retTy, normalBB, unwindBB))
                 | 15 | 39 -> // FUNC_CODE_INST_UNREACHABLE (15) / RESUME (39)
                     emitTerm TUnreachable
                 | 16 -> // FUNC_CODE_INST_PHI: [ty, (val_signed_rel, bb)...]
@@ -918,23 +1081,41 @@ module LlvmBitcodeReader =
                             LlvmType.unwrapPtrPointee ptrTy
                     let alignEnc = if p < ops.Length then ops.[p] else 0UL
                     p <- p + 1
-                    let isVol = isAtomic || (p < ops.Length && ops.[p] <> 0UL)
+                    let isVol = p < ops.Length && ops.[p] <> 0UL
+                    p <- p + 1
+                    let atomicOrder =
+                        if isAtomic then
+                            if p < ops.Length then int ops.[p] else 6
+                        else 0
                     let resId = assignInstrValue resTy
-                    emitInst resId resTy (ILoad(ptrVal, resTy, decodeAlign alignEnc, isVol))
-                | 24 | 44 | 42 -> // STORE_OLD (24) / STORE (44) / STOREATOMIC (42)
+                    emitInst resId resTy (ILoad(ptrVal, resTy, decodeAlign alignEnc, isVol || isAtomic, atomicOrder))
+                | 23 -> // FUNC_CODE_INST_VAARG: [valistTy, valistVal, resTy]
+                    if ops.Length >= 3 then
+                        let vaListTy = getTy (int ops.[0])
+                        p <- 1
+                        let vaListVal = readValWithKnownTy ops vaListTy
+                        let resTy = if p < ops.Length then getTy (int ops.[p]) else TyInt 64
+                        let resId = assignInstrValue resTy
+                        emitInst resId resTy (IVaArg(vaListVal, resTy))
+                | 24 | 44 | 42 | 45 -> // STORE_OLD (24) / STORE (44) / STOREATOMIC_OLD (42) / STOREATOMIC (45)
                     p <- 0
                     let ptrVal, ptrTy = readValAndTy ops
-                    let isAtomic = (code = 42)
+                    let isAtomic = (code = 42 || code = 45)
                     let valId =
-                        if code = 44 || code = 42 then
+                        if code = 44 || code = 45 then
                             let v, _ = readValAndTy ops
                             v
                         else
                             readValWithKnownTy ops (LlvmType.unwrapPtrPointee ptrTy)
                     let alignEnc = if p < ops.Length then ops.[p] else 0UL
                     p <- p + 1
-                    let isVol = isAtomic || (p < ops.Length && ops.[p] <> 0UL)
-                    emitInst -1 TyVoid (IStore(ptrVal, valId, decodeAlign alignEnc, isVol))
+                    let isVol = p < ops.Length && ops.[p] <> 0UL
+                    p <- p + 1
+                    let atomicOrder =
+                        if isAtomic then
+                            if p < ops.Length then int ops.[p] else 6
+                        else 0
+                    emitInst -1 TyVoid (IStore(ptrVal, valId, decodeAlign alignEnc, isVol || isAtomic, atomicOrder))
                 | 26 -> // FUNC_CODE_INST_EXTRACTVAL: [agg, idx0, ...]
                     p <- 0
                     let agg, aggTy = readValAndTy ops
@@ -954,9 +1135,14 @@ module LlvmBitcodeReader =
                     let idxs = Array.init (ops.Length - p) (fun k -> int ops.[p + k])
                     let resId = assignInstrValue aggTy
                     emitInst resId aggTy (IInsertVal(agg, elt, idxs))
+                | 33 -> // FUNC_CODE_DEBUG_LOC_AGAIN
+                    match lastInst with
+                    | Some ins when lastDebugLoc.Line > 0 -> ins.DebugLoc <- lastDebugLoc
+                    | _ -> ()
                 | 34 -> // FUNC_CODE_INST_CALL
                     if ops.Length >= 3 then
-                        p <- 1 // skip paramAttr
+                        let attrListIdx = int ops.[0]
+                        p <- 1
                         let ccInfo = ops.[p]
                         p <- p + 1
                         // Bit 17 = hasFastMathFlags (precedes explicit fnTy!)
@@ -1002,9 +1188,23 @@ module LlvmBitcodeReader =
                             match retTy with
                             | TyVoid -> -1
                             | _ -> assignInstrValue retTy
-                        emitInst resId retTy (ICall(calleeVal, resolvedFnTy, args.ToArray()))
-                | 36 -> // FUNC_CODE_INST_FENCE
-                    emitInst -1 TyVoid IFence
+                        let argArr = args.ToArray()
+                        let callAttrs = extractParamAttrs attrLists attrListIdx argArr.Length
+                        emitInst resId retTy (ICall(calleeVal, resolvedFnTy, argArr, callAttrs))
+                | 35 -> // FUNC_CODE_DEBUG_LOC: [line, col, scope(+1), inlinedAt(+1), ...]
+                    if ops.Length >= 3 then
+                        let line = int ops.[0]
+                        let col = int ops.[1]
+                        let scopeMd = int ops.[2] - 1
+                        let fIdx = resolveDebugFileIdx mds fileIdxByMd scopeMd
+                        let loc = { FileIdx = (if fIdx >= 0 then fIdx else 0); Line = line; Column = col }
+                        lastDebugLoc <- loc
+                        match lastInst with
+                        | Some ins when line > 0 -> ins.DebugLoc <- loc
+                        | _ -> ()
+                | 36 -> // FUNC_CODE_INST_FENCE: [ordering, syncScope]
+                    let order = if ops.Length > 0 then int ops.[0] else 6
+                    emitInst -1 TyVoid (IFence order)
                 | 38 | 52 | 59 -> // ATOMICRMW_OLD (38) / ATOMICRMW_OLD2 (52) / ATOMICRMW (59, LLVM 11-18)
                     p <- 0
                     let ptrVal, ptrTy = readValAndTy ops
@@ -1014,8 +1214,12 @@ module LlvmBitcodeReader =
                             let et = LlvmType.unwrapPtrPointee ptrTy
                             readValWithKnownTy ops et, et
                     let binOp = if p < ops.Length then int ops.[p] else RmwAdd
+                    p <- p + 1
+                    // next ops: isVol, ordering, syncScope, (align?)
+                    if p < ops.Length then p <- p + 1 // skip isVol
+                    let order = if p < ops.Length then int ops.[p] else 6
                     let resId = assignInstrValue valTy
-                    emitInst resId valTy (IAtomicRmw(binOp, ptrVal, valId))
+                    emitInst resId valTy (IAtomicRmw(binOp, ptrVal, valId, order))
                 | 37 | 46 -> // CMPXCHG_OLD (37) / CMPXCHG (46)
                     p <- 0
                     let ptrVal, ptrTy = readValAndTy ops
@@ -1025,10 +1229,17 @@ module LlvmBitcodeReader =
                             let et = LlvmType.unwrapPtrPointee ptrTy
                             readValWithKnownTy ops et, et
                     let newVal = readValWithKnownTy ops valTy
+                    if p < ops.Length then p <- p + 1 // skip isVol
+                    let succOrder = if p < ops.Length then int ops.[p] else 6
+                    p <- p + 1
+                    if p < ops.Length then p <- p + 1 // skip syncScope
+                    let failOrder = if p < ops.Length then int ops.[p] else succOrder
+                    p <- p + 1
+                    let isWeak = p < ops.Length && ops.[p] <> 0UL
                     let resTy = TyStruct("", false, [| valTy; TyInt 1 |])
                     let resId = assignInstrValue resTy
-                    emitInst resId resTy (ICmpXchg(ptrVal, cmpVal, newVal))
-                | 45 -> // FUNC_CODE_INST_LANDINGPAD: allocate value slot so subsequent IDs stay aligned!
+                    emitInst resId resTy (ICmpXchg(ptrVal, cmpVal, newVal, succOrder, failOrder, isWeak))
+                | 40 | 47 -> // FUNC_CODE_INST_LANDINGPAD_OLD (40) / LANDINGPAD (47): allocate value slot so subsequent IDs stay aligned!
                     if ops.Length >= 1 then
                         let lpTy = getTy (int ops.[0])
                         ignore (assignInstrValue lpTy)
@@ -1089,6 +1300,7 @@ module LlvmBitcodeReader =
                 let mutable triple = ""
                 let mutable dataLayout = ""
                 let mutable types : LlvmType[] = [||]
+                let mutable sourceFilename = ""
                 let sections = ResizeArray<string>()
                 let globals = ResizeArray<LlvmGlobal>()
                 let aliases = ResizeArray<LlvmAlias>()
@@ -1096,6 +1308,9 @@ module LlvmBitcodeReader =
                 let modValues = ResizeArray<LlvmValueDef>()
                 let mds = ResizeArray<LlvmMetadata>()
                 let namedMds = Dictionary<string, int[]>()
+                let paramAttrGroups = Dictionary<int, int * LlvmParamAttr>()
+                let paramAttrLists = ResizeArray<Dictionary<int, LlvmParamAttr>>()
+                let funcAttrIndices = ResizeArray<int>()
                 let funcBodies = ResizeArray<BsEvent[]>()
                 let valueSymtab = Dictionary<int, string>()
 
@@ -1111,6 +1326,7 @@ module LlvmBitcodeReader =
                         | 2 -> triple <- opsToAscii ops 0
                         | 3 -> dataLayout <- opsToAscii ops 0
                         | 5 -> sections.Add(opsToAscii ops 0) // MODULE_CODE_SECTIONNAME
+                        | 16 -> sourceFilename <- opsToAscii ops 0 // MODULE_CODE_SOURCE_FILENAME
                         | 7 -> // MODULE_CODE_GLOBALVAR
                             let mutable p = 0
                             let name =
@@ -1130,6 +1346,10 @@ module LlvmBitcodeReader =
                             let alignEnc = if p < ops.Length then ops.[p] else 0UL
                             p <- p + 1
                             let secIdx = if p < ops.Length then int ops.[p] else 0
+                            p <- p + 1
+                            let _visibility = if p < ops.Length then int ops.[p] else 0
+                            p <- p + 1
+                            let tlsMode = if p < ops.Length then int ops.[p] else 0
                             let isConst = (flags &&& 1UL) <> 0UL
                             let explicitType = (flags &&& 2UL) <> 0UL
                             let addrSpace = int (flags >>> 2)
@@ -1145,7 +1365,8 @@ module LlvmBitcodeReader =
                                   InitValId = initId
                                   Align = decodeAlign alignEnc
                                   Linkage = linkage
-                                  Section = getSection secIdx }
+                                  Section = getSection secIdx
+                                  ThreadLocalMode = tlsMode }
                             modValues.Add(VGlobal gi)
                         | 8 -> // MODULE_CODE_FUNCTION
                             let mutable p = 0
@@ -1162,17 +1383,21 @@ module LlvmBitcodeReader =
                             let isProto = p < ops.Length && ops.[p] <> 0UL
                             p <- p + 1
                             let linkage = if p < ops.Length then int ops.[p] else 0
+                            p <- p + 1
+                            let paramAttrIdx = if p < ops.Length then int ops.[p] else 0
                             let retTy, paramTys, isVarArg =
                                 match LlvmType.unwrapPtrPointee rawTy with
                                 | TyFunc(rt, pts, va) -> rt, pts, va
                                 | _ -> TyVoid, [||], false
                             let vid = modValues.Count
                             let fi = funcs.Count
+                            funcAttrIndices.Add paramAttrIdx
                             funcs.Add
                                 { ValueId = vid
                                   Name = name
                                   RetTy = retTy
                                   ParamTys = paramTys
+                                  ParamAttrs = [||]
                                   IsVarArg = isVarArg
                                   IsProto = isProto
                                   Linkage = linkage
@@ -1213,6 +1438,10 @@ module LlvmBitcodeReader =
                         match subBid with
                         | TypeBlockNewId ->
                             types <- parseTypeBlock subEvents
+                        | ParamAttrGroupBlockId ->
+                            parseParamAttrGroupBlock subEvents types paramAttrGroups
+                        | ParamAttrBlockId ->
+                            parseParamAttrBlock subEvents paramAttrGroups paramAttrLists
                         | ConstantsBlockId ->
                             parseConstantsBlock subEvents types modValues
                         | MetadataBlockId ->
@@ -1246,13 +1475,54 @@ module LlvmBitcodeReader =
                         | true, n -> funcs.[i].Name <- n
                         | _ -> ()
 
+                // Resolve DIFile metadata entries into deduplicated SourceFiles table
+                let mdsArr = mds.ToArray()
+                let sourceFiles = ResizeArray<string>()
+                let fileIdxByMd = Dictionary<int, int>()
+                let filePathToIdx = Dictionary<string, int>()
+                let getMdStr (id: int) : string =
+                    if id >= 0 && id < mdsArr.Length then
+                        match mdsArr.[id] with
+                        | MdString s -> s
+                        | _ -> ""
+                    else ""
+                for mi = 0 to mdsArr.Length - 1 do
+                    match mdsArr.[mi] with
+                    | MdFile(fnMd, dirMd) ->
+                        let fnStr = getMdStr fnMd
+                        let dirStr = getMdStr dirMd
+                        let fullPath =
+                            if fnStr.Length = 0 then ""
+                            elif fnStr.[0] = '/' || dirStr.Length = 0 then fnStr
+                            elif dirStr.[dirStr.Length - 1] = '/' then dirStr + fnStr
+                            else dirStr + "/" + fnStr
+                        if fullPath.Length > 0 then
+                            let fidx =
+                                match filePathToIdx.TryGetValue fullPath with
+                                | true, idx -> idx
+                                | _ ->
+                                    let idx = sourceFiles.Count
+                                    sourceFiles.Add fullPath
+                                    filePathToIdx.[fullPath] <- idx
+                                    idx
+                            fileIdxByMd.[mi] <- fidx
+                    | _ -> ()
+                if sourceFiles.Count = 0 && sourceFilename.Length > 0 then
+                    sourceFiles.Add sourceFilename
+
+                // Populate function ParamAttrs from PARAMATTR_BLOCK
                 let globalsArr = globals.ToArray()
                 let aliasesArr = aliases.ToArray()
-                let funcsArr = funcs.ToArray()
+                let funcsArr =
+                    Array.init funcs.Count (fun i ->
+                        let f = funcs.[i]
+                        let pa = extractParamAttrs paramAttrLists funcAttrIndices.[i] f.ParamTys.Length
+                        { f with ParamAttrs = pa })
+
                 let mutable bodyIdx = 0
                 for i = 0 to funcsArr.Length - 1 do
                     if not funcsArr.[i].IsProto && bodyIdx < funcBodies.Count then
-                        parseFunctionBlock funcsArr.[i] funcBodies.[bodyIdx] version types globalsArr aliasesArr funcsArr modValues
+                        parseFunctionBlock funcsArr.[i] funcBodies.[bodyIdx] version types globalsArr aliasesArr funcsArr modValues paramAttrLists mdsArr fileIdxByMd
                         bodyIdx <- bodyIdx + 1
 
                 Ok
@@ -1265,8 +1535,9 @@ module LlvmBitcodeReader =
                       Aliases = aliasesArr
                       Functions = funcsArr
                       ModuleValues = modValues.ToArray()
-                      Metadata = mds.ToArray()
-                      NamedMetadata = namedMds }
+                      Metadata = mdsArr
+                      NamedMetadata = namedMds
+                      SourceFiles = sourceFiles.ToArray() }
 
     let parseBitcode (bytes: byte[]) : Result<LlvmModule, string> =
         parseBitcodeSlice bytes 0 bytes.Length

@@ -69,6 +69,37 @@ let atomicStore w mem src = (current ()).AtomicStore(w, mem, src)
 let atomicRmw op w old mem src = (current ()).AtomicRmw(op, w, old, mem, src)
 let compareExchange w old mem expected desired = (current ()).CompareExchange(w, old, mem, expected, desired)
 let fence () = (current ()).Fence()
+
+let atomicLoadOrdered (order: MemOrder) (w: Width) (dst: Reg) (mem: Mem) : byte[] =
+    match Target.current with
+    | Target.X64 -> X64Masm.atomicLoadOrdered order w dst mem
+    | Target.Arm64 -> Arm64Masm.atomicLoadOrdered order w dst mem
+    | Target.Ppc64BE | Target.Ppc32BE -> (current ()).AtomicLoad(w, dst, mem)
+
+let atomicStoreOrdered (order: MemOrder) (w: Width) (mem: Mem) (src: Reg) : byte[] =
+    match Target.current with
+    | Target.X64 -> X64Masm.atomicStoreOrdered order w mem src
+    | Target.Arm64 -> Arm64Masm.atomicStoreOrdered order w mem src
+    | Target.Ppc64BE | Target.Ppc32BE -> (current ()).AtomicStore(w, mem, src)
+
+let fenceOrdered (order: MemOrder) : byte[] =
+    match Target.current with
+    | Target.X64 -> X64Masm.fenceOrdered order
+    | Target.Arm64 -> Arm64Masm.fenceOrdered order
+    | Target.Ppc64BE | Target.Ppc32BE ->
+        match order with
+        | Relaxed -> [||]
+        | _ -> (current ()).Fence()
+
+let atomicRmwOrdered (order: MemOrder) (op: AtomicOp) (w: Width) (old: Reg) (mem: Mem) (src: Reg) : byte[] =
+    match Target.current with
+    | Target.Arm64 -> Arm64Masm.atomicRmwOrdered order op w old mem src
+    | Target.X64 | Target.Ppc64BE | Target.Ppc32BE -> (current ()).AtomicRmw(op, w, old, mem, src)
+
+let compareExchangeOrdered (order: MemOrder) (isWeak: bool) (w: Width) (old: Reg) (mem: Mem) (expected: Reg) (desired: Reg) : byte[] =
+    match Target.current with
+    | Target.Arm64 -> Arm64Masm.compareExchangeOrdered order isWeak w old mem expected desired
+    | Target.X64 | Target.Ppc64BE | Target.Ppc32BE -> (current ()).CompareExchange(w, old, mem, expected, desired)
 let push regs = (current ()).Push(regs)
 let pushOps ops = (current ()).PushOps(ops)
 let pop regs = (current ()).Pop(regs)

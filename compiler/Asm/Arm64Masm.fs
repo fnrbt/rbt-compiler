@@ -873,6 +873,54 @@ type Arm64Masm() =
             | AOr -> c.E(A.ldsetal acc rs ro rn)
             | AXor -> c.E(A.ldeoral acc rs ro rn)
             | AXchg -> c.E(A.swpal acc rs ro rn)
+            | ANand | AMax | AMin | AUMax | AUMin ->
+                c.E(A.movReg true X14 rn)
+                // Copy/extend rs into X17 before the loop so `old = src` aliasing is impossible.
+                let isSigned = op = AMax || op = AMin
+                match op with
+                | ANand -> c.E(A.movReg true X17 rs)
+                | _ ->
+                    if isSigned then
+                        match acc with
+                        | 1 -> c.E(A.sxtb true X17 rs)
+                        | 2 -> c.E(A.sxth true X17 rs)
+                        | 4 -> c.E(A.sxtw X17 rs)
+                        | _ -> c.E(A.movReg true X17 rs)
+                    else
+                        match acc with
+                        | 1 -> c.E(A.uxtb X17 rs)
+                        | 2 -> c.E(A.uxth X17 rs)
+                        | 4 -> c.E(A.movReg false X17 rs)
+                        | _ -> c.E(A.movReg true X17 rs)
+                let loop = c.Count
+                c.E(A.ldaxr acc ro X14)
+                match op with
+                | ANand ->
+                    c.E(A.andReg true X15 ro X17)
+                    c.E(A.mvnReg true X15 X15)
+                | _ ->
+                    if isSigned then
+                        match acc with
+                        | 1 -> c.E(A.sxtb true X15 ro)
+                        | 2 -> c.E(A.sxth true X15 ro)
+                        | 4 -> c.E(A.sxtw X15 ro)
+                        | _ -> c.E(A.movReg true X15 ro)
+                    else
+                        match acc with
+                        | 1 -> c.E(A.uxtb X15 ro)
+                        | 2 -> c.E(A.uxth X15 ro)
+                        | 4 -> c.E(A.movReg false X15 ro)
+                        | _ -> c.E(A.movReg true X15 ro)
+                    c.E(A.cmpReg true X15 X17)
+                    let cond =
+                        match op with
+                        | AMax -> AC.GT
+                        | AMin -> AC.LT
+                        | AUMax -> AC.HI
+                        | _ -> AC.LO
+                    c.E(A.csel true X15 X15 X17 cond)
+                c.E(A.stlxr acc X16 X15 X14)
+                c.E(A.cbnz false X16 ((loop - c.Count) * 4))
             c.Bytes
 
         member _.CompareExchange(w, old, mem, expected, desired) =
@@ -1082,3 +1130,118 @@ let shiftedAlu (op: AluOp) (w: Width) (dst: Reg) (a: Reg) (b: Reg) (sh: A.Shift)
         | _ -> invalidArg "op" "Arm64Masm.shiftedAlu: unsupported op")
 
 let instance = Arm64Masm() :> IMasm
+
+/// Ordered atomic load on ARM64: Relaxed uses plain ldr; Acquire/SeqCst use ldar.
+let atomicLoadOrdered (order: MemOrder) (w: Width) (dst: Reg) (mem: Mem) : byte[] =
+    match order with
+    | Relaxed -> instance.Load(w, false, dst, mem)
+    | _ -> instance.AtomicLoad(w, dst, mem)
+
+/// Ordered atomic store on ARM64: Relaxed uses plain str; Release/SeqCst use stlr.
+let atomicStoreOrdered (order: MemOrder) (w: Width) (mem: Mem) (src: Reg) : byte[] =
+    match order with
+    | Relaxed -> instance.Store(w, mem, src)
+    | _ -> instance.AtomicStore(w, mem, src)
+
+/// Ordered memory fence on ARM64: Acquire=dmb ishld, Release=dmb ishst, AcqRel/SeqCst=dmb ish.
+let fenceOrdered (order: MemOrder) : byte[] =
+    match order with
+    | Relaxed -> [||]
+    | Acquire -> single (A.dmbIshLd ())
+    | Release -> single (A.dmbIshSt ())
+    | AcqRel | SeqCst -> single (A.dmbIsh ())
+
+/// Ordered ARMv8.0-compatible LL/SC atomic RMW (`ldaxr`/`ldxr` + `stlxr`/`stxr`) supporting
+/// all 11 C11 operations across 8/16/32/64-bit widths with exact memory ordering.
+let atomicRmwOrdered (order: MemOrder) (op: AtomicOp) (w: Width) (old: Reg) (mem: Mem) (src: Reg) : byte[] =
+    let c = Code()
+    let acc = Width.bytes w
+    let rn = eaReg c mem
+    c.E(A.movReg true X14 rn)
+    let rs = gp src
+    let ro = gp old
+    let isAcquire = match order with Acquire | AcqRel | SeqCst -> true | _ -> false
+    let isRelease = match order with Release | AcqRel | SeqCst -> true | _ -> false
+    let isSigned = op = AMax || op = AMin
+    let extInto dst r =
+        if isSigned then
+            match acc with
+            | 1 -> c.E(A.sxtb true dst r)
+            | 2 -> c.E(A.sxth true dst r)
+            | 4 -> c.E(A.sxtw dst r)
+            | _ -> c.E(A.movReg true dst r)
+        else
+            match acc with
+            | 1 -> c.E(A.uxtb dst r)
+            | 2 -> c.E(A.uxth dst r)
+            | 4 -> c.E(A.movReg false dst r)
+            | _ -> c.E(A.movReg true dst r)
+    match op with
+    | AMax | AMin | AUMax | AUMin -> extInto X17 rs
+    | _ -> c.E(A.movReg true X17 rs)
+    let loop = c.Count
+    c.E(if isAcquire then A.ldaxr acc ro X14 else A.ldxr acc ro X14)
+    match op with
+    | AAdd -> c.E(A.addReg true X15 ro X17)
+    | ASub -> c.E(A.subReg true X15 ro X17)
+    | AAnd -> c.E(A.andReg true X15 ro X17)
+    | ANand ->
+        c.E(A.andReg true X15 ro X17)
+        c.E(A.mvnReg true X15 X15)
+    | AOr -> c.E(A.orrReg true X15 ro X17)
+    | AXor -> c.E(A.eorReg true X15 ro X17)
+    | AXchg -> c.E(A.movReg true X15 X17)
+    | AMax | AMin | AUMax | AUMin ->
+        extInto X15 ro
+        c.E(A.cmpReg true X15 X17)
+        let cond =
+            match op with
+            | AMax -> AC.GT
+            | AMin -> AC.LT
+            | AUMax -> AC.HI
+            | _ -> AC.LO
+        c.E(A.csel true X15 X15 X17 cond)
+    c.E(if isRelease then A.stlxr acc X16 X15 X14 else A.stxr acc X16 X15 X14)
+    c.E(A.cbnz false X16 ((loop - c.Count) * 4))
+    c.Bytes
+
+/// Ordered ARMv8.0-compatible LL/SC compare-and-exchange (`ldaxr`/`ldxr` + `stlxr`/`stxr` + `clrex`).
+/// Always retries spurious LL/SC store-exclusive failures so `old == expected` accurately reflects
+/// whether the exchange succeeded (valid for both strong and weak C11/LLVM `cmpxchg`).
+let compareExchangeOrdered (order: MemOrder) (_isWeak: bool) (w: Width) (old: Reg) (mem: Mem) (expected: Reg) (desired: Reg) : byte[] =
+    let c = Code()
+    let acc = Width.bytes w
+    let rn = eaReg c mem
+    c.E(A.movReg true X14 rn)
+    let re = gp expected
+    match acc with
+    | 1 -> c.E(A.uxtb X17 re)
+    | 2 -> c.E(A.uxth X17 re)
+    | 4 -> c.E(A.movReg false X17 re)
+    | _ -> c.E(A.movReg true X17 re)
+    c.E(A.movReg true X15 (gp desired))
+    let ro = gp old
+    let isAcquire = match order with Acquire | AcqRel | SeqCst -> true | _ -> false
+    let isRelease = match order with Release | AcqRel | SeqCst -> true | _ -> false
+    let loop = c.Count
+    c.E(if isAcquire then A.ldaxr acc ro X14 else A.ldxr acc ro X14)
+    c.E(A.cmpReg true ro X17)
+    c.E(A.bcond AC.NE (3 * 4))
+    c.E(if isRelease then A.stlxr acc X16 X15 X14 else A.stxr acc X16 X15 X14)
+    c.E(A.cbnz false X16 ((loop - c.Count) * 4))
+    c.E(A.b (2 * 4))
+    c.E(A.clrex ())
+    c.Bytes
+
+/// Emit ARM64 Local-Exec TLS address materialization:
+///   mrs Xd, tpidr_el0
+///   add Xd, Xd, #0, lsl #12   ; R_AARCH64_TLSLE_ADD_TPREL_HI12
+///   add Xd, Xd, #0            ; R_AARCH64_TLSLE_ADD_TPREL_LO12_NC
+let tlsLocalExec (dst: Reg) : byte[] * Site * Site =
+    let rd = gp dst
+    let bytes =
+        A.toBytesArray
+            [| A.mrsTpidrEl0 rd
+               A.addImm12Shift true rd rd 0
+               A.addImm true rd rd 0 |]
+    bytes, { Kind = AddressOf; Pos = 4 }, { Kind = AddressOf; Pos = 8 }

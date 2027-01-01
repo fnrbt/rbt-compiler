@@ -1275,9 +1275,20 @@ type Ppc64Masm() =
             | AAdd -> c.E(P.add SCR0 ro rs)
             | ASub -> c.E(P.subf SCR0 rs ro)
             | AAnd -> c.E(P.and_ SCR0 ro rs)
+            | ANand -> c.E(P.nand SCR0 ro rs)
             | AOr -> c.E(P.or_ SCR0 ro rs)
             | AXor -> c.E(P.xor_ SCR0 ro rs)
             | AXchg -> c.E(P.mr SCR0 rs)
+            | AMax | AMin | AUMax | AUMin ->
+                let isSigned = op = AMax || op = AMin
+                if isSigned then
+                    c.E(if is64 then P.cmpd 0 ro rs else P.cmpw 0 ro rs)
+                else
+                    c.E(if is64 then P.cmpld 0 ro rs else P.cmplw 0 ro rs)
+                c.E(P.mr SCR0 ro)
+                let keepRo = if op = AMax || op = AUMax then P.Cond.GE else P.Cond.LE
+                c.E(P.bcond keepRo 8)
+                c.E(P.mr SCR0 rs)
             c.E(if is64 then P.stdcx_dot SCR0 0 ea else P.stwcx_dot SCR0 0 ea)
             c.E(P.bcond P.Cond.NE ((loop - c.Count) * 4))
             c.E(P.isync ())
@@ -3280,9 +3291,17 @@ type Ppc32Masm() =
             | AAdd -> c.E(P.add SCR0 oLo sLo)
             | ASub -> c.E(P.subf SCR0 sLo oLo)
             | AAnd -> c.E(P.and_ SCR0 oLo sLo)
+            | ANand -> c.E(P.nand SCR0 oLo sLo)
             | AOr -> c.E(P.or_ SCR0 oLo sLo)
             | AXor -> c.E(P.xor_ SCR0 oLo sLo)
             | AXchg -> c.E(P.mr SCR0 sLo)
+            | AMax | AMin | AUMax | AUMin ->
+                let isSigned = op = AMax || op = AMin
+                c.E(if isSigned then P.cmpw 0 oLo sLo else P.cmplw 0 oLo sLo)
+                c.E(P.mr SCR0 oLo)
+                let keepRo = if op = AMax || op = AUMax then P.Cond.GE else P.Cond.LE
+                c.E(P.bcond keepRo 8)
+                c.E(P.mr SCR0 sLo)
             c.E(P.stwcx_dot SCR0 0 SCR1)
             c.E(P.bcond P.Cond.NE ((loop - c.Count) * 4))
             c.E(P.isync ())

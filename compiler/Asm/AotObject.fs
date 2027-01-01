@@ -129,6 +129,12 @@ type RelocKind =
     | CallRel
     | LeaRel
     | Abs64
+    /// x86-64 Local-Exec TLS offset (`R_X86_64_TPOFF32`, 32-bit signed immediate at `Site.Pos`).
+    | TlsTpoff32
+    /// ARM64 Local-Exec TLS high 12 bits (`R_AARCH64_TLSLE_ADD_TPREL_HI12` at `Site.Pos`).
+    | Arm64TlsHi12
+    /// ARM64 Local-Exec TLS low 12 bits (`R_AARCH64_TLSLE_ADD_TPREL_LO12_NC` at `Site.Pos`).
+    | Arm64TlsLo12
 
 /// Symbolic relocation inside a `.text` buffer.
 [<Struct>]
@@ -822,6 +828,9 @@ let private relocKindNameOf =
     | CallRel -> "CallRel"
     | LeaRel -> "LeaRel"
     | Abs64 -> "Abs64"
+    | TlsTpoff32 -> "TlsTpoff32"
+    | Arm64TlsHi12 -> "Arm64TlsHi12"
+    | Arm64TlsLo12 -> "Arm64TlsLo12"
 
 let private siteKindNameOf =
     function
@@ -831,26 +840,32 @@ let private siteKindNameOf =
     | AddressOf -> "AddressOf"
     | Imm64 -> "Imm64"
 
-/// Lower an x86-64 `AotModule` into an immutable Pure-PIC module with zero `.text`
+/// Lower an x86-64 or ARM64 `AotModule` into an immutable Pure-PIC module with zero `.text`
 /// relocations and a data-side `.got` table placed at a fixed page-aligned offset
 /// after `.text` and `.rodata`.
 ///
-/// - Internal `.text` / `.rodata` refs are resolved at compile time to RIP-relative
-///   displacements (10-byte `movabs` is rewritten in-place to 7-byte `lea [rip+disp32]`
-///   + 3-byte NOP so function extents and safepoint return PCs never shift).
-/// - Per-instance value slots (`perInstanceSlots`, e.g. `__rbt_dyn_func_base`,
-///   `__rbt_dyn_lit_base`, `__rbt_dinah_pic_base`, `__rbt_dinah_mod_ctx`) are placed
-///   in `.got` and addressed via `lea reg, [rip+disp32]` (leaving `.rodata` immutable).
-/// - External symbols (and `__rbt_functable`):
-///   - `CallRel` sites jump through an immutable 8-byte PLT stub (`jmp qword ptr [rip+disp32]; int3; int3`)
-///     appended after 16-byte-aligned `.text` (keeping every call site 5 bytes and preserving exact safepoint PCs).
-///   - `Abs64` (`movabs`) sites are rewritten in-place to 7-byte `mov reg, qword ptr [rip+disp32]` + 3-byte NOP.
-///   - `LeaRel` sites flip opcode `0x8D` (`lea`) -> `0x8B` (`mov`) to load from `.got`.
+/// - x86-64:
+///   - Internal `.text` / `.rodata` refs are resolved at compile time to RIP-relative
+///     displacements (10-byte `movabs` is rewritten in-place to 7-byte `lea [rip+disp32]`
+///     + 3-byte NOP so function extents and safepoint return PCs never shift).
+///   - Per-instance value slots (`perInstanceSlots`) are placed in `.got` and addressed
+///     via `lea reg, [rip+disp32]`.
+///   - External `CallRel` sites jump through an immutable 8-byte PLT stub; `Abs64`/`LeaRel`
+///     load from `.got` via `mov reg, [rip+disp32]`.
+/// - ARM64:
+///   - Internal `.text` / `.rodata` / per-instance `.got` `MovImm64Fixed` (16B) sites are
+///     rewritten in-place to `ADRP Xd, page; ADD Xd, Xd, #lo12; NOP; NOP` (preserving exact
+///     function extents and safepoint return PCs!).
+///   - External `MovImm64Fixed` (16B) sites are rewritten in-place to
+///     `ADRP Xd, got_page; LDR Xd, [Xd, #got_lo12]; NOP; NOP`.
+///   - Local `CallRel` (`BL`) / `LeaRel` (`ADR`) are patched directly; external `CallRel`
+///     sites branch to an immutable 16-byte ARM64 PLT veneer (`ADRP x16; LDR x16; BR x16; NOP`).
 let lowerToPurePicGot (perInstanceSlots: string list) (m: AotModule) : AotModule =
-    if m.Arch <> Js.Asm.Target.X64 then
-        failwithf "AotObject.lowerToPurePicGot: expected X64 module, got %s" (archNameOf m.Arch)
+    if m.Arch <> Js.Asm.Target.X64 && m.Arch <> Js.Asm.Target.Arm64 then
+        failwithf "AotObject.lowerToPurePicGot: expected X64 or Arm64 module, got %s" (archNameOf m.Arch)
     if m.IsPurePic then m
     else
+        let isArm64 = m.Arch = Js.Asm.Target.Arm64
 #if RBT
         let symByName = Dictionary<string, SymbolDef>()
 #else
@@ -961,98 +976,178 @@ let lowerToPurePicGot (perInstanceSlots: string list) (m: AotModule) : AotModule
 
         let origTextLen = m.Text.Length
         let pltBase = alignUp origTextLen 16
-        let finalTextLen = if pltList.Count = 0 then origTextLen else pltBase + pltList.Count * 8
+        let pltStride = if isArm64 then 16 else 8
+        let finalTextLen = if pltList.Count = 0 then origTextLen else pltBase + pltList.Count * pltStride
         let roOff = alignUp (max 1 finalTextLen) 4096
         let gotOff = alignUp (roOff + m.Rodata.Length) 4096
 
         let finalText = Array.zeroCreate<byte> finalTextLen
         for i = 0 to origTextLen - 1 do finalText.[i] <- m.Text.[i]
-        for i = origTextLen to finalTextLen - 1 do finalText.[i] <- 0xCCuy
 
-        let writeI32 (buf: byte[]) (pos: int) (v: int64) (what: string) =
-            if v < -2147483648L || v > 2147483647L then
-                failwithf "AotObject.lowerToPurePicGot: rel32 overflow (%d) for %s at .text+%d" v what pos
-            let i = int v
-            buf.[pos] <- byte (i &&& 0xFF)
-            buf.[pos + 1] <- byte ((i >>> 8) &&& 0xFF)
-            buf.[pos + 2] <- byte ((i >>> 16) &&& 0xFF)
-            buf.[pos + 3] <- byte ((i >>> 24) &&& 0xFF)
+        if isArm64 then
+            // Fill padding between origTextLen and pltBase with ARM64 NOPs
+            let mutable p = origTextLen
+            while p + 4 <= finalTextLen do
+                Js.Asm.Arm64Asm.writeWord finalText p (Js.Asm.Arm64Asm.nop ())
+                p <- p + 4
 
-        let patchMovAbsToRip (r: SymbolReloc) (opcode: byte) (targetOff: int) =
-            let pos = r.Site.Pos
-            if pos <> r.Offset || pos < 0 || pos > origTextLen - 10 ||
-               (finalText.[pos] &&& 0xFEuy) <> 0x48uy || (finalText.[pos + 1] &&& 0xF8uy) <> 0xB8uy then
-                failwithf "AotObject.lowerToPurePicGot: expected movabs for Abs64 at .text+%d (%s)" pos r.Symbol
-            let reg = (int (finalText.[pos] &&& 1uy) <<< 3) ||| int (finalText.[pos + 1] &&& 7uy)
-            finalText.[pos] <- if reg >= 8 then 0x4Cuy else 0x48uy
-            finalText.[pos + 1] <- opcode
-            finalText.[pos + 2] <- byte (((reg &&& 7) <<< 3) ||| 5)
-            writeI32 finalText (pos + 3) (int64 targetOff - int64 (pos + 7)) r.Symbol
-            finalText.[pos + 7] <- 0x0Fuy
-            finalText.[pos + 8] <- 0x1Fuy
-            finalText.[pos + 9] <- 0x00uy
+            let emitAdrpAddr (pos: int) (rd: int) (targetOff: int) (loadFromGot: bool) =
+                let pcPage = int64 pos &&& ~~~0xFFFL
+                let tgtPage = int64 targetOff &&& ~~~0xFFFL
+                let pageDelta = tgtPage - pcPage
+                let pageOff = targetOff &&& 0xFFF
+                Js.Asm.Arm64Asm.writeWord finalText pos (Js.Asm.Arm64Asm.adrp rd pageDelta)
+                if loadFromGot then
+                    if (pageOff &&& 7) <> 0 then
+                        failwithf "AotObject.lowerToPurePicGot(ARM64): GOT slot offset %d not 8-byte aligned" targetOff
+                    Js.Asm.Arm64Asm.writeWord finalText (pos + 4) (Js.Asm.Arm64Asm.ldrX rd rd pageOff)
+                else
+                    Js.Asm.Arm64Asm.writeWord finalText (pos + 4) (Js.Asm.Arm64Asm.addImm true rd rd pageOff)
 
-        // Emit immutable 8-byte PLT stubs: jmp qword ptr [rip + disp32]; int3; int3
-        for pltIdx = 0 to pltList.Count - 1 do
-            let gotSlot = pltList.[pltIdx]
-            let stubOff = pltBase + pltIdx * 8
-            finalText.[stubOff] <- 0xFFuy
-            finalText.[stubOff + 1] <- 0x25uy
-            let disp = int64 (gotOff + gotSlot * 8) - int64 (stubOff + 6)
-            writeI32 finalText (stubOff + 2) disp gotList.[gotSlot].Symbol
+            let patchArm64MovImm64 (r: SymbolReloc) (targetOff: int) (loadFromGot: bool) =
+                let pos = r.Site.Pos
+                if pos <> r.Offset || pos < 0 || pos > origTextLen - 16 || (pos &&& 3) <> 0 then
+                    failwithf "AotObject.lowerToPurePicGot(ARM64): invalid MovImm64Fixed site at .text+%d (%s)" pos r.Symbol
+                let w0 = Js.Asm.Arm64Asm.readWord finalText pos
+                let rd = int (w0 &&& 31u)
+                emitAdrpAddr pos rd targetOff loadFromGot
+                Js.Asm.Arm64Asm.writeWord finalText (pos + 8) (Js.Asm.Arm64Asm.nop ())
+                Js.Asm.Arm64Asm.writeWord finalText (pos + 12) (Js.Asm.Arm64Asm.nop ())
 
-        for act in actions do
-            match act with
-            | PatchCallPlt(r, pltIdx) ->
+            // Emit immutable 16-byte ARM64 PLT veneers: ADRP x16; LDR x16, [x16, #off]; BR x16; NOP
+            for pltIdx = 0 to pltList.Count - 1 do
+                let gotSlot = pltList.[pltIdx]
+                let stubOff = pltBase + pltIdx * 16
+                emitAdrpAddr stubOff 16 (gotOff + gotSlot * 8) true
+                Js.Asm.Arm64Asm.writeWord finalText (stubOff + 8) (Js.Asm.Arm64Asm.br 16)
+                Js.Asm.Arm64Asm.writeWord finalText (stubOff + 12) (Js.Asm.Arm64Asm.nop ())
+
+            for act in actions do
+                match act with
+                | PatchCallPlt(r, pltIdx) ->
+                    let stubOff = pltBase + pltIdx * 16
+                    Js.Asm.Arm64Asm.patchPcRel finalText r.Site.Pos (stubOff - r.Site.Pos)
+                | PatchLocalText(r, targetOff) ->
+                    match r.Kind, r.Site.Kind with
+                    | CallRel, (LongBranch | ShortBranch | TinyBranch)
+                    | LeaRel, AddressOf ->
+                        Js.Asm.Arm64Asm.patchPcRel finalText r.Site.Pos (targetOff - r.Site.Pos)
+                    | Abs64, Imm64 ->
+                        patchArm64MovImm64 r targetOff false
+                    | _ ->
+                        failwithf "AotObject.lowerToPurePicGot(ARM64): unsupported local .text reloc %s/%s for '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
+                | PatchLocalRodata(r, roSymOff) ->
+                    let targetOff = roOff + roSymOff
+                    match r.Kind, r.Site.Kind with
+                    | LeaRel, AddressOf ->
+                        Js.Asm.Arm64Asm.patchPcRel finalText r.Site.Pos (targetOff - r.Site.Pos)
+                    | Abs64, Imm64 ->
+                        patchArm64MovImm64 r targetOff false
+                    | _ ->
+                        failwithf "AotObject.lowerToPurePicGot(ARM64): unsupported local .rodata reloc %s/%s for '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
+                | PatchLeaGot(r, slot) ->
+                    let targetOff = gotOff + slot * 8
+                    match r.Kind, r.Site.Kind with
+                    | LeaRel, AddressOf ->
+                        Js.Asm.Arm64Asm.patchPcRel finalText r.Site.Pos (targetOff - r.Site.Pos)
+                    | Abs64, Imm64 ->
+                        patchArm64MovImm64 r targetOff false
+                    | _ ->
+                        failwithf "AotObject.lowerToPurePicGot(ARM64): unsupported GOT LEA reloc %s/%s for '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
+                | PatchLoadGot(r, slot) ->
+                    let targetOff = gotOff + slot * 8
+                    match r.Kind, r.Site.Kind with
+                    | Abs64, Imm64 ->
+                        patchArm64MovImm64 r targetOff true
+                    | _ ->
+                        failwithf "AotObject.lowerToPurePicGot(ARM64): unsupported GOT load reloc %s/%s for '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
+        else
+            for i = origTextLen to finalTextLen - 1 do finalText.[i] <- 0xCCuy
+
+            let writeI32 (buf: byte[]) (pos: int) (v: int64) (what: string) =
+                if v < -2147483648L || v > 2147483647L then
+                    failwithf "AotObject.lowerToPurePicGot: rel32 overflow (%d) for %s at .text+%d" v what pos
+                let i = int v
+                buf.[pos] <- byte (i &&& 0xFF)
+                buf.[pos + 1] <- byte ((i >>> 8) &&& 0xFF)
+                buf.[pos + 2] <- byte ((i >>> 16) &&& 0xFF)
+                buf.[pos + 3] <- byte ((i >>> 24) &&& 0xFF)
+
+            let patchMovAbsToRip (r: SymbolReloc) (opcode: byte) (targetOff: int) =
+                let pos = r.Site.Pos
+                if pos <> r.Offset || pos < 0 || pos > origTextLen - 10 ||
+                   (finalText.[pos] &&& 0xFEuy) <> 0x48uy || (finalText.[pos + 1] &&& 0xF8uy) <> 0xB8uy then
+                    failwithf "AotObject.lowerToPurePicGot: expected movabs for Abs64 at .text+%d (%s)" pos r.Symbol
+                let reg = (int (finalText.[pos] &&& 1uy) <<< 3) ||| int (finalText.[pos + 1] &&& 7uy)
+                finalText.[pos] <- if reg >= 8 then 0x4Cuy else 0x48uy
+                finalText.[pos + 1] <- opcode
+                finalText.[pos + 2] <- byte (((reg &&& 7) <<< 3) ||| 5)
+                writeI32 finalText (pos + 3) (int64 targetOff - int64 (pos + 7)) r.Symbol
+                finalText.[pos + 7] <- 0x0Fuy
+                finalText.[pos + 8] <- 0x1Fuy
+                finalText.[pos + 9] <- 0x00uy
+
+            // Emit immutable 8-byte PLT stubs: jmp qword ptr [rip + disp32]; int3; int3
+            for pltIdx = 0 to pltList.Count - 1 do
+                let gotSlot = pltList.[pltIdx]
                 let stubOff = pltBase + pltIdx * 8
-                writeI32 finalText r.Site.Pos (int64 stubOff - int64 (r.Site.Pos + 4)) r.Symbol
-            | PatchLocalText(r, targetOff) ->
-                match r.Kind, r.Site.Kind with
-                | CallRel, ShortBranch | CallRel, TinyBranch ->
-                    let disp = int64 targetOff - int64 (r.Site.Pos + 1)
-                    if disp < -128L || disp > 127L then
-                        failwithf "AotObject.lowerToPurePicGot: short branch overflow (%d) to '%s'" disp r.Symbol
-                    finalText.[r.Site.Pos] <- byte (int disp &&& 0xFF)
-                | CallRel, LongBranch | LeaRel, AddressOf ->
-                    writeI32 finalText r.Site.Pos (int64 targetOff - int64 (r.Site.Pos + 4)) r.Symbol
-                | Abs64, Imm64 ->
-                    patchMovAbsToRip r 0x8Duy targetOff
-                | _ ->
-                    failwithf "AotObject.lowerToPurePicGot: unsupported local .text reloc %s/%s for '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
-            | PatchLocalRodata(r, roSymOff) ->
-                let targetOff = roOff + roSymOff
-                match r.Kind, r.Site.Kind with
-                | LeaRel, AddressOf ->
-                    writeI32 finalText r.Site.Pos (int64 targetOff - int64 (r.Site.Pos + 4)) r.Symbol
-                | Abs64, Imm64 ->
-                    patchMovAbsToRip r 0x8Duy targetOff
-                | _ ->
-                    failwithf "AotObject.lowerToPurePicGot: unsupported local .rodata reloc %s/%s for '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
-            | PatchLeaGot(r, slot) ->
-                let targetOff = gotOff + slot * 8
-                match r.Kind, r.Site.Kind with
-                | LeaRel, AddressOf ->
-                    writeI32 finalText r.Site.Pos (int64 targetOff - int64 (r.Site.Pos + 4)) r.Symbol
-                | Abs64, Imm64 ->
-                    patchMovAbsToRip r 0x8Duy targetOff
-                | _ ->
-                    failwithf "AotObject.lowerToPurePicGot: unsupported GOT LEA reloc %s/%s for '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
-            | PatchLoadGot(r, slot) ->
-                let targetOff = gotOff + slot * 8
-                match r.Kind, r.Site.Kind with
-                | Abs64, Imm64 ->
-                    patchMovAbsToRip r 0x8Buy targetOff
-                | LeaRel, AddressOf ->
-                    let pos = r.Site.Pos
-                    if pos < 3 || pos > origTextLen - 4 ||
-                       (finalText.[pos - 3] &&& 0xFBuy) <> 0x48uy ||
-                       finalText.[pos - 2] <> 0x8Duy ||
-                       (finalText.[pos - 1] &&& 0xC7uy) <> 0x05uy then
-                        failwithf "AotObject.lowerToPurePicGot: expected RIP-relative lea for LeaRel at .text+%d (%s)" pos r.Symbol
-                    finalText.[pos - 2] <- 0x8Buy
-                    writeI32 finalText pos (int64 targetOff - int64 (pos + 4)) r.Symbol
-                | _ ->
-                    failwithf "AotObject.lowerToPurePicGot: unsupported GOT load reloc %s/%s for '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
+                finalText.[stubOff] <- 0xFFuy
+                finalText.[stubOff + 1] <- 0x25uy
+                let disp = int64 (gotOff + gotSlot * 8) - int64 (stubOff + 6)
+                writeI32 finalText (stubOff + 2) disp gotList.[gotSlot].Symbol
+
+            for act in actions do
+                match act with
+                | PatchCallPlt(r, pltIdx) ->
+                    let stubOff = pltBase + pltIdx * 8
+                    writeI32 finalText r.Site.Pos (int64 stubOff - int64 (r.Site.Pos + 4)) r.Symbol
+                | PatchLocalText(r, targetOff) ->
+                    match r.Kind, r.Site.Kind with
+                    | CallRel, ShortBranch | CallRel, TinyBranch ->
+                        let disp = int64 targetOff - int64 (r.Site.Pos + 1)
+                        if disp < -128L || disp > 127L then
+                            failwithf "AotObject.lowerToPurePicGot: short branch overflow (%d) to '%s'" disp r.Symbol
+                        finalText.[r.Site.Pos] <- byte (int disp &&& 0xFF)
+                    | CallRel, LongBranch | LeaRel, AddressOf ->
+                        writeI32 finalText r.Site.Pos (int64 targetOff - int64 (r.Site.Pos + 4)) r.Symbol
+                    | Abs64, Imm64 ->
+                        patchMovAbsToRip r 0x8Duy targetOff
+                    | _ ->
+                        failwithf "AotObject.lowerToPurePicGot: unsupported local .text reloc %s/%s for '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
+                | PatchLocalRodata(r, roSymOff) ->
+                    let targetOff = roOff + roSymOff
+                    match r.Kind, r.Site.Kind with
+                    | LeaRel, AddressOf ->
+                        writeI32 finalText r.Site.Pos (int64 targetOff - int64 (r.Site.Pos + 4)) r.Symbol
+                    | Abs64, Imm64 ->
+                        patchMovAbsToRip r 0x8Duy targetOff
+                    | _ ->
+                        failwithf "AotObject.lowerToPurePicGot: unsupported local .rodata reloc %s/%s for '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
+                | PatchLeaGot(r, slot) ->
+                    let targetOff = gotOff + slot * 8
+                    match r.Kind, r.Site.Kind with
+                    | LeaRel, AddressOf ->
+                        writeI32 finalText r.Site.Pos (int64 targetOff - int64 (r.Site.Pos + 4)) r.Symbol
+                    | Abs64, Imm64 ->
+                        patchMovAbsToRip r 0x8Duy targetOff
+                    | _ ->
+                        failwithf "AotObject.lowerToPurePicGot: unsupported GOT LEA reloc %s/%s for '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
+                | PatchLoadGot(r, slot) ->
+                    let targetOff = gotOff + slot * 8
+                    match r.Kind, r.Site.Kind with
+                    | Abs64, Imm64 ->
+                        patchMovAbsToRip r 0x8Buy targetOff
+                    | LeaRel, AddressOf ->
+                        let pos = r.Site.Pos
+                        if pos < 3 || pos > origTextLen - 4 ||
+                           (finalText.[pos - 3] &&& 0xFBuy) <> 0x48uy ||
+                           finalText.[pos - 2] <> 0x8Duy ||
+                           (finalText.[pos - 1] &&& 0xC7uy) <> 0x05uy then
+                            failwithf "AotObject.lowerToPurePicGot: expected RIP-relative lea for LeaRel at .text+%d (%s)" pos r.Symbol
+                        finalText.[pos - 2] <- 0x8Buy
+                        writeI32 finalText pos (int64 targetOff - int64 (pos + 4)) r.Symbol
+                    | _ ->
+                        failwithf "AotObject.lowerToPurePicGot: unsupported GOT load reloc %s/%s for '%s'" (relocKindNameOf r.Kind) (siteKindNameOf r.Site.Kind) r.Symbol
 
         validateGcTable finalText.Length m.GcTable
         { m with
@@ -1141,12 +1236,18 @@ let private relocKindCode =
     | CallRel -> 0uy
     | LeaRel -> 1uy
     | Abs64 -> 2uy
+    | TlsTpoff32 -> 3uy
+    | Arm64TlsHi12 -> 4uy
+    | Arm64TlsLo12 -> 5uy
 
 let private relocKindOfCode =
     function
     | 0uy -> CallRel
     | 1uy -> LeaRel
     | 2uy -> Abs64
+    | 3uy -> TlsTpoff32
+    | 4uy -> Arm64TlsHi12
+    | 5uy -> Arm64TlsLo12
     | b -> failwithf "AotObject.readModule: unknown relocation kind %d" b
 
 /// Serialize a module to the `RBTAOTM1` file format (deterministic).

@@ -169,13 +169,26 @@ type TruncMode =
     /// for v = MIN exactly; callers that care must range-check.
     | MinOnInvalid
 
+/// C11 / LLVM atomic memory ordering.
+type MemOrder =
+    | Relaxed
+    | Acquire
+    | Release
+    | AcqRel
+    | SeqCst
+
 type AtomicOp =
     | AAdd
     | ASub
     | AAnd
+    | ANand
     | AOr
     | AXor
     | AXchg
+    | AMax
+    | AMin
+    | AUMax
+    | AUMin
 
 // ============================================================================
 // Conditions (fused compare-and-test; there is no flags register in the model)

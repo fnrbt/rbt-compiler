@@ -22,6 +22,9 @@
     <Compile Include="Masm.fs" />
     <Compile Include="Backend.fs" />
     <Compile Include="AotObject.fs" />
+    <Compile Include="DwarfEmit.fs" />
+    <Compile Include="ElfWriter.fs" />
+    <Compile Include="CoffWriter.fs" />
     <Compile Include="StructuredAsm.fs" />
   </ItemGroup>
 

@@ -17,6 +17,7 @@ open Js.Asm.Machine
 open Js.Asm.BackendInterface
 open Js.Asm.Masm
 open Js.Asm.AotObject
+open Js.Asm.DwarfEmit
 open Rbt.Compiler.Llvm.LlvmCompat
 open Rbt.Compiler.Llvm.LlvmOpcodes
 
@@ -132,11 +133,11 @@ module LlvmCodeGen =
     let private clobbersCallerSaved (op: CoreOp<LlvmCoreOp>) : bool =
         match op with
         | Call _ -> true
-        | Custom (DirectCall _ | IndirectCall _) -> true
+        | Custom (DirectCall _ | IndirectCall _ | I128DivRem _) -> true
         | Custom (Intrinsic (IntrinMemcpy | IntrinMemset | IntrinMemmove)) -> true
         | _ -> false
 
-    let private allocateFunction (fn: SsaFunc<LlvmCoreOp>) (stackSlots: StackSlotInfo[]) =
+    let private allocateFunction (fn: SsaFunc<LlvmCoreOp>) (stackSlots: StackSlotInfo[]) (isVarArg: bool) =
         let cfg = SsaGraph.toCfgView fn
         let rpo = Cfg.rpo cfg
         let n = fn.BlockCount
@@ -261,11 +262,42 @@ module LlvmCodeGen =
         let usedCalleeList = List.ofSeq usedCallee
         let savedBytes = Abi.pushSize usedCalleeList.Length
 
-        // Lay out spill slots and alloca stack slots below [FP - savedBytes]
+        let mutable hasDynAlloca = false
+        let mutable needsCallRetSave = false
+        for oi = 0 to rpo.Length - 1 do
+            match DenseMap.tryGet fn.Blocks rpo.[oi] with
+            | ValueSome blk ->
+                for ins in blk.Instrs do
+                    match ins.Op with
+                    | Custom (DynAlloca _ | Intrinsic IntrinStackRestore) -> hasDynAlloca <- true
+                    | Custom (I128DivRem _) -> needsCallRetSave <- true
+                    | Custom (DirectCall(_, retSlots, _)) when retSlots.Length > 1 -> needsCallRetSave <- true
+                    | Custom (IndirectCall(retSlots, _)) when retSlots.Length > 1 -> needsCallRetSave <- true
+                    | _ -> ()
+            | ValueNone -> ()
+
+        // Lay out spill slots, optional multi-return save area, optional vararg reg save area, and alloca slots
         let mutable curOff = savedBytes
         let spillCount = colorRes.SpillCount
         let spillBase = curOff
         curOff <- curOff + spillCount * 8
+
+        let callRetSaveDisp =
+            if needsCallRetSave then
+                curOff <- curOff + 32
+                let rem = curOff % 16
+                if rem <> 0 then curOff <- curOff + (16 - rem)
+                -curOff
+            else 0
+
+        let vaRegSaveDisp =
+            if isVarArg then
+                let saveAreaSize = if Target.isArm64 () then 192 else 176
+                curOff <- curOff + saveAreaSize
+                let rem = curOff % 16
+                if rem <> 0 then curOff <- curOff + (16 - rem)
+                -curOff
+            else 0
 
         let allocaDisps = Array.zeroCreate<int> stackSlots.Length
         for i = 0 to stackSlots.Length - 1 do
@@ -303,19 +335,7 @@ module LlvmCodeGen =
             | ValueNone ->
                 homes.[vi] <- HGp gpScratch0
 
-        let hasDynAlloca =
-            let mutable found = false
-            for oi = 0 to rpo.Length - 1 do
-                match DenseMap.tryGet fn.Blocks rpo.[oi] with
-                | ValueSome blk ->
-                    for ins in blk.Instrs do
-                        match ins.Op with
-                        | Custom (DynAlloca _) -> found <- true
-                        | _ -> ()
-                | ValueNone -> ()
-            found
-
-        rpo, homes, regClasses, usedCalleeList, savedBytes, localFrameBytes, allocaDisps, hasDynAlloca
+        rpo, homes, regClasses, usedCalleeList, savedBytes, localFrameBytes, allocaDisps, hasDynAlloca, callRetSaveDisp, vaRegSaveDisp
 
     // =========================================================================
     // 4. Parallel-Copy Emitter (Cycle-Safe for Prologue, Calls & Phis!)
@@ -462,17 +482,181 @@ module LlvmCodeGen =
             a.Alu(Shl, W64, dst, src, Imm sh)
             a.Alu(Sar, W64, dst, dst, Imm sh)
 
+    let private llvmOrderToMemOrder (ord: int) : MemOrder =
+        match ord with
+        | 0 | 1 | 2 -> Relaxed
+        | 3 -> Acquire
+        | 4 -> Release
+        | 5 -> AcqRel
+        | _ -> SeqCst
+
+    let private returnSlotLocations (retSlots: LlvmValKind[]) : CopyLoc[] =
+        let abi = Abi.current ()
+        let out = Array.zeroCreate<CopyLoc> retSlots.Length
+        let mutable gpIdx = 0
+        let mutable fpIdx = 0
+        for i = 0 to retSlots.Length - 1 do
+            match retSlots.[i] with
+            | VKF32 | VKF64 ->
+                let f =
+                    if fpIdx < abi.FArgs.Length then abi.FArgs.[fpIdx]
+                    else FReg.F0
+                fpIdx <- fpIdx + 1
+                out.[i] <- LocFpReg(f, retSlots.[i] = VKF64)
+            | _ ->
+                let r = if gpIdx = 0 then abi.Ret else abi.Ret2
+                gpIdx <- gpIdx + 1
+                out.[i] <- LocGpReg r
+        out
+
+    /// Emit freestanding module-local 128-bit integer div/rem helper:
+    ///   `__rbt_divmodti4(aLo, aHi, bLo, bHi, mode)` -> `(resLo, resHi)` in `(Abi.ret(), Abi.ret2())`
+    ///   mode: 0 = udiv, 1 = urem, 2 = sdiv, 3 = srem.
+    let private emitDivModTi4Helper (a: Asm) =
+        let abi = Abi.current ()
+        let saved = [ Reg.R3; Reg.R12; Reg.R13; Reg.R14; Reg.R15 ]
+        let savedBytes = Abi.pushSize saved.Length
+        let localBytes = 32
+        a.Emit(Masm.enterFrame ())
+        a.Emit(Masm.push saved)
+        a.Emit(Masm.adjustSp (-localBytes))
+        let negResDisp = -(savedBytes + 8)
+        let modeDisp = -(savedBytes + 16)
+
+        // Incoming args: aLo=Args[0], aHi=Args[1], bLo=Args[2], bHi=Args[3], mode=Args[4]
+        // Place: R3=qLo(aLo), R12=qHi(aHi), R8=bLo, R9=bHi, gpScratch0=mode
+        let initMoves = ResizeArray<CopyLoc * CopyLoc>(5)
+        initMoves.Add(LocGpReg Reg.R3, LocGpReg abi.Args.[0])
+        initMoves.Add(LocGpReg Reg.R12, LocGpReg abi.Args.[1])
+        initMoves.Add(LocGpReg Reg.R8, LocGpReg abi.Args.[2])
+        initMoves.Add(LocGpReg Reg.R9, LocGpReg abi.Args.[3])
+        if abi.Args.Length > 4 then
+            initMoves.Add(LocGpReg gpScratch0, LocGpReg abi.Args.[4])
+        else
+            initMoves.Add(LocGpReg gpScratch0, LocMem(Reg.FP, 16, false, false))
+        emitParallelCopy a initMoves
+
+        a.Store(W64, Mem.at Reg.FP modeDisp, gpScratch0)
+        a.MovImm(W64, gpScratch1, 0L)
+        a.Store(W64, Mem.at Reg.FP negResDisp, gpScratch1)
+
+        let lUnsigned = a.NewLabel()
+        let lCheckB = a.NewLabel()
+        let lDivLoop = a.NewLabel()
+        let lLoopBody = a.NewLabel()
+        let lDoSub = a.NewLabel()
+        let lNextBit = a.NewLabel()
+        let lPickRes = a.NewLabel()
+        let lNoNegRes = a.NewLabel()
+
+        // Signed sign handling if mode >= 2
+        a.Branch(CCmp(LtU, W64, gpScratch0, Imm 2L), lUnsigned)
+        // Check aHi < 0
+        a.Branch(CCmp(Ge, W64, Reg.R12, Imm 0L), lCheckB)
+        // Negate (R3, R12) = (0 - R3, 0 - R12 - borrow)
+        a.Emit(Masm.unary UnaryOp.Not W64 Reg.R3 Reg.R3)
+        a.Emit(Masm.unary UnaryOp.Not W64 Reg.R12 Reg.R12)
+        a.Emit(Masm.addFlags W64 Reg.R3 Reg.R3 (Imm 1L))
+        a.Emit(Masm.adc W64 Reg.R12 Reg.R12 (Imm 0L))
+        a.MovImm(W64, gpScratch1, 1L)
+        a.Store(W64, Mem.at Reg.FP negResDisp, gpScratch1)
+
+        a.Bind lCheckB
+        a.Branch(CCmp(Ge, W64, Reg.R9, Imm 0L), lUnsigned)
+        // Negate (R8, R9)
+        a.Emit(Masm.unary UnaryOp.Not W64 Reg.R8 Reg.R8)
+        a.Emit(Masm.unary UnaryOp.Not W64 Reg.R9 Reg.R9)
+        a.Emit(Masm.addFlags W64 Reg.R8 Reg.R8 (Imm 1L))
+        a.Emit(Masm.adc W64 Reg.R9 Reg.R9 (Imm 0L))
+        // For sdiv (mode == 2), flip negRes; for srem (mode == 3), keep sign of dividend!
+        a.Load(W64, false, gpScratch0, Mem.at Reg.FP modeDisp)
+        a.Branch(CCmp(Ne, W64, gpScratch0, Imm 2L), lUnsigned)
+        a.Load(W64, false, gpScratch1, Mem.at Reg.FP negResDisp)
+        a.Alu(AluOp.Xor, W64, gpScratch1, gpScratch1, Imm 1L)
+        a.Store(W64, Mem.at Reg.FP negResDisp, gpScratch1)
+
+        a.Bind lUnsigned
+        // R13 = rLo = 0, R14 = rHi = 0, R15 = cnt = 128
+        a.MovImm(W64, Reg.R13, 0L)
+        a.MovImm(W64, Reg.R14, 0L)
+        a.MovImm(W64, Reg.R15, 128L)
+
+        a.Bind lDivLoop
+        a.Bind lLoopBody
+        // Shift (R14:R13:R12:R3) left by 1 bit using gpScratch0/1/2
+        a.Alu(AluOp.Shr, W64, gpScratch0, Reg.R13, Imm 63L) // top of rLo
+        a.Alu(AluOp.Shr, W64, gpScratch1, Reg.R12, Imm 63L) // top of qHi
+        a.Alu(AluOp.Shr, W64, gpScratch2, Reg.R3, Imm 63L)  // top of qLo
+        a.Alu(AluOp.Shl, W64, Reg.R14, Reg.R14, Imm 1L)
+        a.Alu(AluOp.Or, W64, Reg.R14, Reg.R14, Rg gpScratch0)
+        a.Alu(AluOp.Shl, W64, Reg.R13, Reg.R13, Imm 1L)
+        a.Alu(AluOp.Or, W64, Reg.R13, Reg.R13, Rg gpScratch1)
+        a.Alu(AluOp.Shl, W64, Reg.R12, Reg.R12, Imm 1L)
+        a.Alu(AluOp.Or, W64, Reg.R12, Reg.R12, Rg gpScratch2)
+        a.Alu(AluOp.Shl, W64, Reg.R3, Reg.R3, Imm 1L)
+
+        // If (R14:R13) >=_u (R9:R8): subtract and set bit 0 of R3
+        a.Branch(CCmp(LtU, W64, Reg.R14, Rg Reg.R9), lNextBit)
+        a.Branch(CCmp(GtU, W64, Reg.R14, Rg Reg.R9), lDoSub)
+        a.Branch(CCmp(LtU, W64, Reg.R13, Rg Reg.R8), lNextBit)
+
+        a.Bind lDoSub
+        a.Emit(Masm.subFlags W64 Reg.R13 Reg.R13 (Rg Reg.R8))
+        a.Emit(Masm.sbb W64 Reg.R14 Reg.R14 (Rg Reg.R9))
+        a.Alu(AluOp.Or, W64, Reg.R3, Reg.R3, Imm 1L)
+
+        a.Bind lNextBit
+        a.Alu(AluOp.Sub, W64, Reg.R15, Reg.R15, Imm 1L)
+        a.Branch(CNotZero Reg.R15, lDivLoop)
+
+        a.Bind lPickRes
+        // If (mode & 1) <> 0 (urem/srem), move (R13, R14) -> (R3, R12)
+        a.Load(W64, false, gpScratch0, Mem.at Reg.FP modeDisp)
+        let lCheckNeg = a.NewLabel()
+        a.Branch(CTest(true, W64, gpScratch0, Imm 1L), lCheckNeg)
+        a.Mov(W64, Reg.R3, Reg.R13)
+        a.Mov(W64, Reg.R12, Reg.R14)
+
+        a.Bind lCheckNeg
+        a.Load(W64, false, gpScratch1, Mem.at Reg.FP negResDisp)
+        a.Branch(CZero gpScratch1, lNoNegRes)
+        a.Emit(Masm.unary UnaryOp.Not W64 Reg.R3 Reg.R3)
+        a.Emit(Masm.unary UnaryOp.Not W64 Reg.R12 Reg.R12)
+        a.Emit(Masm.addFlags W64 Reg.R3 Reg.R3 (Imm 1L))
+        a.Emit(Masm.adc W64 Reg.R12 Reg.R12 (Imm 0L))
+
+        a.Bind lNoNegRes
+        let retMoves = ResizeArray<CopyLoc * CopyLoc>(2)
+        retMoves.Add(LocGpReg abi.Ret, LocGpReg Reg.R3)
+        retMoves.Add(LocGpReg abi.Ret2, LocGpReg Reg.R12)
+        emitParallelCopy a retMoves
+        a.Emit(Masm.adjustSp localBytes)
+        a.Emit(Masm.pop saved)
+        a.Emit(Masm.leaveFrame ())
+        a.Emit(Masm.ret ())
+
     let private emitFunction
         (lm: LoweredModule)
         (lf: LoweredFunc)
         (a: Asm)
         (definedFuncLabels: Dictionary<int, Label>)
-        (relocs: ResizeArray<SymbolReloc>) =
+        (divModTi4LabelOpt: Label option)
+        (relocs: ResizeArray<SymbolReloc>)
+        (lineEntries: ResizeArray<LineEntry>) : UnwindFuncInfo =
+        let funcStartOff = a.Position
         let ssa = splitCriticalEdges lf.Ssa
-        if ssa.BlockCount = 0 then ()
+        if ssa.BlockCount = 0 then
+            { Name = lf.Name
+              CodeOffset = funcStartOff
+              CodeSize = 0
+              ProloguePushOff = 0
+              PrologueSetFpOff = 0
+              PrologueSavesOff = 0
+              FrameSize = 0
+              SavedCalleeRegs = [||] }
         else
-            let rpo, homes, regClasses, usedCallee, savedBytes, localFrameBytes, allocaDisps, hasDynAlloca =
-                allocateFunction ssa lf.StackSlots
+            let rpo, homes, regClasses, usedCallee, savedBytes, localFrameBytes, allocaDisps, hasDynAlloca, callRetSaveDisp, vaRegSaveDisp =
+                allocateFunction ssa lf.StackSlots lf.IsVarArg
 
             let homeOf (v: VRegId) : Home =
                 let vi = VRegId.index v
@@ -564,45 +748,111 @@ module LlvmCodeGen =
                       Addend = 0L }
 
             // ---- Prologue ----
+            // Anchor function entry to its first source line so prologue PCs symbolize to this function!
+            let mutable firstFuncLoc = LlvmAst.noDebugLoc
+            for oi = 0 to rpo.Length - 1 do
+                if firstFuncLoc.Line = 0 then
+                    match DenseMap.tryGet ssa.Blocks rpo.[oi] with
+                    | ValueSome blk ->
+                        for ins in blk.Instrs do
+                            if firstFuncLoc.Line = 0 then
+                                match lf.InstrDebugLocs.TryGetValue(InstrId.index ins.Id) with
+                                | true, loc when loc.Line > 0 -> firstFuncLoc <- loc
+                                | _ -> ()
+                    | ValueNone -> ()
+            if firstFuncLoc.Line > 0 then
+                lineEntries.Add
+                    { CodeOffset = funcStartOff
+                      FileIndex = firstFuncLoc.FileIdx
+                      Line = firstFuncLoc.Line
+                      Column = firstFuncLoc.Column }
+
             a.Emit(Masm.enterFrame ())
+            let prologPushOff = if Target.isArm64 () then 4 else 1
+            let prologSetFpOff = a.Position - funcStartOff
             if not usedCallee.IsEmpty then
                 a.Emit(Masm.push usedCallee)
+            let prologSavesOff = a.Position - funcStartOff
             if localFrameBytes > 0 then
                 a.Emit(Masm.adjustSp (-localFrameBytes))
 
-            // Move incoming SysV ABI parameters to their allocated homes (parallel-copy safe!)
             let abi = Abi.current ()
+            // If variadic, save all integer & FP argument registers into the frame reg save area BEFORE moving params!
+            if lf.IsVarArg then
+                if Target.isArm64 () then
+                    // ARM64 AAPCS64: v0..v7 at [FP + vaRegSaveDisp + 0..127] (vr_top = +128),
+                    //                x0..x7 at [FP + vaRegSaveDisp + 128..191] (gr_top = +192).
+                    for fi = 0 to 7 do
+                        a.Emit(Masm.fStore Double (Mem.at Reg.FP (vaRegSaveDisp + fi * 16)) (enum<FReg> fi))
+                    let armGpArgs = [| Reg.R7; Reg.R6; Reg.R2; Reg.R1; Reg.R8; Reg.R9; Reg.R16; Reg.R17 |]
+                    for gi = 0 to 7 do
+                        a.Store(W64, Mem.at Reg.FP (vaRegSaveDisp + 128 + gi * 8), armGpArgs.[gi])
+                else
+                    // SysV AMD64: rdi..r9 at [FP + vaRegSaveDisp + 0..40],
+                    //             xmm0..xmm7 at [FP + vaRegSaveDisp + 48 + i*16].
+                    for gi = 0 to abi.Args.Length - 1 do
+                        a.Store(W64, Mem.at Reg.FP (vaRegSaveDisp + gi * 8), abi.Args.[gi])
+                    for fi = 0 to abi.FArgs.Length - 1 do
+                        a.Emit(Masm.fStore Double (Mem.at Reg.FP (vaRegSaveDisp + 48 + fi * 16)) abi.FArgs.[fi])
+
+            // Move incoming ABI parameters to their allocated homes (parallel-copy safe!)
             let gpParamMoves = ResizeArray<CopyLoc * CopyLoc>()
             let fpParamMoves = ResizeArray<CopyLoc * CopyLoc>()
             let stackParamLoads = ResizeArray<int * VRegId * LlvmValKind>()
             let mutable gpIdx = 0
             let mutable fpIdx = 0
-            let mutable stIdx = 0
+            let mutable stByteOff = 0
             for i = 0 to ssa.Params.Length - 1 do
                 let pvr = ssa.Params.[i]
                 let pk = if i < lf.ParamKinds.Length then lf.ParamKinds.[i] else VKInt 64
                 let dstLoc = homeToCopyLoc (homeOf pvr)
                 match pk with
+                | VKByVal(sz, al) ->
+                    // SysV AMD64 / AAPCS64 byval: passed on caller's stack; param receives address!
+                    let alignReq = max 8 al
+                    if alignReq > 8 && (stByteOff % alignReq) <> 0 then
+                        stByteOff <- stByteOff + (alignReq - (stByteOff % alignReq))
+                    stackParamLoads.Add(stByteOff, pvr, pk)
+                    stByteOff <- stByteOff + ((sz + 7) / 8) * 8
+                | VKSRet _ ->
+                    if Target.isArm64 () then
+                        // AAPCS64 indirect result pointer arrives in x8 (abstract Reg.R0)!
+                        gpParamMoves.Add(dstLoc, LocGpReg Reg.R0)
+                    else
+                        if gpIdx < abi.Args.Length then
+                            gpParamMoves.Add(dstLoc, LocGpReg abi.Args.[gpIdx])
+                            gpIdx <- gpIdx + 1
+                        else
+                            stackParamLoads.Add(stByteOff, pvr, VKPtr)
+                            stByteOff <- stByteOff + 8
                 | VKF32 | VKF64 ->
                     if fpIdx < abi.FArgs.Length then
                         fpParamMoves.Add(dstLoc, LocFpReg(abi.FArgs.[fpIdx], pk = VKF64))
                         fpIdx <- fpIdx + 1
                     else
-                        stackParamLoads.Add(stIdx, pvr, pk)
-                        stIdx <- stIdx + 1
+                        stackParamLoads.Add(stByteOff, pvr, pk)
+                        stByteOff <- stByteOff + 8
                 | _ ->
                     if gpIdx < abi.Args.Length then
                         gpParamMoves.Add(dstLoc, LocGpReg abi.Args.[gpIdx])
                         gpIdx <- gpIdx + 1
                     else
-                        stackParamLoads.Add(stIdx, pvr, pk)
-                        stIdx <- stIdx + 1
+                        stackParamLoads.Add(stByteOff, pvr, pk)
+                        stByteOff <- stByteOff + 8
+
+            let namedGpCount = gpIdx
+            let namedFpCount = fpIdx
+            let namedStackBytes = stByteOff
 
             emitParallelCopy a gpParamMoves
             emitParallelCopy a fpParamMoves
-            for (si, pvr, pk) in stackParamLoads do
-                let disp = 16 + si * 8
+            for (byteOff, pvr, pk) in stackParamLoads do
+                let disp = 16 + byteOff
                 match pk with
+                | VKByVal _ ->
+                    let d = gpDstReg pvr
+                    a.Lea(d, Mem.at Reg.FP disp)
+                    finishGp pvr d
                 | VKF32 ->
                     let d = fpDstReg pvr
                     a.Emit(Masm.fLoad Single d (Mem.at Reg.FP disp))
@@ -677,52 +927,80 @@ module LlvmCodeGen =
             let emitCallSite
                 (calleeOpt: VRegId option)
                 (directFuncIdx: int option)
-                (retKind: LlvmValKind)
+                (retSlots: LlvmValKind[])
                 (argKinds: LlvmValKind[])
                 (argVRegs: VRegId[])
                 (dstV: VRegId) =
-                // Partition arguments into register args and stack args per SysV ABI
+                // Partition arguments into register args and stack args (including byval stack copies & sret!)
                 let gpRegMoves = ResizeArray<CopyLoc * CopyLoc>()
                 let fpRegMoves = ResizeArray<CopyLoc * CopyLoc>()
-                let stackArgs = ResizeArray<VRegId * LlvmValKind>()
+                let stackArgs = ResizeArray<int * VRegId * LlvmValKind>() // (stackByteOff, vreg, kind)
                 let mutable gi = 0
                 let mutable fi = 0
+                let mutable stackByteOff = 0
                 for i = 0 to argVRegs.Length - 1 do
                     let av = argVRegs.[i]
                     let ak = if i < argKinds.Length then argKinds.[i] else VKInt 64
                     match ak with
+                    | VKByVal(sz, al) ->
+                        let alignReq = max 8 al
+                        if alignReq > 8 && (stackByteOff % alignReq) <> 0 then
+                            stackByteOff <- stackByteOff + (alignReq - (stackByteOff % alignReq))
+                        stackArgs.Add(stackByteOff, av, ak)
+                        stackByteOff <- stackByteOff + ((sz + 7) / 8) * 8
+                    | VKSRet _ ->
+                        if Target.isArm64 () then
+                            gpRegMoves.Add(LocGpReg Reg.R0, homeToCopyLoc (homeOf av))
+                        else
+                            if gi < abi.Args.Length then
+                                gpRegMoves.Add(LocGpReg abi.Args.[gi], homeToCopyLoc (homeOf av))
+                                gi <- gi + 1
+                            else
+                                stackArgs.Add(stackByteOff, av, VKPtr)
+                                stackByteOff <- stackByteOff + 8
                     | VKF32 | VKF64 ->
                         if fi < abi.FArgs.Length then
                             fpRegMoves.Add(LocFpReg(abi.FArgs.[fi], ak = VKF64), homeToCopyLoc (homeOf av))
                             fi <- fi + 1
                         else
-                            stackArgs.Add(av, ak)
+                            stackArgs.Add(stackByteOff, av, ak)
+                            stackByteOff <- stackByteOff + 8
                     | _ ->
                         if gi < abi.Args.Length then
                             gpRegMoves.Add(LocGpReg abi.Args.[gi], homeToCopyLoc (homeOf av))
                             gi <- gi + 1
                         else
-                            stackArgs.Add(av, ak)
+                            stackArgs.Add(stackByteOff, av, ak)
+                            stackByteOff <- stackByteOff + 8
 
-                // Allocate aligned stack area for overflow arguments (SP remains 16-byte aligned!)
-                let rawStackBytes = stackArgs.Count * 8
+                // Allocate aligned stack area for overflow/byval arguments (SP remains 16-byte aligned!)
+                let rawStackBytes = stackByteOff
                 let alignedStackBytes =
                     let r = rawStackBytes % 16
                     if r = 0 then rawStackBytes else rawStackBytes + (16 - r)
                 if alignedStackBytes > 0 then
                     a.Emit(Masm.adjustSp (-alignedStackBytes))
-                    for k = 0 to stackArgs.Count - 1 do
-                        let av, ak = stackArgs.[k]
+                    for (sOff, av, ak) in stackArgs do
                         match ak with
+                        | VKByVal(sz, _) ->
+                            let srcReg = loadGp av gpScratch1
+                            let words = sz / 8
+                            for w = 0 to words - 1 do
+                                a.Load(W64, false, gpScratch0, Mem.at srcReg (w * 8))
+                                a.Store(W64, Mem.at Reg.SP (sOff + w * 8), gpScratch0)
+                            let remStart = words * 8
+                            for rb = remStart to sz - 1 do
+                                a.Load(W8, false, gpScratch0, Mem.at srcReg rb)
+                                a.Store(W8, Mem.at Reg.SP (sOff + rb), gpScratch0)
                         | VKF32 ->
                             let fr = loadFp av false fpScratch0
-                            a.Emit(Masm.fStore Single (Mem.at Reg.SP (k * 8)) fr)
+                            a.Emit(Masm.fStore Single (Mem.at Reg.SP sOff) fr)
                         | VKF64 ->
                             let fr = loadFp av true fpScratch0
-                            a.Emit(Masm.fStore Double (Mem.at Reg.SP (k * 8)) fr)
+                            a.Emit(Masm.fStore Double (Mem.at Reg.SP sOff) fr)
                         | _ ->
                             let gr = loadGp av gpScratch0
-                            a.Store(W64, Mem.at Reg.SP (k * 8), gr)
+                            a.Store(W64, Mem.at Reg.SP sOff, gr)
 
                 // Include indirect callee pointer in GP parallel copy into gpScratch1 (R10, not an arg reg)
                 match calleeOpt with
@@ -751,9 +1029,18 @@ module LlvmCodeGen =
                 if alignedStackBytes > 0 then
                     a.Emit(Masm.adjustSp alignedStackBytes)
 
-                // Capture return value
-                if VRegId.isValid dstV then
-                    match retKind with
+                // Save secondary return registers BEFORE storing slot 0 so dstV can never clobber them!
+                let retLocs = returnSlotLocations retSlots
+                for k = 1 to retSlots.Length - 1 do
+                    let disp = callRetSaveDisp + (k - 1) * 8
+                    match retLocs.[k] with
+                    | LocGpReg r -> a.Store(W64, Mem.at Reg.FP disp, r)
+                    | LocFpReg(f, is64) -> a.Emit(Masm.fStore (if is64 then Double else Single) (Mem.at Reg.FP disp) f)
+                    | _ -> ()
+
+                // Capture primary return slot
+                if VRegId.isValid dstV && retSlots.Length > 0 then
+                    match retSlots.[0] with
                     | VKVoid -> ()
                     | VKF32 -> storeFp dstV false (Abi.fret ())
                     | VKF64 -> storeFp dstV true (Abi.fret ())
@@ -772,8 +1059,17 @@ module LlvmCodeGen =
                     let mutable blkHasLocalCallOrLabel = false
                     for ii = 0 to blk.Instrs.Length - 1 do
                         let ins = blk.Instrs.[ii]
+                        // Record DWARF line mapping if this Core instruction originated from a debug-located LLVM instruction
+                        match lf.InstrDebugLocs.TryGetValue(InstrId.index ins.Id) with
+                        | true, loc when loc.Line > 0 ->
+                            lineEntries.Add
+                                { CodeOffset = a.Position
+                                  FileIndex = loc.FileIdx
+                                  Line = loc.Line
+                                  Column = loc.Column }
+                        | _ -> ()
                         match ins.Op with
-                        | Call _ | Custom (DirectCall _ | IndirectCall _ | GlobalAddr _)
+                        | Call _ | Custom (DirectCall _ | IndirectCall _ | GlobalAddr _ | TlsAddr _ | I128DivRem _ | VaArg _)
                         | Custom (Intrinsic (IntrinMemcpy | IntrinMemset | IntrinMemmove)) ->
                             blkHasLocalCallOrLabel <- true
                         | _ -> ()
@@ -1266,6 +1562,39 @@ module LlvmCodeGen =
                                 else "__llvm_g_" + string gi
                             emitAbs64Reloc d sym (int64 byteOff)
                             finishGp dstV d
+                        | Custom (TlsAddr(gi, byteOff)) ->
+                            let d = gpDstReg dstV
+                            let sym =
+                                if gi >= 0 && gi < lm.Globals.Length then lm.Globals.[gi].SymbolName
+                                else "__llvm_tls_" + string gi
+                            if Target.isArm64 () then
+                                let startOff = a.Position
+                                let bytes, hiSite, loSite = Arm64Masm.tlsLocalExec d
+                                a.Emit bytes
+                                relocs.Add
+                                    { Offset = startOff + hiSite.Pos
+                                      Site = { hiSite with Pos = startOff + hiSite.Pos }
+                                      Kind = Arm64TlsHi12
+                                      Symbol = sym
+                                      Addend = int64 byteOff }
+                                relocs.Add
+                                    { Offset = startOff + loSite.Pos
+                                      Site = { loSite with Pos = startOff + loSite.Pos }
+                                      Kind = Arm64TlsLo12
+                                      Symbol = sym
+                                      Addend = int64 byteOff }
+                            else
+                                a.Emit(X64Masm.loadFsZero d)
+                                let addStart = a.Position
+                                let addBytes, addSite = X64Masm.addImm32Fixed d 0
+                                a.Emit addBytes
+                                relocs.Add
+                                    { Offset = addStart
+                                      Site = { addSite with Pos = addStart + addSite.Pos }
+                                      Kind = TlsTpoff32
+                                      Symbol = sym
+                                      Addend = int64 byteOff }
+                            finishGp dstV d
                         | Custom (FuncAddr fi) ->
                             let d = gpDstReg dstV
                             let sym =
@@ -1281,6 +1610,11 @@ module LlvmCodeGen =
                             a.Alu(AluOp.Add, W64, gpScratch1, gpScratch1, Imm (int64 (al - 1)))
                             a.Alu(AluOp.And, W64, gpScratch1, gpScratch1, Imm (int64 (~~~(al - 1))))
                             a.Alu(AluOp.Sub, W64, Reg.SP, Reg.SP, Rg gpScratch1)
+                            if al > 16 then
+                                // Enforce >16B dynamic stack alignment (e.g. align 32 / 64)
+                                a.Mov(W64, gpScratch2, Reg.SP)
+                                a.Alu(AluOp.And, W64, gpScratch2, gpScratch2, Imm (int64 (~~~(al - 1))))
+                                a.Mov(W64, Reg.SP, gpScratch2)
                             let d = gpDstReg dstV
                             a.Mov(W64, d, Reg.SP)
                             finishGp dstV d
@@ -1304,7 +1638,21 @@ module LlvmCodeGen =
                             else
                                 let vr = loadGp ins.Args.[1] gpScratch2
                                 a.Store(widthForBytes bsz, Mem.at pr 0, vr)
-                        | Custom (AtomicRmw(binOp, bsz)) ->
+                        | Custom (AtomicLoad(bsz, ord)) ->
+                            let pr = loadGp ins.Args.[0] gpScratch1
+                            let d = gpDstReg dstV
+                            let w = widthForBytes bsz
+                            a.Emit(Masm.atomicLoadOrdered (llvmOrderToMemOrder ord) w d (Mem.at pr 0))
+                            finishGp dstV d
+                        | Custom (AtomicStore(bsz, ord)) ->
+                            let pr = loadGp ins.Args.[0] gpScratch1
+                            let vr = loadGp ins.Args.[1] gpScratch2
+                            let w = widthForBytes bsz
+                            a.Emit(Masm.atomicStoreOrdered (llvmOrderToMemOrder ord) w (Mem.at pr 0) vr)
+                        | Custom (AtomicFence ord) ->
+                            let bytes = Masm.fenceOrdered (llvmOrderToMemOrder ord)
+                            if bytes.Length > 0 then a.Emit bytes
+                        | Custom (AtomicRmw(binOp, bsz, ord)) ->
                             let pr = loadGp ins.Args.[0] gpScratch1
                             let vr = loadGp ins.Args.[1] gpScratch2
                             let w = widthForBytes bsz
@@ -1314,43 +1662,185 @@ module LlvmCodeGen =
                                 | RmwAdd -> AAdd
                                 | RmwSub -> ASub
                                 | RmwAnd -> AAnd
+                                | RmwNand -> ANand
                                 | RmwOr -> AOr
                                 | RmwXor -> AXor
+                                | RmwMax -> AMax
+                                | RmwMin -> AMin
+                                | RmwUMax -> AUMax
+                                | RmwUMin -> AUMin
                                 | _ -> AAdd
-                            a.Emit(Masm.atomicRmw aop w gpScratch0 (Mem.at pr 0) vr)
+                            a.Emit(Masm.atomicRmwOrdered (llvmOrderToMemOrder ord) aop w gpScratch0 (Mem.at pr 0) vr)
                             storeGp dstV gpScratch0
-                        | Custom (CmpXchg bsz) ->
-                            let pr = loadGp ins.Args.[0] gpScratch1
-                            let cr = loadGp ins.Args.[1] gpScratch2
-                            // Use gpScratch0 for old, load desired into a non-aliasing reg if needed
-                            let nr = loadGp ins.Args.[2] gpScratch0
+                        | Custom (CmpXchg(bsz, succOrd, isWeak)) ->
+                            // Always load ptr into gpScratch1, expected into gpScratch2,
+                            // and ensure desired does NOT alias gpScratch0/1/2 (using stack-saved R1 if spilled)!
+                            loadGpInto ins.Args.[0] gpScratch1
+                            loadGpInto ins.Args.[1] gpScratch2
                             let w = widthForBytes bsz
-                            if nr = gpScratch0 then
-                                // Save desired on stack briefly if it was spilled into gpScratch0
-                                a.Emit(Masm.push [ gpScratch0 ])
-                                a.Load(W64, false, gpScratch0, Mem.at Reg.SP 0)
-                                a.Emit(Masm.pop [ gpScratch0 ])
-                            // CompareExchange: old cannot alias memRegs (gpScratch1)
-                            // If nr = gpScratch0, pick a safe move:
+                            let ord = llvmOrderToMemOrder succOrd
+                            match homeOf ins.Args.[2] with
+                            | HGp nr when nr <> gpScratch0 && nr <> gpScratch1 && nr <> gpScratch2 ->
+                                a.Emit(Masm.compareExchangeOrdered ord isWeak w gpScratch0 (Mem.at gpScratch1 0) gpScratch2 nr)
+                            | _ ->
+                                a.Emit(Masm.push [ Reg.R1 ])
+                                loadGpInto ins.Args.[2] Reg.R1
+                                a.Emit(Masm.compareExchangeOrdered ord isWeak w gpScratch0 (Mem.at gpScratch1 0) gpScratch2 Reg.R1)
+                                a.Emit(Masm.pop [ Reg.R1 ])
+                            storeGp dstV gpScratch0
+                        | Custom MulHighU64 ->
+                            let lr = loadGp ins.Args.[0] gpScratch1
+                            let rr = loadGp ins.Args.[1] gpScratch2
                             let d = gpDstReg dstV
-                            let oldReg =
-                                if d <> pr && d <> cr && d <> nr then d
-                                else gpScratch0
-                            if oldReg = nr then
-                                a.Emit(Masm.push [ nr ])
-                                // Use compareExchange via scratch: not expected unless dst+desired both spilled
-                                a.Emit(Masm.pop [ nr ])
-                            a.Emit(Masm.compareExchange w oldReg (Mem.at pr 0) cr nr)
-                            storeGp dstV oldReg
-                        | Custom (DirectCall(fi, retK, argKs)) ->
-                            emitCallSite None (Some fi) retK argKs ins.Args dstV
-                        | Custom (IndirectCall(retK, argKs)) ->
+                            a.Emit(Masm.mulHigh false d lr rr)
+                            finishGp dstV d
+                        | Custom (I128DivRem(isSigned, isRem)) ->
+                            let modeVal = (if isSigned then 2L else 0L) + (if isRem then 1L else 0L)
+                            let gpMoves = ResizeArray<CopyLoc * CopyLoc>(5)
+                            gpMoves.Add(LocGpReg abi.Args.[0], homeToCopyLoc (homeOf ins.Args.[0]))
+                            gpMoves.Add(LocGpReg abi.Args.[1], homeToCopyLoc (homeOf ins.Args.[1]))
+                            gpMoves.Add(LocGpReg abi.Args.[2], homeToCopyLoc (homeOf ins.Args.[2]))
+                            gpMoves.Add(LocGpReg abi.Args.[3], homeToCopyLoc (homeOf ins.Args.[3]))
+                            if abi.Args.Length > 4 then
+                                emitParallelCopy a gpMoves
+                                a.MovImm(W64, abi.Args.[4], modeVal)
+                                match divModTi4LabelOpt with
+                                | Some lbl -> a.Call lbl
+                                | None -> emitCallRelReloc "__rbt_divmodti4"
+                            else
+                                a.Emit(Masm.adjustSp (-16))
+                                a.MovImm(W64, gpScratch0, modeVal)
+                                a.Store(W64, Mem.at Reg.SP 0, gpScratch0)
+                                emitParallelCopy a gpMoves
+                                match divModTi4LabelOpt with
+                                | Some lbl -> a.Call lbl
+                                | None -> emitCallRelReloc "__rbt_divmodti4"
+                                a.Emit(Masm.adjustSp 16)
+                            // Save hi (Abi.ret2) into callRetSaveDisp before storing lo (Abi.ret) into dstV!
+                            a.Store(W64, Mem.at Reg.FP callRetSaveDisp, Abi.ret2 ())
+                            storeGp dstV (Abi.ret ())
+                        | Custom (MultiRet retSlots) ->
+                            let retLocs = returnSlotLocations retSlots
+                            let gpRetMoves = ResizeArray<CopyLoc * CopyLoc>(retSlots.Length)
+                            let fpRetMoves = ResizeArray<CopyLoc * CopyLoc>(retSlots.Length)
+                            let lim = min retSlots.Length ins.Args.Length
+                            for k = 0 to lim - 1 do
+                                let srcLoc = homeToCopyLoc (homeOf ins.Args.[k])
+                                match retLocs.[k] with
+                                | LocFpReg _ as fl -> fpRetMoves.Add(fl, srcLoc)
+                                | gl -> gpRetMoves.Add(gl, srcLoc)
+                            emitParallelCopy a gpRetMoves
+                            emitParallelCopy a fpRetMoves
+                        | Custom (GetCallRetSlot(slotIdx, kind)) ->
+                            if slotIdx >= 1 && VRegId.isValid dstV then
+                                let disp = callRetSaveDisp + (slotIdx - 1) * 8
+                                match kind with
+                                | VKF32 ->
+                                    let d = fpDstReg dstV
+                                    a.Emit(Masm.fLoad Single d (Mem.at Reg.FP disp))
+                                    finishFp dstV false d
+                                | VKF64 ->
+                                    let d = fpDstReg dstV
+                                    a.Emit(Masm.fLoad Double d (Mem.at Reg.FP disp))
+                                    finishFp dstV true d
+                                | _ ->
+                                    let d = gpDstReg dstV
+                                    a.Load(W64, false, d, Mem.at Reg.FP disp)
+                                    finishGp dstV d
+                        | Custom VaStart ->
+                            let apReg = loadGp ins.Args.[0] gpScratch1
+                            if Target.isArm64 () then
+                                // AAPCS64 __va_list: { void *__stack; void *__gr_top; void *__vr_top; int __gr_offs; int __vr_offs; }
+                                a.Lea(gpScratch0, Mem.at Reg.FP (16 + namedStackBytes))
+                                a.Store(W64, Mem.at apReg 0, gpScratch0)
+                                a.Lea(gpScratch0, Mem.at Reg.FP (vaRegSaveDisp + 192))
+                                a.Store(W64, Mem.at apReg 8, gpScratch0)
+                                a.Lea(gpScratch0, Mem.at Reg.FP (vaRegSaveDisp + 128))
+                                a.Store(W64, Mem.at apReg 16, gpScratch0)
+                                let grOffs = -((8 - min 8 namedGpCount) * 8)
+                                let vrOffs = -((8 - min 8 namedFpCount) * 16)
+                                a.MovImm(W32, gpScratch0, int64 grOffs)
+                                a.Store(W32, Mem.at apReg 24, gpScratch0)
+                                a.MovImm(W32, gpScratch0, int64 vrOffs)
+                                a.Store(W32, Mem.at apReg 28, gpScratch0)
+                            else
+                                // SysV AMD64 __va_list_tag: { u32 gp_offset; u32 fp_offset; void *overflow_arg_area; void *reg_save_area; }
+                                a.MovImm(W32, gpScratch0, int64 (namedGpCount * 8))
+                                a.Store(W32, Mem.at apReg 0, gpScratch0)
+                                a.MovImm(W32, gpScratch0, int64 (48 + namedFpCount * 16))
+                                a.Store(W32, Mem.at apReg 4, gpScratch0)
+                                a.Lea(gpScratch0, Mem.at Reg.FP (16 + namedStackBytes))
+                                a.Store(W64, Mem.at apReg 8, gpScratch0)
+                                a.Lea(gpScratch0, Mem.at Reg.FP vaRegSaveDisp)
+                                a.Store(W64, Mem.at apReg 16, gpScratch0)
+                        | Custom VaCopy ->
+                            let dstAp = loadGp ins.Args.[0] gpScratch1
+                            let srcAp = loadGp ins.Args.[1] gpScratch2
+                            let qwords = if Target.isArm64 () then 4 else 3
+                            for k = 0 to qwords - 1 do
+                                a.Load(W64, false, gpScratch0, Mem.at srcAp (k * 8))
+                                a.Store(W64, Mem.at dstAp (k * 8), gpScratch0)
+                        | Custom (VaArg(bsz, isF)) ->
+                            let apReg = loadGp ins.Args.[0] gpScratch1
+                            let lStack = a.NewLabel()
+                            let lLoad = a.NewLabel()
+                            if Target.isArm64 () then
+                                let offsField = if isF then 28 else 24
+                                let topField = if isF then 16 else 8
+                                let step = if isF then 16L else 8L
+                                a.Load(W32, true, gpScratch2, Mem.at apReg offsField)
+                                a.Branch(CCmp(Ge, W64, gpScratch2, Imm 0L), lStack)
+                                a.Alu(AluOp.Add, W64, gpScratch0, gpScratch2, Imm step)
+                                a.Store(W32, Mem.at apReg offsField, gpScratch0)
+                                a.Load(W64, false, gpScratch0, Mem.at apReg topField)
+                                a.Alu(AluOp.Add, W64, gpScratch0, gpScratch0, Rg gpScratch2)
+                                a.Jump lLoad
+                                a.Bind lStack
+                                a.Load(W64, false, gpScratch0, Mem.at apReg 0)
+                                a.Alu(AluOp.Add, W64, gpScratch2, gpScratch0, Imm 8L)
+                                a.Store(W64, Mem.at apReg 0, gpScratch2)
+                                a.Bind lLoad
+                            else
+                                let offsField = if isF then 4 else 0
+                                let maxOffs = if isF then 160L else 40L
+                                let step = if isF then 16L else 8L
+                                a.Load(W32, false, gpScratch2, Mem.at apReg offsField)
+                                a.Branch(CCmp(GtU, W32, gpScratch2, Imm maxOffs), lStack)
+                                a.Alu(AluOp.Add, W32, gpScratch0, gpScratch2, Imm step)
+                                a.Store(W32, Mem.at apReg offsField, gpScratch0)
+                                a.Load(W64, false, gpScratch0, Mem.at apReg 16)
+                                a.Alu(AluOp.Add, W64, gpScratch0, gpScratch0, Rg gpScratch2)
+                                a.Jump lLoad
+                                a.Bind lStack
+                                a.Load(W64, false, gpScratch0, Mem.at apReg 8)
+                                a.Alu(AluOp.Add, W64, gpScratch2, gpScratch0, Imm 8L)
+                                a.Store(W64, Mem.at apReg 8, gpScratch2)
+                                a.Bind lLoad
+                            if isF then
+                                let is64 = bsz >= 8
+                                let d = fpDstReg dstV
+                                a.Emit(Masm.fLoad (if is64 then Double else Single) d (Mem.at gpScratch0 0))
+                                finishFp dstV is64 d
+                            else
+                                let d = gpDstReg dstV
+                                a.Load(widthForBytes bsz, false, d, Mem.at gpScratch0 0)
+                                finishGp dstV d
+                        | Custom (DirectCall(fi, retSlots, argKs)) ->
+                            emitCallSite None (Some fi) retSlots argKs ins.Args dstV
+                        | Custom (IndirectCall(retSlots, argKs)) ->
                             let callArgs =
                                 if ins.Args.Length > 1 then Array.sub ins.Args 1 (ins.Args.Length - 1)
                                 else [||]
-                            emitCallSite (Some ins.Args.[0]) None retK argKs callArgs dstV
+                            emitCallSite (Some ins.Args.[0]) None retSlots argKs callArgs dstV
                         | Custom (Intrinsic ik) ->
                             match ik with
+                            | IntrinStackSave ->
+                                let d = gpDstReg dstV
+                                a.Mov(W64, d, Reg.SP)
+                                finishGp dstV d
+                            | IntrinStackRestore ->
+                                let sr = loadGp ins.Args.[0] gpScratch0
+                                a.Mov(W64, Reg.SP, sr)
                             | IntrinMemcpy ->
                                 loadGpInto ins.Args.[0] gpScratch0
                                 loadGpInto ins.Args.[1] gpScratch1
@@ -1633,22 +2123,51 @@ module LlvmCodeGen =
             for bi = 0 to blockLabels.Length - 1 do
                 if not blockLabels.[bi].IsBound then a.Bind blockLabels.[bi]
 
+            { Name = lf.Name
+              CodeOffset = funcStartOff
+              CodeSize = a.Position - funcStartOff
+              ProloguePushOff = prologPushOff
+              PrologueSetFpOff = prologSetFpOff
+              PrologueSavesOff = prologSavesOff
+              FrameSize = savedBytes + localFrameBytes
+              SavedCalleeRegs = Array.ofList usedCallee }
+
     // =========================================================================
-    // 6. Module Compilation -> Js.Asm.AotObject.AotModule
+    // 6. Module Compilation -> Js.Asm.AotObject.AotModule + DWARF DebugInfoBundle
     // =========================================================================
 
-    /// Compile an already-lowered (and optionally optimized) module to a native
-    /// relocatable `Js.Asm.AotObject.AotModule` for the current `Target`.
-    let compileLowered (lm: LoweredModule) : AotModule =
+    let private moduleNeedsDivModTi4 (lm: LoweredModule) : bool =
+        let mutable needed = false
+        for lf in lm.Functions do
+            if not needed then
+                for bi = 0 to lf.Ssa.BlockCount - 1 do
+                    match DenseMap.tryGet lf.Ssa.Blocks (BlockId.ofIndex bi) with
+                    | ValueSome blk ->
+                        for ins in blk.Instrs do
+                            match ins.Op with
+                            | Custom (I128DivRem _) -> needed <- true
+                            | _ -> ()
+                    | ValueNone -> ()
+        needed
+
+    /// Compile an already-lowered module to a native relocatable `Js.Asm.AotObject.AotModule`
+    /// together with DWARF v4 `.debug_line` & `.eh_frame` `DebugInfoBundle`.
+    let compileLoweredWithDebug (lm: LoweredModule) : AotModule * DebugInfoBundle =
         use buf = new Encoding.CodeBuffer()
         let a = Asm(buf)
         let relocs = ResizeArray<SymbolReloc>()
         let symbols = ResizeArray<SymbolDef>()
+        let lineEntries = ResizeArray<LineEntry>()
+        let unwindFuncs = ResizeArray<UnwindFuncInfo>()
 
         // Pre-allocate labels for all defined functions in this module
         let definedFuncLabels = Dictionary<int, Label>()
         for lf in lm.Functions do
             definedFuncLabels.[lf.FuncIdx] <- a.NewLabel()
+
+        let divModTi4LabelOpt =
+            if moduleNeedsDivModTi4 lm then Some (a.NewLabel())
+            else None
 
         // Emit each function, 16-byte aligned
         for lf in lm.Functions do
@@ -1656,11 +2175,12 @@ module LlvmCodeGen =
             if pad > 0 then a.Emit(Masm.nops pad)
             let startOff = a.Position
             a.Bind definedFuncLabels.[lf.FuncIdx]
-            emitFunction lm lf a definedFuncLabels relocs
+            let unwind = emitFunction lm lf a definedFuncLabels divModTi4LabelOpt relocs lineEntries
             let size = a.Position - startOff
             let symName =
                 if lf.FuncIdx >= 0 && lf.FuncIdx < lm.FuncSymbolNames.Length then lm.FuncSymbolNames.[lf.FuncIdx]
                 else lf.Name
+            unwindFuncs.Add { unwind with Name = symName; CodeOffset = startOff; CodeSize = size }
             symbols.Add
                 { Name = symName
                   Section = ".text"
@@ -1671,9 +2191,39 @@ module LlvmCodeGen =
                   IsNoAllocSysVHelper = false
                   Align = 16 }
 
+        // Emit freestanding module-local __rbt_divmodti4 helper if any function used i128 div/rem
+        match divModTi4LabelOpt with
+        | Some lbl ->
+            let pad = (16 - (a.Position % 16)) % 16
+            if pad > 0 then a.Emit(Masm.nops pad)
+            let startOff = a.Position
+            a.Bind lbl
+            emitDivModTi4Helper a
+            let size = a.Position - startOff
+            let savedRegs = [| Reg.R3; Reg.R12; Reg.R13; Reg.R14; Reg.R15 |]
+            unwindFuncs.Add
+                { Name = "__rbt_divmodti4"
+                  CodeOffset = startOff
+                  CodeSize = size
+                  ProloguePushOff = if Target.isArm64 () then 4 else 1
+                  PrologueSetFpOff = if Target.isArm64 () then 8 else 4
+                  PrologueSavesOff = if Target.isArm64 () then 20 else 12
+                  FrameSize = Abi.pushSize savedRegs.Length + 32
+                  SavedCalleeRegs = savedRegs }
+            symbols.Add
+                { Name = "__rbt_divmodti4"
+                  Section = ".text"
+                  Offset = startOff
+                  Size = size
+                  IsExported = false
+                  IsNoAllocSysV = false
+                  IsNoAllocSysVHelper = false
+                  Align = 16 }
+        | None -> ()
+
         a.CheckResolved()
 
-        // Add global data symbols (.rodata and .data)
+        // Add global data symbols (.rodata, .data, .tdata, .tbss)
         for g in lm.Globals do
             symbols.Add
                 { Name = g.SymbolName
@@ -1693,20 +2243,53 @@ module LlvmCodeGen =
                   Symbol = r.TargetSymbol
                   Addend = r.Addend } : DataReloc)
 
-        { emptyModule Target.current with
-            Text = buf.ToArray()
-            Rodata = lm.Rodata
-            Data = lm.Data
-            Symbols = symbols.ToArray()
-            Relocations = relocs.ToArray()
-            DataRelocations = dataRelocs }
+        let aot =
+            { emptyModule Target.current with
+                Text = buf.ToArray()
+                Rodata = lm.Rodata
+                Data = lm.Data
+                Symbols = symbols.ToArray()
+                Relocations = relocs.ToArray()
+                DataRelocations = dataRelocs }
 
-    /// End-to-end pure freestanding pipeline:
-    ///   LLVM bitcode bytes -> LlvmModule -> Rbt.Compiler.Core SsaFunc -> Batch 1+2 Optimizer -> AotModule.
-    let compileBitcode (runOpt: bool) (bytes: byte[]) : Result<AotModule * LoweredModule, string> =
+        let debugBundle : DebugInfoBundle =
+            { SourceFiles = lm.SourceFiles
+              LineEntries = lineEntries.ToArray()
+              UnwindFuncs = unwindFuncs.ToArray() }
+
+        aot, debugBundle
+
+    /// Compile an already-lowered (and optionally optimized) module to a native
+    /// relocatable `Js.Asm.AotObject.AotModule` for the current `Target`.
+    let compileLowered (lm: LoweredModule) : AotModule =
+        fst (compileLoweredWithDebug lm)
+
+    /// End-to-end pure freestanding pipeline with DWARF v4 debug + unwind bundle:
+    ///   LLVM bitcode bytes -> LlvmModule -> Rbt.Compiler.Core SsaFunc -> Batch 1+2 Optimizer -> AotModule + DebugInfoBundle.
+    let compileBitcodeWithDebug (runOpt: bool) (bytes: byte[]) : Result<AotModule * LoweredModule * DebugInfoBundle, string> =
         match LlvmBitcodeReader.parseBitcode bytes with
         | Error e -> Error e
         | Ok llvmMod ->
             let lowered = LlvmToCore.lowerModule runOpt llvmMod
-            let aot = compileLowered lowered
-            Ok (aot, lowered)
+            let aot, dbg = compileLoweredWithDebug lowered
+            Ok (aot, lowered, dbg)
+
+    /// End-to-end pure freestanding pipeline:
+    ///   LLVM bitcode bytes -> LlvmModule -> Rbt.Compiler.Core SsaFunc -> Batch 1+2 Optimizer -> AotModule.
+    let compileBitcode (runOpt: bool) (bytes: byte[]) : Result<AotModule * LoweredModule, string> =
+        match compileBitcodeWithDebug runOpt bytes with
+        | Error e -> Error e
+        | Ok (aot, lowered, _) -> Ok (aot, lowered)
+
+    /// Emit a complete relocatable ELF64 `.o` (including `.eh_frame`, DWARF v4 `.debug_line`/`.debug_info`,
+    /// and `.tdata`/`.tbss` TLS sections) directly from LLVM bitcode bytes!
+    let compileBitcodeToElf64 (runOpt: bool) (bytes: byte[]) : Result<byte[] * AotModule * LoweredModule * DebugInfoBundle, string> =
+        match compileBitcodeWithDebug runOpt bytes with
+        | Error e -> Error e
+        | Ok (aot, lowered, dbg) ->
+            let elfOpts : ElfWriter.ElfWriteOptions =
+                { Debug = Some dbg
+                  Tdata = lowered.Tdata
+                  TbssSize = lowered.TbssSize }
+            let elfBytes = ElfWriter.writeObjectWithOptions elfOpts aot
+            Ok (elfBytes, aot, lowered, dbg)

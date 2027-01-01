@@ -854,7 +854,7 @@ let private atomicRmw (e: E) (op: AtomicOp) (w: Width) (old: Reg) (m: Mem) (src:
         if op = ASub then ins1 e 0 true 0xF7 3 (Rm.R(ri old)) // neg
         if op = AXchg then xchgMem e w m old else xaddMem e w m old
         if w = W8 || w = W16 then zext e w old
-    | AAnd | AOr | AXor ->
+    | AAnd | ANand | AOr | AXor ->
         // cmpxchg loop with RAX as the working "old" register: swap RAX into
         // `old` (keeping RAX's value there), rename, and swap back at the end.
         let f r = if old <> RAX && r = RAX then old else r
@@ -868,11 +868,56 @@ let private atomicRmw (e: E) (op: AtomicOp) (w: Width) (old: Reg) (m: Mem) (src:
         let loop = e.NewLabel()
         e.Bind loop
         mov64 e t RAX
-        let opc = match op with AAnd -> 0x21 | AOr -> 0x09 | _ -> 0x31
+        let opc = match op with AAnd | ANand -> 0x21 | AOr -> 0x09 | _ -> 0x31
         aluRR e (if w = W64 then W64 else W32) opc t src'
+        if op = ANand then
+            ins1 e 0 (w = W64) 0xF7 2 (Rm.R(ri t)) // not t
         cmpxchgMem e w m'' t
         e.Jcc8(0x5, loop)
         pop e t
+        if w = W8 || w = W16 then zext e w RAX
+        if old <> RAX then xchgRR e RAX old
+    | AMax | AMin | AUMax | AUMin ->
+        let isSigned = op = AMax || op = AMin
+        let f r = if old <> RAX && r = RAX then old else r
+        if old <> RAX then xchgRR e RAX old
+        let src' = f src
+        let m' = renameMem f m
+        let t = pickTemp ([ RAX; old; src' ] @ memRegs m')
+        let t2 = pickTemp ([ RAX; old; src'; t ] @ memRegs m')
+        push e t
+        push e t2
+        let m'' = adj m' 2
+        load e w false RAX m''
+        let loop = e.NewLabel()
+        e.Bind loop
+        let extInto dst s =
+            if isSigned then
+                match w with
+                | W8 -> insX2 e 0 true false true 0x0F 0xBE (ri dst) (Rm.R(ri s))
+                | W16 -> ins2 e 0 true 0x0F 0xBF (ri dst) (Rm.R(ri s))
+                | W32 -> ins1 e 0 true 0x63 (ri dst) (Rm.R(ri s))
+                | W64 -> if dst <> s then mov64 e dst s
+            else
+                if dst <> s then mov64 e dst s
+                zext e w dst
+        extInto t RAX
+        extInto t2 src'
+        // cmp t, t2 (64-bit)
+        ins1 e 0 true 0x39 (ri t2) (Rm.R(ri t))
+        // cmovcc t, t2: replace t with t2 when t2 wins
+        let cc =
+            match op with
+            | AMax -> 0xC   // jl: old < src -> src wins
+            | AMin -> 0xF   // jg: old > src -> src wins
+            | AUMax -> 0x2  // jb: old <_u src -> src wins
+            | _ -> 0x7      // ja: old >_u src -> src wins
+        ins2 e 0 true 0x0F (0x40 + cc) (ri t) (Rm.R(ri t2))
+        cmpxchgMem e w m'' t
+        e.Jcc8(0x5, loop)
+        pop e t2
+        pop e t
+        if w = W8 || w = W16 then zext e w RAX
         if old <> RAX then xchgRR e RAX old
 
 let private compareExchange (e: E) (w: Width) (old: Reg) (m: Mem) (expected: Reg) (desired: Reg) =
@@ -1544,5 +1589,49 @@ type X64Masm() =
                 e.Byte 0xF3
                 e.Byte 0xAA // rep stosb
                 for r in List.rev saves do pop e r)
+
+/// Ordered atomic load on x86-64 (TSO guarantees Acquire/SeqCst with plain aligned mov).
+let atomicLoadOrdered (_order: MemOrder) (w: Width) (dst: Reg) (mem: Mem) : byte[] =
+    bytesOf (fun e -> load e w false dst mem)
+
+/// Ordered atomic store on x86-64: Relaxed/Release use plain mov; SeqCst uses locked xchg.
+let atomicStoreOrdered (order: MemOrder) (w: Width) (mem: Mem) (src: Reg) : byte[] =
+    match order with
+    | SeqCst ->
+        bytesOf (fun e ->
+            noSp "AtomicStore" [ src ]
+            push e src
+            xchgMem e w (adj mem 1) src
+            pop e src)
+    | _ ->
+        bytesOf (fun e -> store e w mem src)
+
+/// Ordered memory fence on x86-64: SeqCst emits mfence; weaker orders are compiler-only barriers under TSO.
+let fenceOrdered (order: MemOrder) : byte[] =
+    match order with
+    | SeqCst -> [| 0x0Fuy; 0xAEuy; 0xF0uy |]
+    | _ -> [||]
+
+/// Emit `mov dst, qword ptr fs:[0]` to read the x86-64 Linux thread pointer base.
+let loadFsZero (dst: Reg) : byte[] =
+    noSp "loadFsZero" [ dst ]
+    let r = ri dst
+    let rex = if r >= 8 then 0x4Cuy else 0x48uy
+    let modrm = byte (((r &&& 7) <<< 3) ||| 0x04)
+    [| 0x64uy; rex; 0x8Buy; modrm; 0x25uy; 0x00uy; 0x00uy; 0x00uy; 0x00uy |]
+
+/// Emit fixed 7-byte `add dst, imm32` with patch site at offset 3 (for R_X86_64_TPOFF32 TLS offsets).
+let addImm32Fixed (dst: Reg) (imm32: int32) : byte[] * Site =
+    noSp "addImm32Fixed" [ dst ]
+    let r = ri dst
+    let rex = if r >= 8 then 0x49uy else 0x48uy
+    let modrm = byte (0xC0 ||| (r &&& 7))
+    let bytes =
+        [| rex; 0x81uy; modrm
+           byte (imm32 &&& 0xFF)
+           byte ((imm32 >>> 8) &&& 0xFF)
+           byte ((imm32 >>> 16) &&& 0xFF)
+           byte ((imm32 >>> 24) &&& 0xFF) |]
+    bytes, { Kind = AddressOf; Pos = 3 }
 
 let instance = X64Masm() :> IMasm
