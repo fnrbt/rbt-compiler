@@ -34,6 +34,10 @@ type TargetAbi =
       CalleeSaved: Reg list
       /// Abstract registers a native callee may clobber.
       CallerSaved: Reg list
+      /// Machine word / pointer size in bytes: 8 on x64/arm64/ppc64, 4 on ppc32.
+      WordSize: int
+      /// Stack slot size pushed by `Masm.push` per abstract register (8 on x64/arm64/ppc64/ppc32).
+      PushSlotSize: int
       /// Stack alignment required at native calls.
       StackAlign: int
       /// Granule of every stack-pointer adjustment: 8 on x64, 16 on AArch64
@@ -59,6 +63,8 @@ let x64 =
       FRet = FReg.F0
       CalleeSaved = [ Reg.R3; Reg.FP; Reg.R12; Reg.R13; Reg.R14; Reg.R15 ]
       CallerSaved = [ Reg.R0; Reg.R1; Reg.R2; Reg.R6; Reg.R7; Reg.R8; Reg.R9; Reg.R10; Reg.R11 ]
+      WordSize = 8
+      PushSlotSize = 8
       StackAlign = 16
       StackGranule = 8
       CallPushBytes = 8
@@ -98,6 +104,51 @@ let arm64 =
       FRet = FReg.F0
       CalleeSaved = [ Reg.R3; Reg.FP; Reg.R12; Reg.R13; Reg.R14; Reg.R15 ]
       CallerSaved = [ Reg.R0; Reg.R1; Reg.R2; Reg.R6; Reg.R7; Reg.R8; Reg.R9; Reg.R10; Reg.R11 ]
+      WordSize = 8
+      PushSlotSize = 8
+      StackAlign = 16
+      StackGranule = 16
+      CallPushBytes = 0
+      ShadowSpace = 0 }
+
+/// PowerPC 64-bit Big-Endian ABI (PowerPC 970 G5 / PS3 Cell PPE, WordSize = 8).
+/// r1 = SP (16-byte aligned with backchain), r2 = TOC (reserved), r3..r10 = args/return,
+/// r13 = TLS/ctx (reserved), r14..r31 = callee-saved (r31 = FP), f1..f13 = FP args (f1 = FP ret).
+let ppc64be =
+    { Name = "ppc64-be"
+      Physical = PpcAsm.Regs.abstractMap64
+      FPhysical = PpcAsm.Regs.fAbstractMap
+      Args = [ Reg.R7; Reg.R6; Reg.R2; Reg.R1; Reg.R8; Reg.R9 ]   // r3 r4 r5 r6 r7 r8
+      Ret = Reg.R7                                                 // r3
+      Ret2 = Reg.R6                                                // r4
+      FArgs = [ FReg.F0; FReg.F1; FReg.F2; FReg.F3; FReg.F4; FReg.F5; FReg.F6; FReg.F7 ]
+      FRet = FReg.F0                                               // f1
+      CalleeSaved = [ Reg.R3; Reg.FP; Reg.R12; Reg.R13; Reg.R14; Reg.R15 ]
+      CallerSaved = [ Reg.R0; Reg.R1; Reg.R2; Reg.R6; Reg.R7; Reg.R8; Reg.R9; Reg.R10; Reg.R11 ]
+      WordSize = 8
+      PushSlotSize = 8
+      StackAlign = 16
+      StackGranule = 16
+      CallPushBytes = 0
+      ShadowSpace = 0 }
+
+/// PowerPC 32-bit Big-Endian SVR4 ABI (PowerPC 7447A iBook G4, WordSize = 4).
+/// r1 = SP (16-byte aligned), r2 = TOC/SDA2 (reserved), r13 = TLS/SDA (reserved),
+/// r3:r4 / r5:r6 / r7:r8 / r9:r10 = 64-bit arg/ret pairs, r14..r31 = callee-saved (r31 = FP),
+/// f1..f13 = hardware 64-bit IEEE-754 FP args (f1 = FP ret).
+let ppc32be =
+    { Name = "ppc32-be"
+      Physical = PpcAsm.Regs.abstractMap32
+      FPhysical = PpcAsm.Regs.fAbstractMap
+      Args = [ Reg.R7; Reg.R6; Reg.R2; Reg.R1 ]                    // r3:r4 r5:r6 r7:r8 r9:r10
+      Ret = Reg.R7                                                 // r3:r4
+      Ret2 = Reg.R6                                                // r5:r6
+      FArgs = [ FReg.F0; FReg.F1; FReg.F2; FReg.F3; FReg.F4; FReg.F5; FReg.F6; FReg.F7 ]
+      FRet = FReg.F0                                               // f1
+      CalleeSaved = [ Reg.R3; Reg.FP; Reg.R12; Reg.R13; Reg.R14; Reg.R15 ]
+      CallerSaved = [ Reg.R0; Reg.R1; Reg.R2; Reg.R6; Reg.R7; Reg.R8; Reg.R9; Reg.R10; Reg.R11 ]
+      WordSize = 4
+      PushSlotSize = 8
       StackAlign = 16
       StackGranule = 16
       CallPushBytes = 0
@@ -111,6 +162,8 @@ let forTarget (arch: Target.Arch) =
     | Target.X64 -> if System.OperatingSystem.IsWindows() then x64Win else x64
 #endif
     | Target.Arm64 -> arm64
+    | Target.Ppc64BE -> ppc64be
+    | Target.Ppc32BE -> ppc32be
 
 let current () = forTarget Target.current
 
@@ -132,8 +185,9 @@ let shadowSpace () = (current ()).ShadowSpace
 /// rounded up to 16 on AArch64 (the padding sits ABOVE the pushed registers,
 /// so pushed register k is at [SP + 8k] on both targets — see `Masm.push`).
 let pushSize (n: int) =
-    let g = (current ()).StackGranule
-    let raw = n * 8
+    let abi = current ()
+    let g = abi.StackGranule
+    let raw = n * abi.PushSlotSize
     (raw + g - 1) / g * g
 
 /// Round a stack adjustment up to the target's granule.

@@ -13,6 +13,8 @@ let forTarget (arch: Target.Arch) : IMasm =
     match arch with
     | Target.X64 -> X64Masm.instance
     | Target.Arm64 -> Arm64Masm.instance
+    | Target.Ppc64BE -> PpcCodeGen.ppc64Instance
+    | Target.Ppc32BE -> PpcCodeGen.ppc32Instance
 
 let inline current () : IMasm = forTarget Target.current
 

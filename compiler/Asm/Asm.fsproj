@@ -10,11 +10,14 @@
     <Compile Include="Target.fs" />
     <Compile Include="Machine.fs" />
     <Compile Include="Arm64Asm.fs" />
+    <Compile Include="PpcAsm.fs" />
     <Compile Include="Abi.fs" />
     <Compile Include="Encoding.fs" />
     <Compile Include="BackendInterface.fs" />
+    <Compile Include="PpcReloc.fs" />
     <Compile Include="X64Masm.fs" />
     <Compile Include="Arm64Masm.fs" />
+    <Compile Include="PpcCodeGen.fs" />
     <Compile Include="Masm.fs" />
     <Compile Include="Backend.fs" />
     <Compile Include="AotObject.fs" />

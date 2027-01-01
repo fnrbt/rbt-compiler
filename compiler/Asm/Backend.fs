@@ -15,11 +15,15 @@ type MasmBackend(masm: IMasm) =
 #if RBT
 let private x64Backend = MasmBackend(Masm.forTarget Target.X64)
 let private arm64Backend = MasmBackend(Masm.forTarget Target.Arm64)
+let private ppc64beBackend = MasmBackend(Masm.forTarget Target.Ppc64BE)
+let private ppc32beBackend = MasmBackend(Masm.forTarget Target.Ppc32BE)
 
 let forTarget (arch: Target.Arch) : IBackend =
     match arch with
     | Target.X64 -> x64Backend :> IBackend
     | Target.Arm64 -> arm64Backend :> IBackend
+    | Target.Ppc64BE -> ppc64beBackend :> IBackend
+    | Target.Ppc32BE -> ppc32beBackend :> IBackend
 #else
 let private backends = System.Collections.Concurrent.ConcurrentDictionary<Target.Arch, MasmBackend>()
 
@@ -36,6 +40,8 @@ let masmOf (backend: IBackend) : IMasm =
     match backend.Name with
     | "x64" -> X64Masm.instance
     | "arm64" -> Arm64Masm.instance
+    | "ppc64-be" -> PpcCodeGen.ppc64Instance
+    | "ppc32-be" -> PpcCodeGen.ppc32Instance
     | _ -> Masm.current ()
 #else
     match backend with

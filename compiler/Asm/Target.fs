@@ -12,9 +12,15 @@ open System
 open System.Runtime.InteropServices
 #endif
 
+type Endianness =
+    | LittleEndian
+    | BigEndian
+
 type Arch =
     | X64
     | Arm64
+    | Ppc64BE
+    | Ppc32BE
 
 let private processArch =
 #if RBT
@@ -30,13 +36,13 @@ let private processArch =
     | other -> failwithf "Unsupported process architecture %A (supported: x64, arm64)" other
 #endif
 
-#if !RBT
-let private parseArch (s: string) =
+let parseArch (s: string) =
     match s.Trim().ToLowerInvariant() with
     | "x64" | "x86-64" | "x86_64" | "amd64" -> Some X64
     | "arm64" | "aarch64" -> Some Arm64
+    | "ppc64" | "ppc64-be" | "ppc64be" | "powerpc64" -> Some Ppc64BE
+    | "ppc32" | "ppc32-be" | "ppc32be" | "ppc" | "powerpc" -> Some Ppc32BE
     | _ -> None
-#endif
 
 /// The architecture of the running process.
 let host = processArch
@@ -58,11 +64,34 @@ let mutable current =
     | s ->
         match parseArch s with
         | Some a -> a
-        | None -> failwithf "RBT_TARGET_ARCH=%s: expected x64 or arm64" s
+        | None -> failwithf "RBT_TARGET_ARCH=%s: expected x64, arm64, ppc64, or ppc32" s
 #endif
 
 let inline isArm64 () = current = Arm64
 let inline isX64 () = current = X64
+let inline isPpc64 () = current = Ppc64BE
+let inline isPpc32 () = current = Ppc32BE
+let inline isPpc () = current = Ppc64BE || current = Ppc32BE
+let inline is32Bit () = current = Ppc32BE
+
+/// Byte order of `arch`.
+let inline endiannessFor (arch: Arch) : Endianness =
+    match arch with
+    | Ppc64BE | Ppc32BE -> BigEndian
+    | X64 | Arm64 -> LittleEndian
+
+/// Byte order of `Target.current`.
+let inline endianness () : Endianness = endiannessFor current
+let inline isBigEndian () : bool = endianness () = BigEndian
+
+/// Machine word / pointer size in bytes for `arch` (4 on 32-bit Ppc32BE, 8 on X64/Arm64/Ppc64BE).
+let inline wordSizeFor (arch: Arch) : int =
+    match arch with
+    | Ppc32BE -> 4
+    | X64 | Arm64 | Ppc64BE -> 8
+
+/// Machine word / pointer size in bytes for `Target.current`.
+let inline wordSize () : int = wordSizeFor current
 
 /// Run `f` with `current` temporarily set to `arch` (tests only).
 let withTarget (arch: Arch) (f: unit -> 'T) : 'T =

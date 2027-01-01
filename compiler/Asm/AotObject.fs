@@ -583,7 +583,12 @@ let linkStatic (modules: AotModule list) (entryRoots: string list) : AotModule =
     | [] -> emptyModule Js.Asm.Target.current
     | first :: rest ->
         let arch = first.Arch
-        let archName a = match a with Js.Asm.Target.X64 -> "X64" | Js.Asm.Target.Arm64 -> "Arm64"
+        let archName a =
+            match a with
+            | Js.Asm.Target.X64 -> "X64"
+            | Js.Asm.Target.Arm64 -> "Arm64"
+            | Js.Asm.Target.Ppc64BE -> "Ppc64BE"
+            | Js.Asm.Target.Ppc32BE -> "Ppc32BE"
         for m in rest do
             if m.Arch <> arch then
                 failwithf "AotObject.linkStatic: cannot link %s module with %s module" (archName m.Arch) (archName arch)
@@ -809,6 +814,8 @@ let private archNameOf =
     function
     | Js.Asm.Target.X64 -> "X64"
     | Js.Asm.Target.Arm64 -> "Arm64"
+    | Js.Asm.Target.Ppc64BE -> "Ppc64BE"
+    | Js.Asm.Target.Ppc32BE -> "Ppc32BE"
 
 let private relocKindNameOf =
     function
@@ -1162,6 +1169,9 @@ let writeModule (m: AotModule) : byte[] =
         match m.Arch with
         | Js.Asm.Target.X64 -> 0u
         | Js.Asm.Target.Arm64 -> 1u
+        // 2u reserved for Arm32M
+        | Js.Asm.Target.Ppc64BE -> 3u
+        | Js.Asm.Target.Ppc32BE -> 4u
     )
     if m.IsPurePic then
         bw.WriteUInt32 ModuleFlagPurePic
@@ -1235,6 +1245,9 @@ let writeModule (m: AotModule) : byte[] =
         match m.Arch with
         | Js.Asm.Target.X64 -> 0u
         | Js.Asm.Target.Arm64 -> 1u
+        // 2u reserved for Arm32M
+        | Js.Asm.Target.Ppc64BE -> 3u
+        | Js.Asm.Target.Ppc32BE -> 4u
     )
     if m.IsPurePic then
         bw.Write ModuleFlagPurePic
@@ -1322,6 +1335,9 @@ let readModule (bytes: byte[]) : AotModule =
         match br.ReadUInt32() with
         | 0u -> Js.Asm.Target.X64
         | 1u -> Js.Asm.Target.Arm64
+        // 2u reserved for Arm32M
+        | 3u -> Js.Asm.Target.Ppc64BE
+        | 4u -> Js.Asm.Target.Ppc32BE
         | a -> failwithf "AotObject.readModule: unknown arch %d" a
     let isPurePic, picRoOff, picGotOff =
         if version >= ModuleFilePurePicVersion then

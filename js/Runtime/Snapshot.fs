@@ -277,6 +277,8 @@ let private computeSnapshotKey () : byte[] =
         match Js.Asm.Target.current with
         | Js.Asm.Target.X64 -> "X64"
         | Js.Asm.Target.Arm64 -> "Arm64"
+        | Js.Asm.Target.Ppc64BE -> "Ppc64BE"
+        | Js.Asm.Target.Ppc32BE -> "Ppc32BE"
     let stackMapFlag = if Js.Runtime.BuiltinRegistry.staticStackMapEnabled () then "1" else "0"
     let geometry =
         Encoding.UTF8.GetBytes(
