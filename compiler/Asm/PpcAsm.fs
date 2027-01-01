@@ -105,14 +105,15 @@ module Regs =
     [<Literal>]
     let FSCR = 0
 
-    /// PPC64-BE abstract Machine.Reg (0..15) -> physical GPR (r0..r31):
+    /// PPC64-BE abstract Machine.Reg (0..25) -> physical GPR (r0..r31):
     ///   R0→r9 (JIT result)  R1→r6 (arg3)  R2→r5 (arg2)  R3→r14 (callee-saved)
     ///   SP→r1               FP→r31        R6→r4 (arg1)  R7→r3 (arg0/ret)
     ///   R8→r7 (arg4)        R9→r8 (arg5)  R10→r10       R11→r11
     ///   R12→r15 (allocPtr)  R13→r16       R14→r17 (heapBase) R15→r18
+    ///   R16..R25 → r19..r28 (extended callee-saved GPRs)
     /// Reserved: r0 (SCR0), r2 (TOC), r12 (SCR1), r13 (TLS).
     let abstractMap64 : int[] =
-        [| 9; 6; 5; 14; 1; 31; 4; 3; 7; 8; 10; 11; 15; 16; 17; 18 |]
+        [| 9; 6; 5; 14; 1; 31; 4; 3; 7; 8; 10; 11; 15; 16; 17; 18; 19; 20; 21; 22; 23; 24; 25; 26; 27; 28 |]
 
     /// PPC32-BE abstract Machine.Reg (0..15) -> (hiGpr, loGpr) 32-bit physical register pairs.
     /// Single-word 32-bit pointer registers (SP=r1, FP=r31, R12=r15, R14=r17) have hi = -1

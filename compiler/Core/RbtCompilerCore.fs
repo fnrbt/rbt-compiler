@@ -1439,6 +1439,62 @@ type MultiClassAllocResult =
       UsedRegs: DenseBitset<PhysReg>
       Pressure: PressureReport }
 
+/// Affinity edge between two VRegs (Copy, Phi incoming/dst, or loop back-edge).
+/// Satisfying a hint assigns both VRegs to the same physical register, eliminating a MOV.
+[<Struct>]
+type MoveHint =
+    { Src: VRegId
+      Dst: VRegId
+      Weight: int64 }
+
+/// Fixed physical-register preference hint (e.g., incoming/outgoing internal call-arg or return register).
+[<Struct>]
+type RegHint =
+    { VReg: VRegId
+      Preferred: PhysReg
+      Weight: int64 }
+
+/// Cheap rematerialization class for definitions that can be re-emitted instead of spilled to stack.
+type RematKind =
+    | RematNone = 0
+    | RematConstInt = 1
+    | RematConstFloat = 2
+    | RematFrameAddr = 3
+
+/// Rematerialization metadata for a single-definition VReg.
+[<Struct>]
+type RematSpec =
+    { Kind: RematKind
+      Payload: int64
+      Cost: int64 }
+
+/// Result of multi-class coalescing, biased-coloring, rematerialization-aware register allocation.
+type CoalescedAllocResult =
+    { Allocations: DenseMap<VRegId, Allocation>
+      /// VRegs that were rematerialized instead of consuming a stack spill slot.
+      Rematerialized: DenseBitset<VRegId>
+      /// Number of MoveHints + RegHints satisfied by the final coloring.
+      CoalescedMoves: int
+      /// Total valid MoveHints + RegHints considered.
+      TotalHints: int
+      SpillCount: int
+      SpillCountByClass: int[]
+      PeakRegsByClass: int[]
+      SelectedTierByClass: int[]
+      TotalSpillCost: int64
+      UsedRegs: DenseBitset<PhysReg>
+      Pressure: PressureReport }
+
+/// Live-range split plan isolating a hot inner-loop segment from cold call crossings outside the loop.
+[<Struct>]
+type LiveRangeSplit =
+    { OriginalVReg: VRegId
+      HotRange: LiveRange
+      ColdBefore: LiveRange voption
+      ColdAfter: LiveRange voption
+      SplitPointBefore: int
+      SplitPointAfter: int }
+
 module RegAlloc =
     let inline private overlaps (inclusiveEnd: bool) (a: LiveRange) (b: LiveRange) : bool =
         let aS = InstrId.index a.Start
@@ -2259,6 +2315,701 @@ module RegAlloc =
           TotalSpillCost = totalSpillCost
           UsedRegs = usedRegs
           Pressure = pressure }
+
+    /// Multi-class, occupancy-aware, loop-depth-weighted Chaitin-Briggs graph coloring with:
+    ///   1. Conservative Briggs move coalescing on non-interfering `MoveHint` pairs (Copy / Phi).
+    ///   2. Weighted biased coloring from `MoveHint`s and fixed `RegHint`s (call-arg / return targets).
+    ///   3. Constant & frame-address rematerialization (`RematSpec`): lowers spill priority of cheap
+    ///      rematerializable values and marks uncolored ones in `Rematerialized` with zero spill slots.
+    let private multiIntervalsOverlap (a: struct (int * int)[]) (b: struct (int * int)[]) : bool =
+        let mutable i = 0
+        let mutable j = 0
+        let mutable hit = false
+        while not hit && i < a.Length && j < b.Length do
+            let struct (a0, a1) = a.[i]
+            let struct (b0, b1) = b.[j]
+            if a0 <= b1 && b0 <= a1 then
+                hit <- true
+            elif a1 < b0 then
+                i <- i + 1
+            else
+                j <- j + 1
+        hit
+
+    let private colorCoalescingImpl
+        (vregCount: int)
+        (ranges: DenseMap<VRegId, LiveRange>)
+        (multiIntervals: struct (int * int)[][])
+        (classConfigs: RegClassConfig[])
+        (spillCosts: DenseMap<VRegId, int64>)
+        (precolored: DenseMap<VRegId, PhysReg>)
+        (moveHints: MoveHint[])
+        (regHints: RegHint[])
+        (rematSpecs: DenseMap<VRegId, RematSpec>) : CoalescedAllocResult =
+        let mutable classCount = classConfigs.Length
+        let mutable maxPhys = 0
+        let mutable ci = 0
+        while ci < classConfigs.Length do
+            let cfg = classConfigs.[ci]
+            if cfg.ClassId + 1 > classCount then classCount <- cfg.ClassId + 1
+            let mutable r = 0
+            while r < cfg.Regs.Length do
+                let pi = PhysReg.index cfg.Regs.[r]
+                if pi + 1 > maxPhys then maxPhys <- pi + 1
+                r <- r + 1
+            ci <- ci + 1
+        // Also ensure maxPhys covers precolored & RegHint targets
+        let mutable hi = 0
+        while hi < regHints.Length do
+            let pi = PhysReg.index regHints.[hi].Preferred
+            if pi + 1 > maxPhys then maxPhys <- pi + 1
+            hi <- hi + 1
+
+        let safeClasses = if classCount < 1 then 1 else classCount
+        let cfgByClass = Array.zeroCreate<RegClassConfig voption> safeClasses
+        ci <- 0
+        while ci < classConfigs.Length do
+            let cfg = classConfigs.[ci]
+            if cfg.ClassId >= 0 && cfg.ClassId < safeClasses then
+                cfgByClass.[cfg.ClassId] <- ValueSome cfg
+            ci <- ci + 1
+
+        let pressure = analyzePressure vregCount safeClasses ranges false
+        let allocs = DenseMap.createForVRegs vregCount
+        let rematerialized = DenseBitset.createForVRegs (if vregCount < 64 then 64 else vregCount)
+        let physCap = if maxPhys < 64 then 64 else maxPhys
+        let usedRegs = DenseBitset.createForPhysRegs physCap
+        let spillCountByClass = Array.zeroCreate<int> safeClasses
+        let peakRegsByClass = Array.zeroCreate<int> safeClasses
+        let selectedTierByClass = Array.zeroCreate<int> safeClasses
+        let mutable totalSpillCount = 0
+        let mutable totalSpillCost = 0L
+
+        let forbiddenRegs = DenseBitset.createForPhysRegs physCap
+        let forbiddenSpills = DenseBitset.createForSpillSlots (if vregCount < 64 then 64 else vregCount)
+        let regScore = Array.zeroCreate<int64> physCap
+
+        // Sort moveHints indices descending by weight (insertion sort, deterministic tie-break)
+        let mhOrder = Array.init moveHints.Length id
+        let mutable mi = 1
+        while mi < mhOrder.Length do
+            let cur = mhOrder.[mi]
+            let wCur = moveHints.[cur].Weight
+            let mutable j = mi - 1
+            let mutable moving = true
+            while moving && j >= 0 do
+                let prev = mhOrder.[j]
+                if moveHints.[prev].Weight < wCur then
+                    mhOrder.[j + 1] <- prev
+                    j <- j - 1
+                else
+                    moving <- false
+            mhOrder.[j + 1] <- cur
+            mi <- mi + 1
+
+        let memberPos = Array.create vregCount -1
+
+        let mutable cls = 0
+        while cls < safeClasses do
+            let members = Array.zeroCreate<int> vregCount
+            let memberRanges = Array.zeroCreate<LiveRange> vregCount
+            let mutable mCount = 0
+            let mutable vi = 0
+            while vi < vregCount do
+                let vr = VRegId.ofIndex vi
+                match DenseMap.tryGet ranges vr with
+                | ValueSome lr when lr.RegClass = cls ->
+                    memberPos.[vi] <- mCount
+                    members.[mCount] <- vi
+                    memberRanges.[mCount] <- lr
+                    mCount <- mCount + 1
+                | _ ->
+                    memberPos.[vi] <- -1
+                vi <- vi + 1
+
+            let classCfgOpt = cfgByClass.[cls]
+            let allRegs, rawTiers, spillThreshold =
+                match classCfgOpt with
+                | ValueSome cc -> cc.Regs, cc.OccupancyTiers, cc.OccupancySpillThreshold
+                | ValueNone -> [||], [||], 0L
+
+            let tiers =
+                if rawTiers.Length > 0 then rawTiers
+                else [| allRegs.Length |]
+
+            if mCount > 0 then
+                // Build local interference graph on 0 .. mCount-1
+                let hasMulti = not (isNull multiIntervals)
+                let baseAdj = Array.init mCount (fun _ -> DenseBitset.create mCount id)
+                let baseDeg = Array.zeroCreate<int> mCount
+                let mutable a = 0
+                while a < mCount do
+                    let lrA = memberRanges.[a]
+                    let ivA = if hasMulti then multiIntervals.[members.[a]] else null
+                    let mutable b = a + 1
+                    while b < mCount do
+                        let interf =
+                            if hasMulti then multiIntervalsOverlap ivA multiIntervals.[members.[b]]
+                            else overlaps false lrA memberRanges.[b]
+                        if interf then
+                            DenseBitset.add baseAdj.[a] b
+                            DenseBitset.add baseAdj.[b] a
+                            baseDeg.[a] <- baseDeg.[a] + 1
+                            baseDeg.[b] <- baseDeg.[b] + 1
+                        b <- b + 1
+                    a <- a + 1
+
+                let memberCost = Array.zeroCreate<int64> mCount
+                let memberIsRemat = Array.zeroCreate<byte> mCount
+                a <- 0
+                while a < mCount do
+                    let vr = VRegId.ofIndex members.[a]
+                    let c0 = DenseMap.getOr spillCosts vr 1L
+                    let baseC = if c0 < 1L then 1L else c0
+                    match DenseMap.tryGet rematSpecs vr with
+                    | ValueSome rs when rs.Kind <> RematKind.RematNone ->
+                        let rc = if rs.Cost < 1L then 1L else rs.Cost
+                        memberCost.[a] <- if rc < baseC then rc else baseC
+                        memberIsRemat.[a] <- 1uy
+                    | _ ->
+                        memberCost.[a] <- baseC
+                    a <- a + 1
+
+                // Filter MoveHints & RegHints belonging to this class
+                let clsMhSrc = Array.zeroCreate<int> moveHints.Length
+                let clsMhDst = Array.zeroCreate<int> moveHints.Length
+                let clsMhWt = Array.zeroCreate<int64> moveHints.Length
+                let mutable clsMhCount = 0
+                mi <- 0
+                while mi < mhOrder.Length do
+                    let h = moveHints.[mhOrder.[mi]]
+                    let si = VRegId.index h.Src
+                    let di = VRegId.index h.Dst
+                    if si >= 0 && si < vregCount && di >= 0 && di < vregCount && si <> di then
+                        let sp = memberPos.[si]
+                        let dp = memberPos.[di]
+                        if sp >= 0 && dp >= 0 && not (DenseBitset.contains baseAdj.[sp] dp) then
+                            clsMhSrc.[clsMhCount] <- sp
+                            clsMhDst.[clsMhCount] <- dp
+                            clsMhWt.[clsMhCount] <- if h.Weight < 1L then 1L else h.Weight
+                            clsMhCount <- clsMhCount + 1
+                    mi <- mi + 1
+
+                // Per-member CSR lists of RegHints and MoveHints for O(deg_hint) biased coloring
+                let rhCount = Array.zeroCreate<int> mCount
+                hi <- 0
+                while hi < regHints.Length do
+                    let h = regHints.[hi]
+                    let vi2 = VRegId.index h.VReg
+                    if vi2 >= 0 && vi2 < vregCount then
+                        let p = memberPos.[vi2]
+                        if p >= 0 then rhCount.[p] <- rhCount.[p] + 1
+                    hi <- hi + 1
+                let rhOff = Array.zeroCreate<int> (mCount + 1)
+                a <- 0
+                while a < mCount do
+                    rhOff.[a + 1] <- rhOff.[a] + rhCount.[a]
+                    a <- a + 1
+                let rhTotal = rhOff.[mCount]
+                let rhReg = Array.zeroCreate<int> rhTotal
+                let rhWt = Array.zeroCreate<int64> rhTotal
+                let rhCur = Array.copy rhOff
+                hi <- 0
+                while hi < regHints.Length do
+                    let h = regHints.[hi]
+                    let vi2 = VRegId.index h.VReg
+                    if vi2 >= 0 && vi2 < vregCount then
+                        let p = memberPos.[vi2]
+                        if p >= 0 then
+                            let idx = rhCur.[p]
+                            rhCur.[p] <- idx + 1
+                            rhReg.[idx] <- PhysReg.index h.Preferred
+                            rhWt.[idx] <- if h.Weight < 1L then 1L else h.Weight
+                    hi <- hi + 1
+
+                let mhAdjCount = Array.zeroCreate<int> mCount
+                mi <- 0
+                while mi < clsMhCount do
+                    mhAdjCount.[clsMhSrc.[mi]] <- mhAdjCount.[clsMhSrc.[mi]] + 1
+                    mhAdjCount.[clsMhDst.[mi]] <- mhAdjCount.[clsMhDst.[mi]] + 1
+                    mi <- mi + 1
+                let mhOff = Array.zeroCreate<int> (mCount + 1)
+                a <- 0
+                while a < mCount do
+                    mhOff.[a + 1] <- mhOff.[a] + mhAdjCount.[a]
+                    a <- a + 1
+                let mhTotal = mhOff.[mCount]
+                let mhPeer = Array.zeroCreate<int> mhTotal
+                let mhPeerWt = Array.zeroCreate<int64> mhTotal
+                let mhCur = Array.copy mhOff
+                mi <- 0
+                while mi < clsMhCount do
+                    let u = clsMhSrc.[mi]
+                    let v = clsMhDst.[mi]
+                    let w = clsMhWt.[mi]
+                    let iu = mhCur.[u]
+                    mhCur.[u] <- iu + 1
+                    mhPeer.[iu] <- v
+                    mhPeerWt.[iu] <- w
+                    let iv = mhCur.[v]
+                    mhCur.[v] <- iv + 1
+                    mhPeer.[iv] <- u
+                    mhPeerWt.[iv] <- w
+                    mi <- mi + 1
+
+                let mutable bestTier = tiers.[tiers.Length - 1]
+                let mutable bestSpillCount = 0
+                let mutable bestSpillCost = 0L
+                let mutable bestPeakRegs = 0
+                let mutable bestAllocs = Array.zeroCreate<Allocation> mCount
+                let mutable bestRemat = Array.zeroCreate<byte> mCount
+                let mutable accepted = false
+                let mutable ti = 0
+
+                while not accepted && ti < tiers.Length do
+                    let rawBudget = tiers.[ti]
+                    let budget =
+                        if rawBudget < 0 then 0
+                        elif rawBudget > allRegs.Length then allRegs.Length
+                        else rawBudget
+
+                    // Conservative Briggs coalescing via union-find on a working copy of adjacency
+                    let parent = Array.init mCount id
+                    let findRoot (x0: int) : int =
+                        let mutable x = x0
+                        while parent.[x] <> x do
+                            parent.[x] <- parent.[parent.[x]]
+                            x <- parent.[x]
+                        x
+
+                    let workAdj = Array.init mCount (fun i -> DenseBitset.clone baseAdj.[i])
+                    let workDeg = Array.copy baseDeg
+                    let workPre = Array.create mCount -1
+                    let workCost = Array.copy memberCost
+                    let workRemat = Array.copy memberIsRemat
+                    a <- 0
+                    while a < mCount do
+                        match DenseMap.tryGet precolored (VRegId.ofIndex members.[a]) with
+                        | ValueSome pr -> workPre.[a] <- PhysReg.index pr
+                        | ValueNone -> ()
+                        a <- a + 1
+
+                    // Coalesce highest-weight non-interfering move pairs passing Briggs criterion
+                    mi <- 0
+                    while mi < clsMhCount do
+                        let u = findRoot clsMhSrc.[mi]
+                        let v = findRoot clsMhDst.[mi]
+                        if u <> v && not (DenseBitset.contains workAdj.[u] v) then
+                            let preOk =
+                                workPre.[u] < 0 || workPre.[v] < 0 || workPre.[u] = workPre.[v]
+                            // Never coalesce a rematerializable constant with a non-remat node that might spill
+                            let rematOk = workRemat.[u] = workRemat.[v]
+                            if preOk && rematOk then
+                                // Briggs criterion: count combined neighbors with degree >= budget
+                                let mutable highDeg = 0
+                                let mutable nb = 0
+                                while nb < mCount && highDeg < budget do
+                                    if parent.[nb] = nb && nb <> u && nb <> v then
+                                        let inU = DenseBitset.contains workAdj.[u] nb
+                                        let inV = DenseBitset.contains workAdj.[v] nb
+                                        if inU || inV then
+                                            let effDeg = if inU && inV then workDeg.[nb] - 1 else workDeg.[nb]
+                                            if effDeg >= budget || workPre.[nb] >= 0 then
+                                                highDeg <- highDeg + 1
+                                    nb <- nb + 1
+                                if highDeg < budget then
+                                    // Merge v into u
+                                    parent.[v] <- u
+                                    if workPre.[u] < 0 && workPre.[v] >= 0 then workPre.[u] <- workPre.[v]
+                                    workCost.[u] <- workCost.[u] + workCost.[v]
+                                    nb <- 0
+                                    while nb < mCount do
+                                        if parent.[nb] = nb && nb <> u && nb <> v && DenseBitset.contains workAdj.[v] nb then
+                                            DenseBitset.remove workAdj.[nb] v
+                                            if DenseBitset.contains workAdj.[u] nb then
+                                                workDeg.[nb] <- workDeg.[nb] - 1
+                                            else
+                                                DenseBitset.add workAdj.[u] nb
+                                                DenseBitset.add workAdj.[nb] u
+                                                workDeg.[u] <- workDeg.[u] + 1
+                                        nb <- nb + 1
+                        mi <- mi + 1
+
+                    // Simplify / Potential-Spill phase over coalesced representatives
+                    let removed = Array.zeroCreate<byte> mCount
+                    let curDeg = Array.copy workDeg
+                    let orderStack = Array.zeroCreate<int> mCount
+                    let mutable stackTop = 0
+                    let mutable remaining = 0
+                    let repAlloc = Array.zeroCreate<Allocation> mCount
+                    let repHasAlloc = Array.zeroCreate<byte> mCount
+                    let repIsRemat = Array.zeroCreate<byte> mCount
+
+                    a <- 0
+                    while a < mCount do
+                        if parent.[a] <> a then
+                            removed.[a] <- 1uy
+                        elif workPre.[a] >= 0 then
+                            repAlloc.[a] <- Reg (PhysReg.ofIndex workPre.[a])
+                            repHasAlloc.[a] <- 1uy
+                            removed.[a] <- 1uy
+                        else
+                            remaining <- remaining + 1
+                        a <- a + 1
+
+                    while remaining > 0 do
+                        let mutable picked = -1
+                        let mutable k = 0
+                        while picked < 0 && k < mCount do
+                            if removed.[k] = 0uy && curDeg.[k] < budget then
+                                picked <- k
+                            k <- k + 1
+                        if picked < 0 then
+                            let mutable bestIdx = -1
+                            let mutable bestCost = 0L
+                            let mutable bestDeg = 1L
+                            k <- 0
+                            while k < mCount do
+                                if removed.[k] = 0uy then
+                                    let ck = workCost.[k]
+                                    let dk = int64 (if curDeg.[k] < 1 then 1 else curDeg.[k])
+                                    if bestIdx < 0 then
+                                        bestIdx <- k
+                                        bestCost <- ck
+                                        bestDeg <- dk
+                                    else
+                                        let lhs = ck * bestDeg
+                                        let rhs = bestCost * dk
+                                        if lhs < rhs || (lhs = rhs && dk > bestDeg) then
+                                            bestIdx <- k
+                                            bestCost <- ck
+                                            bestDeg <- dk
+                                k <- k + 1
+                            picked <- bestIdx
+
+                        removed.[picked] <- 1uy
+                        orderStack.[stackTop] <- picked
+                        stackTop <- stackTop + 1
+                        remaining <- remaining - 1
+                        let nbSet = workAdj.[picked]
+                        k <- 0
+                        while k < mCount do
+                            if removed.[k] = 0uy && DenseBitset.contains nbSet k then
+                                curDeg.[k] <- curDeg.[k] - 1
+                            k <- k + 1
+
+                    // Build coalesced group member lists for biased scoring
+                    let grpCount = Array.zeroCreate<int> mCount
+                    a <- 0
+                    while a < mCount do
+                        let r = findRoot a
+                        grpCount.[r] <- grpCount.[r] + 1
+                        a <- a + 1
+                    let grpOff = Array.zeroCreate<int> (mCount + 1)
+                    a <- 0
+                    while a < mCount do
+                        grpOff.[a + 1] <- grpOff.[a] + grpCount.[a]
+                        a <- a + 1
+                    let grpMembers = Array.zeroCreate<int> mCount
+                    let grpCur = Array.copy grpOff
+                    a <- 0
+                    while a < mCount do
+                        let r = findRoot a
+                        let idx = grpCur.[r]
+                        grpCur.[r] <- idx + 1
+                        grpMembers.[idx] <- a
+                        a <- a + 1
+
+                    // Select phase with weighted biased coloring + rematerialization
+                    let mutable tierSpillCount = 0
+                    let mutable tierSpillCost = 0L
+                    let tierUsed = DenseBitset.createForPhysRegs physCap
+                    a <- 0
+                    while a < mCount do
+                        if parent.[a] = a && repHasAlloc.[a] <> 0uy then
+                            match repAlloc.[a] with
+                            | Reg pr -> DenseBitset.add tierUsed pr
+                            | Spill _ -> ()
+                        a <- a + 1
+
+                    let mutable s = stackTop - 1
+                    while s >= 0 do
+                        let u = orderStack.[s]
+                        DenseBitset.clear forbiddenRegs
+                        DenseBitset.clear forbiddenSpills
+                        let nbSet = workAdj.[u]
+                        let mutable k = 0
+                        while k < mCount do
+                            if parent.[k] = k && repHasAlloc.[k] <> 0uy && DenseBitset.contains nbSet k then
+                                match repAlloc.[k] with
+                                | Reg pr -> DenseBitset.add forbiddenRegs pr
+                                | Spill sp when repIsRemat.[k] = 0uy -> DenseBitset.add forbiddenSpills sp
+                                | Spill _ -> ()
+                            k <- k + 1
+
+                        // Score every candidate register in this tier from RegHints and already-colored MoveHint peers
+                        let mutable rIdx = 0
+                        while rIdx < budget do
+                            regScore.[PhysReg.index allRegs.[rIdx]] <- 0L
+                            rIdx <- rIdx + 1
+
+                        let gStart = grpOff.[u]
+                        let gEnd = grpOff.[u + 1]
+                        let mutable gi = gStart
+                        while gi < gEnd do
+                            let m = grpMembers.[gi]
+                            let mutable rhi = rhOff.[m]
+                            let rhiEnd = rhOff.[m + 1]
+                            while rhi < rhiEnd do
+                                let pr = rhReg.[rhi]
+                                if pr >= 0 && pr < physCap then
+                                    regScore.[pr] <- regScore.[pr] + rhWt.[rhi]
+                                rhi <- rhi + 1
+                            let mutable mhi = mhOff.[m]
+                            let mhiEnd = mhOff.[m + 1]
+                            while mhi < mhiEnd do
+                                let peerRep = findRoot mhPeer.[mhi]
+                                if peerRep <> u && repHasAlloc.[peerRep] <> 0uy then
+                                    match repAlloc.[peerRep] with
+                                    | Reg pr ->
+                                        let pi = PhysReg.index pr
+                                        if pi >= 0 && pi < physCap then
+                                            regScore.[pi] <- regScore.[pi] + mhPeerWt.[mhi]
+                                    | Spill _ -> ()
+                                mhi <- mhi + 1
+                            gi <- gi + 1
+
+                        let mutable chosenReg = PhysReg.invalid
+                        let mutable chosenScore = -1L
+                        rIdx <- 0
+                        while rIdx < budget do
+                            let cand = allRegs.[rIdx]
+                            if not (DenseBitset.contains forbiddenRegs cand) then
+                                let sc = regScore.[PhysReg.index cand]
+                                if not (PhysReg.isValid chosenReg) || sc > chosenScore then
+                                    chosenReg <- cand
+                                    chosenScore <- sc
+                            rIdx <- rIdx + 1
+
+                        if PhysReg.isValid chosenReg then
+                            repAlloc.[u] <- Reg chosenReg
+                            repHasAlloc.[u] <- 1uy
+                            DenseBitset.add tierUsed chosenReg
+                        elif workRemat.[u] <> 0uy then
+                            // Rematerialize: zero stack spill slot consumed!
+                            repAlloc.[u] <- Spill SpillSlot.invalid
+                            repHasAlloc.[u] <- 1uy
+                            repIsRemat.[u] <- 1uy
+                            tierSpillCost <- tierSpillCost + workCost.[u]
+                        else
+                            let mutable slot = 0
+                            while DenseBitset.contains forbiddenSpills (SpillSlot.ofIndex slot) do
+                                slot <- slot + 1
+                            if slot + 1 > tierSpillCount then tierSpillCount <- slot + 1
+                            tierSpillCost <- tierSpillCost + workCost.[u]
+                            repAlloc.[u] <- Spill (SpillSlot.ofIndex slot)
+                            repHasAlloc.[u] <- 1uy
+                        s <- s - 1
+
+                    let tierAllocs = Array.zeroCreate<Allocation> mCount
+                    let tierRemat = Array.zeroCreate<byte> mCount
+                    a <- 0
+                    while a < mCount do
+                        let r = findRoot a
+                        tierAllocs.[a] <- repAlloc.[r]
+                        tierRemat.[a] <- repIsRemat.[r]
+                        a <- a + 1
+
+                    let tierPeak = DenseBitset.count tierUsed
+                    bestTier <- budget
+                    bestSpillCount <- tierSpillCount
+                    bestSpillCost <- tierSpillCost
+                    bestPeakRegs <- tierPeak
+                    bestAllocs <- tierAllocs
+                    bestRemat <- tierRemat
+
+                    if tierSpillCost <= spillThreshold || ti = tiers.Length - 1 then
+                        accepted <- true
+                    ti <- ti + 1
+
+                // Commit winning tier allocations into global map
+                let spillBase = totalSpillCount
+                a <- 0
+                while a < mCount do
+                    let vr = VRegId.ofIndex members.[a]
+                    if bestRemat.[a] <> 0uy then
+                        DenseBitset.add rematerialized vr
+                    else
+                        match bestAllocs.[a] with
+                        | Reg pr ->
+                            DenseMap.set allocs vr (Reg pr)
+                            DenseBitset.add usedRegs pr
+                        | Spill sp ->
+                            DenseMap.set allocs vr (Spill (SpillSlot.ofIndex (spillBase + SpillSlot.index sp)))
+                    a <- a + 1
+
+                spillCountByClass.[cls] <- bestSpillCount
+                peakRegsByClass.[cls] <- bestPeakRegs
+                selectedTierByClass.[cls] <- bestTier
+                totalSpillCount <- totalSpillCount + bestSpillCount
+                totalSpillCost <- totalSpillCost + bestSpillCost
+            else
+                selectedTierByClass.[cls] <- if tiers.Length > 0 then tiers.[0] else 0
+
+            cls <- cls + 1
+
+        // Count satisfied MoveHints & RegHints
+        let mutable totalHints = 0
+        let mutable coalescedMoves = 0
+        mi <- 0
+        while mi < moveHints.Length do
+            let h = moveHints.[mi]
+            match DenseMap.tryGet allocs h.Src, DenseMap.tryGet allocs h.Dst with
+            | ValueSome aSrc, ValueSome aDst ->
+                totalHints <- totalHints + 1
+                match aSrc, aDst with
+                | Reg r1, Reg r2 when PhysReg.index r1 = PhysReg.index r2 ->
+                    coalescedMoves <- coalescedMoves + 1
+                | _ -> ()
+            | _ -> ()
+            mi <- mi + 1
+        hi <- 0
+        while hi < regHints.Length do
+            let h = regHints.[hi]
+            match DenseMap.tryGet allocs h.VReg with
+            | ValueSome aVr ->
+                totalHints <- totalHints + 1
+                match aVr with
+                | Reg r1 when PhysReg.index r1 = PhysReg.index h.Preferred ->
+                    coalescedMoves <- coalescedMoves + 1
+                | _ -> ()
+            | ValueNone -> ()
+            hi <- hi + 1
+
+        { Allocations = allocs
+          Rematerialized = rematerialized
+          CoalescedMoves = coalescedMoves
+          TotalHints = totalHints
+          SpillCount = totalSpillCount
+          SpillCountByClass = spillCountByClass
+          PeakRegsByClass = peakRegsByClass
+          SelectedTierByClass = selectedTierByClass
+          TotalSpillCost = totalSpillCost
+          UsedRegs = usedRegs
+          Pressure = pressure }
+
+    /// Multi-class, occupancy-aware, loop-depth-weighted Chaitin-Briggs graph coloring with:
+    ///   1. Conservative Briggs move coalescing on non-interfering `MoveHint` pairs (Copy / Phi).
+    ///   2. Weighted biased coloring from `MoveHint`s and fixed `RegHint`s (call-arg / return targets).
+    ///   3. Constant & frame-address rematerialization (`RematSpec`): lowers spill priority of cheap
+    ///      rematerializable values and marks uncolored ones in `Rematerialized` with zero spill slots.
+    let colorCoalescing
+        (vregCount: int)
+        (ranges: DenseMap<VRegId, LiveRange>)
+        (classConfigs: RegClassConfig[])
+        (spillCosts: DenseMap<VRegId, int64>)
+        (precolored: DenseMap<VRegId, PhysReg>)
+        (moveHints: MoveHint[])
+        (regHints: RegHint[])
+        (rematSpecs: DenseMap<VRegId, RematSpec>) : CoalescedAllocResult =
+        colorCoalescingImpl vregCount ranges null classConfigs spillCosts precolored moveHints regHints rematSpecs
+
+    /// Exact multi-interval variant of `colorCoalescing`: uses per-VReg sorted disjoint inclusive
+    /// interval lists (`multiIntervals.[v]`) for interference testing so holes between blocks or
+    /// unordered program-point IDs never introduce false interference edges.
+    let colorCoalescingMultiInterval
+        (vregCount: int)
+        (ranges: DenseMap<VRegId, LiveRange>)
+        (multiIntervals: struct (int * int)[][])
+        (classConfigs: RegClassConfig[])
+        (spillCosts: DenseMap<VRegId, int64>)
+        (precolored: DenseMap<VRegId, PhysReg>)
+        (moveHints: MoveHint[])
+        (regHints: RegHint[])
+        (rematSpecs: DenseMap<VRegId, RematSpec>) : CoalescedAllocResult =
+        colorCoalescingImpl vregCount ranges multiIntervals classConfigs spillCosts precolored moveHints regHints rematSpecs
+
+    /// Plan loop-boundary / call-boundary live-range splits:
+    /// finds VRegs whose live range spans BOTH a hot inner-loop interval (`hotIntervals`)
+    /// AND at least one cold call point (`coldCallPoints`) outside that hot interval,
+    /// returning split descriptors so the hot segment can stay pinned in a caller-saved register
+    /// while cold call crossings are split out.
+    let planLiveRangeSplits
+        (vregCount: int)
+        (ranges: DenseMap<VRegId, LiveRange>)
+        (hotIntervals: struct (int * int)[])
+        (coldCallPoints: int[]) : LiveRangeSplit[] =
+        if hotIntervals.Length = 0 || coldCallPoints.Length = 0 then [||]
+        else
+            let buf = Array.zeroCreate<LiveRangeSplit> vregCount
+            let mutable count = 0
+            let mutable vi = 0
+            while vi < vregCount do
+                let vr = VRegId.ofIndex vi
+                match DenseMap.tryGet ranges vr with
+                | ValueSome lr ->
+                    let sPos = InstrId.index lr.Start
+                    let ePos = InstrId.index lr.End
+                    // Find best hot interval overlapped by [sPos, ePos] that has NO cold call inside it
+                    let mutable bestHotIdx = -1
+                    let mutable bestSpan = -1
+                    let mutable hi = 0
+                    while hi < hotIntervals.Length do
+                        let struct (hS, hE) = hotIntervals.[hi]
+                        let oS = if sPos > hS then sPos else hS
+                        let oE = if ePos < hE then ePos else hE
+                        if oS < oE then
+                            let mutable callInside = false
+                            let mutable ci = 0
+                            while not callInside && ci < coldCallPoints.Length do
+                                let cp = coldCallPoints.[ci]
+                                if cp >= oS && cp <= oE then callInside <- true
+                                ci <- ci + 1
+                            if not callInside && (oE - oS) > bestSpan then
+                                bestSpan <- oE - oS
+                                bestHotIdx <- hi
+                        hi <- hi + 1
+                    if bestHotIdx >= 0 then
+                        let struct (hS, hE) = hotIntervals.[bestHotIdx]
+                        let oS = if sPos > hS then sPos else hS
+                        let oE = if ePos < hE then ePos else hE
+                        let mutable hasColdCallBefore = false
+                        let mutable hasColdCallAfter = false
+                        let mutable ci = 0
+                        while ci < coldCallPoints.Length do
+                            let cp = coldCallPoints.[ci]
+                            if cp >= sPos && cp < oS then hasColdCallBefore <- true
+                            elif cp > oE && cp <= ePos then hasColdCallAfter <- true
+                            ci <- ci + 1
+                        if hasColdCallBefore || hasColdCallAfter then
+                            let hotRange : LiveRange =
+                                { VReg = vr; Start = InstrId.ofIndex oS; End = InstrId.ofIndex oE; RegClass = lr.RegClass }
+                            let coldBefore =
+                                if hasColdCallBefore && sPos < oS then
+                                    ValueSome { VReg = vr; Start = InstrId.ofIndex sPos; End = InstrId.ofIndex oS; RegClass = lr.RegClass }
+                                else ValueNone
+                            let coldAfter =
+                                if hasColdCallAfter && oE < ePos then
+                                    ValueSome { VReg = vr; Start = InstrId.ofIndex oE; End = InstrId.ofIndex ePos; RegClass = lr.RegClass }
+                                else ValueNone
+                            buf.[count] <-
+                                { OriginalVReg = vr
+                                  HotRange = hotRange
+                                  ColdBefore = coldBefore
+                                  ColdAfter = coldAfter
+                                  SplitPointBefore = if hasColdCallBefore then oS else -1
+                                  SplitPointAfter = if hasColdCallAfter then oE else -1 }
+                            count <- count + 1
+                | ValueNone -> ()
+                vi <- vi + 1
+            if count = 0 then [||]
+            else
+                let out = Array.zeroCreate<LiveRangeSplit> count
+                let mutable i = 0
+                while i < count do
+                    out.[i] <- buf.[i]
+                    i <- i + 1
+                out
 
 // =============================================================================
 // 9. Rbt.Compiler.Core.ConstTime — Taint Verifier, Branchless CT, Scrubbing

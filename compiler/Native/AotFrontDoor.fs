@@ -781,6 +781,7 @@ let runNativeWithMetrics (opts: Options) (extraArgs: int64 list) (warmupRuns: in
             LowCodeGen.setHeapExhaustedHandler runtime.HeapExhaustedAddress
             let builtins = Js.Runtime.NativeBuiltins.compileJit (Js.Asm.Backend.current ()) jit BuiltinRegistry.empty
             LowCodeGen.resetWave3CodegenDiagCounters ()
+            LowCodeGen.resetWave4CodegenDiagCounters ()
             let code, sites, labels =
                 LowCodeGen.compileProgramToBytesWithSites (Js.Asm.Backend.current ()) builtins low false
             let baseAddr = jit.WriteCodeWithSites(code, sites)

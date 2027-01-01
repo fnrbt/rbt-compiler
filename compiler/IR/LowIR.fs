@@ -891,7 +891,14 @@ let selfTailCallsToLoops (program: Program) : Program =
 /// into first-class `TailCall(callee, args)` nodes when caller & callee have compatible
 /// direct-call ABIs and stack layouts (so mutual recursion like `even`/`odd` or multi-state
 /// FSMs executes via direct `JMP` in O(1) stack space!).
-let rewriteSiblingTailCalls (jsCallConvention: bool) (directRegCallFuncs: Set<string>) (program: Program) : Program =
+/// `overflowCountOf`: for direct-register-ABI functions, the number of stack-overflow args;
+/// absent functions use stack-only ABI with `Params.Length` stack args.
+/// `returnsFloatOf`: true for functions returning their result in `FReg.F0` instead of `Reg.R0`.
+let rewriteSiblingTailCallsWithAbis
+    (jsCallConvention: bool)
+    (overflowCountOf: Map<string, int>)
+    (returnsFloatOf: Map<string, bool>)
+    (program: Program) : Program =
     let hasCatch (body: Expr) =
         let mutable found = false
         let work = System.Collections.Generic.Stack<Expr>()
@@ -909,14 +916,20 @@ let rewriteSiblingTailCalls (jsCallConvention: bool) (directRegCallFuncs: Set<st
     let usesDirect (f: FunDef) = (not jsCallConvention) || f.DirectCallAbi
     let funcsByName = System.Collections.Generic.Dictionary<string, FunDef>(System.StringComparer.Ordinal)
     for f in program.Functions do funcsByName.[f.Name] <- f
+    let stackArgsOf (f: FunDef) =
+        match Map.tryFind f.Name overflowCountOf with
+        | Some ovf -> ovf
+        | None -> f.Params.Length
+    let retFloatOf (name: string) =
+        Map.tryFind name returnsFloatOf |> Option.defaultValue false
     let canTailCallFrom (caller: FunDef) (calleeName: string) (argCount: int) =
         match funcsByName.TryGetValue calleeName with
         | true, callee ->
             not callee.ThisParam
             && usesDirect callee
             && argCount = callee.Params.Length
-            && (Set.contains callee.Name directRegCallFuncs
-                || (not (Set.contains caller.Name directRegCallFuncs) && argCount <= caller.Params.Length))
+            && retFloatOf caller.Name = retFloatOf callee.Name
+            && stackArgsOf callee <= stackArgsOf caller
         | false, _ -> false
     let convert (f: FunDef) =
         if f.ThisParam || not (usesDirect f) || hasCatch f.Body then f
@@ -930,6 +943,10 @@ let rewriteSiblingTailCalls (jsCallConvention: bool) (directRegCallFuncs: Set<st
                     | _ -> e)
             if obj.ReferenceEquals(body', f.Body) then f else { f with Body = body' }
     { program with Functions = program.Functions |> List.map convert }
+
+let rewriteSiblingTailCalls (jsCallConvention: bool) (directRegCallFuncs: Set<string>) (program: Program) : Program =
+    let ovf = directRegCallFuncs |> Seq.map (fun name -> name, 0) |> Map.ofSeq
+    rewriteSiblingTailCallsWithAbis jsCallConvention ovf Map.empty program
 
 // ============================================================================
 // Wave 3: Switch Recognition (CaseRawBool equality chains -> LowIR.Switch)

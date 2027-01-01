@@ -26,18 +26,27 @@ open Rbt.Compiler.Core
 [<Struct>]
 type AllocatedHome =
     | RegHome of reg: Reg
+    | FRegHome of freg: FReg
     | StackHome of offset: int
+    | RematHome
 
 type PostRaError =
     | RegisterInterference of funcName: string * vregA: int * vregB: int * reg: Reg
+    | FRegInterference of funcName: string * vregA: int * vregB: int * freg: FReg
     | StackSlotInterference of funcName: string * vregA: int * vregB: int * slotOffset: int
     | RootNonRootSlotOverlap of funcName: string * rootVReg: int * rawVReg: int * slotOffset: int
     | UntrackedCalleeSavedReg of funcName: string * vreg: int * reg: Reg
+    | UntrackedCalleeSavedFReg of funcName: string * vreg: int * freg: FReg
     | MissingCalleeSaveSlot of funcName: string * reg: Reg
+    | MissingCalleeSaveFSlot of funcName: string * freg: FReg
     | CalleeSaveSlotOverlap of funcName: string * reg: Reg * slotOffset: int * conflictDesc: string
+    | CalleeSaveFSlotOverlap of funcName: string * freg: FReg * slotOffset: int * conflictDesc: string
     | MissingPrologueCalleeSave of funcName: string * reg: Reg * expectedSlot: int
     | MissingEpilogueCalleeRestore of funcName: string * reg: Reg * expectedSlot: int
+    | MissingPrologueCalleeFSave of funcName: string * freg: FReg * expectedSlot: int
+    | MissingEpilogueCalleeFRestore of funcName: string * freg: FReg * expectedSlot: int
     | CallCrossingInUnsavedCallerReg of funcName: string * vreg: int * reg: Reg
+    | CallCrossingInUnsavedCallerFReg of funcName: string * vreg: int * freg: FReg
     | CoreRegAllocInterference of funcName: string * detail: string
     | ClobberedLiveInputBeforeRead of context: string * reg: Reg * clobberStep: int * readStep: int
     | UnrestoredCalleeSaved of context: string * reg: Reg
@@ -47,22 +56,36 @@ let formatError (err: PostRaError) : string =
     match err with
     | RegisterInterference(fn, a, b, r) ->
         sprintf "RegisterInterference(%s: v%d and v%d overlap in %A)" fn a b r
+    | FRegInterference(fn, a, b, fr) ->
+        sprintf "FRegInterference(%s: v%d and v%d overlap in %A)" fn a b fr
     | StackSlotInterference(fn, a, b, off) ->
         sprintf "StackSlotInterference(%s: v%d and v%d overlap in [FP%+d])" fn a b off
     | RootNonRootSlotOverlap(fn, rv, raw, off) ->
         sprintf "RootNonRootSlotOverlap(%s: root v%d and raw v%d overlap in [FP%+d])" fn rv raw off
     | UntrackedCalleeSavedReg(fn, v, r) ->
         sprintf "UntrackedCalleeSavedReg(%s: v%d uses callee-saved %A not in UsedCalleeSaved)" fn v r
+    | UntrackedCalleeSavedFReg(fn, v, fr) ->
+        sprintf "UntrackedCalleeSavedFReg(%s: v%d uses callee-saved %A not in UsedCalleeSavedFRegs)" fn v fr
     | MissingCalleeSaveSlot(fn, r) ->
         sprintf "MissingCalleeSaveSlot(%s: callee-saved %A in UsedCalleeSaved has no save slot)" fn r
+    | MissingCalleeSaveFSlot(fn, fr) ->
+        sprintf "MissingCalleeSaveFSlot(%s: callee-saved %A in UsedCalleeSavedFRegs has no save slot)" fn fr
     | CalleeSaveSlotOverlap(fn, r, off, desc) ->
         sprintf "CalleeSaveSlotOverlap(%s: callee-saved %A slot [FP%+d] collides with %s)" fn r off desc
+    | CalleeSaveFSlotOverlap(fn, fr, off, desc) ->
+        sprintf "CalleeSaveFSlotOverlap(%s: callee-saved %A slot [FP%+d] collides with %s)" fn fr off desc
     | MissingPrologueCalleeSave(fn, r, off) ->
         sprintf "MissingPrologueCalleeSave(%s: callee-saved %A not stored to [FP%+d] in prologue)" fn r off
     | MissingEpilogueCalleeRestore(fn, r, off) ->
         sprintf "MissingEpilogueCalleeRestore(%s: callee-saved %A not restored from [FP%+d] in epilogue)" fn r off
+    | MissingPrologueCalleeFSave(fn, fr, off) ->
+        sprintf "MissingPrologueCalleeFSave(%s: callee-saved %A not stored to [FP%+d] in prologue)" fn fr off
+    | MissingEpilogueCalleeFRestore(fn, fr, off) ->
+        sprintf "MissingEpilogueCalleeFRestore(%s: callee-saved %A not restored from [FP%+d] in epilogue)" fn fr off
     | CallCrossingInUnsavedCallerReg(fn, v, r) ->
         sprintf "CallCrossingInUnsavedCallerReg(%s: call-crossing v%d assigned to unsaved caller-saved %A)" fn v r
+    | CallCrossingInUnsavedCallerFReg(fn, v, fr) ->
+        sprintf "CallCrossingInUnsavedCallerFReg(%s: call-crossing v%d assigned to unsaved caller-saved %A)" fn v fr
     | CoreRegAllocInterference(fn, detail) ->
         sprintf "CoreRegAllocInterference(%s: %s)" fn detail
     | ClobberedLiveInputBeforeRead(ctx, r, cs, rs) ->
@@ -108,7 +131,9 @@ let private intervalsOverlap (a: struct (int * int)[]) (b: struct (int * int)[])
 /// - All callee-saved registers used in `vregHomes` are tracked in `usedCalleeSaved` (unless `isMainEntry`).
 /// - All call-crossing VRegs in caller-saved registers are tracked in `allocatedCallerSaved`.
 /// - All `usedCalleeSaved` registers have distinct, non-overlapping FP-relative save slots in `calleeSaveSlots`.
-let verifyRegAlloc
+/// Verify post-RA home assignment invariants across both GPR (`RegClass = 0`) and
+/// FP (`RegClass = 1`) register files, plus stack slots and callee-saved preservation.
+let verifyRegAllocWithFP
     (funcName: string)
     (isMainEntry: bool)
     (vregHomes: IReadOnlyDictionary<VReg, AllocatedHome>)
@@ -117,14 +142,20 @@ let verifyRegAlloc
     (allocatedCallerSaved: HashSet<Reg>)
     (usedCalleeSaved: HashSet<Reg>)
     (calleeSaveSlots: IReadOnlyDictionary<Reg, int>)
+    (allocatedCallerSavedFP: HashSet<FReg>)
+    (usedCalleeSavedFP: HashSet<FReg>)
+    (calleeSaveFSlots: IReadOnlyDictionary<FReg, int>)
     (exnChainSlot: int option)
     (calleeSavedRegs: Set<Reg>)
-    (callerSavedRegs: Set<Reg>) : PostRaError list =
+    (callerSavedRegs: Set<Reg>)
+    (calleeSavedFRegs: Set<FReg>)
+    (callerSavedFRegs: Set<FReg>) : PostRaError list =
 
     let errs = ResizeArray<PostRaError>()
 
-    // 1. Group lifetimes by assigned home (RegHome / StackHome) and verify zero overlap
+    // 1. Group lifetimes by assigned home (RegHome / FRegHome / StackHome) and verify zero overlap
     let byReg = Dictionary<Reg, ResizeArray<VRegLifetimeSpec>>()
+    let byFReg = Dictionary<FReg, ResizeArray<VRegLifetimeSpec>>()
     let bySlot = Dictionary<int, ResizeArray<VRegLifetimeSpec>>()
 
     for lt in lifetimes do
@@ -138,6 +169,15 @@ let verifyRegAlloc
                     byReg.[reg] <- b
                     b
             bucket.Add lt
+        | true, FRegHome freg ->
+            let bucket =
+                match byFReg.TryGetValue freg with
+                | true, b -> b
+                | false, _ ->
+                    let b = ResizeArray<VRegLifetimeSpec>()
+                    byFReg.[freg] <- b
+                    b
+            bucket.Add lt
         | true, StackHome off ->
             let bucket =
                 match bySlot.TryGetValue off with
@@ -147,6 +187,7 @@ let verifyRegAlloc
                     bySlot.[off] <- b
                     b
             bucket.Add lt
+        | true, RematHome
         | false, _ -> ()
 
     for KeyValue(reg, items) in byReg do
@@ -154,6 +195,12 @@ let verifyRegAlloc
             for j = i + 1 to items.Count - 1 do
                 if items.[i].VReg <> items.[j].VReg && intervalsOverlap items.[i].Ranges items.[j].Ranges then
                     errs.Add(RegisterInterference(funcName, items.[i].VReg.Id, items.[j].VReg.Id, reg))
+
+    for KeyValue(freg, items) in byFReg do
+        for i = 0 to items.Count - 1 do
+            for j = i + 1 to items.Count - 1 do
+                if items.[i].VReg <> items.[j].VReg && intervalsOverlap items.[i].Ranges items.[j].Ranges then
+                    errs.Add(FRegInterference(funcName, items.[i].VReg.Id, items.[j].VReg.Id, freg))
 
     for KeyValue(off, items) in bySlot do
         for i = 0 to items.Count - 1 do
@@ -167,11 +214,12 @@ let verifyRegAlloc
                     else
                         errs.Add(StackSlotInterference(funcName, items.[i].VReg.Id, items.[j].VReg.Id, off))
 
-    // Cross-check single-span register lifetimes using Rbt.Compiler.Core.RegAlloc.verifyNoInterference
+    // Cross-check single-span register lifetimes (both GPR RegClass=0 and FP RegClass=1)
+    // using Rbt.Compiler.Core.RegAlloc.verifyNoInterference
     let mutable spanCount = 0
     for lt in lifetimes do
         match vregHomes.TryGetValue lt.VReg with
-        | true, RegHome _ -> spanCount <- spanCount + lt.Ranges.Length
+        | true, (RegHome _ | FRegHome _) -> spanCount <- spanCount + lt.Ranges.Length
         | _ -> ()
 
     if spanCount > 0 then
@@ -191,9 +239,19 @@ let verifyRegAlloc
                           RegClass = 0 }
                     DenseMap.set coreAllocs vr (Allocation.Reg (PhysReg.ofIndex (int reg)))
                     idx <- idx + 1
+            | true, FRegHome freg ->
+                for struct (s, e) in lt.Ranges do
+                    let vr = VRegId.ofIndex idx
+                    DenseMap.set coreRanges vr
+                        { VReg = vr
+                          Start = InstrId.ofIndex s
+                          End = InstrId.ofIndex e
+                          RegClass = 1 }
+                    DenseMap.set coreAllocs vr (Allocation.Reg (PhysReg.ofIndex (int freg)))
+                    idx <- idx + 1
             | _ -> ()
         if not (RegAlloc.verifyNoInterference true spanCount coreRanges coreAllocs coreSpills) then
-            errs.Add(CoreRegAllocInterference(funcName, "Rbt.Compiler.Core.RegAlloc.verifyNoInterference reported register overlap"))
+            errs.Add(CoreRegAllocInterference(funcName, "Rbt.Compiler.Core.RegAlloc.verifyNoInterference reported GPR/FP register overlap"))
 
     // 2. Callee-saved tracking & call-crossing caller-saved tracking across all assigned homes
     let usedVRegSlots = Dictionary<int, int>()
@@ -204,13 +262,19 @@ let verifyRegAlloc
                 errs.Add(UntrackedCalleeSavedReg(funcName, vr.Id, reg))
             if vregsLiveAcrossCalls.Contains vr && Set.contains reg callerSavedRegs && not (allocatedCallerSaved.Contains reg) then
                 errs.Add(CallCrossingInUnsavedCallerReg(funcName, vr.Id, reg))
+        | FRegHome freg ->
+            if Set.contains freg calleeSavedFRegs && not (usedCalleeSavedFP.Contains freg) then
+                errs.Add(UntrackedCalleeSavedFReg(funcName, vr.Id, freg))
+            if vregsLiveAcrossCalls.Contains vr && Set.contains freg callerSavedFRegs && not (allocatedCallerSavedFP.Contains freg) then
+                errs.Add(CallCrossingInUnsavedCallerFReg(funcName, vr.Id, freg))
         | StackHome off ->
             if not (usedVRegSlots.ContainsKey off) then
                 usedVRegSlots.[off] <- vr.Id
+        | RematHome -> ()
 
-    // 3. Callee-save slot completeness and disjointness from VReg slots & ExnChainSlot
+    // 3. Callee-save slot completeness and disjointness from VReg slots, ExnChainSlot, and each other
+    let seenCalleeSlots = Dictionary<int, string>()
     if calleeSaveSlots.Count > 0 || usedCalleeSaved.Count > 0 then
-        let seenCalleeSlots = Dictionary<int, Reg>()
         for reg in usedCalleeSaved do
             match calleeSaveSlots.TryGetValue reg with
             | false, _ ->
@@ -227,22 +291,65 @@ let verifyRegAlloc
                     errs.Add(CalleeSaveSlotOverlap(funcName, reg, slot, sprintf "VReg v%d stack home" vId))
                 | false, _ -> ()
                 match seenCalleeSlots.TryGetValue slot with
-                | true, otherReg when otherReg <> reg ->
-                    errs.Add(CalleeSaveSlotOverlap(funcName, reg, slot, sprintf "callee-saved %A" otherReg))
-                | _ ->
-                    seenCalleeSlots.[slot] <- reg
+                | true, otherDesc ->
+                    errs.Add(CalleeSaveSlotOverlap(funcName, reg, slot, otherDesc))
+                | false, _ ->
+                    seenCalleeSlots.[slot] <- sprintf "callee-saved %A" reg
+
+    if calleeSaveFSlots.Count > 0 || usedCalleeSavedFP.Count > 0 then
+        for freg in usedCalleeSavedFP do
+            match calleeSaveFSlots.TryGetValue freg with
+            | false, _ ->
+                errs.Add(MissingCalleeSaveFSlot(funcName, freg))
+            | true, slot ->
+                if slot >= 0 || (slot % 8 <> 0) then
+                    errs.Add(CalleeSaveFSlotOverlap(funcName, freg, slot, "invalid FP-relative slot alignment/sign"))
+                match exnChainSlot with
+                | Some exnOff when exnOff = slot ->
+                    errs.Add(CalleeSaveFSlotOverlap(funcName, freg, slot, "ExnChainSlot"))
+                | _ -> ()
+                match usedVRegSlots.TryGetValue slot with
+                | true, vId ->
+                    errs.Add(CalleeSaveFSlotOverlap(funcName, freg, slot, sprintf "VReg v%d stack home" vId))
+                | false, _ -> ()
+                match seenCalleeSlots.TryGetValue slot with
+                | true, otherDesc ->
+                    errs.Add(CalleeSaveFSlotOverlap(funcName, freg, slot, otherDesc))
+                | false, _ ->
+                    seenCalleeSlots.[slot] <- sprintf "callee-saved %A" freg
 
     errs |> Seq.toList
 
-/// Verify planned live-range interference before callee-save slots are finalized.
+/// Backwards-compatible GPR-only wrapper around `verifyRegAllocWithFP`.
+let verifyRegAlloc
+    (funcName: string)
+    (isMainEntry: bool)
+    (vregHomes: IReadOnlyDictionary<VReg, AllocatedHome>)
+    (lifetimes: VRegLifetimeSpec[])
+    (vregsLiveAcrossCalls: HashSet<VReg>)
+    (allocatedCallerSaved: HashSet<Reg>)
+    (usedCalleeSaved: HashSet<Reg>)
+    (calleeSaveSlots: IReadOnlyDictionary<Reg, int>)
+    (exnChainSlot: int option)
+    (calleeSavedRegs: Set<Reg>)
+    (callerSavedRegs: Set<Reg>) : PostRaError list =
+    verifyRegAllocWithFP
+        funcName isMainEntry vregHomes lifetimes
+        vregsLiveAcrossCalls allocatedCallerSaved usedCalleeSaved calleeSaveSlots
+        (HashSet<FReg>()) (HashSet<FReg>()) (Dictionary<FReg, int>())
+        exnChainSlot calleeSavedRegs callerSavedRegs Set.empty Set.empty
+
+/// Verify planned live-range interference (GPR + FP + stack slots) before callee-save slots are finalized.
 let verifyPlannedInterference
     (funcName: string)
     (vregHomes: IReadOnlyDictionary<VReg, AllocatedHome>)
     (lifetimes: VRegLifetimeSpec[]) : PostRaError list =
-    verifyRegAlloc
+    verifyRegAllocWithFP
         funcName true vregHomes lifetimes
         (HashSet<VReg>()) (HashSet<Reg>()) (HashSet<Reg>())
-        (Dictionary<Reg, int>()) None Set.empty Set.empty
+        (Dictionary<Reg, int>())
+        (HashSet<FReg>()) (HashSet<FReg>()) (Dictionary<FReg, int>())
+        None Set.empty Set.empty Set.empty Set.empty
 
 // ============================================================================
 // 2. Machine-Level X86-64 Effect Decoder & Clobber / Callee-Save Verifier
@@ -256,11 +363,14 @@ type RegEffect =
       Pops: Reg list
       FpSlotSaves: (Reg * int) list
       FpSlotRestores: (Reg * int) list
+      FpFRegSlotSaves: (FReg * int) list
+      FpFRegSlotRestores: (FReg * int) list
       IsCall: bool
       IsContextSwitch: bool
       Note: string }
 
 let private regOfInt (n: int) : Reg = enum<Reg> (n &&& 15)
+let private fregOfInt (n: int) : FReg = enum<FReg> (n &&& 15)
 
 let private readI32LE (b: byte[]) (pos: int) : int =
     int b.[pos]
@@ -329,7 +439,25 @@ let decodeX64Bytes (startStep: int) (bytes: byte[]) : RegEffect list =
               Pops = pops
               FpSlotSaves = fpSaves
               FpSlotRestores = fpRestores
+              FpFRegSlotSaves = []
+              FpFRegSlotRestores = []
               IsCall = isCall
+              IsContextSwitch = false
+              Note = note }
+        step <- step + 1
+
+    let emitSse reads fpFSaves fpFRestores note =
+        out.Add
+            { Step = step
+              Reads = reads
+              Writes = []
+              Pushes = []
+              Pops = []
+              FpSlotSaves = []
+              FpSlotRestores = []
+              FpFRegSlotSaves = fpFSaves
+              FpFRegSlotRestores = fpFRestores
+              IsCall = false
               IsContextSwitch = false
               Note = note }
         step <- step + 1
@@ -495,11 +623,21 @@ let decodeX64Bytes (startStep: int) (bytes: byte[]) : RegEffect list =
                         let nextPos, _, _, _, _, _ = decodeModRm bytes pos rexR rexX rexB
                         pos <- nextPos // multi-byte NOP
                     elif hasF2F3 || has66 then
-                        // SSE/XMM op with ModRM
+                        // SSE/XMM op with ModRM (including movsd [rbp+disp], xmmN = F2 [REX] 0F 11
+                        // and movsd xmmN, [rbp+disp] = F2 [REX] 0F 10)
                         if pos < len then
-                            let nextPos, _, _, _, memReads, _ = decodeModRm bytes pos rexR rexX rexB
+                            let nextPos, md, reg, _rm, memReads, fpDisp = decodeModRm bytes pos rexR rexX rexB
                             pos <- nextPos
-                            if not memReads.IsEmpty then emit memReads [] [] [] [] [] false "sse"
+                            let fSaves =
+                                match fpDisp with
+                                | Some d when md <> 3 && op2 = 0x11uy -> [ fregOfInt reg, d ]
+                                | _ -> []
+                            let fRestores =
+                                match fpDisp with
+                                | Some d when md <> 3 && op2 = 0x10uy -> [ fregOfInt reg, d ]
+                                | _ -> []
+                            if not memReads.IsEmpty || not fSaves.IsEmpty || not fRestores.IsEmpty then
+                                emitSse memReads fSaves fRestores "sse"
                     else
                         // General 0F op with ModRM (movzx/movsx/cmov/imul)
                         if pos < len then
@@ -532,50 +670,73 @@ let flattenX64Effects (stmt: S) : RegEffect list =
         | SpillLoad(reg, off) ->
             out.Add
                 { Step = step; Reads = [ Reg.FP ]; Writes = [ reg ]; Pushes = []; Pops = []
-                  FpSlotSaves = []; FpSlotRestores = [ reg, off ]; IsCall = false; IsContextSwitch = false; Note = "SpillLoad" }
+                  FpSlotSaves = []; FpSlotRestores = [ reg, off ]; FpFRegSlotSaves = []; FpFRegSlotRestores = []
+                  IsCall = false; IsContextSwitch = false; Note = "SpillLoad" }
             step <- step + 1
         | SpillStore(off, reg) ->
             out.Add
                 { Step = step; Reads = [ reg; Reg.FP ]; Writes = []; Pushes = []; Pops = []
-                  FpSlotSaves = [ reg, off ]; FpSlotRestores = []; IsCall = false; IsContextSwitch = false; Note = "SpillStore" }
+                  FpSlotSaves = [ reg, off ]; FpSlotRestores = []; FpFRegSlotSaves = []; FpFRegSlotRestores = []
+                  IsCall = false; IsContextSwitch = false; Note = "SpillStore" }
             step <- step + 1
         | CallSym _ | CallLabel _ | CallLeaf _ | CallAddr _ | CallRelative _ | CallExternalSym _ ->
             out.Add
                 { Step = step; Reads = []; Writes = []; Pushes = []; Pops = []
-                  FpSlotSaves = []; FpSlotRestores = []; IsCall = true; IsContextSwitch = false; Note = "Call" }
+                  FpSlotSaves = []; FpSlotRestores = []; FpFRegSlotSaves = []; FpFRegSlotRestores = []
+                  IsCall = true; IsContextSwitch = false; Note = "Call" }
             step <- step + 1
         | MovAddrSlot(reg, _) | LeaLabel(reg, _) | LeaExternalSym(reg, _) | MovSymAddr(reg, _) ->
             out.Add
                 { Step = step; Reads = []; Writes = [ reg ]; Pushes = []; Pops = []
-                  FpSlotSaves = []; FpSlotRestores = []; IsCall = false; IsContextSwitch = false; Note = "AddrWrite" }
+                  FpSlotSaves = []; FpSlotRestores = []; FpFRegSlotSaves = []; FpFRegSlotRestores = []
+                  IsCall = false; IsContextSwitch = false; Note = "AddrWrite" }
             step <- step + 1
     walk stmt
     out |> Seq.toList
 
-/// Verify that a compiled function's prologue saves every register in `calleeSaveSlots`
-/// to its designated `[FP + slot]` and its epilogue restores every one before `Frame.leave()`.
-let verifyPrologueEpilogueCalleeSaves
+/// Verify that a compiled function's prologue saves every GPR in `calleeSaveSlots` and every
+/// FP register in `calleeSaveFSlots` to its designated `[FP + slot]` and its epilogue restores
+/// every one before `Frame.leave()`.
+let verifyPrologueEpilogueCalleeSavesWithFP
     (funcName: string)
     (calleeSaveSlots: IReadOnlyDictionary<Reg, int>)
+    (calleeSaveFSlots: IReadOnlyDictionary<FReg, int>)
     (prologue: S)
     (epilogue: S) : PostRaError list =
-    if calleeSaveSlots.Count = 0 then []
+    if calleeSaveSlots.Count = 0 && calleeSaveFSlots.Count = 0 then []
     else
         let proEffects = flattenX64Effects prologue
         let epiEffects = flattenX64Effects epilogue
         let saved = HashSet<Reg * int>()
         let restored = HashSet<Reg * int>()
+        let savedF = HashSet<FReg * int>()
+        let restoredF = HashSet<FReg * int>()
         for eff in proEffects do
             for pair in eff.FpSlotSaves do saved.Add pair |> ignore
+            for pair in eff.FpFRegSlotSaves do savedF.Add pair |> ignore
         for eff in epiEffects do
             for pair in eff.FpSlotRestores do restored.Add pair |> ignore
+            for pair in eff.FpFRegSlotRestores do restoredF.Add pair |> ignore
         let errs = ResizeArray<PostRaError>()
         for KeyValue(reg, slot) in calleeSaveSlots do
             if not (saved.Contains(reg, slot)) then
                 errs.Add(MissingPrologueCalleeSave(funcName, reg, slot))
             if not (restored.Contains(reg, slot)) then
                 errs.Add(MissingEpilogueCalleeRestore(funcName, reg, slot))
+        for KeyValue(freg, slot) in calleeSaveFSlots do
+            if not (savedF.Contains(freg, slot)) then
+                errs.Add(MissingPrologueCalleeFSave(funcName, freg, slot))
+            if not (restoredF.Contains(freg, slot)) then
+                errs.Add(MissingEpilogueCalleeFRestore(funcName, freg, slot))
         errs |> Seq.toList
+
+/// Backwards-compatible GPR-only wrapper around `verifyPrologueEpilogueCalleeSavesWithFP`.
+let verifyPrologueEpilogueCalleeSaves
+    (funcName: string)
+    (calleeSaveSlots: IReadOnlyDictionary<Reg, int>)
+    (prologue: S)
+    (epilogue: S) : PostRaError list =
+    verifyPrologueEpilogueCalleeSavesWithFP funcName calleeSaveSlots (Dictionary<FReg, int>()) prologue epilogue
 
 /// Verify register-clobber and callee-saved preservation invariants on an inline native
 /// sequence (such as `NativeHostPack.callRaw`, `NativeHostPack.processSwitch`, or a raw stub):

@@ -35,6 +35,18 @@ type Reg =
     | R13 = 13
     | R14 = 14
     | R15 = 15
+    /// Extended GPRs available on 32-GPR RISC targets (AArch64, PPC64-BE);
+    /// never allocated on x86-64 or PPC32-BE.
+    | R16 = 16
+    | R17 = 17
+    | R18 = 18
+    | R19 = 19
+    | R20 = 20
+    | R21 = 21
+    | R22 = 22
+    | R23 = 23
+    | R24 = 24
+    | R25 = 25
 
 /// Abstract floating-point / vector registers F0..F15 (64-bit scalar use).
 type FReg =

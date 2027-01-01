@@ -106,8 +106,24 @@ let private libmCall (name: string) (funcAddr: System.Lazy<int64>) : S list =
 
 /// Register allocation: VReg -> physical location
 type Location =
-    | InReg of Reg     // Physical register
-    | Stack of int     // Stack offset from RBP
+    | InReg of Reg          // Physical GPR
+    | InFReg of FReg        // Physical FP register (64-bit IEEE-754 Double)
+    | Stack of int          // Stack offset from FP
+    | RematConst of int64   // Rematerialized 64-bit constant (zero stack slot)
+    | RematFrameAddr of int // Rematerialized [FP + offset] stack-alloc address (zero stack slot)
+
+/// Per-parameter transfer location for internal direct-register-passing ABI.
+type DirectArgLoc =
+    | ArgGpr of Reg
+    | ArgFpr of FReg
+    | ArgStack of overflowIndex: int
+
+/// Internal direct-call calling convention signature for a known function.
+type DirectCallSig = {
+    ArgLocs: DirectArgLoc[]
+    OverflowCount: int
+    ReturnsFloat: bool
+}
 
 type private GcStackMap = {
     RootHomes: (Location * int) array
@@ -401,9 +417,29 @@ type SmiBounds = { Lo: int64; Hi: int64 }
 
 type AllocCtx = {
     mutable FreeRegs: Reg list
+    mutable FreeFRegs: FReg list
     mutable FreeStackSlots: int list
     mutable FreeRootStackSlots: int list
     mutable SpillColors: SpillColors option
+    /// Per-function GPR pools (base 9, plus ARM64/PPC64 R16..R25, plus R12/R14/R2 in heap-free functions).
+    CallerSavedRegs: Reg list
+    CalleeSavedRegs: Reg list
+    AllocatableRegs: Reg list
+    CallerSavedRegSet: System.Collections.Generic.HashSet<Reg>
+    CalleeSavedRegSet: Set<Reg>
+    CallerSavedRegMask: int
+    /// Per-function FP register pools (empty when FP RA is disabled or function has catch frames).
+    CallerSavedFRegs: FReg list
+    CalleeSavedFRegs: FReg list
+    AllocatableFRegs: FReg list
+    CallerSavedFRegSet: Set<FReg>
+    CalleeSavedFRegSet: Set<FReg>
+    /// VRegs whose kind is ValueKind.Float and are strictly 64-bit IEEE-754 Double (never Float32*).
+    DoubleFloatVRegs: System.Collections.Generic.HashSet<VReg>
+    /// True when the function (and all transitive callees) never touches heap/context/GC/exceptions.
+    IsHeapFree: bool
+    /// True when the function returns a Double float directly in FReg.F0 under DirectRegCallSig.
+    ReturnsFloat: bool
     LocalRaEnabled: bool
     ZeroDeadRefSlots: bool
     DirectCompareBranchEnabled: bool
@@ -431,7 +467,7 @@ type AllocCtx = {
     FreeVRegsCache: System.Collections.Generic.Dictionary<Expr, LiveRegSet>
     LabelRefCounts: System.Collections.Generic.Dictionary<string, int>
     FunctionMaySafepoints: Map<string, bool>
-    DirectRegCallAbiFunctions: Set<string>
+    DirectRegCallSigs: Map<string, DirectCallSig>
     AllocSafepointRoots: SafepointRootTable
     mutable NextAllocSafepoint: int
     JsCallSafepointRoots: SafepointRootTable
@@ -446,6 +482,10 @@ type AllocCtx = {
     AllocatedCallerSaved: System.Collections.Generic.HashSet<Reg>
     /// Callee-saved allocatable registers actually assigned in this function (non-main only).
     UsedCalleeSaved: System.Collections.Generic.HashSet<Reg>
+    /// Track which caller-saved FP registers have been allocated.
+    AllocatedCallerSavedFRegs: System.Collections.Generic.HashSet<FReg>
+    /// Callee-saved FP registers actually assigned in this function.
+    UsedCalleeSavedFRegs: System.Collections.Generic.HashSet<FReg>
     /// VRegs live across at least one call / IC / potentially-calling primop.
     VRegsLiveAcrossCalls: System.Collections.Generic.HashSet<VReg>
     /// Number of call / IC / potentially-calling primop sites each VReg is live across.
@@ -454,6 +494,10 @@ type AllocCtx = {
     ForceStackVRegs: System.Collections.Generic.HashSet<VReg>
     /// FP-relative stack save slots allocated for UsedCalleeSaved after body compilation.
     CalleeSaveSlots: System.Collections.Generic.Dictionary<Reg, int>
+    /// FP-relative stack save slots allocated for UsedCalleeSavedFRegs after body compilation.
+    CalleeSaveFSlots: System.Collections.Generic.Dictionary<FReg, int>
+    /// Rematerialized stack-alloc base offsets (allocated in prologue or at LetStackAlloc).
+    RematFrameAddrs: System.Collections.Generic.Dictionary<VReg, int>
     /// Shared epilogue block (JIT direct-CFG path, non-main functions).
     mutable EpilogueBlock: int option
     /// Wave 3: Sibling tail-call trampolines (trampBlock -> calleeEntryBlock) populated
@@ -526,12 +570,21 @@ type private LocalRaDiag =
     static member StackReuses with get () = LocalRaDiag.stackReuses and set v = LocalRaDiag.stackReuses <- v
 
 let private insertFreeReg (ctx: AllocCtx) (reg: Reg) =
-    if List.contains reg allocatableRegs && not (List.contains reg ctx.FreeRegs) then
+    if List.contains reg ctx.AllocatableRegs && not (List.contains reg ctx.FreeRegs) then
         ctx.FreeRegs <-
             reg :: ctx.FreeRegs
             |> List.sortBy (fun r ->
-                allocatableRegs
+                ctx.AllocatableRegs
                 |> List.tryFindIndex ((=) r)
+                |> Option.defaultValue System.Int32.MaxValue)
+
+let private insertFreeFReg (ctx: AllocCtx) (freg: FReg) =
+    if List.contains freg ctx.AllocatableFRegs && not (List.contains freg ctx.FreeFRegs) then
+        ctx.FreeFRegs <-
+            freg :: ctx.FreeFRegs
+            |> List.sortBy (fun f ->
+                ctx.AllocatableFRegs
+                |> List.tryFindIndex ((=) f)
                 |> Option.defaultValue System.Int32.MaxValue)
 
 let private insertFreeStackSlot (ctx: AllocCtx) (isRoot: bool) (offset: int) =
@@ -574,7 +627,9 @@ let private releaseVReg (ctx: AllocCtx) (vr: VReg) =
                 if not (releaseLocBinding ctx loc) then
                     match loc with
                     | InReg reg -> insertFreeReg ctx reg
+                    | InFReg freg -> insertFreeFReg ctx freg
                     | Stack offset -> insertFreeStackSlot ctx isRoot offset
+                    | RematConst _ | RematFrameAddr _ -> ()
                 match ctx.GcHomes.TryGetValue vr with
                 | true, home ->
                     ctx.GcHomes.Remove vr |> ignore
@@ -1092,6 +1147,46 @@ let private directCallRegisterEnvArgsEnabled () =
     | "0" | "false" | "FALSE" -> false
     | _ -> true
 
+let private fpRegAllocEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_FP_RA") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+
+let private unlockRegsEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_UNLOCK_REGS") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+
+let private coalesceRaEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_COALESCE_RA") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+
+/// Wave 4 codegen & RegAlloc diagnostic counters (used by tests and before-vs-after benchmarks).
+let mutable diagWave4RegCallSites : int64 = 0L
+let mutable diagWave4FpRegVRegs : int64 = 0L
+let mutable diagWave4FpDirectOps : int64 = 0L
+let mutable diagWave4MovqCrossDomain : int64 = 0L
+let mutable diagWave4CoalescedMoves : int64 = 0L
+let mutable diagWave4RematVRegs : int64 = 0L
+let mutable diagWave4SpilledVRegs : int64 = 0L
+let mutable diagWave4UnlockedRegVRegs : int64 = 0L
+let mutable diagWave4SplitHotVRegs : int64 = 0L
+
+let resetWave4CodegenDiagCounters () =
+    diagWave4RegCallSites <- 0L
+    diagWave4FpRegVRegs <- 0L
+    diagWave4FpDirectOps <- 0L
+    diagWave4MovqCrossDomain <- 0L
+    diagWave4CoalescedMoves <- 0L
+    diagWave4RematVRegs <- 0L
+    diagWave4SpilledVRegs <- 0L
+    diagWave4UnlockedRegVRegs <- 0L
+    diagWave4SplitHotVRegs <- 0L
+
+let private isUnlockedExtraReg (r: Reg) =
+    r = Reg.R12 || r = Reg.R14 || r = Reg.R2 || int r >= int Reg.R16
+
 let private coalesceAllocsEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_CODEGEN_COALESCE_ALLOCS") with
     | "0" | "false" | "FALSE" -> false
@@ -1231,9 +1326,10 @@ let icLoadR11FromR8Disp8 (disp: int8) = Mc.ld32 Reg.R11 Reg.R8 (int disp)
 /// Caller-saved registers that need save/restore around calls
 let private callerSavedRegSet = System.Collections.Generic.HashSet([Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.R6; Reg.R7; Reg.R2])
 
-/// Internal direct-call argument registers. RDX is deliberately excluded because
-/// generated function prologues use it before parameters are loaded.
-let private directCallArgRegs = [| Reg.R1; Reg.R8; Reg.R9; Reg.R6; Reg.R7; Reg.R10 |]
+/// Internal direct-call argument registers (target-specific: 6 GPRs on x64/PPC, 8 GPRs on ARM64).
+/// RDX is deliberately excluded because generated function prologues use it before parameters are loaded.
+let private directCallArgRegs () = Js.Asm.Abi.internalArgRegs ()
+let private directCallFArgRegs () = Js.Asm.Abi.internalFArgRegs ()
 
 type private CallArgSource =
     | CallArgReg of Reg
@@ -1244,12 +1340,48 @@ type private CallArgMove = {
     mutable Source: CallArgSource
 }
 
+type private FCallArgSource =
+    | FCallArgFReg of FReg
+    | FCallArgAtom of Atom
+
+type private FCallArgMove = {
+    Dest: FReg
+    mutable Source: FCallArgSource
+}
+
 let private allocateHome (ctx: AllocCtx) (vr: VReg) stackOnly : Location =
     // Check if already allocated (for loop variable reassignment)
     match ctx.VRegLoc.TryGetValue(vr) with
     | true, loc -> loc  // Reuse existing location
     | false, _ ->
-        // Allocate new location: prefer callee-saved for vregs live across calls,
+        // First-class FP register allocation (`RegClass = FP`) for 64-bit IEEE-754 Double VRegs.
+        let pickedFP =
+            if stackOnly || ctx.ForceStackVRegs.Contains vr || not (ctx.DoubleFloatVRegs.Contains vr) || List.isEmpty ctx.FreeFRegs then None
+            else
+                let wantCallee = ctx.VRegsLiveAcrossCalls.Contains vr
+                let preferred =
+                    if wantCallee then
+                        ctx.FreeFRegs |> List.tryFind (fun f -> ctx.CalleeSavedFRegSet.Contains f)
+                    else
+                        ctx.FreeFRegs |> List.tryFind (fun f -> ctx.CallerSavedFRegSet.Contains f)
+                match preferred with
+                | Some f -> Some(f, ctx.FreeFRegs |> List.filter ((<>) f))
+                | None -> Some(ctx.FreeFRegs.Head, ctx.FreeFRegs.Tail)
+        match pickedFP with
+        | Some(freg, rest) ->
+            ctx.FreeFRegs <- rest
+            let loc = InFReg freg
+            ctx.VRegLoc.[vr] <- loc
+            noteLocBinding ctx loc
+            match ctx.SpillColors with Some plan -> plan.RegisterBindings.Add vr |> ignore | None -> ()
+            if ctx.CallerSavedFRegSet.Contains freg then
+                ctx.AllocatedCallerSavedFRegs.Add freg |> ignore
+            elif ctx.CalleeSavedFRegSet.Contains freg then
+                ctx.UsedCalleeSavedFRegs.Add freg |> ignore
+            System.Threading.Interlocked.Increment(&diagWave4FpRegVRegs) |> ignore
+            loc
+        | None ->
+        // Allocate new GPR location: prefer callee-saved for vregs live across calls,
         // and caller-saved otherwise (falling back to callee-saved to avoid spilling).
         let picked =
             if stackOnly || ctx.ForceStackVRegs.Contains vr || List.isEmpty ctx.FreeRegs then None
@@ -1257,9 +1389,9 @@ let private allocateHome (ctx: AllocCtx) (vr: VReg) stackOnly : Location =
                 let wantCallee = ctx.VRegsLiveAcrossCalls.Contains vr
                 let preferred =
                     if wantCallee then
-                        ctx.FreeRegs |> List.tryFind (fun r -> List.contains r calleeSavedAllocatableRegs)
+                        ctx.FreeRegs |> List.tryFind (fun r -> ctx.CalleeSavedRegSet.Contains r)
                     else
-                        ctx.FreeRegs |> List.tryFind (fun r -> List.contains r callerSavedAllocatableRegs)
+                        ctx.FreeRegs |> List.tryFind (fun r -> List.contains r ctx.CallerSavedRegs)
                 match preferred with
                 | Some r -> Some(r, ctx.FreeRegs |> List.filter ((<>) r))
                 | None -> Some(ctx.FreeRegs.Head, ctx.FreeRegs.Tail)
@@ -1270,10 +1402,12 @@ let private allocateHome (ctx: AllocCtx) (vr: VReg) stackOnly : Location =
             ctx.VRegLoc.[vr] <- loc
             noteLocBinding ctx loc
             match ctx.SpillColors with Some plan -> plan.RegisterBindings.Add vr |> ignore | None -> ()
-            if callerSavedRegSet.Contains(reg) then
+            if ctx.CallerSavedRegSet.Contains(reg) then
                 ctx.AllocatedCallerSaved.Add(reg) |> ignore
-            elif not ctx.IsMainEntry && List.contains reg calleeSavedAllocatableRegs then
+            elif not ctx.IsMainEntry && ctx.CalleeSavedRegSet.Contains reg then
                 ctx.UsedCalleeSaved.Add(reg) |> ignore
+            if isUnlockedExtraReg reg then
+                System.Threading.Interlocked.Increment(&diagWave4UnlockedRegVRegs) |> ignore
             loc
         | None ->
             let offset =
@@ -1314,6 +1448,7 @@ let private allocateHome (ctx: AllocCtx) (vr: VReg) stackOnly : Location =
             let loc = Stack offset
             ctx.VRegLoc.[vr] <- loc
             noteLocBinding ctx loc
+            System.Threading.Interlocked.Increment(&diagWave4SpilledVRegs) |> ignore
             loc
 
 /// Get or allocate location for a vreg
@@ -1370,8 +1505,15 @@ let loadAtom (ctx: AllocCtx) (atom: Atom) : S =
         | true, InReg reg ->
             if reg = Reg.R0 then Nil
             else Instr(Mc.mov Reg.R0 reg)
+        | true, InFReg freg ->
+            System.Threading.Interlocked.Increment(&diagWave4MovqCrossDomain) |> ignore
+            Instr(Masm.fBitsToReg Machine.Double Reg.R0 freg)
         | true, Stack offset ->
             spillLoad Reg.R0 offset
+        | true, RematConst k ->
+            Instr(movImmBest Reg.R0 k)
+        | true, RematFrameAddr off ->
+            Instr(Masm.lea Reg.R0 (Mem.at framePtr off))
         | false, _ ->
             if not allowUnallocatedVRegFallback then
                 failwithf "ICE [LowCodeGen]: VReg %O used before allocation in '%s' (loadAtom)" vr CodegenThread.CurrentCompileFuncName
@@ -1379,8 +1521,13 @@ let loadAtom (ctx: AllocCtx) (atom: Atom) : S =
             let loc = allocate ctx vr
             match loc with
             | InReg reg -> Instr(Mc.mov Reg.R0 reg)
+            | InFReg freg ->
+                System.Threading.Interlocked.Increment(&diagWave4MovqCrossDomain) |> ignore
+                Instr(Masm.fBitsToReg Machine.Double Reg.R0 freg)
             | Stack offset ->
                 spillLoad Reg.R0 offset
+            | RematConst k -> Instr(movImmBest Reg.R0 k)
+            | RematFrameAddr off -> Instr(Masm.lea Reg.R0 (Mem.at framePtr off))
 
 let inline private loadAtomToWith nil instr move spill (ctx: AllocCtx) (atom: Atom) dest =
     match atom with
@@ -1390,7 +1537,12 @@ let inline private loadAtomToWith nil instr move spill (ctx: AllocCtx) (atom: At
         | true, InReg reg ->
             if reg = dest then nil
             else move dest reg
+        | true, InFReg freg ->
+            System.Threading.Interlocked.Increment(&diagWave4MovqCrossDomain) |> ignore
+            instr (Masm.fBitsToReg Machine.Double dest freg)
         | true, Stack offset -> spill dest offset
+        | true, RematConst k -> instr (movImmBest dest k)
+        | true, RematFrameAddr off -> instr (Masm.lea dest (Mem.at framePtr off))
         | false, _ ->
             if not allowUnallocatedVRegFallback then
                 failwithf "ICE [LowCodeGen]: VReg %O used before allocation in '%s' (loadAtomTo)" vr CodegenThread.CurrentCompileFuncName
@@ -1398,11 +1550,84 @@ let inline private loadAtomToWith nil instr move spill (ctx: AllocCtx) (atom: At
             let loc = allocate ctx vr
             match loc with
             | InReg reg -> move dest reg
+            | InFReg freg ->
+                System.Threading.Interlocked.Increment(&diagWave4MovqCrossDomain) |> ignore
+                instr (Masm.fBitsToReg Machine.Double dest freg)
             | Stack offset -> spill dest offset
+            | RematConst k -> instr (movImmBest dest k)
+            | RematFrameAddr off -> instr (Masm.lea dest (Mem.at framePtr off))
 
 /// Load atom into a specific register.
 let loadAtomTo ctx atom dest : S =
     loadAtomToWith Nil Instr (fun dst src -> Instr(Mc.mov dst src)) spillLoad ctx atom dest
+
+/// Load a 64-bit IEEE-754 Double atom directly into `dstF` (avoiding GPR cross-domain bounces
+/// whenever `atom` resides in an `InFReg` or `Stack` slot).
+let private loadAtomToFReg (ctx: AllocCtx) (atom: Atom) (dstF: FReg) : S =
+    match atom with
+    | Lit bits ->
+        System.Threading.Interlocked.Increment(&diagWave4MovqCrossDomain) |> ignore
+        seqList [
+            Instr(movImmBest Reg.R0 bits)
+            Instr(Masm.regToFBits Machine.Double dstF Reg.R0)
+        ]
+    | Vreg vr ->
+        match ctx.VRegLoc.TryGetValue(vr) with
+        | true, InFReg freg ->
+            if freg = dstF then Nil
+            else Instr(Masm.fMov Machine.Double dstF freg)
+        | true, Stack offset ->
+            Instr(Masm.fLoad Machine.Double dstF (Mem.at framePtr offset))
+        | true, InReg reg ->
+            System.Threading.Interlocked.Increment(&diagWave4MovqCrossDomain) |> ignore
+            Instr(Masm.regToFBits Machine.Double dstF reg)
+        | true, RematConst bits ->
+            System.Threading.Interlocked.Increment(&diagWave4MovqCrossDomain) |> ignore
+            seqList [
+                Instr(movImmBest Reg.R0 bits)
+                Instr(Masm.regToFBits Machine.Double dstF Reg.R0)
+            ]
+        | true, RematFrameAddr off ->
+            System.Threading.Interlocked.Increment(&diagWave4MovqCrossDomain) |> ignore
+            seqList [
+                Instr(Masm.lea Reg.R0 (Mem.at framePtr off))
+                Instr(Masm.regToFBits Machine.Double dstF Reg.R0)
+            ]
+        | false, _ ->
+            if not allowUnallocatedVRegFallback then
+                failwithf "ICE [LowCodeGen]: VReg %O used before allocation in '%s' (loadAtomToFReg)" vr CodegenThread.CurrentCompileFuncName
+            let loc = allocate ctx vr
+            match loc with
+            | InFReg freg -> if freg = dstF then Nil else Instr(Masm.fMov Machine.Double dstF freg)
+            | Stack offset -> Instr(Masm.fLoad Machine.Double dstF (Mem.at framePtr offset))
+            | InReg reg ->
+                System.Threading.Interlocked.Increment(&diagWave4MovqCrossDomain) |> ignore
+                Instr(Masm.regToFBits Machine.Double dstF reg)
+            | RematConst bits ->
+                seqList [ Instr(movImmBest Reg.R0 bits); Instr(Masm.regToFBits Machine.Double dstF Reg.R0) ]
+            | RematFrameAddr off ->
+                seqList [ Instr(Masm.lea Reg.R0 (Mem.at framePtr off)); Instr(Masm.regToFBits Machine.Double dstF Reg.R0) ]
+
+/// Store 64-bit IEEE-754 Double value in `srcF` into `loc` without GPR bouncing when `loc` is FP/Stack.
+let private storeFRegTo (loc: Location) (srcF: FReg) : S =
+    match loc with
+    | InFReg dstF ->
+        if dstF = srcF then Nil
+        else Instr(Masm.fMov Machine.Double dstF srcF)
+    | Stack offset ->
+        Instr(Masm.fStore Machine.Double (Mem.at framePtr offset) srcF)
+    | InReg reg ->
+        System.Threading.Interlocked.Increment(&diagWave4MovqCrossDomain) |> ignore
+        Instr(Masm.fBitsToReg Machine.Double reg srcF)
+    | RematConst _ | RematFrameAddr _ -> Nil
+
+let private tryAtomInFReg (ctx: AllocCtx) (atom: Atom) : FReg option =
+    match atom with
+    | Vreg vr ->
+        match ctx.VRegLoc.TryGetValue vr with
+        | true, InFReg freg -> Some freg
+        | _ -> None
+    | Lit _ -> None
 
 let private loadCallTargetTo (ctx: AllocCtx) (atom: Atom) (dest: Reg) : S =
     match atom with
@@ -1456,14 +1681,56 @@ let private emitArgMoves ctx (pending: ResizeArray<CallArgMove>) emit =
                 | CallArgReg r when r = reg -> move.Source <- CallArgReg Reg.R0
                 | _ -> ()
 
+let private fCallArgSource (ctx: AllocCtx) (atom: Atom) =
+    match atom with
+    | Vreg vr ->
+        match ctx.VRegLoc.TryGetValue vr with
+        | true, InFReg freg -> FCallArgFReg freg
+        | _ -> FCallArgAtom atom
+    | Lit _ -> FCallArgAtom atom
+
+let private addFArgMove (pending: ResizeArray<FCallArgMove>) dest source =
+    match source with
+    | FCallArgFReg freg when freg = dest -> ()
+    | _ -> pending.Add({ Dest = dest; Source = source })
+
+/// Parallel FP register transfer (all FP arg regs exclude F0, which serves as cycle-breaker).
+let private emitFArgMoves ctx (pending: ResizeArray<FCallArgMove>) emit =
+    while pending.Count > 0 do
+        let mutable sources = 0
+        for move in pending do
+            match move.Source with
+            | FCallArgFReg freg -> sources <- sources ||| (1 <<< int freg)
+            | FCallArgAtom _ -> ()
+        let mutable i = 0
+        while i < pending.Count && sources &&& (1 <<< int pending.[i].Dest) <> 0 do
+            i <- i + 1
+        if i < pending.Count then
+            let move = pending.[i]
+            match move.Source with
+            | FCallArgFReg freg -> emit (Instr(Masm.fMov Machine.Double move.Dest freg))
+            | FCallArgAtom atom -> emit (loadAtomToFReg ctx atom move.Dest)
+            pending.RemoveAt i
+        else
+            let freg = pending.[0].Dest
+            emit (Instr(Masm.fMov Machine.Double FReg.F0 freg))
+            for move in pending do
+                match move.Source with
+                | FCallArgFReg f when f = freg -> move.Source <- FCallArgFReg FReg.F0
+                | _ -> ()
+
 /// Store RAX to location
 let storeTo (ctx: AllocCtx) (loc: Location) : S =
     match loc with
     | InReg reg ->
         if reg = Reg.R0 then Nil
         else Instr(Mc.mov reg Reg.R0)
+    | InFReg freg ->
+        System.Threading.Interlocked.Increment(&diagWave4MovqCrossDomain) |> ignore
+        Instr(Masm.regToFBits Machine.Double freg Reg.R0)
     | Stack offset ->
         spillStore offset Reg.R0
+    | RematConst _ | RematFrameAddr _ -> Nil
 
 let private loadStackSlotToReg (offset: int) (dst: Reg) : S =
     spillLoad dst offset
@@ -1471,23 +1738,61 @@ let private loadStackSlotToReg (offset: int) (dst: Reg) : S =
 let private storeRegToStackSlot (offset: int) (src: Reg) : S =
     spillStore offset src
 
-let private directRegParamLoad (ctx: AllocCtx) (pars: VReg list) =
-    let items = ResizeArray<S>()
-    let pending = ResizeArray<CallArgMove>()
+let private directRegParamLoad (ctx: AllocCtx) (sig_: DirectCallSig) (pars: VReg list) =
+    let stackStores = ResizeArray<S>()
+    let gPending = ResizeArray<CallArgMove>()
+    let fPending = ResizeArray<FCallArgMove>()
+    let fToGpr = ResizeArray<S>()
+    let gToFpr = ResizeArray<S>()
+    let stackLoads = ResizeArray<S>()
     for (i, p) in List.indexed pars do
-        let src = directCallArgRegs.[i]
-        // R1 is scratch: relocate the first parameter to the one caller-save
-        // outside the argument bank. Keep the others in place where possible.
-        // allocate still gives cross-call values first pick of callee saves.
-        let preferred = if i = 0 then Reg.R11 else src
-        if ctx.LocalRaEnabled && List.contains preferred ctx.FreeRegs then
-            ctx.FreeRegs <- preferred :: List.filter ((<>) preferred) ctx.FreeRegs
-        let loc = allocate ctx p
-        match loc with
-        | Stack stackOffset ->
-            items.Add(storeRegToStackSlot stackOffset src)
-        | InReg dest -> addArgMove pending dest (CallArgReg src)
-    emitArgMoves ctx pending items.Add
+        match sig_.ArgLocs.[i] with
+        | ArgGpr src ->
+            // R1 is scratch: relocate the first parameter to R11; keep others in place where possible.
+            let preferred = if src = Reg.R1 then Reg.R11 else src
+            if ctx.LocalRaEnabled && not (ctx.VRegLoc.ContainsKey p) && List.contains preferred ctx.FreeRegs then
+                ctx.FreeRegs <- preferred :: List.filter ((<>) preferred) ctx.FreeRegs
+            let loc = allocate ctx p
+            match loc with
+            | Stack stackOffset ->
+                stackStores.Add(storeRegToStackSlot stackOffset src)
+            | InReg dest ->
+                addArgMove gPending dest (CallArgReg src)
+            | InFReg dstF ->
+                System.Threading.Interlocked.Increment(&diagWave4MovqCrossDomain) |> ignore
+                gToFpr.Add(Instr(Masm.regToFBits Machine.Double dstF src))
+            | RematConst _ | RematFrameAddr _ -> ()
+        | ArgFpr srcF ->
+            if ctx.LocalRaEnabled && not (ctx.VRegLoc.ContainsKey p) && List.contains srcF ctx.FreeFRegs then
+                ctx.FreeFRegs <- srcF :: List.filter ((<>) srcF) ctx.FreeFRegs
+            let loc = allocate ctx p
+            match loc with
+            | Stack stackOffset ->
+                stackStores.Add(Instr(Masm.fStore Machine.Double (Mem.at framePtr stackOffset) srcF))
+            | InFReg dstF ->
+                addFArgMove fPending dstF (FCallArgFReg srcF)
+            | InReg dest ->
+                System.Threading.Interlocked.Increment(&diagWave4MovqCrossDomain) |> ignore
+                fToGpr.Add(Instr(Masm.fBitsToReg Machine.Double dest srcF))
+            | RematConst _ | RematFrameAddr _ -> ()
+        | ArgStack overflowIdx ->
+            let offset = 16 + overflowIdx * 8
+            let loc = allocate ctx p
+            match loc with
+            | InReg reg ->
+                stackLoads.Add(Frame.loadSlot reg offset)
+            | InFReg dstF ->
+                stackLoads.Add(Instr(Masm.fLoad Machine.Double dstF (Mem.at framePtr offset)))
+            | Stack stackOffset ->
+                stackLoads.Add(seqList [ Frame.loadSlot Reg.R0 offset; storeTo ctx (Stack stackOffset) ])
+            | RematConst _ | RematFrameAddr _ -> ()
+    let items = ResizeArray<S>()
+    for s in stackStores do items.Add s
+    for s in gToFpr do items.Add s
+    emitArgMoves ctx gPending items.Add
+    for s in fToGpr do items.Add s
+    emitFArgMoves ctx fPending items.Add
+    for s in stackLoads do items.Add s
     items |> Seq.toList |> seqList
 
 /// allocPtr := max(allocPtr, R1) (signed): context[AllocPtr] may be ahead of
@@ -1581,7 +1886,10 @@ let private buildGcStackMap (ctx: AllocCtx) (liveRoots: VReg array) =
 let private formatRootMapDetails (ctx: AllocCtx) (liveRoots: VReg array) =
     let fmtLoc = function
         | InReg r -> sprintf "reg:%A" r
+        | InFReg f -> sprintf "freg:%A" f
         | Stack off -> sprintf "stack:%d" off
+        | RematConst k -> sprintf "remat-const:%d" k
+        | RematFrameAddr off -> sprintf "remat-fp%+d" off
     liveRoots
     |> Array.truncate 24
     |> Array.map (fun vr ->
@@ -1673,6 +1981,7 @@ let private storeRootHomes (map: GcStackMap) =
         | Stack offset when offset = home -> ()
         | Stack offset ->
             stores <- loadStackSlotToReg offset Reg.R2 :: storeRegToStackSlot home Reg.R2 :: stores
+        | InFReg _ | RematConst _ | RematFrameAddr _ -> ()
     if stores.IsEmpty then Nil else seqList stores
 
 let private reloadRootHomesExcept resultLoc (map: GcStackMap) =
@@ -2471,13 +2780,15 @@ let private tryCoalesceCopy (ctx: AllocCtx) (dst: VReg) (src: VReg) : bool =
         // Extending a colored home's lifetime to that of a different vreg
         // invalidates its interference proof (including for root aliases).
         | true, Stack _ when ctx.SpillColors |> Option.exists (fun plan -> plan.Colors.ContainsKey src) -> false
-        | true, (InReg _ as loc) when ctx.SpillColors.IsSome && ctx.LocUsers.[loc] > 1 -> false
-        | true, InReg _ when ctx.ForceStackVRegs.Contains dst -> false
+        | true, ((InReg _ | InFReg _) as loc) when ctx.SpillColors.IsSome && ctx.LocUsers.[loc] > 1 -> false
+        | true, (InReg _ | InFReg _) when ctx.ForceStackVRegs.Contains dst -> false
+        | true, (InFReg _) when not (ctx.DoubleFloatVRegs.Contains dst) -> false
+        | true, (InReg _) when ctx.DoubleFloatVRegs.Contains dst && not ctx.AllocatableFRegs.IsEmpty -> false
         | true, loc ->
             ctx.VRegLoc.[dst] <- loc
             noteLocBinding ctx loc
             match ctx.SpillColors, loc with
-            | Some plan, InReg _ -> plan.RegisterBindings.Add dst |> ignore
+            | Some plan, (InReg _ | InFReg _) -> plan.RegisterBindings.Add dst |> ignore
             | _ -> ()
             if ctx.KnownAllocPtrs.Contains src then ctx.KnownAllocPtrs.Add dst |> ignore
             else ctx.KnownAllocPtrs.Remove dst |> ignore
@@ -2486,6 +2797,7 @@ let private tryCoalesceCopy (ctx: AllocCtx) (dst: VReg) (src: VReg) : bool =
             if ctx.KnownYoungHeapRefs.Contains src then ctx.KnownYoungHeapRefs.Add dst |> ignore
             else ctx.KnownYoungHeapRefs.Remove dst |> ignore
             CodegenThread.DiagCopyCoalesced <- CodegenThread.DiagCopyCoalesced + 1
+            System.Threading.Interlocked.Increment(&diagWave4CoalescedMoves) |> ignore
             true
         | false, _ ->
             false
@@ -3725,8 +4037,14 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
     // blocks as soon as bindings can exhaust the register bank, but leave
     // catch save/restore and its pinned homes entirely local.
     let globalHomes = globalRegisters && ctx.ExnChainSlot.IsNone
-    if ctx.LocalRaEnabled && ((globalHomes && bindings > allocatableRegs.Length) ||
-                              bindings > 4096 / sizeof<int64> || (bindings > 64 && manyRoots ())) then
+    let useCoalescing = coalesceRaEnabled ()
+    let shouldPlan =
+        ctx.LocalRaEnabled
+        && ((globalHomes && (bindings > ctx.AllocatableRegs.Length
+                             || (useCoalescing && (bindings > 2 || ctx.DoubleFloatVRegs.Count > 0 || not pars.IsEmpty))))
+            || bindings > 4096 / sizeof<int64>
+            || (bindings > 64 && manyRoots ()))
+    if shouldPlan then
         freeVRegsCached ctx expr |> ignore
         // By dense index; `others` holds parameters no node names.
         let byIndex: SpillLifetime array = Array.zeroCreate ctx.LiveRegisters.Count
@@ -3775,6 +4093,17 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
         let mutable hasImplicitFallthrough = false
         let published = if globalHomes then Array.zeroCreate<bool> byIndex.Length else Array.empty
         let markPublished d = published.[d] <- true
+        let copyPairs = ResizeArray<struct (VReg * VReg)>()
+        let callArgPrefPairs = ResizeArray<struct (VReg * DirectArgLoc)>()
+        let rematConstCandidates = System.Collections.Generic.Dictionary<VReg, int64>()
+        let rematFrameAddrCandidates = System.Collections.Generic.HashSet<VReg>()
+        let callPoints = ResizeArray<int>()
+        let labelParams = System.Collections.Generic.Dictionary<string, VReg list>()
+        let gotoEdges = ResizeArray<string * Atom list>()
+        let bindCountOf (v: VReg) =
+            match ctx.VRegBindCounts.TryGetValue v with
+            | true, c -> c
+            | false, _ -> 0
         for KeyValue(node, live) in ctx.FreeVRegsCache do
             peak <- max peak (LiveBits.count live)
             match node with
@@ -3785,8 +4114,44 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
                 // caller's bitmap. Don't force dying inputs into stack homes.
                 let except = ctx.LiveRegisters.Dense v.Id
                 LiveBits.iter (fun d -> if d <> except then markPublished d) (freeVRegsCached ctx body)
-            | Call _ | CallDirect _ | CallIndirect _ | JsCall _ | JsCallIndirect _ when globalHomes ->
+                callPoints.Add (point + 1)
+            | Call(_, calleeName, args, _) when globalHomes ->
                 LiveBits.iter markPublished live
+                callPoints.Add (point + 1)
+                match Map.tryFind calleeName ctx.DirectRegCallSigs with
+                | Some sig_ when args.Length = sig_.ArgLocs.Length ->
+                    args |> List.iteri (fun i a ->
+                        match a with
+                        | Vreg v when not (isRootReg v) -> callArgPrefPairs.Add(struct (v, sig_.ArgLocs.[i]))
+                        | _ -> ())
+                | _ -> ()
+            | TailCall(calleeName, args) when globalHomes ->
+                match Map.tryFind calleeName ctx.DirectRegCallSigs with
+                | Some sig_ when args.Length = sig_.ArgLocs.Length ->
+                    args |> List.iteri (fun i a ->
+                        match a with
+                        | Vreg v when not (isRootReg v) -> callArgPrefPairs.Add(struct (v, sig_.ArgLocs.[i]))
+                        | _ -> ())
+                | _ -> ()
+            | CallDirect _ | CallIndirect _ | JsCall _ | JsCallIndirect _ when globalHomes ->
+                LiveBits.iter markPublished live
+                callPoints.Add (point + 1)
+            | LetAtom(v, Lit k, _) when globalHomes && not (isRootReg v) && bindCountOf v = 1
+                                        && not (ctx.ForceStackVRegs.Contains v) && not (ctx.ReleaseProtected.Contains v) ->
+                rematConstCandidates.[v] <- k
+            | LetStackAlloc(v, _, _) when globalHomes && not (isRootReg v) && bindCountOf v = 1
+                                          && not (ctx.ForceStackVRegs.Contains v) && not (ctx.ReleaseProtected.Contains v) ->
+                rematFrameAddrCandidates.Add v |> ignore
+            | LetAtom(v, Vreg src, _) when globalHomes && v <> src && not (isRootReg v || isRootReg src) ->
+                copyPairs.Add(struct (src, v))
+            | GotoArgs(lbl, args) when globalHomes && not args.IsEmpty ->
+                gotoEdges.Add(lbl, args)
+            | Loop(loopVars, initValues, _, _, _) when globalHomes && loopVars.Length = initValues.Length ->
+                List.iter2 (fun v a ->
+                    match a with
+                    | Vreg src when src <> v && not (isRootReg src || isRootReg v) ->
+                        copyPairs.Add(struct (src, v))
+                    | _ -> ()) loopVars initValues
             | PushCatch(handler, _) ->
                 // The handler can run from a call in a different block. Keep
                 // its stack inputs private throughout the frame, not just at
@@ -3800,6 +4165,8 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
                 // Prioritize the parameters of shared continuations. An
                 // identity backedge counts even though it emits no copy.
                 for name, parameters, _ in blocks do
+                    if not parameters.IsEmpty then
+                        labelParams.[name] <- parameters
                     if not parameters.IsEmpty && labelRefCount ctx name > 1 then
                         for v in parameters do
                             if not (isRootReg v) then (lifetimeOf v).Join <- true
@@ -3813,7 +4180,6 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
                 // cycle saves) and every other overlap still interfere.
                 match node with
                 | LetAtom(_, Vreg src, tail) when globalHomes &&
-                        ctx.ReleaseProtected.Contains v && ctx.ReleaseProtected.Contains src &&
                         not (isRootReg v || isRootReg src) ->
                     LiveBits.iter occupyInput ctx.FreeVRegsCache.[tail]
                 | _ -> LiveBits.iter occupyInput live
@@ -3864,42 +4230,301 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
             let mutable start = 0
             let mutable pending = values.Length
             if globalHomes then
-                // Pack joins first, then short raw ranges. Values crossing calls can
-                // only earn a register here if they need no caller saves.
-                let regs = List.toArray allocatableRegs
-                let caller = (1UL <<< callerSavedAllocatableRegs.Length) - 1UL
-                let callee = ((1UL <<< regs.Length) - 1UL) &&& ~~~caller
-                let mutable used = 0UL
-                start <- values.Length
-                for i = values.Length - 1 downto 0 do
-                    let v = values.[i]
-                    let available =
-                        if isRootReg v.VReg || v.Points <= 1 then 0UL
+                // Collect Goto -> MultiLabel phi/loop-backedge move-coalescing pairs
+                for lbl, args in gotoEdges do
+                    match labelParams.TryGetValue lbl with
+                    | true, ps when ps.Length = args.Length ->
+                        List.iter2 (fun a p ->
+                            match a with
+                            | Vreg src when src <> p && not (isRootReg src || isRootReg p) ->
+                                copyPairs.Add(struct (src, p))
+                            | _ -> ()) args ps
+                    | _ -> ()
+                let gprRegs = List.toArray ctx.AllocatableRegs
+                let fprRegs = List.toArray ctx.AllocatableFRegs
+                let hasFpr = fprRegs.Length > 0
+                let isFpCandidate (v: SpillLifetime) =
+                    hasFpr && ctx.DoubleFloatVRegs.Contains v.VReg && not (ctx.ForceStackVRegs.Contains v.VReg)
+                let isColorCandidate (includeSinglePoint: bool) (v: SpillLifetime) =
+                    not (isRootReg v.VReg)
+                    && not (ctx.ForceStackVRegs.Contains v.VReg)
+                    && (includeSinglePoint || v.Points > 1 || isFpCandidate v || v.Join || rematConstCandidates.ContainsKey v.VReg || rematFrameAddrCandidates.Contains v.VReg)
+
+                if useCoalescing && values.Length <= 512 then
+                    // Wave 4: Multi-class coalescing, biased-coloring, rematerialization-aware
+                    // Chaitin-Briggs allocator powered by Rbt.Compiler.Core.RegAlloc.colorCoalescingMultiInterval!
+                    let includeSingles = values.Length <= 384
+                    let candIdxByVReg = System.Collections.Generic.Dictionary<VReg, int>(values.Length)
+                    let cands = ResizeArray<SpillLifetime>(values.Length)
+                    let spilledSuffix = ResizeArray<SpillLifetime>(values.Length)
+                    for i = 0 to values.Length - 1 do
+                        let v = values.[i]
+                        if isColorCandidate includeSingles v && v.Ranges.Count > 0 then
+                            candIdxByVReg.[v.VReg] <- cands.Count
+                            cands.Add v
                         else
-                            let bank = if ctx.VRegsLiveAcrossCalls.Contains v.VReg then callee else caller
-                            bank &&& ~~~(conflictsAt v)
-                    if available = 0UL then
-                        // Compact spills into the suffix in sort order.
-                        start <- start - 1
-                        values.[start] <- v
-                    else
-                        let bit = System.Numerics.BitOperations.TrailingZeroCount available
-                        reserve v bit
-                        used <- used ||| (1UL <<< bit)
-                        // Prebind the whole color before emitting any copy:
-                        // LocUsers forbids extending a shared register, and
-                        // only local bindings go into RegisterBindings.
-                        let loc = InReg regs.[bit]
-                        ctx.VRegLoc.Add(v.VReg, loc)
-                        noteLocBinding ctx loc
-                for i = 0 to regs.Length - 1 do
-                    if used &&& (1UL <<< i) <> 0UL then
-                        let reg = regs.[i]
-                        ctx.FreeRegs <- List.filter ((<>) reg) ctx.FreeRegs
-                        if callerSavedRegSet.Contains reg then ctx.AllocatedCallerSaved.Add reg |> ignore
-                        else ctx.UsedCalleeSaved.Add reg |> ignore
-                pending <- values.Length - start
-                System.Array.Clear occupied
+                            spilledSuffix.Add v
+                    let nCands = cands.Count
+                    if nCands > 0 then
+                        let coreRanges = Rbt.Compiler.Core.DenseMap.createForVRegs nCands
+                        let multiIntervals = Array.zeroCreate<struct (int * int)[]> nCands
+                        let coreCosts = Rbt.Compiler.Core.DenseMap.createForVRegs nCands
+                        let corePre = Rbt.Compiler.Core.DenseMap.createForVRegs nCands
+                        let coreRemat = Rbt.Compiler.Core.DenseMap.createForVRegs nCands
+                        let regHintList = ResizeArray<Rbt.Compiler.Core.RegHint>()
+                        let moveHintList = ResizeArray<Rbt.Compiler.Core.MoveHint>()
+                        let hotIntervals = ResizeArray<struct (int * int)>()
+
+                        let pow10 (d: int) : int64 =
+                            let clamped = max 0 (min 5 d)
+                            let mutable acc = 1L
+                            for _ = 1 to clamped do acc <- acc * 10L
+                            acc
+
+                        for idx = 0 to nCands - 1 do
+                            let sl = cands.[idx]
+                            let vrId = Rbt.Compiler.Core.VRegId.ofIndex idx
+                            let struct (minS, _) = sl.Ranges.[0]
+                            let struct (_, maxE) = sl.Ranges.[sl.Ranges.Count - 1]
+                            let regCls = if isFpCandidate sl then 1 else 0
+                            let lr : Rbt.Compiler.Core.LiveRange =
+                                { VReg = vrId
+                                  Start = Rbt.Compiler.Core.InstrId.ofIndex minS
+                                  End = Rbt.Compiler.Core.InstrId.ofIndex (maxE + 1)
+                                  RegClass = regCls }
+                            Rbt.Compiler.Core.DenseMap.set coreRanges vrId lr
+                            multiIntervals.[idx] <- sl.Ranges.ToArray()
+                            let baseWeight = pow10 sl.LoopDepth
+                            let joinBonus = if sl.Join then 3L else 1L
+                            let cost = max 2L (baseWeight * joinBonus * int64 (max 1 sl.Points))
+                            Rbt.Compiler.Core.DenseMap.set coreCosts vrId cost
+                            if sl.LoopDepth > 0 && maxE > minS then
+                                hotIntervals.Add(struct (minS, maxE + 1))
+
+                            // Constant / frame-address rematerialization metadata
+                            match rematConstCandidates.TryGetValue sl.VReg with
+                            | true, k ->
+                                let kind = if regCls = 1 then Rbt.Compiler.Core.RematKind.RematConstFloat else Rbt.Compiler.Core.RematKind.RematConstInt
+                                let spec : Rbt.Compiler.Core.RematSpec = { Kind = kind; Payload = k; Cost = 1L }
+                                Rbt.Compiler.Core.DenseMap.set coreRemat vrId spec
+                            | false, _ ->
+                                if rematFrameAddrCandidates.Contains sl.VReg then
+                                    let spec : Rbt.Compiler.Core.RematSpec = { Kind = Rbt.Compiler.Core.RematKind.RematFrameAddr; Payload = 0L; Cost = 1L }
+                                    Rbt.Compiler.Core.DenseMap.set coreRemat vrId spec
+
+                            // Bank preference hints: call-crossing VRegs prefer callee-saved regs so they need
+                            // zero caller save/restore; non-call-crossing VRegs naturally prefer caller-saved regs
+                            // (listed first in classConfigs).
+                            if ctx.VRegsLiveAcrossCalls.Contains sl.VReg then
+                                let w = 4L * int64 (max 1 sl.CallCrossings)
+                                if regCls = 0 then
+                                    for r in ctx.CalleeSavedRegs do
+                                        regHintList.Add { VReg = vrId; Preferred = Rbt.Compiler.Core.PhysReg.ofIndex (int r); Weight = w }
+                                else
+                                    for f in ctx.CalleeSavedFRegs do
+                                        regHintList.Add { VReg = vrId; Preferred = Rbt.Compiler.Core.PhysReg.ofIndex (int f); Weight = w }
+
+                        // Incoming direct-register-call parameter hints
+                        match Map.tryFind CodegenThread.CurrentCompileFuncName ctx.DirectRegCallSigs with
+                        | Some sig_ when pars.Length = sig_.ArgLocs.Length ->
+                            pars |> List.iteri (fun i p ->
+                                match candIdxByVReg.TryGetValue p with
+                                | true, idx ->
+                                    let vrId = Rbt.Compiler.Core.VRegId.ofIndex idx
+                                    match sig_.ArgLocs.[i] with
+                                    | ArgGpr r when not (isFpCandidate cands.[idx]) ->
+                                        let pref = if r = Reg.R1 then Reg.R11 else r
+                                        if List.contains pref ctx.AllocatableRegs then
+                                            regHintList.Add { VReg = vrId; Preferred = Rbt.Compiler.Core.PhysReg.ofIndex (int pref); Weight = 12L }
+                                    | ArgFpr f when isFpCandidate cands.[idx] ->
+                                        regHintList.Add { VReg = vrId; Preferred = Rbt.Compiler.Core.PhysReg.ofIndex (int f); Weight = 12L }
+                                    | _ -> ()
+                                | false, _ -> ())
+                        | _ -> ()
+
+                        // Outgoing direct-call argument hints
+                        for struct (v, argLoc) in callArgPrefPairs do
+                            match candIdxByVReg.TryGetValue v with
+                            | true, idx ->
+                                let vrId = Rbt.Compiler.Core.VRegId.ofIndex idx
+                                let w = max 6L (pow10 cands.[idx].LoopDepth)
+                                match argLoc with
+                                | ArgGpr r when r <> Reg.R1 && not (isFpCandidate cands.[idx]) && List.contains r ctx.AllocatableRegs ->
+                                    regHintList.Add { VReg = vrId; Preferred = Rbt.Compiler.Core.PhysReg.ofIndex (int r); Weight = w }
+                                | ArgFpr f when isFpCandidate cands.[idx] ->
+                                    regHintList.Add { VReg = vrId; Preferred = Rbt.Compiler.Core.PhysReg.ofIndex (int f); Weight = w }
+                                | _ -> ()
+                            | false, _ -> ()
+
+                        // Copy / Phi (loop back-edge) move-coalescing hints
+                        for struct (src, dst) in copyPairs do
+                            match candIdxByVReg.TryGetValue src, candIdxByVReg.TryGetValue dst with
+                            | (true, si), (true, di) when si <> di && isFpCandidate cands.[si] = isFpCandidate cands.[di] ->
+                                let d = max cands.[si].LoopDepth cands.[di].LoopDepth
+                                let w = 5L * pow10 d
+                                moveHintList.Add
+                                    { Src = Rbt.Compiler.Core.VRegId.ofIndex si
+                                      Dst = Rbt.Compiler.Core.VRegId.ofIndex di
+                                      Weight = w }
+                            | _ -> ()
+
+                        // Detect hot-loop / cold-call split candidates via Core's planLiveRangeSplits
+                        let splitHotSet = System.Collections.Generic.HashSet<int>()
+                        if callPoints.Count > 0 && hotIntervals.Count > 0 then
+                            let splits =
+                                Rbt.Compiler.Core.RegAlloc.planLiveRangeSplits
+                                    nCands coreRanges (hotIntervals.ToArray()) (callPoints.ToArray())
+                            for sp in splits do
+                                splitHotSet.Add(Rbt.Compiler.Core.VRegId.index sp.OriginalVReg) |> ignore
+
+                        let gprPhys = gprRegs |> Array.map (fun r -> Rbt.Compiler.Core.PhysReg.ofIndex (int r))
+                        let fprPhys = fprRegs |> Array.map (fun f -> Rbt.Compiler.Core.PhysReg.ofIndex (int f))
+                        let classConfigs : Rbt.Compiler.Core.RegClassConfig[] =
+                            [| { ClassId = 0; Regs = gprPhys; OccupancyTiers = [| gprPhys.Length |]; OccupancySpillThreshold = 0L }
+                               { ClassId = 1; Regs = fprPhys; OccupancyTiers = [| fprPhys.Length |]; OccupancySpillThreshold = 0L } |]
+
+                        let res =
+                            Rbt.Compiler.Core.RegAlloc.colorCoalescingMultiInterval
+                                nCands coreRanges multiIntervals classConfigs coreCosts corePre
+                                (moveHintList.ToArray()) (regHintList.ToArray()) coreRemat
+
+                        if res.CoalescedMoves > 0 then
+                            System.Threading.Interlocked.Add(&diagWave4CoalescedMoves, int64 res.CoalescedMoves) |> ignore
+
+                        let usedGprSet = System.Collections.Generic.HashSet<Reg>()
+                        let usedFprSet = System.Collections.Generic.HashSet<FReg>()
+                        for idx = 0 to nCands - 1 do
+                            let sl = cands.[idx]
+                            let vrId = Rbt.Compiler.Core.VRegId.ofIndex idx
+                            if Rbt.Compiler.Core.DenseBitset.contains res.Rematerialized vrId then
+                                match rematConstCandidates.TryGetValue sl.VReg with
+                                | true, k ->
+                                    let loc = RematConst k
+                                    ctx.VRegLoc.Add(sl.VReg, loc)
+                                    noteLocBinding ctx loc
+                                    System.Threading.Interlocked.Increment(&diagWave4RematVRegs) |> ignore
+                                | false, _ ->
+                                    if rematFrameAddrCandidates.Contains sl.VReg then
+                                        // Placeholder offset 0; LetStackAlloc assigns actual [FP + baseOff] on emission.
+                                        ctx.RematFrameAddrs.[sl.VReg] <- 0
+                                        System.Threading.Interlocked.Increment(&diagWave4RematVRegs) |> ignore
+                                    else
+                                        spilledSuffix.Add sl
+                            else
+                                match Rbt.Compiler.Core.DenseMap.tryGet res.Allocations vrId with
+                                | ValueSome (Rbt.Compiler.Core.Allocation.Reg pr) ->
+                                    if isFpCandidate sl then
+                                        let freg : FReg = enum<FReg> (Rbt.Compiler.Core.PhysReg.index pr)
+                                        let loc = InFReg freg
+                                        ctx.VRegLoc.Add(sl.VReg, loc)
+                                        noteLocBinding ctx loc
+                                        usedFprSet.Add freg |> ignore
+                                        System.Threading.Interlocked.Increment(&diagWave4FpRegVRegs) |> ignore
+                                        if ctx.VRegsLiveAcrossCalls.Contains sl.VReg && ctx.CallerSavedFRegSet.Contains freg && (splitHotSet.Contains idx || sl.LoopDepth > 0) then
+                                            System.Threading.Interlocked.Increment(&diagWave4SplitHotVRegs) |> ignore
+                                    else
+                                        let reg : Reg = enum<Reg> (Rbt.Compiler.Core.PhysReg.index pr)
+                                        let loc = InReg reg
+                                        ctx.VRegLoc.Add(sl.VReg, loc)
+                                        noteLocBinding ctx loc
+                                        usedGprSet.Add reg |> ignore
+                                        if isUnlockedExtraReg reg then
+                                            System.Threading.Interlocked.Increment(&diagWave4UnlockedRegVRegs) |> ignore
+                                        if ctx.VRegsLiveAcrossCalls.Contains sl.VReg && ctx.CallerSavedRegSet.Contains reg && (splitHotSet.Contains idx || sl.LoopDepth > 0) then
+                                            System.Threading.Interlocked.Increment(&diagWave4SplitHotVRegs) |> ignore
+                                | _ ->
+                                    spilledSuffix.Add sl
+
+                        for reg in usedGprSet do
+                            ctx.FreeRegs <- List.filter ((<>) reg) ctx.FreeRegs
+                            if ctx.CallerSavedRegSet.Contains reg then ctx.AllocatedCallerSaved.Add reg |> ignore
+                            elif not ctx.IsMainEntry && ctx.CalleeSavedRegSet.Contains reg then ctx.UsedCalleeSaved.Add reg |> ignore
+                        for freg in usedFprSet do
+                            ctx.FreeFRegs <- List.filter ((<>) freg) ctx.FreeFRegs
+                            if ctx.CallerSavedFRegSet.Contains freg then ctx.AllocatedCallerSavedFRegs.Add freg |> ignore
+                            elif ctx.CalleeSavedFRegSet.Contains freg then ctx.UsedCalleeSavedFRegs.Add freg |> ignore
+
+                    // Compact remaining spilled/root VRegs into values[0..pending-1]
+                    start <- 0
+                    pending <- spilledSuffix.Count
+                    for i = 0 to pending - 1 do
+                        values.[i] <- spilledSuffix.[i]
+                else
+                    // Fast O(N) 64-bit window colorer for very large (>384 VReg) functions or when coalescing is off.
+                    let regs = gprRegs
+                    let caller = (1UL <<< ctx.CallerSavedRegs.Length) - 1UL
+                    let callee = ((1UL <<< regs.Length) - 1UL) &&& ~~~caller
+                    let mutable used = 0UL
+                    let fpOccupied = if hasFpr then Array.zeroCreate<uint64> (point + 1) else [||]
+                    let fpCaller = (1UL <<< ctx.CallerSavedFRegs.Length) - 1UL
+                    let fpCallee = ((1UL <<< fprRegs.Length) - 1UL) &&& ~~~fpCaller
+                    let mutable fpUsed = 0UL
+                    let fpConflictsAt (v: SpillLifetime) =
+                        let mutable c = 0UL
+                        for struct (first, finish) in v.Ranges do
+                            for p = first to finish do c <- c ||| fpOccupied.[p]
+                        c
+                    let fpReserve (v: SpillLifetime) bit =
+                        let mask = 1UL <<< bit
+                        for struct (first, finish) in v.Ranges do
+                            for p = first to finish do fpOccupied.[p] <- fpOccupied.[p] ||| mask
+                    start <- values.Length
+                    for i = values.Length - 1 downto 0 do
+                        let v = values.[i]
+                        if isFpCandidate v && (v.Points > 1 || v.Join) then
+                            let pref = if ctx.VRegsLiveAcrossCalls.Contains v.VReg then fpCallee else fpCaller
+                            let c = fpConflictsAt v
+                            let avail1 = pref &&& ~~~c
+                            let avail = if avail1 <> 0UL then avail1 else (fpCaller ||| fpCallee) &&& ~~~c
+                            if avail = 0UL then
+                                start <- start - 1
+                                values.[start] <- v
+                            else
+                                let bit = System.Numerics.BitOperations.TrailingZeroCount avail
+                                fpReserve v bit
+                                fpUsed <- fpUsed ||| (1UL <<< bit)
+                                let loc = InFReg fprRegs.[bit]
+                                ctx.VRegLoc.Add(v.VReg, loc)
+                                noteLocBinding ctx loc
+                                System.Threading.Interlocked.Increment(&diagWave4FpRegVRegs) |> ignore
+                        else
+                            let available =
+                                if isRootReg v.VReg || v.Points <= 1 then 0UL
+                                else
+                                    let c = conflictsAt v
+                                    let pref = if ctx.VRegsLiveAcrossCalls.Contains v.VReg then callee else caller
+                                    let a1 = pref &&& ~~~c
+                                    if a1 <> 0UL then a1
+                                    elif v.LoopDepth > 0 || not (ctx.VRegsLiveAcrossCalls.Contains v.VReg) then
+                                        (caller ||| callee) &&& ~~~c
+                                    else 0UL
+                            if available = 0UL then
+                                start <- start - 1
+                                values.[start] <- v
+                            else
+                                let bit = System.Numerics.BitOperations.TrailingZeroCount available
+                                reserve v bit
+                                used <- used ||| (1UL <<< bit)
+                                let reg = regs.[bit]
+                                let loc = InReg reg
+                                ctx.VRegLoc.Add(v.VReg, loc)
+                                noteLocBinding ctx loc
+                                if isUnlockedExtraReg reg then
+                                    System.Threading.Interlocked.Increment(&diagWave4UnlockedRegVRegs) |> ignore
+                    for i = 0 to regs.Length - 1 do
+                        if used &&& (1UL <<< i) <> 0UL then
+                            let reg = regs.[i]
+                            ctx.FreeRegs <- List.filter ((<>) reg) ctx.FreeRegs
+                            if ctx.CallerSavedRegSet.Contains reg then ctx.AllocatedCallerSaved.Add reg |> ignore
+                            elif not ctx.IsMainEntry && ctx.CalleeSavedRegSet.Contains reg then ctx.UsedCalleeSaved.Add reg |> ignore
+                    for i = 0 to fprRegs.Length - 1 do
+                        if fpUsed &&& (1UL <<< i) <> 0UL then
+                            let freg = fprRegs.[i]
+                            ctx.FreeFRegs <- List.filter ((<>) freg) ctx.FreeFRegs
+                            if ctx.CallerSavedFRegSet.Contains freg then ctx.AllocatedCallerSavedFRegs.Add freg |> ignore
+                            elif ctx.CalleeSavedFRegSet.Contains freg then ctx.UsedCalleeSavedFRegs.Add freg |> ignore
+                    pending <- values.Length - start
+                    System.Array.Clear occupied
             // Never overlay a tagged slot with an untraced word: the low color
             // bit is the class. Classes can't share a home, so they don't
             // interfere either. Each has half of every point's word: raw values
@@ -3930,19 +4555,23 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
             ctx.SpillColors <-
                 Some { Colors = colors; Offsets = Array.zeroCreate count
                        RegisterBindings = System.Collections.Generic.HashSet(); PeakLive = peak }
-            // Verify zero live-range register interference on globalHomes assignments
+            // Verify zero live-range register interference on globalHomes assignments (GPR + FP!)
             if postRaVerifyEnabled && globalHomes then
                 let homes = System.Collections.Generic.Dictionary<VReg, PostRaVerify.AllocatedHome>(ctx.VRegLoc.Count)
                 for KeyValue(vr, loc) in ctx.VRegLoc do
                     match loc with
                     | InReg reg -> homes.[vr] <- PostRaVerify.RegHome reg
+                    | InFReg freg -> homes.[vr] <- PostRaVerify.FRegHome freg
                     | Stack off -> homes.[vr] <- PostRaVerify.StackHome off
+                    | RematConst _ | RematFrameAddr _ -> homes.[vr] <- PostRaVerify.RematHome
                 let ltSpecs =
-                    values
-                    |> Array.map (fun sl ->
+                    Seq.append (byIndex |> Seq.filter (fun v -> not (isNull (box v)))) others.Values
+                    |> Seq.filter (fun v -> not (pinned.Contains v.VReg))
+                    |> Seq.map (fun sl ->
                         { PostRaVerify.VReg = sl.VReg
                           PostRaVerify.IsRoot = isRootReg sl.VReg
                           PostRaVerify.Ranges = sl.Ranges.ToArray() })
+                    |> Seq.toArray
                 let raErrs = PostRaVerify.verifyPlannedInterference CodegenThread.CurrentCompileFuncName homes ltSpecs
                 if not raErrs.IsEmpty then
                     failwith (PostRaVerify.formatFailure ("planHomes:" + CodegenThread.CurrentCompileFuncName) raErrs)
@@ -3961,13 +4590,14 @@ let private planSpills ctx pars expr = planHomes false ctx pars expr
 // inputs in this group: no existing aliases, no roots and no release/rebinding.
 let private allocateBlockParams (ctx: AllocCtx) (blocks: (string * VReg list * Expr) list) =
     match ctx.SpillColors with
-    | Some plan when not ctx.FreeRegs.IsEmpty ->
-        let homes = System.Collections.Generic.Dictionary<int, Location>()
+    | Some plan when not ctx.FreeRegs.IsEmpty || not ctx.FreeFRegs.IsEmpty ->
+        let homes = System.Collections.Generic.Dictionary<int * bool, Location>()
         for _, pars, _ in blocks do
             for vr in pars do
+                let isFp = ctx.DoubleFloatVRegs.Contains vr && not ctx.AllocatableFRegs.IsEmpty
                 match plan.Colors.TryGetValue vr with
                 | true, color when not (isRootReg vr) && ctx.ReleaseProtected.Contains vr && not (ctx.ForceStackVRegs.Contains vr || ctx.VRegLoc.ContainsKey vr) ->
-                    match homes.TryGetValue color with
+                    match homes.TryGetValue((color, isFp)) with
                     | true, loc ->
                         ctx.VRegLoc.Add(vr, loc)
                         noteLocBinding ctx loc
@@ -3975,8 +4605,8 @@ let private allocateBlockParams (ctx: AllocCtx) (blocks: (string * VReg list * E
                         // protections. This alias is protected for the whole function.
                     | _ ->
                         match allocate ctx vr with
-                        | InReg _ as loc -> homes.Add(color, loc)
-                        | Stack _ -> ()
+                        | (InReg _ | InFReg _) as loc -> homes.Add((color, isFp), loc)
+                        | Stack _ | RematConst _ | RematFrameAddr _ -> ()
                 | _ -> allocate ctx vr |> ignore
     | _ ->
         for _, pars, _ in blocks do
@@ -4005,16 +4635,31 @@ let private releaseDeadAtomUses (ctx: AllocCtx) (body: Expr) (atoms: Atom list) 
         let liveAfter = freeVRegsCached ctx body
         releaseDeadAtomUsesWithLive ctx liveAfter atoms
 
-// Tie a fresh integer result to its dying lhs. Keep both names until
+// Tie a fresh integer or FP result to its dying lhs. Keep both names until
 // emission reads the operands; normal last-use release then drops the lhs.
 // Never overwrite an alias, a join/catch home, or a collector-visible root.
 let private allocatePrimResult (ctx: AllocCtx) vr primop args body =
     match primop, args with
     | LowOp _, Vreg src :: _ when ctx.LocalRaEnabled && not (isRootReg src || isRootReg vr)
                                  && not (ctx.ReleaseProtected.Contains src || ctx.ReleaseProtected.Contains vr)
-                                 && not (ctx.ForceStackVRegs.Contains vr || ctx.VRegLoc.ContainsKey vr) ->
+                                 && not (ctx.ForceStackVRegs.Contains vr || ctx.VRegLoc.ContainsKey vr)
+                                 && not (ctx.DoubleFloatVRegs.Contains vr) ->
         match ctx.VRegLoc.TryGetValue src with
         | true, (InReg reg as loc) when reg <> Reg.R0 && ctx.LocUsers.[loc] = 1
+                                       && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx body) src) ->
+            ctx.VRegLoc.Add(vr, loc)
+            noteLocBinding ctx loc
+            match ctx.SpillColors with Some plan -> plan.RegisterBindings.Add vr |> ignore | None -> ()
+            ctx.LocalRaRegReuses <- ctx.LocalRaRegReuses + 1
+            LocalRaDiag.RegReuses <- LocalRaDiag.RegReuses + 1
+            loc
+        | _ -> allocate ctx vr
+    | LowIntrinsic (FloatAdd | FloatSub | FloatMul | FloatDiv | FloatMin | FloatMax | FloatSqrt | FloatCeil | FloatFloor | FloatTrunc | FloatNearest), Vreg src :: _
+        when ctx.LocalRaEnabled && ctx.DoubleFloatVRegs.Contains vr && ctx.DoubleFloatVRegs.Contains src
+             && not (ctx.ReleaseProtected.Contains src || ctx.ReleaseProtected.Contains vr)
+             && not (ctx.ForceStackVRegs.Contains vr || ctx.VRegLoc.ContainsKey vr) ->
+        match ctx.VRegLoc.TryGetValue src with
+        | true, (InFReg _ as loc) when ctx.LocUsers.[loc] = 1
                                        && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx body) src) ->
             ctx.VRegLoc.Add(vr, loc)
             noteLocBinding ctx loc
@@ -4076,9 +4721,14 @@ let private deadSingleResult (ctx: AllocCtx) (vr: VReg) body =
 let private callResultHome (ctx: AllocCtx) vr body used =
     releaseDeadAtomUses ctx body used
     if ctx.LocalRaEnabled && deadSingleResult ctx vr body then InReg Reg.R0
-    elif canForwardRaxResult ctx vr body then
+    elif not (ctx.DoubleFloatVRegs.Contains vr && not ctx.AllocatableFRegs.IsEmpty) && canForwardRaxResult ctx vr body then
         bindForwardedRax ctx vr
         InReg Reg.R0
+    else allocate ctx vr
+
+let private callFloatResultHome (ctx: AllocCtx) vr body used =
+    releaseDeadAtomUses ctx body used
+    if ctx.LocalRaEnabled && deadSingleResult ctx vr body then InFReg FReg.F0
     else allocate ctx vr
 
 let private callerSavedRegMask =
@@ -4088,7 +4738,7 @@ let private callerSavedRegMask =
 
 /// The caller-saved registers that hold a register of (`live` without the index
 /// `except`) ∪ `extra` (with `nonRootOnly`, only the non-root ones), in the order
-/// of allocatableRegs.
+/// of ctx.AllocatableRegs.
 let private callerSavedRegsOfLive (ctx: AllocCtx) (nonRootOnly: bool) (live: LiveRegSet) (except: int) (extra: Atom list) : Reg list =
     let mutable mask = 0
     for ci = 0 to live.Length - 1 do
@@ -4113,8 +4763,69 @@ let private callerSavedRegsOfLive (ctx: AllocCtx) (nonRootOnly: bool) (live: Liv
             | true, InReg reg -> mask <- mask ||| (1 <<< int reg)
             | _ -> ()
         | _ -> ()
-    let mask = mask &&& callerSavedRegMask
-    if mask = 0 then [] else allocatableRegs |> List.filter (fun reg -> mask &&& (1 <<< int reg) <> 0)
+    let mask = mask &&& ctx.CallerSavedRegMask
+    if mask = 0 then [] else ctx.AllocatableRegs |> List.filter (fun reg -> mask &&& (1 <<< int reg) <> 0)
+
+/// Live FP registers (`InFReg`) across a call site.
+/// When `saveCalleeAlso` is false (internal JIT-to-JIT calls), returns only live caller-saved FRegs.
+/// When `saveCalleeAlso` is true (external/C/libm/GC/indirect/IC/JS calls), returns ALL live FRegs
+/// (because C SysV x64 may clobber XMM8..XMM15!).
+let private liveFRegsOfLive (ctx: AllocCtx) (saveCalleeAlso: bool) (live: LiveRegSet) (except: int) (extra: Atom list) : FReg list =
+    if ctx.AllocatableFRegs.IsEmpty || (ctx.AllocatedCallerSavedFRegs.Count = 0 && ctx.UsedCalleeSavedFRegs.Count = 0) then []
+    else
+        let mutable mask = 0
+        for ci = 0 to live.Length - 1 do
+            let c = live.[ci]
+            if not (isNull c) then
+                let first = ci * c.Length
+                for j = 0 to c.Length - 1 do
+                    let mutable bits = c.[j]
+                    while bits <> 0UL do
+                        let d = ((first + j) <<< 6) + System.Numerics.BitOperations.TrailingZeroCount bits
+                        bits <- bits &&& (bits - 1UL)
+                        if d <> except then
+                            let vr = ctx.LiveRegisters.[d]
+                            match ctx.VRegLoc.TryGetValue vr with
+                            | true, InFReg freg -> mask <- mask ||| (1 <<< int freg)
+                            | _ -> ()
+        for atom in extra do
+            match atom with
+            | Vreg vr ->
+                match ctx.VRegLoc.TryGetValue vr with
+                | true, InFReg freg -> mask <- mask ||| (1 <<< int freg)
+                | _ -> ()
+            | _ -> ()
+        if mask = 0 then []
+        else
+            let bank = if saveCalleeAlso then ctx.AllocatableFRegs else ctx.CallerSavedFRegs
+            bank |> List.filter (fun f -> mask &&& (1 <<< int f) <> 0)
+
+let private liveFRegsForCall (ctx: AllocCtx) (saveCalleeAlso: bool) (bound: VReg) (body: Expr) : FReg list =
+    liveFRegsOfLive ctx saveCalleeAlso (freeVRegsCached ctx body) (ctx.LiveRegisters.Dense bound.Id) []
+
+let private liveFRegsForAllocation (ctx: AllocCtx) (bound: VReg) (elems: Atom list) (body: Expr) : FReg list =
+    liveFRegsOfLive ctx true (freeVRegsCached ctx body) (ctx.LiveRegisters.Dense bound.Id) elems
+
+/// Save FP registers to stack, maintaining 16-byte SP alignment on all targets.
+let private saveFRegsToStack (fregs: FReg list) : int * S =
+    if fregs.IsEmpty then 0, Nil
+    else
+        let bytes = ((fregs.Length * 8 + 15) / 16) * 16
+        bytes, seqList [
+            yield Instr(Masm.adjustSp (-bytes))
+            for i, f in List.indexed fregs do
+                yield Instr(Masm.fStore Machine.Double (Mem.at Reg.SP (i * 8)) f)
+        ]
+
+/// Restore FP registers saved by `saveFRegsToStack`.
+let private restoreFRegsFromStack (bytes: int) (fregs: FReg list) : S =
+    if bytes = 0 || fregs.IsEmpty then Nil
+    else
+        seqList [
+            for i, f in List.indexed fregs do
+                yield Instr(Masm.fLoad Machine.Double f (Mem.at Reg.SP (i * 8)))
+            yield Instr(Masm.adjustSp bytes)
+        ]
 
 let private callerSavedRegsForLiveVRegs (ctx: AllocCtx) (live: LiveRegSet) : Reg list =
     callerSavedRegsOfLive ctx false live -1 []
@@ -4139,13 +4850,13 @@ let private callerSavedRegsForCallWithRootFrame (ctx: AllocCtx) (hasCallRootFram
     if ctx.LiveCallerSavesEnabled then
         callerSavedRegsOfLive ctx hasCallRootFrame (freeVRegsCached ctx body) (ctx.LiveRegisters.Dense bound.Id) []
     else
-        callerSavedAllocatableRegs
+        ctx.CallerSavedRegs
 
 let private callerSavedRegsForAllocation (ctx: AllocCtx) (bound: VReg) (elems: Atom list) (body: Expr) =
     if ctx.LiveCallerSavesEnabled then
         callerSavedRegsOfLive ctx true (freeVRegsCached ctx body) (ctx.LiveRegisters.Dense bound.Id) elems
     else
-        callerSavedAllocatableRegs
+        ctx.CallerSavedRegs
 
 let private callerSavedRegsForPrimop (ctx: AllocCtx) (bound: VReg) (primop: Primop) (args: Atom list) (body: Expr) =
     match primop with
@@ -4158,7 +4869,7 @@ let private callerSavedRegsForAllocSlowPath (ctx: AllocCtx) (bound: VReg) (body:
     if ctx.LiveCallerSavesEnabled then
         callerSavedRegsOfLive ctx true (freeVRegsCached ctx body) (ctx.LiveRegisters.Dense bound.Id) []
     else
-        callerSavedAllocatableRegs
+        ctx.CallerSavedRegs
 
 let private directCallMaySafepoint (ctx: AllocCtx) (funcName: string) =
     Map.tryFind funcName ctx.FunctionMaySafepoints
@@ -6219,9 +6930,12 @@ let private outgoingWordsBytes (depthBefore: int) (n: int) =
 let private storeOutgoingWord (i: int) (reg: Reg) = Instr(Mc.st64 Reg.SP (8 * i) reg)
 
 let private storeOutgoingAtom ctx scratch i arg =
-    match tryAtomInOtherReg ctx arg with
-    | Some reg -> storeOutgoingWord i reg
-    | None -> seqList [loadAtomTo ctx arg scratch; storeOutgoingWord i scratch]
+    match tryAtomInFReg ctx arg with
+    | Some freg -> Instr(Masm.fStore Machine.Double (Mem.at Reg.SP (i * 8)) freg)
+    | None ->
+        match tryAtomInOtherReg ctx arg with
+        | Some reg -> storeOutgoingWord i reg
+        | None -> seqList [loadAtomTo ctx arg scratch; storeOutgoingWord i scratch]
 
 let private reserveOutgoing (reserve: int) : S =
     if reserve = 0 then Nil else Instr(Mc.adjustSp (-reserve))
@@ -6236,15 +6950,18 @@ let private emitNativeCall ctx vr addr args body emit =
     let frame = tryBuildCallRootFrame ctx true "call-direct" vr body args
     let saved =
         callerSavedRegsForCallWithRootFrame ctx frame.IsSome vr body
-        |> List.filter (fun reg -> List.contains reg abi.CallerSaved)
+        |> List.filter (fun reg -> List.contains reg abi.CallerSaved || List.contains reg abi.ExtraAllocCallerSaved)
+    let savedFRegs = liveFRegsForCall ctx true vr body
+    let fpSaveBytes, fpSaveS = saveFRegsToStack savedFRegs
     let n = abi.Args.Length
     let shadow = abi.ShadowSpace / 8
-    let depth = callRootFrameBytes frame + Js.Asm.Abi.pushSize saved.Length
+    let depth = callRootFrameBytes frame + Js.Asm.Abi.pushSize saved.Length + fpSaveBytes
     let reserve = outgoingWordsBytes depth (shadow + max 0 (args.Length - n))
     frame |> Option.iter (fun map ->
         emit (storeRootHomes map)
         emit (pushGcBitmapRootFrame map))
     if not saved.IsEmpty then emit (Instr(Mc.push saved))
+    if fpSaveBytes > 0 then emit fpSaveS
     if reserve > 0 then emit (reserveOutgoing reserve)
     let pending = ResizeArray<CallArgMove>()
     args |> List.iteri (fun i arg ->
@@ -6255,6 +6972,7 @@ let private emitNativeCall ctx vr addr args body emit =
     emit (maybeCallSafepointMark ctx true frame)
     if abi.Ret <> Reg.R0 then emit (Instr(Mc.mov Reg.R0 abi.Ret))
     if reserve > 0 then emit (releaseOutgoing reserve)
+    if fpSaveBytes > 0 then emit (restoreFRegsFromStack fpSaveBytes savedFRegs)
     if not saved.IsEmpty then emit (Instr(Mc.pop saved))
     frame |> Option.iter (fun map ->
         emit (popGcBitmapRootFrame map)
@@ -6267,7 +6985,7 @@ let private withoutRootHomeSaves (map: GcStackMap) (regs: Reg list) =
     for loc, _ in map.RootHomes do
         match loc with
         | InReg reg -> homes <- homes ||| (1 <<< int reg)
-        | Stack _ -> ()
+        | Stack _ | InFReg _ | RematConst _ | RematFrameAddr _ -> ()
     if homes = 0 then regs
     else List.filter (fun reg -> homes &&& (1 <<< int reg) = 0) regs
 
@@ -7612,6 +8330,7 @@ let rec private genPrimopWithCallerSaved
 
     // Float intrinsics — inline SSE (no call needed)
     | LowIntrinsic(FloatSqrt), [bits] ->
+        System.Threading.Interlocked.Add(&diagWave4MovqCrossDomain, 2L) |> ignore
         seqList [
             loadAtomTo ctx bits Reg.R0
             Instr(Masm.regToFBits Machine.Double FReg.F0 Reg.R0)
@@ -7619,6 +8338,7 @@ let rec private genPrimopWithCallerSaved
             Instr(Masm.fBitsToReg Machine.Double Reg.R0 FReg.F0)
         ]
     | LowIntrinsic(FloatFromInt), [n] ->
+        System.Threading.Interlocked.Increment(&diagWave4MovqCrossDomain) |> ignore
         seqList [
             loadAtomTo ctx n Reg.R0
             Instr(Masm.intToFloat true Machine.W64 Machine.Double FReg.F0 Reg.R0)
@@ -7649,15 +8369,21 @@ let rec private genPrimopWithCallerSaved
             | FloatAtanh -> "atanh", libmAtanh
             | _ -> failwithf "unary libm intrinsic expected: %A" intr
         let callerSaved = ctx.AllocatedCallerSaved |> Seq.toList
-        let extraStack = alignPadFor (Js.Asm.Abi.pushSize callerSaved.Length)
+        let savedFRegs =
+            if ctx.AllocatedCallerSavedFRegs.Count = 0 && ctx.UsedCalleeSavedFRegs.Count = 0 then []
+            else ctx.AllocatableFRegs |> List.filter (fun f -> ctx.AllocatedCallerSavedFRegs.Contains f || ctx.UsedCalleeSavedFRegs.Contains f)
+        let fpSaveBytes, fpSaveS = saveFRegsToStack savedFRegs
+        let extraStack = alignPadFor (Js.Asm.Abi.pushSize callerSaved.Length + fpSaveBytes)
         seqList [
             yield loadAtomTo ctx bits Reg.R0
             yield Instr(Mc.push callerSaved)
+            yield fpSaveS
             yield reserveOutgoing extraStack
             yield Instr(Masm.regToFBits Machine.Double (Js.Asm.Abi.farg 0) Reg.R0)
             yield! libmCall libmName funcAddr
             yield Instr(Masm.fBitsToReg Machine.Double Reg.R0 (Js.Asm.Abi.fret ()))
             yield releaseOutgoing extraStack
+            yield restoreFRegsFromStack fpSaveBytes savedFRegs
             yield Instr(Mc.pop callerSaved)
         ]
 
@@ -7670,23 +8396,30 @@ let rec private genPrimopWithCallerSaved
             | FloatHypot -> "hypot", libmHypot
             | _ -> failwithf "binary libm intrinsic expected: %A" intr
         let callerSaved = ctx.AllocatedCallerSaved |> Seq.toList
-        let extraStack = alignPadFor (Js.Asm.Abi.pushSize callerSaved.Length)
+        let savedFRegs =
+            if ctx.AllocatedCallerSavedFRegs.Count = 0 && ctx.UsedCalleeSavedFRegs.Count = 0 then []
+            else ctx.AllocatableFRegs |> List.filter (fun f -> ctx.AllocatedCallerSavedFRegs.Contains f || ctx.UsedCalleeSavedFRegs.Contains f)
+        let fpSaveBytes, fpSaveS = saveFRegsToStack savedFRegs
+        let extraStack = alignPadFor (Js.Asm.Abi.pushSize callerSaved.Length + fpSaveBytes)
         seqList [
             yield loadAtomTo ctx bits1 Reg.R0
             yield loadAtomTo ctx bits2 Reg.R1
             yield Instr(Mc.push callerSaved)
+            yield fpSaveS
             yield reserveOutgoing extraStack
             yield Instr(Masm.regToFBits Machine.Double (Js.Asm.Abi.farg 0) Reg.R0)
             yield Instr(Masm.regToFBits Machine.Double (Js.Asm.Abi.farg 1) Reg.R1)
             yield! libmCall libmName funcAddr
             yield Instr(Masm.fBitsToReg Machine.Double Reg.R0 (Js.Asm.Abi.fret ()))
             yield releaseOutgoing extraStack
+            yield restoreFRegsFromStack fpSaveBytes savedFRegs
             yield Instr(Mc.pop callerSaved)
         ]
 
     // Float arithmetic — inline SSE (add, sub, mul, div)
     | LowIntrinsic(intr), [a; b]
         when (match intr with FloatAdd | FloatSub | FloatMul | FloatDiv -> true | _ -> false) ->
+        System.Threading.Interlocked.Add(&diagWave4MovqCrossDomain, 3L) |> ignore
         seqList [
             loadAtomTo ctx a Reg.R0
             loadAtomTo ctx b Reg.R1
@@ -7703,6 +8436,7 @@ let rec private genPrimopWithCallerSaved
 
     // Float toInt — truncate double to int64
     | LowIntrinsic(FloatToInt), [bits] ->
+        System.Threading.Interlocked.Increment(&diagWave4MovqCrossDomain) |> ignore
         seqList [
             loadAtomTo ctx bits Reg.R0
             Instr(Masm.regToFBits Machine.Double FReg.F0 Reg.R0)
@@ -7711,6 +8445,7 @@ let rec private genPrimopWithCallerSaved
 
     // Float compare: -1 if a<b, 0 if equal, 1 if a>b
     | LowIntrinsic(FloatCmp), [a; b] ->
+        System.Threading.Interlocked.Add(&diagWave4MovqCrossDomain, 2L) |> ignore
         seqList [
             loadAtomTo ctx a Reg.R0
             loadAtomTo ctx b Reg.R1
@@ -7726,6 +8461,7 @@ let rec private genPrimopWithCallerSaved
     // f64 rounding — SSE4.1 roundsd (ceil=0x0A, floor=0x09, trunc=0x0B, nearest=0x08)
     | LowIntrinsic(intr), [bits]
         when (match intr with FloatCeil | FloatFloor | FloatTrunc | FloatNearest -> true | _ -> false) ->
+        System.Threading.Interlocked.Add(&diagWave4MovqCrossDomain, 2L) |> ignore
         let mode = match intr with FloatNearest -> FRoundNearestEven | FloatFloor -> FFloor | FloatCeil -> FCeil | FloatTrunc -> FTrunc | _ -> FRoundNearestEven
         seqList [
             loadAtomTo ctx bits Reg.R0
@@ -7736,6 +8472,7 @@ let rec private genPrimopWithCallerSaved
 
     // f64 min/max — inline SSE
     | LowIntrinsic(FloatMin), [a; b] ->
+        System.Threading.Interlocked.Add(&diagWave4MovqCrossDomain, 3L) |> ignore
         seqList [
             loadAtomTo ctx a Reg.R0
             loadAtomTo ctx b Reg.R1
@@ -7745,6 +8482,7 @@ let rec private genPrimopWithCallerSaved
             Instr(Masm.fBitsToReg Machine.Double Reg.R0 FReg.F0)
         ]
     | LowIntrinsic(FloatMax), [a; b] ->
+        System.Threading.Interlocked.Add(&diagWave4MovqCrossDomain, 3L) |> ignore
         seqList [
             loadAtomTo ctx a Reg.R0
             loadAtomTo ctx b Reg.R1
@@ -9358,15 +10096,18 @@ let private (|FusedMemory|_|) (ctx: AllocCtx) expr =
                 | ReadInto dst ->
                     let loc =
                         if deadSingleResult ctx dst body then InReg Reg.R0
-                        elif canForwardRaxResult ctx dst body then
+                        elif not (ctx.DoubleFloatVRegs.Contains dst && not ctx.AllocatableFRegs.IsEmpty) && canForwardRaxResult ctx dst body then
                             bindForwardedRax ctx dst
                             InReg Reg.R0
                         else allocate ctx dst
-                    let reg = match loc with InReg r -> r | Stack _ -> Reg.R0
-                    let save = match loc with Stack _ -> storeTo ctx loc | InReg _ -> Nil
-                    seqList [indexLoad; baseLoad; Instr(Masm.load mw false reg mem); save], used
+                    match loc with
+                    | InFReg dstF when mw = Machine.W64 ->
+                        seqList [indexLoad; baseLoad; Instr(Masm.fLoad Machine.Double dstF mem)], used
+                    | _ ->
+                        let reg = match loc with InReg r -> r | _ -> Reg.R0
+                        let save = match loc with InReg _ -> Nil | _ -> storeTo ctx loc
+                        seqList [indexLoad; baseLoad; Instr(Masm.load mw false reg mem); save], used
                 | WriteFrom(v, result) ->
-                    let src, valueLoad = operand v Reg.R2
                     let writeResult =
                         match result with
                         | Some dst when canForwardRaxResult ctx dst body ->
@@ -9375,21 +10116,29 @@ let private (|FusedMemory|_|) (ctx: AllocCtx) expr =
                         | Some dst when not (deadSingleResult ctx dst body) ->
                             match allocate ctx dst with
                             | InReg reg -> Instr(Mc.zero reg)
-                            | Stack _ as loc -> seqList [Instr(Mc.zero Reg.R0); storeTo ctx loc]
+                            | loc -> seqList [Instr(Mc.zero Reg.R0); storeTo ctx loc]
                         | _ -> Nil
-                    seqList [indexLoad; baseLoad; valueLoad; Instr(Masm.store mw mem src); writeResult], v :: used
+                    match tryAtomInFReg ctx v with
+                    | Some srcF when mw = Machine.W64 ->
+                        seqList [indexLoad; baseLoad; Instr(Masm.fStore Machine.Double mem srcF); writeResult], v :: used
+                    | _ ->
+                        let src, valueLoad = operand v Reg.R2
+                        seqList [indexLoad; baseLoad; valueLoad; Instr(Masm.store mw mem src); writeResult], v :: used
             Some(code, body, used)
         match access with
         | LetLoad(dst, w, Vreg p, body) when p = addr ->
             memory w (ReadInto dst) body
         | Store(w, (Vreg p as ptr), value, body)
-            when p = addr && storeBarrierAfter ctx w ptr value = Nil ->
+            when p = addr && storeBarrierAfter ctx w ptr value = Nil
+                 && (not (ctx.AllocatedCallerSaved.Contains Reg.R2) || (tryAtomInOtherReg ctx value).IsSome || (w = W64 && (tryAtomInFReg ctx value).IsSome)) ->
             memory w (WriteFrom(value, None)) body
         | LetPrim(dst, (LowBuiltin name as op), (Vreg p :: args as operands), body) when p = addr ->
             let fused =
                 match BuiltinMetadata.tryRawMemoryAccess name, args with
                 | Some(BuiltinMetadata.RawRead w), [] -> memory w (ReadInto dst) body
-                | Some(BuiltinMetadata.RawWrite w), [v] -> memory w (WriteFrom(v, Some dst)) body
+                | Some(BuiltinMetadata.RawWrite w), [v]
+                    when not (ctx.AllocatedCallerSaved.Contains Reg.R2) || (tryAtomInOtherReg ctx v).IsSome || (w = W64 && (tryAtomInFReg ctx v).IsSome) ->
+                    memory w (WriteFrom(v, Some dst)) body
                 | _ -> None
             if fused.IsSome then setKnownFactsFromPrim ctx dst op operands
             fused
@@ -9438,12 +10187,17 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             setKnownFactsFromAtom ctx vr atom
             match loc with
             | InReg reg -> acc.Add(loadAtomTo ctx atom reg)
+            | InFReg dstF -> acc.Add(loadAtomToFReg ctx atom dstF)
             | Stack offset ->
-                match tryAtomInOtherReg ctx atom with
-                | Some reg -> acc.Add(spillStore offset reg)
+                match tryAtomInFReg ctx atom with
+                | Some srcF -> acc.Add(Instr(Masm.fStore Machine.Double (Mem.at framePtr offset) srcF))
                 | None ->
-                    acc.Add(loadAtom ctx atom)
-                    acc.Add(storeTo ctx loc)
+                    match tryAtomInOtherReg ctx atom with
+                    | Some reg -> acc.Add(spillStore offset reg)
+                    | None ->
+                        acc.Add(loadAtom ctx atom)
+                        acc.Add(storeTo ctx loc)
+            | RematConst _ | RematFrameAddr _ -> ()
             advance body [atom]
         | LetPrim(vr, primop, args, body) ->
             let forward =
@@ -9688,13 +10442,23 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             let aligned = max 8 ((bytes + 7) &&& ~~~7)
             let baseOff = ctx.StackOffset - aligned + 8
             ctx.StackOffset <- ctx.StackOffset - aligned
-            let loc = allocate ctx vr
-            match loc with
-            | InReg reg ->
-                acc.Add(Instr(Masm.lea reg (Mem.at framePtr baseOff)))
-            | Stack offset ->
-                acc.Add(Instr(Masm.lea Reg.R0 (Mem.at framePtr baseOff)))
-                acc.Add(storeRegToStackSlot offset Reg.R0)
+            if ctx.RematFrameAddrs.ContainsKey vr then
+                ctx.RematFrameAddrs.[vr] <- baseOff
+                let loc = RematFrameAddr baseOff
+                ctx.VRegLoc.[vr] <- loc
+                noteLocBinding ctx loc
+            else
+                let loc = allocate ctx vr
+                match loc with
+                | InReg reg ->
+                    acc.Add(Instr(Masm.lea reg (Mem.at framePtr baseOff)))
+                | Stack offset ->
+                    acc.Add(Instr(Masm.lea Reg.R0 (Mem.at framePtr baseOff)))
+                    acc.Add(storeRegToStackSlot offset Reg.R0)
+                | InFReg _ ->
+                    acc.Add(Instr(Masm.lea Reg.R0 (Mem.at framePtr baseOff)))
+                    acc.Add(storeTo ctx loc)
+                | RematConst _ | RematFrameAddr _ -> ()
             current <- body
         | LetAllocPtr(vr, body) ->
             clearKnownYoungHeapRefs ctx
@@ -9747,6 +10511,8 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             match loc with
             | InReg reg -> acc.Add(Instr(Mc.mov reg allocPtrReg))
             | Stack offset -> acc.Add(Instr(Mc.mov Reg.R0 allocPtrReg)); acc.Add(storeRegToStackSlot offset Reg.R0)
+            | InFReg _ | RematConst _ | RematFrameAddr _ ->
+                acc.Add(Instr(Mc.mov Reg.R0 allocPtrReg)); acc.Add(storeTo ctx loc)
             current <- body
         | SetAllocPtr(value, body) ->
             acc.Add(loadAtomTo ctx value allocPtrReg)
@@ -11252,7 +12018,7 @@ let genStackAlloc (ownerName: string) (frameSize: int) : S =
 /// when `ZeroDeadRefSlots` is enabled so compact collectors never observe stale
 /// words; otherwise a no-op since exact stack maps publish only live roots.
 let genFrameInit (ctx: AllocCtx) (initialStackOffset: int) (_frameSize: int) : S =
-    if not ctx.ZeroDeadRefSlots then
+    if not ctx.ZeroDeadRefSlots || ctx.IsHeapFree then
         Nil
     else
         let lowOffset = ctx.StackOffset + 8
@@ -11261,7 +12027,9 @@ let genFrameInit (ctx: AllocCtx) (initialStackOffset: int) (_frameSize: int) : S
         else
             let slots =
                 [ for off in initialStackOffset .. -8 .. lowOffset do
-                    if ctx.ExnChainSlot <> Some off && not (ctx.CalleeSaveSlots.Values |> Seq.contains off) then yield off ]
+                    if ctx.ExnChainSlot <> Some off
+                       && not (ctx.CalleeSaveSlots.Values |> Seq.contains off)
+                       && not (ctx.CalleeSaveFSlots.Values |> Seq.contains off) then yield off ]
             if slots.IsEmpty then
                 Nil
             elif slots.Length <= 8 then
@@ -11447,6 +12215,176 @@ let private checkReferenceUses (funcName: string) (pars: VReg list) (ctx: AllocC
                 eprintfn "[gc-kind-verify] %s: v%d is %s, live across a safepoint and used as a reference (%s)"
                     funcName v.Id (ValueKind.name v.Kind) what
 
+/// Collect all VRegs of `ValueKind.Float` that are strictly 64-bit IEEE-754 Double
+/// (never produced or consumed by 32-bit `Float32*` intrinsics).
+let private collectDoubleFloatVRegs (pars: VReg list) (body: Expr) : System.Collections.Generic.HashSet<VReg> =
+    let f32Tainted = System.Collections.Generic.HashSet<VReg>()
+    let candidates = System.Collections.Generic.HashSet<VReg>()
+    let note (v: VReg) =
+        if v.Kind = ValueKind.Float then candidates.Add v |> ignore
+    for p in pars do note p
+    let isFloat32Intr = function
+        | Float32Add | Float32Sub | Float32Mul | Float32Div
+        | Float32Sqrt | Float32FromInt | Float32ToInt | Float32Cmp
+        | Float32Ceil | Float32Floor | Float32Trunc | Float32Nearest
+        | Float32Min | Float32Max | Float32ToFloat64 | Float64ToFloat32 -> true
+        | _ -> false
+    let work = System.Collections.Generic.Stack<Expr>()
+    work.Push body
+    while work.Count > 0 do
+        let node = work.Pop()
+        LowIR.nodeRegisters node note
+        match node with
+        | LetPrim(dst, LowIntrinsic intr, args, _) when isFloat32Intr intr ->
+            f32Tainted.Add dst |> ignore
+            for a in args do
+                match a with
+                | Vreg v -> f32Tainted.Add v |> ignore
+                | Lit _ -> ()
+        | _ -> ()
+        iterExprSteps work.Push node
+    candidates.ExceptWith f32Tainted
+    candidates
+
+let private exprHasProcessSwitch (body: Expr) : bool =
+    let mutable found = false
+    let work = System.Collections.Generic.Stack<Expr>()
+    work.Push body
+    while not found && work.Count > 0 do
+        let node = work.Pop()
+        match node with
+        | LetPrim(_, prim, _, _) ->
+            match primopBuiltinName prim with
+            | Some "process_switch" -> found <- true
+            | _ -> ()
+        | _ -> ()
+        iterExprSteps work.Push node
+    found
+
+let private isInlinePureIntrinsic = function
+    | MemBarrier | SymbolAddress _
+    | FloatSqrt | FloatFromInt | FloatAdd | FloatSub | FloatMul | FloatDiv | FloatToInt | FloatCmp
+    | FloatCeil | FloatFloor | FloatTrunc | FloatNearest | FloatMin | FloatMax
+    | Float32Add | Float32Sub | Float32Mul | Float32Div | Float32Sqrt
+    | Float32FromInt | Float32ToInt | Float32Cmp
+    | Float32Ceil | Float32Floor | Float32Trunc | Float32Nearest | Float32Min | Float32Max
+    | Float32ToFloat64 | Float64ToFloat32
+    | IClz _ | ICtz _ | IPopcnt _ | IRotl _ | IRotr _ -> true
+    | _ -> false
+
+/// Fixpoint analysis of functions that transitively never touch the GC heap,
+/// RuntimeContext (`R12`/`R14`), exceptions, JS ops, indirect calls, or runtime builtins,
+/// and have zero GC-root VRegs. Such functions can safely unlock `R12`/`R14` as
+/// callee-saved GPRs (preserving caller's heap regs via prologue/epilogue saves!).
+let private computeHeapFreeFunctions (prog: Program) : Set<string> =
+    let funcsByName = System.Collections.Generic.Dictionary<string, FunDef>(System.StringComparer.Ordinal)
+    for f in prog.Functions do funcsByName.[f.Name] <- f
+    let locallyPure = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+    let directCalls = System.Collections.Generic.Dictionary<string, ResizeArray<string>>(System.StringComparer.Ordinal)
+    let hasCardBarrier = (GcPolicy.current ()).WriteBarrier <> NoBarrier
+    for f in prog.Functions do
+        let mutable ok = not f.ThisParam && not f.EnvParam
+        for p in f.Params do
+            if isRootReg p then ok <- false
+        let callees = ResizeArray<string>()
+        if ok then
+            let work = System.Collections.Generic.Stack<Expr>()
+            work.Push f.Body
+            while ok && work.Count > 0 do
+                let node = work.Pop()
+                LowIR.nodeRegisters node (fun v -> if isRootReg v then ok <- false)
+                match node with
+                | Store((W32 | W64), Vreg _, Vreg _, _) when hasCardBarrier ->
+                    // Generational CardTable write barriers read Context.CardTableBase via heapBase (R14)
+                    // and clobber R2, so this function depends on R14.
+                    ok <- false
+                | LetAtom _ | LetLoad _ | Store _ | LetPtrAdd _ | LetStackAlloc _
+                | CaseRawBool _ | Switch _ | LowIR.Return _
+                | Label _ | LowIR.Goto _ | GotoArgs _ | MultiLabel _ -> ()
+                | LetPrim(_, LowOp _, _, _) -> ()
+                | LetPrim(_, LowIntrinsic intr, _, _) when isInlinePureIntrinsic intr -> ()
+                | Call(_, target, _, _)
+                | TailCall(target, _) ->
+                    if funcsByName.ContainsKey target then callees.Add target
+                    else ok <- false
+                | _ -> ok <- false
+                if ok then iterExprSteps work.Push node
+        if ok then
+            locallyPure.Add f.Name |> ignore
+            directCalls.[f.Name] <- callees
+    // Transitive closure: drop any function that calls a non-heap-free callee
+    let mutable changed = true
+    while changed do
+        changed <- false
+        let toRemove = ResizeArray<string>()
+        for fn in locallyPure do
+            let callees = directCalls.[fn]
+            let mutable allOk = true
+            for c in callees do
+                if not (locallyPure.Contains c) then allOk <- false
+            if not allOk then toRemove.Add fn
+        for fn in toRemove do
+            locallyPure.Remove fn |> ignore
+            changed <- true
+    Set.ofSeq locallyPure
+
+/// True when `Reg.R2` is never used as scratch anywhere in `body` (so a heap-free
+/// function can safely unlock `Reg.R2` as an additional caller-saved GPR!).
+let private canAllocateR2InFunc (isHeapFree: bool) (body: Expr) : bool =
+    if not isHeapFree || not (unlockRegsEnabled ()) then false
+    else
+        let mutable ok = true
+        let work = System.Collections.Generic.Stack<Expr>()
+        work.Push body
+        while ok && work.Count > 0 do
+            let node = work.Pop()
+            match node with
+            | Switch _ -> ok <- false
+            | LetPrim(_, LowOp(IDiv _ | IDivU _ | IRem _ | IRemU _), _, _) -> ok <- false
+            | LetPrim(_, LowIntrinsic(FloatCmp | Float32Cmp), _, _) -> ok <- false
+            | _ -> ()
+            if ok then iterExprSteps work.Push node
+        ok
+
+/// Compute target-aware per-function GPR and FP register pools.
+let private computeRegPools
+    (isMainEntry: bool)
+    (exnChainSlot: int option)
+    (isHeapFree: bool)
+    (allowR2: bool)
+    (hasProcessSwitch: bool) =
+    let unlock = unlockRegsEnabled ()
+    let extraCaller =
+        if not isMainEntry && exnChainSlot.IsNone && unlock then Js.Asm.Abi.extraAllocCallerSaved ()
+        else []
+    let extraCallee =
+        if not isMainEntry && exnChainSlot.IsNone && unlock then Js.Asm.Abi.extraAllocCalleeSaved ()
+        else []
+    let r2Extra =
+        if not isMainEntry && exnChainSlot.IsNone && allowR2 then [ Reg.R2 ]
+        else []
+    let heapCalleeExtra =
+        if not isMainEntry && exnChainSlot.IsNone && unlock && isHeapFree && Js.Asm.Abi.canUnlockHeapRegs () then
+            [ Reg.R12; Reg.R14 ]
+        else []
+    let callerRegs = callerSavedAllocatableRegs @ extraCaller @ r2Extra
+    let calleeRegs = calleeSavedAllocatableRegs @ extraCallee @ heapCalleeExtra
+    let allRegs = callerRegs @ calleeRegs
+    let callerSet = System.Collections.Generic.HashSet<Reg>(callerRegs)
+    callerSet.Add Reg.R2 |> ignore
+    let mutable callerMask = 0
+    for r in callerSet do callerMask <- callerMask ||| (1 <<< int r)
+    let calleeSet = Set.ofList calleeRegs
+
+    let useFp = fpRegAllocEnabled () && exnChainSlot.IsNone && not hasProcessSwitch
+    let callerFRegs =
+        if useFp then Js.Asm.Abi.allocCallerSavedFP () else []
+    let calleeFRegs =
+        if useFp && not isMainEntry then Js.Asm.Abi.allocCalleeSavedFP () else []
+    let allFRegs = callerFRegs @ calleeFRegs
+    (callerRegs, calleeRegs, allRegs, callerSet, calleeSet, callerMask,
+     callerFRegs, calleeFRegs, allFRegs, Set.ofList callerFRegs, Set.ofList calleeFRegs)
+
 /// Compile a standalone function with internal calling convention
 /// Used for builtins - no main wrapper, just the function itself
 /// Args passed on stack at [rbp+16], [rbp+24], ...
@@ -11461,11 +12399,27 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
     let labelLiveInsFreeVRegs = functionFreeVRegs labelLiveIns func.Body
     let struct (bindCounts, nonRefs) = bindingFacts labelLiveIns.Registers func.Params func.Body
     let zeroDeadRefSlots = (GcPolicy.current ()).ZeroDeadRefSlots
+    let callerSetBase = System.Collections.Generic.HashSet<Reg>(callerSavedRegSet)
     let ctx = {
         FreeRegs = callerSavedAllocatableRegs
+        FreeFRegs = []
         FreeStackSlots = []
         FreeRootStackSlots = []
         SpillColors = None
+        CallerSavedRegs = callerSavedAllocatableRegs
+        CalleeSavedRegs = []
+        AllocatableRegs = callerSavedAllocatableRegs
+        CallerSavedRegSet = callerSetBase
+        CalleeSavedRegSet = Set.empty
+        CallerSavedRegMask = callerSavedRegMask
+        CallerSavedFRegs = []
+        CalleeSavedFRegs = []
+        AllocatableFRegs = []
+        CallerSavedFRegSet = Set.empty
+        CalleeSavedFRegSet = Set.empty
+        DoubleFloatVRegs = System.Collections.Generic.HashSet()
+        IsHeapFree = false
+        ReturnsFloat = false
         LocalRaEnabled = localRaEnabled()
         ZeroDeadRefSlots = zeroDeadRefSlots
         DirectCompareBranchEnabled = directCompareBranchEnabled()
@@ -11489,7 +12443,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         FreeVRegsCache = labelLiveInsFreeVRegs
         LabelRefCounts = computeLabelRefCounts func.Body
         FunctionMaySafepoints = Map.empty
-        DirectRegCallAbiFunctions = Set.empty
+        DirectRegCallSigs = Map.empty
         AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns labelLiveIns (freeOfCache labelLiveIns labelLiveInsFreeVRegs) func.Body
         NextAllocSafepoint = 0
         JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins labelLiveIns (freeOfCache labelLiveIns labelLiveInsFreeVRegs) func.Body
@@ -11501,10 +12455,14 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         ArgsAreaRoot = false
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
         UsedCalleeSaved = System.Collections.Generic.HashSet()
+        AllocatedCallerSavedFRegs = System.Collections.Generic.HashSet()
+        UsedCalleeSavedFRegs = System.Collections.Generic.HashSet()
         VRegsLiveAcrossCalls = System.Collections.Generic.HashSet()
         CallCrossings = System.Collections.Generic.Dictionary()
         ForceStackVRegs = System.Collections.Generic.HashSet()
         CalleeSaveSlots = System.Collections.Generic.Dictionary()
+        CalleeSaveFSlots = System.Collections.Generic.Dictionary()
+        RematFrameAddrs = System.Collections.Generic.Dictionary()
         EpilogueBlock = None
         TailCallTrampolines = ResizeArray()
         GcStackMapCount = 0
@@ -11525,11 +12483,14 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
             match loc with
             | InReg reg ->
                 Frame.loadSlot reg offset
+            | InFReg dstF ->
+                Instr(Masm.fLoad Machine.Double dstF (Mem.at framePtr offset))
             | Stack stackOffset ->
                 seqList [
                     Frame.loadSlot Reg.R0 offset
                     storeTo ctx (Stack stackOffset)
                 ]
+            | RematConst _ | RematFrameAddr _ -> Nil
         ) |> seqList
 
     let body = compile ctx builtins func.Body
@@ -11562,11 +12523,13 @@ let private genJsCallParamLoad (ctx: AllocCtx) (func: FunDef) : S =
         if func.ThisParam then
             match paramLocs.[0] with
             | InReg reg -> Frame.loadSlot reg Frame.thisSlot
+            | InFReg dstF -> Instr(Masm.fLoad Machine.Double dstF (Mem.at framePtr Frame.thisSlot))
             | Stack stackOff ->
                 seqList [
                     Frame.loadSlot Reg.R0 Frame.thisSlot
                     storeTo ctx (Stack stackOff)
                 ]
+            | RematConst _ | RematFrameAddr _ -> Nil
         else Nil
     let loadStackParam i =  // i is 0-based index into [RBP+32+] (includes env at i=0 for closures)
         let offset = 32 + i * 8
@@ -11574,20 +12537,26 @@ let private genJsCallParamLoad (ctx: AllocCtx) (func: FunDef) : S =
         match paramLocs.[paramIdx] with
         | InReg reg ->
             Frame.loadSlot reg offset
+        | InFReg dstF ->
+            Instr(Masm.fLoad Machine.Double dstF (Mem.at framePtr offset))
         | Stack stackOff ->
             seqList [
                 Frame.loadSlot Reg.R0 offset
                 storeTo ctx (Stack stackOff)
             ]
+        | RematConst _ | RematFrameAddr _ -> Nil
     let setStackUndefined i =
         let paramIdx = i + thisOff
         match paramLocs.[paramIdx] with
         | InReg reg -> Instr(Mc.movImmFixed reg 3UL)
+        | InFReg _ as loc ->
+            seqList [ Instr(Mc.movImmFixed Reg.R0 3UL); storeTo ctx loc ]
         | Stack stackOff ->
             seqList [
                 Instr(Mc.movImmFixed Reg.R0 3UL)
                 storeTo ctx (Stack stackOff)
             ]
+        | RematConst _ | RematFrameAddr _ -> Nil
     if allStackParams = 0 then loadThisParam
     else
         let pl s = func.Name + "_p" + s
@@ -11648,15 +12617,30 @@ let private genJsCallParamLoad (ctx: AllocCtx) (func: FunDef) : S =
 let private usesDirectCallAbi (jsCallConvention: bool) (func: FunDef) =
     (not jsCallConvention) || func.DirectCallAbi
 
-let private usesDirectRegCallAbi (directRegCallAbiFunctions: Set<string>) (func: FunDef) =
-    Set.contains func.Name directRegCallAbiFunctions
+let private usesDirectRegCallAbi (directRegCallSigs: Map<string, DirectCallSig>) (func: FunDef) =
+    Map.containsKey func.Name directRegCallSigs
 
-let private directRegCallAbiFunctionsForProgram (prog: Program) =
-    if directCallRegisterArgsEnabled() then
+/// Compute the internal register-passing calling convention (`DirectCallSig`) for every
+/// known direct-only function in `prog`.
+///   - Passes up to N integer/tagged args in `Abi.internalArgRegs ()` (6 on x64/PPC, 8 on ARM64).
+///   - Passes up to M Double float args in `Abi.internalFArgRegs ()` (6 on x64-SysV/ARM64/PPC, 4 on Win64).
+///   - Spills ONLY overflow args to the stack at `[FP + 16 + 8 * overflowIdx]`.
+///   - Returns Double float directly in `FReg.F0` when all return paths produce a Double float.
+///   - Strictly excludes indirectly callable, exported (`ExportedSymbols`, `NoAllocSysVExports`),
+///     `functionEntry`, `ThisParam`, and `LetArgsBase` functions so external/closure/FFI ABIs stay 100% intact.
+let private directRegCallSigsForProgram (jsCallConvention: bool) (functionEntry: string option) (prog: Program) : Map<string, DirectCallSig> =
+    let isClosedProgram =
+        jsCallConvention
+        || CodegenThread.AotState.IsSome
+        || (match prog.Main with
+            | LowIR.Return(Lit _) -> false
+            | _ -> true)
+    if directCallRegisterArgsEnabled() && isClosedProgram then
         let paramsByName = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
         for f in prog.Functions do
             paramsByName.[f.Name] <- f.Params.Length
         let indirectlyCallable = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+        let directlyCalled = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
         let scanExpr (expr: Expr) =
             let work = System.Collections.Generic.Stack<Expr>()
             work.Push expr
@@ -11669,6 +12653,7 @@ let private directRegCallAbiFunctionsForProgram (prog: Program) =
                     indirectlyCallable.Add fn |> ignore
                 | Call(_, fn, args, _)
                 | TailCall(fn, args) ->
+                    directlyCalled.Add fn |> ignore
                     match paramsByName.TryGetValue fn with
                     | true, paramCount when args.Length <> paramCount ->
                         indirectlyCallable.Add fn |> ignore
@@ -11679,25 +12664,104 @@ let private directRegCallAbiFunctionsForProgram (prog: Program) =
         for f in prog.Functions do
             scanExpr f.Body
         let allowEnv = directCallRegisterEnvArgsEnabled()
-        let sysVExcluded =
+        let aotExcluded =
             match CodegenThread.AotState with
-            | Some aot -> aot.Options.NoAllocSysVExports |> List.map (fun s -> s.InternalLabel) |> Set.ofList
+            | Some aot ->
+                let sysV = aot.Options.NoAllocSysVExports |> List.map (fun s -> s.InternalLabel) |> Set.ofList
+                Set.union sysV aot.Options.ExportedSymbols
             | None -> Set.empty
-        prog.Functions
-        |> List.choose (fun f ->
-            if f.DirectCallAbi
-               && not f.ThisParam
-               && (not f.EnvParam || allowEnv)
-               && f.Params.Length <= directCallArgRegs.Length
-               && not (indirectlyCallable.Contains f.Name)
-               && not (sysVExcluded.Contains f.Name)
-               && not (exprReadsArgsArea f.Body) then
-                Some f.Name
-            else
-                None)
-        |> Set.ofList
+        let entryExcluded =
+            match functionEntry with
+            | Some name -> Set.singleton name
+            | None -> Set.empty
+        let gpRegs = directCallArgRegs ()
+        let fpRegs = directCallFArgRegs ()
+        let useFpArgs = fpRegAllocEnabled ()
+
+        let eligibleFuncs =
+            prog.Functions
+            |> List.filter (fun f ->
+                usesDirectCallAbi jsCallConvention f
+                && (jsCallConvention || CodegenThread.AotState.IsSome || directlyCalled.Contains f.Name)
+                && not f.ThisParam
+                && (not f.EnvParam || allowEnv)
+                && not (indirectlyCallable.Contains f.Name)
+                && not (aotExcluded.Contains f.Name)
+                && not (entryExcluded.Contains f.Name)
+                && not (exprReadsArgsArea f.Body))
+
+        let eligibleSet = eligibleFuncs |> List.map (fun f -> f.Name) |> Set.ofList
+        let dblSets = System.Collections.Generic.Dictionary<string, System.Collections.Generic.HashSet<VReg>>(System.StringComparer.Ordinal)
+        for f in eligibleFuncs do
+            dblSets.[f.Name] <-
+                if useFpArgs && (exnChainSlotFor Frame.firstInternalSpillSlot f.Body).IsNone && not (exprHasProcessSwitch f.Body) then
+                    collectDoubleFloatVRegs f.Params f.Body
+                else
+                    System.Collections.Generic.HashSet()
+
+        let retFloat = System.Collections.Generic.Dictionary<string, bool>(System.StringComparer.Ordinal)
+        let tailCallees = System.Collections.Generic.Dictionary<string, ResizeArray<string>>(System.StringComparer.Ordinal)
+        for f in eligibleFuncs do
+            let dbls = dblSets.[f.Name]
+            let mutable allReturnsDouble = useFpArgs && dbls.Count > 0
+            let mutable hasReturnOrTail = false
+            let tcs = ResizeArray<string>()
+            if allReturnsDouble then
+                let work = System.Collections.Generic.Stack<Expr>()
+                work.Push f.Body
+                while allReturnsDouble && work.Count > 0 do
+                    let node = work.Pop()
+                    match node with
+                    | Return(Vreg v) ->
+                        hasReturnOrTail <- true
+                        if not (dbls.Contains v) then allReturnsDouble <- false
+                    | Return(Lit _) ->
+                        hasReturnOrTail <- true
+                        allReturnsDouble <- false
+                    | TailCall(g, _) ->
+                        hasReturnOrTail <- true
+                        if eligibleSet.Contains g then tcs.Add g
+                        else allReturnsDouble <- false
+                    | _ -> iterExprSteps work.Push node
+            retFloat.[f.Name] <- allReturnsDouble && hasReturnOrTail
+            tailCallees.[f.Name] <- tcs
+
+        let mutable changed = true
+        while changed do
+            changed <- false
+            for f in eligibleFuncs do
+                if retFloat.[f.Name] then
+                    for g in tailCallees.[f.Name] do
+                        if not (retFloat.ContainsKey g && retFloat.[g]) then
+                            retFloat.[f.Name] <- false
+                            changed <- true
+
+        eligibleFuncs
+        |> List.map (fun f ->
+            let dbls = dblSets.[f.Name]
+            let mutable gpIdx = 0
+            let mutable fpIdx = 0
+            let mutable stackIdx = 0
+            let argLocs = Array.zeroCreate<DirectArgLoc> f.Params.Length
+            f.Params |> List.iteri (fun i p ->
+                if useFpArgs && dbls.Contains p then
+                    if fpIdx < fpRegs.Length then
+                        argLocs.[i] <- ArgFpr fpRegs.[fpIdx]
+                        fpIdx <- fpIdx + 1
+                    else
+                        argLocs.[i] <- ArgStack stackIdx
+                        stackIdx <- stackIdx + 1
+                else
+                    if gpIdx < gpRegs.Length then
+                        argLocs.[i] <- ArgGpr gpRegs.[gpIdx]
+                        gpIdx <- gpIdx + 1
+                    else
+                        argLocs.[i] <- ArgStack stackIdx
+                        stackIdx <- stackIdx + 1)
+            f.Name, { ArgLocs = argLocs; OverflowCount = stackIdx; ReturnsFloat = retFloat.[f.Name] })
+        |> Map.ofList
     else
-        Set.empty
+        Map.empty
 
 // Test entry points for the safepoint passes (test-cps LowCodeGenSafepointPassTests).
 let getRuntimeContextAddress () = runtimeContextAddress
@@ -11797,11 +12861,27 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
             let labelLiveInsFreeVRegs = functionFreeVRegs labelLiveIns func.Body
             let struct (bindCounts, nonRefs) = bindingFacts labelLiveIns.Registers func.Params func.Body
             let zeroDeadRefSlots = (GcPolicy.current ()).ZeroDeadRefSlots
+            let callerSetBase = System.Collections.Generic.HashSet<Reg>(callerSavedRegSet)
             let ctx = {
                 FreeRegs = callerSavedAllocatableRegs
+                FreeFRegs = []
                 FreeStackSlots = []
                 FreeRootStackSlots = []
                 SpillColors = None
+                CallerSavedRegs = callerSavedAllocatableRegs
+                CalleeSavedRegs = []
+                AllocatableRegs = callerSavedAllocatableRegs
+                CallerSavedRegSet = callerSetBase
+                CalleeSavedRegSet = Set.empty
+                CallerSavedRegMask = callerSavedRegMask
+                CallerSavedFRegs = []
+                CalleeSavedFRegs = []
+                AllocatableFRegs = []
+                CallerSavedFRegSet = Set.empty
+                CalleeSavedFRegSet = Set.empty
+                DoubleFloatVRegs = System.Collections.Generic.HashSet()
+                IsHeapFree = false
+                ReturnsFloat = false
                 LocalRaEnabled = localRaEnabled()
                 ZeroDeadRefSlots = zeroDeadRefSlots
                 DirectCompareBranchEnabled = directCompareBranchEnabled()
@@ -11825,7 +12905,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 FreeVRegsCache = labelLiveInsFreeVRegs
                 LabelRefCounts = computeLabelRefCounts func.Body
                 FunctionMaySafepoints = functionMaySafepoints
-                DirectRegCallAbiFunctions = Set.empty
+                DirectRegCallSigs = Map.empty
                 AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns labelLiveIns (freeOfCache labelLiveIns labelLiveInsFreeVRegs) func.Body
                 NextAllocSafepoint = 0
                 JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins labelLiveIns (freeOfCache labelLiveIns labelLiveInsFreeVRegs) func.Body
@@ -11837,10 +12917,14 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 ArgsAreaRoot = argsAreaRootFrameEnabled.Value && not (usesDirectCallAbi jsCallConvention func) && exprReadsArgsArea func.Body
                 AllocatedCallerSaved = System.Collections.Generic.HashSet()
                 UsedCalleeSaved = System.Collections.Generic.HashSet()
+                AllocatedCallerSavedFRegs = System.Collections.Generic.HashSet()
+                UsedCalleeSavedFRegs = System.Collections.Generic.HashSet()
                 VRegsLiveAcrossCalls = System.Collections.Generic.HashSet()
                 CallCrossings = System.Collections.Generic.Dictionary()
                 ForceStackVRegs = System.Collections.Generic.HashSet()
                 CalleeSaveSlots = System.Collections.Generic.Dictionary()
+                CalleeSaveFSlots = System.Collections.Generic.Dictionary()
+                RematFrameAddrs = System.Collections.Generic.Dictionary()
                 EpilogueBlock = None
                 TailCallTrampolines = ResizeArray()
                 GcStackMapCount = 0
@@ -11862,11 +12946,14 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                         match loc with
                         | InReg reg ->
                             Frame.loadSlot reg offset
+                        | InFReg dstF ->
+                            Instr(Masm.fLoad Machine.Double dstF (Mem.at framePtr offset))
                         | Stack stackOffset ->
                             seqList [
                                 Frame.loadSlot Reg.R0 offset
                                 storeTo ctx (Stack stackOffset)
                             ]
+                        | RematConst _ | RematFrameAddr _ -> Nil
                     ) |> seqList
                 else
                     // JsCall convention: [RBP+16]=thisArg, [RBP+24]=argCount, [RBP+32+i*8]=args
@@ -11898,11 +12985,27 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
     let mainLabelLiveIns2FreeVRegs = functionFreeVRegs mainLabelLiveIns2 prog.Main
     let struct (bindCounts, nonRefs) = bindingFacts mainLabelLiveIns2.Registers [] prog.Main
     let zeroDeadRefSlots = (GcPolicy.current ()).ZeroDeadRefSlots
+    let mainCallerSetBase = System.Collections.Generic.HashSet<Reg>(callerSavedRegSet)
     let mainCtx = {
         FreeRegs = callerSavedAllocatableRegs
+        FreeFRegs = []
         FreeStackSlots = []
         FreeRootStackSlots = []
         SpillColors = None
+        CallerSavedRegs = callerSavedAllocatableRegs
+        CalleeSavedRegs = []
+        AllocatableRegs = callerSavedAllocatableRegs
+        CallerSavedRegSet = mainCallerSetBase
+        CalleeSavedRegSet = Set.empty
+        CallerSavedRegMask = callerSavedRegMask
+        CallerSavedFRegs = []
+        CalleeSavedFRegs = []
+        AllocatableFRegs = []
+        CallerSavedFRegSet = Set.empty
+        CalleeSavedFRegSet = Set.empty
+        DoubleFloatVRegs = System.Collections.Generic.HashSet()
+        IsHeapFree = false
+        ReturnsFloat = false
         LocalRaEnabled = localRaEnabled()
         ZeroDeadRefSlots = zeroDeadRefSlots
         DirectCompareBranchEnabled = directCompareBranchEnabled()
@@ -11926,7 +13029,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         FreeVRegsCache = mainLabelLiveIns2FreeVRegs
         LabelRefCounts = computeLabelRefCounts prog.Main
         FunctionMaySafepoints = functionMaySafepoints
-        DirectRegCallAbiFunctions = Set.empty
+        DirectRegCallSigs = Map.empty
         AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns mainLabelLiveIns2 (freeOfCache mainLabelLiveIns2 mainLabelLiveIns2FreeVRegs) prog.Main
         NextAllocSafepoint = 0
         JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins mainLabelLiveIns2 (freeOfCache mainLabelLiveIns2 mainLabelLiveIns2FreeVRegs) prog.Main
@@ -11938,10 +13041,14 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         ArgsAreaRoot = false
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
         UsedCalleeSaved = System.Collections.Generic.HashSet()
+        AllocatedCallerSavedFRegs = System.Collections.Generic.HashSet()
+        UsedCalleeSavedFRegs = System.Collections.Generic.HashSet()
         VRegsLiveAcrossCalls = System.Collections.Generic.HashSet()
         CallCrossings = System.Collections.Generic.Dictionary()
         ForceStackVRegs = System.Collections.Generic.HashSet()
         CalleeSaveSlots = System.Collections.Generic.Dictionary()
+        CalleeSaveFSlots = System.Collections.Generic.Dictionary()
+        RematFrameAddrs = System.Collections.Generic.Dictionary()
         EpilogueBlock = None
         TailCallTrampolines = ResizeArray()
         GcStackMapCount = 0
@@ -12184,6 +13291,21 @@ let private canForwardNumericResult ctx builtins vr body =
 let private jitStoreResult cfg block = function
     | Stack offset -> jitEmitSpillStore cfg block offset Reg.R0
     | InReg reg -> jitMoveReg cfg block reg Reg.R0
+    | InFReg freg ->
+        System.Threading.Interlocked.Increment(&diagWave4MovqCrossDomain) |> ignore
+        jitEmit cfg block (CRaw (Masm.regToFBits Machine.Double freg Reg.R0))
+    | RematConst _ | RematFrameAddr _ -> ()
+
+let private jitStoreFRegResult cfg block loc srcF =
+    match loc with
+    | InFReg dstF ->
+        if dstF <> srcF then jitEmit cfg block (CRaw (Masm.fMov Machine.Double dstF srcF))
+    | Stack offset ->
+        jitEmit cfg block (CRaw (Masm.fStore Machine.Double (Mem.at framePtr offset) srcF))
+    | InReg reg ->
+        System.Threading.Interlocked.Increment(&diagWave4MovqCrossDomain) |> ignore
+        jitEmit cfg block (CRaw (Masm.fBitsToReg Machine.Double reg srcF))
+    | RematConst _ | RematFrameAddr _ -> ()
 
 let private jitTerm (cfg: JitCfg) (block: int) (term: CTerm) =
     cfg.SpillMask <- 0u
@@ -12492,11 +13614,120 @@ let private jitFlattenS (cfg: JitCfg) (block: int) (s: S) : int =
             else stmt <- pending.Pop()
     cur
 
-let private jitLoadDirectCallRegisterArgs ctx cfg block args =
-    let pending = ResizeArray<CallArgMove>()
-    args |> List.iteri (fun i arg -> addArgMove pending directCallArgRegs.[i] (callArgSource ctx arg))
+let private jitLoadAtomToFReg ctx cfg block atom scratchF : FReg =
+    match tryAtomInFReg ctx atom with
+    | Some freg -> freg
+    | None ->
+        jitFlattenS cfg block (loadAtomToFReg ctx atom scratchF) |> ignore
+        scratchF
+
+/// Emit 64-bit IEEE-754 Double float primops directly in hardware FP registers (`InFReg`)
+/// without GPR↔XMM `movq` round-trips. Returns true when handled.
+let private jitTryEmitFloatPrimopInto (ctx: AllocCtx) (cfg: JitCfg) (block: int) (loc: Location) (primop: Primop) (args: Atom list) : bool =
+    if ctx.AllocatableFRegs.IsEmpty then false
+    else
+        let isFpLoc = match loc with InFReg _ -> true | _ -> false
+        let anyFpArg = args |> List.exists (fun a -> (tryAtomInFReg ctx a).IsSome)
+        match primop, args with
+        | LowIntrinsic((FloatAdd | FloatSub | FloatMul | FloatDiv | FloatMin | FloatMax) as intr), [a; b]
+            when isFpLoc || anyFpArg ->
+            let dstF = match loc with InFReg f -> f | _ -> FReg.F0
+            let aF = jitLoadAtomToFReg ctx cfg block a FReg.F0
+            let bF = jitLoadAtomToFReg ctx cfg block b FReg.F1
+            let op =
+                match intr with
+                | FloatAdd -> FAdd | FloatSub -> FSub | FloatMul -> FMul | FloatDiv -> FDiv
+                | FloatMin -> FMin | FloatMax -> FMax | _ -> FAdd
+            jitEmit cfg block (CRaw (Masm.fBin op Machine.Double dstF aF bF))
+            if not isFpLoc then jitStoreFRegResult cfg block loc dstF
+            System.Threading.Interlocked.Increment(&diagWave4FpDirectOps) |> ignore
+            true
+        | LowIntrinsic((FloatSqrt | FloatCeil | FloatFloor | FloatTrunc | FloatNearest) as intr), [a]
+            when isFpLoc || anyFpArg ->
+            let dstF = match loc with InFReg f -> f | _ -> FReg.F0
+            let aF = jitLoadAtomToFReg ctx cfg block a FReg.F0
+            let op =
+                match intr with
+                | FloatSqrt -> FSqrt | FloatCeil -> FCeil | FloatFloor -> FFloor
+                | FloatTrunc -> FTrunc | FloatNearest -> FRoundNearestEven | _ -> FSqrt
+            jitEmit cfg block (CRaw (Masm.fUnary op Machine.Double dstF aF))
+            if not isFpLoc then jitStoreFRegResult cfg block loc dstF
+            System.Threading.Interlocked.Increment(&diagWave4FpDirectOps) |> ignore
+            true
+        | LowIntrinsic(FloatFromInt), [n] when isFpLoc ->
+            let dstF = match loc with InFReg f -> f | _ -> FReg.F0
+            let srcR = jitOperand ctx cfg block n Reg.R0
+            jitEmit cfg block (CRaw (Masm.intToFloat true Machine.W64 Machine.Double dstF srcR))
+            System.Threading.Interlocked.Increment(&diagWave4FpDirectOps) |> ignore
+            true
+        | LowIntrinsic(FloatToInt), [a] when anyFpArg ->
+            let aF = jitLoadAtomToFReg ctx cfg block a FReg.F0
+            let dstR = match loc with InReg r -> r | _ -> Reg.R0
+            jitWriteReg cfg block dstR (Masm.floatToInt MinOnInvalid true Machine.W64 Machine.Double dstR aF)
+            if dstR = Reg.R0 then jitStoreResult cfg block loc
+            System.Threading.Interlocked.Increment(&diagWave4FpDirectOps) |> ignore
+            true
+        | LowIntrinsic(FloatCmp), [a; b] when anyFpArg ->
+            let aF = jitLoadAtomToFReg ctx cfg block a FReg.F0
+            let bF = jitLoadAtomToFReg ctx cfg block b FReg.F1
+            jitWriteReg cfg block Reg.R0 (Mc.setCond (CFloat(FGt, Machine.Double, aF, bF)) Reg.R0)
+            jitEmit cfg block (CRaw (Mc.setCond (CFloat(FGe, Machine.Double, aF, bF)) Reg.R2))
+            jitEmit cfg block (CRaw (Mc.xorImm Reg.R2 1))
+            jitEmit cfg block (CRaw (Mc.sub Reg.R0 Reg.R2))
+            jitStoreResult cfg block loc
+            System.Threading.Interlocked.Increment(&diagWave4FpDirectOps) |> ignore
+            true
+        | LowOp(IXor W64), [a; Lit -9223372036854775808L]
+        | LowOp(IXor W64), [Lit -9223372036854775808L; a] when isFpLoc || anyFpArg ->
+            let dstF = match loc with InFReg f -> f | _ -> FReg.F0
+            let aF = jitLoadAtomToFReg ctx cfg block a FReg.F1
+            if dstF = aF then
+                jitEmit cfg block (CRaw (Masm.fUnary FNeg Machine.Double FReg.F0 aF))
+                jitEmit cfg block (CRaw (Masm.fMov Machine.Double dstF FReg.F0))
+            else
+                jitEmit cfg block (CRaw (Masm.fUnary FNeg Machine.Double dstF aF))
+            if not isFpLoc then jitStoreFRegResult cfg block loc dstF
+            System.Threading.Interlocked.Increment(&diagWave4FpDirectOps) |> ignore
+            true
+        | LowOp(IAnd W64), [a; Lit 9223372036854775807L]
+        | LowOp(IAnd W64), [Lit 9223372036854775807L; a] when isFpLoc || anyFpArg ->
+            let dstF = match loc with InFReg f -> f | _ -> FReg.F0
+            let aF = jitLoadAtomToFReg ctx cfg block a FReg.F1
+            if dstF = aF then
+                jitEmit cfg block (CRaw (Masm.fUnary FAbs Machine.Double FReg.F0 aF))
+                jitEmit cfg block (CRaw (Masm.fMov Machine.Double dstF FReg.F0))
+            else
+                jitEmit cfg block (CRaw (Masm.fUnary FAbs Machine.Double dstF aF))
+            if not isFpLoc then jitStoreFRegResult cfg block loc dstF
+            System.Threading.Interlocked.Increment(&diagWave4FpDirectOps) |> ignore
+            true
+        | _ -> false
+
+let private jitLoadDirectCallArgs (ctx: AllocCtx) (cfg: JitCfg) (block: int) (sig_: DirectCallSig) (isTailCall: bool) (args: Atom list) =
     let mutable cur = block
-    emitArgMoves ctx pending (fun s -> cur <- jitFlattenS cfg cur s)
+    let gPending = ResizeArray<CallArgMove>()
+    let fPending = ResizeArray<FCallArgMove>()
+    // Step 1: stage overflow stack arguments FIRST (using R0/R1 scratch; leaves all arg regs intact)
+    args |> List.iteri (fun i arg ->
+        match sig_.ArgLocs.[i] with
+        | ArgStack slotIdx ->
+            if isTailCall then
+                match tryAtomInFReg ctx arg with
+                | Some srcF ->
+                    jitEmit cfg cur (CRaw (Masm.fStore Machine.Double (Mem.at framePtr (16 + slotIdx * 8)) srcF))
+                | None ->
+                    jitLoadAtomTo ctx cfg cur arg Reg.R0
+                    jitEmit cfg cur (CRaw (Mc.st64 framePtr (16 + slotIdx * 8) Reg.R0))
+            else
+                cur <- jitFlattenS cfg cur (storeOutgoingAtom ctx Reg.R1 slotIdx arg)
+        | ArgGpr dst ->
+            addArgMove gPending dst (callArgSource ctx arg)
+        | ArgFpr dstF ->
+            addFArgMove fPending dstF (fCallArgSource ctx arg))
+    // Step 2: stage FP register arguments (reads any GPR-hosted float bits before GPR moves clobber them)
+    emitFArgMoves ctx fPending (fun s -> cur <- jitFlattenS cfg cur s)
+    // Step 3: stage GPR register arguments via cycle-safe parallel transfer
+    emitArgMoves ctx gPending (fun s -> cur <- jitFlattenS cfg cur s)
     cur
 
 /// Shared per-program OOM helper for inline allocations that cannot fit even an empty nursery.
@@ -12572,7 +13803,7 @@ let private jitEnsureThrowWithUnwindHelper (cfg: JitCfg) (restoreExn: bool) : in
             jitTerm cfg abortNoEntryBlock CRet
         idx
 
-let private jitGcCheckForAllocation (ctx: AllocCtx) (cfg: JitCfg) (block: int) (callerSavedRegs: Reg list) (allocationBytes: int) : int =
+let private jitGcCheckForAllocation (ctx: AllocCtx) (cfg: JitCfg) (block: int) (callerSavedRegs: Reg list) (savedFRegs: FReg list) (allocationBytes: int) : int =
     if not (hasGcTrampoline ()) then
         block
     else
@@ -12581,6 +13812,7 @@ let private jitGcCheckForAllocation (ctx: AllocCtx) (cfg: JitCfg) (block: int) (
         let lblGcTrig = jitNewBlock cfg
         let lblGcOk = jitNewBlock cfg
         let stackMap = consumeAllocSafepointStackMap ctx "jit-inline-alloc"
+        let fpSaveBytes, fpSaveS = saveFRegsToStack savedFRegs
         let mutable cur = block
         if gcPolicy.StressCollect then
             jitTerm cfg cur (CJmp lblGcTrig)
@@ -12591,11 +13823,13 @@ let private jitGcCheckForAllocation (ctx: AllocCtx) (cfg: JitCfg) (block: int) (
 
         jitFlattenS cfg lblGcTrig ((Context.syncAllocPtr ())) |> ignore
         jitEmit cfg lblGcTrig (CRaw (Mc.push callerSavedRegs))
+        if fpSaveBytes > 0 then jitFlattenS cfg lblGcTrig fpSaveS |> ignore
         jitFlattenS cfg lblGcTrig (storeRootHomes stackMap) |> ignore
         jitFlattenS cfg lblGcTrig (pushGcBitmapRootFrame stackMap) |> ignore
         jitEmit cfg lblGcTrig (CCallLabel (jitEnsureGcTrampolineHelper cfg))
         emitJitSafepointMark cfg lblGcTrig stackMap
         jitFlattenS cfg lblGcTrig (popGcBitmapRootFrame stackMap) |> ignore
+        if fpSaveBytes > 0 then jitFlattenS cfg lblGcTrig (restoreFRegsFromStack fpSaveBytes savedFRegs) |> ignore
         jitEmit cfg lblGcTrig (CRaw (Mc.pop callerSavedRegs))
         jitFlattenS cfg lblGcTrig (reloadRootHomes stackMap) |> ignore
         jitFlattenS cfg lblGcTrig ((Context.reloadAllocPtr ())) |> ignore
@@ -12774,38 +14008,59 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             setKnownFactsFromAtom ctx vr atom
             match loc with
             | InReg reg -> jitLoadAtomTo ctx cfg block atom reg
+            | InFReg dstF -> block <- jitFlattenS cfg block (loadAtomToFReg ctx atom dstF)
             | Stack offset ->
-                match tryAtomInOtherReg ctx atom with
-                | Some reg -> jitEmitSpillStore cfg block offset reg
+                match tryAtomInFReg ctx atom with
+                | Some srcF -> jitEmit cfg block (CRaw (Masm.fStore Machine.Double (Mem.at framePtr offset) srcF))
                 | None ->
-                    jitLoadAtomTo ctx cfg block atom Reg.R0
-                    jitStoreResult cfg block loc
+                    match tryAtomInOtherReg ctx atom with
+                    | Some reg -> jitEmitSpillStore cfg block offset reg
+                    | None ->
+                        jitLoadAtomTo ctx cfg block atom Reg.R0
+                        jitStoreResult cfg block loc
+            | RematConst _ | RematFrameAddr _ -> ()
             advance body [atom]
         | LetPrim(vr, primop, args, body) ->
             setKnownFactsFromPrim ctx vr primop args
+            let isFpTarget = ctx.DoubleFloatVRegs.Contains vr && not ctx.AllocatableFRegs.IsEmpty
             let forward =
-                match primop, body with
-                | LowOp _, _ -> canForwardRaxResult ctx vr body
-                | _, LetLoad _ when vr.Kind = ValueKind.RawAddr -> canForwardRaxResult ctx vr body
-                | _ -> canForwardNumericResult ctx builtins vr body
+                if isFpTarget then false
+                else
+                    match primop, body with
+                    | LowOp _, _ -> canForwardRaxResult ctx vr body
+                    | _, LetLoad _ when vr.Kind = ValueKind.RawAddr -> canForwardRaxResult ctx vr body
+                    | _ -> canForwardNumericResult ctx builtins vr body
             let loc = if forward then InReg Reg.R0 else allocatePrimResult ctx vr primop args body
-            // A plain ALU result goes straight to its home register.
-            let dst = match loc with InReg home -> home | Stack _ -> Reg.R0
-            match tryAluPlan ctx dst primop args with
-            | ValueSome(struct (lhs, lhsLoad, rhsLoad, finish)) ->
-                match lhsLoad with ValueSome a -> jitLoadAtomTo ctx cfg block a lhs | _ -> ()
-                match rhsLoad with ValueSome b -> jitLoadAtomTo ctx cfg block b Reg.R1 | _ -> ()
-                match finish with ValueSome bytes -> jitWriteReg cfg block dst bytes | _ -> ()
-                if forward then bindForwardedRax ctx vr
-                elif dst = Reg.R0 then jitStoreResult cfg block loc
-            | ValueNone ->
-                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
-                block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
-                if not (isNonGcPrimop ctx builtins vr primop args) then clearKnownYoungHeapRefs ctx
-                if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
+            if not forward && jitTryEmitFloatPrimopInto ctx cfg block loc primop args then
+                ()
+            else
+                // A plain ALU result goes straight to its home register.
+                let dst = match loc with InReg home -> home | _ -> Reg.R0
+                match tryAluPlan ctx dst primop args with
+                | ValueSome(struct (lhs, lhsLoad, rhsLoad, finish)) ->
+                    match lhsLoad with ValueSome a -> jitLoadAtomTo ctx cfg block a lhs | _ -> ()
+                    match rhsLoad with ValueSome b -> jitLoadAtomTo ctx cfg block b Reg.R1 | _ -> ()
+                    match finish with ValueSome bytes -> jitWriteReg cfg block dst bytes | _ -> ()
+                    if forward then bindForwardedRax ctx vr
+                    elif dst = Reg.R0 then jitStoreResult cfg block loc
+                | ValueNone ->
+                    let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
+                    let mayClobberFp =
+                        match primop with
+                        | LowOp _ -> false
+                        | LowIntrinsic intr when isInlinePureIntrinsic intr -> false
+                        | _ -> true
+                    let savedFRegs = if mayClobberFp then liveFRegsForCall ctx true vr body else []
+                    let fpSaveBytes, fpSaveS = saveFRegsToStack savedFRegs
+                    if fpSaveBytes > 0 then block <- jitFlattenS cfg block fpSaveS
+                    block <- jitFlattenS cfg block (withJsOpSlowPathRootFrame ctx vr primop args body (fun () -> genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args))
+                    if fpSaveBytes > 0 then block <- jitFlattenS cfg block (restoreFRegsFromStack fpSaveBytes savedFRegs)
+                    if not (isNonGcPrimop ctx builtins vr primop args) then clearKnownYoungHeapRefs ctx
+                    if forward then bindForwardedRax ctx vr else jitStoreResult cfg block loc
             advance body args
         | LetLoad(vr, width, ptr, body) ->
-            let forward = canForwardRaxResult ctx vr body
+            let isFpTarget = width = W64 && ctx.DoubleFloatVRegs.Contains vr && not ctx.AllocatableFRegs.IsEmpty
+            let forward = if isFpTarget then false else canForwardRaxResult ctx vr body
             let loc = if forward then InReg Reg.R0 else allocate ctx vr
             setKnownYoungHeapRef ctx vr false
             // Only 32-bit loads can yield compressed heap refs; W8/W16 results
@@ -12813,10 +14068,15 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             // a char code ≡ 0 mod 8 aliases a young-space offset and the GC
             // would "evacuate" it (see classifyPrimResult comment).
             let bas = jitOperand ctx cfg block ptr Reg.R0
-            let dst = match loc with InReg r -> r | Stack _ -> Reg.R0
-            jitWriteReg cfg block dst (Masm.load (memoryWidth width) false dst (Mem.at bas 0))
-            if forward then bindForwardedRax ctx vr
-            elif dst = Reg.R0 then jitStoreResult cfg block loc
+            match loc with
+            | InFReg dstF when width = W64 ->
+                jitEmit cfg block (CRaw (Masm.fLoad Machine.Double dstF (Mem.at bas 0)))
+                System.Threading.Interlocked.Increment(&diagWave4FpDirectOps) |> ignore
+            | _ ->
+                let dst = match loc with InReg r -> r | _ -> Reg.R0
+                jitWriteReg cfg block dst (Masm.load (memoryWidth width) false dst (Mem.at bas 0))
+                if forward then bindForwardedRax ctx vr
+                elif dst = Reg.R0 then jitStoreResult cfg block loc
             advance body [ptr]
         | LetPtrAdd(vr, ptr, offset, body) ->
             let forward = canForwardRaxResult ctx vr body
@@ -12827,7 +14087,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 match offset with
                 | Lit d when int64 (int32 d) = d -> Mem.at bas (int d)
                 | _ -> Mem.idx bas (jitOperand ctx cfg block offset Reg.R1) 1 0
-            let dst = match loc with InReg r -> r | Stack _ -> Reg.R0
+            let dst = match loc with InReg r -> r | _ -> Reg.R0
             jitWriteReg cfg block dst (Masm.lea dst mem)
             if forward then bindForwardedRax ctx vr
             elif dst = Reg.R0 then jitStoreResult cfg block loc
@@ -12877,8 +14137,9 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             failwithf "jitCompileLinear emitPureStep unexpected node: %A" other
     let emitCoalescedGroup (group: CoalescedAllocGroup) =
         let callerSaved = callerSavedRegsForAllocation ctx group.HeadBound group.HeadElems group.HeadBody
+        let savedFRegs = liveFRegsForAllocation ctx group.HeadBound group.HeadElems group.HeadBody
         clearKnownYoungHeapRefs ctx
-        block <- jitGcCheckForAllocation ctx cfg block callerSaved group.TotalBytes
+        block <- jitGcCheckForAllocation ctx cfg block callerSaved savedFRegs group.TotalBytes
         let mutable allocIndex = 0
         for step in group.Steps do
             match step with
@@ -13013,11 +14274,17 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
         | LetLoad _ ->
             emitPureStep current
         | Store(width, ptr, value, body) ->
-            jitLoadAtomTo ctx cfg block ptr Reg.R0
-            jitLoadAtomTo ctx cfg block value Reg.R1
-            let widthInstr = match width with | W8 -> Mc.st8 Reg.R0 0 Reg.R1 | W16 -> Mc.st16 Reg.R0 0 Reg.R1 | W32 -> Mc.st32 Reg.R0 0 Reg.R1 | W64 -> Mc.st64 Reg.R0 0 Reg.R1
-            jitEmit cfg block (CRaw widthInstr)
-            jitFlattenLeaf cfg block (storeBarrierAfter ctx width ptr value) |> ignore
+            match tryAtomInFReg ctx value with
+            | Some srcF when width = W64 && storeBarrierAfter ctx width ptr value = Nil ->
+                let bas = jitOperand ctx cfg block ptr Reg.R0
+                jitEmit cfg block (CRaw (Masm.fStore Machine.Double (Mem.at bas 0) srcF))
+                System.Threading.Interlocked.Increment(&diagWave4FpDirectOps) |> ignore
+            | _ ->
+                jitLoadAtomTo ctx cfg block ptr Reg.R0
+                jitLoadAtomTo ctx cfg block value Reg.R1
+                let widthInstr = match width with | W8 -> Mc.st8 Reg.R0 0 Reg.R1 | W16 -> Mc.st16 Reg.R0 0 Reg.R1 | W32 -> Mc.st32 Reg.R0 0 Reg.R1 | W64 -> Mc.st64 Reg.R0 0 Reg.R1
+                jitEmit cfg block (CRaw widthInstr)
+                jitFlattenLeaf cfg block (storeBarrierAfter ctx width ptr value) |> ignore
             advance body [ptr; value]
         | LetPtrAdd _ ->
             emitPureStep current
@@ -13061,13 +14328,23 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             let aligned = max 8 ((bytes + 7) &&& ~~~7)
             let baseOff = ctx.StackOffset - aligned + 8
             ctx.StackOffset <- ctx.StackOffset - aligned
-            let loc = allocate ctx vr
-            match loc with
-            | InReg reg ->
-                block <- jitFlattenS cfg block (Instr(Masm.lea reg (Mem.at framePtr baseOff)))
-            | Stack offset ->
-                block <- jitFlattenS cfg block (Instr(Masm.lea Reg.R0 (Mem.at framePtr baseOff)))
-                block <- jitFlattenS cfg block (storeRegToStackSlot offset Reg.R0)
+            if ctx.RematFrameAddrs.ContainsKey vr then
+                ctx.RematFrameAddrs.[vr] <- baseOff
+                let loc = RematFrameAddr baseOff
+                ctx.VRegLoc.[vr] <- loc
+                noteLocBinding ctx loc
+            else
+                let loc = allocate ctx vr
+                match loc with
+                | InReg reg ->
+                    block <- jitFlattenS cfg block (Instr(Masm.lea reg (Mem.at framePtr baseOff)))
+                | Stack offset ->
+                    block <- jitFlattenS cfg block (Instr(Masm.lea Reg.R0 (Mem.at framePtr baseOff)))
+                    block <- jitFlattenS cfg block (storeRegToStackSlot offset Reg.R0)
+                | InFReg _ ->
+                    block <- jitFlattenS cfg block (Instr(Masm.lea Reg.R0 (Mem.at framePtr baseOff)))
+                    jitStoreResult cfg block loc
+                | RematConst _ | RematFrameAddr _ -> ()
             current <- body
         | LetAllocPtr(vr, body) ->
             CodegenThread.DiagLetAllocPtr <- CodegenThread.DiagLetAllocPtr + 1
@@ -13082,6 +14359,8 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 let lblGcOk = jitNewBlock cfg
                 let stackMap = consumeAllocSafepointStackMap ctx "let-alloc-ptr"
                 let callerSaved = callerSavedRegsForAllocSlowPath ctx vr body
+                let savedFRegs = liveFRegsForCall ctx true vr body
+                let fpSaveBytes, fpSaveS = saveFRegsToStack savedFRegs
                 if gcPolicy.StressCollect then
                     jitTerm cfg block (CJmp lblGcTrig)
                 else
@@ -13090,11 +14369,13 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 // Trig: save, GC call, restore
                 jitFlattenS cfg lblGcTrig ((Context.syncAllocPtr ())) |> ignore
                 jitEmit cfg lblGcTrig (CRaw (Mc.push callerSaved))
+                if fpSaveBytes > 0 then jitFlattenS cfg lblGcTrig fpSaveS |> ignore
                 jitFlattenS cfg lblGcTrig (storeRootHomes stackMap) |> ignore
                 jitFlattenS cfg lblGcTrig (pushGcBitmapRootFrame stackMap) |> ignore
                 jitEmit cfg lblGcTrig (CCallLabel (jitEnsureGcTrampolineHelper cfg))
                 emitJitSafepointMark cfg lblGcTrig stackMap
                 jitFlattenS cfg lblGcTrig (popGcBitmapRootFrame stackMap) |> ignore
+                if fpSaveBytes > 0 then jitFlattenS cfg lblGcTrig (restoreFRegsFromStack fpSaveBytes savedFRegs) |> ignore
                 jitEmit cfg lblGcTrig (CRaw (Mc.pop callerSaved))
                 jitFlattenS cfg lblGcTrig (reloadRootHomes stackMap) |> ignore
                 jitFlattenS cfg lblGcTrig ((Context.reloadAllocPtr ())) |> ignore
@@ -13110,6 +14391,9 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             | Stack offset ->
                 block <- jitFlattenS cfg block (Instr(Mc.mov Reg.R0 allocPtrReg))
                 block <- jitFlattenS cfg block (storeRegToStackSlot offset Reg.R0)
+            | InFReg _ | RematConst _ | RematFrameAddr _ ->
+                block <- jitFlattenS cfg block (Instr(Mc.mov Reg.R0 allocPtrReg))
+                jitStoreResult cfg block loc
             current <- body
         | SetAllocPtr(value, body) ->
             jitLoadAtomTo ctx cfg block value allocPtrReg
@@ -13183,25 +14467,37 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                     body
                     (directCallExtraRootAtoms ctx funcName args)
             let allocatedCallerSaved = callerSavedRegsForCallWithRootFrame ctx callRootFrame.IsSome vr body
-            let useRegArgs =
-                Set.contains funcName ctx.DirectRegCallAbiFunctions
-                && args.Length <= directCallArgRegs.Length
-            let argStackSlots = if useRegArgs then 0 else args.Length
-            let reserve = outgoingWordsBytes (callRootFrameBytes callRootFrame + Js.Asm.Abi.pushSize allocatedCallerSaved.Length) argStackSlots
+            // Internal known callees preserve CalleeSavedFRegs; unknown/external callees may clobber all FRegs.
+            let knownInternal = isKnownGeneratedFunction ctx funcName
+            let savedFRegs = liveFRegsForCall ctx (not knownInternal) vr body
+            let fpSaveBytes, fpSaveS = saveFRegsToStack savedFRegs
+            let directSigOpt =
+                match Map.tryFind funcName ctx.DirectRegCallSigs with
+                | Some sig_ when args.Length = sig_.ArgLocs.Length -> Some sig_
+                | _ -> None
+            let argStackSlots =
+                match directSigOpt with
+                | Some sig_ -> sig_.OverflowCount
+                | None -> args.Length
+            let reserve = outgoingWordsBytes (callRootFrameBytes callRootFrame + Js.Asm.Abi.pushSize allocatedCallerSaved.Length + fpSaveBytes) argStackSlots
             callRootFrame |> Option.iter (fun map ->
                 block <- jitFlattenS cfg block (storeRootHomes map)
                 block <- jitFlattenS cfg block (pushGcBitmapRootFrame map))
             jitEmit cfg block (CRaw (Mc.push allocatedCallerSaved))
+            if fpSaveBytes > 0 then block <- jitFlattenS cfg block fpSaveS
             if reserve > 0 then jitEmit cfg block (CRaw (Mc.adjustSp (-reserve)))
-            if useRegArgs then
-                block <- jitLoadDirectCallRegisterArgs ctx cfg block args
-            else
+            match directSigOpt with
+            | Some sig_ ->
+                System.Threading.Interlocked.Increment(&diagWave4RegCallSites) |> ignore
+                block <- jitLoadDirectCallArgs ctx cfg block sig_ false args
+            | None ->
                 for i, arg in List.indexed args do
                     block <- jitFlattenS cfg block (storeOutgoingAtom ctx Reg.R1 i arg)
             let funcIdx = jitLabel cfg funcName
             jitEmit cfg block (CCallLabel funcIdx)
             emitJitCallSafepointMark ctx cfg block maySafepoint callRootFrame
             if reserve > 0 then jitEmit cfg block (CRaw (Mc.adjustSp reserve))
+            if fpSaveBytes > 0 then block <- jitFlattenS cfg block (restoreFRegsFromStack fpSaveBytes savedFRegs)
             jitEmit cfg block (CRaw (Mc.pop allocatedCallerSaved))
             callRootFrame |> Option.iter (fun map ->
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
@@ -13209,17 +14505,24 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             if maySafepoint then
                 clearKnownYoungHeapRefs ctx
                 block <- jitFlattenS cfg block ((Context.reloadAllocPtr ()))
-            jitStoreResult cfg block (callResultHome ctx vr body args)
+            match directSigOpt with
+            | Some sig_ when sig_.ReturnsFloat ->
+                jitStoreFRegResult cfg block (callFloatResultHome ctx vr body args) FReg.F0
+            | _ ->
+                jitStoreResult cfg block (callResultHome ctx vr body args)
             current <- body
         | CallIndirect(vr, addr, args, body) ->
             CodegenThread.DiagCallIndirect <- CodegenThread.DiagCallIndirect + 1
             let callRootFrame = tryBuildCallRootFrame ctx true "call_indirect" vr body (addr :: args)
             let allocatedCallerSaved = callerSavedRegsForCallWithRootFrame ctx callRootFrame.IsSome vr body
-            let reserve = outgoingWordsBytes (callRootFrameBytes callRootFrame + Js.Asm.Abi.pushSize allocatedCallerSaved.Length) args.Length
+            let savedFRegs = liveFRegsForCall ctx true vr body
+            let fpSaveBytes, fpSaveS = saveFRegsToStack savedFRegs
+            let reserve = outgoingWordsBytes (callRootFrameBytes callRootFrame + Js.Asm.Abi.pushSize allocatedCallerSaved.Length + fpSaveBytes) args.Length
             callRootFrame |> Option.iter (fun map ->
                 block <- jitFlattenS cfg block (storeRootHomes map)
                 block <- jitFlattenS cfg block (pushGcBitmapRootFrame map))
             jitEmit cfg block (CRaw (Mc.push allocatedCallerSaved))
+            if fpSaveBytes > 0 then block <- jitFlattenS cfg block fpSaveS
             if reserve > 0 then jitEmit cfg block (CRaw (Mc.adjustSp (-reserve)))
             for i, arg in List.indexed args do
                 block <- jitFlattenS cfg block (storeOutgoingAtom ctx Reg.R1 i arg)
@@ -13230,6 +14533,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 jitEmit cfg block (CCallLabel (jitEnsureIndirectCallHelper cfg))
             emitJitCallSafepointMark ctx cfg block true callRootFrame
             if reserve > 0 then jitEmit cfg block (CRaw (Mc.adjustSp reserve))
+            if fpSaveBytes > 0 then block <- jitFlattenS cfg block (restoreFRegsFromStack fpSaveBytes savedFRegs)
             jitEmit cfg block (CRaw (Mc.pop allocatedCallerSaved))
             callRootFrame |> Option.iter (fun map ->
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
@@ -13253,13 +14557,16 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                     body
                     (jsCallExtraRootAtoms ctx funcName thisArg args)
             let allocatedCallerSaved = callerSavedRegsForCallWithRootFrame ctx callRootFrame.IsSome vr body
+            let savedFRegs = liveFRegsForCall ctx true vr body
+            let fpSaveBytes, fpSaveS = saveFRegsToStack savedFRegs
             let argCount = List.length args
             // Words: this, argCount, the arguments.
-            let reserve = outgoingWordsBytes (callRootFrameBytes callRootFrame + Js.Asm.Abi.pushSize allocatedCallerSaved.Length) (argCount + 2)
+            let reserve = outgoingWordsBytes (callRootFrameBytes callRootFrame + Js.Asm.Abi.pushSize allocatedCallerSaved.Length + fpSaveBytes) (argCount + 2)
             callRootFrame |> Option.iter (fun map ->
                 block <- jitFlattenS cfg block (storeRootHomes map)
                 block <- jitFlattenS cfg block (pushGcBitmapRootFrame map))
             jitEmit cfg block (CRaw (Mc.push allocatedCallerSaved))
+            if fpSaveBytes > 0 then block <- jitFlattenS cfg block fpSaveS
             jitEmit cfg block (CRaw (Mc.adjustSp (-reserve)))
             for i, arg in List.indexed args do
                 block <- jitFlattenS cfg block (storeOutgoingAtom ctx Reg.R0 (i + 2) arg)
@@ -13270,6 +14577,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitEmit cfg block (CCallLabel funcIdx)
             emitJitCallSafepointMark ctx cfg block (directCallMaySafepoint ctx funcName) callRootFrame
             jitEmit cfg block (CRaw (Mc.adjustSp reserve))
+            if fpSaveBytes > 0 then block <- jitFlattenS cfg block (restoreFRegsFromStack fpSaveBytes savedFRegs)
             jitEmit cfg block (CRaw (Mc.pop allocatedCallerSaved))
             callRootFrame |> Option.iter (fun map ->
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
@@ -13282,12 +14590,15 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             CodegenThread.DiagJsCallIndirect <- CodegenThread.DiagJsCallIndirect + 1
             let callRootFrame = tryBuildCallRootFrame ctx true "jscall_indirect" vr body (addr :: thisArg :: args)
             let allocatedCallerSaved = callerSavedRegsForCallWithRootFrame ctx callRootFrame.IsSome vr body
+            let savedFRegs = liveFRegsForCall ctx true vr body
+            let fpSaveBytes, fpSaveS = saveFRegsToStack savedFRegs
             let argCount = List.length args
-            let reserve = outgoingWordsBytes (callRootFrameBytes callRootFrame + Js.Asm.Abi.pushSize allocatedCallerSaved.Length) (argCount + 2)
+            let reserve = outgoingWordsBytes (callRootFrameBytes callRootFrame + Js.Asm.Abi.pushSize allocatedCallerSaved.Length + fpSaveBytes) (argCount + 2)
             callRootFrame |> Option.iter (fun map ->
                 block <- jitFlattenS cfg block (storeRootHomes map)
                 block <- jitFlattenS cfg block (pushGcBitmapRootFrame map))
             jitEmit cfg block (CRaw (Mc.push allocatedCallerSaved))
+            if fpSaveBytes > 0 then block <- jitFlattenS cfg block fpSaveS
             jitEmit cfg block (CRaw (Mc.adjustSp (-reserve)))
             for i, arg in List.indexed args do
                 block <- jitFlattenS cfg block (storeOutgoingAtom ctx Reg.R0 (i + 2) arg)
@@ -13301,6 +14612,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 jitEmit cfg block (CCallLabel (jitEnsureIndirectCallHelper cfg))
             emitJitCallSafepointMark ctx cfg block true callRootFrame
             jitEmit cfg block (CRaw (Mc.adjustSp reserve))
+            if fpSaveBytes > 0 then block <- jitFlattenS cfg block (restoreFRegsFromStack fpSaveBytes savedFRegs)
             jitEmit cfg block (CRaw (Mc.pop allocatedCallerSaved))
             callRootFrame |> Option.iter (fun map ->
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
@@ -13433,7 +14745,10 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                         jitFlattenS cfg curBlock (Frame.leave ()) |> ignore
                         jitTerm cfg curBlock CRet
                     else
-                        jitFlattenS cfg curBlock (loadAtom ctx atom) |> ignore
+                        if ctx.ReturnsFloat then
+                            jitFlattenS cfg curBlock (loadAtomToFReg ctx atom FReg.F0) |> ignore
+                        else
+                            jitFlattenS cfg curBlock (loadAtom ctx atom) |> ignore
                         match ctx.EpilogueBlock with
                         | Some epi ->
                             jitTerm cfg curBlock (CJmp epi)
@@ -13515,13 +14830,12 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
 
                 | TerminalExpr(TailCall(funcName, args)) ->
                     System.Threading.Interlocked.Increment(&diagTailCallsEmitted) |> ignore
-                    let useRegArgs =
-                        Set.contains funcName ctx.DirectRegCallAbiFunctions
-                        && args.Length <= directCallArgRegs.Length
                     let tailBlock =
-                        if useRegArgs then
-                            jitLoadDirectCallRegisterArgs ctx cfg curBlock args
-                        else
+                        match Map.tryFind funcName ctx.DirectRegCallSigs with
+                        | Some sig_ when args.Length = sig_.ArgLocs.Length ->
+                            System.Threading.Interlocked.Increment(&diagWave4RegCallSites) |> ignore
+                            jitLoadDirectCallArgs ctx cfg curBlock sig_ true args
+                        | _ ->
                             for i, arg in List.indexed args do
                                 jitFlattenS cfg curBlock (loadAtom ctx arg) |> ignore
                                 jitFlattenS cfg curBlock (Instr(Mc.st64 framePtr (16 + i * 8) Reg.R0)) |> ignore
@@ -13949,10 +15263,12 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     let prog = LowIR.normalizeSemanticBuiltinProgram prog
     // Self tail calls become jumps (a join block with GotoArgs), before the passes that read joins.
     let prog = LowIR.selfTailCallsToLoops prog
-    let directRegCallAbiFunctionsPre = directRegCallAbiFunctionsForProgram prog
+    let directRegCallSigsPre = directRegCallSigsForProgram jsCallConvention functionEntry prog
     let prog =
         if System.Environment.GetEnvironmentVariable("JS_LOWIR_SIBLING_TCO") <> "0" then
-            LowIR.rewriteSiblingTailCalls jsCallConvention directRegCallAbiFunctionsPre prog
+            let ovfMap = directRegCallSigsPre |> Map.map (fun _ s -> s.OverflowCount)
+            let retFMap = directRegCallSigsPre |> Map.map (fun _ s -> s.ReturnsFloat)
+            LowIR.rewriteSiblingTailCallsWithAbis jsCallConvention ovfMap retFMap prog
         else prog
     let prog =
         if System.Environment.GetEnvironmentVariable("JS_LOWIR_SWITCH") <> "0" then
@@ -13980,7 +15296,8 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         match System.Int64.TryParse(System.Environment.GetEnvironmentVariable("JS_CODEGEN_PHASE_TRACE_MS")) with
         | true, value when value >= 0L -> value
         | _ -> 500L
-    let directRegCallAbiFunctions = directRegCallAbiFunctionsForProgram prog
+    let directRegCallSigs = directRegCallSigsForProgram jsCallConvention functionEntry prog
+    let heapFreeFunctions = computeHeapFreeFunctions prog
     let cfg =
         { Blocks = ResizeArray<CBlock>()
           Leaves = LeafBlocks()
@@ -13989,7 +15306,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
           SpillBlock = -1
           SpillMask = 0u
           LastCopy = struct (-1, 0, Reg.R0, Reg.R0)
-          SpillOffsets = Array.zeroCreate (1 + int Reg.R15)
+          SpillOffsets = Array.zeroCreate 32
           GcTrampolineHelper = None
           IndirectCallHelper = None
           HeapExhaustedHelper = None
@@ -14058,11 +15375,40 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         let jsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins labelLiveIns (freeOfCache labelLiveIns labelLiveInsFreeVRegs) func.Body
         let tCallRoots = markFunc ()
         let zeroDeadRefSlots = (GcPolicy.current ()).ZeroDeadRefSlots
+        let isHeapFree = Set.contains func.Name heapFreeFunctions
+        let allowR2 = canAllocateR2InFunc isHeapFree func.Body
+        let hasPSwitch = exprHasProcessSwitch func.Body
+        let (callerRegs, calleeRegs, allRegs, callerSet, calleeSet, callerMask,
+             callerFRegs, calleeFRegs, allFRegs, callerFSet, calleeFSet) =
+            computeRegPools false exnChainSlot isHeapFree allowR2 hasPSwitch
+        let doubleFloats =
+            if allFRegs.IsEmpty then System.Collections.Generic.HashSet()
+            else collectDoubleFloatVRegs func.Params func.Body
+        let funcDirectSigOpt = Map.tryFind func.Name directRegCallSigs
+        let funcReturnsFloat =
+            match funcDirectSigOpt with
+            | Some s -> s.ReturnsFloat
+            | None -> false
         let ctx = {
-            FreeRegs = allocatableRegs
+            FreeRegs = allRegs
+            FreeFRegs = allFRegs
             FreeStackSlots = []
             FreeRootStackSlots = []
             SpillColors = None
+            CallerSavedRegs = callerRegs
+            CalleeSavedRegs = calleeRegs
+            AllocatableRegs = allRegs
+            CallerSavedRegSet = callerSet
+            CalleeSavedRegSet = calleeSet
+            CallerSavedRegMask = callerMask
+            CallerSavedFRegs = callerFRegs
+            CalleeSavedFRegs = calleeFRegs
+            AllocatableFRegs = allFRegs
+            CallerSavedFRegSet = callerFSet
+            CalleeSavedFRegSet = calleeFSet
+            DoubleFloatVRegs = doubleFloats
+            IsHeapFree = isHeapFree
+            ReturnsFloat = funcReturnsFloat
             LocalRaEnabled = localRaEnabled()
             ZeroDeadRefSlots = zeroDeadRefSlots
             DirectCompareBranchEnabled = directCompareBranchEnabled()
@@ -14086,7 +15432,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             FreeVRegsCache = labelLiveInsFreeVRegs
             LabelRefCounts = labelRefCounts
             FunctionMaySafepoints = functionMaySafepoints
-            DirectRegCallAbiFunctions = directRegCallAbiFunctions
+            DirectRegCallSigs = directRegCallSigs
             AllocSafepointRoots = allocSafepointRoots
             NextAllocSafepoint = 0
             JsCallSafepointRoots = jsCallSafepointRoots
@@ -14095,13 +15441,17 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             InitialStackOffset = initialStackOffset
             ExnChainSlot = exnChainSlot
             IsMainEntry = false
-            ArgsAreaRoot = argsAreaRootFrameEnabled.Value && not (usesDirectRegCallAbi directRegCallAbiFunctions func) && not (usesDirectCallAbi jsCallConvention func) && exprReadsArgsArea func.Body
+            ArgsAreaRoot = argsAreaRootFrameEnabled.Value && not (usesDirectRegCallAbi directRegCallSigs func) && not (usesDirectCallAbi jsCallConvention func) && exprReadsArgsArea func.Body
             AllocatedCallerSaved = System.Collections.Generic.HashSet()
             UsedCalleeSaved = System.Collections.Generic.HashSet()
+            AllocatedCallerSavedFRegs = System.Collections.Generic.HashSet()
+            UsedCalleeSavedFRegs = System.Collections.Generic.HashSet()
             VRegsLiveAcrossCalls = System.Collections.Generic.HashSet()
             CallCrossings = System.Collections.Generic.Dictionary()
             ForceStackVRegs = System.Collections.Generic.HashSet()
             CalleeSaveSlots = System.Collections.Generic.Dictionary()
+            CalleeSaveFSlots = System.Collections.Generic.Dictionary()
+            RematFrameAddrs = System.Collections.Generic.Dictionary()
             EpilogueBlock = None
             TailCallTrampolines = ResizeArray()
             GcStackMapCount = 0
@@ -14116,23 +15466,28 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         let tCtx = markFunc ()
         // Step 1: allocate params and build loadParams S tree
         let loadParams =
-            if usesDirectRegCallAbi directRegCallAbiFunctions func then
-                directRegParamLoad ctx func.Params
-            elif usesDirectCallAbi jsCallConvention func then
-                func.Params |> List.mapi (fun i p ->
-                    let offset = 16 + i * 8
-                    let loc = allocate ctx p
-                    match loc with
-                    | InReg reg ->
-                        Frame.loadSlot reg offset
-                    | Stack stackOffset ->
-                        seqList [
-                            Frame.loadSlot Reg.R0 offset
-                            storeTo ctx (Stack stackOffset)
-                        ]
-                ) |> seqList
-            else
-                genJsCallParamLoad ctx func
+            match funcDirectSigOpt with
+            | Some sig_ ->
+                directRegParamLoad ctx sig_ func.Params
+            | None ->
+                if usesDirectCallAbi jsCallConvention func then
+                    func.Params |> List.mapi (fun i p ->
+                        let offset = 16 + i * 8
+                        let loc = allocate ctx p
+                        match loc with
+                        | InReg reg ->
+                            Frame.loadSlot reg offset
+                        | InFReg dstF ->
+                            Instr(Masm.fLoad Machine.Double dstF (Mem.at framePtr offset))
+                        | Stack stackOffset ->
+                            seqList [
+                                Frame.loadSlot Reg.R0 offset
+                                storeTo ctx (Stack stackOffset)
+                            ]
+                        | RematConst _ | RematFrameAddr _ -> Nil
+                    ) |> seqList
+                else
+                    genJsCallParamLoad ctx func
         let tParams = markFunc ()
         // Step 2: compile body to a temporary block (with shared epilogue)
         let bodyStartBlock = jitNewBlock cfg
@@ -14169,12 +15524,17 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             System.Console.Error.WriteLine("  flattenS calls="
                 + string (CodegenThread.DiagFlattenSCalls-flatBefore) + " fallbacks="
                 + string (CodegenThread.DiagFlattenSFallback-flatFallBefore))
-        // Step 3: allocate callee-saved register slots, then compute frame size
-        for reg in calleeSavedAllocatableRegs do
+        // Step 3: allocate callee-saved GPR & FP register slots, then compute frame size
+        for reg in ctx.CalleeSavedRegs do
             if ctx.UsedCalleeSaved.Contains reg then
                 let slot = ctx.StackOffset
                 ctx.StackOffset <- slot - 8
                 ctx.CalleeSaveSlots.[reg] <- slot
+        for freg in ctx.CalleeSavedFRegs do
+            if ctx.UsedCalleeSavedFRegs.Contains freg then
+                let slot = ctx.StackOffset
+                ctx.StackOffset <- slot - 8
+                ctx.CalleeSaveFSlots.[freg] <- slot
         let frameSize = computeFrameSize ctx initialStackOffset
         match CodegenThread.AotState with
         | Some aot -> aot.FuncFrameSizes.[func.Name] <- frameSize
@@ -14195,10 +15555,14 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         | _ -> ()
         let saveCalleeRegs =
             [ for KeyValue(reg, slot) in ctx.CalleeSaveSlots do
-                yield storeRegToStackSlot slot reg ] |> seqList
+                yield storeRegToStackSlot slot reg
+              for KeyValue(freg, slot) in ctx.CalleeSaveFSlots do
+                yield Instr(Masm.fStore Machine.Double (Mem.at framePtr slot) freg) ] |> seqList
         let restoreCalleeRegs =
             [ for KeyValue(reg, slot) in ctx.CalleeSaveSlots do
-                yield loadStackSlotToReg slot reg ] |> seqList
+                yield loadStackSlotToReg slot reg
+              for KeyValue(freg, slot) in ctx.CalleeSaveFSlots do
+                yield Instr(Masm.fLoad Machine.Double freg (Mem.at framePtr slot)) ] |> seqList
         // Step 4: build prologue S tree
         let prologue = seqList [
             (Frame.enter ())
@@ -14208,15 +15572,17 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             saveCalleeRegs
             saveEntryExnChain ctx
         ]
-        // Post-RA & ABI callee-saved verifier
+        // Post-RA & ABI callee-saved verifier (GPR + FP!)
         if postRaVerifyEnabled then
             let homes = System.Collections.Generic.Dictionary<VReg, PostRaVerify.AllocatedHome>(ctx.VRegLoc.Count)
             for KeyValue(vr, loc) in ctx.VRegLoc do
                 match loc with
                 | InReg reg -> homes.[vr] <- PostRaVerify.RegHome reg
+                | InFReg freg -> homes.[vr] <- PostRaVerify.FRegHome freg
                 | Stack off -> homes.[vr] <- PostRaVerify.StackHome off
+                | RematConst _ | RematFrameAddr _ -> homes.[vr] <- PostRaVerify.RematHome
             let raErrs =
-                PostRaVerify.verifyRegAlloc
+                PostRaVerify.verifyRegAllocWithFP
                     func.Name
                     ctx.IsMainEntry
                     homes
@@ -14225,13 +15591,18 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
                     ctx.AllocatedCallerSaved
                     ctx.UsedCalleeSaved
                     ctx.CalleeSaveSlots
+                    ctx.AllocatedCallerSavedFRegs
+                    ctx.UsedCalleeSavedFRegs
+                    ctx.CalleeSaveFSlots
                     ctx.ExnChainSlot
-                    calleeSavedRegSet
-                    callerSavedRegSetForVerify
+                    ctx.CalleeSavedRegSet
+                    (Set.ofList ctx.CallerSavedRegs)
+                    ctx.CalleeSavedFRegSet
+                    ctx.CallerSavedFRegSet
             let epiErrs =
                 if Js.Asm.Target.current = Js.Asm.Target.Arch.X64 then
                     let epilogueTree = seqList [ restoreEntryExnChain ctx; restoreCalleeRegs; Frame.leave () ]
-                    PostRaVerify.verifyPrologueEpilogueCalleeSaves func.Name ctx.CalleeSaveSlots prologue epilogueTree
+                    PostRaVerify.verifyPrologueEpilogueCalleeSavesWithFP func.Name ctx.CalleeSaveSlots ctx.CalleeSaveFSlots prologue epilogueTree
                 else []
             let allErrs = raErrs @ epiErrs
             if not allErrs.IsEmpty then
@@ -14299,11 +15670,33 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     let mainLabelLiveInsFreeVRegs = functionFreeVRegs mainLabelLiveIns prog.Main
     let struct (bindCounts, nonRefs) = bindingFacts mainLabelLiveIns.Registers [] prog.Main
     let zeroDeadRefSlots = (GcPolicy.current ()).ZeroDeadRefSlots
+    let mainHasPSwitch = exprHasProcessSwitch prog.Main
+    let (mainCallerRegs, mainCalleeRegs, mainAllRegs, mainCallerSet, mainCalleeSet, mainCallerMask,
+         mainCallerFRegs, mainCalleeFRegs, mainAllFRegs, mainCallerFSet, mainCalleeFSet) =
+        computeRegPools true mainExnChainSlot false false mainHasPSwitch
+    let mainDoubleFloats =
+        if mainAllFRegs.IsEmpty then System.Collections.Generic.HashSet()
+        else collectDoubleFloatVRegs [] prog.Main
     let mainCtx = {
-        FreeRegs = allocatableRegs
+        FreeRegs = mainAllRegs
+        FreeFRegs = mainAllFRegs
         FreeStackSlots = []
         FreeRootStackSlots = []
         SpillColors = None
+        CallerSavedRegs = mainCallerRegs
+        CalleeSavedRegs = mainCalleeRegs
+        AllocatableRegs = mainAllRegs
+        CallerSavedRegSet = mainCallerSet
+        CalleeSavedRegSet = mainCalleeSet
+        CallerSavedRegMask = mainCallerMask
+        CallerSavedFRegs = mainCallerFRegs
+        CalleeSavedFRegs = mainCalleeFRegs
+        AllocatableFRegs = mainAllFRegs
+        CallerSavedFRegSet = mainCallerFSet
+        CalleeSavedFRegSet = mainCalleeFSet
+        DoubleFloatVRegs = mainDoubleFloats
+        IsHeapFree = false
+        ReturnsFloat = false
         LocalRaEnabled = localRaEnabled()
         ZeroDeadRefSlots = zeroDeadRefSlots
         DirectCompareBranchEnabled = directCompareBranchEnabled()
@@ -14327,7 +15720,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         FreeVRegsCache = mainLabelLiveInsFreeVRegs
         LabelRefCounts = computeLabelRefCounts prog.Main
         FunctionMaySafepoints = functionMaySafepoints
-        DirectRegCallAbiFunctions = directRegCallAbiFunctions
+        DirectRegCallSigs = directRegCallSigs
         AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns mainLabelLiveIns (freeOfCache mainLabelLiveIns mainLabelLiveInsFreeVRegs) prog.Main
         NextAllocSafepoint = 0
         JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins mainLabelLiveIns (freeOfCache mainLabelLiveIns mainLabelLiveInsFreeVRegs) prog.Main
@@ -14339,10 +15732,14 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         ArgsAreaRoot = false
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
         UsedCalleeSaved = System.Collections.Generic.HashSet()
+        AllocatedCallerSavedFRegs = System.Collections.Generic.HashSet()
+        UsedCalleeSavedFRegs = System.Collections.Generic.HashSet()
         VRegsLiveAcrossCalls = System.Collections.Generic.HashSet()
         CallCrossings = System.Collections.Generic.Dictionary()
         ForceStackVRegs = System.Collections.Generic.HashSet()
         CalleeSaveSlots = System.Collections.Generic.Dictionary()
+        CalleeSaveFSlots = System.Collections.Generic.Dictionary()
+        RematFrameAddrs = System.Collections.Generic.Dictionary()
         EpilogueBlock = None
         TailCallTrampolines = ResizeArray()
         GcStackMapCount = 0

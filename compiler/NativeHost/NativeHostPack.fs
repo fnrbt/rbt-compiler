@@ -173,8 +173,9 @@ let private processSwitch (a: InlineEmitArgs) =
     match a.Args with
     | [ save; load; ctx ] ->
         // A context switch yields to another stack that may overwrite callee-saved allocatable
-        // registers (R13, R3) before switching back; save them alongside live caller-saved regs.
-        let saves = (savedRegs a @ calleeSavedAllocatableRegs) |> List.distinct
+        // registers (R13, R3, plus target extended callee-saved regs) before switching back;
+        // save them alongside live caller-saved regs.
+        let saves = (savedRegs a @ calleeSavedAllocatableRegs @ Abi.extraAllocCalleeSaved ()) |> List.distinct
         let switchLabel = freshLabel "pswitch"
         let resumeLabel = freshLabel "presume"
         // Scratch registers: R0 = new context, R1 = save area, R2 = load area.

@@ -41,14 +41,16 @@ module Regs =
     [<Literal>]
     let Platform = 18
 
-    /// Abstract register (Machine.Reg, 0..15) -> AArch64 register number.
+    /// Abstract register (Machine.Reg, 0..25) -> AArch64 register number.
     ///   R0→x8  R1→x3  R2→x2  R3→x19 SP→sp(31) FP→x29 R6→x1  R7→x0
     ///   R8→x4  R9→x5  R10→x9 R11→x10 R12→x20 R13→x21 R14→x22 R15→x23
+    ///   R16→x6 R17→x7 R18→x11 R19→x12 R20→x13 (extended caller-saved)
+    ///   R21→x24 R22→x25 R23→x26 R24→x27 R25→x28 (extended callee-saved)
     /// Caller-saved abstract registers map to AAPCS64 caller-saved registers and
     /// callee-saved to callee-saved (see Abi.fs). 31 means SP here: encoders
     /// must use the SP-capable instruction forms for it (add/sub imm or
     /// extended register, load/store base), never a form where 31 is XZR.
-    let abstractMap = [| 8; 3; 2; 19; 31; 29; 1; 0; 4; 5; 9; 10; 20; 21; 22; 23 |]
+    let abstractMap = [| 8; 3; 2; 19; 31; 29; 1; 0; 4; 5; 9; 10; 20; 21; 22; 23; 6; 7; 11; 12; 13; 24; 25; 26; 27; 28 |]
     let inline ofAbstract (r: int) = abstractMap.[r]
 
     /// Abstract FReg n -> Vn (n = 0..15). Backend FP scratch: V16, V17.
