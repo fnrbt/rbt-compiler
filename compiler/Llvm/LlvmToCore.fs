@@ -27,6 +27,16 @@ module LlvmRegClass =
     [<Literal>]
     let F32 = 2
 
+module LlvmBitCastTag =
+    [<Literal>]
+    let F32ToI32 = 1
+    [<Literal>]
+    let I32ToF32 = 2
+    [<Literal>]
+    let F64ToI64 = 3
+    [<Literal>]
+    let I64ToF64 = 4
+
 [<Struct>]
 type LlvmValKind =
     | VKVoid
@@ -1276,7 +1286,7 @@ module LlvmToCore =
                                 let iv64 =
                                     match ivTy with
                                     | TyInt w when w < 64 ->
-                                        emitFresh b (Custom (CastOp(CastSExt, w, 64, false, false))) [| iv |] LlvmRegClass.Int
+                                        emitFresh b (SExt w) [| iv |] LlvmRegClass.Int
                                     | _ -> iv
                                 let scaled =
                                     if esz = 1L then iv64
@@ -1298,7 +1308,7 @@ module LlvmToCore =
                                     let iv64 =
                                         match ivTy with
                                         | TyInt w when w < 64 ->
-                                            emitFresh b (Custom (CastOp(CastSExt, w, 64, false, false))) [| iv |] LlvmRegClass.Int
+                                            emitFresh b (SExt w) [| iv |] LlvmRegClass.Int
                                         | _ -> iv
                                     let scaled =
                                         if esz = 1L then iv64
@@ -1335,7 +1345,25 @@ module LlvmToCore =
                             | _ -> Add
                         emitIn b cop dst [| lv; rv |] LlvmRegClass.Int
                     | TyInt bits ->
-                        emitIn b (Custom (INarrowBinOp(bits, bop))) dst [| lv; rv |] LlvmRegClass.Int
+                        let wOpt =
+                            match bits with
+                            | 8 -> ValueSome IntWidth.W8
+                            | 16 -> ValueSome IntWidth.W16
+                            | 32 -> ValueSome IntWidth.W32
+                            | _ -> ValueNone
+                        let ibOpOpt =
+                            match bop with
+                            | BinOpAdd -> ValueSome IntBinOp.Add | BinOpSub -> ValueSome IntBinOp.Sub | BinOpMul -> ValueSome IntBinOp.Mul
+                            | BinOpUDiv -> ValueSome IntBinOp.UDiv | BinOpSDiv -> ValueSome IntBinOp.SDiv
+                            | BinOpURem -> ValueSome IntBinOp.URem | BinOpSRem -> ValueSome IntBinOp.SRem
+                            | BinOpShl -> ValueSome IntBinOp.Shl | BinOpLShr -> ValueSome IntBinOp.LShr | BinOpAShr -> ValueSome IntBinOp.AShr
+                            | BinOpAnd -> ValueSome IntBinOp.And | BinOpOr -> ValueSome IntBinOp.Or | BinOpXor -> ValueSome IntBinOp.Xor
+                            | _ -> ValueNone
+                        match wOpt, ibOpOpt with
+                        | ValueSome w, ValueSome ibOp ->
+                            emitIn b (IntBin(w, ibOp)) dst [| lv; rv |] LlvmRegClass.Int
+                        | _ ->
+                            emitIn b (Custom (INarrowBinOp(bits, bop))) dst [| lv; rv |] LlvmRegClass.Int
                     | _ ->
                         emitIn b Add dst [| lv; rv |] LlvmRegClass.Int
                 | IUnOp(uop, src, _) ->
@@ -1366,6 +1394,24 @@ module LlvmToCore =
                         emitIn b Copy dst [| sv |] LlvmRegClass.Int
                     elif cop = CastBitCast && sf && df && sb = db then
                         emitIn b Copy dst [| sv |] (regClassOfType dstTy)
+                    elif cop = CastBitCast && sf && not df && sb = 32 && db = 32 then
+                        emitIn b (BitCast LlvmBitCastTag.F32ToI32) dst [| sv |] LlvmRegClass.Int
+                    elif cop = CastBitCast && not sf && df && sb = 32 && db = 32 then
+                        emitIn b (BitCast LlvmBitCastTag.I32ToF32) dst [| sv |] LlvmRegClass.F32
+                    elif cop = CastBitCast && sf && not df && sb = 64 && db = 64 then
+                        emitIn b (BitCast LlvmBitCastTag.F64ToI64) dst [| sv |] LlvmRegClass.Int
+                    elif cop = CastBitCast && not sf && df && sb = 64 && db = 64 then
+                        emitIn b (BitCast LlvmBitCastTag.I64ToF64) dst [| sv |] LlvmRegClass.F64
+                    elif cop = CastTrunc && not sf && not df then
+                        emitIn b (Trunc db) dst [| sv |] LlvmRegClass.Int
+                    elif cop = CastZExt && not sf && not df then
+                        emitIn b (ZExt sb) dst [| sv |] LlvmRegClass.Int
+                    elif cop = CastSExt && not sf && not df then
+                        if db >= 64 then
+                            emitIn b (SExt sb) dst [| sv |] LlvmRegClass.Int
+                        else
+                            let ext = emitFresh b (SExt sb) [| sv |] LlvmRegClass.Int
+                            emitIn b (Trunc db) dst [| ext |] LlvmRegClass.Int
                     else
                         emitIn b (Custom (CastOp(cop, sb, db, sf, df))) dst [| sv |] (regClassOfType dstTy)
                 | ICmp(isFloat, pred, lhs, rhs) ->
@@ -1385,9 +1431,31 @@ module LlvmToCore =
                             | ICmpSLE -> emitIn b CmpLe dst [| lv; rv |] LlvmRegClass.Int
                             | ICmpSGT -> emitIn b CmpGt dst [| lv; rv |] LlvmRegClass.Int
                             | ICmpSGE -> emitIn b CmpGe dst [| lv; rv |] LlvmRegClass.Int
+                            | ICmpULT -> emitIn b UCmpLt dst [| lv; rv |] LlvmRegClass.Int
+                            | ICmpULE -> emitIn b UCmpLe dst [| lv; rv |] LlvmRegClass.Int
+                            | ICmpUGT -> emitIn b UCmpGt dst [| lv; rv |] LlvmRegClass.Int
+                            | ICmpUGE -> emitIn b UCmpGe dst [| lv; rv |] LlvmRegClass.Int
                             | _ -> emitIn b (Custom (ICmpExact(64, pred))) dst [| lv; rv |] LlvmRegClass.Int
                         else
-                            emitIn b (Custom (ICmpExact(bits, pred))) dst [| lv; rv |] LlvmRegClass.Int
+                            let wOpt =
+                                match bits with
+                                | 8 -> ValueSome IntWidth.W8
+                                | 16 -> ValueSome IntWidth.W16
+                                | 32 -> ValueSome IntWidth.W32
+                                | _ -> ValueNone
+                            let cmpOpOpt =
+                                match pred with
+                                | ICmpEQ -> ValueSome IntBinOp.CmpEq | ICmpNE -> ValueSome IntBinOp.CmpNe
+                                | ICmpSLT -> ValueSome IntBinOp.CmpLt | ICmpSLE -> ValueSome IntBinOp.CmpLe
+                                | ICmpSGT -> ValueSome IntBinOp.CmpGt | ICmpSGE -> ValueSome IntBinOp.CmpGe
+                                | ICmpULT -> ValueSome IntBinOp.UCmpLt | ICmpULE -> ValueSome IntBinOp.UCmpLe
+                                | ICmpUGT -> ValueSome IntBinOp.UCmpGt | ICmpUGE -> ValueSome IntBinOp.UCmpGe
+                                | _ -> ValueNone
+                            match wOpt, cmpOpOpt with
+                            | ValueSome w, ValueSome cmpOp ->
+                                emitIn b (IntBin(w, cmpOp)) dst [| lv; rv |] LlvmRegClass.Int
+                            | _ ->
+                                emitIn b (Custom (ICmpExact(bits, pred))) dst [| lv; rv |] LlvmRegClass.Int
                 | ISelect(cond, tv, fv) ->
                     emitIn b Select dst [| resolveVal cond; resolveVal tv; resolveVal fv |] resRc
                 | IFreeze src ->
@@ -1584,6 +1652,7 @@ module LlvmToCore =
                             { MemOpt.defaultConfig<LlvmCoreOp> with
                                 ClassifyAccess = ValueSome classifyMem
                                 MayAlias = mayAliasLlvm }
+                        VerifyAfterEveryPass = true
                         MaxFixpointIters = 4 }
                 Pipeline.standardOptPipeline optCfg rawSsa
 

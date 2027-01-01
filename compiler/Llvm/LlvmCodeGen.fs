@@ -826,7 +826,8 @@ module LlvmCodeGen =
                             let uop = if ins.Op = CoreOp.Neg then UnaryOp.Neg else UnaryOp.Not
                             a.Emit(Masm.unary uop W64 d sr)
                             finishGp dstV d
-                        | CoreOp.CmpEq | CoreOp.CmpNe | CoreOp.CmpLt | CoreOp.CmpLe | CoreOp.CmpGt | CoreOp.CmpGe ->
+                        | CoreOp.CmpEq | CoreOp.CmpNe | CoreOp.CmpLt | CoreOp.CmpLe | CoreOp.CmpGt | CoreOp.CmpGe
+                        | CoreOp.UCmpLt | CoreOp.UCmpLe | CoreOp.UCmpGt | CoreOp.UCmpGe ->
                             let lr = loadGp ins.Args.[0] gpScratch1
                             let rr = loadGp ins.Args.[1] gpScratch2
                             let d = gpDstReg dstV
@@ -834,6 +835,8 @@ module LlvmCodeGen =
                                 match ins.Op with
                                 | CoreOp.CmpEq -> Eq | CoreOp.CmpNe -> Ne | CoreOp.CmpLt -> Lt
                                 | CoreOp.CmpLe -> Le | CoreOp.CmpGt -> Gt | CoreOp.CmpGe -> Ge
+                                | CoreOp.UCmpLt -> LtU | CoreOp.UCmpLe -> LeU
+                                | CoreOp.UCmpGt -> GtU | CoreOp.UCmpGe -> GeU
                                 | _ -> Eq
                             a.Emit(Masm.setCond (CCmp(cmp, W64, lr, Rg rr)) d)
                             finishGp dstV d
@@ -901,6 +904,165 @@ module LlvmCodeGen =
                             if d <> sr then a.Mov(W64, d, sr)
                             emitMaskToBits a bits d
                             finishGp dstV d
+                        | SExt fromBits ->
+                            let sr = loadGp ins.Args.[0] gpScratch1
+                            let d = gpDstReg dstV
+                            emitSignExtendFromBits a fromBits d sr
+                            finishGp dstV d
+                        | ZExt fromBits ->
+                            let sr = loadGp ins.Args.[0] gpScratch1
+                            let d = gpDstReg dstV
+                            if d <> sr then a.Mov(W64, d, sr)
+                            emitMaskToBits a fromBits d
+                            finishGp dstV d
+                        | BitCast tag ->
+                            match tag with
+                            | LlvmBitCastTag.F32ToI32 ->
+                                let sr = loadFp ins.Args.[0] false fpScratch1
+                                let d = gpDstReg dstV
+                                a.Emit(Masm.fBitsToReg Single d sr)
+                                finishGp dstV d
+                            | LlvmBitCastTag.I32ToF32 ->
+                                let sr = loadGp ins.Args.[0] gpScratch1
+                                let d = fpDstReg dstV
+                                a.Emit(Masm.regToFBits Single d sr)
+                                finishFp dstV false d
+                            | LlvmBitCastTag.F64ToI64 ->
+                                let sr = loadFp ins.Args.[0] true fpScratch1
+                                let d = gpDstReg dstV
+                                a.Emit(Masm.fBitsToReg Double d sr)
+                                finishGp dstV d
+                            | LlvmBitCastTag.I64ToF64 ->
+                                let sr = loadGp ins.Args.[0] gpScratch1
+                                let d = fpDstReg dstV
+                                a.Emit(Masm.regToFBits Double d sr)
+                                finishFp dstV true d
+                            | _ ->
+                                emitMoveLoc a (homeToCopyLoc (homeOf dstV)) (homeToCopyLoc (homeOf ins.Args.[0]))
+                        | IntUn(w, uop) ->
+                            let bits = IntWidth.bits w
+                            loadGpInto ins.Args.[0] gpScratch1
+                            let d = gpDstReg dstV
+                            let mOp = match uop with IntUnOp.Neg -> UnaryOp.Neg | IntUnOp.BitNot -> UnaryOp.Not
+                            if bits = 64 then
+                                a.Emit(Masm.unary mOp W64 d gpScratch1)
+                            elif bits = 32 then
+                                a.Emit(Masm.unary mOp W32 d gpScratch1)
+                            else
+                                a.Emit(Masm.unary mOp W32 d gpScratch1)
+                                emitMaskToBits a bits d
+                            finishGp dstV d
+                        | IntBin(w, ibOp) ->
+                            let bits = IntWidth.bits w
+                            let d = gpDstReg dstV
+                            match ibOp with
+                            | IntBinOp.CmpEq | IntBinOp.CmpNe
+                            | IntBinOp.CmpLt | IntBinOp.CmpLe | IntBinOp.CmpGt | IntBinOp.CmpGe
+                            | IntBinOp.UCmpLt | IntBinOp.UCmpLe | IntBinOp.UCmpGt | IntBinOp.UCmpGe ->
+                                let cmp =
+                                    match ibOp with
+                                    | IntBinOp.CmpEq -> Eq | IntBinOp.CmpNe -> Ne
+                                    | IntBinOp.CmpLt -> Lt | IntBinOp.CmpLe -> Le
+                                    | IntBinOp.CmpGt -> Gt | IntBinOp.CmpGe -> Ge
+                                    | IntBinOp.UCmpLt -> LtU | IntBinOp.UCmpLe -> LeU
+                                    | IntBinOp.UCmpGt -> GtU | IntBinOp.UCmpGe -> GeU
+                                    | _ -> Eq
+                                let isSigned =
+                                    match ibOp with
+                                    | IntBinOp.CmpLt | IntBinOp.CmpLe | IntBinOp.CmpGt | IntBinOp.CmpGe -> true
+                                    | _ -> false
+                                if bits = 64 then
+                                    let lr = loadGp ins.Args.[0] gpScratch1
+                                    let rr = loadGp ins.Args.[1] gpScratch2
+                                    a.Emit(Masm.setCond (CCmp(cmp, W64, lr, Rg rr)) d)
+                                elif bits = 32 then
+                                    let lr = loadGp ins.Args.[0] gpScratch1
+                                    let rr = loadGp ins.Args.[1] gpScratch2
+                                    a.Emit(Masm.setCond (CCmp(cmp, W32, lr, Rg rr)) d)
+                                else
+                                    loadGpInto ins.Args.[0] gpScratch1
+                                    loadGpInto ins.Args.[1] gpScratch2
+                                    if isSigned then
+                                        emitSignExtendFromBits a bits gpScratch1 gpScratch1
+                                        emitSignExtendFromBits a bits gpScratch2 gpScratch2
+                                    else
+                                        emitMaskToBits a bits gpScratch1
+                                        emitMaskToBits a bits gpScratch2
+                                    a.Emit(Masm.setCond (CCmp(cmp, W32, gpScratch1, Rg gpScratch2)) d)
+                                finishGp dstV d
+                            | IntBinOp.Min | IntBinOp.Max ->
+                                let cmp = if ibOp = IntBinOp.Min then Lt else Gt
+                                if bits = 64 then
+                                    let lr = loadGp ins.Args.[0] gpScratch1
+                                    let rr = loadGp ins.Args.[1] gpScratch2
+                                    a.Emit(Masm.select (CCmp(cmp, W64, lr, Rg rr)) W64 d lr rr)
+                                elif bits = 32 then
+                                    let lr = loadGp ins.Args.[0] gpScratch1
+                                    let rr = loadGp ins.Args.[1] gpScratch2
+                                    a.Emit(Masm.select (CCmp(cmp, W32, lr, Rg rr)) W32 d lr rr)
+                                else
+                                    loadGpInto ins.Args.[0] gpScratch1
+                                    loadGpInto ins.Args.[1] gpScratch2
+                                    emitSignExtendFromBits a bits gpScratch1 gpScratch1
+                                    emitSignExtendFromBits a bits gpScratch2 gpScratch2
+                                    a.Emit(Masm.select (CCmp(cmp, W32, gpScratch1, Rg gpScratch2)) W32 d gpScratch1 gpScratch2)
+                                    emitMaskToBits a bits d
+                                finishGp dstV d
+                            | _ ->
+                                if bits = 64 || bits = 32 then
+                                    let mw = if bits = 64 then W64 else W32
+                                    let lr = loadGp ins.Args.[0] gpScratch1
+                                    let rr = loadGp ins.Args.[1] gpScratch2
+                                    match ibOp with
+                                    | IntBinOp.SDiv -> a.Emit(Masm.divRem true mw (ValueSome d) ValueNone lr rr)
+                                    | IntBinOp.SRem -> a.Emit(Masm.divRem true mw ValueNone (ValueSome d) lr rr)
+                                    | IntBinOp.UDiv -> a.Emit(Masm.divRem false mw (ValueSome d) ValueNone lr rr)
+                                    | IntBinOp.URem -> a.Emit(Masm.divRem false mw ValueNone (ValueSome d) lr rr)
+                                    | _ ->
+                                        let aop =
+                                            match ibOp with
+                                            | IntBinOp.Add -> AluOp.Add | IntBinOp.Sub -> AluOp.Sub | IntBinOp.Mul -> AluOp.Mul
+                                            | IntBinOp.Shl -> AluOp.Shl | IntBinOp.LShr -> AluOp.Shr | IntBinOp.AShr -> AluOp.Sar
+                                            | IntBinOp.And -> AluOp.And | IntBinOp.Or -> AluOp.Or | IntBinOp.Xor -> AluOp.Xor
+                                            | _ -> AluOp.Add
+                                        a.Alu(aop, mw, d, lr, Rg rr)
+                                else
+                                    loadGpInto ins.Args.[0] gpScratch1
+                                    loadGpInto ins.Args.[1] gpScratch2
+                                    match ibOp with
+                                    | IntBinOp.SDiv | IntBinOp.SRem ->
+                                        emitSignExtendFromBits a bits gpScratch1 gpScratch1
+                                        emitSignExtendFromBits a bits gpScratch2 gpScratch2
+                                        let qOpt = if ibOp = IntBinOp.SDiv then ValueSome d else ValueNone
+                                        let rOpt = if ibOp = IntBinOp.SRem then ValueSome d else ValueNone
+                                        a.Emit(Masm.divRem true W32 qOpt rOpt gpScratch1 gpScratch2)
+                                        emitMaskToBits a bits d
+                                    | IntBinOp.UDiv | IntBinOp.URem ->
+                                        emitMaskToBits a bits gpScratch1
+                                        emitMaskToBits a bits gpScratch2
+                                        let qOpt = if ibOp = IntBinOp.UDiv then ValueSome d else ValueNone
+                                        let rOpt = if ibOp = IntBinOp.URem then ValueSome d else ValueNone
+                                        a.Emit(Masm.divRem false W32 qOpt rOpt gpScratch1 gpScratch2)
+                                        emitMaskToBits a bits d
+                                    | IntBinOp.AShr ->
+                                        emitSignExtendFromBits a bits gpScratch1 gpScratch1
+                                        emitMaskToBits a bits gpScratch2
+                                        a.Alu(AluOp.Sar, W32, d, gpScratch1, Rg gpScratch2)
+                                        emitMaskToBits a bits d
+                                    | IntBinOp.LShr ->
+                                        emitMaskToBits a bits gpScratch1
+                                        emitMaskToBits a bits gpScratch2
+                                        a.Alu(AluOp.Shr, W32, d, gpScratch1, Rg gpScratch2)
+                                        emitMaskToBits a bits d
+                                    | _ ->
+                                        let aop =
+                                            match ibOp with
+                                            | IntBinOp.Add -> AluOp.Add | IntBinOp.Sub -> AluOp.Sub | IntBinOp.Mul -> AluOp.Mul
+                                            | IntBinOp.Shl -> AluOp.Shl | IntBinOp.And -> AluOp.And | IntBinOp.Or -> AluOp.Or
+                                            | IntBinOp.Xor -> AluOp.Xor | _ -> AluOp.Add
+                                        a.Alu(aop, W32, d, gpScratch1, Rg gpScratch2)
+                                        emitMaskToBits a bits d
+                                finishGp dstV d
                         | Fence ->
                             a.Emit(Masm.fence ())
                         | Custom (INarrowBinOp(bits, bop)) ->
