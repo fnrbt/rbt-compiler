@@ -45,6 +45,7 @@
     <!-- CodeGen: HighLang → machine code -->
     <Compile Include="CodeGen\JitConvention.fs" />
     <Compile Include="CodeGen\HeapCodegen.fs" />
+    <Compile Include="CodeGen\PostRaVerify.fs" />
     <Compile Include="CodeGen\LowCodeGen.fs" />
 
     <!-- Standalone semispace GC runtime -->

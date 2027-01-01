@@ -24,6 +24,14 @@ type MemLoc =
       Space: int
       Size: int }
 
+/// Memory location paired with the value's register class / type tag so store-to-load
+/// forwarding and redundant load elimination NEVER forward across mismatched RegClasses
+/// (e.g., i64 store -> f64 load at the same address & size requires an explicit BitCast).
+[<Struct>]
+type TypedMemLoc =
+    { Loc: MemLoc
+      RegClass: int }
+
 [<Struct>]
 type MemAccess =
     | MemLoad of loadLoc: MemLoc
@@ -58,6 +66,13 @@ module MemOpt =
         && VRegId.index a.Base = VRegId.index b.Base
         && a.Offset = b.Offset
         && a.Size = b.Size
+
+    /// Exact typed location equality: requires identical MemLoc (space, base, offset, size)
+    /// AND identical known value RegClass (blocks unsound cross-class forwarding e.g. i64 -> f64).
+    let mustAliasTyped (a: TypedMemLoc) (b: TypedMemLoc) : bool =
+        a.RegClass >= 0
+        && a.RegClass = b.RegClass
+        && mustAlias a.Loc b.Loc
 
     /// Conservative general-purpose alias predicate:
     /// - Distinct address spaces never alias.
@@ -190,7 +205,7 @@ module MemOpt =
 
     [<Struct>]
     type private AvailEntry =
-        { Loc: MemLoc
+        { Loc: TypedMemLoc
           Val: VRegId
           FromStore: bool }
 
@@ -218,6 +233,10 @@ module MemOpt =
 
                 let defOf = buildDefMap fn dom.RpoOrder
                 let lookupDef (v: VRegId) = DenseMap.tryGet defOf v
+                let vregClasses = SsaGraph.collectRegClasses fn
+                let regClassOf (v: VRegId) : int =
+                    if not (VRegId.isValid v) then -1
+                    else DenseMap.getOr vregClasses v -1
 
                 // Precompute per-block clobber summaries (barriers, unknown writes, store locations)
                 let blkHasBarrier = Array.zeroCreate<byte> n
@@ -362,7 +381,7 @@ module MemOpt =
                                             let stores = blkStoreLocs.[interveningBlks.[ib]]
                                             let mutable si = 0
                                             while not clobbered && si < stores.Length do
-                                                if config.MayAlias entry.Loc stores.[si] then
+                                                if config.MayAlias entry.Loc.Loc stores.[si] then
                                                     clobbered <- true
                                                 si <- si + 1
                                             ib <- ib + 1
@@ -391,10 +410,12 @@ module MemOpt =
                             else
                                 match classifyInstr config lookupDefResolved ins with
                                 | MemLoad loadLoc ->
+                                    let loadTypedLoc : TypedMemLoc =
+                                        { Loc = loadLoc; RegClass = ins.RegClass }
                                     let mutable foundIdx = -1
                                     let mutable k = 0
                                     while foundIdx < 0 && k < availLen do
-                                        if mustAlias avail.[k].Loc loadLoc then
+                                        if mustAliasTyped avail.[k].Loc loadTypedLoc then
                                             foundIdx <- k
                                         k <- k + 1
                                     let canForward =
@@ -411,20 +432,23 @@ module MemOpt =
                                         keptLen <- keptLen + 1
                                         if VRegId.isValid ins.Dst then
                                             if foundIdx >= 0 then
-                                                avail.[foundIdx] <- { Loc = loadLoc; Val = ins.Dst; FromStore = false }
+                                                avail.[foundIdx] <- { Loc = loadTypedLoc; Val = ins.Dst; FromStore = false }
                                             else
-                                                pushAvail { Loc = loadLoc; Val = ins.Dst; FromStore = false }
+                                                pushAvail { Loc = loadTypedLoc; Val = ins.Dst; FromStore = false }
                                 | MemStore (storeLoc, storeVal) ->
-                                    // Invalidate all aliasing entries
+                                    // Invalidate all aliasing entries across ALL register classes
                                     let mutable writePos = 0
                                     let mutable k = 0
                                     while k < availLen do
-                                        if not (config.MayAlias avail.[k].Loc storeLoc) then
+                                        if not (config.MayAlias avail.[k].Loc.Loc storeLoc) then
                                             avail.[writePos] <- avail.[k]
                                             writePos <- writePos + 1
                                         k <- k + 1
                                     availLen <- writePos
-                                    pushAvail { Loc = storeLoc; Val = SsaGraph.resolveAlias repl storeVal; FromStore = true }
+                                    let resolvedVal = SsaGraph.resolveAlias repl storeVal
+                                    let storeTypedLoc : TypedMemLoc =
+                                        { Loc = storeLoc; RegClass = regClassOf resolvedVal }
+                                    pushAvail { Loc = storeTypedLoc; Val = resolvedVal; FromStore = true }
                                     keptInstrs.[keptLen] <- ins
                                     keptLen <- keptLen + 1
                                 | MemUnknownWrite ->

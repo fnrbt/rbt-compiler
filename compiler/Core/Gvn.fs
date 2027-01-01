@@ -35,7 +35,8 @@ module Gvn =
           Arg2: int
           ExtraArgs: int[]
           CustomOp: 'CustomOp voption
-          MemEpoch: int }
+          MemEpoch: int
+          RegClass: int }
 
     let private emptyInts : int[] = [||]
     let private emptyBlocks : BlockId[] = [||]
@@ -86,8 +87,17 @@ module Gvn =
         | FMin -> 42
         | FMax -> 43
         | FClamp -> 44
+        | UCmpLt -> 45
+        | UCmpLe -> 46
+        | UCmpGt -> 47
+        | UCmpGe -> 48
         | Trunc bits -> 2000 + bits
+        | SExt bits -> 2500 + bits
+        | ZExt bits -> 2750 + bits
         | Cast tag -> 3000 + tag
+        | BitCast tag -> 4000 + tag
+        | IntBin(w, bop) -> 5000 + IntWidth.tag w * 64 + IntWidth.binOpTag bop
+        | IntUn(w, uop) -> 6000 + IntWidth.tag w * 16 + IntWidth.unOpTag uop
         | Call tag -> 1000 + tag
         | Custom c -> 100000 + traits.OpTag c
 
@@ -95,7 +105,8 @@ module Gvn =
         (traits: OpTraits<'CustomOp>)
         (op: CoreOp<'CustomOp>)
         (args: VRegId[])
-        (memEpoch: int) : ExprKey<'CustomOp> =
+        (memEpoch: int)
+        (regClass: int) : ExprKey<'CustomOp> =
         // Canonicalize relational mirrors and commutative operand order
         let effOp, a0, a1, a2, extra =
             if args.Length = 0 then
@@ -108,8 +119,14 @@ module Gvn =
                 match op with
                 | CmpGt -> CmpLt, y, x, -1, emptyInts
                 | CmpGe -> CmpLe, y, x, -1, emptyInts
+                | UCmpGt -> UCmpLt, y, x, -1, emptyInts
+                | UCmpGe -> UCmpLe, y, x, -1, emptyInts
                 | FCmpGt -> FCmpLt, y, x, -1, emptyInts
                 | FCmpGe -> FCmpLe, y, x, -1, emptyInts
+                | IntBin(w, IntBinOp.CmpGt) -> IntBin(w, IntBinOp.CmpLt), y, x, -1, emptyInts
+                | IntBin(w, IntBinOp.CmpGe) -> IntBin(w, IntBinOp.CmpLe), y, x, -1, emptyInts
+                | IntBin(w, IntBinOp.UCmpGt) -> IntBin(w, IntBinOp.UCmpLt), y, x, -1, emptyInts
+                | IntBin(w, IntBinOp.UCmpGe) -> IntBin(w, IntBinOp.UCmpLe), y, x, -1, emptyInts
                 | _ when SsaGraph.isCommutative traits op && x > y ->
                     op, y, x, -1, emptyInts
                 | _ ->
@@ -150,7 +167,8 @@ module Gvn =
           Arg2 = a2
           ExtraArgs = extra
           CustomOp = customOpt
-          MemEpoch = memEpoch }
+          MemEpoch = memEpoch
+          RegClass = regClass }
 
     let private hashKey (k: ExprKey<'CustomOp>) : uint64 =
         let mutable h = 14695981039346656037UL
@@ -159,11 +177,12 @@ module Gvn =
         mix (uint64 k.ConstKind)
         mix (uint64 k.ConstInt)
         if k.ConstKind = 3uy then
-            mix (uint64 (int64 (k.ConstFloat * 1048576.0)))
+            mix (SsaGraph.floatBits k.ConstFloat)
         mix (uint64 k.Arg0)
         mix (uint64 k.Arg1)
         mix (uint64 k.Arg2)
         mix (uint64 k.MemEpoch)
+        mix (uint64 k.RegClass)
         let mutable i = 0
         while i < k.ExtraArgs.Length do
             mix (uint64 k.ExtraArgs.[i])
@@ -173,7 +192,7 @@ module Gvn =
     let private keyEquals (traits: OpTraits<'CustomOp>) (a: ExprKey<'CustomOp>) (b: ExprKey<'CustomOp>) : bool =
         if a.OpTag <> b.OpTag || a.ConstKind <> b.ConstKind || a.ConstInt <> b.ConstInt
            || a.Arg0 <> b.Arg0 || a.Arg1 <> b.Arg1 || a.Arg2 <> b.Arg2
-           || a.MemEpoch <> b.MemEpoch || a.ExtraArgs.Length <> b.ExtraArgs.Length then
+           || a.MemEpoch <> b.MemEpoch || a.RegClass <> b.RegClass || a.ExtraArgs.Length <> b.ExtraArgs.Length then
             false
         else
             let floatOk =
@@ -360,7 +379,7 @@ module Gvn =
                                 keptLen <- keptLen + 1
                             | ReadMemory ->
                                 if config.CseBlockReadsBetweenWrites && VRegId.isValid resolvedIns.Dst then
-                                    let key = makeExprKey traits resolvedIns.Op resolvedIns.Args localMemEpoch
+                                    let key = makeExprKey traits resolvedIns.Op resolvedIns.Args localMemEpoch resolvedIns.RegClass
                                     match lookup key with
                                     | ValueSome existing ->
                                         DenseMap.set leader resolvedIns.Dst existing
@@ -380,7 +399,7 @@ module Gvn =
                                     VRegId.isValid resolvedIns.Dst
                                     && (not isConst || config.CseConstants)
                                 if canNumber then
-                                    let key = makeExprKey traits resolvedIns.Op resolvedIns.Args 0
+                                    let key = makeExprKey traits resolvedIns.Op resolvedIns.Args 0 resolvedIns.RegClass
                                     match lookup key with
                                     | ValueSome existing ->
                                         DenseMap.set leader resolvedIns.Dst existing

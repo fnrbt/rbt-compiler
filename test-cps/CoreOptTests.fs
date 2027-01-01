@@ -226,7 +226,7 @@ let private evalSsaFunc
                     log.Add("FENCE")
                 | Custom CustomBarrier ->
                     log.Add("CUSTOM_BARRIER")
-                | Cast _ ->
+                | Cast _ | BitCast _ ->
                     if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- argVals.[0]
                 | Custom TexFetch ->
                     let idx = int (asInt argVals.[0])
@@ -249,14 +249,13 @@ let private evalSsaFunc
                         | FNeg, [| ConstVal.CFloat a |] ->
                             if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (-a)
                         | Fma, [| ConstVal.CFloat a; ConstVal.CFloat b; ConstVal.CFloat c |] ->
-                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (a * b + c)
+                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (System.Math.FusedMultiplyAdd(a, b, c))
                         | FMin, [| ConstVal.CFloat a; ConstVal.CFloat b |] ->
-                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (if a < b then a else b)
+                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (SsaGraph.ieeeFMin a b)
                         | FMax, [| ConstVal.CFloat a; ConstVal.CFloat b |] ->
-                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (if a > b then a else b)
+                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (SsaGraph.ieeeFMax a b)
                         | FClamp, [| ConstVal.CFloat x; ConstVal.CFloat lo; ConstVal.CFloat hi |] ->
-                            let t = if x < lo then lo else x
-                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (if t > hi then hi else t)
+                            if VRegId.isValid ins.Dst then env.[VRegId.index ins.Dst] <- ConstVal.CFloat (SsaGraph.ieeeFMin (SsaGraph.ieeeFMax x lo) hi)
                         | _ ->
                             failwithf "Eval failed for op %A" ins.Op
 
@@ -440,7 +439,8 @@ let private testSccpAlgebraicAndStrengthReduction () =
         (SsaGraph.verify opt && not hasMul && not hasNeg && not hasXor && hasShl5 && hasMask0F && semEq)
 
 let private testSccpFmaAndCustomFusionAndDivZeroSafety () =
-    // Test 1: FAdd(FMul(a, b), c) -> Fma(a, b, c)
+    // Test 1a (Bug 1 Strict IEEE-754 default): Sccp.run (defaultConfig.EnableFmaFusion = false) MUST NOT fuse FMA!
+    // Test 1b (Opt-in FMA): Sccp.runWithConfig with EnableFmaFusion = true fuses FAdd(FMul(a, b), c) -> Fma(a, b, c)
     // Test 2: Custom TryFuse hook: Add(Mul(x, y), z) -> Custom IMad(x, y, z)
     // Test 3: SDiv(10, 0) must NOT crash SCCP (stays MayTrap)
     let b1 = FuncBuilder(mockTraits, 1)
@@ -451,7 +451,14 @@ let private testSccpFmaAndCustomFusionAndDivZeroSafety () =
     let sum = b1.Emit(0, FAdd, [| prod; fc |])
     b1.Term(0, Return (ValueSome sum))
     let fmaFn = b1.Build(0)
-    let fmaOpt = DceCfg.run mockTraits (Sccp.run mockTraits fmaFn)
+    let strictOpt = DceCfg.run mockTraits (Sccp.run mockTraits fmaFn)
+    let strictHasNoFma =
+        not Sccp.defaultConfig.EnableFmaFusion
+        && match DenseMap.tryGet strictOpt.Blocks (BlockId.ofIndex 0) with
+           | ValueSome blk -> not (blk.Instrs |> Array.exists (fun i -> i.Op = Fma))
+           | ValueNone -> false
+    let fmaCfg = { Sccp.defaultConfig with EnableFmaFusion = true }
+    let fmaOpt = DceCfg.run mockTraits (Sccp.runWithConfig mockTraits fmaCfg fmaFn)
     let hasFma =
         match DenseMap.tryGet fmaOpt.Blocks (BlockId.ofIndex 0) with
         | ValueSome blk -> blk.Instrs |> Array.exists (fun i -> i.Op = Fma)
@@ -493,8 +500,9 @@ let private testSccpFmaAndCustomFusionAndDivZeroSafety () =
            | ValueSome blk -> blk.Instrs |> Array.exists (fun i -> i.Op = SDiv)
            | ValueNone -> false
 
-    expect "SCCP: FMA fusion, custom TryFuse IMad hook, and compile-time div-by-zero safety"
-        (SsaGraph.verify fmaOpt && hasFma && fmaEq && SsaGraph.verify imadOpt && hasImad && imadEq && divSafe)
+    expect "SCCP: strict IEEE default (no FMA), opt-in FMA fusion, custom TryFuse IMad hook, and div-by-zero safety"
+        (SsaGraph.verify strictOpt && strictHasNoFma && SsaGraph.verify fmaOpt && hasFma && fmaEq
+         && SsaGraph.verify imadOpt && hasImad && imadEq && divSafe)
 
 let private testSccpOptimisticLoopConstantPhi () =
     // Loop where k = phi [B0: 7, B1: k] is constant across all loop iterations!
@@ -1391,10 +1399,11 @@ let private testInterleavedCoreAndTargetPipeline () =
     let accPhi = b.NewVReg()
     let deadIdx = b.NewVReg()
     let kPhi = b.NewVReg()
+    let basePhi = b.NewVReg()
     let cond = b.Emit(2, CmpLt, [| iPhi; n |])
     b.Term(2, Branch(cond, BlockId.ofIndex 3, BlockId.ofIndex 4))
 
-    let invScale = b.Emit(3, Custom UniformScale, [| dupBase |], effect = Pure)
+    let invScale = b.Emit(3, Custom UniformScale, [| basePhi |], effect = Pure)
     let prod = b.Emit(3, Mul, [| invScale; kPhi |])
     let mad = b.Emit(3, Add, [| prod; c |])
     let w1 = b.Emit(3, Add, [| iPhi; c1 |])
@@ -1416,6 +1425,7 @@ let private testInterleavedCoreAndTargetPipeline () =
     b.AddPhi(2, accPhi, [ (1, c0); (3, accNext); (5, c0) ])
     b.AddPhi(2, deadIdx, [ (1, c1); (3, deadIdxNext); (5, c1) ])
     b.AddPhi(2, kPhi, [ (1, c4); (3, kPhi); (5, dead99) ])
+    b.AddPhi(2, basePhi, [ (1, dupBase); (3, basePhi); (5, baseVal) ])
 
     let origFn = b.Build(0)
 
@@ -1444,20 +1454,20 @@ let private testInterleavedCoreAndTargetPipeline () =
 
     let cm = gpuCostModel 32 24
     let noFmaSccp = { Sccp.defaultConfig with EnableStrengthReduction = false }
-    // Interleave: [SCCP -> DCE+CFG -> GVN] -> mockSimtClassPass -> [LICM -> DCE+CFG -> Schedule]
+    // Interleave: [SCCP -> DCE+CFG -> GVN] -> mockSimtClassPass -> [LICM -> DCE+CFG -> Schedule] (verified after every pass)
     let interleavedRound =
         Pipeline.interleave
-            [| Sccp.runWithConfig mockTraits noFmaSccp
-               DceCfg.run mockTraits
-               Gvn.run mockTraits |]
-            mockSimtClassPass
-            [| Licm.run mockTraits
-               DceCfg.run mockTraits |]
+            [| Pipeline.withVerify "SCCP" (Sccp.runWithConfig mockTraits noFmaSccp)
+               Pipeline.withVerify "DCE+CFG" (DceCfg.run mockTraits)
+               Pipeline.withVerify "GVN" (Gvn.run mockTraits) |]
+            (Pipeline.withVerify "MockSimtClass" mockSimtClassPass)
+            [| Pipeline.withVerify "LICM" (Licm.run mockTraits)
+               Pipeline.withVerify "DCE+CFG" (DceCfg.run mockTraits) |]
 
     let fullPipeline =
         Pipeline.compose
             (Pipeline.fixpointByFingerprint 4 (SsaGraph.fingerprint mockTraits) interleavedRound)
-            (Schedule.run cm)
+            (Pipeline.withVerify "Schedule" (Schedule.run cm))
 
     let optFn = fullPipeline origFn
 
@@ -1496,8 +1506,11 @@ let private testInterleavedCoreAndTargetPipeline () =
         raRes.SpillCount = 0
         && RegAlloc.verifyNoInterference false optFn.VRegCount ranges raRes.Allocations (DenseMap.createForVRegs optFn.VRegCount)
 
-    // Verify standardOptPasses & standardOptPipeline also work seamlessly on the same function
-    let stdCfg = { Pipeline.defaultOptConfig mockTraits with ScheduleCostModel = ValueSome cm }
+    // Verify standardOptPasses & standardOptPipeline also work seamlessly with VerifyAfterEveryPass = true
+    let stdCfg =
+        { Pipeline.defaultOptConfig mockTraits with
+            ScheduleCostModel = ValueSome cm
+            VerifyAfterEveryPass = true }
     let stdPasses = Pipeline.standardOptPasses stdCfg
     let stdOptFn = Pipeline.standardOptPipeline stdCfg origFn
     let stdOk = stdPasses.Length = 8 && SsaGraph.verify stdOptFn
@@ -1829,12 +1842,19 @@ let private testInstCombinePropertyFuzz () =
 
         b.Term(0, Return (ValueSome pool.[pool.Count - 1]))
         let fn = b.Build(0)
-        let optFn = Pipeline.compose (Pipeline.instCombine mockTraits) (Pipeline.dceCfg mockTraits) fn
-        if not (SsaGraph.verify optFn) then allOk <- false
+        let optFn =
+            Pipeline.composeNamedVerified true
+                [| Pipeline.named "InstCombine" (Pipeline.instCombine mockTraits)
+                   Pipeline.named "DCE+CFG" (Pipeline.dceCfg mockTraits) |] fn
+        let stdOptFn =
+            Pipeline.standardOptPipeline
+                { Pipeline.defaultOptConfig mockTraits with VerifyAfterEveryPass = true } fn
+        if not (SsaGraph.verify optFn && SsaGraph.verify stdOptFn) then allOk <- false
         for (xv, yv) in [ (0L, 0L); (13L, -7L); (-42L, 99L); (1023L, 256L) ] do
             let r0 = evalSsaFunc mockTraits fn [| ConstVal.CInt xv; ConstVal.CInt yv |] [||]
             let r1 = evalSsaFunc mockTraits optFn [| ConstVal.CInt xv; ConstVal.CInt yv |] [||]
-            if not (evalResultsEqual r0 r1) then allOk <- false
+            let r2 = evalSsaFunc mockTraits stdOptFn [| ConstVal.CInt xv; ConstVal.CInt yv |] [||]
+            if not (evalResultsEqual r0 r1 && evalResultsEqual r0 r2) then allOk <- false
 
     expect "InstCombine: property fuzz (40 randomized expression DAGs x 4 inputs, 100% SSA + semantic equivalence)" allOk
 
@@ -2200,15 +2220,15 @@ let private testPipelineBatch2ComposableInterleaving () =
 
     let cm = Schedule.makeCostModel 200 16
     let pipe =
-        Pipeline.composeAll
-            [| Pipeline.sccp mockTraits
-               Pipeline.instCombineWith mockTraits InstCombine.fastContractConfig
-               Pipeline.gvn mockTraits
-               Pipeline.licm mockTraits
-               Pipeline.memOpt
-               mockTargetPass
-               Pipeline.dceCfg mockTraits
-               Pipeline.scheduleWith cm |]
+        Pipeline.composeNamedVerified true
+            [| Pipeline.named "SCCP" (Pipeline.sccp mockTraits)
+               Pipeline.named "InstCombine" (Pipeline.instCombineWith mockTraits InstCombine.fastContractConfig)
+               Pipeline.named "GVN" (Pipeline.gvn mockTraits)
+               Pipeline.named "LICM" (Pipeline.licm mockTraits)
+               Pipeline.named "MemOpt" Pipeline.memOpt
+               Pipeline.named "MockTarget" mockTargetPass
+               Pipeline.named "DCE+CFG" (Pipeline.dceCfg mockTraits)
+               Pipeline.named "Schedule" (Pipeline.scheduleWith cm) |]
 
     let optFn = pipe origFn
     let blk = match DenseMap.tryGet optFn.Blocks (BlockId.ofIndex 0) with ValueSome x -> x | ValueNone -> failwith "missing"
@@ -2221,9 +2241,379 @@ let private testPipelineBatch2ComposableInterleaving () =
     let r0 = evalSsaFunc mockTraits origFn [| ConstVal.CInt 0L; ConstVal.CFloat 8.0; ConstVal.CFloat 3.0; ConstVal.CFloat 5.0 |] mem
     let r1 = evalSsaFunc mockTraits optFn [| ConstVal.CInt 0L; ConstVal.CFloat 8.0; ConstVal.CFloat 3.0; ConstVal.CFloat 5.0 |] mem
 
-    expect "Pipeline Batch 2: Sccp -> InstCombine -> Gvn -> Licm -> MemOpt -> [Target] -> DceCfg -> ScheduleWith"
+    expect "Pipeline Batch 2: Sccp -> InstCombine -> Gvn -> Licm -> MemOpt -> [Target] -> DceCfg -> ScheduleWith (verified after every pass)"
         (SsaGraph.verify optFn && targetPassRan && hasFma && noFDiv
          && loadCount = 1 && storeCount = 2 && evalFloatClose 1e-12 r0 r1 && r0.Memory = r1.Memory)
+
+// =============================================================================
+// 12. Wave 1 Production Soundness Regression Suite (Bugs 1-5 + Hard SSA Verifier)
+// =============================================================================
+
+let private testWave1Bug1StrictFmaPipelineDefault () =
+    // Pipeline.standardOptPipeline with defaultOptConfig MUST NOT contract FMA!
+    let b = FuncBuilder(mockTraits, 1)
+    let a = b.Param(regClass = 1)
+    let bp = b.Param(regClass = 1)
+    let c = b.Param(regClass = 1)
+    let prod = b.Emit(0, FMul, [| a; bp |], regClass = 1)
+    let sum = b.Emit(0, FAdd, [| prod; c |], regClass = 1)
+    b.Term(0, Return (ValueSome sum))
+    let orig = b.Build(0)
+
+    let strictCfg = { Pipeline.defaultOptConfig mockTraits with VerifyAfterEveryPass = true }
+    let strictFn = Pipeline.standardOptPipeline strictCfg orig
+    let strictHasNoFma =
+        match DenseMap.tryGet strictFn.Blocks (BlockId.ofIndex 0) with
+        | ValueSome blk -> not (blk.Instrs |> Array.exists (fun i -> i.Op = Fma))
+        | ValueNone -> false
+
+    let contractCfg =
+        { Pipeline.defaultOptConfig mockTraits with
+            VerifyAfterEveryPass = true
+            InstCombineConfig = InstCombine.contractConfig }
+    let contractFn = Pipeline.standardOptPipeline contractCfg orig
+    let contractHasFma =
+        match DenseMap.tryGet contractFn.Blocks (BlockId.ofIndex 0) with
+        | ValueSome blk -> blk.Instrs |> Array.exists (fun i -> i.Op = Fma)
+        | ValueNone -> false
+
+    expect "Wave1 Bug1: standardOptPipeline strict IEEE-754 default blocks FMA; explicit Contract opts in"
+        (strictHasNoFma && contractHasFma)
+
+let private testWave1Bug2MemOptCrossRegClassNegative () =
+    // Negative soundness test:
+    //   Store i64 (RegClass 0) -> [p+0] (size 8)
+    //   f1 = Load f64 (RegClass 1) [p+0] (size 8)  <-- MUST NOT forward i64 VReg!
+    //   f2 = Load f64 (RegClass 1) [p+0] (size 8)  <-- Same class as f1 -> RLE forwards f1!
+    //   i1 = Load i64 (RegClass 0) [p+0] (size 8)  <-- Same class as iVal -> forwards iVal!
+    //   res = FAdd(f1, f2) (RegClass 1)
+    //   Store i64 i1 -> [p+8] (size 8)             <-- keeps i1 live
+    let b = FuncBuilder(mockTraits, 1)
+    let ptr = b.Param(regClass = 0)
+    let iVal = b.Param(regClass = 0)
+    let c8 = b.Emit(0, Const (ConstVal.CInt 8L), [||], regClass = 0)
+    let p8 = b.Emit(0, Add, [| ptr; c8 |], regClass = 0)
+
+    b.EmitVoid(0, Store, [| ptr; iVal |])
+    let f1 = b.Emit(0, Load, [| ptr |], regClass = 1)
+    let f2 = b.Emit(0, Load, [| ptr |], regClass = 1)
+    let i1 = b.Emit(0, Load, [| ptr |], regClass = 0)
+    let fsum = b.Emit(0, FAdd, [| f1; f2 |], regClass = 1)
+    b.EmitVoid(0, Store, [| p8; i1 |])
+    b.Term(0, Return (ValueSome fsum))
+
+    let orig = b.Build(0)
+    let memCfg = { MemOpt.defaultConfig<MockTargetOp> with DefaultAccessSize = 8 }
+    let opt =
+        Pipeline.composeNamedVerified true
+            [| Pipeline.named "MemOpt" (Pipeline.memOptWith memCfg) |] orig
+
+    let blk = match DenseMap.tryGet opt.Blocks (BlockId.ofIndex 0) with ValueSome x -> x | ValueNone -> failwith "missing"
+    let loads = blk.Instrs |> Array.filter (fun i -> i.Op = Load)
+    let faddOpt = blk.Instrs |> Array.tryFind (fun i -> i.Op = FAdd)
+    // Exactly 1 Load must remain: the f64 (RegClass 1) load f1!
+    // f2 must be RLE'd to f1, i1 must be forwarded to iVal, and f1 MUST NOT be forwarded to iVal!
+    let faddUsesF1 =
+        match faddOpt with
+        | Some fa -> VRegId.index fa.Args.[0] = VRegId.index f1 && VRegId.index fa.Args.[1] = VRegId.index f1
+        | None -> false
+    let storeP8UsesIVal =
+        blk.Instrs
+        |> Array.exists (fun i -> i.Op = Store && VRegId.index i.Args.[0] = VRegId.index p8 && VRegId.index i.Args.[1] = VRegId.index iVal)
+
+    // Also test cross-class invalidation: Store i64 after f64 load MUST invalidate cached f64 load!
+    let b2 = FuncBuilder(mockTraits, 1)
+    let p2 = b2.Param(regClass = 0)
+    let iv2 = b2.Param(regClass = 0)
+    let fa1 = b2.Emit(0, Load, [| p2 |], regClass = 1)
+    b2.EmitVoid(0, Store, [| p2; iv2 |]) // overwrites bytes at [p2] with i64!
+    let fa2 = b2.Emit(0, Load, [| p2 |], regClass = 1) // MUST NOT RLE to fa1!
+    let fs2 = b2.Emit(0, FAdd, [| fa1; fa2 |], regClass = 1)
+    b2.Term(0, Return (ValueSome fs2))
+    let opt2 = Pipeline.withVerify "MemOpt-cross-inv" (Pipeline.memOptWith memCfg) (b2.Build(0))
+    let blk2 = match DenseMap.tryGet opt2.Blocks (BlockId.ofIndex 0) with ValueSome x -> x | ValueNone -> failwith "missing"
+    let loads2 = blk2.Instrs |> Array.filter (fun i -> i.Op = Load) |> Array.length
+
+    expect "Wave1 Bug2: MemOpt blocks cross-RegClass forwarding (i64->f64), allows same-class RLE/fwd, invalidates across classes"
+        (SsaGraph.verifyDetailed opt |> List.isEmpty
+         && loads.Length = 1 && loads.[0].RegClass = 1
+         && faddUsesF1 && storeP8UsesIVal && loads2 = 2)
+
+let private testWave1Bug3UnsignedCmpAndNarrowIntWidths () =
+    // 1. Unsigned 64-bit compares vs Signed compares
+    let uLtNeg = SsaGraph.evalConstOp mockTraits UCmpLt [| ConstVal.CInt -1L; ConstVal.CInt 0L |]
+    let sLtNeg = SsaGraph.evalConstOp mockTraits CmpLt [| ConstVal.CInt -1L; ConstVal.CInt 0L |]
+    let uGtNeg = SsaGraph.evalConstOp mockTraits UCmpGt [| ConstVal.CInt -1L; ConstVal.CInt 1L |]
+    let uLeEq = SsaGraph.evalConstOp mockTraits UCmpLe [| ConstVal.CInt -1L; ConstVal.CInt -1L |]
+    let uGeZero = SsaGraph.evalConstOp mockTraits UCmpGe [| ConstVal.CInt 0L; ConstVal.CInt -1L |]
+
+    // 2. Narrow W8 / W16 / W32 constant folding wraparound & shift bounds & overflow trap guard
+    let w8Add = SsaGraph.evalConstOp mockTraits (IntBin(IntWidth.W8, IntBinOp.Add)) [| ConstVal.CInt 200L; ConstVal.CInt 100L |]
+    let w16Sub = SsaGraph.evalConstOp mockTraits (IntBin(IntWidth.W16, IntBinOp.Sub)) [| ConstVal.CInt 0L; ConstVal.CInt 1L |]
+    let w32Mul = SsaGraph.evalConstOp mockTraits (IntBin(IntWidth.W32, IntBinOp.Mul)) [| ConstVal.CInt 0x10000L; ConstVal.CInt 0x10000L |]
+    let w32SLt = SsaGraph.evalConstOp mockTraits (IntBin(IntWidth.W32, IntBinOp.CmpLt)) [| ConstVal.CInt 0xFFFFFFFFL; ConstVal.CInt 0L |]
+    let w32ULt = SsaGraph.evalConstOp mockTraits (IntBin(IntWidth.W32, IntBinOp.UCmpLt)) [| ConstVal.CInt 0xFFFFFFFFL; ConstVal.CInt 0L |]
+    let w8DivTrap = SsaGraph.evalConstOp mockTraits (IntBin(IntWidth.W8, IntBinOp.SDiv)) [| ConstVal.CInt -128L; ConstVal.CInt -1L |]
+    let w32ShlBad = SsaGraph.evalConstOp mockTraits (IntBin(IntWidth.W32, IntBinOp.Shl)) [| ConstVal.CInt 1L; ConstVal.CInt 32L |]
+    let w32ShlOk = SsaGraph.evalConstOp mockTraits (IntBin(IntWidth.W32, IntBinOp.Shl)) [| ConstVal.CInt 1L; ConstVal.CInt 31L |]
+    let sext8 = SsaGraph.evalConstOp mockTraits (SExt 8) [| ConstVal.CInt 0xFFL |]
+    let zext8 = SsaGraph.evalConstOp mockTraits (ZExt 8) [| ConstVal.CInt -1L |]
+
+    // 3. Width-strict shift combining in SCCP & InstCombine:
+    //    W32: shl(shl(x, 20), 20) MUST NOT combine to shl(x, 40)! (40 >= 32!)
+    //    W32: shl(shl(x, 10), 15) SHOULD combine to shl(x, 25)! (25 < 32!)
+    let b = FuncBuilder(mockTraits, 1)
+    let x = b.Param()
+    let c20 = b.Emit(0, Const (ConstVal.CInt 20L), [||])
+    let c10 = b.Emit(0, Const (ConstVal.CInt 10L), [||])
+    let c15 = b.Emit(0, Const (ConstVal.CInt 15L), [||])
+    let shBad1 = b.Emit(0, IntBin(IntWidth.W32, IntBinOp.Shl), [| x; c20 |])
+    let shBad2 = b.Emit(0, IntBin(IntWidth.W32, IntBinOp.Shl), [| shBad1; c20 |])
+    let shOk1 = b.Emit(0, IntBin(IntWidth.W32, IntBinOp.Shl), [| x; c10 |])
+    let shOk2 = b.Emit(0, IntBin(IntWidth.W32, IntBinOp.Shl), [| shOk1; c15 |])
+    let sum = b.Emit(0, IntBin(IntWidth.W32, IntBinOp.Add), [| shBad2; shOk2 |])
+    b.Term(0, Return (ValueSome sum))
+    let shFn = b.Build(0)
+    let optSh =
+        Pipeline.standardOptPipeline { Pipeline.defaultOptConfig mockTraits with VerifyAfterEveryPass = true } shFn
+    let blkSh = match DenseMap.tryGet optSh.Blocks (BlockId.ofIndex 0) with ValueSome x -> x | ValueNone -> failwith "missing"
+    let hasConst40 = blkSh.Instrs |> Array.exists (fun i -> i.Op = Const (ConstVal.CInt 40L))
+    let hasConst25 = blkSh.Instrs |> Array.exists (fun i -> i.Op = Const (ConstVal.CInt 25L))
+
+    // 4. GVN mirror canonicalization for UCmpGt -> UCmpLt & InstCombine UCmpLe(x, x) -> true
+    let b2 = FuncBuilder(mockTraits, 1)
+    let p0 = b2.Param()
+    let p1 = b2.Param()
+    let u1 = b2.Emit(0, UCmpLt, [| p0; p1 |])
+    let u2 = b2.Emit(0, UCmpGt, [| p1; p0 |]) // mirror of u1 -> GVN eliminates!
+    let uSelf = b2.Emit(0, UCmpLe, [| p0; p0 |]) // -> true!
+    let uAnd1 = b2.Emit(0, And, [| u1; u2 |])
+    let uAnd2 = b2.Emit(0, And, [| uAnd1; uSelf |])
+    b2.Term(0, Return (ValueSome uAnd2))
+    let uFn = b2.Build(0)
+    let uOpt =
+        Pipeline.standardOptPipeline { Pipeline.defaultOptConfig mockTraits with VerifyAfterEveryPass = true } uFn
+    let uBlk = match DenseMap.tryGet uOpt.Blocks (BlockId.ofIndex 0) with ValueSome x -> x | ValueNone -> failwith "missing"
+    let uCmpCount = uBlk.Instrs |> Array.filter (fun i -> match i.Op with UCmpLt | UCmpGt | UCmpLe | UCmpGe -> true | _ -> false) |> Array.length
+    let uSemEq =
+        [ (-1L, 0L); (0L, -1L); (5L, 10L); (10L, 5L); (7L, 7L) ]
+        |> List.forall (fun (av, bv) ->
+            let r0 = evalSsaFunc mockTraits uFn [| ConstVal.CInt av; ConstVal.CInt bv |] [||]
+            let r1 = evalSsaFunc mockTraits uOpt [| ConstVal.CInt av; ConstVal.CInt bv |] [||]
+            evalResultsEqual r0 r1)
+
+    expect "Wave1 Bug3: UCmpLt/Le/Gt/Ge, narrow IntWidth W8/W16/W32 folding & shift bounds, SExt/ZExt"
+        (uLtNeg = ValueSome (ConstVal.CBool false)
+         && sLtNeg = ValueSome (ConstVal.CBool true)
+         && uGtNeg = ValueSome (ConstVal.CBool true)
+         && uLeEq = ValueSome (ConstVal.CBool true)
+         && uGeZero = ValueSome (ConstVal.CBool false)
+         && w8Add = ValueSome (ConstVal.CInt 44L)
+         && w16Sub = ValueSome (ConstVal.CInt 65535L)
+         && w32Mul = ValueSome (ConstVal.CInt 0L)
+         && w32SLt = ValueSome (ConstVal.CBool true)
+         && w32ULt = ValueSome (ConstVal.CBool false)
+         && w8DivTrap = ValueNone
+         && w32ShlBad = ValueNone
+         && w32ShlOk = ValueSome (ConstVal.CInt 0x80000000L)
+         && sext8 = ValueSome (ConstVal.CInt -1L)
+         && zext8 = ValueSome (ConstVal.CInt 255L)
+         && not hasConst40 && hasConst25
+         && uCmpCount = 1 && uSemEq)
+
+let private testWave1Bug4SccpXorBoolFoldsToCBoolFalse () =
+    // Xor(cond, cond) where cond = CmpLt(a, b) (non-constant CBool!) MUST fold to CBool false, NEVER CInt 0L!
+    let b = FuncBuilder(mockTraits, 1)
+    let pa = b.Param()
+    let pb = b.Param()
+    let cond = b.Emit(0, CmpLt, [| pa; pb |])
+    let xored = b.Emit(0, Xor, [| cond; cond |])
+    let cTrue = b.Emit(0, Const (ConstVal.CBool true), [||])
+    let res = b.Emit(0, And, [| xored; cTrue |])
+    b.Term(0, Return (ValueSome res))
+    let fn = b.Build(0)
+
+    let analysis, _, _, _ = Sccp.analyze mockTraits fn
+    let latticeIsCBoolFalse =
+        match DenseMap.tryGet analysis.Lattice xored with
+        | ValueSome (LatticeVal.Const (ConstVal.CBool false)) -> true
+        | _ -> false
+
+    let opt = Pipeline.withVerify "SCCP-xor-bool" (Sccp.run mockTraits) fn
+    let blk = match DenseMap.tryGet opt.Blocks (BlockId.ofIndex 0) with ValueSome x -> x | ValueNone -> failwith "missing"
+    let hasNoCInt0 = not (blk.Instrs |> Array.exists (fun i -> i.Op = Const (ConstVal.CInt 0L)))
+    let hasCBoolFalse = blk.Instrs |> Array.exists (fun i -> i.Op = Const (ConstVal.CBool false))
+    let rOpt = evalSsaFunc mockTraits opt [| ConstVal.CInt 3L; ConstVal.CInt 9L |] [||]
+
+    expect "Wave1 Bug4: SCCP Xor(bool, bool) folds to ConstVal.CBool false (never CInt 0L)"
+        (latticeIsCBoolFalse && hasNoCInt0 && hasCBoolFalse && rOpt.RetVal = Some (ConstVal.CBool false))
+
+let private testWave1Bug5ExactFloatHashSignedZeroAndFma () =
+    // 1. GVN & fingerprint MUST NOT collide -0.0 and +0.0!
+    let mkConstFn (v: float) =
+        let b = FuncBuilder(mockTraits, 1)
+        let c = b.Emit(0, Const (ConstVal.CFloat v), [||])
+        b.Term(0, Return (ValueSome c))
+        b.Build(0)
+
+    let fpPos0 = SsaGraph.fingerprint mockTraits (mkConstFn 0.0)
+    let fpNeg0 = SsaGraph.fingerprint mockTraits (mkConstFn -0.0)
+    let fpTiny1 = SsaGraph.fingerprint mockTraits (mkConstFn 1e-12)
+    let fpTiny2 = SsaGraph.fingerprint mockTraits (mkConstFn 2e-12)
+    let fpSub1 = SsaGraph.fingerprint mockTraits (mkConstFn 5e-324)
+    let fpSub2 = SsaGraph.fingerprint mockTraits (mkConstFn 1e-323)
+    let fpHuge1 = SsaGraph.fingerprint mockTraits (mkConstFn 1e15)
+    let fpHuge2 = SsaGraph.fingerprint mockTraits (mkConstFn (1e15 + 1.0))
+    let fpGig1 = SsaGraph.fingerprint mockTraits (mkConstFn 1e100)
+    let fpGig2 = SsaGraph.fingerprint mockTraits (mkConstFn 2e100)
+
+    // GVN on a block containing BOTH +0.0 and -0.0, tiny floats, and huge floats must keep ALL distinct!
+    let b = FuncBuilder(mockTraits, 1)
+    let p0 = b.Emit(0, Const (ConstVal.CFloat 0.0), [||])
+    let n0 = b.Emit(0, Const (ConstVal.CFloat -0.0), [||])
+    let t1 = b.Emit(0, Const (ConstVal.CFloat 1e-12), [||])
+    let t2 = b.Emit(0, Const (ConstVal.CFloat 2e-12), [||])
+    let h1 = b.Emit(0, Const (ConstVal.CFloat 1e15), [||])
+    let h2 = b.Emit(0, Const (ConstVal.CFloat (1e15 + 1.0)), [||])
+    let s1 = b.Emit(0, FAdd, [| p0; n0 |])
+    let s2 = b.Emit(0, FAdd, [| t1; t2 |])
+    let s3 = b.Emit(0, FAdd, [| h1; h2 |])
+    let s4 = b.Emit(0, FAdd, [| s1; s2 |])
+    let s5 = b.Emit(0, FAdd, [| s4; s3 |])
+    b.Term(0, Return (ValueSome s5))
+    let gvnFn = Pipeline.withVerify "GVN-float-bits" (Gvn.run mockTraits) (b.Build(0))
+    let gvnBlk = match DenseMap.tryGet gvnFn.Blocks (BlockId.ofIndex 0) with ValueSome x -> x | ValueNone -> failwith "missing"
+    let floatConstCount =
+        gvnBlk.Instrs
+        |> Array.filter (fun i -> match i.Op with Const (ConstVal.CFloat _) -> true | _ -> false)
+        |> Array.length
+
+    // 2. IEEE-754 signed-zero FMin / FMax
+    let fminPN = SsaGraph.evalConstOp mockTraits FMin [| ConstVal.CFloat 0.0; ConstVal.CFloat -0.0 |]
+    let fminNP = SsaGraph.evalConstOp mockTraits FMin [| ConstVal.CFloat -0.0; ConstVal.CFloat 0.0 |]
+    let fmaxNP = SsaGraph.evalConstOp mockTraits FMax [| ConstVal.CFloat -0.0; ConstVal.CFloat 0.0 |]
+    let fmaxPN = SsaGraph.evalConstOp mockTraits FMax [| ConstVal.CFloat 0.0; ConstVal.CFloat -0.0 |]
+    let isNegZeroVal = function ValueSome (ConstVal.CFloat f) -> SsaGraph.isFloatNegZero f | _ -> false
+    let isPosZeroVal = function ValueSome (ConstVal.CFloat f) -> f = 0.0 && not (SsaGraph.isFloatNegZero f) | _ -> false
+
+    // 3. Exact single-rounded FMA constant folding (no double rounding!)
+    //    (1 + 2^-52) * (1 - 2^-52) - 1 = -2^-104 (exact FMA), whereas double-rounded (a*b)+c = 0.0!
+    let eps = System.BitConverter.Int64BitsToDouble(0x3CB0000000000000L) // 2^-52
+    let fmaA = 1.0 + eps
+    let fmaB = 1.0 - eps
+    let fmaFolded = SsaGraph.evalConstOp mockTraits Fma [| ConstVal.CFloat fmaA; ConstVal.CFloat fmaB; ConstVal.CFloat -1.0 |]
+    let doubleRounded = fmaA * fmaB + (-1.0)
+    let fmaExactOk =
+        doubleRounded = 0.0
+        && match fmaFolded with
+           | ValueSome (ConstVal.CFloat r) -> r <> 0.0 && r = System.Math.FusedMultiplyAdd(fmaA, fmaB, -1.0)
+           | _ -> false
+
+    expect "Wave1 Bug5: exact IEEE-754 floatBits hashing (-0/+0/tiny/huge), signed-zero FMin/FMax, single-rounded FMA"
+        (fpPos0 <> fpNeg0 && fpTiny1 <> fpTiny2 && fpSub1 <> fpSub2 && fpHuge1 <> fpHuge2 && fpGig1 <> fpGig2
+         && floatConstCount = 6
+         && isNegZeroVal fminPN && isNegZeroVal fminNP
+         && isPosZeroVal fmaxNP && isPosZeroVal fmaxPN
+         && fmaExactOk)
+
+let private testWave1SsaVerifierDetailedAndPipelineEnforcement () =
+    // 1. EntryBlockHasPhis
+    let b1 = FuncBuilder(mockTraits, 1)
+    let p1 = b1.Param()
+    ignore (b1.Phi(0, [ (0, p1) ]))
+    b1.Term(0, Return (ValueSome p1))
+    let errEntryPhi = SsaGraph.verifyDetailed (b1.Build(0))
+    let caughtEntryPhi = errEntryPhi |> List.exists (function EntryBlockHasPhis _ -> true | _ -> false)
+
+    // 2. PhiMissingPredecessor (the exact gap in old SsaGraph.verify!)
+    let b2 = FuncBuilder(mockTraits, 4)
+    let cond = b2.Param()
+    let c1 = b2.Emit(0, Const (ConstVal.CInt 1L), [||])
+    b2.Term(0, Branch(cond, BlockId.ofIndex 1, BlockId.ofIndex 2))
+    b2.Term(1, Jump (BlockId.ofIndex 3))
+    b2.Term(2, Jump (BlockId.ofIndex 3))
+    let badPhi = b2.Phi(3, [ (1, c1) ]) // missing predecessor B2!
+    b2.Term(3, Return (ValueSome badPhi))
+    let errMissingPred = SsaGraph.verifyDetailed (b2.Build(0))
+    let caughtMissingPred = errMissingPred |> List.exists (function PhiMissingPredecessor _ -> true | _ -> false)
+
+    // 3. PhiDuplicatePredecessor
+    let b3 = FuncBuilder(mockTraits, 3)
+    let cond3 = b3.Param()
+    let c3 = b3.Emit(0, Const (ConstVal.CInt 3L), [||])
+    b3.Term(0, Branch(cond3, BlockId.ofIndex 1, BlockId.ofIndex 2))
+    b3.Term(1, Jump (BlockId.ofIndex 2))
+    let dupPhi = b3.Phi(2, [ (0, c3); (1, c3); (1, c3) ]) // duplicate pred B1!
+    b3.Term(2, Return (ValueSome dupPhi))
+    let errDupPred = SsaGraph.verifyDetailed (b3.Build(0))
+    let caughtDupPred = errDupPred |> List.exists (function PhiDuplicatePredecessor _ -> true | _ -> false)
+
+    // 4. DuplicateDefinition
+    let b4 = FuncBuilder(mockTraits, 1)
+    let p4 = b4.Param()
+    let v4 = b4.Emit(0, Const (ConstVal.CInt 1L), [||])
+    let fn4 = b4.Build(0)
+    let blk4 = match DenseMap.tryGet fn4.Blocks (BlockId.ofIndex 0) with ValueSome x -> x | ValueNone -> failwith "missing"
+    let dupIns = { blk4.Instrs.[0] with Id = InstrId.ofIndex 99 } // same Dst v4!
+    let blocks4 = DenseMap.createForBlocks 1
+    DenseMap.set blocks4 (BlockId.ofIndex 0) { blk4 with Instrs = [| blk4.Instrs.[0]; dupIns |]; Term = Return (ValueSome p4) }
+    let errDupDef = SsaGraph.verifyDetailed { fn4 with Blocks = blocks4 }
+    let caughtDupDef = errDupDef |> List.exists (function DuplicateDefinition _ -> true | _ -> false)
+
+    // 5. WrongArity (Add with 1 operand)
+    let b5 = FuncBuilder(mockTraits, 1)
+    let p5 = b5.Param()
+    let badAdd = b5.Emit(0, Add, [| p5 |]) // arity 1 instead of 2!
+    b5.Term(0, Return (ValueSome badAdd))
+    let errArity = SsaGraph.verifyDetailed (b5.Build(0))
+    let caughtArity = errArity |> List.exists (function WrongArity _ -> true | _ -> false)
+
+    // 6. RegClassMismatch (FAdd rc=1 consuming arg of rc=0)
+    let b6 = FuncBuilder(mockTraits, 1)
+    let intP = b6.Param(regClass = 0)
+    let fltP = b6.Param(regClass = 1)
+    let badFAdd = b6.Emit(0, FAdd, [| intP; fltP |], regClass = 1)
+    b6.Term(0, Return (ValueSome badFAdd))
+    let errRc = SsaGraph.verifyDetailed (b6.Build(0))
+    let caughtRc = errRc |> List.exists (function RegClassMismatch _ -> true | _ -> false)
+
+    // 7. UseNotDominated (use in B2 of value defined in sibling B1)
+    let b7 = FuncBuilder(mockTraits, 3)
+    let c7 = b7.Param()
+    b7.Term(0, Branch(c7, BlockId.ofIndex 1, BlockId.ofIndex 2))
+    let onlyInB1 = b7.Emit(1, Const (ConstVal.CInt 7L), [||])
+    b7.Term(1, Return (ValueSome onlyInB1))
+    let badUse = b7.Emit(2, Add, [| onlyInB1; onlyInB1 |])
+    b7.Term(2, Return (ValueSome badUse))
+    let errDom = SsaGraph.verifyDetailed (b7.Build(0))
+    let caughtDom = errDom |> List.exists (function UseNotDominated _ -> true | _ -> false)
+
+    // 8. Pipeline.VerifyAfterEveryPass = true throws loudly naming the exact corrupting pass!
+    let validFn =
+        let bv = FuncBuilder(mockTraits, 1)
+        let pv = bv.Param()
+        bv.Term(0, Return (ValueSome pv))
+        bv.Build(0)
+    let corruptingPass : Pass<SsaFunc<MockTargetOp>> = fun _ -> b5.Build(0)
+    let pipelineThrewWithPassName =
+        try
+            ignore (Pipeline.composeNamedVerified true [| Pipeline.named "BrokenTestPass" corruptingPass |] validFn)
+            false
+        with ex ->
+            ex.Message.Contains("after:BrokenTestPass") && ex.Message.Contains("WrongArity")
+
+    // Also confirm standardOptPipeline VerifyAfterEveryPass = true rejects bad input immediately!
+    let stdInputRejected =
+        try
+            ignore (Pipeline.standardOptPipeline { Pipeline.defaultOptConfig mockTraits with VerifyAfterEveryPass = true } (b2.Build(0)))
+            false
+        with ex ->
+            ex.Message.Contains("input") && ex.Message.Contains("PhiMissingPredecessor")
+
+    expect "Wave1 Verifier: verifyDetailed catches entry-phi, missing/dup pred, dup-def, arity, RegClass, dom + Pipeline hard failure"
+        (caughtEntryPhi && caughtMissingPred && caughtDupPred && caughtDupDef
+         && caughtArity && caughtRc && caughtDom
+         && pipelineThrewWithPassName && stdInputRejected)
 
 let runAll () : int =
     printfn "\n  Rbt.Compiler.Core SSA Opt / Schedule / RegAlloc Tests"
@@ -2253,3 +2643,9 @@ let runAll () : int =
     + testMemOptSoundnessNegativesAliasBarrierAndLoop ()
     + testScheduleCostModelStallReductionSlackAndPressure ()
     + testPipelineBatch2ComposableInterleaving ()
+    + testWave1Bug1StrictFmaPipelineDefault ()
+    + testWave1Bug2MemOptCrossRegClassNegative ()
+    + testWave1Bug3UnsignedCmpAndNarrowIntWidths ()
+    + testWave1Bug4SccpXorBoolFoldsToCBoolFalse ()
+    + testWave1Bug5ExactFloatHashSignedZeroAndFma ()
+    + testWave1SsaVerifierDetailedAndPipelineEnforcement ()

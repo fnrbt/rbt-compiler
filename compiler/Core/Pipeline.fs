@@ -24,6 +24,7 @@ type OptPipelineConfig<'CustomOp> =
       DceCfgConfig: DceCfgConfig
       EnableInstCombine: bool
       EnableMemOpt: bool
+      VerifyAfterEveryPass: bool
       CostModel: CostModel<CoreOp<'CustomOp>> voption
       ScheduleCostModel: OpCostModel<'CustomOp> voption
       MaxFixpointIters: int }
@@ -39,9 +40,36 @@ module Pipeline =
           DceCfgConfig = DceCfg.defaultConfig
           EnableInstCombine = true
           EnableMemOpt = true
+          VerifyAfterEveryPass = false
           CostModel = ValueNone
           ScheduleCostModel = ValueNone
           MaxFixpointIters = 4 }
+
+    /// Run `SsaGraph.verifyDetailed` and throw a detailed failure if any invariant is violated.
+    let verifyOrFail (stageName: string) (fn: SsaFunc<'CustomOp>) : SsaFunc<'CustomOp> =
+        let errs = SsaGraph.verifyDetailed fn
+        if not (List.isEmpty errs) then
+            failwith (SsaGraph.formatVerifyFailure stageName errs)
+        fn
+
+    /// Wrap an SSA pass so IR is verified both before (`before:<name>`) and after (`after:<name>`).
+    let withVerify (passName: string) (p: Pass<SsaFunc<'CustomOp>>) : Pass<SsaFunc<'CustomOp>> =
+        fun fn ->
+            ignore (verifyOrFail ("before:" + passName) fn)
+            let next = p fn
+            verifyOrFail ("after:" + passName) next
+
+    /// Compose an array of named SSA passes with optional per-pass hard IR verification.
+    let composeNamedVerified (verify: bool) (passes: NamedPass<SsaFunc<'CustomOp>>[]) : Pass<SsaFunc<'CustomOp>> =
+        fun fn ->
+            let mutable cur = if verify then verifyOrFail "input" fn else fn
+            let mutable i = 0
+            while i < passes.Length do
+                cur <- passes.[i].Run cur
+                if verify then
+                    cur <- verifyOrFail ("after:" + passes.[i].Name) cur
+                i <- i + 1
+            cur
 
     // =========================================================================
     // Composable À La Carte Pass Constructors
@@ -220,20 +248,30 @@ module Pipeline =
     /// Standard end-to-end Core SSA optimization pipeline:
     /// Runs `fixpoint MaxFixpointIters` over (SCCP -> InstCombine -> DCE+CFG -> GVN -> LICM -> MemOpt -> DCE+CFG),
     /// followed by instruction scheduling if `CostModel` or `ScheduleCostModel` is configured.
+    /// When `cfg.VerifyAfterEveryPass = true`, runs `SsaGraph.verifyDetailed` before & after EVERY pass
+    /// and fails loudly with the exact pass name and `VerifyError` list.
     let standardOptPipeline (cfg: OptPipelineConfig<'CustomOp>) : Pass<SsaFunc<'CustomOp>> =
+        let verify = cfg.VerifyAfterEveryPass
+        let wrap (name: string) (p: Pass<SsaFunc<'CustomOp>>) : Pass<SsaFunc<'CustomOp>> =
+            if verify then withVerify name p else p
         let coreRound =
             composeAll
-                [| sccpWith cfg.Traits cfg.SccpConfig
-                   whenEnabled cfg.EnableInstCombine (instCombineWith cfg.Traits cfg.InstCombineConfig)
-                   dceCfgWith cfg.Traits cfg.DceCfgConfig
-                   gvnWith cfg.Traits cfg.GvnConfig
-                   licmWith cfg.Traits cfg.LicmConfig
-                   whenEnabled cfg.EnableMemOpt (memOptWith cfg.MemOptConfig)
-                   dceCfgWith cfg.Traits cfg.DceCfgConfig |]
+                [| wrap "SCCP" (sccpWith cfg.Traits cfg.SccpConfig)
+                   whenEnabled cfg.EnableInstCombine (wrap "InstCombine" (instCombineWith cfg.Traits cfg.InstCombineConfig))
+                   wrap "DCE+CFG" (dceCfgWith cfg.Traits cfg.DceCfgConfig)
+                   wrap "GVN" (gvnWith cfg.Traits cfg.GvnConfig)
+                   wrap "LICM" (licmWith cfg.Traits cfg.LicmConfig)
+                   whenEnabled cfg.EnableMemOpt (wrap "MemOpt" (memOptWith cfg.MemOptConfig))
+                   wrap "DCE+CFG (post-opt)" (dceCfgWith cfg.Traits cfg.DceCfgConfig) |]
         let optFixpoint = fixpointByFingerprint cfg.MaxFixpointIters (SsaGraph.fingerprint cfg.Traits) coreRound
-        match cfg.CostModel with
-        | ValueSome cm -> compose optFixpoint (scheduleWith cm)
-        | ValueNone ->
-            match cfg.ScheduleCostModel with
-            | ValueSome cm -> compose optFixpoint (scheduleOpCost cm)
-            | ValueNone -> optFixpoint
+        let full =
+            match cfg.CostModel with
+            | ValueSome cm -> compose optFixpoint (wrap "Schedule" (scheduleWith cm))
+            | ValueNone ->
+                match cfg.ScheduleCostModel with
+                | ValueSome cm -> compose optFixpoint (wrap "Schedule" (scheduleOpCost cm))
+                | ValueNone -> optFixpoint
+        if verify then
+            fun fn -> full (verifyOrFail "input" fn)
+        else
+            full

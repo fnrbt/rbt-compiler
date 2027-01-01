@@ -113,8 +113,11 @@ module Schedule =
         { Latency = fun op ->
             match op with
             | Const _ | Copy | Add | Sub | Neg | BitNot | And | Or | Xor | Shl | LShr | AShr
-            | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | Select | Min | Max
-            | Trunc _ | Cast _ -> 1
+            | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe
+            | Select | Min | Max | Trunc _ | SExt _ | ZExt _ | Cast _ | BitCast _ | IntUn _ -> 1
+            | IntBin(_, (IntBinOp.SDiv | IntBinOp.SRem | IntBinOp.UDiv | IntBinOp.URem)) -> 18
+            | IntBin(_, IntBinOp.Mul) -> 4
+            | IntBin _ -> 1
             | Mul | FAdd | FSub | FMul | FNeg | Fma | FMin | FMax | FClamp
             | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe -> 4
             | SDiv | SRem | UDiv | URem | FDiv -> 18
@@ -142,8 +145,11 @@ module Schedule =
         { Latency = fun op ->
             match op with
             | Const _ | Copy | Add | Sub | Neg | BitNot | And | Or | Xor | Shl | LShr | AShr
-            | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | Select | Min | Max
-            | Trunc _ | Cast _ -> 1
+            | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe
+            | Select | Min | Max | Trunc _ | SExt _ | ZExt _ | Cast _ | BitCast _ | IntUn _ -> 1
+            | IntBin(_, (IntBinOp.SDiv | IntBinOp.SRem | IntBinOp.UDiv | IntBinOp.URem)) -> 18
+            | IntBin(_, IntBinOp.Mul) -> 3
+            | IntBin _ -> 1
             | Mul -> 3
             | FAdd | FSub | FMul | FNeg | FMin | FMax | FClamp
             | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe -> 3
@@ -168,9 +174,12 @@ module Schedule =
     let defaultGpuCostModel : OpCostModel<'CustomOp> =
         { Latency = fun op ->
             match op with
-            | Const _ | Copy | Trunc _ | Cast _ -> 1
+            | Const _ | Copy | Trunc _ | SExt _ | ZExt _ | Cast _ | BitCast _ -> 1
             | Add | Sub | Neg | BitNot | And | Or | Xor | Shl | LShr | AShr
-            | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | Select | Min | Max -> 4
+            | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe | UCmpLt | UCmpLe | UCmpGt | UCmpGe
+            | Select | Min | Max | IntUn _ -> 4
+            | IntBin(_, (IntBinOp.SDiv | IntBinOp.SRem | IntBinOp.UDiv | IntBinOp.URem)) -> 24
+            | IntBin _ -> 4
             | Mul | FAdd | FSub | FMul | FNeg | Fma | FMin | FMax | FClamp
             | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe -> 4
             | SDiv | SRem | UDiv | URem | FDiv -> 24

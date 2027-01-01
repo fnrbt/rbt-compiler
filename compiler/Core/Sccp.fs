@@ -29,7 +29,7 @@ module Sccp =
     let defaultConfig : SccpConfig =
         { EnableAlgebraic = true
           EnableStrengthReduction = true
-          EnableFmaFusion = true }
+          EnableFmaFusion = false }
 
     let private meet (a: LatticeVal) (b: LatticeVal) : LatticeVal =
         match a, b with
@@ -183,6 +183,62 @@ module Sccp =
             | ValueNone -> ()
             b <- b + 1
 
+        // Precompute structurally known-boolean VRegs so Xor(x, x) on bool folds to CBool false (never CInt 0L).
+        let isBoolVReg = Array.zeroCreate<byte> vCount
+        let mutable boolChanged = true
+        let mutable boolIters = 0
+        let boolLimit = if n > 8 then n else 8
+        while boolChanged && boolIters < boolLimit do
+            boolChanged <- false
+            boolIters <- boolIters + 1
+            b <- 0
+            while b < n do
+                match DenseMap.tryGet fn.Blocks (BlockId.ofIndex b) with
+                | ValueSome blk ->
+                    let mutable pi = 0
+                    while pi < blk.Phis.Length do
+                        let phi = blk.Phis.[pi]
+                        let ri = VRegId.index phi.Result
+                        if ri >= 0 && ri < vCount && isBoolVReg.[ri] = 0uy && phi.Incoming.Length > 0 then
+                            let mutable allBool = true
+                            let mutable k = 0
+                            while allBool && k < phi.Incoming.Length do
+                                let iv = VRegId.index phi.Incoming.[k].Value
+                                if iv < 0 || iv >= vCount || isBoolVReg.[iv] = 0uy then allBool <- false
+                                k <- k + 1
+                            if allBool then
+                                isBoolVReg.[ri] <- 1uy
+                                boolChanged <- true
+                        pi <- pi + 1
+                    let mutable ii = 0
+                    while ii < blk.Instrs.Length do
+                        let ins = blk.Instrs.[ii]
+                        if VRegId.isValid ins.Dst then
+                            let di = VRegId.index ins.Dst
+                            if di >= 0 && di < vCount && isBoolVReg.[di] = 0uy then
+                                let argBool (idx: int) =
+                                    idx < ins.Args.Length
+                                    && let av = VRegId.index ins.Args.[idx] in av >= 0 && av < vCount && isBoolVReg.[av] <> 0uy
+                                let producesBool =
+                                    match ins.Op with
+                                    | Const (ConstVal.CBool _)
+                                    | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe
+                                    | UCmpLt | UCmpLe | UCmpGt | UCmpGe
+                                    | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe -> true
+                                    | IntBin(_, (IntBinOp.CmpEq | IntBinOp.CmpNe | IntBinOp.CmpLt | IntBinOp.CmpLe | IntBinOp.CmpGt | IntBinOp.CmpGe | IntBinOp.UCmpLt | IntBinOp.UCmpLe | IntBinOp.UCmpGt | IntBinOp.UCmpGe)) -> true
+                                    | Copy | BitNot -> argBool 0
+                                    | IntUn(_, IntUnOp.BitNot) -> argBool 0
+                                    | And | Or | Xor -> argBool 0 || argBool 1
+                                    | IntBin(_, (IntBinOp.And | IntBinOp.Or | IntBinOp.Xor)) -> argBool 0 || argBool 1
+                                    | Select -> argBool 1 && argBool 2
+                                    | _ -> false
+                                if producesBool then
+                                    isBoolVReg.[di] <- 1uy
+                                    boolChanged <- true
+                        ii <- ii + 1
+                | ValueNone -> ()
+                b <- b + 1
+
         // Lattice state: initialize all VRegs to Top, params to Bottom
         let lat = Array.create vCount LatticeVal.Top
         let inSsaWl = Array.zeroCreate<byte> vCount
@@ -271,21 +327,37 @@ module Sccp =
                         let sameBin =
                             ins.Args.Length = 2
                             && VRegId.index ins.Args.[0] = VRegId.index ins.Args.[1]
+                        let isArg0Bool () =
+                            match argVal 0 with
+                            | LatticeVal.Const (ConstVal.CBool _) -> true
+                            | _ ->
+                                let v0 = VRegId.index ins.Args.[0]
+                                v0 >= 0 && v0 < vCount && isBoolVReg.[v0] <> 0uy
                         let absorbed =
                             if sameBin then
                                 match ins.Op with
-                                | Sub | Xor -> ValueSome (LatticeVal.Const (ConstVal.CInt 0L))
-                                | CmpEq | CmpLe | CmpGe -> ValueSome (LatticeVal.Const (ConstVal.CBool true))
-                                | CmpNe | CmpLt | CmpGt -> ValueSome (LatticeVal.Const (ConstVal.CBool false))
+                                | Sub | IntBin(_, IntBinOp.Sub) -> ValueSome (LatticeVal.Const (ConstVal.CInt 0L))
+                                | Xor | IntBin(_, IntBinOp.Xor) ->
+                                    if isArg0Bool () then ValueSome (LatticeVal.Const (ConstVal.CBool false))
+                                    else ValueSome (LatticeVal.Const (ConstVal.CInt 0L))
+                                | CmpEq | CmpLe | CmpGe | UCmpLe | UCmpGe
+                                | IntBin(_, (IntBinOp.CmpEq | IntBinOp.CmpLe | IntBinOp.CmpGe | IntBinOp.UCmpLe | IntBinOp.UCmpGe)) ->
+                                    ValueSome (LatticeVal.Const (ConstVal.CBool true))
+                                | CmpNe | CmpLt | CmpGt | UCmpLt | UCmpGt
+                                | IntBin(_, (IntBinOp.CmpNe | IntBinOp.CmpLt | IntBinOp.CmpGt | IntBinOp.UCmpLt | IntBinOp.UCmpGt)) ->
+                                    ValueSome (LatticeVal.Const (ConstVal.CBool false))
                                 | _ -> ValueNone
                             elif ins.Args.Length = 2 then
                                 match ins.Op, argVal 0, argVal 1 with
                                 | Mul, LatticeVal.Const (ConstVal.CInt 0L), _ | Mul, _, LatticeVal.Const (ConstVal.CInt 0L) -> ValueSome (LatticeVal.Const (ConstVal.CInt 0L))
+                                | IntBin(_, IntBinOp.Mul), LatticeVal.Const (ConstVal.CInt 0L), _ | IntBin(_, IntBinOp.Mul), _, LatticeVal.Const (ConstVal.CInt 0L) -> ValueSome (LatticeVal.Const (ConstVal.CInt 0L))
                                 | And, LatticeVal.Const (ConstVal.CInt 0L), _ | And, _, LatticeVal.Const (ConstVal.CInt 0L) -> ValueSome (LatticeVal.Const (ConstVal.CInt 0L))
+                                | IntBin(_, IntBinOp.And), LatticeVal.Const (ConstVal.CInt 0L), _ | IntBin(_, IntBinOp.And), _, LatticeVal.Const (ConstVal.CInt 0L) -> ValueSome (LatticeVal.Const (ConstVal.CInt 0L))
                                 | And, LatticeVal.Const (ConstVal.CBool false), _ | And, _, LatticeVal.Const (ConstVal.CBool false) -> ValueSome (LatticeVal.Const (ConstVal.CBool false))
                                 | Or, LatticeVal.Const (ConstVal.CInt -1L), _ | Or, _, LatticeVal.Const (ConstVal.CInt -1L) -> ValueSome (LatticeVal.Const (ConstVal.CInt -1L))
                                 | Or, LatticeVal.Const (ConstVal.CBool true), _ | Or, _, LatticeVal.Const (ConstVal.CBool true) -> ValueSome (LatticeVal.Const (ConstVal.CBool true))
                                 | Shl, LatticeVal.Const (ConstVal.CInt 0L), _ | LShr, LatticeVal.Const (ConstVal.CInt 0L), _ | AShr, LatticeVal.Const (ConstVal.CInt 0L), _ -> ValueSome (LatticeVal.Const (ConstVal.CInt 0L))
+                                | IntBin(_, (IntBinOp.Shl | IntBinOp.LShr | IntBinOp.AShr)), LatticeVal.Const (ConstVal.CInt 0L), _ -> ValueSome (LatticeVal.Const (ConstVal.CInt 0L))
                                 | _ -> ValueNone
                             else ValueNone
 
@@ -413,6 +485,7 @@ module Sccp =
 
         // Estimate extra vreg capacity for strength-reduced constants
         let extraCap = fn.VRegCount * 2 + 256
+        let origRegClasses = SsaGraph.collectRegClasses fn
         let defOf = DenseMap.createForVRegs extraCap
         let constOf = DenseMap.createForVRegs extraCap
         let repl = DenseMap.createForVRegs extraCap
@@ -437,6 +510,32 @@ module Sccp =
             match DenseMap.tryGet constOf (SsaGraph.resolveAlias repl v) with
             | ValueSome (ConstVal.CBool b) -> ValueSome b
             | _ -> ValueNone
+
+        let rec isKnownBoolDepth (depth: int) (v: VRegId) : bool =
+            if depth > 8 then false
+            else
+                match tryGetBoolConst v with
+                | ValueSome _ -> true
+                | ValueNone ->
+                    match lookupDef v with
+                    | ValueSome d ->
+                        match d.Op with
+                        | Const (ConstVal.CBool _)
+                        | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe
+                        | UCmpLt | UCmpLe | UCmpGt | UCmpGe
+                        | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe -> true
+                        | IntBin(_, (IntBinOp.CmpEq | IntBinOp.CmpNe | IntBinOp.CmpLt | IntBinOp.CmpLe | IntBinOp.CmpGt | IntBinOp.CmpGe | IntBinOp.UCmpLt | IntBinOp.UCmpLe | IntBinOp.UCmpGt | IntBinOp.UCmpGe)) -> true
+                        | Copy | BitNot | IntUn(_, IntUnOp.BitNot) when d.Args.Length = 1 ->
+                            isKnownBoolDepth (depth + 1) d.Args.[0]
+                        | And | Or | Xor
+                        | IntBin(_, (IntBinOp.And | IntBinOp.Or | IntBinOp.Xor)) when d.Args.Length = 2 ->
+                            isKnownBoolDepth (depth + 1) d.Args.[0] || isKnownBoolDepth (depth + 1) d.Args.[1]
+                        | Select when d.Args.Length = 3 ->
+                            isKnownBoolDepth (depth + 1) d.Args.[1] && isKnownBoolDepth (depth + 1) d.Args.[2]
+                        | _ -> false
+                    | ValueNone -> false
+
+        let isKnownBool (v: VRegId) : bool = isKnownBoolDepth 0 v
 
         let cfg = SsaGraph.toCfgView fn
         let order = Cfg.rpo cfg
@@ -468,7 +567,7 @@ module Sccp =
                                   Dst = phi.Result
                                   Args = [||]
                                   Effect = Pure
-                                  RegClass = 0 }
+                                  RegClass = DenseMap.getOr origRegClasses phi.Result 0 }
                             extraPrefix.[extraPrefixCount] <- cIns
                             extraPrefixCount <- extraPrefixCount + 1
                             DenseMap.set defOf phi.Result cIns
@@ -692,12 +791,43 @@ module Sccp =
                                             | _ -> ()
                                     | Xor when rewritten.Args.Length = 2 ->
                                         if VRegId.index rewritten.Args.[0] = VRegId.index rewritten.Args.[1] then
-                                            rewritten <- { rewritten with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
+                                            let zeroConst =
+                                                if isKnownBool rewritten.Args.[0] then ConstVal.CBool false
+                                                else ConstVal.CInt 0L
+                                            rewritten <- { rewritten with Op = Const zeroConst; Args = [||]; Effect = Pure }
                                         else
                                             match tryGetIntConst rewritten.Args.[0], tryGetIntConst rewritten.Args.[1] with
                                             | _, ValueSome 0L -> elidedToCopy <- ValueSome rewritten.Args.[0]
                                             | ValueSome 0L, _ -> elidedToCopy <- ValueSome rewritten.Args.[1]
+                                            | _ ->
+                                                match tryGetBoolConst rewritten.Args.[0], tryGetBoolConst rewritten.Args.[1] with
+                                                | _, ValueSome false -> elidedToCopy <- ValueSome rewritten.Args.[0]
+                                                | ValueSome false, _ -> elidedToCopy <- ValueSome rewritten.Args.[1]
+                                                | _, ValueSome true ->
+                                                    rewritten <- { rewritten with Op = BitNot; Args = [| rewritten.Args.[0] |]; Effect = Pure }
+                                                | ValueSome true, _ ->
+                                                    rewritten <- { rewritten with Op = BitNot; Args = [| rewritten.Args.[1] |]; Effect = Pure }
+                                                | _ -> ()
+                                    | IntBin(w, IntBinOp.Xor) when rewritten.Args.Length = 2 ->
+                                        if VRegId.index rewritten.Args.[0] = VRegId.index rewritten.Args.[1] then
+                                            let zeroConst =
+                                                if isKnownBool rewritten.Args.[0] then ConstVal.CBool false
+                                                else ConstVal.CInt 0L
+                                            rewritten <- { rewritten with Op = Const zeroConst; Args = [||]; Effect = Pure }
+                                    | IntBin(w, ((IntBinOp.Shl | IntBinOp.LShr) as shiftOp)) when rewritten.Args.Length = 2 ->
+                                        let bw = int64 (IntWidth.bits w)
+                                        match tryGetIntConst rewritten.Args.[1] with
+                                        | ValueSome 0L -> elidedToCopy <- ValueSome rewritten.Args.[0]
+                                        | ValueSome k2 when k2 > 0L && k2 < bw ->
+                                            match lookupDef rewritten.Args.[0] with
+                                            | ValueSome d when d.Op = IntBin(w, shiftOp) && d.Args.Length = 2 ->
+                                                match tryGetIntConst d.Args.[1] with
+                                                | ValueSome k1 when k1 >= 0L && k1 + k2 < bw ->
+                                                    let sReg = emitConst (ConstVal.CInt (k1 + k2)) rewritten.RegClass
+                                                    rewritten <- { rewritten with Op = IntBin(w, shiftOp); Args = [| d.Args.[0]; sReg |]; Effect = Pure }
+                                                | _ -> ()
                                             | _ -> ()
+                                        | _ -> ()
                                     | (Shl | LShr | AShr) as shiftOp when rewritten.Args.Length = 2 ->
                                         match tryGetIntConst rewritten.Args.[1] with
                                         | ValueSome 0L -> elidedToCopy <- ValueSome rewritten.Args.[0]
@@ -773,6 +903,6 @@ module Sccp =
                 Blocks = newBlocks }
         SsaGraph.substituteVRegs repl updated
 
-    /// Run SCCP with default configuration (algebraic + strength reduction + FMA fusion enabled).
+    /// Run SCCP with default configuration (algebraic + strength reduction enabled; strict IEEE-754 FMA fusion off by default).
     let run (traits: OpTraits<'CustomOp>) (fn: SsaFunc<'CustomOp>) : SsaFunc<'CustomOp> =
         runWithConfig traits defaultConfig fn

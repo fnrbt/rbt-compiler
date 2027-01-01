@@ -1341,6 +1341,23 @@ let private spillLoad (dst: Reg) (offset: int) =
 let private spillStore (offset: int) (src: Reg) =
     SpillStore(offset, src)
 
+/// Legacy compatibility flag: when false (default), referencing an unallocated VReg in
+/// `loadAtom`/`loadAtomTo` throws a hard internal compiler error instead of silently allocating
+/// an uninitialized stack slot. Set `RBT_ALLOW_UNALLOCATED_VREG=1` only for legacy debugging.
+let mutable allowUnallocatedVRegFallback =
+    match System.Environment.GetEnvironmentVariable("RBT_ALLOW_UNALLOCATED_VREG") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
+/// Post-RA & calling-convention verifier toggle (enabled by default; set `RBT_POST_RA_VERIFY=0` to disable).
+let mutable postRaVerifyEnabled =
+    match System.Environment.GetEnvironmentVariable("RBT_POST_RA_VERIFY") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+
+let private calleeSavedRegSet = Set.ofList calleeSavedAllocatableRegs
+let private callerSavedRegSetForVerify = Set.ofList callerSavedAllocatableRegs
+
 /// Load atom into RAX
 let loadAtom (ctx: AllocCtx) (atom: Atom) : S =
     match atom with
@@ -1353,7 +1370,8 @@ let loadAtom (ctx: AllocCtx) (atom: Atom) : S =
         | true, Stack offset ->
             spillLoad Reg.R0 offset
         | false, _ ->
-            // VReg not yet allocated — allocate on the stack as fallback
+            if not allowUnallocatedVRegFallback then
+                failwithf "ICE [LowCodeGen]: VReg %O used before allocation in '%s' (loadAtom)" vr CodegenThread.CurrentCompileFuncName
             eprintfn "WARNING: VReg %O not allocated in loadAtom, allocating fallback" vr
             let loc = allocate ctx vr
             match loc with
@@ -1371,7 +1389,8 @@ let inline private loadAtomToWith nil instr move spill (ctx: AllocCtx) (atom: At
             else move dest reg
         | true, Stack offset -> spill dest offset
         | false, _ ->
-            // VReg not yet allocated — allocate on the stack as fallback
+            if not allowUnallocatedVRegFallback then
+                failwithf "ICE [LowCodeGen]: VReg %O used before allocation in '%s' (loadAtomTo)" vr CodegenThread.CurrentCompileFuncName
             eprintfn "WARNING: VReg %O not allocated in loadAtomTo, allocating fallback" vr
             let loc = allocate ctx vr
             match loc with
@@ -3862,6 +3881,22 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
             ctx.SpillColors <-
                 Some { Colors = colors; Offsets = Array.zeroCreate count
                        RegisterBindings = System.Collections.Generic.HashSet(); PeakLive = peak }
+            // Verify zero live-range register interference on globalHomes assignments
+            if postRaVerifyEnabled && globalHomes then
+                let homes = System.Collections.Generic.Dictionary<VReg, PostRaVerify.AllocatedHome>(ctx.VRegLoc.Count)
+                for KeyValue(vr, loc) in ctx.VRegLoc do
+                    match loc with
+                    | InReg reg -> homes.[vr] <- PostRaVerify.RegHome reg
+                    | Stack off -> homes.[vr] <- PostRaVerify.StackHome off
+                let ltSpecs =
+                    values
+                    |> Array.map (fun sl ->
+                        { PostRaVerify.VReg = sl.VReg
+                          PostRaVerify.IsRoot = isRootReg sl.VReg
+                          PostRaVerify.Ranges = sl.Ranges.ToArray() })
+                let raErrs = PostRaVerify.verifyPlannedInterference CodegenThread.CurrentCompileFuncName homes ltSpecs
+                if not raErrs.IsEmpty then
+                    failwith (PostRaVerify.formatFailure ("planHomes:" + CodegenThread.CurrentCompileFuncName) raErrs)
             // At a collecting call a register root needs both a spill and
             // a reload. Prefer a colored stack location for these roots.
             for d = 0 to published.Length - 1 do
@@ -13766,6 +13801,34 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             saveCalleeRegs
             saveEntryExnChain ctx
         ]
+        // Post-RA & ABI callee-saved verifier
+        if postRaVerifyEnabled then
+            let homes = System.Collections.Generic.Dictionary<VReg, PostRaVerify.AllocatedHome>(ctx.VRegLoc.Count)
+            for KeyValue(vr, loc) in ctx.VRegLoc do
+                match loc with
+                | InReg reg -> homes.[vr] <- PostRaVerify.RegHome reg
+                | Stack off -> homes.[vr] <- PostRaVerify.StackHome off
+            let raErrs =
+                PostRaVerify.verifyRegAlloc
+                    func.Name
+                    ctx.IsMainEntry
+                    homes
+                    [||]
+                    ctx.VRegsLiveAcrossCalls
+                    ctx.AllocatedCallerSaved
+                    ctx.UsedCalleeSaved
+                    ctx.CalleeSaveSlots
+                    ctx.ExnChainSlot
+                    calleeSavedRegSet
+                    callerSavedRegSetForVerify
+            let epiErrs =
+                if Js.Asm.Target.current = Js.Asm.Target.Arch.X64 then
+                    let epilogueTree = seqList [ restoreEntryExnChain ctx; restoreCalleeRegs; Frame.leave () ]
+                    PostRaVerify.verifyPrologueEpilogueCalleeSaves func.Name ctx.CalleeSaveSlots prologue epilogueTree
+                else []
+            let allErrs = raErrs @ epiErrs
+            if not allErrs.IsEmpty then
+                failwith (PostRaVerify.formatFailure ("postRA:" + func.Name) allErrs)
         // Populate shared epilogue block
         jitFlattenS cfg epilogueBlock (restoreEntryExnChain ctx) |> ignore
         jitFlattenS cfg epilogueBlock restoreCalleeRegs |> ignore

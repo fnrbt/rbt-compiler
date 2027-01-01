@@ -41,6 +41,7 @@
     <Compile Include="FrontendLanguageTests.fs" />
     <Compile Include="NativeBuiltinsTests.fs" />
     <Compile Include="NativeHostTests.fs" />
+    <Compile Include="PostRaVerifyTests.fs" />
     <Compile Include="PpcEmuTests.fs" />
     <Compile Include="StaticScalarGlobalsTests.fs" />
     <Compile Include="HeapEntryRootsTests.fs" />

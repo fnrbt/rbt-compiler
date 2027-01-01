@@ -186,15 +186,28 @@ module InstCombine =
                 | ValueSome (ConstVal.CFloat f) -> ValueSome f
                 | _ -> ValueNone
 
-            let isKnownBool (v: VRegId) : bool =
-                match lookupDef v with
-                | ValueSome d ->
-                    match d.Op with
-                    | Const (ConstVal.CBool _)
-                    | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe
-                    | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe -> true
-                    | _ -> false
-                | ValueNone -> false
+            let rec isKnownBoolDepth (depth: int) (v: VRegId) : bool =
+                if depth > 8 then false
+                else
+                    match lookupDef v with
+                    | ValueSome d ->
+                        match d.Op with
+                        | Const (ConstVal.CBool _)
+                        | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe
+                        | UCmpLt | UCmpLe | UCmpGt | UCmpGe
+                        | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe -> true
+                        | IntBin(_, (IntBinOp.CmpEq | IntBinOp.CmpNe | IntBinOp.CmpLt | IntBinOp.CmpLe | IntBinOp.CmpGt | IntBinOp.CmpGe | IntBinOp.UCmpLt | IntBinOp.UCmpLe | IntBinOp.UCmpGt | IntBinOp.UCmpGe)) -> true
+                        | Copy | BitNot | IntUn(_, IntUnOp.BitNot) when d.Args.Length = 1 ->
+                            isKnownBoolDepth (depth + 1) d.Args.[0]
+                        | And | Or | Xor
+                        | IntBin(_, (IntBinOp.And | IntBinOp.Or | IntBinOp.Xor)) when d.Args.Length = 2 ->
+                            isKnownBoolDepth (depth + 1) d.Args.[0] || isKnownBoolDepth (depth + 1) d.Args.[1]
+                        | Select when d.Args.Length = 3 ->
+                            isKnownBoolDepth (depth + 1) d.Args.[1] && isKnownBoolDepth (depth + 1) d.Args.[2]
+                        | _ -> false
+                    | ValueNone -> false
+
+            let isKnownBool (v: VRegId) : bool = isKnownBoolDepth 0 v
 
             let allowContract =
                 config.EnableFmaFusion
@@ -719,15 +732,117 @@ module InstCombine =
                                             didRewrite <- true
                                         | _ -> ()
 
-                            // --- Integer Comparisons cmp(x, x) ---
-                            | CmpEq | CmpLe | CmpGe when cur.Args.Length = 2 ->
+                            // --- Integer Comparisons cmp(x, x) (signed & unsigned) ---
+                            | CmpEq | CmpLe | CmpGe | UCmpLe | UCmpGe when cur.Args.Length = 2 ->
                                 if sameVReg cur.Args.[0] cur.Args.[1] then
                                     cur <- { cur with Op = Const (ConstVal.CBool true); Args = [||]; Effect = Pure }
                                     didRewrite <- true
-                            | CmpNe | CmpLt | CmpGt when cur.Args.Length = 2 ->
+                            | CmpNe | CmpLt | CmpGt | UCmpLt | UCmpGt when cur.Args.Length = 2 ->
                                 if sameVReg cur.Args.[0] cur.Args.[1] then
                                     cur <- { cur with Op = Const (ConstVal.CBool false); Args = [||]; Effect = Pure }
                                     didRewrite <- true
+
+                            // --- Width-Explicit Integer Ops (W8 / W16 / W32 / W64) ---
+                            | IntUn(w, IntUnOp.Neg) when cur.Args.Length = 1 ->
+                                match lookupDef cur.Args.[0] with
+                                | ValueSome d when d.Op = IntUn(w, IntUnOp.Neg) && d.Args.Length = 1 ->
+                                    elided <- ValueSome d.Args.[0]
+                                | _ -> ()
+                            | IntUn(w, IntUnOp.BitNot) when cur.Args.Length = 1 ->
+                                match lookupDef cur.Args.[0] with
+                                | ValueSome d when d.Op = IntUn(w, IntUnOp.BitNot) && d.Args.Length = 1 ->
+                                    elided <- ValueSome d.Args.[0]
+                                | _ -> ()
+                            | IntBin(w, bop) when cur.Args.Length = 2 ->
+                                let a0 = cur.Args.[0]
+                                let a1 = cur.Args.[1]
+                                let bw = int64 (IntWidth.bits w)
+                                let mask = IntWidth.maskI64 w
+                                match bop with
+                                | IntBinOp.Add ->
+                                    match tryIntConst a0, tryIntConst a1 with
+                                    | _, ValueSome c when IntWidth.truncateUnsigned w c = 0L -> elided <- ValueSome a0
+                                    | ValueSome c, _ when IntWidth.truncateUnsigned w c = 0L -> elided <- ValueSome a1
+                                    | ValueSome _, ValueNone ->
+                                        cur <- { cur with Args = [| a1; a0 |] }
+                                        didRewrite <- true
+                                    | _ -> ()
+                                | IntBinOp.Sub ->
+                                    if sameVReg a0 a1 then
+                                        cur <- { cur with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
+                                        didRewrite <- true
+                                    else
+                                        match tryIntConst a1 with
+                                        | ValueSome c when IntWidth.truncateUnsigned w c = 0L -> elided <- ValueSome a0
+                                        | _ -> ()
+                                | IntBinOp.Mul ->
+                                    match tryIntConst a0, tryIntConst a1 with
+                                    | ValueSome c, _ when IntWidth.truncateUnsigned w c = 0L ->
+                                        cur <- { cur with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
+                                        didRewrite <- true
+                                    | _, ValueSome c when IntWidth.truncateUnsigned w c = 0L ->
+                                        cur <- { cur with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
+                                        didRewrite <- true
+                                    | _, ValueSome c when IntWidth.truncateUnsigned w c = 1L -> elided <- ValueSome a0
+                                    | ValueSome c, _ when IntWidth.truncateUnsigned w c = 1L -> elided <- ValueSome a1
+                                    | _ -> ()
+                                | IntBinOp.And ->
+                                    if sameVReg a0 a1 then elided <- ValueSome a0
+                                    else
+                                        match tryIntConst a0, tryIntConst a1 with
+                                        | ValueSome c, _ when (c &&& mask) = 0L ->
+                                            cur <- { cur with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
+                                            didRewrite <- true
+                                        | _, ValueSome c when (c &&& mask) = 0L ->
+                                            cur <- { cur with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
+                                            didRewrite <- true
+                                        | _, ValueSome c when (c &&& mask) = mask -> elided <- ValueSome a0
+                                        | ValueSome c, _ when (c &&& mask) = mask -> elided <- ValueSome a1
+                                        | _ -> ()
+                                | IntBinOp.Or ->
+                                    if sameVReg a0 a1 then elided <- ValueSome a0
+                                    else
+                                        match tryIntConst a0, tryIntConst a1 with
+                                        | _, ValueSome c when (c &&& mask) = 0L -> elided <- ValueSome a0
+                                        | ValueSome c, _ when (c &&& mask) = 0L -> elided <- ValueSome a1
+                                        | _ -> ()
+                                | IntBinOp.Xor ->
+                                    if sameVReg a0 a1 then
+                                        let zeroConst = if isKnownBool a0 then ConstVal.CBool false else ConstVal.CInt 0L
+                                        cur <- { cur with Op = Const zeroConst; Args = [||]; Effect = Pure }
+                                        didRewrite <- true
+                                    else
+                                        match tryIntConst a0, tryIntConst a1 with
+                                        | _, ValueSome c when (c &&& mask) = 0L -> elided <- ValueSome a0
+                                        | ValueSome c, _ when (c &&& mask) = 0L -> elided <- ValueSome a1
+                                        | _ -> ()
+                                | IntBinOp.Shl | IntBinOp.LShr | IntBinOp.AShr ->
+                                    // Width-strict shift combining: ONLY when c1 + c2 < IntWidth.bits w!
+                                    match tryIntConst a0, tryIntConst a1 with
+                                    | _, ValueSome 0L -> elided <- ValueSome a0
+                                    | ValueSome c, _ when IntWidth.truncateUnsigned w c = 0L ->
+                                        cur <- { cur with Op = Const (ConstVal.CInt 0L); Args = [||]; Effect = Pure }
+                                        didRewrite <- true
+                                    | _, ValueSome c2 when config.EnableReassociation && c2 >= 0L && c2 < bw ->
+                                        match lookupDef a0 with
+                                        | ValueSome d0 when d0.Op = cur.Op && d0.Args.Length = 2 ->
+                                            match tryIntConst d0.Args.[1] with
+                                            | ValueSome c1 when c1 >= 0L && c1 + c2 < bw ->
+                                                let cNew = emitConst (ConstVal.CInt (c1 + c2)) cur.RegClass
+                                                cur <- { cur with Args = [| d0.Args.[0]; cNew |] }
+                                                didRewrite <- true
+                                            | _ -> ()
+                                        | _ -> ()
+                                    | _ -> ()
+                                | IntBinOp.CmpEq | IntBinOp.CmpLe | IntBinOp.CmpGe | IntBinOp.UCmpLe | IntBinOp.UCmpGe ->
+                                    if sameVReg a0 a1 then
+                                        cur <- { cur with Op = Const (ConstVal.CBool true); Args = [||]; Effect = Pure }
+                                        didRewrite <- true
+                                | IntBinOp.CmpNe | IntBinOp.CmpLt | IntBinOp.CmpGt | IntBinOp.UCmpLt | IntBinOp.UCmpGt ->
+                                    if sameVReg a0 a1 then
+                                        cur <- { cur with Op = Const (ConstVal.CBool false); Args = [||]; Effect = Pure }
+                                        didRewrite <- true
+                                | _ -> ()
 
                             // --- Integer Min / Max absorption ---
                             | Min when cur.Args.Length = 2 ->
@@ -1006,7 +1121,7 @@ module InstCombine =
                                                 else
                                                     match tryFloatConst other, tryFloatConst d.Args.[1] with
                                                     | ValueSome c2, ValueSome c1 when isFiniteFloat c1 && isFiniteFloat c2 ->
-                                                        let cNew = emitConst (ConstVal.CFloat (if c1 < c2 then c1 else c2)) cur.RegClass
+                                                        let cNew = emitConst (ConstVal.CFloat (SsaGraph.ieeeFMin c1 c2)) cur.RegClass
                                                         cur <- { cur with Args = [| d.Args.[0]; cNew |] }
                                                         didRewrite <- true
                                                         handled <- true
@@ -1050,7 +1165,7 @@ module InstCombine =
                                                 else
                                                     match tryFloatConst other, tryFloatConst d.Args.[1] with
                                                     | ValueSome c2, ValueSome c1 when isFiniteFloat c1 && isFiniteFloat c2 ->
-                                                        let cNew = emitConst (ConstVal.CFloat (if c1 > c2 then c1 else c2)) cur.RegClass
+                                                        let cNew = emitConst (ConstVal.CFloat (SsaGraph.ieeeFMax c1 c2)) cur.RegClass
                                                         cur <- { cur with Args = [| d.Args.[0]; cNew |] }
                                                         didRewrite <- true
                                                         handled <- true

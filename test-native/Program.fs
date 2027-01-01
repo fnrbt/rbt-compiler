@@ -48,6 +48,7 @@ let main args =
               "SpanMemoryTests", TestNative.SpanMemoryTests.runAll
               "NativeBuiltinsTests", TestNative.NativeBuiltinsTests.runAll
               "NativeHostTests", TestNative.NativeHostTests.runAll
+              "PostRaVerifyTests", TestNative.PostRaVerifyTests.runAll
               "PpcEmuTests", TestNative.PpcEmuTests.runAll
               "OsPreludeProbeTests", TestNative.OsPreludeProbeTests.runAll
               "LlvmFrontendTests", TestNative.LlvmFrontendTests.runAll ]

@@ -28,6 +28,46 @@ type EffectKind =
     /// Full memory/execution/SIMT barrier (e.g. barrier, atomic, call): full fence + DCE root.
     | Barrier
 
+[<Struct; RequireQualifiedAccess>]
+type IntWidth =
+    | W8
+    | W16
+    | W32
+    | W64
+
+[<Struct; RequireQualifiedAccess>]
+type IntBinOp =
+    | Add
+    | Sub
+    | Mul
+    | SDiv
+    | SRem
+    | UDiv
+    | URem
+    | And
+    | Or
+    | Xor
+    | Shl
+    | LShr
+    | AShr
+    | CmpEq
+    | CmpNe
+    | CmpLt
+    | CmpLe
+    | CmpGt
+    | CmpGe
+    | UCmpLt
+    | UCmpLe
+    | UCmpGt
+    | UCmpGe
+    | Min
+    | Max
+
+[<Struct; RequireQualifiedAccess>]
+type IntUnOp =
+    | Neg
+    | BitNot
+
 type CoreOp<'CustomOp> =
     | Const of ConstVal
     | Copy
@@ -58,6 +98,10 @@ type CoreOp<'CustomOp> =
     | CmpLe
     | CmpGt
     | CmpGe
+    | UCmpLt
+    | UCmpLe
+    | UCmpGt
+    | UCmpGe
     | FCmpEq
     | FCmpNe
     | FCmpLt
@@ -71,7 +115,12 @@ type CoreOp<'CustomOp> =
     | FMax
     | FClamp
     | Trunc of bits: int
+    | SExt of fromBits: int
+    | ZExt of fromBits: int
     | Cast of typeTag: int
+    | BitCast of typeTag: int
+    | IntBin of width: IntWidth * intOp: IntBinOp
+    | IntUn of width: IntWidth * intOp: IntUnOp
     | Load
     | Store
     | Call of calleeTag: int
@@ -127,12 +176,207 @@ module OpTraits =
           EvalConst = fun () _ -> ValueNone
           TryFuse = fun _ _ _ -> ValueNone }
 
+module IntWidth =
+    let inline bits (w: IntWidth) : int =
+        match w with
+        | IntWidth.W8 -> 8
+        | IntWidth.W16 -> 16
+        | IntWidth.W32 -> 32
+        | IntWidth.W64 -> 64
+
+    let inline tag (w: IntWidth) : int =
+        match w with
+        | IntWidth.W8 -> 0
+        | IntWidth.W16 -> 1
+        | IntWidth.W32 -> 2
+        | IntWidth.W64 -> 3
+
+    let inline binOpTag (op: IntBinOp) : int =
+        match op with
+        | IntBinOp.Add -> 0 | IntBinOp.Sub -> 1 | IntBinOp.Mul -> 2
+        | IntBinOp.SDiv -> 3 | IntBinOp.SRem -> 4 | IntBinOp.UDiv -> 5 | IntBinOp.URem -> 6
+        | IntBinOp.And -> 7 | IntBinOp.Or -> 8 | IntBinOp.Xor -> 9
+        | IntBinOp.Shl -> 10 | IntBinOp.LShr -> 11 | IntBinOp.AShr -> 12
+        | IntBinOp.CmpEq -> 13 | IntBinOp.CmpNe -> 14 | IntBinOp.CmpLt -> 15
+        | IntBinOp.CmpLe -> 16 | IntBinOp.CmpGt -> 17 | IntBinOp.CmpGe -> 18
+        | IntBinOp.UCmpLt -> 19 | IntBinOp.UCmpLe -> 20 | IntBinOp.UCmpGt -> 21 | IntBinOp.UCmpGe -> 22
+        | IntBinOp.Min -> 23 | IntBinOp.Max -> 24
+
+    let inline unOpTag (op: IntUnOp) : int =
+        match op with
+        | IntUnOp.Neg -> 0 | IntUnOp.BitNot -> 1
+
+    let inline maskU64 (w: IntWidth) : uint64 =
+        match w with
+        | IntWidth.W8 -> 0xFFUL
+        | IntWidth.W16 -> 0xFFFFUL
+        | IntWidth.W32 -> 0xFFFFFFFFUL
+        | IntWidth.W64 -> 0xFFFFFFFFFFFFFFFFUL
+
+    let inline maskI64 (w: IntWidth) : int64 = int64 (maskU64 w)
+
+    /// Zero-extend low `fromBits` bits of `v` into a 64-bit value.
+    let inline zeroExtendBits (fromBits: int) (v: int64) : int64 =
+        if fromBits <= 0 then 0L
+        elif fromBits >= 64 then v
+        else int64 (uint64 v &&& ((1UL <<< fromBits) - 1UL))
+
+    /// Sign-extend low `fromBits` bits of `v` into a 64-bit signed value.
+    let inline signExtendBits (fromBits: int) (v: int64) : int64 =
+        if fromBits <= 0 then 0L
+        elif fromBits >= 64 then v
+        else
+            let sh = 64 - fromBits
+            (v <<< sh) >>> sh
+
+    /// Truncate/wrap `v` to unsigned `w`-bit representation (zero-extended in 64-bit container).
+    let inline truncateUnsigned (w: IntWidth) (v: int64) : int64 =
+        match w with
+        | IntWidth.W64 -> v
+        | _ -> int64 (uint64 v &&& maskU64 w)
+
+    /// Sign-extend low `w` bits of `v` to a signed 64-bit integer.
+    let inline signExtend (w: IntWidth) (v: int64) : int64 =
+        match w with
+        | IntWidth.W8 -> int64 (sbyte v)
+        | IntWidth.W16 -> int64 (int16 v)
+        | IntWidth.W32 -> int64 (int32 v)
+        | IntWidth.W64 -> v
+
+    let inline minSigned (w: IntWidth) : int64 =
+        match w with
+        | IntWidth.W8 -> -128L
+        | IntWidth.W16 -> -32768L
+        | IntWidth.W32 -> -2147483648L
+        | IntWidth.W64 -> -9223372036854775807L - 1L
+
+    /// Exact width-aware constant folding for unary integer ops.
+    let evalUnOp (w: IntWidth) (op: IntUnOp) (arg: ConstVal) : ConstVal voption =
+        match op, arg with
+        | IntUnOp.Neg, ConstVal.CInt a ->
+            ValueSome (ConstVal.CInt (truncateUnsigned w (-a)))
+        | IntUnOp.BitNot, ConstVal.CInt a ->
+            ValueSome (ConstVal.CInt (truncateUnsigned w (~~~a)))
+        | IntUnOp.BitNot, ConstVal.CBool b ->
+            ValueSome (ConstVal.CBool (not b))
+        | _ -> ValueNone
+
+    /// Exact width-aware constant folding for binary integer ops (wrapping arithmetic,
+    /// narrow shift range 0 <= sh < bits, narrow signed overflow guard for minSigned / -1).
+    let evalBinOp (w: IntWidth) (op: IntBinOp) (arg0: ConstVal) (arg1: ConstVal) : ConstVal voption =
+        let bw = bits w
+        match arg0, arg1 with
+        | ConstVal.CInt rawA, ConstVal.CInt rawB ->
+            let ua = uint64 rawA &&& maskU64 w
+            let ub = uint64 rawB &&& maskU64 w
+            let sa = signExtend w rawA
+            let sb = signExtend w rawB
+            match op with
+            | IntBinOp.Add -> ValueSome (ConstVal.CInt (truncateUnsigned w (rawA + rawB)))
+            | IntBinOp.Sub -> ValueSome (ConstVal.CInt (truncateUnsigned w (rawA - rawB)))
+            | IntBinOp.Mul -> ValueSome (ConstVal.CInt (truncateUnsigned w (rawA * rawB)))
+            | IntBinOp.SDiv ->
+                if sb = 0L || (sa = minSigned w && sb = -1L) then ValueNone
+                else ValueSome (ConstVal.CInt (truncateUnsigned w (sa / sb)))
+            | IntBinOp.SRem ->
+                if sb = 0L || (sa = minSigned w && sb = -1L) then ValueNone
+                else ValueSome (ConstVal.CInt (truncateUnsigned w (sa % sb)))
+            | IntBinOp.UDiv ->
+                if ub = 0UL then ValueNone
+                else ValueSome (ConstVal.CInt (int64 ((ua / ub) &&& maskU64 w)))
+            | IntBinOp.URem ->
+                if ub = 0UL then ValueNone
+                else ValueSome (ConstVal.CInt (int64 ((ua % ub) &&& maskU64 w)))
+            | IntBinOp.And -> ValueSome (ConstVal.CInt (int64 (ua &&& ub)))
+            | IntBinOp.Or -> ValueSome (ConstVal.CInt (int64 (ua ||| ub)))
+            | IntBinOp.Xor -> ValueSome (ConstVal.CInt (int64 (ua ^^^ ub)))
+            | IntBinOp.Shl ->
+                if rawB >= 0L && rawB < int64 bw then
+                    ValueSome (ConstVal.CInt (int64 ((ua <<< int rawB) &&& maskU64 w)))
+                else ValueNone
+            | IntBinOp.LShr ->
+                if rawB >= 0L && rawB < int64 bw then
+                    ValueSome (ConstVal.CInt (int64 (ua >>> int rawB)))
+                else ValueNone
+            | IntBinOp.AShr ->
+                if rawB >= 0L && rawB < int64 bw then
+                    ValueSome (ConstVal.CInt (truncateUnsigned w (sa >>> int rawB)))
+                else ValueNone
+            | IntBinOp.CmpEq -> ValueSome (ConstVal.CBool (ua = ub))
+            | IntBinOp.CmpNe -> ValueSome (ConstVal.CBool (ua <> ub))
+            | IntBinOp.CmpLt -> ValueSome (ConstVal.CBool (sa < sb))
+            | IntBinOp.CmpLe -> ValueSome (ConstVal.CBool (sa <= sb))
+            | IntBinOp.CmpGt -> ValueSome (ConstVal.CBool (sa > sb))
+            | IntBinOp.CmpGe -> ValueSome (ConstVal.CBool (sa >= sb))
+            | IntBinOp.UCmpLt -> ValueSome (ConstVal.CBool (ua < ub))
+            | IntBinOp.UCmpLe -> ValueSome (ConstVal.CBool (ua <= ub))
+            | IntBinOp.UCmpGt -> ValueSome (ConstVal.CBool (ua > ub))
+            | IntBinOp.UCmpGe -> ValueSome (ConstVal.CBool (ua >= ub))
+            | IntBinOp.Min -> ValueSome (ConstVal.CInt (truncateUnsigned w (if sa < sb then sa else sb)))
+            | IntBinOp.Max -> ValueSome (ConstVal.CInt (truncateUnsigned w (if sa > sb then sa else sb)))
+        | ConstVal.CBool a, ConstVal.CBool b ->
+            match op with
+            | IntBinOp.And -> ValueSome (ConstVal.CBool (a && b))
+            | IntBinOp.Or -> ValueSome (ConstVal.CBool (a || b))
+            | IntBinOp.Xor -> ValueSome (ConstVal.CBool (a <> b))
+            | IntBinOp.CmpEq -> ValueSome (ConstVal.CBool (a = b))
+            | IntBinOp.CmpNe -> ValueSome (ConstVal.CBool (a <> b))
+            | _ -> ValueNone
+        | _ -> ValueNone
+
+type VerifyError =
+    | InvalidEntryBlock of entry: BlockId * blockCount: int
+    | MissingBlock of block: BlockId
+    | BlockIdMismatch of expected: BlockId * actual: BlockId
+    | InvalidSuccessor of fromBlock: BlockId * target: BlockId * blockCount: int
+    | CfgEdgeAsymmetry of fromBlock: BlockId * toBlock: BlockId
+    | EntryBlockHasPhis of entry: BlockId * phiCount: int
+    | InvalidVRegId of block: BlockId * context: string * vreg: VRegId * vregCount: int
+    | DuplicateDefinition of vreg: VRegId * firstBlock: BlockId * secondBlock: BlockId
+    | PhiMissingPredecessor of block: BlockId * phiResult: VRegId * missingPred: BlockId
+    | PhiDuplicatePredecessor of block: BlockId * phiResult: VRegId * dupPred: BlockId
+    | PhiInvalidPredecessor of block: BlockId * phiResult: VRegId * invalidPred: BlockId
+    | PhiIncomingNotDefined of block: BlockId * phiResult: VRegId * pred: BlockId * value: VRegId
+    | PhiIncomingNotDominated of block: BlockId * phiResult: VRegId * pred: BlockId * value: VRegId * defBlock: BlockId
+    | UndefinedOperand of block: BlockId * instrIndex: int * operand: VRegId
+    | UseNotDominated of block: BlockId * instrIndex: int * operand: VRegId * defBlock: BlockId
+    | WrongArity of block: BlockId * instrIndex: int * expectedMin: int * expectedMax: int * actual: int
+    | MissingDst of block: BlockId * instrIndex: int
+    | UnexpectedDst of block: BlockId * instrIndex: int * dst: VRegId
+    | InvalidRegClass of block: BlockId * context: string * regClass: int
+    | RegClassMismatch of block: BlockId * context: string * expected: int * actual: int
+
+type VerifyConfig =
+    { /// When true, additionally enforces strict same-RegClass on integer ALU, Copy, and Phi operands
+      /// (disable for SIMT GPU IR where SGPR/VGPR operands mix on ALU/Copy/Phi).
+      StrictRegClasses: bool }
+
 module SsaGraph =
     let private emptyBlocks : BlockId[] = [||]
     let private emptyVRegs : VRegId[] = [||]
 
+    let defaultVerifyConfig : VerifyConfig = { StrictRegClasses = false }
+    let strictRegClassVerifyConfig : VerifyConfig = { StrictRegClasses = true }
+
+    /// Exact IEEE-754 binary64 bit pattern (freestanding #if RBT safe:
+    /// System.BitConverter.DoubleToInt64Bits is lowered natively by rbtc).
+    let inline floatBits (x: float) : uint64 =
+        uint64 (System.BitConverter.DoubleToInt64Bits x)
+
     let inline isFloatNan (x: float) : bool = x <> x
-    let inline isFloatNegZero (x: float) : bool = x = 0.0 && (1.0 / x) < 0.0
+    let inline isFloatNegZero (x: float) : bool = floatBits x = 0x8000000000000000UL
+
+    /// IEEE-754 signed-zero-exact minimum (non-NaN inputs): FMin(+0.0, -0.0) = -0.0.
+    let inline ieeeFMin (a: float) (b: float) : float =
+        if a = 0.0 && b = 0.0 then
+            if isFloatNegZero a then a else b
+        elif a < b then a else b
+
+    /// IEEE-754 signed-zero-exact maximum (non-NaN inputs): FMax(-0.0, +0.0) = +0.0.
+    let inline ieeeFMax (a: float) (b: float) : float =
+        if a = 0.0 && b = 0.0 then
+            if isFloatNegZero a then b else a
+        elif a > b then a else b
 
     /// Exact constant equality (IEEE-754 safe: NaN <> NaN, +0.0 <> -0.0).
     let constEquals (a: ConstVal) (b: ConstVal) : bool =
@@ -141,8 +385,7 @@ module SsaGraph =
         | ConstVal.CBool x, ConstVal.CBool y -> x = y
         | ConstVal.CFloat x, ConstVal.CFloat y ->
             if isFloatNan x || isFloatNan y then false
-            elif x = 0.0 && y = 0.0 then isFloatNegZero x = isFloatNegZero y
-            else x = y
+            else floatBits x = floatBits y
         | _ -> false
 
     let defaultEffectOf (traits: OpTraits<'CustomOp>) (op: CoreOp<'CustomOp>) : EffectKind =
@@ -150,6 +393,7 @@ module SsaGraph =
         | Load -> ReadMemory
         | Store -> WriteMemory
         | SDiv | SRem | UDiv | URem -> MayTrap
+        | IntBin(_, (IntBinOp.SDiv | IntBinOp.SRem | IntBinOp.UDiv | IntBinOp.URem)) -> MayTrap
         | Call _ | Fence -> Barrier
         | Custom c -> traits.EffectOf c
         | _ -> Pure
@@ -158,6 +402,7 @@ module SsaGraph =
         match op with
         | Add | Mul | FAdd | FMul | And | Or | Xor | CmpEq | CmpNe | FCmpEq | FCmpNe
         | Min | Max | FMin | FMax -> true
+        | IntBin(_, (IntBinOp.Add | IntBinOp.Mul | IntBinOp.And | IntBinOp.Or | IntBinOp.Xor | IntBinOp.CmpEq | IntBinOp.CmpNe | IntBinOp.Min | IntBinOp.Max)) -> true
         | Custom c -> traits.IsCommutative c
         | _ -> false
 
@@ -273,7 +518,8 @@ module SsaGraph =
         // Propagate reg class to phi results from their incoming values when not already set
         let mutable changed = true
         let mutable iters = 0
-        while changed && iters < 4 do
+        let maxIters = if fn.BlockCount > 16 then fn.BlockCount else 16
+        while changed && iters < maxIters do
             changed <- false
             b <- 0
             while b < fn.BlockCount do
@@ -578,6 +824,22 @@ module SsaGraph =
             match args.[0], args.[1] with
             | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CBool (a >= b))
             | _ -> ValueNone
+        | UCmpLt when args.Length = 2 ->
+            match args.[0], args.[1] with
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CBool (uint64 a < uint64 b))
+            | _ -> ValueNone
+        | UCmpLe when args.Length = 2 ->
+            match args.[0], args.[1] with
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CBool (uint64 a <= uint64 b))
+            | _ -> ValueNone
+        | UCmpGt when args.Length = 2 ->
+            match args.[0], args.[1] with
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CBool (uint64 a > uint64 b))
+            | _ -> ValueNone
+        | UCmpGe when args.Length = 2 ->
+            match args.[0], args.[1] with
+            | ConstVal.CInt a, ConstVal.CInt b -> ValueSome (ConstVal.CBool (uint64 a >= uint64 b))
+            | _ -> ValueNone
         | FAdd when args.Length = 2 ->
             match args.[0], args.[1] with
             | ConstVal.CFloat a, ConstVal.CFloat b when not (isFloatNan a) && not (isFloatNan b) ->
@@ -603,11 +865,16 @@ module SsaGraph =
                 if isFloatNan r then ValueNone else ValueSome (ConstVal.CFloat r)
             | _ -> ValueNone
         | Fma when args.Length = 3 ->
+#if !RBT
             match args.[0], args.[1], args.[2] with
             | ConstVal.CFloat a, ConstVal.CFloat b, ConstVal.CFloat c when not (isFloatNan a) && not (isFloatNan b) && not (isFloatNan c) ->
-                let r = a * b + c
+                let r = System.Math.FusedMultiplyAdd(a, b, c)
                 if isFloatNan r then ValueNone else ValueSome (ConstVal.CFloat r)
             | _ -> ValueNone
+#else
+            // Never double-round FMA under freestanding #if RBT where hardware FMA intrinsic is unavailable.
+            ValueNone
+#endif
         | FCmpEq when args.Length = 2 ->
             match args.[0], args.[1] with
             | ConstVal.CFloat a, ConstVal.CFloat b -> ValueSome (ConstVal.CBool (a = b))
@@ -649,28 +916,34 @@ module SsaGraph =
         | FMin when args.Length = 2 ->
             match args.[0], args.[1] with
             | ConstVal.CFloat a, ConstVal.CFloat b when not (isFloatNan a) && not (isFloatNan b) ->
-                ValueSome (ConstVal.CFloat (if a < b then a else b))
+                ValueSome (ConstVal.CFloat (ieeeFMin a b))
             | _ -> ValueNone
         | FMax when args.Length = 2 ->
             match args.[0], args.[1] with
             | ConstVal.CFloat a, ConstVal.CFloat b when not (isFloatNan a) && not (isFloatNan b) ->
-                ValueSome (ConstVal.CFloat (if a > b then a else b))
+                ValueSome (ConstVal.CFloat (ieeeFMax a b))
             | _ -> ValueNone
         | FClamp when args.Length = 3 ->
             match args.[0], args.[1], args.[2] with
             | ConstVal.CFloat x, ConstVal.CFloat lo, ConstVal.CFloat hi when not (isFloatNan x) && not (isFloatNan lo) && not (isFloatNan hi) ->
-                let t = if x < lo then lo else x
-                ValueSome (ConstVal.CFloat (if t > hi then hi else t))
+                ValueSome (ConstVal.CFloat (ieeeFMin (ieeeFMax x lo) hi))
             | _ -> ValueNone
         | Trunc bits when args.Length = 1 ->
             match args.[0] with
-            | ConstVal.CInt v ->
-                let r =
-                    if bits <= 0 then 0L
-                    elif bits >= 64 then v
-                    else v &&& ((1L <<< bits) - 1L)
-                ValueSome (ConstVal.CInt r)
+            | ConstVal.CInt v -> ValueSome (ConstVal.CInt (IntWidth.zeroExtendBits bits v))
             | _ -> ValueNone
+        | SExt fromBits when args.Length = 1 ->
+            match args.[0] with
+            | ConstVal.CInt v -> ValueSome (ConstVal.CInt (IntWidth.signExtendBits fromBits v))
+            | _ -> ValueNone
+        | ZExt fromBits when args.Length = 1 ->
+            match args.[0] with
+            | ConstVal.CInt v -> ValueSome (ConstVal.CInt (IntWidth.zeroExtendBits fromBits v))
+            | _ -> ValueNone
+        | IntBin(w, bop) when args.Length = 2 ->
+            IntWidth.evalBinOp w bop args.[0] args.[1]
+        | IntUn(w, uop) when args.Length = 1 ->
+            IntWidth.evalUnOp w uop args.[0]
         | Custom c -> traits.EvalConst c args
         | _ -> ValueNone
 
@@ -690,7 +963,14 @@ module SsaGraph =
             | FCmpEq -> 30 | FCmpNe -> 31 | FCmpLt -> 32 | FCmpLe -> 33 | FCmpGt -> 34 | FCmpGe -> 35
             | Select -> 36 | Load -> 37 | Store -> 38 | Call tag -> 1000 + tag
             | Fence -> 39 | Min -> 40 | Max -> 41 | FMin -> 42 | FMax -> 43 | FClamp -> 44
-            | Trunc bits -> 2000 + bits | Cast tag -> 3000 + tag
+            | UCmpLt -> 45 | UCmpLe -> 46 | UCmpGt -> 47 | UCmpGe -> 48
+            | Trunc bits -> 2000 + bits
+            | SExt bits -> 2500 + bits
+            | ZExt bits -> 2750 + bits
+            | Cast tag -> 3000 + tag
+            | BitCast tag -> 4000 + tag
+            | IntBin(w, bop) -> 5000 + IntWidth.tag w * 64 + IntWidth.binOpTag bop
+            | IntUn(w, uop) -> 6000 + IntWidth.tag w * 16 + IntWidth.unOpTag uop
             | Custom c -> 100000 + traits.OpTag c
 
         mix (uint64 (BlockId.index fn.Entry))
@@ -723,7 +1003,7 @@ module SsaGraph =
                     match ins.Op with
                     | Const (ConstVal.CInt v) -> mix (uint64 v)
                     | Const (ConstVal.CBool b) -> mix (if b then 0xBEEFUL else 0xCAFEUL)
-                    | Const (ConstVal.CFloat f) -> mix (uint64 (int64 (f * 1048576.0)))
+                    | Const (ConstVal.CFloat f) -> mix (floatBits f)
                     | _ -> ()
                     mix (uint64 (VRegId.index ins.Dst))
                     let mutable j = 0
@@ -749,111 +1029,463 @@ module SsaGraph =
             oi <- oi + 1
         h
 
-    /// Verify SSA invariants on all reachable blocks:
-    /// 1. Unique definition per VRegId (params, phis, instrs).
-    /// 2. Every instruction & terminator operand is defined in a dominating block (or earlier in same block).
-    /// 3. Every phi incoming Pred is a reachable predecessor of the block and incoming Value is defined in a block dominating Pred.
-    let verify (fn: SsaFunc<'CustomOp>) : bool =
-        let cfg = toCfgView fn
-        let dom = Dominators.compute cfg
-        let preds = Cfg.computePreds cfg
-        let defBlock = Array.create fn.VRegCount -1
-        let defOrder = Array.create fn.VRegCount -1 // -2 = param, -1 = phi, >=0 = instr index
-        let mutable ok = true
+    let private intToStr (n: int) : string =
+        if n = 0 then "0"
+        else
+            let neg = n < 0
+            let mutable v = if neg then -(int64 n) else int64 n
+            let buf = Array.zeroCreate<char> 24
+            let mutable pos = 23
+            while v > 0L do
+                buf.[pos] <- char (int '0' + int (v % 10L))
+                v <- v / 10L
+                pos <- pos - 1
+            if neg then
+                buf.[pos] <- '-'
+                pos <- pos - 1
+            let len = 24 - (pos + 1)
+            let res = Array.zeroCreate<char> len
+            let mutable i = 0
+            while i < len do
+                res.[i] <- buf.[pos + 1 + i]
+                i <- i + 1
+            System.String(res)
+
+    /// Format a single `VerifyError` into a human-readable diagnostic string (#if RBT clean).
+    let formatVerifyError (err: VerifyError) : string =
+        match err with
+        | InvalidEntryBlock(entry, bc) ->
+            "InvalidEntryBlock(entry=B" + intToStr (BlockId.index entry) + ", blockCount=" + intToStr bc + ")"
+        | MissingBlock blk ->
+            "MissingBlock(B" + intToStr (BlockId.index blk) + ")"
+        | BlockIdMismatch(exp, act) ->
+            "BlockIdMismatch(expected=B" + intToStr (BlockId.index exp) + ", actual=B" + intToStr (BlockId.index act) + ")"
+        | InvalidSuccessor(fb, tgt, bc) ->
+            "InvalidSuccessor(from=B" + intToStr (BlockId.index fb) + ", target=B" + intToStr (BlockId.index tgt) + ", blockCount=" + intToStr bc + ")"
+        | CfgEdgeAsymmetry(fb, tb) ->
+            "CfgEdgeAsymmetry(B" + intToStr (BlockId.index fb) + " -> B" + intToStr (BlockId.index tb) + ")"
+        | EntryBlockHasPhis(entry, cnt) ->
+            "EntryBlockHasPhis(entry=B" + intToStr (BlockId.index entry) + ", phiCount=" + intToStr cnt + ")"
+        | InvalidVRegId(blk, ctx, vr, vc) ->
+            "InvalidVRegId(B" + intToStr (BlockId.index blk) + " " + ctx + ", v=" + intToStr (VRegId.index vr) + ", vregCount=" + intToStr vc + ")"
+        | DuplicateDefinition(vr, b1, b2) ->
+            "DuplicateDefinition(v" + intToStr (VRegId.index vr) + ", first=B" + intToStr (BlockId.index b1) + ", second=B" + intToStr (BlockId.index b2) + ")"
+        | PhiMissingPredecessor(blk, res, mp) ->
+            "PhiMissingPredecessor(B" + intToStr (BlockId.index blk) + ", phi=v" + intToStr (VRegId.index res) + ", missingPred=B" + intToStr (BlockId.index mp) + ")"
+        | PhiDuplicatePredecessor(blk, res, dp) ->
+            "PhiDuplicatePredecessor(B" + intToStr (BlockId.index blk) + ", phi=v" + intToStr (VRegId.index res) + ", dupPred=B" + intToStr (BlockId.index dp) + ")"
+        | PhiInvalidPredecessor(blk, res, ip) ->
+            "PhiInvalidPredecessor(B" + intToStr (BlockId.index blk) + ", phi=v" + intToStr (VRegId.index res) + ", invalidPred=B" + intToStr (BlockId.index ip) + ")"
+        | PhiIncomingNotDefined(blk, res, pred, v) ->
+            "PhiIncomingNotDefined(B" + intToStr (BlockId.index blk) + ", phi=v" + intToStr (VRegId.index res) + ", pred=B" + intToStr (BlockId.index pred) + ", val=v" + intToStr (VRegId.index v) + ")"
+        | PhiIncomingNotDominated(blk, res, pred, v, db) ->
+            "PhiIncomingNotDominated(B" + intToStr (BlockId.index blk) + ", phi=v" + intToStr (VRegId.index res) + ", pred=B" + intToStr (BlockId.index pred) + ", val=v" + intToStr (VRegId.index v) + ", defBlk=B" + intToStr (BlockId.index db) + ")"
+        | UndefinedOperand(blk, idx, op) ->
+            "UndefinedOperand(B" + intToStr (BlockId.index blk) + "#" + intToStr idx + ", op=v" + intToStr (VRegId.index op) + ")"
+        | UseNotDominated(blk, idx, op, db) ->
+            "UseNotDominated(B" + intToStr (BlockId.index blk) + "#" + intToStr idx + ", op=v" + intToStr (VRegId.index op) + ", defBlk=B" + intToStr (BlockId.index db) + ")"
+        | WrongArity(blk, idx, eMin, eMax, act) ->
+            "WrongArity(B" + intToStr (BlockId.index blk) + "#" + intToStr idx + ", expected=" + intToStr eMin + ".." + intToStr eMax + ", actual=" + intToStr act + ")"
+        | MissingDst(blk, idx) ->
+            "MissingDst(B" + intToStr (BlockId.index blk) + "#" + intToStr idx + ")"
+        | UnexpectedDst(blk, idx, dst) ->
+            "UnexpectedDst(B" + intToStr (BlockId.index blk) + "#" + intToStr idx + ", dst=v" + intToStr (VRegId.index dst) + ")"
+        | InvalidRegClass(blk, ctx, rc) ->
+            "InvalidRegClass(B" + intToStr (BlockId.index blk) + " " + ctx + ", rc=" + intToStr rc + ")"
+        | RegClassMismatch(blk, ctx, exp, act) ->
+            "RegClassMismatch(B" + intToStr (BlockId.index blk) + " " + ctx + ", expected=" + intToStr exp + ", actual=" + intToStr act + ")"
+
+    /// Format a full pass verification failure message (#if RBT clean).
+    let formatVerifyFailure (passName: string) (errors: VerifyError list) : string =
+        let mutable msg = "SSA IR verification failed [" + passName + "] (" + intToStr errors.Length + " error(s)):"
+        let mutable rem = errors
+        let mutable shown = 0
+        while not (List.isEmpty rem) && shown < 16 do
+            msg <- msg + "\n  - " + formatVerifyError (List.head rem)
+            rem <- List.tail rem
+            shown <- shown + 1
+        if not (List.isEmpty rem) then
+            msg <- msg + "\n  ... (more errors omitted)"
+        msg
+
+    /// Expected (minArgs, maxArgs, dstRequirement) where dstReq: 0 = must be invalid, 1 = must be valid, 2 = optional.
+    let private opArityAndDst (op: CoreOp<'CustomOp>) : struct (int * int * int) =
+        match op with
+        | Const _ -> struct (0, 0, 1)
+        | Copy | Neg | BitNot | FNeg | Trunc _ | SExt _ | ZExt _ | Cast _ | BitCast _ | IntUn _ ->
+            struct (1, 1, 1)
+        | Add | Sub | Mul | SDiv | SRem | UDiv | URem
+        | FAdd | FSub | FMul | FDiv
+        | And | Or | Xor | Shl | LShr | AShr
+        | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe
+        | UCmpLt | UCmpLe | UCmpGt | UCmpGe
+        | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe
+        | Min | Max | FMin | FMax | IntBin _ ->
+            struct (2, 2, 1)
+        | Select | Fma | FClamp ->
+            struct (3, 3, 1)
+        | Load ->
+            struct (1, 2, 1)
+        | Store ->
+            struct (2, 3, 0)
+        | Fence ->
+            struct (0, 0, 0)
+        | Call _ | Custom _ ->
+            struct (0, 1000000, 2)
+
+    /// Hard SSA IR verifier returning every detected invariant violation in `fn`.
+    /// Checks:
+    /// 1. Entry block exists, valid block IDs, block.Id matches map key, entry has no phis.
+    /// 2. All terminator targets are valid existing blocks and CFG Preds <-> Succs are symmetric.
+    /// 3. Unique definition per VRegId (params, phis, instrs) and valid VRegId bounds.
+    /// 4. Phi completeness: exact 1:1 bijection with reachable predecessors (no missing, no duplicates, no invalid preds),
+    ///    and every incoming value is defined and dominates its corresponding predecessor block.
+    /// 5. Every instruction & terminator operand is defined and strictly dominated by its definition.
+    /// 6. Operand arity, Dst validity, and RegClass consistency.
+    let verifyDetailedWith (config: VerifyConfig) (fn: SsaFunc<'CustomOp>) : VerifyError list =
+        let mutable errs : VerifyError list = []
+        let addErr (e: VerifyError) = errs <- e :: errs
 
         let entryIdx = BlockId.index fn.Entry
-        let mutable p = 0
-        while ok && p < fn.Params.Length do
-            let vi = VRegId.index fn.Params.[p]
-            if vi < 0 || vi >= fn.VRegCount || defBlock.[vi] >= 0 then ok <- false
-            else
-                defBlock.[vi] <- entryIdx
-                defOrder.[vi] <- -2
-            p <- p + 1
+        if fn.BlockCount <= 0 || entryIdx < 0 || entryIdx >= fn.BlockCount then
+            addErr (InvalidEntryBlock(fn.Entry, fn.BlockCount))
+            List.rev errs
+        elif not (DenseMap.contains fn.Blocks fn.Entry) then
+            addErr (MissingBlock fn.Entry)
+            List.rev errs
+        else
+            let cfg = toCfgView fn
+            // Validate reachable blocks and successor targets before running Dominators
+            let visited = DenseBitset.createForBlocks fn.BlockCount
+            let bfsQueue = Array.zeroCreate<int> (fn.BlockCount + 2)
+            let mutable qHead = 0
+            let mutable qTail = 0
+            DenseBitset.add visited fn.Entry
+            bfsQueue.[qTail] <- entryIdx
+            qTail <- qTail + 1
 
-        let reachable = DenseBitset.createForBlocks fn.BlockCount
-        let mutable oi = 0
-        while ok && oi < dom.RpoOrder.Length do
-            let bid = dom.RpoOrder.[oi]
-            let bi = BlockId.index bid
-            DenseBitset.add reachable bid
-            match DenseMap.tryGet fn.Blocks bid with
-            | ValueNone -> ok <- false
-            | ValueSome blk ->
-                let mutable pi = 0
-                while ok && pi < blk.Phis.Length do
-                    let vi = VRegId.index blk.Phis.[pi].Result
-                    if vi < 0 || vi >= fn.VRegCount || defBlock.[vi] >= 0 then ok <- false
+            let mutable cfgFatal = false
+            while qHead < qTail do
+                let bi = bfsQueue.[qHead]
+                qHead <- qHead + 1
+                let bid = BlockId.ofIndex bi
+                match DenseMap.tryGet fn.Blocks bid with
+                | ValueNone ->
+                    addErr (MissingBlock bid)
+                    cfgFatal <- true
+                | ValueSome blk ->
+                    if BlockId.index blk.Id <> bi then
+                        addErr (BlockIdMismatch(bid, blk.Id))
+                    if bi = entryIdx && blk.Phis.Length > 0 then
+                        addErr (EntryBlockHasPhis(bid, blk.Phis.Length))
+                    let succs = termSuccs blk.Term
+                    let mutable si = 0
+                    while si < succs.Length do
+                        let sb = succs.[si]
+                        let sbi = BlockId.index sb
+                        if sbi < 0 || sbi >= fn.BlockCount then
+                            addErr (InvalidSuccessor(bid, sb, fn.BlockCount))
+                            cfgFatal <- true
+                        elif not (DenseMap.contains fn.Blocks sb) then
+                            addErr (MissingBlock sb)
+                            cfgFatal <- true
+                        elif not (DenseBitset.contains visited sb) then
+                            DenseBitset.add visited sb
+                            bfsQueue.[qTail] <- sbi
+                            qTail <- qTail + 1
+                        si <- si + 1
+
+            if cfgFatal then
+                List.rev errs
+            else
+                let dom = Dominators.compute cfg
+                let preds = Cfg.computePreds cfg
+
+                // Check CFG edge symmetry (Succs <-> Preds) over all reachable blocks
+                let reachable = DenseBitset.createForBlocks fn.BlockCount
+                let mutable oi = 0
+                while oi < dom.RpoOrder.Length do
+                    DenseBitset.add reachable dom.RpoOrder.[oi]
+                    oi <- oi + 1
+
+                oi <- 0
+                while oi < dom.RpoOrder.Length do
+                    let u = dom.RpoOrder.[oi]
+                    let ui = BlockId.index u
+                    let uSuccs = DenseMap.getOr cfg.Succs u emptyBlocks
+                    let mutable si = 0
+                    while si < uSuccs.Length do
+                        let v = uSuccs.[si]
+                        let vPreds = DenseMap.getOr preds v emptyBlocks
+                        let mutable foundBack = false
+                        let mutable k = 0
+                        while not foundBack && k < vPreds.Length do
+                            if BlockId.index vPreds.[k] = ui then foundBack <- true
+                            k <- k + 1
+                        if not foundBack then addErr (CfgEdgeAsymmetry(u, v))
+                        si <- si + 1
+                    let uPreds = DenseMap.getOr preds u emptyBlocks
+                    let mutable pi = 0
+                    while pi < uPreds.Length do
+                        let p = uPreds.[pi]
+                        if DenseBitset.contains reachable p then
+                            let pSuccs = DenseMap.getOr cfg.Succs p emptyBlocks
+                            let mutable foundFwd = false
+                            let mutable k = 0
+                            while not foundFwd && k < pSuccs.Length do
+                                if BlockId.index pSuccs.[k] = ui then foundFwd <- true
+                                k <- k + 1
+                            if not foundFwd then addErr (CfgEdgeAsymmetry(p, u))
+                        pi <- pi + 1
+                    oi <- oi + 1
+
+                // Collect unique definitions + RegClass map
+                let vCount = if fn.VRegCount < 0 then 0 else fn.VRegCount
+                let defBlock = Array.create vCount -1
+                let defOrder = Array.create vCount -1 // -2 = param, -1 = phi, >=0 = instr index
+                let vregClass = Array.create vCount -1
+
+                let mutable p = 0
+                while p < fn.Params.Length do
+                    let pv = fn.Params.[p]
+                    let vi = VRegId.index pv
+                    if vi < 0 || vi >= vCount then
+                        addErr (InvalidVRegId(fn.Entry, "param", pv, vCount))
+                    elif defBlock.[vi] >= 0 then
+                        addErr (DuplicateDefinition(pv, BlockId.ofIndex defBlock.[vi], fn.Entry))
                     else
-                        defBlock.[vi] <- bi
-                        defOrder.[vi] <- -1
-                    pi <- pi + 1
-                let mutable ii = 0
-                while ok && ii < blk.Instrs.Length do
-                    let dst = blk.Instrs.[ii].Dst
-                    if VRegId.isValid dst then
-                        let vi = VRegId.index dst
-                        if vi < 0 || vi >= fn.VRegCount || defBlock.[vi] >= 0 then ok <- false
+                        defBlock.[vi] <- entryIdx
+                        defOrder.[vi] <- -2
+                        let rc = DenseMap.getOr fn.ParamRegClasses pv 0
+                        if rc < 0 then
+                            addErr (InvalidRegClass(fn.Entry, "param", rc))
                         else
-                            defBlock.[vi] <- bi
-                            defOrder.[vi] <- ii
-                    ii <- ii + 1
-            oi <- oi + 1
+                            vregClass.[vi] <- rc
+                    p <- p + 1
 
-        let dominatesUse (v: VRegId) (useBlk: BlockId) (usePos: int) : bool =
-            let vi = VRegId.index v
-            if vi < 0 || vi >= fn.VRegCount then false
-            else
-                let db = defBlock.[vi]
-                if db < 0 then false
-                elif db = BlockId.index useBlk then defOrder.[vi] < usePos
-                else Dominators.dominates dom (BlockId.ofIndex db) useBlk
-
-        oi <- 0
-        while ok && oi < dom.RpoOrder.Length do
-            let bid = dom.RpoOrder.[oi]
-            let blkPreds = DenseMap.getOr preds bid emptyBlocks
-            match DenseMap.tryGet fn.Blocks bid with
-            | ValueSome blk ->
-                let mutable pi = 0
-                while ok && pi < blk.Phis.Length do
-                    let phi = blk.Phis.[pi]
-                    let mutable k = 0
-                    while ok && k < phi.Incoming.Length do
-                        let inc = phi.Incoming.[k]
-                        let predIdx = BlockId.index inc.Pred
-                        let mutable predFound = false
-                        let mutable m = 0
-                        while not predFound && m < blkPreds.Length do
-                            if BlockId.index blkPreds.[m] = predIdx && DenseBitset.contains reachable inc.Pred then
-                                predFound <- true
-                            m <- m + 1
-                        if not predFound then ok <- false
-                        else
-                            let vi = VRegId.index inc.Value
-                            if vi < 0 || vi >= fn.VRegCount || defBlock.[vi] < 0 then ok <- false
+                oi <- 0
+                while oi < dom.RpoOrder.Length do
+                    let bid = dom.RpoOrder.[oi]
+                    let bi = BlockId.index bid
+                    match DenseMap.tryGet fn.Blocks bid with
+                    | ValueNone -> addErr (MissingBlock bid)
+                    | ValueSome blk ->
+                        let mutable pi = 0
+                        while pi < blk.Phis.Length do
+                            let res = blk.Phis.[pi].Result
+                            let vi = VRegId.index res
+                            if vi < 0 || vi >= vCount then
+                                addErr (InvalidVRegId(bid, "phi_result", res, vCount))
+                            elif defBlock.[vi] >= 0 then
+                                addErr (DuplicateDefinition(res, BlockId.ofIndex defBlock.[vi], bid))
                             else
-                                let db = BlockId.ofIndex defBlock.[vi]
-                                if not (Dominators.dominates dom db inc.Pred) then ok <- false
-                        k <- k + 1
-                    pi <- pi + 1
+                                defBlock.[vi] <- bi
+                                defOrder.[vi] <- -1
+                            pi <- pi + 1
 
-                let mutable ii = 0
-                while ok && ii < blk.Instrs.Length do
-                    let ins = blk.Instrs.[ii]
-                    let mutable j = 0
-                    while ok && j < ins.Args.Length do
-                        if not (dominatesUse ins.Args.[j] bid ii) then ok <- false
-                        j <- j + 1
-                    ii <- ii + 1
+                        let mutable ii = 0
+                        while ii < blk.Instrs.Length do
+                            let ins = blk.Instrs.[ii]
+                            let struct (minArgs, maxArgs, dstReq) = opArityAndDst ins.Op
+                            if ins.Args.Length < minArgs || ins.Args.Length > maxArgs then
+                                addErr (WrongArity(bid, ii, minArgs, maxArgs, ins.Args.Length))
+                            if dstReq = 1 && not (VRegId.isValid ins.Dst) then
+                                addErr (MissingDst(bid, ii))
+                            elif dstReq = 0 && VRegId.isValid ins.Dst then
+                                addErr (UnexpectedDst(bid, ii, ins.Dst))
+                            if VRegId.isValid ins.Dst then
+                                let vi = VRegId.index ins.Dst
+                                if vi < 0 || vi >= vCount then
+                                    addErr (InvalidVRegId(bid, "instr_dst", ins.Dst, vCount))
+                                elif defBlock.[vi] >= 0 then
+                                    addErr (DuplicateDefinition(ins.Dst, BlockId.ofIndex defBlock.[vi], bid))
+                                else
+                                    defBlock.[vi] <- bi
+                                    defOrder.[vi] <- ii
+                                    if ins.RegClass < 0 then
+                                        addErr (InvalidRegClass(bid, "instr#" + intToStr ii, ins.RegClass))
+                                    else
+                                        vregClass.[vi] <- ins.RegClass
+                            ii <- ii + 1
+                    oi <- oi + 1
 
-                let termPos = blk.Instrs.Length + 1
-                match blk.Term with
-                | Branch(c, _, _) ->
-                    if not (dominatesUse c bid termPos) then ok <- false
-                | Return (ValueSome v) ->
-                    if not (dominatesUse v bid termPos) then ok <- false
-                | _ -> ()
-            | ValueNone -> ok <- false
-            oi <- oi + 1
-        ok
+                // Propagate phi RegClasses from incoming values (fixed point)
+                let mutable rcChanged = true
+                let mutable rcIters = 0
+                let rcLimit = if fn.BlockCount > 16 then fn.BlockCount else 16
+                while rcChanged && rcIters < rcLimit do
+                    rcChanged <- false
+                    oi <- 0
+                    while oi < dom.RpoOrder.Length do
+                        match DenseMap.tryGet fn.Blocks dom.RpoOrder.[oi] with
+                        | ValueSome blk ->
+                            let mutable pi = 0
+                            while pi < blk.Phis.Length do
+                                let phi = blk.Phis.[pi]
+                                let ri = VRegId.index phi.Result
+                                if ri >= 0 && ri < vCount && vregClass.[ri] < 0 then
+                                    let mutable k = 0
+                                    let mutable found = false
+                                    while not found && k < phi.Incoming.Length do
+                                        let vi = VRegId.index phi.Incoming.[k].Value
+                                        if vi >= 0 && vi < vCount && vregClass.[vi] >= 0 then
+                                            vregClass.[ri] <- vregClass.[vi]
+                                            found <- true
+                                            rcChanged <- true
+                                        k <- k + 1
+                                pi <- pi + 1
+                        | ValueNone -> ()
+                        oi <- oi + 1
+                    rcIters <- rcIters + 1
+
+                let checkUseDominated (bid: BlockId) (usePos: int) (v: VRegId) =
+                    let vi = VRegId.index v
+                    if vi < 0 || vi >= vCount then
+                        addErr (InvalidVRegId(bid, "use#" + intToStr usePos, v, vCount))
+                    else
+                        let db = defBlock.[vi]
+                        if db < 0 then
+                            addErr (UndefinedOperand(bid, usePos, v))
+                        elif db = BlockId.index bid then
+                            if not (defOrder.[vi] < usePos) then
+                                addErr (UseNotDominated(bid, usePos, v, BlockId.ofIndex db))
+                        else
+                            if not (Dominators.dominates dom (BlockId.ofIndex db) bid) then
+                                addErr (UseNotDominated(bid, usePos, v, BlockId.ofIndex db))
+
+                let regClassOf (v: VRegId) : int =
+                    let vi = VRegId.index v
+                    if vi >= 0 && vi < vCount then vregClass.[vi] else -1
+
+                let checkRegClassMatch (bid: BlockId) (ctx: string) (expected: int) (actual: int) =
+                    if expected >= 0 && actual >= 0 && expected <> actual then
+                        addErr (RegClassMismatch(bid, ctx, expected, actual))
+
+                // Validate phis (exact 1:1 with reachable preds + dominance), instruction uses, terminators, and RegClasses
+                let predSeen = Array.zeroCreate<int> fn.BlockCount
+                let mutable seenEpoch = 0
+
+                oi <- 0
+                while oi < dom.RpoOrder.Length do
+                    let bid = dom.RpoOrder.[oi]
+                    let allPreds = DenseMap.getOr preds bid emptyBlocks
+                    // Collect distinct reachable predecessors of `bid`
+                    let reachPreds = Array.zeroCreate<int> allPreds.Length
+                    let mutable reachPredCount = 0
+                    let mutable m = 0
+                    while m < allPreds.Length do
+                        let pb = allPreds.[m]
+                        let pbi = BlockId.index pb
+                        if pbi >= 0 && pbi < fn.BlockCount && DenseBitset.contains reachable pb then
+                            let mutable dup = false
+                            let mutable q = 0
+                            while not dup && q < reachPredCount do
+                                if reachPreds.[q] = pbi then dup <- true
+                                q <- q + 1
+                            if not dup then
+                                reachPreds.[reachPredCount] <- pbi
+                                reachPredCount <- reachPredCount + 1
+                        m <- m + 1
+
+                    match DenseMap.tryGet fn.Blocks bid with
+                    | ValueNone -> ()
+                    | ValueSome blk ->
+                        // 1. Phis
+                        let mutable pi = 0
+                        while pi < blk.Phis.Length do
+                            let phi = blk.Phis.[pi]
+                            seenEpoch <- seenEpoch + 1
+                            let mutable phiFirstRc = -1
+                            let mutable k = 0
+                            while k < phi.Incoming.Length do
+                                let inc = phi.Incoming.[k]
+                                let pIdx = BlockId.index inc.Pred
+                                let mutable isReachPred = false
+                                let mutable q = 0
+                                while not isReachPred && q < reachPredCount do
+                                    if reachPreds.[q] = pIdx then isReachPred <- true
+                                    q <- q + 1
+                                if not isReachPred then
+                                    addErr (PhiInvalidPredecessor(bid, phi.Result, inc.Pred))
+                                else
+                                    if predSeen.[pIdx] = seenEpoch then
+                                        addErr (PhiDuplicatePredecessor(bid, phi.Result, inc.Pred))
+                                    else
+                                        predSeen.[pIdx] <- seenEpoch
+                                    let vi = VRegId.index inc.Value
+                                    if vi < 0 || vi >= vCount || defBlock.[vi] < 0 then
+                                        addErr (PhiIncomingNotDefined(bid, phi.Result, inc.Pred, inc.Value))
+                                    else
+                                        let db = BlockId.ofIndex defBlock.[vi]
+                                        if not (Dominators.dominates dom db inc.Pred) then
+                                            addErr (PhiIncomingNotDominated(bid, phi.Result, inc.Pred, inc.Value, db))
+                                        if config.StrictRegClasses then
+                                            let irc = vregClass.[vi]
+                                            if irc >= 0 then
+                                                if phiFirstRc < 0 then phiFirstRc <- irc
+                                                elif phiFirstRc <> irc then
+                                                    addErr (RegClassMismatch(bid, "phi#" + intToStr pi, phiFirstRc, irc))
+                                k <- k + 1
+                            // Check completeness: every reachable predecessor must be present!
+                            let mutable q = 0
+                            while q < reachPredCount do
+                                let rp = reachPreds.[q]
+                                if predSeen.[rp] <> seenEpoch then
+                                    addErr (PhiMissingPredecessor(bid, phi.Result, BlockId.ofIndex rp))
+                                q <- q + 1
+                            pi <- pi + 1
+
+                        // 2. Instructions
+                        let mutable ii = 0
+                        while ii < blk.Instrs.Length do
+                            let ins = blk.Instrs.[ii]
+                            let mutable j = 0
+                            while j < ins.Args.Length do
+                                checkUseDominated bid ii ins.Args.[j]
+                                j <- j + 1
+
+                            // RegClass consistency checks
+                            match ins.Op with
+                            | FAdd | FSub | FMul | FDiv | FMin | FMax when ins.Args.Length = 2 ->
+                                checkRegClassMatch bid ("fp_bin#" + intToStr ii + ".arg0") ins.RegClass (regClassOf ins.Args.[0])
+                                checkRegClassMatch bid ("fp_bin#" + intToStr ii + ".arg1") ins.RegClass (regClassOf ins.Args.[1])
+                            | FNeg when ins.Args.Length = 1 ->
+                                checkRegClassMatch bid ("fneg#" + intToStr ii + ".arg0") ins.RegClass (regClassOf ins.Args.[0])
+                            | Fma | FClamp when ins.Args.Length = 3 ->
+                                checkRegClassMatch bid ("fp_tern#" + intToStr ii + ".arg0") ins.RegClass (regClassOf ins.Args.[0])
+                                checkRegClassMatch bid ("fp_tern#" + intToStr ii + ".arg1") ins.RegClass (regClassOf ins.Args.[1])
+                                checkRegClassMatch bid ("fp_tern#" + intToStr ii + ".arg2") ins.RegClass (regClassOf ins.Args.[2])
+                            | Select when ins.Args.Length = 3 ->
+                                checkRegClassMatch bid ("select#" + intToStr ii + ".true") ins.RegClass (regClassOf ins.Args.[1])
+                                checkRegClassMatch bid ("select#" + intToStr ii + ".false") ins.RegClass (regClassOf ins.Args.[2])
+                            | FCmpEq | FCmpNe | FCmpLt | FCmpLe | FCmpGt | FCmpGe
+                            | CmpEq | CmpNe | CmpLt | CmpLe | CmpGt | CmpGe
+                            | UCmpLt | UCmpLe | UCmpGt | UCmpGe when ins.Args.Length = 2 ->
+                                checkRegClassMatch bid ("cmp#" + intToStr ii) (regClassOf ins.Args.[0]) (regClassOf ins.Args.[1])
+                            | Copy when config.StrictRegClasses && ins.Args.Length = 1 ->
+                                checkRegClassMatch bid ("copy#" + intToStr ii) ins.RegClass (regClassOf ins.Args.[0])
+                            | Add | Sub | Mul | SDiv | SRem | UDiv | URem | And | Or | Xor | Min | Max when config.StrictRegClasses && ins.Args.Length = 2 ->
+                                checkRegClassMatch bid ("int_bin#" + intToStr ii + ".arg0") ins.RegClass (regClassOf ins.Args.[0])
+                                checkRegClassMatch bid ("int_bin#" + intToStr ii + ".arg1") ins.RegClass (regClassOf ins.Args.[1])
+                            | Neg | BitNot when config.StrictRegClasses && ins.Args.Length = 1 ->
+                                checkRegClassMatch bid ("int_un#" + intToStr ii + ".arg0") ins.RegClass (regClassOf ins.Args.[0])
+                            | _ -> ()
+                            ii <- ii + 1
+
+                        // 3. Terminator
+                        let termPos = blk.Instrs.Length + 1
+                        match blk.Term with
+                        | Branch(c, _, _) -> checkUseDominated bid termPos c
+                        | Return (ValueSome v) -> checkUseDominated bid termPos v
+                        | Jump _ | Return ValueNone | Unreachable -> ()
+                    oi <- oi + 1
+
+                List.rev errs
+
+    /// Verify SSA IR invariants with default configuration, returning all errors found.
+    let verifyDetailed (fn: SsaFunc<'CustomOp>) : VerifyError list =
+        verifyDetailedWith defaultVerifyConfig fn
+
+    /// Backwards-compatible boolean SSA IR verifier (`verifyDetailed >> List.isEmpty`).
+    let verify (fn: SsaFunc<'CustomOp>) : bool =
+        verifyDetailed fn |> List.isEmpty
