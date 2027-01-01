@@ -1607,6 +1607,17 @@ module RegAlloc =
                 DenseMap.set allocs vr (Reg chosenReg)
                 DenseBitset.add usedRegs chosenReg
             else
+                // Spill slots share one frame address space across all RegClasses, so any
+                // overlapping already-spilled VReg from another RegClass also forbids its slot.
+                let lrU = rangeArr.[u]
+                let mutable m = 0
+                while m < activeCount do
+                    let w = active.[m]
+                    if w <> u && rangeArr.[w].RegClass <> cls && overlaps false lrU rangeArr.[w] then
+                        match DenseMap.tryGet allocs (VRegId.ofIndex w) with
+                        | ValueSome (Spill sp) -> DenseBitset.add forbiddenSpills sp
+                        | _ -> ()
+                    m <- m + 1
                 let mutable slot = 0
                 while DenseBitset.contains forbiddenSpills (SpillSlot.ofIndex slot) do
                     slot <- slot + 1
