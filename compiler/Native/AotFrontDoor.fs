@@ -150,7 +150,11 @@ type Options =
       /// (relocatable function-table base, relocatable literal slab base, no statics).
       DynamicRbo: bool
       /// Extra top-level function names to export (exact match or `$<digits>` suffix).
-      ExtraExports: string list }
+      ExtraExports: string list
+      /// Run `IrVerify.noAllocUnderSpinLock` even for unattributed conventional kernel lock names
+      /// (`--verify-spinlocks`). When false, the pass still runs automatically whenever
+      /// `[<SpinLockAcquire>]` or `[<SpinLockRelease>]` attributes are used in the program.
+      VerifySpinLocks: bool }
 
 let defaultOptions sources entry =
     { Sources = sources
@@ -164,7 +168,8 @@ let defaultOptions sources entry =
       HeapEntryCheck = "report"
       PreemptPoll = false
       DynamicRbo = false
-      ExtraExports = [] }
+      ExtraExports = []
+      VerifySpinLocks = false }
 
 /// A lowered program: LowIR, the function table (function name per index) and the heap-literal blob.
 type Lowered =
@@ -327,6 +332,23 @@ let verifyNoAllocSysV (low: LowIR.Program) : unit =
                 diags |> List.map (fun d -> sprintf "  %s: %s (via %s)" d.Function d.Message (String.concat " -> " d.CallChain))
             failwithf "[<NoAllocSysV>] violated:\n%s" (String.concat "\n" lines)
 
+/// Region-aware spinlock verification (`IrVerify.noAllocUnderSpinLockPass`): runs automatically
+/// whenever `[<SpinLockAcquire>]` / `[<SpinLockRelease>]` markers (or `--verify-spinlocks`
+/// known kernel lock names) are present in the lowered program.
+let verifySpinLocks (low: LowIR.Program) : unit =
+    if not (TL.spinLockAcquireFunctions ()).IsEmpty || not (TL.spinLockReleaseFunctions ()).IsEmpty then
+        let policy : IrVerify.SpinLockPolicy =
+            { IsAcquire = TL.isSpinLockAcquireLabel
+              IsRelease = TL.isSpinLockReleaseLabel
+              IsForbid = TL.isSpinLockForbidLabel }
+        let pass = IrVerify.noAllocUnderSpinLockPass "no-alloc-under-spinlock" (builtinEffects ()) policy
+        match IrVerify.verifyProgram [ pass ] low with
+        | [] -> ()
+        | diags ->
+            let lines =
+                diags |> List.map (fun d -> sprintf "  %s: %s (via %s)" d.Function d.Message (String.concat " -> " d.CallChain))
+            failwithf "[noAllocUnderSpinLock] violated:\n%s" (String.concat "\n" lines)
+
 // TypedLower's non-persistent entry has one outer recursive group, optionally
 // wrapped in record allocation and publication. Only the right spine of its
 // continuation is a list of independent initializer scopes. Never descend into
@@ -408,6 +430,8 @@ let lowerSourcesWith (buildMain: string -> HL.Expr list -> HL.Expr) (opts: Optio
     TL.heapEntryCheck <- opts.HeapEntryCheck
     let savedPublish = TL.publishModuleRecord
     TL.publishModuleRecord <- not opts.DynamicRbo
+    let savedVerifySpinLocks = TL.verifyKnownSpinLockNames
+    TL.verifyKnownSpinLockNames <- opts.VerifySpinLocks
     let main =
         try buildMain opts.Entry (opts.EntryArgs |> List.map (fun n -> HL.Lit(HL.LInt n))) |> partitionInitializers
         finally
@@ -417,6 +441,7 @@ let lowerSourcesWith (buildMain: string -> HL.Expr list -> HL.Expr) (opts: Optio
             TL.heapEntryFunctions <- savedEntryFns
             TL.heapEntryCheck <- savedEntryCheck
             TL.publishModuleRecord <- savedPublish
+            TL.verifyKnownSpinLockNames <- savedVerifySpinLocks
     let statics = TL.lastStaticsLayout ()
     let roots = TL.lastHeapEntryRoots ()
     let low, table, litBytes =
@@ -463,6 +488,7 @@ let lowerSourcesWith (buildMain: string -> HL.Expr list -> HL.Expr) (opts: Optio
             l, t, (if pool.IsValueCreated then pool.Value.Bytes else [||])
     verifyNoAlloc low
     verifyNoAllocSysV low
+    verifySpinLocks low
     { Program = low
       Table = table
       Literals = litBytes
@@ -638,7 +664,9 @@ let compileLowered (opts: Options) (lowered: Lowered) : AotModule =
     let aotOpts = { aotOptions opts with ExportedSymbols = exported; NoAllocSysVExports = resolvedSysV }
     let sysVLabels = resolvedSysV |> List.map (fun s -> s.InternalLabel) |> Set.ofList
     let skipPreempt (name: string) =
-        TL.isNoAllocLabel name || TL.isNoPreemptLabel name || sysVLabels.Contains name
+        TL.isNoAllocLabel name || TL.isNoPreemptLabel name
+        || TL.isSpinLockAcquireLabel name || TL.isSpinLockReleaseLabel name
+        || sysVLabels.Contains name
     let prevSkip = LowCodeGen.setPreemptPollSkip (if opts.PreemptPoll then Some skipPreempt else None)
     let m =
         try LowCodeGen.compileProgramToAotModule BuiltinRegistry.empty low false aotOpts
@@ -714,10 +742,14 @@ let runNative (opts: Options) (extraArgs: int64 list) : int64 =
     installPacks ()
     TL.setSourcePaths opts.Sources
     let savedDefines = Rbt.Compiler.FSharpFrontend.TypedFrontend.defines
+    let savedVerifySpinLocks = TL.verifyKnownSpinLockNames
     Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- CompilerDefine :: opts.Defines
+    TL.verifyKnownSpinLockNames <- opts.VerifySpinLocks
     let main =
         try TL.buildEntryMain opts.Entry ((extraArgs @ opts.EntryArgs) |> List.map (fun n -> HL.Lit(HL.LInt n))) |> partitionInitializers
-        finally Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- savedDefines
+        finally
+            Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- savedDefines
+            TL.verifyKnownSpinLockNames <- savedVerifySpinLocks
     use table = new Js.Runtime.NativeFuncTable.NativeFuncTable(4096)
     let pool = lazy (LiteralPool(8L, Js.QuoteLang.TypedPtr.StringObject.encode))
     let low =
@@ -726,6 +758,8 @@ let runNative (opts: Options) (extraArgs: int64 list) : int64 =
                 let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
                 let cps = Pipeline.compile m
                 LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false))
+    verifyNoAlloc low
+    verifySpinLocks low
     let runtimeBuiltins jit registry = Js.Runtime.NativeBuiltins.compileJit (Js.Asm.Backend.current ()) jit registry
     let literals = pool.Value.Bytes
     let semispace =
@@ -756,10 +790,14 @@ let runNativeWithMetrics (opts: Options) (extraArgs: int64 list) (warmupRuns: in
     installPacks ()
     TL.setSourcePaths opts.Sources
     let savedDefines = Rbt.Compiler.FSharpFrontend.TypedFrontend.defines
+    let savedVerifySpinLocks = TL.verifyKnownSpinLockNames
     Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- CompilerDefine :: opts.Defines
+    TL.verifyKnownSpinLockNames <- opts.VerifySpinLocks
     let main =
         try TL.buildEntryMain opts.Entry ((extraArgs @ opts.EntryArgs) |> List.map (fun n -> HL.Lit(HL.LInt n))) |> partitionInitializers
-        finally Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- savedDefines
+        finally
+            Rbt.Compiler.FSharpFrontend.TypedFrontend.defines <- savedDefines
+            TL.verifyKnownSpinLockNames <- savedVerifySpinLocks
     use table = new Js.Runtime.NativeFuncTable.NativeFuncTable(4096)
     let pool = lazy (LiteralPool(8L, Js.QuoteLang.TypedPtr.StringObject.encode))
     let low =
@@ -768,6 +806,8 @@ let runNativeWithMetrics (opts: Options) (extraArgs: int64 list) (warmupRuns: in
                 let m : HL.Module = HighLangOptimize.optimizeModule { Main = main }
                 let cps = Pipeline.compile m
                 LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false))
+    verifyNoAlloc low
+    verifySpinLocks low
     let literals = pool.Value.Bytes
     let semispace = 16 <<< 20
     let target = { CompileTarget.Arch = Js.Asm.Target.current; Gc = GcPolicy.semispaceCheney; Link = JitAbsolute }

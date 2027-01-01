@@ -41,6 +41,8 @@ let main args =
         guard "Wave6AbiDwarfAtomicsTests" TestNative.Wave6AbiDwarfAtomicsTests.runAll
     elif args = [| "--heavy-llvm" |] then
         guard "HeavyLlvmRegressionTests" TestNative.HeavyLlvmRegressionTests.runAll
+    elif args = [| "--spinlock-verify" |] then
+        guard "SpinLockVerifyTests" TestNative.SpinLockVerifyTests.runAll
     else
         let groups =
             [ "CfgAssemblyTests", TestCps.CfgAssemblyTests.runAll
@@ -61,6 +63,7 @@ let main args =
               "FrontendNativeTests", TestNative.FrontendNativeTests.runAll
               "IntrinsicStubTests", TestNative.IntrinsicStubTests.runAll
               "NoAllocMarkTests", TestNative.NoAllocMarkTests.runAll
+              "SpinLockVerifyTests", TestNative.SpinLockVerifyTests.runAll
               "MachineIntrinsicsTests", TestNative.MachineIntrinsicsTests.runAll
               "RawOverlayTests", TestNative.RawOverlayTests.runAll
               "AotFrontDoorTests", TestNative.AotFrontDoorTests.runAll

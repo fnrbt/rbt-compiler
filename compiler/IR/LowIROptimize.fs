@@ -2313,6 +2313,10 @@ let private simpleDirectInliningEnabled () =
     | "1" | "true" | "TRUE" -> true
     | _ -> false
 
+/// Functions a front-end requires kept out of line and retained (e.g. `[<NoAlloc>]`,
+/// `[<NoPreempt>]`, `[<SpinLockAcquire>]`, `[<SpinLockRelease>]`, `[<SpinLockForbid>]`).
+let mutable keepOutOfLine : string -> bool = fun _ -> false
+
 let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (program: Program) : Program * OptimizeStats =
     let allowSimpleOpenWorld = simpleDirectInliningEnabled()
     let walkProgram visit program =
@@ -2343,6 +2347,7 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
                && f.Params.Length <= 6
                && not (contract.IsPinnedFunction f.Name)
                && not (contract.IsPinnedRuntimeContract f.Name)
+               && not (keepOutOfLine f.Name)
                && (contract.WholeProgram || allowSimpleOpenWorld) then
                 let singleUseDirect =
                     contract.WholeProgram
@@ -2503,7 +2508,8 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
                 || f.ThisParam
                 || f.EnvParam
                 || contract.IsPinnedFunction f.Name
-                || contract.IsPinnedRuntimeContract f.Name)
+                || contract.IsPinnedRuntimeContract f.Name
+                || keepOutOfLine f.Name)
         let removed = int64 (rewritten.Functions.Length - functions'.Length)
         { rewritten with Functions = functions' },
         { emptyStats with DirectCallsInlined = inlined; DirectFunctionsRemoved = removed }

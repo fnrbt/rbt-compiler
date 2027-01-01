@@ -317,8 +317,28 @@ let mutable noPreemptAttributeNames : Set<string> = Set.ofList [ "NoPreemptAttri
 /// Attribute names that mark a function as a heap-independent System V AMD64 export.
 let mutable noAllocSysVAttributeNames : Set<string> = Set.ofList [ "NoAllocSysVAttribute" ]
 
+/// Attribute names that mark a parameter for guaranteed lambda inlining (`[<InlineIfLambda>]`).
+let mutable inlineIfLambdaAttributeNames : Set<string> = Set.ofList [ "InlineIfLambdaAttribute" ]
+
+/// Attribute names marking spinlock acquire / release / forbidden-under-spinlock functions.
+let mutable spinLockAcquireAttributeNames : Set<string> = Set.ofList [ "SpinLockAcquireAttribute" ]
+let mutable spinLockReleaseAttributeNames : Set<string> = Set.ofList [ "SpinLockReleaseAttribute" ]
+let mutable spinLockForbidAttributeNames  : Set<string> = Set.ofList [ "SpinLockForbidAttribute" ]
+
+/// When true (set by `--verify-spinlocks`), also treat conventional kernel lock/forbid
+/// function names (`spinLockK`, `spinUnlockK`, `yieldProc`, `syncUntil`, `gcCollect`) as
+/// spinlock markers even without attributes.
+let mutable verifyKnownSpinLockNames : bool = false
+
+let private knownSpinLockAcquireNames = Set.ofList [ "spinLockK"; "spinLockIrq"; "spinLockAcquire" ]
+let private knownSpinLockReleaseNames = Set.ofList [ "spinUnlockK"; "spinUnlockIrq"; "spinLockRelease" ]
+let private knownSpinLockForbidNames  = Set.ofList [ "yieldProc"; "syncUntil"; "gcCollect" ]
+
 let private noAllocNames = HashSet<string>()
 let private noPreemptNames = HashSet<string>()
+let private spinLockAcquireNames = HashSet<string>()
+let private spinLockReleaseNames = HashSet<string>()
+let private spinLockForbidNames = HashSet<string>()
 let private sharedContinuations = HashSet<string>()
 let private exportInternalNames = HashSet<string>()
 let private noAllocSysVSpecs = ResizeArray<Js.Asm.AotObject.NoAllocSysVSpec>()
@@ -460,24 +480,65 @@ let isNoPreemptMember (mfv: FSharpMemberOrFunctionOrValue) =
         |> Seq.exists (fun a -> noPreemptAttributeNames.Contains a.AttributeType.CompiledName)
     with _ -> false
 
+/// Is `mfv` marked SpinLockAcquire?
+let isSpinLockAcquireMember (mfv: FSharpMemberOrFunctionOrValue) =
+    (verifyKnownSpinLockNames && (knownSpinLockAcquireNames.Contains mfv.CompiledName || knownSpinLockAcquireNames.Contains mfv.DisplayName))
+    || (try
+            mfv.Attributes
+            |> Seq.exists (fun a -> spinLockAcquireAttributeNames.Contains a.AttributeType.CompiledName)
+        with _ -> false)
+
+/// Is `mfv` marked SpinLockRelease?
+let isSpinLockReleaseMember (mfv: FSharpMemberOrFunctionOrValue) =
+    (verifyKnownSpinLockNames && (knownSpinLockReleaseNames.Contains mfv.CompiledName || knownSpinLockReleaseNames.Contains mfv.DisplayName))
+    || (try
+            mfv.Attributes
+            |> Seq.exists (fun a -> spinLockReleaseAttributeNames.Contains a.AttributeType.CompiledName)
+        with _ -> false)
+
+/// Is `mfv` marked SpinLockForbid?
+let isSpinLockForbidMember (mfv: FSharpMemberOrFunctionOrValue) =
+    (verifyKnownSpinLockNames && (knownSpinLockForbidNames.Contains mfv.CompiledName || knownSpinLockForbidNames.Contains mfv.DisplayName))
+    || (try
+            mfv.Attributes
+            |> Seq.exists (fun a -> spinLockForbidAttributeNames.Contains a.AttributeType.CompiledName)
+        with _ -> false)
+
+let private matchesLabelSet (names: HashSet<string>) (label: string) : bool =
+    names.Contains label
+    || (let i = label.LastIndexOf '$'
+        i > 0 && label.Substring(i + 1) |> Seq.forall Char.IsDigit && names.Contains(label.Substring(0, i)))
+
 /// The HighLang function names of the last `buildEntryMain` that are NoAlloc (see above).
 let noAllocFunctions () : Set<string> = Set.ofSeq noAllocNames
 
 /// The HighLang function names of the last `buildEntryMain` that are NoPreempt.
 let noPreemptFunctions () : Set<string> = Set.ofSeq noPreemptNames
 
+/// The HighLang function names of the last `buildEntryMain` marked `[<SpinLockAcquire>]`.
+let spinLockAcquireFunctions () : Set<string> = Set.ofSeq spinLockAcquireNames
+
+/// The HighLang function names of the last `buildEntryMain` marked `[<SpinLockRelease>]`.
+let spinLockReleaseFunctions () : Set<string> = Set.ofSeq spinLockReleaseNames
+
+/// The HighLang function names of the last `buildEntryMain` marked `[<SpinLockForbid>]`.
+let spinLockForbidFunctions () : Set<string> = Set.ofSeq spinLockForbidNames
+
 /// Is a LowIR function label one of `noAllocFunctions`? Labels are HighLang names, possibly with
 /// the "$<n>" suffix that uniquification adds.
-let isNoAllocLabel (label: string) : bool =
-    noAllocNames.Contains label
-    || (let i = label.LastIndexOf '$'
-        i > 0 && label.Substring(i + 1) |> Seq.forall Char.IsDigit && noAllocNames.Contains(label.Substring(0, i)))
+let isNoAllocLabel (label: string) : bool = matchesLabelSet noAllocNames label
 
 /// Is a LowIR function label one of `noPreemptFunctions`?
-let isNoPreemptLabel (label: string) : bool =
-    noPreemptNames.Contains label
-    || (let i = label.LastIndexOf '$'
-        i > 0 && label.Substring(i + 1) |> Seq.forall Char.IsDigit && noPreemptNames.Contains(label.Substring(0, i)))
+let isNoPreemptLabel (label: string) : bool = matchesLabelSet noPreemptNames label
+
+/// Is a LowIR function label one of `spinLockAcquireFunctions`?
+let isSpinLockAcquireLabel (label: string) : bool = matchesLabelSet spinLockAcquireNames label
+
+/// Is a LowIR function label one of `spinLockReleaseFunctions`?
+let isSpinLockReleaseLabel (label: string) : bool = matchesLabelSet spinLockReleaseNames label
+
+/// Is a LowIR function label one of `spinLockForbidFunctions`?
+let isSpinLockForbidLabel (label: string) : bool = matchesLabelSet spinLockForbidNames label
 
 let private freshIdent (prefix: string) : Ident.Ident =
     freshCounter <- freshCounter + 1
@@ -621,6 +682,13 @@ type private Env =
       /// only materialised if f is genuinely used as a VALUE somewhere.
       Lambdas: Dictionary<FSharpMemberOrFunctionOrValue, FSharpExpr * Ident.Ident>
       LambdaUsedAsValue: HashSet<FSharpMemberOrFunctionOrValue>
+      /// Inlined `[<InlineIfLambda>]` / `let inline` lambda arguments bound in the current
+      /// inlined combinator scope, paired with the caller lexical environment snapshot.
+      InlineLambdas: Dictionary<FSharpMemberOrFunctionOrValue, InlineLambdaEntry>
+      /// Active top-level combinator keys currently being inlined (cycle guard).
+      InlineStack: Set<TopKey>
+      /// Current nesting depth of combinator inlining (bounded to prevent exponential blowup).
+      InlineDepth: int
       /// Moving-GC-safe deferred Span.Item targets: maps a compiler-generated `byref<'T>`
       /// returned by `Span<'T>.get_Item(index)` to the managed `(spanTripleId, spanShape, indexId, indexShape)`.
       /// No interior pointer is ever stored.
@@ -657,6 +725,40 @@ type private Env =
       CellRequests: HashSet<FSharpMemberOrFunctionOrValue>
       /// The current specialization's parameters known to hold exactly a type (KnownParams).
       KnownTypes: Dictionary<FSharpMemberOrFunctionOrValue, FSharpType> }
+
+/// Captured lambda argument passed to an `inline` / `[<InlineIfLambda>]` combinator parameter,
+/// along with any already-applied prefix arguments and the caller's lexical environment snapshot.
+and private InlineLambdaEntry =
+    { Lambda: FSharpExpr
+      AppliedArgs: LoweredExpr list
+      Env: Env }
+
+let private snapshotLexicalEnv (env: Env) : Env =
+    { env with
+        Vars = Dictionary<_, _>(env.Vars, symbolIdentity)
+        Lambdas = Dictionary<_, _>(env.Lambdas, symbolIdentity)
+        InlineLambdas = Dictionary<_, _>(env.InlineLambdas, symbolIdentity)
+        SpanItemRefs = Dictionary<_, _>(env.SpanItemRefs, symbolIdentity)
+        Arities = Dictionary<_, _>(env.Arities, symbolIdentity)
+        PipelineDefs = Dictionary<_, _>(env.PipelineDefs, symbolIdentity)
+        KnownTypes = Dictionary<_, _>(env.KnownTypes, symbolIdentity) }
+
+let private hasParameterAttrNamed (names: Set<string>) (attrs: seq<FSharpAttribute>) =
+    try
+        attrs |> Seq.exists (fun a ->
+            let cn = try a.AttributeType.CompiledName with _ -> ""
+            names.Contains cn)
+    with _ -> false
+
+let private inlineIfLambdaParamIndices (mfv: FSharpMemberOrFunctionOrValue) (ps: FSharpMemberOrFunctionOrValue list list) : Set<int> =
+    let flat = List.concat ps
+    let groups = try mfv.CurriedParameterGroups |> Seq.collect id |> Array.ofSeq with _ -> [||]
+    let indices = HashSet<int>()
+    flat |> List.iteri (fun i p ->
+        let onParam = i < groups.Length && hasParameterAttrNamed inlineIfLambdaAttributeNames groups[i].Attributes
+        let onMfv = hasParameterAttrNamed inlineIfLambdaAttributeNames p.Attributes
+        if onParam || onMfv then indices.Add i |> ignore)
+    Set.ofSeq indices
 
 // ---------------------------------------------------------------------------
 // MONOMORPHISATION. Why a generic corpus function CANNOT be lowered once.
@@ -5957,6 +6059,19 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
         | true, (spanId, spanShape, idxId, idxShape) ->
             return lowerSpanGet { Expr = HL.Var spanId; Shape = spanShape } { Expr = HL.Var idxId; Shape = idxShape }
         | _ ->
+        match env.InlineLambdas.TryGetValue v with
+        | true, entry ->
+            // An `[<InlineIfLambda>]` parameter escaped as a first-class value rather than being
+            // applied directly: materialise it in its captured caller lexical environment.
+            let lambdaEnv = { snapshotLexicalEnv entry.Env with InlineDepth = max entry.Env.InlineDepth env.InlineDepth }
+            if entry.AppliedArgs.IsEmpty then
+                return! lower lambdaEnv entry.Lambda
+            else
+                let! lowered = betaReduceInlineEntry lambdaEnv entry []
+                match lowered with
+                | Some res -> return res.Expr
+                | None -> return! lower lambdaEnv entry.Lambda
+        | _ ->
         match env.Vars.TryGetValue v with
         | true, id -> return HL.Var id
         | _ ->
@@ -6213,6 +6328,9 @@ let rec private lower (env: Env) (expr: FSharpExpr) : Lowering<HL.Expr> = loweri
             // No value args left: this was a pure type instantiation. It is just its callee.
             | [] -> return! lower env f
             | _ ->
+                match! tryBetaReduceInlineLambda env f args with
+                | Some lowered -> return lowered
+                | None ->
                 match! tryPartialApplicationOfLocalLambda env f args with
                 | Some lowered -> return lowered
                 | None ->
@@ -7065,6 +7183,317 @@ and private curriedArity (expr: FSharpExpr) =
         | Let(_, body) -> count n body
         | _ -> n
     count 0 expr
+
+/// Quick side-effect-free check whether `e` resolves to a statically-known lambda
+/// (literal lambda, let-bound local lambda, or `[<InlineIfLambda>]` parameter, with optional
+/// leading `let`s or partial applications) without lowering anything or materialising closures.
+and private isResolvableInlineLambda (env: Env) (localBoundLambdas: HashSet<FSharpMemberOrFunctionOrValue>) (e: FSharpExpr) : bool =
+    match stripWrappers (stripTypeInstantiation e) with
+    | Let((v, bind, _), body) ->
+        match stripWrappers bind with
+        | Lambda _ as l when (suppliedMutables l).IsEmpty ->
+            localBoundLambdas.Add v |> ignore
+            isResolvableInlineLambda env localBoundLambdas body
+        | _ -> isResolvableInlineLambda env localBoundLambdas body
+    | Application(f, _, _) -> isResolvableInlineLambda env localBoundLambdas f
+    | Lambda _ -> true
+    | Value v ->
+        localBoundLambdas.Contains v || env.InlineLambdas.ContainsKey v || env.Lambdas.ContainsKey v
+    | _ -> false
+
+/// Resolve an argument expression passed to an `[<InlineIfLambda>]` / `let inline` parameter
+/// into an `InlineLambdaEntry` (plus any leading `let` / captured-mutable snapshot bindings
+/// that must be evaluated once in the caller before entering the combinator body).
+/// Never marks a `let`-bound local lambda as `LambdaUsedAsValue`, so zero closure is allocated.
+and private resolveInlineLambda (env: Env) (argExpr: FSharpExpr) : Lowering<((Ident.Ident * HL.Expr) list * InlineLambdaEntry) option> =
+    if not (isResolvableInlineLambda env (HashSet<_>(symbolIdentity)) argExpr) then
+        Lowering.result None
+    else
+        lowering {
+            let scope = snapshotLexicalEnv env
+            let prefixLets = ResizeArray<Ident.Ident * HL.Expr>()
+            let rec peelLeadingLets e = lowering {
+                match stripWrappers (stripTypeInstantiation e) with
+                | Let((v, bind, _), body) ->
+                    match stripWrappers bind with
+                    | Lambda _ as l when (suppliedMutables l).IsEmpty ->
+                        scope.Lambdas[v] <- (l, freshIdent v.CompiledName)
+                        return! peelLeadingLets body
+                    | _ ->
+                        let! loweredBind = lower scope bind
+                        let id = bindSourceValue scope v
+                        prefixLets.Add(id, loweredBind)
+                        return! peelLeadingLets body
+                | other -> return other }
+            let! tail = peelLeadingLets argExpr
+            let rec headAndApplied e acc =
+                match stripWrappers (stripTypeInstantiation e) with
+                | Application(f, _, a) -> headAndApplied f (a @ acc)
+                | head -> head, acc
+            let head, appliedArgs = headAndApplied tail []
+            let! loweredPrefix = Lowering.mapList (valueOf scope) appliedArgs
+            match head with
+            | Value v when scope.InlineLambdas.ContainsKey v ->
+                let existing = scope.InlineLambdas[v]
+                let entry = { existing with AppliedArgs = existing.AppliedArgs @ loweredPrefix }
+                return Some(List.ofSeq prefixLets, entry)
+            | Value v when scope.Lambdas.ContainsKey v ->
+                let lambdaExpr, _ = scope.Lambdas[v]
+                return Some(List.ofSeq prefixLets, { Lambda = lambdaExpr; AppliedArgs = loweredPrefix; Env = scope })
+            | Lambda _ ->
+                let! snaps =
+                    suppliedMutables head |> Lowering.mapList (fun (v, arg) -> lowering {
+                        let! value = valueOf scope arg
+                        let id = freshOfShape "supplied" value.Shape
+                        scope.CaptureShapes[id] <- value.Shape
+                        prefixLets.Add(id, value.Expr)
+                        return v, id
+                    })
+                let capturedEnv =
+                    if snaps.IsEmpty then scope
+                    else { scope with Snapshots = snaps @ scope.Snapshots }
+                return Some(List.ofSeq prefixLets, { Lambda = head; AppliedArgs = loweredPrefix; Env = capturedEnv })
+            | _ -> return None
+        }
+
+/// Beta-reduce an `InlineLambdaEntry` against `callArgs` directly inside a fresh lexical copy
+/// of its captured caller environment, producing zero closure allocation and zero indirect call.
+and private betaReduceInlineEntry (callerEnv: Env) (entry: InlineLambdaEntry) (callArgs: LoweredExpr list) : Lowering<LoweredExpr option> =
+    let combinedArgs = entry.AppliedArgs @ callArgs
+    if combinedArgs.IsEmpty then Lowering.result None
+    else
+        lowering {
+            let lambdaEnv =
+                { snapshotLexicalEnv entry.Env with
+                    InlineDepth = max entry.Env.InlineDepth callerEnv.InlineDepth }
+            let rec peel (steps: (Ident.Ident * HL.Expr) list) (remaining: LoweredExpr list) expr = lowering {
+                match stripWrappers expr, remaining with
+                | Lambda(p, body), (arg: LoweredExpr) :: rest ->
+                    let id = bindSourceValue lambdaEnv p
+                    return! peel ((id, arg.Expr) :: steps) rest body
+                | Let((lv, bind, _), body), (_ :: _) ->
+                    let! bound = lower lambdaEnv bind
+                    let id = bindSourceValue lambdaEnv lv
+                    return! peel ((id, bound) :: steps) remaining body
+                | body, [] -> return Some(steps, body, [])
+                | body, rest when not steps.IsEmpty -> return Some(steps, body, rest)
+                | _, _ -> return None }
+            match! peel [] combinedArgs entry.Lambda with
+            | Some(steps, body, []) ->
+                let! bodyExpr = lower lambdaEnv body
+                let wrapped = List.fold (fun acc (id, value) -> HL.Let([ id ], value, acc)) bodyExpr steps
+                return Some { Expr = wrapped; Shape = shapeOf lambdaEnv body }
+            | Some(steps, body, remaining) ->
+                let! fnVal = valueOf lambdaEnv body
+                let applied =
+                    match fnVal.Shape with
+                    | FunctionValue _ ->
+                        let parameters, result = flattenCurriedFunctionShape fnVal.Shape
+                        if remaining.Length <= parameters.Length then
+                            let rem = List.skip remaining.Length parameters
+                            let shape = if rem.IsEmpty then result else FunctionValue(rem, result)
+                            { Expr = applyFunctionValue lambdaEnv None fnVal remaining; Shape = shape }
+                        else lowerApplyLoweredFunctionValue () fnVal remaining
+                    | _ -> lowerApplyLoweredFunctionValue () fnVal remaining
+                let wrapped = List.fold (fun acc (id, value) -> HL.Let([ id ], value, acc)) applied.Expr steps
+                return Some { Expr = wrapped; Shape = applied.Shape }
+            | None -> return None
+        }
+
+/// If `f` (possibly through nested `Application`s) targets an `[<InlineIfLambda>]` parameter
+/// in `env.InlineLambdas`, beta-reduce it inline at the call site with zero closure allocation.
+and private tryBetaReduceInlineLambda (env: Env) (f: FSharpExpr) (args: FSharpExpr list) : Lowering<HL.Expr option> =
+    if env.InlineLambdas.Count = 0 then Lowering.result None
+    else
+        let rec collectApp fn acc =
+            match stripWrappers (stripTypeInstantiation fn) with
+            | Application(inner, _, a) -> collectApp inner (a @ acc)
+            | head -> head, acc
+        let head, allCallArgs = collectApp f args
+        match head with
+        | Value v ->
+            match env.InlineLambdas.TryGetValue v with
+            | true, entry -> lowering {
+                let! loweredCallArgs = Lowering.mapList (valueOf env) allCallArgs
+                match! betaReduceInlineEntry env entry loweredCallArgs with
+                | Some lowered -> return Some lowered.Expr
+                | None -> return None
+              }
+            | false, _ -> Lowering.result None
+        | _ -> Lowering.result None
+
+/// Force-inline a top-level `let inline` / `[<InlineIfLambda>]` combinator call directly into
+/// the caller before HighLang/CPS/LowIR optimization and before `verifyNoAlloc` /
+/// `noAllocUnderSpinLock`, beta-reducing every lambda argument with zero closure allocation.
+and private tryInlineCombinatorCall
+    (env: Env)
+    (e: FSharpExpr)
+    (objOpt: FSharpExpr option)
+    (mfv: FSharpMemberOrFunctionOrValue)
+    (typeArgs: FSharpType list)
+    (args: FSharpExpr list)
+    : Lowering<HL.Expr option> =
+    let key = topKey mfv
+    if mfv.IsConstructor
+       || isSpinLockAcquireMember mfv
+       || isSpinLockReleaseMember mfv
+       || isSpinLockForbidMember mfv
+       || isNoPreemptMember mfv
+       || heapEntryHidden.ContainsKey key
+       || env.InlineStack.Contains key
+       || env.InlineDepth >= 32 then
+        Lowering.result None
+    else
+        let ps, calleeBody = env.TopFunctions[key]
+        let inlineLambdaParams = inlineIfLambdaParamIndices mfv ps
+        if isNoAllocMember mfv && inlineLambdaParams.IsEmpty then
+            Lowering.result None
+        else
+            let flatParams = List.concat ps
+            let rawArgs = Option.toList objOpt @ args
+            let alignedOpt =
+                if flatParams.Length = rawArgs.Length then
+                    Some(List.map2 (fun p a -> p, Some a) flatParams rawArgs)
+                else
+                    let isUnitParam (p: FSharpMemberOrFunctionOrValue) = isUnitType p.FullType
+                    let realArgs = rawArgs |> List.filter (isUnitExpr >> not)
+                    let realParams = flatParams |> List.filter (isUnitParam >> not)
+                    if realArgs.Length <> realParams.Length then None
+                    else
+                        let mutable rem = realArgs
+                        Some(
+                            flatParams |> List.map (fun p ->
+                                if isUnitParam p then p, None
+                                else
+                                    let a = rem.Head
+                                    rem <- rem.Tail
+                                    p, Some a))
+            match alignedOpt with
+            | None -> Lowering.result None
+            | Some aligned ->
+                let isFnType (t: FSharpType) = try t.StripAbbreviations().IsFunctionType with _ -> false
+                let isAlwaysInline = mfv.InlineAnnotation = FSharpInlineAnnotation.AlwaysInline
+                let hasResolvableLambdaArg =
+                    aligned
+                    |> List.exists (fun (p, argOpt) ->
+                        isFnType p.FullType
+                        && (match argOpt with
+                            | Some a -> isResolvableInlineLambda env (HashSet<_>(symbolIdentity)) a
+                            | None -> false))
+                if inlineLambdaParams.IsEmpty && not (isAlwaysInline && hasResolvableLambdaArg) then
+                    Lowering.result None
+                else
+                    let genericParams = mfv.GenericParameters |> List.ofSeq
+                    let concreteArgs = typeArgs |> List.map (instantiate env)
+                    let canInstantiate =
+                        genericParams.Length = concreteArgs.Length
+                        && not (concreteArgs |> List.exists (fun ty -> (ty.StripAbbreviations()).IsGenericParameter))
+                    if not canInstantiate then Lowering.result None
+                    else
+                        lowering {
+                            let inst = List.zip genericParams concreteArgs
+                            let calleeEnv =
+                                { env with
+                                    Vars = Dictionary<_, _>(symbolIdentity)
+                                    Snapshots = []
+                                    LocalGenerics = []
+                                    TypeInst = inst
+                                    Lambdas = Dictionary<_, _>(symbolIdentity)
+                                    InlineLambdas = Dictionary<_, _>(symbolIdentity)
+                                    SpanItemRefs = Dictionary<_, _>(symbolIdentity)
+                                    Arities = Dictionary<_, _>(symbolIdentity)
+                                    Targets = [||]
+                                    CurrentFunction = None
+                                    This = None
+                                    ThisCell = None
+                                    PipelineDefs = Dictionary<_, _>(symbolIdentity)
+                                    KnownTypes = Dictionary<_, _>(symbolIdentity)
+                                    InlineStack = Set.add key env.InlineStack
+                                    InlineDepth = env.InlineDepth + 1 }
+                            let bindings = ResizeArray<Ident.Ident * HL.Expr>()
+                            let mutable idx = 0
+                            for (p, argOpt) in aligned do
+                                match argOpt with
+                                | None ->
+                                    let id = bindSourceValue calleeEnv p
+                                    bindings.Add(id, unitLit)
+                                | Some argExpr ->
+                                    let wantsInline =
+                                        inlineLambdaParams.Contains idx
+                                        || (isAlwaysInline && isFnType p.FullType)
+                                    let! resolved =
+                                        if wantsInline then resolveInlineLambda env argExpr
+                                        else Lowering.result None
+                                    match resolved with
+                                    | Some(prefixLets, entry) ->
+                                        for pair in prefixLets do bindings.Add pair
+                                        calleeEnv.InlineLambdas[p] <- entry
+                                    | None ->
+                                        let! loweredArg = lower env argExpr
+                                        let id = bindSourceValue calleeEnv p
+                                        bindings.Add(id, loweredArg)
+                                idx <- idx + 1
+                            let! loweredBody = lower calleeEnv calleeBody
+                            let result =
+                                Seq.foldBack (fun (id, value) acc -> HL.Let([ id ], value, acc)) bindings loweredBody
+                            return Some result
+                        }
+
+/// Zero-closure pipe of a lambda into a wrapper lambda (e.g. `(fun () -> ...) |> withSpinLock lk`
+/// or `withSpinLock lk <| fun () -> ...`), peeling any compiler-generated `let` bindings that FCS
+/// wraps around a partially applied combinator (`let arg00 = lk in fun body -> withSpinLock arg00 body`),
+/// and binding the piped lambda as an `InlineLambdaEntry` instead of materialising a closure.
+and private tryPipeLambdaIntoCombinator (env: Env) (pipeRight: bool) (x: FSharpExpr) (f: FSharpExpr) : Lowering<LoweredExpr option> =
+    if not (isResolvableInlineLambda env (HashSet<_>(symbolIdentity)) x) then
+        Lowering.result None
+    else
+        let rec hasTargetLambda (e: FSharpExpr) =
+            match stripWrappers e with
+            | Let(_, body) -> hasTargetLambda body
+            | Lambda _ -> true
+            | Value v ->
+                match env.Lambdas.TryGetValue v with
+                | true, (l, _) -> (match stripWrappers l with Lambda _ -> true | _ -> false)
+                | _ -> false
+            | _ -> false
+        if not (hasTargetLambda f) then
+            Lowering.result None
+        else
+            lowering {
+                let pipeEnv = snapshotLexicalEnv env
+                let fLets = ResizeArray<Ident.Ident * HL.Expr>()
+                let rec peelF e = lowering {
+                    match stripWrappers e with
+                    | Let((v, bind, _), body) ->
+                        let! loweredBind = lower pipeEnv bind
+                        let id = bindSourceValue pipeEnv v
+                        fLets.Add(id, loweredBind)
+                        return! peelF body
+                    | Lambda(p, body) -> return Some(p, body)
+                    | Value v ->
+                        match pipeEnv.Lambdas.TryGetValue v with
+                        | true, (l, _) ->
+                            match stripWrappers l with
+                            | Lambda(p, body) -> return Some(p, body)
+                            | _ -> return None
+                        | _ -> return None
+                    | _ -> return None }
+                let! xResolved = resolveInlineLambda env x
+                match xResolved with
+                | None -> return None
+                | Some(xLets, entry) ->
+                    match! peelF f with
+                    | None -> return None
+                    | Some(p, body) ->
+                        pipeEnv.InlineLambdas[p] <- entry
+                        let! loweredBody = lower pipeEnv body
+                        let orderedLets =
+                            if pipeRight then xLets @ List.ofSeq fLets
+                            else List.ofSeq fLets @ xLets
+                        let wrapped =
+                            List.foldBack (fun (id, value) acc -> HL.Let([ id ], value, acc)) orderedLets loweredBody
+                        return Some { Expr = wrapped; Shape = shapeOf pipeEnv body }
+            }
 
 /// `let projection = score available` - an UNDER-application of a curried local function. The
 /// curried chain is flattened into ONE n-ary HL function, so applying it to fewer than n arguments
@@ -8286,6 +8715,16 @@ and private leafApplier env (fnExpr: FSharpExpr) : Applier =
             | Application(f, _, appliedArgs) -> headAndAppliedArgs f (appliedArgs @ applied)
             | head -> head, applied
         let head, appliedArgs = headAndAppliedArgs fnExpr []
+        match head with
+        | Value v when env.InlineLambdas.ContainsKey v ->
+            let entry = env.InlineLambdas[v]
+            let! prefix = Lowering.mapList (valueOf env) appliedArgs
+            match! betaReduceInlineEntry env entry (prefix @ args) with
+            | Some lowered -> return lowered
+            | None ->
+                let! fn = valueOf env fnExpr
+                return lowerApplyLoweredFunctionValue () fn args
+        | _ ->
         let inlineTarget =
             match head with
             | Value v ->
@@ -8740,6 +9179,9 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
                                 | Call(_, _, typeArgs1, typeArgs2, _) -> typeArgs1 @ typeArgs2
                                 | CallWithWitnesses(_, _, typeArgs1, typeArgs2, _, _) -> typeArgs1 @ typeArgs2
                                 | _ -> []
+                            match! tryInlineCombinatorCall env e objOpt mfv typeArgs args with
+                            | Some inlined -> return inlined
+                            | None ->
                             let id = specializationIdent env e mfv typeArgs
                             let ps, _ = env.TopFunctions[topKey mfv]
                             let! callArgs = corpusCallArgs env e mfv (List.concat ps) (Option.toList objOpt @ args)
@@ -8985,15 +9427,29 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     // argument `g` is INLINED into the loop rather than materialised into a closure. A materialised
     // closure that captures the surrounding `let mutable` (checksum / i) forces that var to be boxed,
     // and the outer bare reads then trip ClosureConvert's stale-boxed-var invariant.
-    | SymbolKeys.OpPipeRight, [ x; f ]
+    | SymbolKeys.OpPipeRight, [ x; f ] ->
+        lowering {
+            let! dispatched = tryPipeIntoIntrinsic env e f [ x ]
+            match dispatched with
+            | Some lowered -> return lowered
+            | None ->
+                match! tryPipeLambdaIntoCombinator env true x f with
+                | Some lowered -> return lowered
+                | None ->
+                    let! argument = valueOf env x
+                    return! applierOf env f resultShape [ argument ]
+        }
     | SymbolKeys.OpPipeLeft, [ f; x ] ->
         lowering {
             let! dispatched = tryPipeIntoIntrinsic env e f [ x ]
             match dispatched with
             | Some lowered -> return lowered
             | None ->
-                let! argument = valueOf env x
-                return! applierOf env f resultShape [ argument ]
+                match! tryPipeLambdaIntoCombinator env false x f with
+                | Some lowered -> return lowered
+                | None ->
+                    let! argument = valueOf env x
+                    return! applierOf env f resultShape [ argument ]
         }
     | SymbolKeys.OpPipeLeft2, [ f; x; y ]
     | SymbolKeys.OpPipeRight2, [ x; y; f ] ->
@@ -12153,6 +12609,9 @@ let private newEntryEnv () : Env =
       TypeInst = []
       Lambdas = Dictionary<_, _>(symbolIdentity)
       LambdaUsedAsValue = HashSet<_>(symbolIdentity)
+      InlineLambdas = Dictionary<_, _>(symbolIdentity)
+      InlineStack = Set.empty
+      InlineDepth = 0
       SpanItemRefs = Dictionary<_, _>(symbolIdentity)
       Arities = Dictionary<_, _>(symbolIdentity)
       AdjacentArguments = None
@@ -12239,18 +12698,27 @@ let private buildEntryMainCore shared stateless (persistentModule: bool) (entryN
             NativeCallbacks = if shared then Some(Dictionary(HashIdentity.Structural)) else None }
     noAllocNames.Clear()
     noPreemptNames.Clear()
+    spinLockAcquireNames.Clear()
+    spinLockReleaseNames.Clear()
+    spinLockForbidNames.Clear()
     sharedContinuations.Clear()
     exportInternalNames.Clear()
     noAllocSysVSpecs.Clear()
-    // [<NoAlloc>] / [<NoPreempt>] functions stay out of line, so checks see each body as its own function.
+    // [<NoAlloc>] / [<NoPreempt>] / [<SpinLockAcquire>] / [<SpinLockRelease>] / [<SpinLockForbid>]
+    // functions stay out of line, so IR verification passes see each body and every lock transition.
     let keepOutOfLinePred (id: Ident.Ident) =
-        noAllocNames.Contains id.Name || noPreemptNames.Contains id.Name || sharedContinuations.Contains id.Name
+        noAllocNames.Contains id.Name || noPreemptNames.Contains id.Name
+        || spinLockAcquireNames.Contains id.Name || spinLockReleaseNames.Contains id.Name || spinLockForbidNames.Contains id.Name
+        || sharedContinuations.Contains id.Name
         || (shared && exportInternalNames.Contains id.Name)
     let keepLivePred (id: Ident.Ident) = exportInternalNames.Contains id.Name
     HighLangOptimize.keepOutOfLine <- keepOutOfLinePred
     HighLangOptimize.keepLive <- keepLivePred
     CpsOptimize.keepOutOfLine <- keepOutOfLinePred
     CpsOptimize.keepLive <- keepLivePred
+    Js.IR.LowIROptimize.keepOutOfLine <- fun name ->
+        isNoAllocLabel name || isNoPreemptLabel name
+        || isSpinLockAcquireLabel name || isSpinLockReleaseLabel name || isSpinLockForbidLabel name
     noAllocActive <- false
     noPreemptActive <- false
     noAllocLambdas.Clear()
@@ -12925,6 +13393,9 @@ let private buildEntryMainCore shared stateless (persistentModule: bool) (entryN
         noPreemptActive <- isNoPreemptMember spec.Mfv
         if noAllocActive then noAllocNames.Add spec.Ident.Name |> ignore
         if noPreemptActive then noPreemptNames.Add spec.Ident.Name |> ignore
+        if isSpinLockAcquireMember spec.Mfv then spinLockAcquireNames.Add spec.Ident.Name |> ignore
+        if isSpinLockReleaseMember spec.Mfv then spinLockReleaseNames.Add spec.Ident.Name |> ignore
+        if isSpinLockForbidMember spec.Mfv then spinLockForbidNames.Add spec.Ident.Name |> ignore
         let body =
             try lowerWithCells spec.Body
             finally
