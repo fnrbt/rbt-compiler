@@ -1005,11 +1005,11 @@ module LlvmBitcodeReader =
                         emitInst resId retTy (ICall(calleeVal, resolvedFnTy, args.ToArray()))
                 | 36 -> // FUNC_CODE_INST_FENCE
                     emitInst -1 TyVoid IFence
-                | 38 | 52 -> // ATOMICRMW_OLD (38) / ATOMICRMW (52)
+                | 38 | 52 | 59 -> // ATOMICRMW_OLD (38) / ATOMICRMW_OLD2 (52) / ATOMICRMW (59, LLVM 11-18)
                     p <- 0
                     let ptrVal, ptrTy = readValAndTy ops
                     let valId, valTy =
-                        if code = 52 then readValAndTy ops
+                        if code = 52 || code = 59 then readValAndTy ops
                         else
                             let et = LlvmType.unwrapPtrPointee ptrTy
                             readValWithKnownTy ops et, et

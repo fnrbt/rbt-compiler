@@ -550,7 +550,27 @@ module LlvmToCore =
     type private ParsedIntrinsic =
         | PinNoOp
         | PinIdentityArg0
+        | PinUSubSat of bits: int
+        | PinUAddSat of bits: int
+        | PinSAddSat of bits: int
+        | PinSSubSat of bits: int
+        | PinBitReverse of bits: int
         | PinCore of LlvmIntrinsicKind
+
+    let private parseArbitraryBitsSuffix (name: string) (prefix: string) : int option =
+        if name.StartsWith(prefix, StringComparison.Ordinal) then
+            let rest = name.Substring(prefix.Length)
+            if rest.Length >= 2 && rest.[0] = 'i' then
+                let mutable v = 0
+                let mutable i = 1
+                let mutable ok = true
+                while i < rest.Length && rest.[i] >= '0' && rest.[i] <= '9' do
+                    v <- v * 10 + (int rest.[i] - int '0')
+                    i <- i + 1
+                if i = 1 || v <= 0 || v > 64 then ok <- false
+                if ok then Some v else None
+            else None
+        else None
 
     let private parseBitsSuffix (name: string) (prefix: string) : int option =
         if name.StartsWith(prefix, StringComparison.Ordinal) then
@@ -617,6 +637,21 @@ module LlvmToCore =
             | None ->
             match parseBitsSuffix name "llvm.fshr." with
             | Some b -> Some (PinCore (IntrinFshr b))
+            | None ->
+            match parseBitsSuffix name "llvm.usub.sat." with
+            | Some b -> Some (PinUSubSat b)
+            | None ->
+            match parseBitsSuffix name "llvm.uadd.sat." with
+            | Some b -> Some (PinUAddSat b)
+            | None ->
+            match parseBitsSuffix name "llvm.sadd.sat." with
+            | Some b -> Some (PinSAddSat b)
+            | None ->
+            match parseBitsSuffix name "llvm.ssub.sat." with
+            | Some b -> Some (PinSSubSat b)
+            | None ->
+            match parseArbitraryBitsSuffix name "llvm.bitreverse." with
+            | Some b -> Some (PinBitReverse b)
             | None ->
             match parseFloatSuffix name "llvm.fma." with
             | Some true -> Some (PinCore IntrinFma64)
@@ -1131,6 +1166,135 @@ module LlvmToCore =
                     | Some PinIdentityArg0 ->
                         if VRegId.isValid dst && args.Length >= 1 then
                             emitIn blkIdx Copy dst [| resolveVal args.[0] |] retRc
+                        true
+                    | Some (PinUSubSat bits) ->
+                        if VRegId.isValid dst && args.Length >= 2 then
+                            let a0 = resolveVal args.[0]
+                            let a1 = resolveVal args.[1]
+                            let zero = getConstInt 0L
+                            let gt, diff =
+                                match bits with
+                                | 64 ->
+                                    emitFresh blkIdx UCmpGt [| a0; a1 |] LlvmRegClass.Int,
+                                    emitFresh blkIdx Sub [| a0; a1 |] LlvmRegClass.Int
+                                | 32 ->
+                                    emitFresh blkIdx (IntBin(IntWidth.W32, IntBinOp.UCmpGt)) [| a0; a1 |] LlvmRegClass.Int,
+                                    emitFresh blkIdx (IntBin(IntWidth.W32, IntBinOp.Sub)) [| a0; a1 |] LlvmRegClass.Int
+                                | 16 ->
+                                    emitFresh blkIdx (IntBin(IntWidth.W16, IntBinOp.UCmpGt)) [| a0; a1 |] LlvmRegClass.Int,
+                                    emitFresh blkIdx (IntBin(IntWidth.W16, IntBinOp.Sub)) [| a0; a1 |] LlvmRegClass.Int
+                                | 8 ->
+                                    emitFresh blkIdx (IntBin(IntWidth.W8, IntBinOp.UCmpGt)) [| a0; a1 |] LlvmRegClass.Int,
+                                    emitFresh blkIdx (IntBin(IntWidth.W8, IntBinOp.Sub)) [| a0; a1 |] LlvmRegClass.Int
+                                | _ ->
+                                    emitFresh blkIdx (Custom (ICmpExact(bits, ICmpUGT))) [| a0; a1 |] LlvmRegClass.Int,
+                                    emitFresh blkIdx (Custom (INarrowBinOp(bits, BinOpSub))) [| a0; a1 |] LlvmRegClass.Int
+                            emitIn blkIdx Select dst [| gt; diff; zero |] LlvmRegClass.Int
+                        true
+                    | Some (PinUAddSat bits) ->
+                        if VRegId.isValid dst && args.Length >= 2 then
+                            let a0 = resolveVal args.[0]
+                            let a1 = resolveVal args.[1]
+                            let maxU = getConstInt (maskBits bits -1L)
+                            let sum, ovf =
+                                match bits with
+                                | 64 ->
+                                    let s = emitFresh blkIdx Add [| a0; a1 |] LlvmRegClass.Int
+                                    s, emitFresh blkIdx UCmpLt [| s; a0 |] LlvmRegClass.Int
+                                | 32 ->
+                                    let s = emitFresh blkIdx (IntBin(IntWidth.W32, IntBinOp.Add)) [| a0; a1 |] LlvmRegClass.Int
+                                    s, emitFresh blkIdx (IntBin(IntWidth.W32, IntBinOp.UCmpLt)) [| s; a0 |] LlvmRegClass.Int
+                                | 16 ->
+                                    let s = emitFresh blkIdx (IntBin(IntWidth.W16, IntBinOp.Add)) [| a0; a1 |] LlvmRegClass.Int
+                                    s, emitFresh blkIdx (IntBin(IntWidth.W16, IntBinOp.UCmpLt)) [| s; a0 |] LlvmRegClass.Int
+                                | 8 ->
+                                    let s = emitFresh blkIdx (IntBin(IntWidth.W8, IntBinOp.Add)) [| a0; a1 |] LlvmRegClass.Int
+                                    s, emitFresh blkIdx (IntBin(IntWidth.W8, IntBinOp.UCmpLt)) [| s; a0 |] LlvmRegClass.Int
+                                | _ ->
+                                    let s = emitFresh blkIdx (Custom (INarrowBinOp(bits, BinOpAdd))) [| a0; a1 |] LlvmRegClass.Int
+                                    s, emitFresh blkIdx (Custom (ICmpExact(bits, ICmpULT))) [| s; a0 |] LlvmRegClass.Int
+                            emitIn blkIdx Select dst [| ovf; maxU; sum |] LlvmRegClass.Int
+                        true
+                    | Some (PinSAddSat bits) ->
+                        if VRegId.isValid dst && args.Length >= 2 then
+                            let a0 = resolveVal args.[0]
+                            let a1 = resolveVal args.[1]
+                            if bits < 64 then
+                                let sa = emitFresh blkIdx (SExt bits) [| a0 |] LlvmRegClass.Int
+                                let sb = emitFresh blkIdx (SExt bits) [| a1 |] LlvmRegClass.Int
+                                let sum = emitFresh blkIdx Add [| sa; sb |] LlvmRegClass.Int
+                                let minS = getConstInt (-(1L <<< (bits - 1)))
+                                let maxS = getConstInt ((1L <<< (bits - 1)) - 1L)
+                                let hiClamped = emitFresh blkIdx Min [| sum; maxS |] LlvmRegClass.Int
+                                let clamped = emitFresh blkIdx Max [| hiClamped; minS |] LlvmRegClass.Int
+                                emitIn blkIdx (Trunc bits) dst [| clamped |] LlvmRegClass.Int
+                            else
+                                let zero = getConstInt 0L
+                                let minS = getConstInt (-9223372036854775807L - 1L)
+                                let maxS = getConstInt 9223372036854775807L
+                                let sum = emitFresh blkIdx Add [| a0; a1 |] LlvmRegClass.Int
+                                let x0 = emitFresh blkIdx Xor [| a0; sum |] LlvmRegClass.Int
+                                let x1 = emitFresh blkIdx Xor [| a1; sum |] LlvmRegClass.Int
+                                let ovfBits = emitFresh blkIdx And [| x0; x1 |] LlvmRegClass.Int
+                                let ovf = emitFresh blkIdx CmpLt [| ovfBits; zero |] LlvmRegClass.Int
+                                let aNeg = emitFresh blkIdx CmpLt [| a0; zero |] LlvmRegClass.Int
+                                let satVal = emitFresh blkIdx Select [| aNeg; minS; maxS |] LlvmRegClass.Int
+                                emitIn blkIdx Select dst [| ovf; satVal; sum |] LlvmRegClass.Int
+                        true
+                    | Some (PinSSubSat bits) ->
+                        if VRegId.isValid dst && args.Length >= 2 then
+                            let a0 = resolveVal args.[0]
+                            let a1 = resolveVal args.[1]
+                            if bits < 64 then
+                                let sa = emitFresh blkIdx (SExt bits) [| a0 |] LlvmRegClass.Int
+                                let sb = emitFresh blkIdx (SExt bits) [| a1 |] LlvmRegClass.Int
+                                let diff = emitFresh blkIdx Sub [| sa; sb |] LlvmRegClass.Int
+                                let minS = getConstInt (-(1L <<< (bits - 1)))
+                                let maxS = getConstInt ((1L <<< (bits - 1)) - 1L)
+                                let hiClamped = emitFresh blkIdx Min [| diff; maxS |] LlvmRegClass.Int
+                                let clamped = emitFresh blkIdx Max [| hiClamped; minS |] LlvmRegClass.Int
+                                emitIn blkIdx (Trunc bits) dst [| clamped |] LlvmRegClass.Int
+                            else
+                                let zero = getConstInt 0L
+                                let minS = getConstInt (-9223372036854775807L - 1L)
+                                let maxS = getConstInt 9223372036854775807L
+                                let diff = emitFresh blkIdx Sub [| a0; a1 |] LlvmRegClass.Int
+                                let x0 = emitFresh blkIdx Xor [| a0; a1 |] LlvmRegClass.Int
+                                let x1 = emitFresh blkIdx Xor [| a0; diff |] LlvmRegClass.Int
+                                let ovfBits = emitFresh blkIdx And [| x0; x1 |] LlvmRegClass.Int
+                                let ovf = emitFresh blkIdx CmpLt [| ovfBits; zero |] LlvmRegClass.Int
+                                let aNeg = emitFresh blkIdx CmpLt [| a0; zero |] LlvmRegClass.Int
+                                let satVal = emitFresh blkIdx Select [| aNeg; minS; maxS |] LlvmRegClass.Int
+                                emitIn blkIdx Select dst [| ovf; satVal; diff |] LlvmRegClass.Int
+                        true
+                    | Some (PinBitReverse bits) ->
+                        if VRegId.isValid dst && args.Length >= 1 then
+                            let src0 = resolveVal args.[0]
+                            let x0 =
+                                if bits < 64 then emitFresh blkIdx (Trunc bits) [| src0 |] LlvmRegClass.Int
+                                else src0
+                            let swapStage (x: VRegId) (mask: int64) (sh: int64) : VRegId =
+                                let km = getConstInt mask
+                                let ks = getConstInt sh
+                                let lo = emitFresh blkIdx And [| x; km |] LlvmRegClass.Int
+                                let loSh = emitFresh blkIdx Shl [| lo; ks |] LlvmRegClass.Int
+                                let hiSh = emitFresh blkIdx LShr [| x; ks |] LlvmRegClass.Int
+                                let hi = emitFresh blkIdx And [| hiSh; km |] LlvmRegClass.Int
+                                emitFresh blkIdx Or [| loSh; hi |] LlvmRegClass.Int
+                            let x1 = swapStage x0 0x5555555555555555L 1L
+                            let x2 = swapStage x1 0x3333333333333333L 2L
+                            let x3 = swapStage x2 0x0F0F0F0F0F0F0F0FL 4L
+                            let x4 = swapStage x3 0x00FF00FF00FF00FFL 8L
+                            let x5 = swapStage x4 0x0000FFFF0000FFFFL 16L
+                            let k32 = getConstInt 32L
+                            let hi32 = emitFresh blkIdx Shl [| x5; k32 |] LlvmRegClass.Int
+                            let lo32 = emitFresh blkIdx LShr [| x5; k32 |] LlvmRegClass.Int
+                            if bits = 64 then
+                                emitIn blkIdx Or dst [| hi32; lo32 |] LlvmRegClass.Int
+                            else
+                                let rev64 = emitFresh blkIdx Or [| hi32; lo32 |] LlvmRegClass.Int
+                                let kRem = getConstInt (int64 (64 - bits))
+                                emitIn blkIdx LShr dst [| rev64; kRem |] LlvmRegClass.Int
                         true
                     | Some (PinCore ik) ->
                         match ik with

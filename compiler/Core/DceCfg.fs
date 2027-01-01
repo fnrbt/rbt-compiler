@@ -541,7 +541,14 @@ module DceCfg =
                                         | _ -> ()
                                         si <- si + 1
 
-                                    DenseMap.set cur.Blocks aId { aBlk with Instrs = combined; Term = bBlk.Term }
+                                    // Re-fetch `aId` because the successor phi loop above may have
+                                    // updated `aId`'s own phis when `bBlk` jumped/branched back to `aId`
+                                    // (a 2-block loop A -> B -> A merging into self-loop A -> A)!
+                                    let updatedABlk =
+                                        match DenseMap.tryGet cur.Blocks aId with
+                                        | ValueSome blk -> blk
+                                        | ValueNone -> aBlk
+                                    DenseMap.set cur.Blocks aId { updatedABlk with Instrs = combined; Term = bBlk.Term }
                                     DenseMap.remove cur.Blocks bId
                                     cur <- SsaGraph.substituteVRegs mergeRepl cur
                                     mergedAny <- true

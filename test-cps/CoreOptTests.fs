@@ -2615,6 +2615,64 @@ let private testWave1SsaVerifierDetailedAndPipelineEnforcement () =
          && caughtArity && caughtRc && caughtDom
          && pipelineThrewWithPassName && stdInputRejected)
 
+/// Regression Test (Wave 2 Differential Fuzz Catch):
+/// DceCfg straight-line block merging of a 2-block `do { ... } while (cond)` loop
+/// (`B1 -> Jump B2`, `B2 -> Branch(cond, B1, B3)`) into a self-loop (`B1 -> Branch(cond, B1, B3)`)
+/// MUST preserve B1's updated loop-carried phis (rewritten from `Pred=B2` to `Pred=B1`)
+/// instead of overwriting `cur.Blocks.[B1]` with stale pre-rewrite `aBlk.Phis`!
+let private testWave2DceCfgTwoBlockSelfLoopPhiPreservation () =
+    // B0 (entry): init = param0; limit = param1; step = 8; jmp B1
+    // B1 (header):
+    //   p = phi(B0: init, B2: pNext)
+    //   acc = phi(B0: 0, B2: accNext)
+    //   accNext = acc + p
+    //   pNext = p + step
+    //   jmp B2
+    // B2 (single-pred latch):
+    //   cond = UCmpLe(pNext, limit)
+    //   br cond ? B1 : B3
+    // B3 (exit):
+    //   ret accNext
+    let b = FuncBuilder(mockTraits, 4)
+    let pInit = b.Param()
+    let pLimit = b.Param()
+    let cZero = b.Emit(0, Const (ConstVal.CInt 0L), [||])
+    let cStep = b.Emit(0, Const (ConstVal.CInt 8L), [||])
+    b.Term(0, Jump (BlockId.ofIndex 1))
+
+    let phiP = b.NewVReg()
+    let phiAcc = b.NewVReg()
+    let accNext = b.Emit(1, Add, [| phiAcc; phiP |])
+    let pNext = b.Emit(1, Add, [| phiP; cStep |])
+    b.Term(1, Jump (BlockId.ofIndex 2))
+    b.AddPhi(1, phiP, [ (0, pInit); (2, pNext) ])
+    b.AddPhi(1, phiAcc, [ (0, cZero); (2, accNext) ])
+
+    let cond = b.Emit(2, UCmpLe, [| pNext; pLimit |])
+    b.Term(2, Branch(cond, BlockId.ofIndex 1, BlockId.ofIndex 3))
+
+    b.Term(3, Return (ValueSome accNext))
+
+    let fn = b.Build(0)
+    let cfg = { Pipeline.defaultOptConfig mockTraits with VerifyAfterEveryPass = true }
+    let dceFn = DceCfg.run mockTraits fn
+    let optFn = Pipeline.standardOptPipeline cfg fn
+
+    // Evaluate with init=10, limit=34 -> iterations p=10, 18, 26, 34 -> sum = 88!
+    let rOrig = evalSsaFunc mockTraits fn [| ConstVal.CInt 10L; ConstVal.CInt 34L |] [||]
+    let rDce = evalSsaFunc mockTraits dceFn [| ConstVal.CInt 10L; ConstVal.CInt 34L |] [||]
+    let rOpt = evalSsaFunc mockTraits optFn [| ConstVal.CInt 10L; ConstVal.CInt 34L |] [||]
+
+    let verifyOk =
+        SsaGraph.verifyDetailed dceFn |> List.isEmpty
+        && SsaGraph.verifyDetailed optFn |> List.isEmpty
+
+    expect "Wave2 Regression: DceCfg 2-block do-while loop merge preserves self-loop phis (no silent infinite loop)"
+        (verifyOk
+         && rOrig.RetVal = Some (ConstVal.CInt 88L)
+         && rDce.RetVal = Some (ConstVal.CInt 88L)
+         && rOpt.RetVal = Some (ConstVal.CInt 88L))
+
 let runAll () : int =
     printfn "\n  Rbt.Compiler.Core SSA Opt / Schedule / RegAlloc Tests"
     testSccpBranchAndPhiFolding ()
@@ -2649,3 +2707,4 @@ let runAll () : int =
     + testWave1Bug4SccpXorBoolFoldsToCBoolFalse ()
     + testWave1Bug5ExactFloatHashSignedZeroAndFma ()
     + testWave1SsaVerifierDetailedAndPipelineEnforcement ()
+    + testWave2DceCfgTwoBlockSelfLoopPhiPreservation ()
