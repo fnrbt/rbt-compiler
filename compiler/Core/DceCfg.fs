@@ -469,7 +469,7 @@ module DceCfg =
                                             DenseMap.set cur.Blocks tId { tBlk with Phis = newTPhis }
 
                                         DenseMap.remove cur.Blocks bId
-                                        cur <- coalesceCopies true cur
+                                        cur <- coalesceCopies config.CoalesceCrossClass cur
                                         threadedAny <- true
                                 | ValueNone -> ()
                             | _ -> ()

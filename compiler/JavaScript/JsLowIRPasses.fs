@@ -715,6 +715,9 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
     let removeAliasesPointingTo (id: int) =
         aliases.RemoveWhere(fun kv -> kv.Value.Id = id)
 
+    let foldBranchesEnabled = System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_FOLD_BRANCHES") <> "0"
+    let literalAtomsEnabled = System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_LITERAL_ATOMS") <> "0"
+
     work.Push(FoldVisit expr)
     while work.Count > 0 do
         match work.Pop() with
@@ -858,10 +861,10 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
 
             | CaseTaggedBool(cond, thn, els) ->
                 let canFoldBranch =
-                    System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_FOLD_BRANCHES") <> "0"
+                    foldBranchesEnabled
                     && match cond with
                        | Lit _ -> true
-                       | Vreg _ -> System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_LITERAL_ATOMS") <> "0"
+                       | Vreg _ -> literalAtomsEnabled
                 match (if canFoldBranch then resolveConstLit facts cond else ValueNone) with
                 | ValueSome lit when lit = Tag.True ->
                     branchFolds <- branchFolds + 1L
