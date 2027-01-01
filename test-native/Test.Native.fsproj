@@ -26,6 +26,8 @@
     <Compile Include="..\test-cps\ClosureConvertRawFloatTests.fs" Link="ClosureConvertRawFloatTests.fs" />
     <Compile Include="..\test-cps\MasmTests.fs" Link="MasmTests.fs" />
     <Compile Include="..\test-cps\Arm64EncodingTests.fs" Link="Arm64EncodingTests.fs" />
+    <Compile Include="..\test-cps\PpcEmulator.fs" Link="PpcEmulator.fs" />
+    <Compile Include="..\test-cps\PpcTests.fs" Link="PpcTests.fs" />
     <Compile Include="..\test-cps\GeneralizationTests.fs" Link="GeneralizationTests.fs" />
     <Compile Include="FrontendNativeTests.fs" />
     <Compile Include="IntrinsicStubTests.fs" />
@@ -39,6 +41,7 @@
     <Compile Include="FrontendLanguageTests.fs" />
     <Compile Include="NativeBuiltinsTests.fs" />
     <Compile Include="NativeHostTests.fs" />
+    <Compile Include="PpcEmuTests.fs" />
     <Compile Include="StaticScalarGlobalsTests.fs" />
     <Compile Include="HeapEntryRootsTests.fs" />
     <Compile Include="SpanMemoryTests.fs" />

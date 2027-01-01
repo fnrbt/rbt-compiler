@@ -42,6 +42,8 @@
     <Compile Include="CompilerStackTests.fs" />
     <Compile Include="MasmTests.fs" />
     <Compile Include="Arm64EncodingTests.fs" />
+    <Compile Include="PpcEmulator.fs" />
+    <Compile Include="PpcTests.fs" />
     <Compile Include="GeneralizationTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
