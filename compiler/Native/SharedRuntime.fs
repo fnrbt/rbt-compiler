@@ -37,7 +37,7 @@ module private Anchor =
 let stubs () : Js.Asm.AotObject.AotModule list =
     [ Stubs.compileAot
         [ "rt_gc", Stubs.gcGlue (Stubs.Symbol "rt_gc_collect")
-          "rt_oom", Stubs.oomStub ] ]
+          "rt_oom", Stubs.oomStub () ] ]
 
 /// heapBytes is the size of *each* semispace. The initializer reserves a header
 /// page before the heap and puts its cleaner and strong root tables at the end.

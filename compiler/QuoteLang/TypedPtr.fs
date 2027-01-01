@@ -832,9 +832,15 @@ module StringObject =
         if int64 s.Length > 16777215L then
             invalidArg "s" (sprintf "a string of %d code units does not fit the 24-bit length field" s.Length)
         let bytes = Array.zeroCreate<byte> (sizeOf s.Length)
-        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(System.Span<byte>(bytes, 0, 4), uint32 (Tag ||| (int64 s.Length <<< 8)))
-        for i = 0 to s.Length - 1 do
-            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(System.Span<byte>(bytes, 4 + 2 * i, 2), uint16 s.[i])
+        let hdr = uint32 (Tag ||| (int64 s.Length <<< 8))
+        if Js.Asm.Target.isBigEndian () then
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(System.Span<byte>(bytes, 0, 4), hdr)
+            for i = 0 to s.Length - 1 do
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(System.Span<byte>(bytes, 4 + 2 * i, 2), uint16 s.[i])
+        else
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(System.Span<byte>(bytes, 0, 4), hdr)
+            for i = 0 to s.Length - 1 do
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(System.Span<byte>(bytes, 4 + 2 * i, 2), uint16 s.[i])
         bytes
 
 /// JS Number accessors: [tag:4][bits:8]

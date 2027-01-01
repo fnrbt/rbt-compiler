@@ -97,7 +97,7 @@ let run (heap: NativeHeap) (table: Js.Runtime.NativeFuncTable.NativeFuncTable) (
             let early =
                 [ "rt_proc_entry", Stubs.procEntry funcTable
                   "rt_closure_entry", Stubs.closureEntry funcTable
-                  "rt_oom", Stubs.oomStub ]
+                  "rt_oom", Stubs.oomStub () ]
                 |> Stubs.compileJit jit
             LowCodeGen.setHeapExhaustedHandler (Map.find "rt_oom" early)
             LowCodeGen.setGcTrampoline 0L

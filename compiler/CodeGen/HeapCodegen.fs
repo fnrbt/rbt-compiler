@@ -172,9 +172,11 @@ module Obj =
     let forwardedTag = Js.IR.Types.HeapTag.Forwarded
     let forwardedRefOffset = 4
 
-    /// dst := heap type tag (low byte of the header) of the object at absReg.
+    /// dst := heap type tag (low byte of the 32-bit header word) of the object at absReg.
+    /// On Little-Endian the low byte sits at +0; on Big-Endian it sits at +3.
     let loadTag (dst: Reg) (absReg: Reg) : byte[] =
-        Masm.load Machine.W8 false dst (Mem.at absReg 0)
+        let off = if Js.Asm.Target.isBigEndian () then 3 else 0
+        Masm.load Machine.W8 false dst (Mem.at absReg off)
 
     /// dst := the 32-bit header word of the object at absReg.
     let loadHeader (dst: Reg) (absReg: Reg) : byte[] =

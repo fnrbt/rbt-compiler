@@ -61,7 +61,7 @@ let private inl name (emit: InlineEmitArgs -> S) : InlineBuiltin =
 let private inlSafepoint name (emit: InlineEmitArgs -> S) : InlineBuiltin =
     { inl name emit with NeverSafepoints = false; Allocates = true }
 
-let private zeroResult = Instr(Mc.zero inlineResult)
+let private zeroResult () = Instr(Mc.zero inlineResult)
 
 /// The registers the code around a primop needs kept (all allocatable ones when unknown).
 let private savedRegs (a: InlineEmitArgs) =
@@ -96,7 +96,7 @@ let private ctxWrite64 (a: InlineEmitArgs) =
             addr
             Instr(Masm.store W64 mem inlineScratch1)
             if movesAllocPtr then Instr(Mc.mov allocPtr inlineScratch1)
-            zeroResult ]
+            zeroResult () ]
     | _ -> failwith "ctx_write64 takes two arguments"
 
 let private objAddr (a: InlineEmitArgs) =
@@ -125,7 +125,7 @@ let private copyPacked (a: InlineEmitArgs) =
             loadAtomTo a.Ctx destination inlineResult
             loadAtomTo a.Ctx count inlineScratch1
             Instr(Masm.copyBytes inlineResult inlineScratch2 inlineScratch1)
-            zeroResult ]
+            zeroResult () ]
     | _ -> failwith "copy_packed takes source, byte offset, destination and byte count"
 
 /// call_rawN code a0 .. a(N-1): a native-ABI call of machine code at `code` with up to three
@@ -141,18 +141,19 @@ let private callRaw (a: InlineEmitArgs) =
     seqList [
         yield Context.syncAllocPtr ()
         yield Instr(Mc.push saves)
-        yield Instr(Mc.mov Reg.R3 Reg.SP)
-        yield Instr(Masm.alignSp ())
         yield Instr(Masm.adjustSp -32)
-        // Stage everything on the stack first: loading one argument register may not clobber
-        // the home of another argument.
+        // Stage everything on the stack first BEFORE clobbering Reg.R3 with SP:
+        // Reg.R3 is allocatable (Wave 19B), so an argument or code atom may live in Reg.R3.
         yield! args |> List.mapi (fun i x -> seqList [ loadAtomTo a.Ctx x inlineScratch1; Instr(Mc.st64 Reg.SP (8 * i) inlineScratch1) ])
         yield loadAtomTo a.Ctx code inlineScratch1
         yield Instr(Mc.st64 Reg.SP 24 inlineScratch1)
-        yield! args |> List.mapi (fun i _ -> Instr(Mc.ld64 (Abi.arg i) Reg.SP (8 * i)))
-        yield Instr(Mc.ld64 inlineResult Reg.SP 24)
+        yield Instr(Mc.mov Reg.R3 Reg.SP)
+        yield Instr(Masm.alignSp ())
+        yield! args |> List.mapi (fun i _ -> Instr(Mc.ld64 (Abi.arg i) Reg.R3 (8 * i)))
+        yield Instr(Mc.ld64 inlineResult Reg.R3 24)
         yield Instr(Masm.callReg inlineResult)
         yield Instr(Mc.mov Reg.SP Reg.R3)
+        yield Instr(Masm.adjustSp 32)
         yield Instr(Mc.mov inlineResult (Abi.ret ()))
         yield Instr(Mc.pop saves)
         yield Context.reloadAllocPtr () ]
@@ -171,7 +172,9 @@ let freshStackWords (entry: int64) (r15: int64) = [ entry; r15 ]
 let private processSwitch (a: InlineEmitArgs) =
     match a.Args with
     | [ save; load; ctx ] ->
-        let saves = savedRegs a
+        // A context switch yields to another stack that may overwrite callee-saved allocatable
+        // registers (R13, R3) before switching back; save them alongside live caller-saved regs.
+        let saves = (savedRegs a @ calleeSavedAllocatableRegs) |> List.distinct
         let switchLabel = freshLabel "pswitch"
         let resumeLabel = freshLabel "presume"
         // Scratch registers: R0 = new context, R1 = save area, R2 = load area.
@@ -198,7 +201,7 @@ let private processSwitch (a: InlineEmitArgs) =
             (resumeLabel, seqList [
                 Instr(Mc.pop [ Reg.R15 ])
                 Instr(Mc.pop saves)
-                zeroResult ]) ]
+                zeroResult () ]) ]
     | _ -> failwith "process_switch takes three arguments"
 
 let private hostMem (field: int) = Mem.at heapBase (Js.Runtime.NativeHostLayout.NativeHost.fromHeapBase field)
@@ -215,7 +218,7 @@ let private rootSet (a: InlineEmitArgs) =
             loadAtomTo a.Ctx v inlineScratch2
             Instr(Masm.load W64 false inlineResult (hostMem Host.RootBase))
             Instr(Mc.st64x inlineResult inlineScratch1 8 0 inlineScratch2)
-            zeroResult ]
+            zeroResult () ]
     | _ -> failwith "root_set takes two arguments"
 
 /// root_get idx: the value in strong root table slot `idx`.
@@ -258,7 +261,7 @@ let private cleanerAdd (a: InlineEmitArgs) =
                 Instr(Masm.store W64 (hostMem Host.CleanerCount) inlineResult)
                 Instr(Masm.movImm W64 inlineResult 1L)
                 Goto fin ])
-            (full, seqList [ zeroResult; Goto fin ])
+            (full, seqList [ zeroResult (); Goto fin ])
             (fin, Nil) ]
     | _ -> failwith "cleaner_add takes two arguments"
 
@@ -292,7 +295,7 @@ let private cleanerPopFired (a: InlineEmitArgs) =
                 Instr(Mc.zero inlineScratch2)
                 Instr(Masm.atomicRmw AXchg W64 inlineResult (Mem.at inlineScratch1 0) inlineScratch2)
                 Goto fin ])
-            (empty, seqList [ zeroResult; Goto fin ])
+            (empty, seqList [ zeroResult (); Goto fin ])
             (fin, Nil) ]
     | _ -> failwith "cleaner_pop_fired takes no arguments"
 
@@ -328,7 +331,7 @@ let private rbtHeapReenter (a: InlineEmitArgs) =
             CallExternalSym "__rbt_heap_reenter"
             Instr(Mc.mov Reg.SP Reg.R3)
             Instr(Mc.pop saves)
-            zeroResult ]
+            zeroResult () ]
     | _ -> failwith "rbt_heap_reenter takes one argument"
 
 /// The address of a runtime stub: an absolute address registered in the JIT build, a symbol in
@@ -363,14 +366,14 @@ let private closureThunkWrite (a: InlineEmitArgs) =
             Instr(Mc.st64 inlineScratch1 18 inlineResult)
             Instr(Masm.movImm W64 inlineResult 0xE0FFL)          // FF E0: jmp rax
             Instr(Masm.store W16 (Mem.at inlineScratch1 26) inlineResult)
-            zeroResult ]
+            zeroResult () ]
     | _ -> failwith "closure_thunk_write takes two arguments"
 
 let private builtins : InlineBuiltin list =
     [ inl "ctx_self_addr" (fun _ -> Instr(Masm.lea inlineResult (Mem.at heapBase (-contextSize))))
       inl "ctx_read64" ctxRead64
       inl "ctx_write64" ctxWrite64
-      inl "reload_alloc_ptr" (fun _ -> seqList [ Context.reloadAllocPtr (); zeroResult ])
+      inl "reload_alloc_ptr" (fun _ -> seqList [ Context.reloadAllocPtr (); zeroResult () ])
       inl "gc_slot_bytes" (fun _ -> Instr(Masm.movImm W64 inlineResult 4L))
       inl "obj_addr" objAddr
       inl "copy_packed" copyPacked

@@ -40,7 +40,7 @@ open System.IO
 open Js.Native
 
 let private usage () =
-    eprintfn "usage: rbtc -o OUT.rbo [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--dynamic-rbo] [--export NAME]... [--sources-from LISTFILE] FILE..."
+    eprintfn "usage: rbtc -o OUT.rbo [--target x64|arm64|ppc64|ppc64-be|ppc32|ppc32-be] [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--dynamic-rbo] [--export NAME]... [--sources-from LISTFILE] FILE..."
     eprintfn "       rbtc --run [--buffer BYTES] [--dump WORDS] [--entry NAME] [--arg N]... [--define SYM]... FILE..."
     eprintfn "       rbtc --shared [--no-heap] --target x86_64-linux|x86_64-windows [--abi sysv|win64] [--link-object FILE.obj|FILE.lib]... -o OUT.so|OUT.dll [--define SYM]... [--sources-from LISTFILE] FILE..."
     eprintfn "       rbtc --shared [--no-heap] --target x86_64-windows --emit-obj [--abi sysv|win64] -o OUT.obj [--define SYM]... [--sources-from LISTFILE] FILE..."
@@ -144,8 +144,8 @@ let main argv =
             let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) "" with Defines = List.ofSeq defines }
             compileShared opts windows noHeap (defaultArg abi (if windows then "win64" else "sysv")) (List.ofSeq linkObjects) emitObj outPath
         | _ -> usage ()
-    | _ when target.IsSome || abi.IsSome || noHeap || emitObj || linkObjects.Count > 0 -> usage ()
-    | _ when run && (kernel || dump * 8 > buffer) -> usage ()
+    | _ when abi.IsSome || noHeap || emitObj || linkObjects.Count > 0 -> usage ()
+    | _ when run && (target.IsSome || kernel || dump * 8 > buffer) -> usage ()
     | _ when run ->
         let mem = if buffer > 0 then Runtime.InteropServices.NativeMemory.AllocZeroed(unativeint buffer) else NativeInterop.NativePtr.nullPtr<byte> |> NativeInterop.NativePtr.toVoidPtr
         try
@@ -164,41 +164,51 @@ let main argv =
             if buffer > 0 then Runtime.InteropServices.NativeMemory.Free mem
     | None -> usage ()
     | Some outPath ->
-        try
-            let sw = Diagnostics.Stopwatch.StartNew()
-            let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines; PreemptPoll = preemptPoll; DynamicRbo = dynamicRbo; ExtraExports = List.ofSeq extraExports }
-            let m = AotFrontDoor.compile opts
-            File.WriteAllBytes(outPath, Js.Asm.AotObject.writeModule m)
-            printfn "rbtc: %s: text=%d rodata=%d data=%d symbols=%d relocs=%d datarelocs=%d got=%d (%d ms)"
-                outPath m.Text.Length m.Rodata.Length m.Data.Length m.Symbols.Length m.Relocations.Length
-                m.DataRelocations.Length m.GotEntries.Length sw.ElapsedMilliseconds
-            // Companion modules, next to OUT: the crypto routines the program calls (".crypto.rbo") and
-            // the F# runtime builtins it calls (".runtime.rbo"). Each is written only when needed.
-            let maybePurePic (r: Js.Asm.AotObject.AotModule) =
-                if dynamicRbo && r.Arch = Js.Asm.Target.X64 && not r.IsPurePic then
-                    Js.Asm.AotObject.lowerToPurePicGot [] r
-                else r
-            let companion (ext: string) (what: string) (mo: Js.Asm.AotObject.AotModule option) =
-                match mo with
-                | Some r ->
-                    let r = maybePurePic r
-                    let p = Path.ChangeExtension(outPath, ext)
-                    File.WriteAllBytes(p, Js.Asm.AotObject.writeModule r)
-                    printfn "rbtc: %s: %s text=%d symbols=%d relocs=%d got=%d" p what r.Text.Length r.Symbols.Length r.Relocations.Length r.GotEntries.Length
-                    [ r ]
-                | None -> []
-            let stubs = if kernel then Some (AotFrontDoor.kernelRuntime ()) else None
-            let companions =
-                companion ".crypto.rbo" "crypto routines" (AotFrontDoor.cryptoRoutinesFor m)
-                @ companion ".kernel.rbo" "kernel runtime stubs" stubs
-                @ companion ".runtime.rbo" "runtime builtins" (AotFrontDoor.runtimeBuiltinsForAll opts (m :: Option.toList stubs))
-            let provided = (m :: companions) |> Seq.collect (fun r -> r.Symbols) |> Seq.map (fun s -> s.Name) |> Set.ofSeq
-            let undefined =
-                (m :: companions) |> List.collect AotFrontDoor.undefinedSymbols
-                |> List.filter (fun s -> not (provided.Contains s)) |> List.distinct |> List.sort
-            printfn "undefined:"
-            for s in undefined do printfn "  %s" s
-            0
-        with ex ->
-            eprintfn "rbtc: error: %s" ex.Message
-            1
+        let parsedArch =
+            match target with
+            | None -> Some Js.Asm.Target.current
+            | Some t -> Js.Asm.Target.parseArch t
+        match parsedArch with
+        | None ->
+            eprintfn "rbtc: error: unknown --target '%s' (expected x64, arm64, ppc64, ppc64-be, ppc32, or ppc32-be)" (Option.defaultValue "" target)
+            2
+        | Some arch ->
+            Js.Asm.Target.withTarget arch (fun () ->
+                try
+                    let sw = Diagnostics.Stopwatch.StartNew()
+                    let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines; PreemptPoll = preemptPoll; DynamicRbo = dynamicRbo; ExtraExports = List.ofSeq extraExports }
+                    let m = AotFrontDoor.compile opts
+                    File.WriteAllBytes(outPath, Js.Asm.AotObject.writeModule m)
+                    printfn "rbtc: %s: arch=%A text=%d rodata=%d data=%d symbols=%d relocs=%d datarelocs=%d got=%d (%d ms)"
+                        outPath m.Arch m.Text.Length m.Rodata.Length m.Data.Length m.Symbols.Length m.Relocations.Length
+                        m.DataRelocations.Length m.GotEntries.Length sw.ElapsedMilliseconds
+                    // Companion modules, next to OUT: the crypto routines the program calls (".crypto.rbo") and
+                    // the F# runtime builtins it calls (".runtime.rbo"). Each is written only when needed.
+                    let maybePurePic (r: Js.Asm.AotObject.AotModule) =
+                        if dynamicRbo && r.Arch = Js.Asm.Target.X64 && not r.IsPurePic then
+                            Js.Asm.AotObject.lowerToPurePicGot [] r
+                        else r
+                    let companion (ext: string) (what: string) (mo: Js.Asm.AotObject.AotModule option) =
+                        match mo with
+                        | Some r ->
+                            let r = maybePurePic r
+                            let p = Path.ChangeExtension(outPath, ext)
+                            File.WriteAllBytes(p, Js.Asm.AotObject.writeModule r)
+                            printfn "rbtc: %s: %s text=%d symbols=%d relocs=%d got=%d" p what r.Text.Length r.Symbols.Length r.Relocations.Length r.GotEntries.Length
+                            [ r ]
+                        | None -> []
+                    let stubs = if kernel then Some (AotFrontDoor.kernelRuntime ()) else None
+                    let companions =
+                        companion ".crypto.rbo" "crypto routines" (AotFrontDoor.cryptoRoutinesFor m)
+                        @ companion ".kernel.rbo" "kernel runtime stubs" stubs
+                        @ companion ".runtime.rbo" "runtime builtins" (AotFrontDoor.runtimeBuiltinsForAll opts (m :: Option.toList stubs))
+                    let provided = (m :: companions) |> Seq.collect (fun r -> r.Symbols) |> Seq.map (fun s -> s.Name) |> Set.ofSeq
+                    let undefined =
+                        (m :: companions) |> List.collect AotFrontDoor.undefinedSymbols
+                        |> List.filter (fun s -> not (provided.Contains s)) |> List.distinct |> List.sort
+                    printfn "undefined:"
+                    for s in undefined do printfn "  %s" s
+                    0
+                with ex ->
+                    eprintfn "rbtc: error: %s" ex.Message
+                    1)

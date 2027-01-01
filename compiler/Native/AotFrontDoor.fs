@@ -473,6 +473,17 @@ let lowerSourcesWith (buildMain: string -> HL.Expr list -> HL.Expr) (opts: Optio
 let lowerSources (opts: Options) : Lowered =
     lowerSourcesWith TL.buildEntryMain opts
 
+let private writeTargetU64 (arch: Js.Asm.Target.Arch) (buf: byte[]) (offset: int) (v: uint64) =
+    if Js.Asm.Target.endiannessFor arch = Js.Asm.Target.BigEndian then
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64BigEndian(System.Span<byte>(buf, offset, 8), v)
+    else
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(System.Span<byte>(buf, offset, 8), v)
+
+let private targetU64Bytes (arch: Js.Asm.Target.Arch) (v: uint64) : byte[] =
+    let b = Array.zeroCreate<byte> 8
+    writeTargetU64 arch b 0 v
+    b
+
 /// Append the heap-literal blob and its size to `.rodata` (both symbols, even when the blob is empty,
 /// so the runtime links the same way for every program).
 let appendHeapLiterals (m: AotModule) (blob: byte[]) : AotModule =
@@ -481,7 +492,7 @@ let appendHeapLiterals (m: AotModule) (blob: byte[]) : AotModule =
     let blobOff = sizeOff + 8
     let rodata = Array.zeroCreate<byte> (blobOff + blob.Length)
     Array.blit m.Rodata 0 rodata 0 m.Rodata.Length
-    System.BitConverter.GetBytes(int64 blob.Length).CopyTo(rodata, sizeOff)
+    writeTargetU64 m.Arch rodata sizeOff (uint64 (int64 blob.Length))
     Array.blit blob 0 rodata blobOff blob.Length
     let sym name off size =
         { Name = name; Section = ".rodata"; Offset = off; Size = size; IsExported = true; IsNoAllocSysV = false; IsNoAllocSysVHelper = false; Align = 8 }
@@ -490,10 +501,21 @@ let appendHeapLiterals (m: AotModule) (blob: byte[]) : AotModule =
         Symbols = Array.append m.Symbols [| sym HeapLiteralsSizeSymbol sizeOff 8; sym HeapLiteralsSymbol blobOff blob.Length |] }
 
 /// Append the static scalar area to `.data` as exported symbol `StaticsSymbol` (8-aligned, its
-/// initial values; at least 8 bytes so the symbol always exists).
+/// initial values in target endianness; at least 8 bytes so the symbol always exists).
 let appendStatics (m: AotModule) (statics: TL.StaticsLayout) : AotModule =
     let baseOff = (m.Data.Length + 7) &&& ~~~7
-    let bytes = if statics.Size = 0 then Array.zeroCreate 8 else statics.Bytes
+    let bytes =
+        if statics.Size = 0 then Array.zeroCreate 8
+        elif Js.Asm.Target.endiannessFor m.Arch = Js.Asm.Target.BigEndian then
+            // TypedLower encodes initial 8-byte scalar slots in host little-endian; swap to BE for Big-Endian targets.
+            let swapped = Array.copy statics.Bytes
+            let mutable o = 0
+            while o + 8 <= swapped.Length do
+                let v = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(System.ReadOnlySpan<byte>(swapped, o, 8))
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt64BigEndian(System.Span<byte>(swapped, o, 8), v)
+                o <- o + 8
+            swapped
+        else statics.Bytes
     let data = Array.zeroCreate<byte> (baseOff + bytes.Length)
     Array.blit m.Data 0 data 0 m.Data.Length
     Array.blit bytes 0 data baseOff bytes.Length
@@ -511,8 +533,8 @@ let appendSlotSets (m: AotModule) (roots: TL.HeapEntryRoot list) : AotModule =
         let bits = Array.zeroCreate<uint64> words
         for s in r.Slots do bits[s / 64] <- bits[s / 64] ||| (1UL <<< (s % 64))
         let off = blob.Count
-        blob.AddRange(System.BitConverter.GetBytes(uint64 words))
-        for w in bits do blob.AddRange(System.BitConverter.GetBytes w)
+        blob.AddRange(targetU64Bytes m.Arch (uint64 words))
+        for w in bits do blob.AddRange(targetU64Bytes m.Arch w)
         symbols.Add { Name = SlotSetSymbol i; Section = ".rodata"; Offset = off; Size = 8 * (words + 1); IsExported = true; IsNoAllocSysV = false; IsNoAllocSysVHelper = false; Align = 8 })
     { m with Rodata = blob.ToArray(); Symbols = Array.append m.Symbols (symbols.ToArray()) }
 

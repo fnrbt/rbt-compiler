@@ -335,8 +335,10 @@ module HeapNumber =
     /// Total size in bytes.
     let size = 16
 
-    /// dst := the header's heap type tag (byte [absReg]).
-    let loadTagByte (dst: Reg) (absReg: Reg) : S = Instr(Js.Asm.Masm.load W8 false dst (Mem.at absReg 0))
+    /// dst := the header's heap type tag (low byte of the 32-bit header word).
+    let loadTagByte (dst: Reg) (absReg: Reg) : S =
+        let off = if Js.Asm.Target.isBigEndian () then 3 else 0
+        Instr(Js.Asm.Masm.load W8 false dst (Mem.at absReg off))
 
     /// dst := the float64 payload bits.
     let loadBits (dst: Reg) (absReg: Reg) : S = loadFromBase dst absReg bitsSlot

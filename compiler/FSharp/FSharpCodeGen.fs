@@ -634,15 +634,17 @@ let private genFSharpByteArrayGetBEUnchecked (ctx: AllocCtx) (width: Width) (arr
         loadAtomTo ctx index res
         absFromRef t2 t2
         Instr(Masm.load width false res (blockElem t2 res 1))
-        match width with
-        | W8 -> Nil
-        | W16 ->
-            seqList [
-                Instr(Masm.unary Bswap W32 res res)
-                Instr(Masm.alu Shr W32 res res (Imm 16L))
-            ]
-        | W32 -> Instr(Masm.unary Bswap W32 res res)
-        | W64 -> failwith "genFSharpByteArrayGetBEUnchecked: 64-bit reads are not an F# builtin"
+        if Js.Asm.Target.isBigEndian () then Nil
+        else
+            match width with
+            | W8 -> Nil
+            | W16 ->
+                seqList [
+                    Instr(Masm.unary Bswap W32 res res)
+                    Instr(Masm.alu Shr W32 res res (Imm 16L))
+                ]
+            | W32 -> Instr(Masm.unary Bswap W32 res res)
+            | W64 -> failwith "genFSharpByteArrayGetBEUnchecked: 64-bit reads are not an F# builtin"
     ]
 
 /// Leaf for byte[] element store.

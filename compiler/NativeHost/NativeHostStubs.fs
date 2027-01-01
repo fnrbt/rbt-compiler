@@ -89,7 +89,7 @@ let closureEntry (funcTable: Target) : S =
       seqList [
         Instr(Masm.enterFrame ())
         Instr(Mc.push saved)
-        Instr(Masm.adjustSp -8)
+        Instr(Masm.adjustSp (-(Abi.roundStack 8)))
         Instr(Masm.alignSp ())
         // The arguments live in saved registers while the frame is built.
         Instr(Mc.mov Reg.R3 (Abi.arg 0))
@@ -167,12 +167,13 @@ let gcGlue (collector: Target) : S =
         Instr(Masm.leaveFrame ())
         Ret ]
 
-let oomStub : S =
+let oomStub () : S =
+    let off = (Abi.current ()).CallPushBytes
     seqList [
-        // [SP] = return address; the two words above it are the ones the compiled code pushed.
-        Instr(Mc.ld64 Reg.R0 Reg.SP 8)
+        // [SP + CallPushBytes] and [SP + CallPushBytes + 8] are the two words the compiled code pushed.
+        Instr(Mc.ld64 Reg.R0 Reg.SP off)
         Instr(Mc.st64 heapBase (NativeHost.fromHeapBase NativeHost.OomReason) Reg.R0)
-        Instr(Mc.ld64 Reg.R0 Reg.SP 16)
+        Instr(Mc.ld64 Reg.R0 Reg.SP (off + 8))
         Instr(Mc.st64 heapBase (NativeHost.fromHeapBase NativeHost.OomAux) Reg.R0)
         Instr(Masm.trap HeapExhaustedTrap) ]
 
@@ -210,7 +211,10 @@ let NoWindowMessage = "rbt: no boot heap window (boot info +0x90/+0x98), halting
 /// window end, FP = 0, then `<main>(context)`. Never returns: if `<main>` does, the CPU halts. A
 /// missing or too small window: a line on COM1, then halt. Self-contained (no runtime builtin).
 let kernelStart (window: KernelWindow) (literals: Target) (literalsSize: Target) : S =
-    if Js.Asm.Target.current <> Js.Asm.Target.X64 then failwith "rt_kernel_start: x64 only"
+    let arch = Js.Asm.Target.current
+    if arch <> Js.Asm.Target.X64 && arch <> Js.Asm.Target.Ppc64BE && arch <> Js.Asm.Target.Ppc32BE then
+        failwithf "rt_kernel_start: unsupported target %A (supported: x64, ppc64-be, ppc32-be)" arch
+    let isPpc = arch = Js.Asm.Target.Ppc64BE || arch = Js.Asm.Target.Ppc32BE
     let ctxSize = int64 Js.IR.RuntimeContextLayout.ContextSize
     let tablesBytes = KernelWindow.tableBytes window
     let halt = "rt_kernel_start_halt"
@@ -223,9 +227,15 @@ let kernelStart (window: KernelWindow) (literals: Target) (literalsSize: Target)
     let com1Line (text: string) =
         Instr(Array.append [| 0x66uy; 0xBAuy; 0xF8uy; 0x03uy |]
                 (text |> Seq.collect (fun c -> [ 0xB0uy; byte c; 0xEEuy ]) |> Array.ofSeq))
+    let entryPrologue =
+        if isPpc then
+            // Open Firmware / G5 / G4 bare-metal entry: serialize instruction & memory pipeline
+            Instr(PpcAsm.toBytesArray [| PpcAsm.sync (); PpcAsm.isync () |])
+        else
+            Instr [| 0xFAuy; 0xFCuy |]                              // cli; cld
     let body =
       seqList [
-        Instr [| 0xFAuy; 0xFCuy |]                                  // cli; cld
+        entryPrologue
         Instr(Mc.mov Reg.R3 (Abi.arg 0))
         Instr(Mc.mov Reg.R15 (Abi.arg 1))
         // R8 := window base, R9 := window size (16-byte multiple); too small -> no window.
@@ -301,11 +311,17 @@ let kernelStart (window: KernelWindow) (literals: Target) (literalsSize: Target)
         Instr(Mc.mov (Abi.arg 0) Reg.R13)
         Instr(Masm.callReg Reg.R15)
         Goto halt ]
+    let noWindowBody =
+        if isPpc then seqList [ Instr(Masm.trap 0x52); Goto halt ]
+        else seqList [ com1Line NoWindowMessage; Goto halt ]
+    let haltBody =
+        if isPpc then seqList [ Instr(Masm.trap 0x53); Goto halt ]
+        else seqList [ Instr [| 0xFAuy; 0xF4uy |]; Goto halt ]
     LabelBlock [
         ("rt_kernel_start_main", body)
         (go, layout)
-        (noWindow, seqList [ com1Line NoWindowMessage; Goto halt ])
-        (halt, seqList [ Instr [| 0xFAuy; 0xF4uy |]; Goto halt ]) ]
+        (noWindow, noWindowBody)
+        (halt, haltBody) ]
 
 /// The stubs of an AOT runtime module, as (symbol, body). References symbols only:
 /// `__rbt_functable`, `__rbt_heap_literals`, `__rbt_heap_literals_size` (osimg has weak
@@ -318,7 +334,7 @@ let aotStubs (window: KernelWindow) (collector: string option) : (string * S) li
       "rt_gc", (match collector with
                 | Some sym -> gcGlue (Symbol sym)
                 | None -> Instr(Masm.trap HeapExhaustedTrap))
-      "rt_oom", oomStub
+      "rt_oom", oomStub ()
       "rt_kernel_start", kernelStart window (Symbol "__rbt_heap_literals") (Symbol "__rbt_heap_literals_size") ]
 
 let private assemble (stubs: (string * S) list) =

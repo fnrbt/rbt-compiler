@@ -1843,8 +1843,10 @@ let private preemptTrampolineLeaf =
             a.Emit(loadContextFieldBytes Reg.R1 Context.PreemptHandler)
             a.Branch(Cond.CZero Reg.R1, fin, false)
             a.Emit(storeContextFieldBytes Context.AllocPtr allocPtrReg)
-            if not (Js.Asm.Target.isX64 ()) then
+            if Js.Asm.Target.isArm64 () then
                 a.Emit(Js.Asm.Arm64Asm.toBytes [| Js.Asm.Arm64Asm.stpX Js.Asm.Arm64Asm.PairMode.Pre Js.Asm.Arm64Asm.Regs.FP Js.Asm.Arm64Asm.Regs.LR 31 -16 |])
+            elif Js.Asm.Target.isPpc () then
+                a.Emit(Masm.enterFrame ())
             a.Emit(Mc.push saved)
             a.Emit(Mc.mov Reg.R3 Reg.SP)
             a.Emit(Mc.mov (Js.Asm.Abi.arg 0) framePtr)
@@ -1853,8 +1855,10 @@ let private preemptTrampolineLeaf =
             a.Emit(Masm.callReg Reg.R1)
             a.Emit(Mc.mov Reg.SP Reg.R3)
             a.Emit(Mc.pop saved)
-            if not (Js.Asm.Target.isX64 ()) then
+            if Js.Asm.Target.isArm64 () then
                 a.Emit(Js.Asm.Arm64Asm.toBytes [| Js.Asm.Arm64Asm.ldpX Js.Asm.Arm64Asm.PairMode.Post Js.Asm.Arm64Asm.Regs.FP Js.Asm.Arm64Asm.Regs.LR 31 16 |])
+            elif Js.Asm.Target.isPpc () then
+                a.Emit(Masm.leaveFrame ())
             a.Emit(loadContextFieldBytes allocPtrReg Context.AllocPtr)
             a.Bind fin))
 
@@ -2260,11 +2264,17 @@ let private atomicIncQwordBytes (addr: uint64) : byte[] =
         Mc.pop [ Reg.R1; Reg.R2; Reg.R6 ]
     ]
 
+let private packTwoU32ForTarget (word0: uint32) (word4: uint32) : uint64 =
+    if Js.Asm.Target.isBigEndian () then
+        ((uint64 word0) <<< 32) ||| (uint64 word4)
+    else
+        (uint64 word0) ||| ((uint64 word4) <<< 32)
+
 /// The stores that fill a heap record allocated at RDX (after the allocation check): header,
 /// the word at +4, then the operands.
 let private heapRecordInitCode (ctx: AllocCtx) (record: HeapRecord) (elems: Atom list) : S list =
     let _, header, word4, width = heapRecordLayout record elems.Length
-    let packedHeader = (uint64 (uint32 header)) ||| ((uint64 (uint32 word4)) <<< 32)
+    let packedHeader = packTwoU32ForTarget (uint32 header) (uint32 word4)
     seqList [
         Instr(Mc.mov Reg.R2 allocPtrReg)
         Instr(Mc.movImmFixed Reg.R0 packedHeader)
@@ -2276,8 +2286,11 @@ let private heapRecordInitCode (ctx: AllocCtx) (record: HeapRecord) (elems: Atom
               while not rest.IsEmpty do
                   match rest with
                   | Lit a :: Lit b :: Lit c :: Lit d :: tail ->
-                      // x64 is little-endian. Only combine bytes belonging to this payload.
-                      let word = int (byte a) ||| (int (byte b) <<< 8) ||| (int (byte c) <<< 16) ||| (int (byte d) <<< 24)
+                      let word =
+                          if Js.Asm.Target.isBigEndian () then
+                              (int (byte a) <<< 24) ||| (int (byte b) <<< 16) ||| (int (byte c) <<< 8) ||| int (byte d)
+                          else
+                              int (byte a) ||| (int (byte b) <<< 8) ||| (int (byte c) <<< 16) ||| (int (byte d) <<< 24)
                       yield storeImm32ToMemOffsetBest Reg.R2 offset word
                       offset <- offset + 4
                       rest <- tail
@@ -2303,9 +2316,7 @@ let private heapRecordInitCode (ctx: AllocCtx) (record: HeapRecord) (elems: Atom
 /// explicit Smi-tagged capacity word (+4). Both `length` and `capacity` are
 /// required so +4 capacity can never be omitted or left zero.
 let private emitFreshJsArrayHeader (baseReg: Reg) (length: int) (capacity: int) : S =
-    let packedHeader =
-        (uint64 (uint32 (smallArrayHeader length)))
-        ||| ((uint64 (uint32 (smiBits capacity))) <<< 32)
+    let packedHeader = packTwoU32ForTarget (uint32 (smallArrayHeader length)) (uint32 (smiBits capacity))
     seqList [
         Instr(Mc.movImmFixed Reg.R0 packedHeader)
         Instr(Mc.st64 baseReg jsArrayHeaderOffset Reg.R0)
@@ -7199,13 +7210,14 @@ let private resolveHeapRef ctx reference keepHeader =
         match tryAtomInOtherReg ctx reference with
         | Some reg -> Instr(Mc.mov32 Reg.R0 reg)
         | None -> seqList [loadAtom ctx reference; Instr(Mc.mov32 Reg.R0 Reg.R0)]
+    let tagOff = if Js.Asm.Target.isBigEndian () then 3 else 0
     let check =
         if keepHeader then
             seqList [
-                Instr(Mc.ld8 Reg.R2 Reg.R0 0)
+                Instr(Mc.ld8 Reg.R2 Reg.R0 tagOff)
                 Br(CCmp(Machine.Eq, Machine.W32, Reg.R2, Imm 7L), forwarded, doneLabel)
             ]
-        else Br(CMemEq(true, Machine.W8, Mem.at Reg.R0 0, 7), forwarded, doneLabel)
+        else Br(CMemEq(true, Machine.W8, Mem.at Reg.R0 tagOff, 7), forwarded, doneLabel)
     LabelBlock [
         (p + "_entry", seqList [offset; Instr(Mc.add Reg.R0 heapBaseReg); Goto checkTag])
         (checkTag, check)
