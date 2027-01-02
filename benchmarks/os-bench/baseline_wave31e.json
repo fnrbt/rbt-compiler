@@ -1,0 +1,88 @@
+{
+  "commit": "51e4488",
+  "runs": 5,
+  "codegen": {
+    "x64": {
+      "target": "x64",
+      "text_bytes": 14162,
+      "rodata_bytes": 968,
+      "compile_ms": 2399,
+      "rbo_bytes": 18629
+    },
+    "arm64": {
+      "target": "arm64",
+      "text_bytes": 14284,
+      "rodata_bytes": 968,
+      "compile_ms": 2417,
+      "rbo_bytes": 18751
+    }
+  },
+  "benchmarks": {
+    "actor_cml_du": {
+      "unit": "iters",
+      "ops": 200000,
+      "cycles": 17481258,
+      "cycles_per_op": 87.41,
+      "alloc_bytes": 7208008,
+      "alloc_bytes_per_op": 36.04,
+      "gc_collections": 12,
+      "checksum": 649872193,
+      "desc": "CML ActorStep DU + Option poll + state tuple"
+    },
+    "cap_rpc_result": {
+      "unit": "iters",
+      "ops": 200000,
+      "cycles": 3900420,
+      "cycles_per_op": 19.5,
+      "alloc_bytes": 3900936,
+      "alloc_bytes_per_op": 19.5,
+      "gc_collections": 7,
+      "checksum": 1896746067,
+      "desc": "Typed CapRpc Result<int64*int,int> + CapReply DU"
+    },
+    "sync_poll_hof": {
+      "unit": "iters",
+      "ops": 200000,
+      "cycles": 5284038,
+      "cycles_per_op": 26.42,
+      "alloc_bytes": 2820000,
+      "alloc_bytes_per_op": 14.1,
+      "gc_collections": 4,
+      "checksum": 2019141504,
+      "desc": "[<InlineIfLambda>] lock bracket + PollOutcome DU"
+    },
+    "ownedbuf_sg_crc": {
+      "unit": "bytes",
+      "ops": 1638400,
+      "cycles": 39877400,
+      "cycles_per_op": 24.34,
+      "alloc_bytes": 1080,
+      "alloc_bytes_per_op": 0.0,
+      "gc_collections": 0,
+      "checksum": 2925047586139555072,
+      "desc": "Scatter-gather OwnedBuf chunk cursor + Adler32/CRC32"
+    },
+    "compositor_blend_rect": {
+      "unit": "pixels",
+      "ops": 276480,
+      "cycles": 6330168,
+      "cycles_per_op": 22.9,
+      "alloc_bytes": 2880,
+      "alloc_bytes_per_op": 0.01,
+      "gc_collections": 0,
+      "checksum": 13049633,
+      "desc": "Dirty-rect tuple intersect + 2D XRGB alpha blend"
+    },
+    "dbt_decode_dispatch": {
+      "unit": "iters",
+      "ops": 200000,
+      "cycles": 8691720,
+      "cycles_per_op": 43.46,
+      "alloc_bytes": 6803696,
+      "alloc_bytes_per_op": 34.02,
+      "gc_collections": 11,
+      "checksum": 3150550476290997694,
+      "desc": "10-case DbtInstr DU + (word,len) tuple dispatch"
+    }
+  }
+}
