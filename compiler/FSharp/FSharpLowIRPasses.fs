@@ -545,9 +545,8 @@ let private forwardFSharpAggregateCse (ctx: CseBuiltinContext) : CseBuiltinRewri
                 None
         | name, [Vreg aggregate; index]
             when hasFSharpArrayReadSemantics BuiltinMetadata.ArrayReadRawValue BuiltinMetadata.ArrayRawBounds name ->
-            match ctx.TryGetAggregate aggregate with
-            | Some fields ->
-                let length = int64 fields.Length
+            match ctx.TryGetArrayLength aggregate with
+            | Some length ->
                 match ctx.AtomRange index with
                 | Some range when rangeIsWithin 0L length range ->
                     Some(RewritePrim(
@@ -564,8 +563,8 @@ let private forwardFSharpAggregateCse (ctx: CseBuiltinContext) : CseBuiltinRewri
         | name, [Vreg aggregate; index; Lit length]
             when length >= 0L
                  && hasFSharpArrayReadSemantics BuiltinMetadata.ArrayReadRawValue BuiltinMetadata.ArrayKnownLengthBounds name ->
-            match ctx.TryGetAggregate aggregate, ctx.AtomRange index with
-            | Some fields, Some range when int64 fields.Length = length && rangeIsWithin 0L length range ->
+            match ctx.TryGetArrayLength aggregate, ctx.AtomRange index with
+            | Some knownLen, Some range when knownLen = length && rangeIsWithin 0L length range ->
                 Some(RewritePrim(
                     lowBuiltinLike ctx.Prim (fsharpArrayReadBuiltinName BuiltinMetadata.ArrayReadRawValue BuiltinMetadata.ArrayUncheckedBounds),
                     [Vreg aggregate; index],
@@ -574,9 +573,8 @@ let private forwardFSharpAggregateCse (ctx: CseBuiltinContext) : CseBuiltinRewri
                 None
         | name, [Vreg aggregate; index]
             when hasFSharpByteArrayReadSemantics BuiltinMetadata.ByteArrayReadU8 BuiltinMetadata.ByteArrayRawBounds name ->
-            match ctx.TryGetAggregate aggregate with
-            | Some fields ->
-                let length = int64 fields.Length
+            match ctx.TryGetArrayLength aggregate with
+            | Some length ->
                 match ctx.AtomRange index with
                 | Some range when rangeIsWithin 0L length range ->
                     Some(RewritePrim(
@@ -593,8 +591,8 @@ let private forwardFSharpAggregateCse (ctx: CseBuiltinContext) : CseBuiltinRewri
         | name, [Vreg aggregate; index; Lit length]
             when length >= 0L
                  && hasFSharpByteArrayReadSemantics BuiltinMetadata.ByteArrayReadU8 BuiltinMetadata.ByteArrayKnownLengthBounds name ->
-            match ctx.TryGetAggregate aggregate, ctx.AtomRange index with
-            | Some fields, Some range when int64 fields.Length = length && rangeIsWithin 0L length range ->
+            match ctx.TryGetArrayLength aggregate, ctx.AtomRange index with
+            | Some knownLen, Some range when knownLen = length && rangeIsWithin 0L length range ->
                 Some(RewritePrim(
                     lowBuiltinLike ctx.Prim (fsharpByteArrayReadBuiltinName BuiltinMetadata.ByteArrayReadU8 BuiltinMetadata.ByteArrayUncheckedBounds),
                     [Vreg aggregate; index],

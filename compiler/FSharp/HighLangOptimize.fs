@@ -205,7 +205,7 @@ let private hlInlineSingleUseMaxNodes multiMaxNodes =
     | _ ->
         match Int32.TryParse(Environment.GetEnvironmentVariable("JS_HL_INLINE_MAX_NODES")) with
         | true, n when n > 0 -> n
-        | _ -> max multiMaxNodes 128
+        | _ -> max multiMaxNodes 256
 
 let private removeMany (names: Ident.Ident list) (subst: Map<Ident.Ident, 'T>) =
     names |> List.fold (fun acc name -> Map.remove name acc) subst

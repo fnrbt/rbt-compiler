@@ -8710,11 +8710,23 @@ let rec private genPrimopWithCallerSaved
         ]
 
     // Unsigned division/remainder
+    | LowOp(IDivU W32), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.R0
+            loadAtomTo ctx b Reg.R1
+            Instr(checkedDivRem false Machine.W32 false)
+        ]
     | LowOp(IDivU _), [a; b] ->
         seqList [
             loadAtomTo ctx a Reg.R0
             loadAtomTo ctx b Reg.R1
             Instr(checkedDivRem false Machine.W64 false)
+        ]
+    | LowOp(IRemU W32), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.R0
+            loadAtomTo ctx b Reg.R1
+            Instr(checkedDivRem false Machine.W32 true)
         ]
     | LowOp(IRemU _), [a; b] ->
         seqList [

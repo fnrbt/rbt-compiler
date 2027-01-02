@@ -127,6 +127,7 @@ type CseBuiltinContext = {
     Prim: Primop
     Args: Atom list
     TryGetAggregate: VReg -> Atom array option
+    TryGetArrayLength: VReg -> int64 option
     AtomRange: Atom -> IntRange option
 }
 
@@ -463,6 +464,9 @@ let private newClosureFacts () =
 let private newClosureDispatchFacts () =
     ScopedDictionary<VReg, ClosureDispatchStage>(fun _ _ _ -> ())
 
+let private newArrayLengthFacts () =
+    ScopedDictionary<VReg, int64>(fun _ _ _ -> ())
+
 let private newRangeFacts () =
     ScopedDictionary<VReg, IntRange>(fun _ _ _ -> ())
 
@@ -554,10 +558,17 @@ let private tryInferLowOpRange ranges op args =
         match exactBinary (fun a b ->
             if b >= 0L && b < 64L then Some(a >>> int b) else None) with
         | Some _ as exact -> exact
-        | None when shift >= 32L && shift < 64L ->
-            let bits = 63 - int shift
-            Some { Min = -(1L <<< bits); Max = (1L <<< bits) - 1L }
+        | None when shift >= 0L && shift < 64L ->
+            match argRanges with
+            | [Some a; _] when a.Min >= 0L ->
+                Some { Min = a.Min >>> int shift; Max = a.Max >>> int shift }
+            | _ when shift >= 32L ->
+                let bits = 63 - int shift
+                Some { Min = -(1L <<< bits); Max = (1L <<< bits) - 1L }
+            | _ -> None
         | None -> None
+    | IShr W32, [Some a; _], [_; Some shift] when a.Min >= 0L && a.Max <= 0xFFFFFFFFL && shift >= 0L && shift < 32L ->
+        Some { Min = a.Min >>> int shift; Max = a.Max >>> int shift }
     | IShr W64, _, _ ->
         exactBinary (fun a b ->
             if b >= 0L && b < 64L then Some(a >>> int b) else None)
@@ -565,12 +576,23 @@ let private tryInferLowOpRange ranges op args =
         match exactBinary (fun a b ->
             if b >= 0L && b < 64L then Some(int64 (uint64 a >>> int b)) else None) with
         | Some _ as exact -> exact
-        | None when shift >= 1L && shift < 64L ->
-            Some { Min = 0L; Max = int64 (System.UInt64.MaxValue >>> int shift) }
+        | None when shift >= 0L && shift < 64L ->
+            match argRanges with
+            | [Some a; _] when a.Min >= 0L ->
+                Some { Min = a.Min >>> int shift; Max = a.Max >>> int shift }
+            | _ when shift >= 1L ->
+                Some { Min = 0L; Max = int64 (System.UInt64.MaxValue >>> int shift) }
+            | _ -> None
         | None -> None
+    | IShrU W32, [Some a; _], [_; Some shift] when a.Min >= 0L && a.Max <= 0xFFFFFFFFL && shift >= 0L && shift < 32L ->
+        Some { Min = a.Min >>> int shift; Max = a.Max >>> int shift }
     | IShrU W64, _, _ ->
         exactBinary (fun a b ->
             if b >= 0L && b < 64L then Some(int64 (uint64 a >>> int b)) else None)
+    | IDivU W32, [Some dividend; _], [_; Some divisor] when divisor > 0L && divisor <= 0xFFFFFFFFL && dividend.Min >= 0L && dividend.Max <= 0xFFFFFFFFL ->
+        Some { Min = dividend.Min / divisor; Max = dividend.Max / divisor }
+    | IDivU W64, [Some dividend; _], [_; Some divisor] when divisor > 0L && dividend.Min >= 0L ->
+        Some { Min = dividend.Min / divisor; Max = dividend.Max / divisor }
     | IRem W64, [Some dividend; _], [_; Some divisor]
     | IRemU W64, [Some dividend; _], [_; Some divisor] when divisor > 0L && dividend.Min >= 0L ->
         Some { Min = 0L; Max = divisor - 1L }
@@ -657,6 +679,7 @@ let private tryRewriteLowOpWithRanges ranges op args =
 type private SimpleDef =
     | SimpleAlias of Atom
     | SimplePrim of Primop * Atom list
+    | SimpleGuardedInc of param: VReg * width: Width
 
 let private inferMultiLabelParamRanges blocks =
     let labelParams: Map<string, VReg list> =
@@ -666,68 +689,131 @@ let private inferMultiLabelParamRanges blocks =
     let protectedLabels = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
     // Intersect proofs at the edge, while the block's definitions are still in
     // scope. Keeping a snapshot per jump is quadratic on a chain of guards.
-    let proven = System.Collections.Generic.Dictionary<string, VReg list>(System.StringComparer.Ordinal)
-    let addIncoming label (defs: ScopedDictionary<VReg, SimpleDef>) guards args =
+    let nonNegativeInt64Range = { Min = 0L; Max = System.Int64.MaxValue }
+    let proven = System.Collections.Generic.Dictionary<string, Map<VReg, IntRange>>(System.StringComparer.Ordinal)
+    let joinNonNeg (r1: IntRange) (r2: IntRange) = { Min = min r1.Min r2.Min; Max = max r1.Max r2.Max }
+    let addIncoming label (defs: ScopedDictionary<VReg, SimpleDef>) args =
         match Map.tryFind label labelParams with
         | None | Some [] -> ()
         | Some pars ->
             let candidates =
                 match proven.TryGetValue label with
                 | true, remaining -> remaining
-                | _ -> pars
+                | _ -> pars |> List.map (fun p -> p, nonNegativeInt32Range) |> Map.ofList
             if not candidates.IsEmpty then
                 let mark = defs.Checkpoint()
                 match args with
                 | Some values when List.length values = pars.Length ->
                     List.iter2 (fun p atom -> defs.Set(p, SimpleAlias atom)) pars values
                 | _ -> ()
-                let nonNegative param =
+                let nonNegativeRange param : IntRange option =
                     let rec check seen = function
-                        | Lit n -> n >= 0L && n <= int64 System.Int32.MaxValue
-                        | Vreg v when Set.contains v seen -> false
+                        | Lit n when n >= 0L && n <= int64 System.Int32.MaxValue -> Some nonNegativeInt32Range
+                        | Lit n when n >= 0L -> Some nonNegativeInt64Range
+                        | Vreg v when Set.contains v seen -> None
                         | Vreg v ->
                             match defs.Data.TryGetValue v with
                             | true, SimpleAlias atom -> check (Set.add v seen) atom
-                            | true, SimplePrim(LowOp(IAdd W32), [Vreg p; Lit 1L])
-                            | true, SimplePrim(LowOp(IAdd W32), [Lit 1L; Vreg p]) ->
-                                p = param && Set.contains param guards
-                            | _ -> false
+                            | true, SimpleGuardedInc(p, W32) when p = param -> Some nonNegativeInt32Range
+                            | true, SimpleGuardedInc(p, W64) when p = param -> Some nonNegativeInt64Range
+                            | _ -> None
+                        | _ -> None
                     match defs.Data.TryGetValue param with
                     | true, SimpleAlias atom -> check Set.empty atom
-                    | _ -> false
-                proven.[label] <- List.filter nonNegative candidates
+                    | _ -> None
+                let isFirst = not (proven.ContainsKey label)
+                let updated =
+                    candidates
+                    |> Map.toSeq
+                    |> Seq.choose (fun (p, prevR) ->
+                        match nonNegativeRange p with
+                        | Some incomingR ->
+                            Some(p, if isFirst then incomingR else joinNonNeg prevR incomingR)
+                        | None -> None)
+                    |> Map.ofSeq
+                proven.[label] <- updated
                 defs.Rollback mark
 
     for _, _, body in blocks do
         let defs = ScopedDictionary<VReg, SimpleDef>(fun _ _ _ -> ())
-        let branches = System.Collections.Generic.Stack<struct (Expr * Set<VReg> * int)>()
+        let branches = System.Collections.Generic.Stack<struct (Expr * Set<VReg> * Set<VReg> * int)>()
         let mutable current = body
-        let mutable guards = Set.empty
+        let mutable guardsW32 = Set.empty
+        let mutable guardsW64 = Set.empty
         let mutable visiting = true
-        let branch thn els thenGuards =
-            branches.Push(struct (els, guards, defs.Checkpoint()))
+        let branch thn els thenG32 thenG64 =
+            branches.Push(struct (els, guardsW32, guardsW64, defs.Checkpoint()))
             current <- thn
-            guards <- thenGuards
+            guardsW32 <- thenG32
+            guardsW64 <- thenG64
         let resume () =
             if branches.Count = 0 then visiting <- false
             else
-                let struct (els, savedGuards, mark) = branches.Pop()
+                let struct (els, savedG32, savedG64, mark) = branches.Pop()
                 defs.Rollback mark
                 current <- els
-                guards <- savedGuards
+                guardsW32 <- savedG32
+                guardsW64 <- savedG64
+        let kill v =
+            defs.Remove v
+            guardsW32 <- Set.remove v guardsW32
+            guardsW64 <- Set.remove v guardsW64
         while visiting do
             match current with
             | LetAtom(v, atom, next) ->
+                guardsW32 <- Set.remove v guardsW32
+                guardsW64 <- Set.remove v guardsW64
                 defs.Set(v, SimpleAlias atom)
                 current <- next
             | LetPrim(cond, (LowOp(ICmp(W32, Lt)) as prim), ([Vreg param; _] as args), CaseRawBool(Vreg cond', thn, els))
                 when cond = cond' ->
+                guardsW32 <- Set.remove cond guardsW32
+                guardsW64 <- Set.remove cond guardsW64
                 defs.Set(cond, SimplePrim(prim, args))
-                branch thn els (Set.add param guards)
+                branch thn els (Set.add param guardsW32) guardsW64
+            | LetPrim(cond, (LowOp(ICmp(W64, Lt)) as prim), ([Vreg param; _] as args), CaseRawBool(Vreg cond', thn, els))
+                when cond = cond' ->
+                guardsW32 <- Set.remove cond guardsW32
+                guardsW64 <- Set.remove cond guardsW64
+                defs.Set(cond, SimplePrim(prim, args))
+                branch thn els guardsW32 (Set.add param guardsW64)
             | LetPrim(v, prim, args, next) when purePrimitiveCanCse prim || primitivePreservesLocalFacts prim ->
-                defs.Set(v, SimplePrim(prim, args))
+                let simpleDef =
+                    match prim, args with
+                    | LowOp(IAdd W32), ([Vreg p; Lit 1L] | [Lit 1L; Vreg p]) when Set.contains p guardsW32 ->
+                        SimpleGuardedInc(p, W32)
+                    | LowOp(IAdd W64), ([Vreg p; Lit 1L] | [Lit 1L; Vreg p]) when Set.contains p guardsW64 ->
+                        SimpleGuardedInc(p, W64)
+                    | _ -> SimplePrim(prim, args)
+                guardsW32 <- Set.remove v guardsW32
+                guardsW64 <- Set.remove v guardsW64
+                defs.Set(v, simpleDef)
                 current <- next
-            | CaseTaggedBool(_, thn, els) | CaseRawBool(_, thn, els) -> branch thn els guards
+            | LetPrim(v, _, _, next)
+            | LetLoad(v, _, _, next)
+            | LetHeapLoad(v, _, _, _, next)
+            | LetAllocPtr(v, next)
+            | LetPtrAdd(v, _, _, next)
+            | LetStackAlloc(v, _, next)
+            | LetFuncAddr(v, _, next)
+            | LetArgCount(v, next)
+            | LetArgsBase(v, next)
+            | LetICGet(v, _, _, _, next)
+            | LetICSet(v, _, _, _, _, _, _, next)
+            | LetJsNewArray(v, _, next)
+            | LetHeapRecord(v, _, _, next)
+            | Call(v, _, _, next)
+            | CallIndirect(v, _, _, next)
+            | CallDirect(v, _, _, next)
+            | JsCall(v, _, _, _, next)
+            | JsCallIndirect(v, _, _, _, next) ->
+                kill v
+                current <- next
+            | Store(_, _, _, next)
+            | HeapStore(_, _, _, _, next)
+            | SetAllocPtr(_, next) ->
+                current <- next
+            | CaseTaggedBool(_, thn, els) | CaseRawBool(_, thn, els) -> branch thn els guardsW32 guardsW64
             | Label(_, next) | PopCatch next -> current <- next
             | PushCatch(handlerLabel, next) ->
                 protectedLabels.Add handlerLabel |> ignore
@@ -736,17 +822,17 @@ let private inferMultiLabelParamRanges blocks =
                 protectedLabels.Add handlerLabel |> ignore
                 resume()
             | Goto label ->
-                addIncoming label defs guards None
+                addIncoming label defs None
                 resume()
             | GotoArgs(label, args) ->
-                addIncoming label defs guards (Some args)
+                addIncoming label defs (Some args)
                 resume()
             | _ -> resume()
 
     proven
     |> Seq.choose (fun entry ->
         if entry.Value.IsEmpty || protectedLabels.Contains entry.Key then None
-        else Some(entry.Key, entry.Value |> List.map (fun p -> p, nonNegativeInt32Range) |> Map.ofList))
+        else Some(entry.Key, entry.Value))
     |> Map.ofSeq
 
 let private primitiveCseEnabled () =
@@ -1005,10 +1091,44 @@ let private canForwardClosureCapture (dst: VReg) (slotAtom: Atom) =
         src.Kind = dst.Kind
         || (dst.Kind = ValueKind.Value && src.Kind = ValueKind.Ref)
 
-let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirtClosureTargets: Map<string, FunDef>) expr =
+let private tryUnsignedDiv32Magic (d: int64) : (uint64 * int) option =
+    if d < 3L || d > 0xFFFFFFFFL || isPositivePowerOfTwo d then None
+    else
+        let ud = System.UInt128(0UL, uint64 d)
+        let uMax = System.UInt128(0UL, 0xFFFFFFFFUL)
+        let two32 = System.UInt128.One <<< 32
+        let mutable s = 0
+        let mutable found : (uint64 * int) option = None
+        while found.IsNone && s <= 31 do
+            let totalShift = 32 + s
+            let pow = System.UInt128.One <<< totalShift
+            let m = (pow + ud - System.UInt128.One) / ud
+            if m < two32 then
+                let err = m * ud - pow
+                if err * uMax < pow then
+                    found <- Some(uint64 m, totalShift)
+            s <- s + 1
+        found
+
+let private tryDecodeArrayAllocLength (builtinName: string) (args: Atom list) : int64 option =
+    match builtinName, args with
+    | ("fsharp_array_alloc_raw"
+      | "fsharp_array_alloc_root"
+      | "fsharp_array_alloc"
+      | "fsharp_byte_array_alloc"), [Lit taggedLen]
+        when (taggedLen &&& 7L) = Tag.Smi && (taggedLen >>> 3) >= 0L ->
+        Some(taggedLen >>> 3)
+    | _ -> None
+
+let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirtClosureTargets: Map<string, FunDef>) (pars: VReg list) expr =
     let mutable stats = emptyStats
     let activeCseRules = not (List.isEmpty cseBuiltinRules)
     let mutable uncountedRewrite = false
+    let mutable nextVRegId = (pars |> List.fold (fun n p -> max n p.Id) (exprMaxVReg expr)) + 1
+    let freshIntVReg () =
+        let v = VReg.stated nextVRegId ValueKind.Int
+        nextVRegId <- nextVRegId + 1
+        v
     let factGroups = lazy (System.Collections.Generic.Dictionary<Expr, bool>(HashIdentity.Reference))
 
     let rebuildFrames (frames: ResizeArray<Expr -> Expr>) terminal =
@@ -1026,6 +1146,7 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
         (pureCseState: ScopedDictionary<PrimitiveCseKey, VReg>)
         (mutableCseState: ScopedDictionary<PrimitiveCseKey, VReg>)
         (aggregateState: ScopedDictionary<VReg, Atom array>)
+        (arrayLengthState: ScopedDictionary<VReg, int64>)
         (closureState: ScopedDictionary<VReg, ClosureRecordInfo>)
         (closureDispatchState: ScopedDictionary<VReg, ClosureDispatchStage>)
         (rangeState: ScopedDictionary<VReg, IntRange>)
@@ -1040,6 +1161,7 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
         let substList atoms = List.map subst atoms
         let bind v =
             invalidateVReg v aliasState pureCseState mutableCseState aggregateState closureState closureDispatchState
+            arrayLengthState.Remove v
             rangeState.Remove v
         let bindInferredRange v prim args =
             bindRange rangeState v (tryInferRange ranges prim args)
@@ -1055,6 +1177,54 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
         let frames = ResizeArray<Expr -> Expr>()
         let mutable current = expr
         let mutable scanning = true
+        let mutable thenRangeRefine : (VReg * IntRange) option = None
+        let mutable elseRangeRefine : (VReg * IntRange) option = None
+        let recordBranchCmpRefine v prim' args'' bodyExpr =
+            match bodyExpr with
+            | CaseRawBool(Vreg cond', _, _) when cond' = v ->
+                let refine (lhs: VReg) (lo: int64 option) (hi: int64 option) : (VReg * IntRange) option =
+                    let baseR =
+                        match atomRange ranges (Vreg lhs) with
+                        | Some r -> r
+                        | None -> { Min = System.Int64.MinValue; Max = System.Int64.MaxValue }
+                    let lo' = match lo with Some x -> max baseR.Min x | None -> baseR.Min
+                    let hi' = match hi with Some x -> min baseR.Max x | None -> baseR.Max
+                    if lo' <= hi' then Some(lhs, { Min = lo'; Max = hi' }) else None
+                let cmpWidthSignedOk w lhs bound =
+                    match w with
+                    | W64 -> true
+                    | W32 ->
+                        bound >= int64 System.Int32.MinValue
+                        && bound <= int64 System.Int32.MaxValue
+                        && (match atomRange ranges (Vreg lhs) with Some r -> rangeWithin int32Range r | None -> false)
+                    | _ -> false
+                let cmpWidthUnsignedOk w lhs bound =
+                    match w with
+                    | W64 -> bound >= 0L
+                    | W32 ->
+                        bound >= 0L
+                        && bound <= 0xFFFFFFFFL
+                        && (match atomRange ranges (Vreg lhs) with Some r -> r.Min >= 0L && r.Max <= 0xFFFFFFFFL | None -> false)
+                    | _ -> false
+                match prim', args'' with
+                | LowOp(ICmp(w, Lt)), [Vreg lhs; Lit bound] when bound > System.Int64.MinValue && cmpWidthSignedOk w lhs bound ->
+                    thenRangeRefine <- refine lhs None (Some (bound - 1L))
+                    elseRangeRefine <- refine lhs (Some bound) None
+                | LowOp(ICmp(w, Le)), [Vreg lhs; Lit bound] when bound < System.Int64.MaxValue && cmpWidthSignedOk w lhs bound ->
+                    thenRangeRefine <- refine lhs None (Some bound)
+                    elseRangeRefine <- refine lhs (Some (bound + 1L)) None
+                | LowOp(ICmp(w, Gt)), [Vreg lhs; Lit bound] when bound < System.Int64.MaxValue && cmpWidthSignedOk w lhs bound ->
+                    thenRangeRefine <- refine lhs (Some (bound + 1L)) None
+                    elseRangeRefine <- refine lhs None (Some bound)
+                | LowOp(ICmp(w, Ge)), [Vreg lhs; Lit bound] when bound > System.Int64.MinValue && cmpWidthSignedOk w lhs bound ->
+                    thenRangeRefine <- refine lhs (Some bound) None
+                    elseRangeRefine <- refine lhs None (Some (bound - 1L))
+                | LowOp(ICmpU(w, Lt)), [Vreg lhs; Lit bound] when cmpWidthUnsignedOk w lhs bound ->
+                    thenRangeRefine <- refine lhs (Some 0L) (Some (bound - 1L))
+                | LowOp(ICmpU(w, Le)), [Vreg lhs; Lit bound] when cmpWidthUnsignedOk w lhs bound ->
+                    thenRangeRefine <- refine lhs (Some 0L) (Some bound)
+                | _ -> ()
+            | _ -> ()
 
         while scanning do
             match current with
@@ -1064,6 +1234,9 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                 bindRange rangeState v (atomRange ranges atom')
                 match atom' with
                 | Vreg src ->
+                    match arrayLengthState.Data.TryGetValue src with
+                    | true, len -> arrayLengthState.Set(v, len)
+                    | false, _ -> ()
                     match closureState.Data.TryGetValue src with
                     | true, info -> closureState.Set(v, info)
                     | false, _ -> ()
@@ -1118,6 +1291,7 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                     | _ -> ()
                 let continueWithLetPrim prim' args'' =
                     bindInferredRange v prim' args''
+                    recordBranchCmpRefine v prim' args'' body
                     if purePrimitiveCanCse prim' then
                         let isPure = purePrimitiveIsImmutable prim'
                         let key = { Prim = prim'; Args = args'' }
@@ -1144,6 +1318,12 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                             clearEffectFacts()
                         else
                             recordDispatchPrim v prim' args''
+                        match primopBuiltinName prim' with
+                        | Some bn ->
+                            match tryDecodeArrayAllocLength bn args'' with
+                            | Some len -> arrayLengthState.Set(v, len)
+                            | None -> ()
+                        | None -> ()
                         frames.Add(fun b -> LetPrim(v, prim', args'', b))
                     current <- body
                 let forwardAtom replacement fieldStat =
@@ -1152,6 +1332,38 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                     bindRange rangeState v (atomRange ranges replacement)
                     frames.Add(fun b -> LetAtom(v, replacement, b))
                     current <- body
+                let tryMagicDivRem () =
+                    match prim, args' with
+                    | LowOp(IDivU W32), [x; Lit d] ->
+                        tryUnsignedDiv32Magic d |> Option.map (fun (m, shift) -> false, x, d, m, shift)
+                    | LowOp(IRemU W32), [x; Lit d] ->
+                        tryUnsignedDiv32Magic d |> Option.map (fun (m, shift) -> true, x, d, m, shift)
+                    | _ -> None
+                match tryMagicDivRem () with
+                | Some(isRem, x, d, m, totalShift) ->
+                    uncountedRewrite <- true
+                    let x32Atom =
+                        match atomRange ranges x with
+                        | Some r when r.Min >= 0L && r.Max <= 0xFFFFFFFFL -> x
+                        | _ ->
+                            let tx = freshIntVReg ()
+                            frames.Add(fun b -> LetPrim(tx, LowOp(IAnd W64), [x; Lit 0xFFFFFFFFL], b))
+                            bindRange rangeState tx (Some { Min = 0L; Max = 0xFFFFFFFFL })
+                            Vreg tx
+                    let tProd = freshIntVReg ()
+                    frames.Add(fun b -> LetPrim(tProd, LowOp(IMul W64), [x32Atom; Lit (int64 m)], b))
+                    if not isRem then
+                        frames.Add(fun b -> LetPrim(v, LowOp(IShrU W64), [Vreg tProd; Lit (int64 totalShift)], b))
+                        bindRange rangeState v (Some { Min = 0L; Max = 0xFFFFFFFFL / d })
+                    else
+                        let tQ = freshIntVReg ()
+                        let tQd = freshIntVReg ()
+                        frames.Add(fun b -> LetPrim(tQ, LowOp(IShrU W64), [Vreg tProd; Lit (int64 totalShift)], b))
+                        frames.Add(fun b -> LetPrim(tQd, LowOp(IMul W64), [Vreg tQ; Lit d], b))
+                        frames.Add(fun b -> LetPrim(v, LowOp(ISub W64), [x32Atom; Vreg tQd], b))
+                        bindRange rangeState v (Some { Min = 0L; Max = d - 1L })
+                    current <- body
+                | None ->
                 let tryRangeIdentity () =
                     match prim, args' with
                     // A raw predicate already is 0 or 1. Forward it so the
@@ -1183,6 +1395,13 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                               match aggregateState.Data.TryGetValue v with
                               | true, fields -> Some fields
                               | false, _ -> None
+                          TryGetArrayLength = fun v ->
+                              match arrayLengthState.Data.TryGetValue v with
+                              | true, len -> Some len
+                              | false, _ ->
+                                  match aggregateState.Data.TryGetValue v with
+                                  | true, fields -> Some (int64 fields.Length)
+                                  | false, _ -> None
                           AtomRange = atomRange ranges }
                     match cseBuiltinRules |> List.tryPick (fun rule -> rule ctx) with
                     | Some(ForwardAtom(replacement, updateStats)) ->
@@ -1448,6 +1667,11 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                 match record.Kind with
                 | BuiltinMetadata.ClosureSlots _ ->
                     closureState.Set(v, { Func = record.Ctor; Slots = elems' |> List.toArray })
+                | BuiltinMetadata.SlotsBlock
+                | BuiltinMetadata.BytesBlock _ ->
+                    arrayLengthState.Set(v, int64 elems'.Length)
+                    if activeCseRules then
+                        addAggregate v (elems' |> List.toArray)
                 | _ ->
                     if activeCseRules then
                         addAggregate v (elems' |> List.toArray)
@@ -1476,13 +1700,14 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
             work.Push second
             work.Push first
         let fresh body =
-            go (newAliasFacts()) (newCseFacts()) (newCseFacts()) (newAggregateFacts()) (newClosureFacts()) (newClosureDispatchFacts()) (newRangeFacts()) body
+            go (newAliasFacts()) (newCseFacts()) (newCseFacts()) (newAggregateFacts()) (newArrayLengthFacts()) (newClosureFacts()) (newClosureDispatchFacts()) (newRangeFacts()) body
         let withRollback visit =
             fun () ->
                 let aliasMark = aliasState.Checkpoint()
                 let pureCseMark = pureCseState.Checkpoint()
                 let mutableCseMark = mutableCseState.Checkpoint()
                 let aggregateMark = aggregateState.Checkpoint()
+                let arrayLenMark = arrayLengthState.Checkpoint()
                 let closureMark = closureState.Checkpoint()
                 let dispatchMark = closureDispatchState.Checkpoint()
                 let rangeMark = rangeState.Checkpoint()
@@ -1491,6 +1716,7 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                     pureCseState.Rollback pureCseMark
                     mutableCseState.Rollback mutableCseMark
                     aggregateState.Rollback aggregateMark
+                    arrayLengthState.Rollback arrayLenMark
                     closureState.Rollback closureMark
                     closureDispatchState.Rollback dispatchMark
                     rangeState.Rollback rangeMark)
@@ -1500,9 +1726,21 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
             | CaseRawBool(cond, thn, els) ->
                 let raw = match current with CaseRawBool _ -> true | _ -> false
                 let cond' = subst cond
+                let tr = if raw then thenRangeRefine else None
+                let er = if raw then elseRangeRefine else None
+                let elsVisit =
+                    fun () ->
+                        match er with
+                        | Some(lhs, r) -> rangeState.Set(lhs, r)
+                        | None -> ()
+                        go aliasState pureCseState mutableCseState aggregateState arrayLengthState closureState closureDispatchState rangeState els
                 pair (rebuildCase raw cond')
-                    (withRollback (fun () -> go aliasState pureCseState mutableCseState aggregateState closureState closureDispatchState rangeState thn))
-                    (fun () -> go aliasState pureCseState mutableCseState aggregateState closureState closureDispatchState rangeState els)
+                    (withRollback (fun () ->
+                        match tr with
+                        | Some(lhs, r) -> rangeState.Set(lhs, r)
+                        | None -> ()
+                        go aliasState pureCseState mutableCseState aggregateState arrayLengthState closureState closureDispatchState rangeState thn))
+                    (if er.IsSome then withRollback elsVisit else elsVisit)
 
             | Switch(width, scrut, cases, def) ->
                 let scrut' = subst scrut
@@ -1513,9 +1751,9 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                     for (k, _) in revCases do
                         rebuiltCases <- (k, results.Pop()) :: rebuiltCases
                     finish (Switch(width, scrut', rebuiltCases, def')))
-                work.Push(withRollback (fun () -> go aliasState pureCseState mutableCseState aggregateState closureState closureDispatchState rangeState def))
+                work.Push(withRollback (fun () -> go aliasState pureCseState mutableCseState aggregateState arrayLengthState closureState closureDispatchState rangeState def))
                 for (_, arm) in revCases do
-                    work.Push(withRollback (fun () -> go aliasState pureCseState mutableCseState aggregateState closureState closureDispatchState rangeState arm))
+                    work.Push(withRollback (fun () -> go aliasState pureCseState mutableCseState aggregateState arrayLengthState closureState closureDispatchState rangeState arm))
 
             | TailCall(fn, args) ->
                 let args' = substList args
@@ -1529,11 +1767,7 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
 
             | MultiLabel blocks ->
                 let carryAggregateFields = exprPreservesLocalFacts factGroups.Value current
-                let labelParamRanges =
-                    if carryAggregateFields then
-                        inferMultiLabelParamRanges blocks
-                    else
-                        Map.empty
+                let labelParamRanges = inferMultiLabelParamRanges blocks
                 let multiLabelDefs =
                     if pureCseState.Data.Count > 0 then collectMultiLabelDefinedVRegs blocks else null
                 let outerPureMark =
@@ -1560,13 +1794,16 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                         let dispatch' = newClosureDispatchFacts()
                         let aggregateFields' =
                             if carryAggregateFields then aggregateState else newAggregateFacts()
+                        let arrayLen' = arrayLengthState
                         let closures' = closureState
                         let pureMark = pureCse'.Checkpoint()
                         let aggregateMark = aggregateFields'.Checkpoint()
+                        let arrayLenMark = arrayLen'.Checkpoint()
                         let closureMark = closures'.Checkpoint()
                         work.Push(fun () ->
                             pureCse'.Rollback pureMark
                             aggregateFields'.Rollback aggregateMark
+                            arrayLen'.Rollback arrayLenMark
                             closures'.Rollback closureMark)
                         match Map.tryFind name labelParamRanges with
                         | Some paramRanges ->
@@ -1576,7 +1813,8 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
                         | None -> ()
                         for p in pars do
                             invalidateVReg p aliases' pureCse' mutableCse' aggregateFields' closures' dispatch'
-                        go aliases' pureCse' mutableCse' aggregateFields' closures' dispatch' ranges' body)
+                            arrayLen'.Remove p
+                        go aliases' pureCse' mutableCse' aggregateFields' arrayLen' closures' dispatch' ranges' body)
 
             | Loop(loopVars, initValues, condition, body, after) ->
                 let initValues' = substList initValues
@@ -1606,7 +1844,7 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
             | _ ->
                 finish current
 
-    go (newAliasFacts()) (newCseFacts()) (newCseFacts()) (newAggregateFacts()) (newClosureFacts()) (newClosureDispatchFacts()) (newRangeFacts()) expr
+    go (newAliasFacts()) (newCseFacts()) (newCseFacts()) (newAggregateFacts()) (newArrayLengthFacts()) (newClosureFacts()) (newClosureDispatchFacts()) (newRangeFacts()) expr
     while work.Count > 0 do (work.Pop())()
     let result = results.Pop()
     (if not uncountedRewrite && stats = emptyStats then expr else result), stats
@@ -2747,7 +2985,7 @@ let private optimizeBodyOnce (switches: BodyPassSwitches) funcName pars body =
     let preCseBody, preCseStats = runPackPasses packPassesBeforeCse body
     let cseBody, cseStats =
         if switches.PrimitiveCse then
-            let c, cs = cseExpr switches.CseBuiltinRules switches.FoldSignClean switches.DevirtClosureTargets preCseBody
+            let c, cs = cseExpr switches.CseBuiltinRules switches.FoldSignClean switches.DevirtClosureTargets pars preCseBody
             c, cs
         else
             preCseBody, emptyStats
