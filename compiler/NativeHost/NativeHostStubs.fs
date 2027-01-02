@@ -48,8 +48,11 @@ let ProcReturnedTrap = 0x50
 let HeapExhaustedTrap = 0x51
 
 let procEntry (funcTable: Target) : S =
+    // x64's `ret` into this stub consumed only the entry address; on AArch64 process_switch
+    // consumed both header words and loaded R15.
+    let popR15 = if Js.Asm.Target.current = Js.Asm.Target.X64 then Instr(Mc.pop [ Reg.R15 ]) else Nil
     seqList [
-        Instr(Mc.pop [ Reg.R15 ])
+        popR15
         // R1 := the closure's reference, R0 := its function's code address.
         Instr(Mc.mov Reg.R1 Reg.R3)
         Instr(Mc.sub Reg.R1 heapBase)
@@ -85,6 +88,11 @@ let closureEntry (funcTable: Target) : S =
     let caught = "rt_closure_entry_caught"
     let out = "rt_closure_entry_out"
     let chain = Context.ExceptionHandlerChain
+    // On AArch64 SP is a legal destination of Alu Add, not Lea.
+    let spToSaved =
+        let disp = -(Abi.pushSize saved.Length)
+        if Js.Asm.Target.current = Js.Asm.Target.X64 then Masm.lea Reg.SP (Mem.at Reg.FP disp)
+        else Masm.alu AluOp.Add W64 Reg.SP Reg.FP (Operand.Imm(int64 disp))
     let body =
       seqList [
         Instr(Masm.enterFrame ())
@@ -151,7 +159,7 @@ let closureEntry (funcTable: Target) : S =
                 Instr(Mc.ld64 Reg.R1 Reg.FP oldEntry)
                 Context.storeField Context.EntryRBP Reg.R1
                 Instr(Mc.mov (Abi.ret ()) result)
-                Instr(Masm.lea Reg.SP (Mem.at Reg.FP (-(Abi.pushSize saved.Length))))
+                Instr spToSaved
                 Instr(Mc.pop saved)
                 Instr(Masm.leaveFrame ())
                 Ret ]) ]
@@ -212,8 +220,8 @@ let NoWindowMessage = "rbt: no boot heap window (boot info +0x90/+0x98), halting
 /// missing or too small window: a line on COM1, then halt. Self-contained (no runtime builtin).
 let kernelStart (window: KernelWindow) (literals: Target) (literalsSize: Target) : S =
     let arch = Js.Asm.Target.current
-    if arch <> Js.Asm.Target.X64 && arch <> Js.Asm.Target.Ppc64BE && arch <> Js.Asm.Target.Ppc32BE then
-        failwithf "rt_kernel_start: unsupported target %A (supported: x64, ppc64-be, ppc32-be)" arch
+    if arch <> Js.Asm.Target.X64 && arch <> Js.Asm.Target.Arm64 && arch <> Js.Asm.Target.Ppc64BE && arch <> Js.Asm.Target.Ppc32BE then
+        failwithf "rt_kernel_start: unsupported target %A" arch
     let isPpc = arch = Js.Asm.Target.Ppc64BE || arch = Js.Asm.Target.Ppc32BE
     let ctxSize = int64 Js.IR.RuntimeContextLayout.ContextSize
     let tablesBytes = KernelWindow.tableBytes window
@@ -223,28 +231,7 @@ let kernelStart (window: KernelWindow) (literals: Target) (literalsSize: Target)
     let imm r (v: int64) = Instr(Masm.movImm W64 r v)
     let ctxStore field (r: Reg) = Instr(Mc.st64 Reg.R13 field r)
     let ctxStoreImm field (v: int64) = seqList [ imm Reg.R0 v; ctxStore field Reg.R0 ]
-    // mov dx, 0x3F8 ; then per byte: mov al, b ; out dx, al
-    let com1Line (text: string) =
-        Instr(Array.append [| 0x66uy; 0xBAuy; 0xF8uy; 0x03uy |]
-                (text |> Seq.collect (fun c -> [ 0xB0uy; byte c; 0xEEuy ]) |> Array.ofSeq))
-    let entryPrologue =
-        if isPpc then
-            // Open Firmware / G5 / G4 bare-metal entry: serialize instruction & memory pipeline
-            Instr(PpcAsm.toBytesArray [| PpcAsm.sync (); PpcAsm.isync () |])
-        else
-            Instr [| 0xFAuy; 0xFCuy |]                              // cli; cld
-    let body =
-      seqList [
-        entryPrologue
-        Instr(Mc.mov Reg.R3 (Abi.arg 0))
-        Instr(Mc.mov Reg.R15 (Abi.arg 1))
-        // R8 := window base, R9 := window size (16-byte multiple); too small -> no window.
-        Instr(Mc.ld64 Reg.R8 Reg.R3 BootInfo.WindowBase)
-        Instr(Mc.ld64 Reg.R9 Reg.R3 BootInfo.WindowBytes)
-        Instr(Mc.andImm Reg.R9 ~~~15)
-        imm Reg.R0 (KernelWindow.minimumBytes window)
-        Br(CLess(Reg.R9, Reg.R0), noWindow, go) ]
-    let layout =
+    let layoutCore =
       seqList [
         // R14 := heap base, R13 := context, R12 := start of the tables (temporarily).
         Instr(Masm.lea heapBase (Mem.at Reg.R8 4096))
@@ -302,26 +289,107 @@ let kernelStart (window: KernelWindow) (literals: Target) (literalsSize: Target)
         ctxStore NativeHost.PermStart Reg.R0
         ctxStore NativeHost.PermEnd Reg.R10
         ctxStore NativeHost.BootInfo Reg.R3
-        // Enter the heap and the kernel stack (the window end), run <main>(ctx).
+        // Enter the heap; R0 := window end (top of kernel stack).
         Instr(Mc.mov allocPtr Reg.R10)
         Instr(Mc.mov Reg.R0 Reg.R8)
-        Instr(Mc.add Reg.R0 Reg.R9)
-        Instr(Mc.mov Reg.SP Reg.R0)
-        Instr(Mc.zero Reg.FP)
-        Instr(Mc.mov (Abi.arg 0) Reg.R13)
-        Instr(Masm.callReg Reg.R15)
-        Goto halt ]
-    let noWindowBody =
-        if isPpc then seqList [ Instr(Masm.trap 0x52); Goto halt ]
-        else seqList [ com1Line NoWindowMessage; Goto halt ]
-    let haltBody =
-        if isPpc then seqList [ Instr(Masm.trap 0x53); Goto halt ]
-        else seqList [ Instr [| 0xFAuy; 0xF4uy |]; Goto halt ]
-    LabelBlock [
-        ("rt_kernel_start_main", body)
-        (go, layout)
-        (noWindow, noWindowBody)
-        (halt, haltBody) ]
+        Instr(Mc.add Reg.R0 Reg.R9) ]
+    if arch = Js.Asm.Target.Arm64 then
+        let saved = Abi.calleeSaved () |> List.filter (fun r -> r <> Reg.FP)
+        let label name = "rt_kernel_start_" + name
+        let bad = label "bad_window"
+        let out = label "out"
+        LabelBlock [
+            (label "main", seqList [
+                Instr(Masm.enterFrame ())
+                Instr(Mc.push saved)
+                Instr(Mc.mov Reg.R3 (Abi.arg 0))
+                Instr(Mc.mov Reg.R15 (Abi.arg 1))
+                Br(CZero Reg.R3, bad, label "window") ])
+            (label "window", seqList [
+                Instr(Mc.ld64 Reg.R8 Reg.R3 BootInfo.WindowBase)
+                Instr(Mc.ld64 Reg.R9 Reg.R3 BootInfo.WindowBytes)
+                Instr(Mc.andImm Reg.R9 ~~~15)
+                Br(CZero Reg.R8, bad, label "alignment") ])
+            (label "alignment", seqList [
+                Instr(Mc.mov Reg.R0 Reg.R8)
+                Instr(Mc.andImm Reg.R0 15)
+                Br(CNotZero Reg.R0, bad, label "minimum") ])
+            (label "minimum", seqList [
+                imm Reg.R0 (KernelWindow.minimumBytes window)
+                Br(CBelow(Reg.R9, Reg.R0), bad, label "maximum") ])
+            (label "maximum", seqList [
+                imm Reg.R0 0x1_0000_0000L
+                Br(CBelow(Reg.R0, Reg.R9), bad, label "wrap") ])
+            (label "wrap", seqList [
+                Instr(Mc.mov Reg.R0 Reg.R8)
+                Instr(Mc.add Reg.R0 Reg.R9)
+                Br(CBelow(Reg.R0, Reg.R8), bad, label "literals") ])
+            (label "literals", seqList [
+                loadAddress Reg.R1 literalsSize
+                Instr(Mc.ld64 Reg.R1 Reg.R1 0)
+                Instr(Mc.mov Reg.R0 Reg.R9)
+                imm Reg.R2 (KernelWindow.minimumBytes window)
+                Instr(Mc.sub Reg.R0 Reg.R2)
+                Br(CBelow(Reg.R0, Reg.R1), bad, label "go") ])
+            (label "go", seqList [
+                layoutCore
+                Instr(Mc.mov Reg.R1 Reg.SP)
+                Instr(Mc.subImm Reg.R0 16)
+                Instr(Mc.mov Reg.SP Reg.R0)
+                Instr(Mc.st64 Reg.SP 0 Reg.R1)
+                Instr(Mc.zero Reg.FP)
+                Instr(Mc.mov (Abi.arg 0) Reg.R13)
+                Instr(Masm.callReg Reg.R15)
+                Instr(Mc.ld64 Reg.R0 Reg.SP 0)
+                Instr(Mc.mov Reg.SP Reg.R0)
+                Goto out ])
+            (bad, seqList [ imm (Abi.ret ()) -1L; Goto out ])
+            (out, seqList [
+                Instr(Mc.pop saved)
+                Instr(Mc.mov Reg.FP Reg.SP)
+                Instr(Masm.leaveFrame ())
+                Ret ]) ]
+    else
+        // mov dx, 0x3F8 ; then per byte: mov al, b ; out dx, al
+        let com1Line (text: string) =
+            Instr(Array.append [| 0x66uy; 0xBAuy; 0xF8uy; 0x03uy |]
+                    (text |> Seq.collect (fun c -> [ 0xB0uy; byte c; 0xEEuy ]) |> Array.ofSeq))
+        let entryPrologue =
+            if isPpc then
+                // Open Firmware / G5 / G4 bare-metal entry: serialize instruction & memory pipeline
+                Instr(PpcAsm.toBytesArray [| PpcAsm.sync (); PpcAsm.isync () |])
+            else
+                Instr [| 0xFAuy; 0xFCuy |]                              // cli; cld
+        let body =
+          seqList [
+            entryPrologue
+            Instr(Mc.mov Reg.R3 (Abi.arg 0))
+            Instr(Mc.mov Reg.R15 (Abi.arg 1))
+            // R8 := window base, R9 := window size (16-byte multiple); too small -> no window.
+            Instr(Mc.ld64 Reg.R8 Reg.R3 BootInfo.WindowBase)
+            Instr(Mc.ld64 Reg.R9 Reg.R3 BootInfo.WindowBytes)
+            Instr(Mc.andImm Reg.R9 ~~~15)
+            imm Reg.R0 (KernelWindow.minimumBytes window)
+            Br(CLess(Reg.R9, Reg.R0), noWindow, go) ]
+        let layout =
+          seqList [
+            layoutCore
+            Instr(Mc.mov Reg.SP Reg.R0)
+            Instr(Mc.zero Reg.FP)
+            Instr(Mc.mov (Abi.arg 0) Reg.R13)
+            Instr(Masm.callReg Reg.R15)
+            Goto halt ]
+        let noWindowBody =
+            if isPpc then seqList [ Instr(Masm.trap 0x52); Goto halt ]
+            else seqList [ com1Line NoWindowMessage; Goto halt ]
+        let haltBody =
+            if isPpc then seqList [ Instr(Masm.trap 0x53); Goto halt ]
+            else seqList [ Instr [| 0xFAuy; 0xF4uy |]; Goto halt ]
+        LabelBlock [
+            ("rt_kernel_start_main", body)
+            (go, layout)
+            (noWindow, noWindowBody)
+            (halt, haltBody) ]
 
 /// The stubs of an AOT runtime module, as (symbol, body). References symbols only:
 /// `__rbt_functable`, `__rbt_heap_literals`, `__rbt_heap_literals_size` (osimg has weak
@@ -350,24 +418,29 @@ let compileJit (jit: Jit.JitCompiler) (stubs: (string * S) list) : Map<string, i
     let baseAddr = int64 (jit.WriteCodeWithSites(code, externals))
     stubs |> List.map (fun (name, _) -> name, baseAddr + int64 (Map.find name labels)) |> Map.ofList
 
-/// The stubs as a relocatable module exporting each stub under its name.
+/// The stubs as a relocatable module exporting each stub under its name. Each stub is assembled
+/// independently so its blocks stay inside its symbol.
 let compileAot (stubs: (string * S) list) : AotObject.AotModule =
-    let code, externals, relocs, labels, _ = assemble stubs
-    if not (List.isEmpty externals) then
-        failwith "native-host stubs: absolute addresses in an AOT build"
-    let offsets = stubs |> List.map (fun (name, _) -> name, Map.find name labels) |> List.sortBy snd
-    let symbols =
-        offsets
-        |> List.mapi (fun i (name, off) ->
-            let next = if i + 1 < offsets.Length then snd offsets.[i + 1] else code.Length
-            ({ Name = name; Section = ".text"; Offset = off; Size = next - off; IsExported = true; IsNoAllocSysV = false; IsNoAllocSysVHelper = false; Align = 0 } : AotObject.SymbolDef))
-        |> Array.ofList
+    let text = ResizeArray<byte>()
+    let symbols = ResizeArray<AotObject.SymbolDef>()
+    let relocations = ResizeArray<AotObject.SymbolReloc>()
+    for name, body in stubs do
+        let code, externals, relocs, _, _ =
+            emitWithRelocations (Js.Asm.Backend.current ()) (lowerToCfg name Map.empty body)
+        if not (List.isEmpty externals) then
+            failwith "native-host stubs: absolute addresses in an AOT build"
+        let start = text.Count
+        text.AddRange code
+        symbols.Add({ Name = name; Section = ".text"; Offset = start; Size = code.Length; IsExported = true; IsNoAllocSysV = false; IsNoAllocSysVHelper = false; Align = 0 } : AotObject.SymbolDef)
+        for r in relocs do
+            let site : Site = { Kind = r.Site.Kind; Pos = r.Site.Pos + start }
+            relocations.Add({ Offset = r.Offset + start; Site = site; Kind = r.Kind; Symbol = r.Symbol; Addend = r.Addend } : AotObject.SymbolReloc)
     { Arch = Js.Asm.Target.current
-      Text = code
+      Text = text.ToArray()
       Rodata = [||]
       Data = [||]
-      Symbols = symbols
-      Relocations = Array.ofList relocs
+      Symbols = symbols.ToArray()
+      Relocations = relocations.ToArray()
       DataRelocations = [||]
       GcTable = [||]
       IsPurePic = false

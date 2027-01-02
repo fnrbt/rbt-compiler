@@ -186,33 +186,51 @@ let private processSwitch (a: InlineEmitArgs) =
     | [ save; load; ctx ] ->
         // A context switch yields to another stack that may overwrite callee-saved allocatable
         // registers (R13, R3, plus target extended callee-saved regs) before switching back;
-        // save them alongside live caller-saved regs.
-        let saves = (savedRegs a @ calleeSavedAllocatableRegs @ Abi.extraAllocCalleeSaved ()) |> List.distinct
+        // save them alongside live caller-saved regs. R15 is saved in the 16-byte stack header.
+        let saves =
+            (savedRegs a @ calleeSavedAllocatableRegs @ Abi.extraAllocCalleeSaved ())
+            |> List.filter (fun r -> r <> Reg.R15)
+            |> List.distinct
         let switchLabel = freshLabel "pswitch"
         let resumeLabel = freshLabel "presume"
-        // Scratch registers: R0 = new context, R1 = save area, R2 = load area.
+        // Enter the stack just loaded, through its two header words ([SP]=entry, [SP+8]=R15).
+        let enterStack, popHeaderRest =
+            if Js.Asm.Target.current = Js.Asm.Target.X64 then
+                Ret, Instr(Mc.pop [ Reg.R15 ])
+            else
+                // On AArch64 `Ret` branches to LR instead of popping [SP]; pop both header words
+                // (16-byte aligned) and jump to the loaded entry/resume address in R2.
+                seqList [
+                    Instr(Mc.pop [ Reg.R15; Reg.R2 ])
+                    Instr(Mc.jumpReg Reg.R2)
+                    Ret ],
+                Nil
+        // Scratch registers: R0 = new context, R1 = save area, R2 = load area; R3 once saved.
         LabelBlock [
             (switchLabel, seqList [
                 loadAtomTo a.Ctx ctx Reg.R0
                 loadAtomTo a.Ctx save Reg.R1
                 loadAtomTo a.Ctx load Reg.R2
                 Context.syncAllocPtr ()
-                Instr(Mc.push saves)
-                Instr(Mc.push [ Reg.R15 ])
-                LeaLabel(Reg.R15, resumeLabel)
-                Instr(Mc.push [ Reg.R15 ])
-                Instr(Mc.st64 Reg.R1 SaveArea.Sp Reg.SP)
-                Instr(Mc.st64 Reg.R1 SaveArea.Fp Reg.FP)
                 Instr(Mc.st64 Reg.R1 SaveArea.R3 Reg.R3)
-                Instr(Mc.ld64 Reg.SP Reg.R2 SaveArea.Sp)
+                Instr(Mc.st64 Reg.R1 SaveArea.Fp Reg.FP)
+                Instr(Mc.push saves)
+                // One push: [SP] = resume address, [SP + 8] = R15 on every target.
+                LeaLabel(Reg.R3, resumeLabel)
+                Instr(Mc.push [ Reg.R15; Reg.R3 ])
+                // SP is not a load/store operand on AArch64, so it goes through R3.
+                Instr(Mc.mov Reg.R3 Reg.SP)
+                Instr(Mc.st64 Reg.R1 SaveArea.Sp Reg.R3)
+                Instr(Mc.ld64 Reg.R3 Reg.R2 SaveArea.Sp)
+                Instr(Mc.mov Reg.SP Reg.R3)
                 Instr(Mc.ld64 Reg.FP Reg.R2 SaveArea.Fp)
                 Instr(Mc.ld64 Reg.R3 Reg.R2 SaveArea.R3)
                 Instr(Masm.lea heapBase (Mem.at Reg.R0 contextSize))
                 Instr(Mc.ld64 allocPtr Reg.R0 Context.AllocPtr)
-                // Pops the resume address of the stack just loaded.
-                Ret ])
+                enterStack ])
+            // The switch back here set FP, R3, R14 and R12 (from the context, so it is current).
             (resumeLabel, seqList [
-                Instr(Mc.pop [ Reg.R15 ])
+                popHeaderRest
                 Instr(Mc.pop saves)
                 zeroResult () ]) ]
     | _ -> failwith "process_switch takes three arguments"

@@ -288,13 +288,38 @@ let entries : Entry list =
               Instr(Masm.copyBytes rax rdx rcx) ]) |> writes
       // Preserve the allocator's RDI. The native ABI keeps DF clear, including
       // on interrupts; never set it for a memory operation.
-      x64 "mem_fill32" (fun a ->
-          seqList [ argsTo a [ rdx; rax; rcx ]
-                    // push rdi; mov rdi,rdx; rep stosd; pop rdi
-                    bytes [| 0x57uy; 0x48uy; 0x89uy; 0xD7uy; 0xF3uy; 0xABuy; 0x5Fuy |] ]) |> writes
-      x64 "cpu_or64" (fun a ->
-          // lock or [rcx],rax
-          seqList [ argsTo a [ rcx; rax ]; bytes [| 0xF0uy; 0x48uy; 0x09uy; 0x01uy |] ]) |> writes
+      portable "mem_fill32" (fun a ->
+          match Target.current with
+          | Target.X64 ->
+              seqList [ argsTo a [ rdx; rax; rcx ]
+                        // push rdi; mov rdi,rdx; rep stosd; pop rdi
+                        bytes [| 0x57uy; 0x48uy; 0x89uy; 0xD7uy; 0xF3uy; 0xABuy; 0x5Fuy |] ]
+          | Target.Arm64 ->
+              // rdx=X2 (dst), rax=X8 (val), rcx=X3 (count)
+              let code =
+                  [| Arm64Asm.cbz true 3 20
+                     Arm64Asm.ldstUImm Arm64Asm.LdSt.Store 4 8 2 0
+                     Arm64Asm.addImm true 2 2 4
+                     Arm64Asm.subsImm true 3 3 1
+                     Arm64Asm.bcond Arm64Asm.Cond.NE (-12) |]
+                  |> Array.collect Arm64Asm.word
+              seqList [ argsTo a [ rdx; rax; rcx ]; bytes code ]
+          | other -> failwithf "machine intrinsic 'mem_fill32' is not supported on %A" other) |> writes
+      portable "cpu_or64" (fun a ->
+          match Target.current with
+          | Target.X64 ->
+              // lock or [rcx],rax
+              seqList [ argsTo a [ rcx; rax ]; bytes [| 0xF0uy; 0x48uy; 0x09uy; 0x01uy |] ]
+          | Target.Arm64 ->
+              // rcx=X3 (addr), rax=X8 (mask); ARMv8.0 LL/SC using X15/X16 scratch
+              let code =
+                  [| Arm64Asm.ldaxr 8 15 3
+                     Arm64Asm.orrReg true 15 15 8
+                     Arm64Asm.stlxr 8 16 15 3
+                     Arm64Asm.cbnz false 16 (-12) |]
+                  |> Array.collect Arm64Asm.word
+              seqList [ argsTo a [ rcx; rax ]; bytes code ]
+          | other -> failwithf "machine intrinsic 'cpu_or64' is not supported on %A" other) |> writes
       // struct_at(addr): the address is the overlay value.
       portable "struct_at" (fun a -> argsTo a [ rax ])
 
@@ -347,9 +372,36 @@ let entries : Entry list =
       onRax "cpu_lgdt" X64.lgdtRax
       onRax "cpu_ltr" X64.ltrAx
       // xchg64(addr, value) -> old value
-      x64 "cpu_xchg64" (fun a -> seqList [ argsTo a [ rcx; rax ]; bytes X64.xchgRcxMemRax ])
+      portable "cpu_xchg64" (fun a ->
+          match Target.current with
+          | Target.X64 -> seqList [ argsTo a [ rcx; rax ]; bytes X64.xchgRcxMemRax ]
+          | Target.Arm64 ->
+              // rcx=X3 (addr), rdx=X2 (new value), result old -> rax=X8 (ARMv8.0 LL/SC)
+              let code =
+                  [| Arm64Asm.ldaxr 8 8 3
+                     Arm64Asm.stlxr 8 16 2 3
+                     Arm64Asm.cbnz false 16 (-8) |]
+                  |> Array.collect Arm64Asm.word
+              seqList [ argsTo a [ rcx; rdx ]; bytes code ]
+          | other -> failwithf "machine intrinsic 'cpu_xchg64' is not supported on %A" other)
       // cmpxchg64(addr, expected, desired) -> old value (= expected when it swapped)
-      x64 "cpu_cmpxchg64" (fun a -> seqList [ argsTo a [ rcx; rax; rdx ]; bytes X64.lockCmpxchgRcxMemRdx ])
+      portable "cpu_cmpxchg64" (fun a ->
+          match Target.current with
+          | Target.X64 -> seqList [ argsTo a [ rcx; rax; rdx ]; bytes X64.lockCmpxchgRcxMemRdx ]
+          | Target.Arm64 ->
+              // rcx=X3 (addr), rax=X8 (expected -> result old), rdx=X2 (desired)
+              let code =
+                  [| Arm64Asm.movReg true 15 8
+                     Arm64Asm.ldaxr 8 8 3
+                     Arm64Asm.cmpReg true 8 15
+                     Arm64Asm.bcond Arm64Asm.Cond.NE 16
+                     Arm64Asm.stlxr 8 16 2 3
+                     Arm64Asm.cbnz false 16 (-16)
+                     Arm64Asm.b 8
+                     0xD5033F5Fu |] // clrex
+                  |> Array.collect Arm64Asm.word
+              seqList [ argsTo a [ rcx; rax; rdx ]; bytes code ]
+          | other -> failwithf "machine intrinsic 'cpu_cmpxchg64' is not supported on %A" other)
       reads "cpu_read_cr0" X64.movRaxCr0
       reads "cpu_read_cr3" X64.movRaxCr3
       reads "cpu_read_cr4" X64.movRaxCr4
