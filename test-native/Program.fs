@@ -43,6 +43,8 @@ let main args =
         guard "HeavyLlvmRegressionTests" TestNative.HeavyLlvmRegressionTests.runAll
     elif args = [| "--spinlock-verify" |] then
         guard "SpinLockVerifyTests" TestNative.SpinLockVerifyTests.runAll
+    elif args = [| "--fsm1-test" |] then
+        guard "FSharpMetaEmitTests" TestNative.FSharpMetaEmitTests.runAll
     else
         let groups =
             [ "CfgAssemblyTests", TestCps.CfgAssemblyTests.runAll
@@ -67,6 +69,7 @@ let main args =
               "MachineIntrinsicsTests", TestNative.MachineIntrinsicsTests.runAll
               "RawOverlayTests", TestNative.RawOverlayTests.runAll
               "AotFrontDoorTests", TestNative.AotFrontDoorTests.runAll
+              "FSharpMetaEmitTests", TestNative.FSharpMetaEmitTests.runAll
               "CryptoPackTests", TestNative.CryptoPackTests.runAll
               "FrontendLanguageTests", TestNative.FrontendLanguageTests.runAll
               "StaticScalarGlobalsTests", TestNative.StaticScalarGlobalsTests.runAll

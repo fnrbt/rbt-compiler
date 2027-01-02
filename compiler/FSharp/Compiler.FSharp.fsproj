@@ -17,6 +17,7 @@
     <Compile Include="FSharpOps.fs" />
     <Compile Include="FSharpStringOps.fs" />
     <Compile Include="FSharpHeapRecords.fs" />
+    <Compile Include="FSharpMetaEmit.fs" />
     <Compile Include="HighLangOptimize.fs" />
     <Compile Include="FSharpLowIRPasses.fs" />
     <Compile Include="FSharpLinearPasses.fs" />

@@ -58,6 +58,11 @@ let DynFuncBaseSymbol = "__rbt_dyn_func_base"
 [<Literal>]
 let DynLitBaseSymbol = "__rbt_dyn_lit_base"
 
+/// `.rodata` 8-byte slot patched by the dynamic loader to `&RootBase[modRootIdx]` for stateful
+/// dynamic `.rbo` libraries (`--dynamic-rbo --emit-fsharp-meta`). Zero falls back to `EmbedderModuleRoot`.
+[<Literal>]
+let DynModRootAddrSymbol = "__rbt_dyn_mod_root_addr"
+
 /// String literals pooled relative to offset 0 (for dynamic `.rbo` loading).
 type RelativeLiteralPool(encode: string -> byte[]) =
     let index = System.Collections.Generic.Dictionary<string, int64>()
@@ -149,6 +154,9 @@ type Options =
       /// Emit a relocatable dynamic `.rbo` loadable into an already-running heap
       /// (relocatable function-table base, relocatable literal slab base, no statics).
       DynamicRbo: bool
+      /// Emit immutable `"FSM1"` zero-codegen F# <-> Dinah shape metadata in `.rodata`
+      /// exported as `__rbt_fsharp_meta` (zero generated binding thunks).
+      EmitFSharpMeta: bool
       /// Extra top-level function names to export (exact match or `$<digits>` suffix).
       ExtraExports: string list
       /// Run `IrVerify.noAllocUnderSpinLock` even for unattributed conventional kernel lock names
@@ -168,6 +176,7 @@ let defaultOptions sources entry =
       HeapEntryCheck = "report"
       PreemptPoll = false
       DynamicRbo = false
+      EmitFSharpMeta = false
       ExtraExports = []
       VerifySpinLocks = false }
 
@@ -180,7 +189,11 @@ type Lowered =
       /// heap and CPU, outside every GC (TypedLower STATIC SCALAR GLOBALS).
       Statics: TL.StaticsLayout
       /// The heap-entry roots and their module-record slot sets (`SlotSetSymbol i` in .rodata).
-      Roots: TL.HeapEntryRoot list }
+      Roots: TL.HeapEntryRoot list
+      /// Optional `"FSM1"` metadata descriptor emitted when `Options.EmitFSharpMeta = true`.
+      FSharpMeta: Js.FSharpBackend.MetaEmit.MetaModule option
+      /// Internal LowIR labels rooted & exported for `FSharpMeta`.
+      FSharpMetaLabels: string list }
 
 /// Install the language packs a freestanding F# program needs (idempotent).
 let installPacks () =
@@ -429,9 +442,13 @@ let lowerSourcesWith (buildMain: string -> HL.Expr list -> HL.Expr) (opts: Optio
     TL.heapEntryFunctions <- Set.ofList opts.HeapEntryFunctions
     TL.heapEntryCheck <- opts.HeapEntryCheck
     let savedPublish = TL.publishModuleRecord
+    let savedEmitMeta, savedMetaExports, savedDynModRoot = TL.emitFSharpMeta, TL.fsharpMetaExports, TL.dynamicModuleRootSymbol
     TL.publishModuleRecord <- not opts.DynamicRbo
     let savedVerifySpinLocks = TL.verifyKnownSpinLockNames
     TL.verifyKnownSpinLockNames <- opts.VerifySpinLocks
+    TL.emitFSharpMeta <- opts.EmitFSharpMeta
+    TL.fsharpMetaExports <- opts.ExtraExports
+    TL.dynamicModuleRootSymbol <- if opts.DynamicRbo && opts.EmitFSharpMeta then Some DynModRootAddrSymbol else None
     let main =
         try buildMain opts.Entry (opts.EntryArgs |> List.map (fun n -> HL.Lit(HL.LInt n))) |> partitionInitializers
         finally
@@ -442,8 +459,13 @@ let lowerSourcesWith (buildMain: string -> HL.Expr list -> HL.Expr) (opts: Optio
             TL.heapEntryCheck <- savedEntryCheck
             TL.publishModuleRecord <- savedPublish
             TL.verifyKnownSpinLockNames <- savedVerifySpinLocks
+            TL.emitFSharpMeta <- savedEmitMeta
+            TL.fsharpMetaExports <- savedMetaExports
+            TL.dynamicModuleRootSymbol <- savedDynModRoot
     let statics = TL.lastStaticsLayout ()
     let roots = TL.lastHeapEntryRoots ()
+    let fsharpMeta = TL.lastFSharpMeta ()
+    let fsharpMetaLabels = TL.lastFSharpMetaLabels ()
     let low, table, litBytes =
         if opts.DynamicRbo then
             let encode =
@@ -493,7 +515,9 @@ let lowerSourcesWith (buildMain: string -> HL.Expr list -> HL.Expr) (opts: Optio
       Table = table
       Literals = litBytes
       Statics = statics
-      Roots = roots }
+      Roots = roots
+      FSharpMeta = fsharpMeta
+      FSharpMetaLabels = fsharpMetaLabels }
 
 /// `lowerSourcesWith` the ordinary entry program.
 let lowerSources (opts: Options) : Lowered =
@@ -650,16 +674,56 @@ let private appendExportAliases (m: AotModule) (extra: (string * string) list) :
         if aliases.Count = 0 then m
         else { m with Symbols = Array.append m.Symbols (aliases.ToArray()) }
 
+/// Append `"FSM1"` zero-codegen F# <-> Dinah metadata blob into `.rodata` as exported symbol `__rbt_fsharp_meta`.
+let appendFSharpMeta (m: AotModule) (meta: Js.FSharpBackend.MetaEmit.MetaModule) : AotModule =
+    let symIdxByName =
+        m.Symbols
+        |> Array.mapi (fun idx s -> s.Name, uint32 idx)
+        |> dict
+    let resolvedFuncs =
+        meta.Funcs
+        |> Array.map (fun f ->
+            let symName = meta.Strings.[int f.SymNameStr]
+            let idx =
+                match symIdxByName.TryGetValue symName with
+                | true, i -> i
+                | _ ->
+                    // Match `name$<digits>` suffix if LowIR/CPS renamed the internal label.
+                    match m.Symbols |> Array.tryFindIndex (fun s -> s.Section = ".text" && (s.Name = symName || s.Name.StartsWith(symName + "$", System.StringComparison.Ordinal))) with
+                    | Some i -> uint32 i
+                    | None -> Js.FSharpBackend.MetaEmit.NoFuncSymIdx
+            { f with SymIdx = idx })
+    let resolved = { meta with Funcs = resolvedFuncs }
+    let blob = Js.FSharpBackend.MetaEmit.encode resolved
+    let baseOff = (m.Rodata.Length + 7) &&& ~~~7
+    let rodata = Array.zeroCreate<byte> (baseOff + blob.Length)
+    Array.blit m.Rodata 0 rodata 0 m.Rodata.Length
+    Array.blit blob 0 rodata baseOff blob.Length
+    let sym =
+        { Name = Js.FSharpBackend.MetaEmit.MetaSymbol
+          Section = ".rodata"
+          Offset = baseOff
+          Size = blob.Length
+          IsExported = true
+          IsNoAllocSysV = false
+          IsNoAllocSysVHelper = false
+          Align = 8 }
+    { m with
+        Rodata = rodata
+        Symbols = Array.append m.Symbols [| sym |] }
+
 /// Compile a lowered program (from `lowerSources`) to an AotModule with the function table in `.data`
 /// and the heap literals in `.rodata`.
 let compileLowered (opts: Options) (lowered: Lowered) : AotModule =
     let low, table = lowered.Program, lowered.Table
     let extra = resolveExtraExports low opts.ExtraExports
+    let metaExtra = resolveExtraExports low lowered.FSharpMetaLabels
     let exported =
         Set.ofArray table
         |> Set.remove ""
         |> Set.add EntrySymbol
         |> Set.union (extra |> List.map snd |> Set.ofList)
+        |> Set.union (metaExtra |> List.map snd |> Set.ofList)
     let resolvedSysV = resolveSysVSpecs low
     let aotOpts = { aotOptions opts with ExportedSymbols = exported; NoAllocSysVExports = resolvedSysV }
     let sysVLabels = resolvedSysV |> List.map (fun s -> s.InternalLabel) |> Set.ofList
@@ -673,12 +737,19 @@ let compileLowered (opts: Options) (lowered: Lowered) : AotModule =
         finally LowCodeGen.setPreemptPollSkip prevSkip |> ignore
     verifySysVClosure m
     let m = appendSlotSets (appendStatics (appendHeapLiterals (appendFunctionTable m table) lowered.Literals) lowered.Statics) lowered.Roots
-    let m = appendExportAliases m extra
+    let m = appendExportAliases m (extra @ metaExtra)
+    let m =
+        match lowered.FSharpMeta with
+        | Some meta -> appendFSharpMeta m meta
+        | None -> m
     if opts.DynamicRbo then
+        let dynSlots =
+            if opts.EmitFSharpMeta then [ DynFuncBaseSymbol; DynLitBaseSymbol; DynModRootAddrSymbol ]
+            else [ DynFuncBaseSymbol; DynLitBaseSymbol ]
         if m.Arch = Target.X64 then
-            lowerToPurePicGot [ DynFuncBaseSymbol; DynLitBaseSymbol ] m
+            lowerToPurePicGot dynSlots m
         else
-            appendRodataU64Slots m [ DynFuncBaseSymbol; DynLitBaseSymbol ]
+            appendRodataU64Slots m dynSlots
     else m
 
 /// Sources -> AotModule.

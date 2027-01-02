@@ -1956,6 +1956,20 @@ let mutable private lastRoots : HeapEntryRoot list = []
 /// `rt_copy_graph` reads the record from there).
 let mutable publishModuleRecord = false
 
+/// Dynamic `.rbo` module-record root slot symbol: patched by the loader to `&RootBase[slot]`
+/// (a GC-traced strong root) so stateful dynamic `.rbo` libraries do not capture `env.Globals`
+/// into closure environments and do not collide on `EmbedderModuleRoot`.
+let mutable dynamicModuleRootSymbol : string option = None
+
+/// Emit "FSM1" zero-codegen Dinah interop metadata from the typed FCS AST + exact heap layouts.
+let mutable emitFSharpMeta = false
+/// Optional export filter when `emitFSharpMeta` is true (empty = export all public module funcs).
+let mutable fsharpMetaExports : string list = []
+let mutable private lastFSharpMetaModule : Js.FSharpBackend.MetaEmit.MetaModule option = None
+let mutable private lastFSharpMetaLabelsList : string list = []
+let lastFSharpMeta () = lastFSharpMetaModule
+let lastFSharpMetaLabels () = lastFSharpMetaLabelsList
+
 /// Symbol of root i's slot set (the AOT front door emits it).
 let mutable slotSetSymbol : int -> string = sprintf "__rbt_slots$%d"
 /// HIDDEN SLOT-SET ARGUMENTS. Every heap-entry parameter of a function gets a hidden extra
@@ -7812,14 +7826,26 @@ and private closureCaptures (env: Env) (groupIds: Ident.Ident list) (fns: (Ident
                 HL.Let([ recordId ], cellNew "__FSharpCaptures" shapes (scalars |> List.map (fun (origId, _) -> HL.Var origId)), inner)
             wrap, List.map2 (fun (_, body) freeHere -> restore freeHere body) fns frees
 
-/// An ABI entry has no closure environment. Reload the published record so all
-/// entries see the same state, including after a moving collection.
+/// An ABI entry or dynamic FSM1 library has no closure environment. Reload the published
+/// record so all entries see the same state, including after a moving collection.
 and private moduleRecord (env: Env) =
-    match env.NativeCallbacks with
-    | None -> HL.Var env.Globals
-    | Some _ ->
-        let slot = HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit Js.IR.RuntimeContextLayout.EmbedderModuleRoot ])
-        HL.Load(W32, LoadKind.stated ValueKind.Value, slot)
+    match dynamicModuleRootSymbol with
+    | Some sym ->
+        let ptrId = freshIdent "dyn_mod_ptr" |> Ident.withKind ValueKind.RawAddr
+        let addrId = freshIdent "dyn_mod_addr" |> Ident.withKind ValueKind.RawAddr
+        let fallback = HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit Js.IR.RuntimeContextLayout.EmbedderModuleRoot ])
+        HL.Let([ ptrId ], HL.Intrinsic(SymbolAddress sym, []),
+            HL.Let([ addrId ], HL.Load(W64, LoadKind.stated ValueKind.RawAddr, HL.Var ptrId),
+                HL.IfRawBool(
+                    HL.Op(ICmp(W64, Ne), [ HL.Var addrId; intLit 0L ]),
+                    HL.Load(W32, LoadKind.stated ValueKind.Value, HL.Var addrId),
+                    HL.Load(W32, LoadKind.stated ValueKind.Value, fallback))))
+    | None ->
+        match env.NativeCallbacks with
+        | None -> HL.Var env.Globals
+        | Some _ ->
+            let slot = HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit Js.IR.RuntimeContextLayout.EmbedderModuleRoot ])
+            HL.Load(W32, LoadKind.stated ValueKind.Value, slot)
 
 /// Slot `slot` of the module record. The record is built empty and filled as the module's values
 /// are initialised, so its slots are read with the getter that is right for a MUTABLE reference
@@ -12710,7 +12736,7 @@ let private buildEntryMainCore shared stateless (persistentModule: bool) (entryN
         noAllocNames.Contains id.Name || noPreemptNames.Contains id.Name
         || spinLockAcquireNames.Contains id.Name || spinLockReleaseNames.Contains id.Name || spinLockForbidNames.Contains id.Name
         || sharedContinuations.Contains id.Name
-        || (shared && exportInternalNames.Contains id.Name)
+        || ((shared || emitFSharpMeta) && exportInternalNames.Contains id.Name)
     let keepLivePred (id: Ident.Ident) = exportInternalNames.Contains id.Name
     HighLangOptimize.keepOutOfLine <- keepOutOfLinePred
     HighLangOptimize.keepLive <- keepLivePred
@@ -12789,8 +12815,18 @@ let private buildEntryMainCore shared stateless (persistentModule: bool) (entryN
                 fileOfTop[topKey mfv] <- fileIndex
         | FSharpImplementationFileDeclaration.InitAction e -> initOrder.Add(fileIndex, InitDo e)
 
+    let declaredEntities = ResizeArray<FSharpEntity>()
+    let rec collectEntities (d: FSharpImplementationFileDeclaration) =
+        match d with
+        | FSharpImplementationFileDeclaration.Entity(ent, children) ->
+            if ent.IsFSharpRecord || ent.IsFSharpUnion || (ent.IsClass && ent.IsFSharp) then
+                declaredEntities.Add ent
+            for c in children do collectEntities c
+        | _ -> ()
+
     results.AssemblyContents.ImplementationFiles
     |> Seq.iteri (fun fileIndex file ->
+        for d in file.Declarations do collectEntities d
         TypedFrontend.iterLeafDeclarations (collect fileIndex) file.Declarations)
 
     let entry =
@@ -12798,12 +12834,14 @@ let private buildEntryMainCore shared stateless (persistentModule: bool) (entryN
         |> Seq.filter (fun (mfv, _, _) -> mfv.CompiledName = entryName || mfv.DisplayName = entryName)
         |> Seq.tryHead
 
-    match entry with
-    | None -> failwithf "typed-lower: no top-level binding named '%s' in the typed corpus" entryName
-    | Some(entryMfv, entryParams, _) ->
-
-    if entryParams |> List.collect id |> List.isEmpty then
-        failwithf "typed-lower: entry '%s' is a value, not a function" entryName
+    let entryOpt =
+        match entry with
+        | None when emitFSharpMeta -> None
+        | None -> failwithf "typed-lower: no top-level binding named '%s' in the typed corpus" entryName
+        | Some(entryMfv, entryParams, entryBody) ->
+            if entryParams |> List.collect id |> List.isEmpty then
+                failwithf "typed-lower: entry '%s' is a value, not a function" entryName
+            Some(entryMfv, entryParams, entryBody)
 
     // A VALUE has no parameters. It cannot be generic (the F# value restriction), so it is
     // Let-bound once, not specialized.
@@ -12856,7 +12894,124 @@ let private buildEntryMainCore shared stateless (persistentModule: bool) (entryN
                 match deps.TryGetValue next with
                 | true, ds -> for d in Seq.rev ds do work.Push d
                 | _ -> ()
-    visit (topKey entryMfv)
+    match entryOpt with
+    | Some(entryMfv, _, _) -> visit (topKey entryMfv)
+    | None -> ()
+
+    // FSM1 metadata export discovery: root every exported module function (and public instance
+    // methods/properties of classes referenced by them) BEFORE file-trigger analysis so module
+    // initialisers (e.g. Wisp.Reactive.state) are properly initialised by `<main>`.
+    let objFSharpTypeOpt =
+        if not emitFSharpMeta then None
+        else
+            results.ProjectContext.GetReferencedAssemblies()
+            |> Seq.tryPick (fun a ->
+                a.Contents.Entities
+                |> Seq.tryFind (fun e -> (try e.FullName = "System.Object" with _ -> false))
+                |> Option.map (fun e -> e.AsType()))
+    let hasDinahExportAttr (mfv: FSharpMemberOrFunctionOrValue) =
+        try mfv.Attributes |> Seq.exists (fun a ->
+            let n = try a.AttributeType.CompiledName with _ -> ""
+            n = "DinahExportAttribute" || n = "DinahExport")
+        with _ -> false
+    let hasSrtpOrInterfaceConstraint (mfv: FSharpMemberOrFunctionOrValue) =
+        mfv.GenericParameters
+        |> Seq.exists (fun gp ->
+            gp.Constraints
+            |> Seq.exists (fun c -> c.IsMemberConstraint || c.IsCoercesToConstraint || c.IsSupportsNullConstraint || c.IsReferenceTypeConstraint || c.IsNonNullableValueTypeConstraint))
+    let metaFuncRoots = ResizeArray<FSharpMemberOrFunctionOrValue * FSharpMemberOrFunctionOrValue list list * FSharpExpr * FSharpType list * bool>()
+    let metaFuncAdded = HashSet<TopKey>(HashIdentity.Structural)
+    if emitFSharpMeta then
+        let filterSet = Set.ofList fsharpMetaExports
+        let matchesFilter (mfv: FSharpMemberOrFunctionOrValue) =
+            if filterSet.IsEmpty then
+                mfv.Accessibility.IsPublic
+                && not mfv.IsInstanceMember
+                && not mfv.IsConstructor
+                && not mfv.IsExtensionMember
+                && (mfv.CompiledName <> "main" || hasDinahExportAttr mfv)
+                && (match mfv.DeclaringEntity with
+                    | Some ent -> ent.IsFSharpModule || ent.IsNamespace
+                    | None -> true)
+            else
+                not mfv.IsInstanceMember
+                && not mfv.IsConstructor
+                && (filterSet.Contains mfv.DisplayName
+                    || filterSet.Contains mfv.CompiledName
+                    || filterSet.Contains mfv.FullName)
+        let tryInstArgs (mfv: FSharpMemberOrFunctionOrValue) (explicitRequest: bool) : FSharpType list option =
+            if mfv.GenericParameters.Count = 0 then Some []
+            elif hasSrtpOrInterfaceConstraint mfv then
+                if explicitRequest then
+                    failwithf "emit-fsharp-meta: '%s' has SRTP/interface/structural generic constraints and cannot be exported dynamically; export a concrete wrapper instead" mfv.FullName
+                else None
+            else
+                match objFSharpTypeOpt with
+                | Some objTy -> Some(List.replicate mfv.GenericParameters.Count objTy)
+                | None ->
+                    if explicitRequest then
+                        failwithf "emit-fsharp-meta: unable to resolve System.Object for generic export '%s'" mfv.FullName
+                    else None
+        let referencedClasses = HashSet<string>(StringComparer.Ordinal)
+        let rec scanTypeForClasses (visited: HashSet<string>) (ty: FSharpType) =
+            let t = ty.StripAbbreviations()
+            let tk = typeKey t
+            if visited.Add tk then
+                if t.IsFunctionType || t.IsTupleType || t.IsStructTupleType || t.IsAnonRecordType then
+                    for ga in t.GenericArguments do scanTypeForClasses visited ga
+                elif t.HasTypeDefinition then
+                    let ent = t.TypeDefinition
+                    for ga in t.GenericArguments do scanTypeForClasses visited ga
+                    if ent.IsFSharp && ent.IsClass && not ent.IsFSharpRecord && not ent.IsFSharpUnion && not ent.IsInterface then
+                        referencedClasses.Add (entityName ent) |> ignore
+                    elif ent.IsFSharpRecord then
+                        for f in ent.FSharpFields do
+                            if not f.IsStatic then scanTypeForClasses visited (instantiatedFieldType t f.FieldType)
+                    elif ent.IsFSharpUnion then
+                        for c in ent.UnionCases do
+                            for f in c.Fields do scanTypeForClasses visited (instantiatedFieldType t f.FieldType)
+        let visitedTypes = HashSet<string>(StringComparer.Ordinal)
+        for (mfv, ps, body) in functionBindings do
+            let explicitReq = hasDinahExportAttr mfv || (not filterSet.IsEmpty && matchesFilter mfv)
+            if (matchesFilter mfv || hasDinahExportAttr mfv)
+               && (tryIntrinsicBuiltin mfv).IsNone
+               && (tryUnicodeUcdBuiltin mfv).IsNone
+               && not (tryGetNoAllocSysVName mfv).IsSome then
+                match tryInstArgs mfv explicitReq with
+                | Some tArgs ->
+                    let k = topKey mfv
+                    if metaFuncAdded.Add k then
+                        metaFuncRoots.Add(mfv, ps, body, tArgs, false)
+                        visit k
+                        let instMap = List.zip (List.ofSeq mfv.GenericParameters) tArgs
+                        let applyInst (t: FSharpType) = if instMap.IsEmpty then t else t.Instantiate instMap
+                        for p in ps |> List.collect id do scanTypeForClasses visitedTypes (applyInst p.FullType)
+                        scanTypeForClasses visitedTypes (applyInst body.Type)
+                | None -> ()
+        // Also export public instance methods & property getters/setters of referenced F# classes
+        // (e.g. Wisp.Reactive.Signal<'T>.Value / Peek / Update, Wisp.Layout.Element.Layout / Paint).
+        if referencedClasses.Count > 0 then
+            let mutable prevCount = -1
+            while prevCount <> referencedClasses.Count do
+                prevCount <- referencedClasses.Count
+                for (mfv, ps, body) in functionBindings do
+                    if mfv.IsInstanceMember && not mfv.IsConstructor && mfv.Accessibility.IsPublic
+                       && not mfv.IsOverrideOrExplicitInterfaceImplementation
+                       && (match mfv.CompiledName with "Equals" | "GetHashCode" | "CompareTo" | "ToString" -> false | _ -> true) then
+                        match mfv.DeclaringEntity with
+                        | Some ent when referencedClasses.Contains (entityName ent) ->
+                            match tryInstArgs mfv false with
+                            | Some tArgs ->
+                                let k = topKey mfv
+                                if metaFuncAdded.Add k then
+                                    metaFuncRoots.Add(mfv, ps, body, tArgs, true)
+                                    visit k
+                                    let instMap = List.zip (List.ofSeq mfv.GenericParameters) tArgs
+                                    let applyInst (t: FSharpType) = if instMap.IsEmpty then t else t.Instantiate instMap
+                                    for p in ps |> List.collect id do scanTypeForClasses visitedTypes (applyInst p.FullType)
+                                    scanTypeForClasses visitedTypes (applyInst body.Type)
+                            | None -> ()
+                        | _ -> ()
 
     // Collect and root all `[<NoAllocSysV>]` functions so they are lowered, verified
     // heap-independent, and emitted with System V AMD64 entry stubs even if unused by entry.
@@ -13330,7 +13485,15 @@ let private buildEntryMainCore shared stateless (persistentModule: bool) (entryN
 
     // Seed the worklist with the entry, then drain it. DCE is now a CONSEQUENCE of the worklist:
     // a function that is never called at any instantiation is never lowered.
-    let entryIdent = specializationIdent env (let (_, _, b) = entry.Value in b) entryMfv []
+    let entryIdentOpt =
+        match entryOpt with
+        | Some(entryMfv, _, entryBody) -> Some(specializationIdent env entryBody entryMfv [])
+        | None -> None
+    let metaSpecEntries = ResizeArray<FSharpMemberOrFunctionOrValue * FSharpMemberOrFunctionOrValue list list * FSharpExpr * FSharpType list * bool * Ident.Ident>()
+    for (mfv, ps, body, tArgs, isInstMethod) in metaFuncRoots do
+        let id = specializationIdent env body mfv tArgs
+        exportInternalNames.Add id.Name |> ignore
+        metaSpecEntries.Add(mfv, ps, body, tArgs, isInstMethod, id)
     for (mfv, body) in sysVRoots do
         let id = specializationIdent env body mfv []
         let exportName, paramKinds, retKind = sysVByKey[topKey mfv]
@@ -13417,16 +13580,314 @@ let private buildEntryMainCore shared stateless (persistentModule: bool) (entryN
             eprintfn "[typed-gaps]   %s" g
         failwithf "typed-lower: %d unsupported construct(s) (JS_FSHARP_TYPED_COLLECT_GAPS=1)" distinct.Length
 
+    // Build FSM1 binary metadata from exact FCS types + TypedLower record/union layouts.
+    if emitFSharpMeta then
+        let moduleStrs = ResizeArray<string>()
+        let strMap = Dictionary<string, uint16>(StringComparer.Ordinal)
+        let internStr (s: string) : uint16 =
+            match strMap.TryGetValue s with
+            | true, idx -> idx
+            | _ ->
+                let idx = uint16 moduleStrs.Count
+                moduleStrs.Add s
+                strMap[s] <- idx
+                idx
+        let typeDescs = ResizeArray<Js.FSharpBackend.MetaEmit.TypeDesc>()
+        let typeMap = Dictionary<string, uint16>(StringComparer.Ordinal)
+        let addPrimType (key: string) (td: Js.FSharpBackend.MetaEmit.TypeDesc) : uint16 =
+            match typeMap.TryGetValue key with
+            | true, idx -> idx
+            | _ ->
+                let idx = uint16 typeDescs.Count
+                typeDescs.Add td
+                typeMap[key] <- idx
+                idx
+        let shortEntityName (ent: FSharpEntity) =
+            let n = ent.DisplayName
+            if String.IsNullOrEmpty n then ent.CompiledName else n
+        let rec emitTypeDesc (rawTy: FSharpType) : uint16 =
+            let ty = rawTy.StripAbbreviations()
+            if ty.IsGenericParameter then
+                addPrimType "$dynval" Js.FSharpBackend.MetaEmit.TypeDesc.DynVal
+            elif ty.IsFunctionType then
+                let mutable domains = []
+                let mutable cur = ty
+                while cur.IsFunctionType do
+                    let parts = cur.GenericArguments
+                    domains <- parts[0] :: domains
+                    cur <- parts[1].StripAbbreviations()
+                let paramTys = List.rev domains
+                let retTy = cur
+                let key = "fn:" + typeKey ty
+                match typeMap.TryGetValue key with
+                | true, idx -> idx
+                | _ ->
+                    let pIds = paramTys |> List.map emitTypeDesc |> Array.ofList
+                    let rId = emitTypeDesc retTy
+                    let retIsFloat = (typeDescs.[int rId] = Js.FSharpBackend.MetaEmit.TypeDesc.Float64)
+                    let cFlags = if retIsFloat then Js.FSharpBackend.MetaEmit.CallFlagRetIsFloat else 0us
+                    let idx = uint16 typeDescs.Count
+                    typeDescs.Add(Js.FSharpBackend.MetaEmit.TypeDesc.Closure(pIds, rId, cFlags))
+                    typeMap[key] <- idx
+                    idx
+            elif not ty.HasTypeDefinition then
+                addPrimType "$dynval" Js.FSharpBackend.MetaEmit.TypeDesc.DynVal
+            else
+                let ent = ty.TypeDefinition
+                let fullName =
+                    let raw = try ent.FullName with _ -> ent.CompiledName
+                    measureAnnotatedPrimitive raw |> Option.defaultValue raw
+                match fullName with
+                | "System.Void" | "Microsoft.FSharp.Core.Unit" ->
+                    addPrimType "$unit" Js.FSharpBackend.MetaEmit.TypeDesc.Unit
+                | "System.Boolean" ->
+                    addPrimType "$bool" Js.FSharpBackend.MetaEmit.TypeDesc.Bool
+                | "System.SByte" | "System.Int16" | "System.Int32" | "System.Char" ->
+                    addPrimType "$i32" Js.FSharpBackend.MetaEmit.TypeDesc.Int32
+                | "System.Byte" | "System.UInt16" | "System.UInt32" ->
+                    addPrimType "$u32" Js.FSharpBackend.MetaEmit.TypeDesc.UInt32
+                | "System.Int64" | "System.IntPtr" ->
+                    addPrimType "$i64" Js.FSharpBackend.MetaEmit.TypeDesc.Int64
+                | "System.UInt64" | "System.UIntPtr" ->
+                    addPrimType "$u64" Js.FSharpBackend.MetaEmit.TypeDesc.UInt64
+                | "System.Double" | "System.Single" ->
+                    addPrimType "$f64" Js.FSharpBackend.MetaEmit.TypeDesc.Float64
+                | "System.String" ->
+                    addPrimType "$str" Js.FSharpBackend.MetaEmit.TypeDesc.String
+                | "System.Object" ->
+                    addPrimType "$dynval" Js.FSharpBackend.MetaEmit.TypeDesc.DynVal
+                | _ when ent.IsEnum ->
+                    addPrimType "$i32" Js.FSharpBackend.MetaEmit.TypeDesc.Int32
+                | _ when ent.IsArrayType && ent.ArrayRank = 1 ->
+                    let elemTy = ty.GenericArguments[0].StripAbbreviations()
+                    let elemName = if elemTy.HasTypeDefinition then (try elemTy.TypeDefinition.FullName with _ -> "") else ""
+                    if elemName = "System.Byte" then
+                        addPrimType "$bytes" Js.FSharpBackend.MetaEmit.TypeDesc.Bytes
+                    else
+                        let key = "arr:" + typeKey ty
+                        match typeMap.TryGetValue key with
+                        | true, idx -> idx
+                        | _ ->
+                            let elemId = emitTypeDesc elemTy
+                            let elemShape = shapeOfFSharpType elemTy
+                            let isRef = if aggregateSlotIsGcRoot elemShape then 1uy else 0uy
+                            let idx = uint16 typeDescs.Count
+                            typeDescs.Add(Js.FSharpBackend.MetaEmit.TypeDesc.Array(elemId, 4us, isRef))
+                            typeMap[key] <- idx
+                            idx
+                | OptionEntity | ValueOptionEntity ->
+                    let key = "opt:" + typeKey ty
+                    match typeMap.TryGetValue key with
+                    | true, idx -> idx
+                    | _ ->
+                        let innerTy = ty.GenericArguments[0]
+                        let innerId = emitTypeDesc innerTy
+                        let idx = uint16 typeDescs.Count
+                        typeDescs.Add(Js.FSharpBackend.MetaEmit.TypeDesc.Option innerId)
+                        typeMap[key] <- idx
+                        idx
+                | ResultEntity ->
+                    let key = "res:" + typeKey ty
+                    match typeMap.TryGetValue key with
+                    | true, idx -> idx
+                    | _ ->
+                        let idx = uint16 typeDescs.Count
+                        typeDescs.Add Js.FSharpBackend.MetaEmit.TypeDesc.DynVal
+                        typeMap[key] <- idx
+                        let okTy = ty.GenericArguments[0]
+                        let errTy = ty.GenericArguments[1]
+                        let okId = emitTypeDesc okTy
+                        let errId = emitTypeDesc errTy
+                        let okShape = shapeOfFSharpType okTy
+                        let errShape = shapeOfFSharpType errTy
+                        let okMask = if aggregateSlotIsGcRoot okShape then 2u else 0u
+                        let errMask = if aggregateSlotIsGcRoot errShape then 2u else 0u
+                        let okHdr, okBytes = Js.FSharpBackend.MetaEmit.computeRecordHeaderAndSize 2 okMask
+                        let errHdr, errBytes = Js.FSharpBackend.MetaEmit.computeRecordHeaderAndSize 2 errMask
+                        let okScanned = if compactRecordFieldIsTwoSlot okShape then Js.FSharpBackend.MetaEmit.FieldFlagScannedSlot else 0uy
+                        let errScanned = if compactRecordFieldIsTwoSlot errShape then Js.FSharpBackend.MetaEmit.FieldFlagScannedSlot else 0uy
+                        let okCase : Js.FSharpBackend.MetaEmit.CaseDesc =
+                            { NameStr = internStr "Ok"
+                              Tag = 0us
+                              IsSingleton = 0uy
+                              SingletonSymIdx = Js.FSharpBackend.MetaEmit.NoSingletonSym
+                              GcHeader = okHdr
+                              AllocBytes = okBytes
+                              Fields = [| { NameStr = internStr "ResultValue"; ByteOff = 12us; TypeId = okId; Flags = okScanned } |] }
+                        let errCase : Js.FSharpBackend.MetaEmit.CaseDesc =
+                            { NameStr = internStr "Error"
+                              Tag = 1us
+                              IsSingleton = 0uy
+                              SingletonSymIdx = Js.FSharpBackend.MetaEmit.NoSingletonSym
+                              GcHeader = errHdr
+                              AllocBytes = errBytes
+                              Fields = [| { NameStr = internStr "ErrorValue"; ByteOff = 12us; TypeId = errId; Flags = errScanned } |] }
+                        let nameStr = internStr (sprintf "Result<%s,%s>" (typeKey okTy) (typeKey errTy))
+                        typeDescs.[int idx] <- Js.FSharpBackend.MetaEmit.TypeDesc.Union(nameStr, Array.zeroCreate 32, 8us, [| okCase; errCase |])
+                        idx
+                | _ when ent.IsFSharpRecord ->
+                    let key = "rec:" + typeKey ty
+                    match typeMap.TryGetValue key with
+                    | true, idx -> idx
+                    | _ ->
+                        let idx = uint16 typeDescs.Count
+                        typeDescs.Add Js.FSharpBackend.MetaEmit.TypeDesc.DynVal
+                        typeMap[key] <- idx
+                        let _, withSlots, slotRoots, scanned = recordLayoutOfType ty
+                        let slotCount = slotRoots.Length
+                        let rootMask32 = uint32 (fsharpAggregateRootMask slotRoots)
+                        let gcHdr, allocBytes = Js.FSharpBackend.MetaEmit.computeRecordHeaderAndSize slotCount rootMask32
+                        let rFlags =
+                            (if ent.IsValueType then Js.FSharpBackend.MetaEmit.RecordFlagStruct else 0uy)
+                            ||| (if scanned then Js.FSharpBackend.MetaEmit.RecordFlagEverySlotScanned else 0uy)
+                        let fields =
+                            withSlots
+                            |> List.map (fun (slot, f, _) ->
+                                let fTy = instantiatedFieldType ty f.FieldType
+                                let fId = emitTypeDesc fTy
+                                let fFlags =
+                                    (if f.IsMutable then Js.FSharpBackend.MetaEmit.FieldFlagMutable else 0uy)
+                                    ||| (if scanned then Js.FSharpBackend.MetaEmit.FieldFlagScannedSlot else 0uy)
+                                Js.FSharpBackend.MetaEmit.mkField (internStr f.Name) (uint16 (8 + slot * 4)) fId fFlags)
+                            |> Array.ofList
+                        let nameStr = internStr (shortEntityName ent)
+                        typeDescs.[int idx] <- Js.FSharpBackend.MetaEmit.TypeDesc.Record(nameStr, Array.zeroCreate 32, gcHdr, allocBytes, rFlags, fields)
+                        idx
+                | _ when ent.IsFSharpUnion && fullName <> ListEntity ->
+                    let key = "du:" + typeKey ty
+                    match typeMap.TryGetValue key with
+                    | true, idx -> idx
+                    | _ ->
+                        let idx = uint16 typeDescs.Count
+                        typeDescs.Add Js.FSharpBackend.MetaEmit.TypeDesc.DynVal
+                        typeMap[key] <- idx
+                        let cases =
+                            ent.UnionCases
+                            |> Seq.map (fun c ->
+                                let tag = uint16 (unionCaseTag ent c)
+                                let cFields = c.Fields |> List.ofSeq
+                                if cFields.IsEmpty then
+                                    Js.FSharpBackend.MetaEmit.mkCase (internStr c.Name) tag 1uy Js.FSharpBackend.MetaEmit.NoSingletonSym 0UL 0u [||]
+                                else
+                                    let withSlots, fieldSlotRoots, scanned = unionCaseLayoutOf ty c
+                                    let allSlotRoots = false :: fieldSlotRoots
+                                    let rootMask32 = uint32 (fsharpAggregateRootMask allSlotRoots)
+                                    let gcHdr, allocBytes = Js.FSharpBackend.MetaEmit.computeRecordHeaderAndSize allSlotRoots.Length rootMask32
+                                    let fDescs =
+                                        withSlots
+                                        |> List.map (fun (slot, f, _) ->
+                                            let fTy = instantiatedFieldType ty f.FieldType
+                                            let fId = emitTypeDesc fTy
+                                            let fFlags = if scanned then Js.FSharpBackend.MetaEmit.FieldFlagScannedSlot else 0uy
+                                            Js.FSharpBackend.MetaEmit.mkField (internStr f.Name) (uint16 (8 + slot * 4)) fId fFlags)
+                                        |> Array.ofList
+                                    Js.FSharpBackend.MetaEmit.mkCase (internStr c.Name) tag 0uy Js.FSharpBackend.MetaEmit.NoSingletonSym gcHdr allocBytes fDescs)
+                            |> Array.ofSeq
+                        let nameStr = internStr (shortEntityName ent)
+                        typeDescs.[int idx] <- Js.FSharpBackend.MetaEmit.TypeDesc.Union(nameStr, Array.zeroCreate 32, 8us, cases)
+                        idx
+                | _ when ent.IsClass && ent.IsFSharp && not ent.IsInterface ->
+                    let key = "cls:" + typeKey ty
+                    match typeMap.TryGetValue key with
+                    | true, idx -> idx
+                    | _ ->
+                        let idx = uint16 typeDescs.Count
+                        typeDescs.Add Js.FSharpBackend.MetaEmit.TypeDesc.DynVal
+                        typeMap[key] <- idx
+                        let _, withSlots, slotRoots, scanned = recordLayoutOfType ty
+                        let classTagSlots = if needsClassTag ent then 1 else 0
+                        let fullSlotRoots = (List.replicate classTagSlots false) @ slotRoots
+                        let rootMask32 = uint32 (fsharpAggregateRootMask fullSlotRoots)
+                        let gcHdr, allocBytes = Js.FSharpBackend.MetaEmit.computeRecordHeaderAndSize fullSlotRoots.Length rootMask32
+                        let rFlags =
+                            Js.FSharpBackend.MetaEmit.RecordFlagClass
+                            ||| (if scanned then Js.FSharpBackend.MetaEmit.RecordFlagEverySlotScanned else 0uy)
+                        let fields =
+                            withSlots
+                            |> List.filter (fun (_, f, _) -> f.Accessibility.IsPublic && not f.IsCompilerGenerated)
+                            |> List.map (fun (slot, f, _) ->
+                                let fTy = instantiatedFieldType ty f.FieldType
+                                let fId = emitTypeDesc fTy
+                                let fFlags =
+                                    (if f.IsMutable then Js.FSharpBackend.MetaEmit.FieldFlagMutable else 0uy)
+                                    ||| (if scanned then Js.FSharpBackend.MetaEmit.FieldFlagScannedSlot else 0uy)
+                                Js.FSharpBackend.MetaEmit.mkField (internStr f.Name) (uint16 (8 + slot * 4)) fId fFlags)
+                            |> Array.ofList
+                        let nameStr = internStr (shortEntityName ent)
+                        typeDescs.[int idx] <- Js.FSharpBackend.MetaEmit.TypeDesc.Record(nameStr, Array.zeroCreate 32, gcHdr, allocBytes, rFlags, fields)
+                        idx
+                | _ ->
+                    addPrimType "$dynval" Js.FSharpBackend.MetaEmit.TypeDesc.DynVal
+
+        // Emit all non-generic public Records & Unions declared in the compiled sources so
+        // their constructors (e.g. `pkg.Rect(...)`, `pkg.Hit.Inside(...)`) are always hydrated.
+        for ent in declaredEntities do
+            if ent.Accessibility.IsPublic && ent.GenericParameters.Count = 0 && (ent.IsFSharpRecord || ent.IsFSharpUnion) then
+                try emitTypeDesc (ent.AsType()) |> ignore with _ -> ()
+
+        let funcDescs = ResizeArray<Js.FSharpBackend.MetaEmit.FuncDesc>()
+        let exportedLabels = ResizeArray<string>()
+        for (mfv, ps, body, tArgs, isInstMethod, specId) in metaSpecEntries do
+            let instMap = List.zip (List.ofSeq mfv.GenericParameters) tArgs
+            let applyInst (t: FSharpType) = if instMap.IsEmpty then t else t.Instantiate instMap
+            let flatParams = ps |> List.collect id
+            let paramTypeIds = flatParams |> List.map (fun p -> emitTypeDesc (applyInst p.FullType)) |> Array.ofList
+            let retTypeId = emitTypeDesc (applyInst body.Type)
+            let modName =
+                match mfv.DeclaringEntity with
+                | Some ent -> shortEntityName ent
+                | None -> ""
+            let exactName, propFlags =
+                if mfv.IsPropertyGetterMethod && mfv.CompiledName.StartsWith("get_", StringComparison.Ordinal) then
+                    mfv.CompiledName.Substring(4), Js.FSharpBackend.MetaEmit.CallFlagPropertyGetter
+                elif mfv.IsPropertySetterMethod && mfv.CompiledName.StartsWith("set_", StringComparison.Ordinal) then
+                    mfv.CompiledName.Substring(4), Js.FSharpBackend.MetaEmit.CallFlagPropertySetter
+                else
+                    mfv.DisplayName, 0us
+            let retIsFloat = (typeDescs.[int retTypeId] = Js.FSharpBackend.MetaEmit.TypeDesc.Float64)
+            let hasUnitParam =
+                flatParams.Length > 0 && isUnitType (applyInst (List.last flatParams).FullType)
+            let callFlags =
+                propFlags
+                ||| (if retIsFloat then Js.FSharpBackend.MetaEmit.CallFlagRetIsFloat else 0us)
+                ||| (if isInstMethod then Js.FSharpBackend.MetaEmit.CallFlagInstanceMethod else 0us)
+                ||| (if hasUnitParam then Js.FSharpBackend.MetaEmit.CallFlagHasUnitParam else 0us)
+            let symLabel = Ident.toLabel specId
+            exportedLabels.Add symLabel
+            funcDescs.Add
+                { Js.FSharpBackend.MetaEmit.ModNameStr = internStr modName
+                  NameStr = internStr exactName
+                  SymNameStr = internStr symLabel
+                  SymIdx = Js.FSharpBackend.MetaEmit.NoFuncSymIdx
+                  ParamTypes = paramTypeIds
+                  RetType = retTypeId
+                  CallFlags = callFlags }
+
+        let rawMeta : Js.FSharpBackend.MetaEmit.MetaModule =
+            { Flags = Js.FSharpBackend.MetaEmit.FlagExactCaseSelectors
+              AbiHash = Array.zeroCreate 32
+              Strings = moduleStrs.ToArray()
+              Types = typeDescs.ToArray()
+              Funcs = funcDescs.ToArray() }
+        lastFSharpMetaModule <- Some (Js.FSharpBackend.MetaEmit.finalizeHashes rawMeta)
+        lastFSharpMetaLabelsList <- List.ofSeq exportedLabels
+
     // The entry call, after the module's values have been initialised in file order.
     let mutable slotCount = liveValues.Length
     let initialiseThen (rest: HL.Expr) =
         List.foldBack (fun statement acc -> HL.Seq(statement, acc)) initStatements rest
-    let entryCall = HL.PlainClosureCall(HL.Var entryIdent, args)
+    let entryCall =
+        match entryIdentOpt with
+        | Some entryIdent -> HL.PlainClosureCall(HL.Var entryIdent, args)
+        | None -> intLit 0L
     // What the entry returns, as its definition's name states it.
     let entryResultKind =
-        loweredFns
-        |> Seq.tryPick (fun (spec, (name, _, _, _)) -> if spec.Ident = entryIdent then Some (Ident.kind name) else None)
-        |> Option.defaultValue ValueNone
+        match entryIdentOpt with
+        | Some entryIdent ->
+            loweredFns
+            |> Seq.tryPick (fun (spec, (name, _, _, _)) -> if spec.Ident = entryIdent then Some (Ident.kind name) else None)
+            |> Option.defaultValue ValueNone
+        | None -> ValueNone
     // `PhysicalHash`: the identity table is one more slot of the module record, its lookup one
     // more function of the group.
     let tableInit =
@@ -13453,10 +13914,24 @@ let private buildEntryMainCore shared stateless (persistentModule: bool) (entryN
         // the runtime finds it (rt_copy_graph's moduleRec 0) and the collector traces it.
         let body = HL.LetRec(fns, tableInit (initialiseThen entryCall))
         let body =
-            if shared || publishModuleRecord then
-                let rootSlot = HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit Js.IR.RuntimeContextLayout.EmbedderModuleRoot ])
-                HL.Seq(HL.Store(W64, rootSlot, HL.Var env.Globals), body)
-            else body
+            match dynamicModuleRootSymbol with
+            | Some sym ->
+                let ptrId = freshIdent "dyn_mod_pub_p" |> Ident.withKind ValueKind.RawAddr
+                let addrId = freshIdent "dyn_mod_pub_a" |> Ident.withKind ValueKind.RawAddr
+                let fallback = HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit Js.IR.RuntimeContextLayout.EmbedderModuleRoot ])
+                HL.Let([ ptrId ], HL.Intrinsic(SymbolAddress sym, []),
+                    HL.Let([ addrId ], HL.Load(W64, LoadKind.stated ValueKind.RawAddr, HL.Var ptrId),
+                        HL.Seq(
+                            HL.IfRawBool(
+                                HL.Op(ICmp(W64, Ne), [ HL.Var addrId; intLit 0L ]),
+                                HL.Store(W64, HL.Var addrId, HL.Var env.Globals),
+                                HL.Store(W64, fallback, HL.Var env.Globals)),
+                            body)))
+            | None ->
+                if shared || publishModuleRecord then
+                    let rootSlot = HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit Js.IR.RuntimeContextLayout.EmbedderModuleRoot ])
+                    HL.Seq(HL.Store(W64, rootSlot, HL.Var env.Globals), body)
+                else body
         HL.Let(
             [ env.Globals ],
             fsharpRecordNewNamed "__FSharpModule" (List.replicate slotCount (intLit 0L)) (List.replicate slotCount true),
@@ -13517,9 +13992,13 @@ let private buildEntryMainCore shared stateless (persistentModule: bool) (entryN
             (List.replicate slotCount (intLit 0L) @ [ stampValue ])
             (List.replicate (slotCount + 1) true)
     let publish =
-        HL.Seq(
-            moduleSlotSet env entrySlot (HL.Var entryIdent),
-            HL.Seq(HL.Store(W64, rootSlot (), HL.Var env.Globals), intLit 0L))
+        match entryIdentOpt with
+        | Some entryIdent ->
+            HL.Seq(
+                moduleSlotSet env entrySlot (HL.Var entryIdent),
+                HL.Seq(HL.Store(W64, rootSlot (), HL.Var env.Globals), intLit 0L))
+        | None ->
+            HL.Seq(HL.Store(W64, rootSlot (), HL.Var env.Globals), intLit 0L)
     let savedEntryId = freshIdent "module_entry_saved"
     HL.Let(
         [ savedId ], HL.Load(W32, LoadKind.stated ValueKind.Value, rootSlot ()),
@@ -13549,6 +14028,8 @@ let private buildEntry shared stateless persistentModule entryName args =
     topConstantBodies.Clear()
     lastStatics <- { Slots = [] }
     lastRoots <- []
+    lastFSharpMetaModule <- None
+    lastFSharpMetaLabelsList <- []
     heapEntryHidden.Clear()
     rootSiteIndex.Clear()
     hiddenOfParam.Clear()

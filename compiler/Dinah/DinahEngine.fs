@@ -617,7 +617,10 @@ type DinahSession(?semispaceBytes: int, ?poisonOldSpace: bool, ?gcPolicy: GcPoli
                         ignore (world.RegisterBuiltinShape(ShapeMap, Array.append mt.Methods [| mDef |]))
                         Dinah.Runtime.compileHlToLowFunction "dinah_m_map_iterate" [ rId; eId; visId ] body
 
-                    let allShapeFuns = shapeFuns @ [ msgCallFn; iterListFn; iterTupleFn; iterStrFn; mapIterFn ]
+                    let throwErrMsgId = valId "errMsg"
+                    let throwErrFn = Dinah.Runtime.compileHlToLowFunction "dinah_throw_error" [ throwErrMsgId ] (HL.Throw(0, [ HL.Var throwErrMsgId ]))
+
+                    let allShapeFuns = shapeFuns @ [ msgCallFn; iterListFn; iterTupleFn; iterStrFn; mapIterFn; throwErrFn ]
                     let shapeProg : LowIR.Program =
                         { Functions = allShapeFuns
                           Main = LowIR.Return(LowIR.Lit 0L) }
@@ -1318,7 +1321,10 @@ let compileRuntimeToAotModule (arch: Target.Arch) : AotModule =
         ignore (world.RegisterBuiltinShape(ShapeMap, Array.append mt.Methods [| { SelectorId = world.InternSelector "iterate"; ArityFlags = encodeArity 1 false false; LiftedName = "dinah_m_map_iterate"; EntryAddr = 0L } |]))
         Dinah.Runtime.compileHlToLowFunction "dinah_m_map_iterate" [ rId; eId; visId ] body
 
-    let allShapeFuns = shapeFuns @ [ msgCallFn; iterListFn; iterTupleFn; iterStrFn; mapIterFn ]
+    let throwErrMsgId = valId "errMsg"
+    let throwErrFn = Dinah.Runtime.compileHlToLowFunction "dinah_throw_error" [ throwErrMsgId ] (HL.Throw(0, [ HL.Var throwErrMsgId ]))
+
+    let allShapeFuns = shapeFuns @ [ msgCallFn; iterListFn; iterTupleFn; iterStrFn; mapIterFn; throwErrFn ]
     let shapeExports = allShapeFuns |> List.map (fun f -> f.Name)
     let rtMainHl : HL.Module =
         { Main =

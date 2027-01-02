@@ -39,6 +39,7 @@
     <Compile Include="MachineIntrinsicsTests.fs" />
     <Compile Include="RawOverlayTests.fs" />
     <Compile Include="AotFrontDoorTests.fs" />
+    <Compile Include="FSharpMetaEmitTests.fs" />
     <Compile Include="CryptoPackTests.fs" />
     <Compile Include="OsPreludeProbeTests.fs" />
     <None Include="OsPrelude.fs.txt" CopyToOutputDirectory="PreserveNewest" />
