@@ -39,7 +39,7 @@ let private countPrim (pred: CpsPrim -> bool) (e: CpsExpr) : int =
         | CpsLetJsPropGet (_, _, _, b) | CpsJsPropSet (_, _, _, b)
         | CpsLetJsPropGetDyn (_, _, _, b) | CpsJsPropSetDyn (_, _, _, b)
         | CpsLetJsNewArray (_, _, b) | CpsLetFuncAddr (_, _, b) | CpsLetICGet (_, _, _, _, b)
-        | CpsPushCatch (_, b) | CpsPopCatch b -> stack.Push b
+        | CpsPushCatch (_, b) | CpsPopCatch b | CpsGuard (_, _, _, b) -> stack.Push b
         | CpsLetCont (_, _, _, cb, b) -> stack.Push b; stack.Push cb
         | CpsIfRawBool (_, t, f) | CpsIfTaggedBool (_, t, f) -> stack.Push f; stack.Push t
         | CpsTry (b, cs, ca) ->
@@ -51,7 +51,7 @@ let private countPrim (pred: CpsPrim -> bool) (e: CpsExpr) : int =
             for f in fs do stack.Push f.Body
         | CpsAppCont _ | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _
         | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _
-        | CpsThrow _ | CpsHalt _ -> ()
+        | CpsThrow _ | CpsTransfer _ | CpsHalt _ -> ()
     n
 
 let private countLoads (e: CpsExpr) : int =
@@ -67,7 +67,7 @@ let private countLoads (e: CpsExpr) : int =
         | CpsLetJsPropGet (_, _, _, b) | CpsJsPropSet (_, _, _, b)
         | CpsLetJsPropGetDyn (_, _, _, b) | CpsJsPropSetDyn (_, _, _, b)
         | CpsLetJsNewArray (_, _, b) | CpsLetFuncAddr (_, _, b) | CpsLetICGet (_, _, _, _, b)
-        | CpsPushCatch (_, b) | CpsPopCatch b -> stack.Push b
+        | CpsPushCatch (_, b) | CpsPopCatch b | CpsGuard (_, _, _, b) -> stack.Push b
         | CpsLetCont (_, _, _, cb, b) -> stack.Push b; stack.Push cb
         | CpsIfRawBool (_, t, f) | CpsIfTaggedBool (_, t, f) -> stack.Push f; stack.Push t
         | CpsTry (b, cs, ca) ->

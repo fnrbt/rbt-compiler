@@ -87,7 +87,7 @@ let private inspect (callbacks: Set<string>) (f: FunDef) =
         | LetHeapRecord(_, record, _, _) -> problems.Add(sprintf "allocates on the heap (%s)" record.Ctor)
         | LetAllocPtr _ | SetAllocPtr _ | LetJsNewArray _ -> problems.Add "allocates on the heap"
         | LetHeapLoad _ | HeapStore _ | LetICGet _ | LetICSet _ -> problems.Add "accesses a heap object"
-        | Throw _ | ThrowWithUnwind _ | PushCatch _ | PushCatchFrame _ | PopCatch _ ->
+        | Throw _ | ThrowWithUnwind _ | TailJump _ | PushCatch _ | PushCatchFrame _ | PopCatch _ ->
             problems.Add "raises or handles an exception, which needs the heap runtime"
         | LetFuncAddr(_, name, _) -> problems.Add(sprintf "uses a function value, which needs the heap (%s)" name)
         | CallDirect _ | JsCall _ | JsCallIndirect _ ->

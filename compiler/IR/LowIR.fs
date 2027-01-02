@@ -175,6 +175,11 @@ type Expr =
     /// and jumps directly to `func` in O(1) stack space.
     | TailCall of func:string * args:Atom list
 
+    /// Indirect sibling tail jump to a 0-arg native continuation entry at `target` (for LTransfer).
+    /// Internal functions pop frame + restore callee-saved regs + jumpReg target (O(1) stack).
+    /// Main entry invokes callReg target then runs the entry epilogue.
+    | TailJump of target:Atom
+
     // Indirect call through function pointer: Let vreg = call_indirect addr(args) in body
     | CallIndirect of VReg * addr:Atom * args:Atom list * body:Expr
 
@@ -294,7 +299,7 @@ let inline iterExprSteps ([<InlineIfLambda>] f: Expr -> unit) (e: Expr) =
             let (_, _, b) = rest.Head
             f b
             rest <- rest.Tail
-    | Return _ | TailCall _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ()
+    | Return _ | TailCall _ | TailJump _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ()
 
 /// The register a node binds (if it binds one) and the expressions control goes on with.
 let exprStep (e: Expr) : VReg voption * Expr list =
@@ -306,7 +311,7 @@ let exprStep (e: Expr) : VReg voption * Expr list =
 let exprSingleStep (e: Expr) : Expr voption =
     match e with
     | CaseTaggedBool _ | CaseRawBool _ | Switch _ | PushCatchFrame _ | Loop _ | MultiLabel _
-    | Return _ | TailCall _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
+    | Return _ | TailCall _ | TailJump _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
         match e with
         | MultiLabel [ (_, _, b) ] -> ValueSome b
         | _ -> ValueNone
@@ -330,6 +335,7 @@ let inline private mapNodeWith reg regs atom atoms child (e: Expr) =
     | Loop(vars, inits, cond, b, after) -> Loop(regs vars, atoms inits, atom cond, child b, child after)
     | Call(v, f, args, b) -> Call(reg v, f, atoms args, child b)
     | TailCall(f, args) -> TailCall(f, atoms args)
+    | TailJump target -> TailJump(atom target)
     | CallIndirect(v, addr, args, b) -> CallIndirect(reg v, atom addr, atoms args, child b)
     | CallDirect(v, addr, args, b) -> CallDirect(reg v, addr, atoms args, child b)
     | JsCall(v, f, t, args, b) -> JsCall(reg v, f, atom t, atoms args, child b)
@@ -372,7 +378,7 @@ let nodeRegisters (e: Expr) (visit: VReg -> unit) =
     | LetAtom(v, a, _) -> visit v; atom a
     | LetPrim(v, _, args, _) | Call(v, _, args, _) | CallDirect(v, _, args, _)
     | LetJsNewArray(v, args, _) | LetHeapRecord(v, _, args, _) -> visit v; atoms args
-    | CaseTaggedBool(c, _, _) | CaseRawBool(c, _, _) | Switch(_, c, _, _) | Return c | SetAllocPtr(c, _) | Throw(_, c) -> atom c
+    | CaseTaggedBool(c, _, _) | CaseRawBool(c, _, _) | Switch(_, c, _, _) | Return c | TailJump c | SetAllocPtr(c, _) | Throw(_, c) -> atom c
     | Label _ | Goto _ | PushCatch _ | PopCatch _ -> ()
     | GotoArgs(_, args) | TailCall(_, args) -> atoms args
     | MultiLabel blocks -> for (_, pars, _) in blocks do List.iter visit pars
@@ -552,7 +558,7 @@ let private lowerJumpArgs (functionParams: VReg list) (expr: Expr) : Expr =
                 results.Add(buildJump scope label args)
             | _ ->
                 match e with
-                | Return _ | TailCall _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ | MultiLabel [] -> results.Add e
+                | Return _ | TailCall _ | TailJump _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ | MultiLabel [] -> results.Add e
                 | _ ->
                     let nested =
                         match e with
@@ -732,6 +738,7 @@ let validateSemanticBuiltinDomains (expr: Expr) : string list =
             resume ()
         | Return _
         | TailCall _
+        | TailJump _
         | Goto _
         | GotoArgs _
         | Throw _
@@ -792,7 +799,7 @@ let rewriteBottomUp rewrite expr =
             | MultiLabel blocks ->
                 push blocks.Length
                 for _, _, b in blocks do visit b
-            | Return _ | TailCall _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> push 0
+            | Return _ | TailCall _ | TailJump _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> push 0
         else
             cursor <- results.Count
             let start = cursor - count
@@ -1024,7 +1031,7 @@ let insertPreemptPolls (skipFunc: string -> bool) (program: Program) : Program =
         let rec scan (seen: Set<string>) (e: Expr) =
             if not found then
                 match e with
-                | Call _ | TailCall _ | CallIndirect _ | CallDirect _ | JsCall _ | JsCallIndirect _ ->
+                | Call _ | TailCall _ | TailJump _ | CallIndirect _ | CallDirect _ | JsCall _ | JsCallIndirect _ ->
                     found <- true
                 | Goto target when seen.Contains target -> found <- true
                 | GotoArgs(target, _) when seen.Contains target -> found <- true
@@ -1117,7 +1124,7 @@ let insertPreemptPolls (skipFunc: string -> bool) (program: Program) : Program =
                             (name, pars, rw s b))
                     MultiLabel outBlocks
                 | TailCall _ -> wrapPoll e
-                | Return _ | Throw _ | ThrowWithUnwind _ | Goto _ | GotoArgs _ -> e
+                | Return _ | TailJump _ | Throw _ | ThrowWithUnwind _ | Goto _ | GotoArgs _ -> e
             let body = rw Set.empty f.Body
             let entry =
                 match body with

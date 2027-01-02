@@ -538,6 +538,7 @@ type private SpineFrame =
     | FLetICGet of orig: CpsExpr * v: Ident * obj: CpsValue * propHash: int64 * icDataAddr: int64
     | FPushCatch of orig: CpsExpr * handler: Ident
     | FPopCatch of orig: CpsExpr
+    | FGuard of orig: CpsExpr * cond: CpsValue * siteId: int * liveArgs: CpsValue list
 
 let private rebuildSpineFlag (frames: ResizeArray<struct (SpineFrame * bool)>) (tail: CpsExpr) (tailChanged: bool) : CpsExpr * bool =
     let mutable acc = tail
@@ -566,7 +567,8 @@ let private rebuildSpineFlag (frames: ResizeArray<struct (SpineFrame * bool)>) (
             | FLetFuncAddr (orig, _, _)
             | FLetICGet (orig, _, _, _, _)
             | FPushCatch (orig, _)
-            | FPopCatch orig -> acc <- orig
+            | FPopCatch orig
+            | FGuard (orig, _, _, _) -> acc <- orig
         else
             match fr with
             | FLetVal (_, v, rhs) -> acc <- CpsLetVal(v, rhs, acc)
@@ -587,6 +589,7 @@ let private rebuildSpineFlag (frames: ResizeArray<struct (SpineFrame * bool)>) (
             | FLetICGet (_, v, obj, ph, addr) -> acc <- CpsLetICGet(v, obj, ph, addr, acc)
             | FPushCatch (_, h) -> acc <- CpsPushCatch(h, acc)
             | FPopCatch _ -> acc <- CpsPopCatch acc
+            | FGuard (_, cond, siteId, liveArgs) -> acc <- CpsGuard(cond, siteId, liveArgs, acc)
     acc, anyChanged
 
 let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
@@ -865,6 +868,30 @@ let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
                 env <- clearMemGvn env
                 cur <- body
 
+            | CpsGuard (cond, siteId, liveArgs, body) ->
+                let cond' = resV cond
+                let liveArgs', argsCh = resVs liveArgs
+                match cond' with
+                | CpsConst _ ->
+                    // Handled in the tail match so constant guards fold with tailChanged=true
+                    // and their remaining body is still walked under env.
+                    spinning <- false
+                | _ ->
+                    let changed = not (sameValue cond' cond) || argsCh
+                    frames.Add(struct (FGuard(cur, cond', siteId, liveArgs'), changed))
+                    match cond' with
+                    | CpsVar c ->
+                        match Map.tryFind c env.CmpDefs with
+                        | Some cf ->
+                            let tAliases = Map.add c (CpsConst 1L) env.Aliases
+                            let tFacts = recordCmpFact env.Facts cf
+                            env <- { env with Aliases = tAliases; Facts = tFacts }
+                        | None ->
+                            let tFacts = Set.add (RNe(W64, GVar c, GConst 0L)) env.Facts
+                            env <- { env with Facts = tFacts }
+                    | CpsConst _ -> ()
+                    cur <- body
+
             | _ ->
                 spinning <- false
 
@@ -977,9 +1004,25 @@ let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
                         let ca', ch = walk (clearMemGvn env) ca
                         if ch then Some ca', true else catchAll, false
                 if bc || cc || ac then CpsTry(body', catches', catchAll'), true else cur, false
+            | CpsGuard (cond, siteId, liveArgs, body) ->
+                let cond' = resV cond
+                let liveArgs', _ = resVs liveArgs
+                match cond' with
+                | CpsConst 0L ->
+                    branchesFolded <- branchesFolded + 1L
+                    CpsTransfer(siteId, liveArgs'), true
+                | CpsConst _ ->
+                    branchesFolded <- branchesFolded + 1L
+                    let body', _ = walk env body
+                    body', true
+                | _ ->
+                    cur, false
             | CpsThrow (tag, payload) ->
                 let payload', ch = resVs payload
                 if ch then CpsThrow(tag, payload'), true else cur, false
+            | CpsTransfer (siteId, liveArgs) ->
+                let liveArgs', ch = resVs liveArgs
+                if ch then CpsTransfer(siteId, liveArgs'), true else cur, false
             | CpsLetRec (funs, body) ->
                 let mutable fc = false
                 let funs' =
@@ -1062,6 +1105,8 @@ let private hasSafepointOrAlloc (e: CpsExpr) : bool =
         | CpsAppJsClosure _
         | CpsAppInternalClosure _
         | CpsThrow _
+        | CpsGuard _
+        | CpsTransfer _
         | CpsTry _ -> found <- true
         | CpsIfRawBool (_, t, f)
         | CpsIfTaggedBool (_, t, f) ->
@@ -1120,7 +1165,11 @@ let private scanLoopBody (loopK: Ident) (pars: Ident list) (body: CpsExpr) =
         | CpsAppJsFunIndirect _
         | CpsAppJsClosure _
         | CpsAppInternalClosure _
-        | CpsThrow _ -> hasMemWrite <- true
+        | CpsThrow _
+        | CpsTransfer _ -> hasMemWrite <- true
+        | CpsGuard (_, _, _, b) ->
+            hasMemWrite <- true
+            stack.Push b
         | CpsTry (b, cs, ca) ->
             hasMemWrite <- true
             stack.Push b
@@ -1246,6 +1295,7 @@ let licmPass (program: CpsProgram) : CpsProgram * LicmStats =
             | CpsLetICGet (v, o, ph, addr, b) -> frames.Add(struct (FLetICGet(cur, v, o, ph, addr), false)); cur <- b
             | CpsPushCatch (h, b) -> frames.Add(struct (FPushCatch(cur, h), false)); cur <- b
             | CpsPopCatch b -> frames.Add(struct (FPopCatch cur, false)); cur <- b
+            | CpsGuard (c, sid, la, b) -> frames.Add(struct (FGuard(cur, c, sid, la), false)); cur <- b
             | _ -> spinning <- false
 
         let tail, tailChanged =
@@ -1360,7 +1410,7 @@ let private tryFindLsrCandidate (loopK: Ident) (pars: Ident list) (contBody: Cps
         | CpsLetJsPropGet (_, _, _, b) | CpsJsPropSet (_, _, _, b)
         | CpsLetJsPropGetDyn (_, _, _, b) | CpsJsPropSetDyn (_, _, _, b)
         | CpsLetJsNewArray (_, _, b) | CpsLetFuncAddr (_, _, b) | CpsLetICGet (_, _, _, _, b)
-        | CpsPushCatch (_, b) | CpsPopCatch b -> restStack.Push b
+        | CpsPushCatch (_, b) | CpsPopCatch b | CpsGuard (_, _, _, b) -> restStack.Push b
         | CpsIfRawBool (_, t, f) | CpsIfTaggedBool (_, t, f) -> restStack.Push f; restStack.Push t
         | CpsLetCont (_, _, _, cb, b) -> restStack.Push b; restStack.Push cb
         | CpsTry (b, cs, ca) ->
@@ -1372,7 +1422,7 @@ let private tryFindLsrCandidate (loopK: Ident) (pars: Ident list) (contBody: Cps
             for f in fs do restStack.Push f.Body
         | CpsAppCont _ | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _
         | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _
-        | CpsThrow _ | CpsHalt _ -> ()
+        | CpsThrow _ | CpsTransfer _ | CpsHalt _ -> ()
 
     match restOk, entryArgs with
     | false, _ | _, None -> None
@@ -1397,7 +1447,7 @@ let private tryFindLsrCandidate (loopK: Ident) (pars: Ident list) (contBody: Cps
             | CpsLetJsPropGet (_, _, _, b) | CpsJsPropSet (_, _, _, b)
             | CpsLetJsPropGetDyn (_, _, _, b) | CpsJsPropSetDyn (_, _, _, b)
             | CpsLetJsNewArray (_, _, b) | CpsLetFuncAddr (_, _, b) | CpsLetICGet (_, _, _, _, b)
-            | CpsPushCatch (_, b) | CpsPopCatch b -> stack.Push b
+            | CpsPushCatch (_, b) | CpsPopCatch b | CpsGuard (_, _, _, b) -> stack.Push b
             | CpsIfRawBool (_, t, f) | CpsIfTaggedBool (_, t, f) -> stack.Push f; stack.Push t
             | CpsLetCont (_, _, _, cb, b) -> stack.Push b; stack.Push cb
             | CpsTry (b, cs, ca) ->
@@ -1409,7 +1459,7 @@ let private tryFindLsrCandidate (loopK: Ident) (pars: Ident list) (contBody: Cps
                 for f in fs do stack.Push f.Body
             | CpsAppCont _ | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _
             | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _
-            | CpsThrow _ | CpsHalt _ -> ()
+            | CpsThrow _ | CpsTransfer _ | CpsHalt _ -> ()
 
         if not bodyOk || backEdges.Count = 0 then None
         else
@@ -1559,6 +1609,7 @@ let lsrPass (program: CpsProgram) : CpsProgram * LsrStats =
             | CpsLetICGet (v, o, ph, addr, b) -> frames.Add(struct (FLetICGet(cur, v, o, ph, addr), false)); cur <- b
             | CpsPushCatch (h, b) -> frames.Add(struct (FPushCatch(cur, h), false)); cur <- b
             | CpsPopCatch b -> frames.Add(struct (FPopCatch cur, false)); cur <- b
+            | CpsGuard (c, sid, la, b) -> frames.Add(struct (FGuard(cur, c, sid, la), false)); cur <- b
             | _ -> spinning <- false
 
         let tail, tc =
@@ -1651,7 +1702,7 @@ let private tryCollectFreeVarsBudget (budget: int) (root: CpsExpr) : HashSet<Ide
             | CpsLetJsNewArray (_, es, b) -> addVs es; stack.Push b
             | CpsLetFuncAddr (_, _, b) -> stack.Push b
             | CpsLetICGet (_, o, _, _, b) -> addV o; stack.Push b
-            | CpsPushCatch (_, b) | CpsPopCatch b -> stack.Push b
+            | CpsPushCatch (_, b) | CpsPopCatch b | CpsGuard (_, _, _, b) -> stack.Push b
             | CpsLetCont (_, _, _, cb, b) -> stack.Push b; stack.Push cb
             | CpsAppCont (_, args) -> addVs args
             | CpsIfRawBool (c, t, f) | CpsIfTaggedBool (c, t, f) -> addV c; stack.Push f; stack.Push t
@@ -1663,6 +1714,8 @@ let private tryCollectFreeVarsBudget (budget: int) (root: CpsExpr) : HashSet<Ide
                 for (_, _, cb) in cs do stack.Push cb
                 match ca with Some e -> stack.Push e | None -> ()
             | CpsThrow (_, payload) -> addVs payload
+            | CpsGuard (c, _, la, b) -> addV c; addVs la; stack.Push b
+            | CpsTransfer (_, la) -> addVs la
             | CpsLetRec (fs, b) ->
                 stack.Push b
                 for f in fs do stack.Push f.Body

@@ -95,9 +95,10 @@ let private analyzeFuncFacts (builtins: BuiltinRegistry) (allowIndirectCalls: bo
         | TailCall(target, _)
         | JsCall(_, target, _, _, _) ->
             addCall target
-        | CallIndirect _ ->
+        | CallIndirect _
+        | TailJump _ ->
             if not allowIndirectCalls then
-                violations.Add "indirect call cannot be statically verified allocation-free"
+                violations.Add "indirect call/tail-jump cannot be statically verified allocation-free"
         | JsCallIndirect _ ->
             if not allowIndirectCalls then
                 violations.Add "indirect closure call cannot be statically verified allocation-free"
@@ -204,8 +205,9 @@ let private analyzeHeapIndependentFacts (expr: Expr) : FuncFacts =
             addCall target
         | JsCall(_, target, _, _, _) ->
             violations.Add (sprintf "JS call to '%s' forbidden in NoAllocSysV" target)
-        | CallIndirect _ ->
-            violations.Add "indirect call cannot be statically verified heap-independent"
+        | CallIndirect _
+        | TailJump _ ->
+            violations.Add "indirect call/tail-jump cannot be statically verified heap-independent"
         | JsCallIndirect _ ->
             violations.Add "indirect closure call cannot be statically verified heap-independent"
         | CallDirect(_, addr, _, _) ->
@@ -494,6 +496,12 @@ let noAllocUnderSpinLockPass
                                         (sprintf "function exits with unbalanced spinlock via tail call to '%s' (lockDepth=%d, expected 0)"
                                             target d)
                                         [ funcName; target ]
+                            stepping <- false
+                        | TailJump _ ->
+                            if d > 0 then
+                                report funcName
+                                    (sprintf "function exits with unbalanced spinlock via tail jump (lockDepth=%d, expected 0)" d)
+                                    [ funcName ]
                             stepping <- false
                         | node ->
                             if d > 0 then

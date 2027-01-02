@@ -107,6 +107,10 @@ type CpsExpr =
              * catchAll: CpsExpr option
     | CpsThrow of tag: int * payload: CpsValue list
 
+    // Symmetric continuation tiering (guard fail / OSR-up / deopt-down)
+    | CpsGuard of cond: CpsValue * siteId: int * liveArgs: CpsValue list * body: CpsExpr
+    | CpsTransfer of siteId: int * liveArgs: CpsValue list
+
     // Mutually recursive local functions
     | CpsLetRec of CpsFunDef list * CpsExpr
 
@@ -234,6 +238,10 @@ let writePrettyExpr (writer: System.IO.TextWriter) indent (e: CpsExpr) =
             p.PushIndented(depth, "} ")
             p.PushNode(depth + 1, body)
         | CpsThrow(tag, payload) -> p.Text(sprintf "throw #%d(%s)" tag (values payload))
+        | CpsGuard(cond, siteId, liveArgs, body) ->
+            p.Next(depth, body, sprintf "guard %s else transfer #%d(%s)" (prettyValue cond) siteId (values liveArgs))
+        | CpsTransfer(siteId, liveArgs) ->
+            p.Text(sprintf "transfer #%d(%s)" siteId (values liveArgs))
         | CpsLetLoad(x, w, _, ptr, body) ->
             p.Next(depth, body, sprintf "let %s = load[%A] %s" (label x) w (prettyValue ptr))
         | CpsStore(w, ptr, v, body) ->

@@ -90,6 +90,7 @@ let rec private countPrim target expr =
     | LLetICGet(_, _, _, _, body)
     | LPushCatch(_, body)
     | LPopCatch body
+    | LGuard(_, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
     | LJsCall(_, _, _, body)
@@ -106,6 +107,7 @@ let rec private countPrim target expr =
         + (catchAll |> Option.map (countPrim target) |> Option.defaultValue 0)
     | LAppCont _
     | LThrow _
+    | LTransfer _
     | LHalt _ ->
         0
 

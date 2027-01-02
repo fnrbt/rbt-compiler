@@ -122,6 +122,10 @@ type LExpr =
            * catchAll: LExpr option
     | LThrow of tag: int * payload: LValue list
 
+    // Symmetric continuation tiering (guard fail / OSR-up / deopt-down)
+    | LGuard of cond: LValue * siteId: int * liveArgs: LValue list * body: LExpr
+    | LTransfer of siteId: int * liveArgs: LValue list
+
     // Halt
     | LHalt of LValue
 
@@ -203,6 +207,8 @@ let freeVarsL (e: LExpr) : Set<Ident> =
         | LLetICGet(var, obj, _, _, body) -> step (Some var) (freeValue obj) body
         | LPushCatch(_, body)
         | LPopCatch body -> work.Push(VisitFree body)
+        | LGuard(cond, _, liveArgs, body) ->
+            step None (Set.union (freeValue cond) (freeValues liveArgs)) body
         | LLetCont(_, pars, _, contBody, body) ->
             work.Push(FinishCont)
             work.Push(VisitFree body)
@@ -229,6 +235,7 @@ let freeVarsL (e: LExpr) : Set<Ident> =
                 work.Push(VisitFree h)
             work.Push(VisitFree body)
         | LThrow(_, payload) -> results.Push(freeValues payload)
+        | LTransfer(_, liveArgs) -> results.Push(freeValues liveArgs)
         | LHalt v -> results.Push(freeValue v)
 
     work.Push(VisitFree e)
@@ -291,6 +298,7 @@ let internal existsLExpr includeDefinitions predicate (expr: LExpr) =
           | LInternalClosureCall(_, _, _, body)
           | LPushCatch(_, body)
           | LPopCatch body -> push body
+          | LGuard(_, _, _, body) -> push body
           | LLetCont(_, _, _, contBody, body) ->
               push body
               if includeDefinitions then push contBody
@@ -302,7 +310,7 @@ let internal existsLExpr includeDefinitions predicate (expr: LExpr) =
               catchAll |> Option.iter push
               if not catches.IsEmpty then work.Push(ScanHandlers catches)
               push body
-          | LAppCont _ | LThrow _ | LHalt _ -> ()
+          | LAppCont _ | LThrow _ | LTransfer _ | LHalt _ -> ()
     push expr
     while not found && work.Count > 0 do
         match work.Pop() with
@@ -514,6 +522,11 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
             | CpsPopCatch body ->
                 curStack <- (fun result -> LPopCatch result) :: curStack
                 curExpr <- body
+            | CpsGuard(cond, siteId, liveArgs, body) ->
+                let lcond = linearizeValue cond
+                let lliveArgs = linearizeValues liveArgs
+                curStack <- (fun result -> LGuard(lcond, siteId, lliveArgs, result)) :: curStack
+                curExpr <- body
             | _ ->
                 continuePeeling <- false
 
@@ -568,6 +581,9 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         | CpsThrow(tag, payload) ->
             let lpayload = linearizeValues payload
             item.Cont (applyStack (LThrow(tag, lpayload)) curStack)
+        | CpsTransfer(siteId, liveArgs) ->
+            let lliveArgs = linearizeValues liveArgs
+            item.Cont (applyStack (LTransfer(siteId, lliveArgs)) curStack)
         | CpsHalt v ->
             let lv = linearizeValue v
             item.Cont (applyStack (LHalt lv) curStack)
@@ -874,7 +890,8 @@ let private analyzeExprCore
         | LCall(_, _, _, b) | LCallIndirect(_, _, _, b)
         | LJsCall(_, _, _, b) | LJsCallIndirect(_, _, _, b)
         | LJsClosureCall(_, _, _, b) | LInternalClosureCall(_, _, _, b)
-        | LPopCatch b ->
+        | LPopCatch b
+        | LGuard(_, _, _, b) ->
             workScan.Push b
         | LIfTaggedBool(_, t, f) | LIfRawBool(_, t, f) ->
             workScan.Push f
@@ -883,7 +900,7 @@ let private analyzeExprCore
             Option.iter workScan.Push catchAll
             for _, _, h in List.rev catches do workScan.Push h
             workScan.Push b
-        | LAppCont _ | LThrow _ | LHalt _ -> ()
+        | LAppCont _ | LThrow _ | LTransfer _ | LHalt _ -> ()
 
     // Pass 2: Walk all expressions, count uses, classify origins, record escape sinks & flow edges.
     let work = Stack<LExpr>()
@@ -1095,6 +1112,13 @@ let private analyzeExprCore
             work.Push body
         | LPopCatch body ->
             work.Push body
+        | LGuard(cond, _, liveArgs, body) ->
+            noteUseVal cond
+            raiseEscapeVal EscapeState.Escaping cond
+            for a in liveArgs do
+                noteUseVal a
+                raiseEscapeVal EscapeState.Escaping a
+            work.Push body
         | LTry(tryBody, catches, catchAll) ->
             Option.iter work.Push catchAll
             for _, cPars, h in List.rev catches do
@@ -1105,6 +1129,10 @@ let private analyzeExprCore
             work.Push tryBody
         | LThrow(_, payload) ->
             for a in payload do
+                noteUseVal a
+                raiseEscapeVal EscapeState.Escaping a
+        | LTransfer(_, liveArgs) ->
+            for a in liveArgs do
                 noteUseVal a
                 raiseEscapeVal EscapeState.Escaping a
         | LHalt value ->
@@ -1372,6 +1400,9 @@ let verifyAnalysisWithSummaries
                 countVal e
                 match e with LVar elem -> assertFlowSound "LLetJsNewArray elem" elem v | LConst _ -> ()
         | LLetFuncAddr _ | LPushCatch _ | LPopCatch _ | LLetCont _ | LTry _ -> ()
+        | LGuard(cond, _, liveArgs, _) ->
+            countVal cond
+            for a in liveArgs do countVal a; assertEscapingVal "LGuard liveArgs" a
         | LAppCont(cont, args) ->
             for a in args do countVal a
             match contDefs.TryGetValue cont with
@@ -1410,6 +1441,8 @@ let verifyAnalysisWithSummaries
             for a in args do countVal a; assertEscapingVal "LJsCall arg" a
         | LThrow(_, payload) ->
             for a in payload do countVal a; assertEscapingVal "LThrow payload" a
+        | LTransfer(_, liveArgs) ->
+            for a in liveArgs do countVal a; assertEscapingVal "LTransfer liveArgs" a
         | LHalt v ->
             countVal v; assertEscapingVal "LHalt return" v) expr
 
@@ -1552,6 +1585,8 @@ let writePrettyExpr (writer: System.IO.TextWriter) indent (e: LExpr) =
         | LLetEnvGet(x, env, slot, body) -> p.Next(depth, body, sprintf "let %s = %s[%d]" (label x) (label env) slot)
         | LPushCatch(handler, body) -> p.Next(depth, body, sprintf "push_catch %s" (label handler))
         | LPopCatch body -> p.Next(depth, body, "pop_catch")
+        | LGuard(cond, siteId, liveArgs, body) ->
+            p.Next(depth, body, sprintf "guard %s else transfer #%d(%s)" (prettyValue cond) siteId (values liveArgs))
         | LTry(body, catches, catchAll) ->
             p.Text("try =\n")
             match catchAll with
@@ -1568,7 +1603,8 @@ let writePrettyExpr (writer: System.IO.TextWriter) indent (e: LExpr) =
                 separator <- true
             p.PushText("\n")
             p.PushNode(depth + 1, body)
-        | LThrow(tag, payload) -> p.Text(sprintf "throw #%d(%s)" tag (values payload)))
+        | LThrow(tag, payload) -> p.Text(sprintf "throw #%d(%s)" tag (values payload))
+        | LTransfer(siteId, liveArgs) -> p.Text(sprintf "transfer #%d(%s)" siteId (values liveArgs)))
 
 let prettyExpr (indent: string) (e: LExpr) : string =
     use writer = new System.IO.StringWriter()

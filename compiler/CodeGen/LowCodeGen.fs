@@ -503,6 +503,9 @@ type AllocCtx = {
     /// Wave 3: Sibling tail-call trampolines (trampBlock -> calleeEntryBlock) populated
     /// with restoreCalleeRegs + Frame.leave + CJmp callee once callee-save slots are finalized.
     TailCallTrampolines: ResizeArray<int * int>
+    /// Wave 31B: Indirect sibling tail-jump trampolines (target addr arrives in Reg.R0)
+    /// populated with restoreCalleeRegs + Frame.leave + jumpReg R0 once callee-save slots are finalized.
+    TailJumpTrampolines: ResizeArray<int>
     /// The function reads the caller-pushed JS argument area at run time
     /// (`LetArgsBase`: variadic runtime functions). Its declared parameters are
     /// copied into rooted vregs by the prologue like everyone's, but the rest of the
@@ -3141,7 +3144,7 @@ let inline private pushCodegenChildren push (node: Expr) =
         push def
         for _, arm in List.rev cases do push arm
     | MultiLabel blocks -> for _, _, b in List.rev blocks do push b
-    | LowIR.Return _ | TailCall _ | LowIR.Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ()
+    | LowIR.Return _ | TailCall _ | TailJump _ | LowIR.Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ()
 
 [<Struct>]
 type private CodegenScanWork =
@@ -3270,6 +3273,7 @@ let private computeLabelRefCounts (expr: Expr) : System.Collections.Generic.Dict
             work.Push body
         | Return _
         | TailCall _
+        | TailJump _
         | ThrowWithUnwind _ ->
             ()
 
@@ -3457,6 +3461,10 @@ let private freeVRegsWithLabelsCached
                         r.Start(ix.Empty)
                         uses args
                         r.Result()
+                    | TailJump target ->
+                        r.Start(ix.Empty)
+                        useAtom target
+                        r.Result()
                     | Throw(name, a) ->
                         r.Start(label name)
                         useAtom a
@@ -3529,7 +3537,7 @@ let private collectLabelDefs (registers: System.Collections.Generic.Dictionary<i
             | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
             | PushCatch(_, b) | PopCatch(b) | LetFuncAddr(_, _, b) ->
                 cur <- b
-            | Js.IR.LowIR.Return _ | TailCall _ | Js.IR.LowIR.Goto _ | Js.IR.LowIR.GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
+            | Js.IR.LowIR.Return _ | TailCall _ | TailJump _ | Js.IR.LowIR.Goto _ | Js.IR.LowIR.GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
                 linear <- false
     defs |> Seq.toList
 
@@ -3667,6 +3675,7 @@ let private summarizeLabelFree (ix: LiveIndex) (expr: Expr) : LabelFreeSummary =
         | PopCatch body -> visit body
         | Js.IR.LowIR.Return atom -> useAtom atom
         | TailCall(_, args) -> useAtoms args
+        | TailJump target -> useAtom target
         | ThrowWithUnwind(ctxAddr, atom) ->
             useAtom ctxAddr
             useAtom atom
@@ -3926,7 +3935,7 @@ let private annotateLoopDepths (expr: Expr) (lifetimeOf: VReg -> SpillLifetime) 
             | Js.IR.LowIR.Goto target | Js.IR.LowIR.GotoArgs(target, _) | Throw(target, _) ->
                 if isTop then entryTargets.Add target
                 linear <- false
-            | Js.IR.LowIR.Return _ | TailCall _ | ThrowWithUnwind _ ->
+            | Js.IR.LowIR.Return _ | TailCall _ | TailJump _ | ThrowWithUnwind _ ->
                 linear <- false
     if defs.Count > 0 then
         let idxByName = System.Collections.Generic.Dictionary<string, int>(defs.Count, System.StringComparer.Ordinal)
@@ -3993,7 +4002,7 @@ let private annotateLoopDepths (expr: Expr) (lifetimeOf: VReg -> SpillLifetime) 
                     | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
                     | PopCatch b | LetFuncAddr(_, _, b) ->
                         node <- b
-                    | Js.IR.LowIR.Return _ | TailCall _ | ThrowWithUnwind _ ->
+                    | Js.IR.LowIR.Return _ | TailCall _ | TailJump _ | ThrowWithUnwind _ ->
                         walkLin <- false
             out.ToArray()
         let succsMap = Rbt.Compiler.Core.DenseMap.createForBlocks blockCount
@@ -4158,6 +4167,7 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
                         | Vreg v when not (isRootReg v) -> callArgPrefPairs.Add(struct (v, sig_.ArgLocs.[i]))
                         | _ -> ())
                 | _ -> ()
+            | TailJump _ -> ()
             | CallDirect _ | CallIndirect _ | JsCall _ | JsCallIndirect _ when globalHomes ->
                 LiveBits.iter markPublished live
                 callPoints.Add (point + 1)
@@ -5858,6 +5868,7 @@ let private computeVRegBindCountsWithCapacity (capacity: int) (nonRefs: System.C
                 linear <- false
             | LowIR.Return _
             | TailCall _
+            | TailJump _
             | LowIR.Goto _
             | Throw _
             | ThrowWithUnwind _ ->
@@ -6309,6 +6320,7 @@ let private analyseRawHeapAddresses (pars: VReg list) (paramClasses: AddrClass o
         | LetPtrAdd(v, ptr, off, b) -> resolver.DefineSum(v, ptr, off); addDef v (Some (LowOp (IAdd W64))) [ptr; off]; countPlain v; work.Push b
         | Call(v, name, args, b) -> calls.Add((name, args)); countPlain v; work.Push b
         | TailCall(name, args) -> calls.Add((name, args))
+        | TailJump _ -> ()
         | LetLoad(v, w, ptr, b) -> loads.Add((v, w, ptr)); countPlain v; work.Push b
         | LetHeapLoad(v, _, _, _, b) -> countPlain v; work.Push b
         | HeapStore(_, _, _, _, b) -> work.Push b
@@ -6333,7 +6345,7 @@ let private analyseRawHeapAddresses (pars: VReg list) (paramClasses: AddrClass o
             work.Push body; work.Push after
         | PushCatchFrame(_, _, body, after) -> work.Push body; work.Push after
         | GotoArgs(name, args) -> gotoArgs.Add((name, args))
-        | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Throw _ | ThrowWithUnwind _ -> ()
+        | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Throw _ | ThrowWithUnwind _ | TailJump _ -> ()
     for (name, args) in gotoArgs do
         match labelParams.TryGetValue name with
         | true, pars ->
@@ -6596,6 +6608,7 @@ let private rematerializeAddressesInBody
             | HeapStore(w, ptr, off, value, b) -> line "heapstore %A [%s+%d] <- %s" w (atom ptr) off (atom value); dump depth b
             | Call(v, name, args, b) -> line "%O = call %s(%s)" v name (atoms args); dump depth b
             | TailCall(name, args) -> line "tailcall %s(%s)" name (atoms args)
+            | TailJump target -> line "tailjump %s" (atom target)
             | CallIndirect(v, addr, args, b) -> line "%O = callindirect %s(%s)" v (atom addr) (atoms args); dump depth b
             | CaseRawBool(c, t, f) | CaseTaggedBool(c, t, f) ->
                 line "if %s" (atom c)
@@ -6789,7 +6802,7 @@ let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Progra
                 || (match tryPackInlineBuiltin name with Some entry -> entry.Allocates | None -> false)
             | Call(_, name, _, _) | TailCall(name, _) | JsCall(_, name, _, _, _) -> functionMaySafepoint known name
             | LetICGet _ | LetICSet _ | LetAllocPtr _ | LetJsNewArray _ | LetHeapRecord _
-            | CallIndirect _ | CallDirect _ | JsCallIndirect _ -> true
+            | CallIndirect _ | CallDirect _ | JsCallIndirect _ | TailJump _ -> true
             | _ -> false) expr
 
     let mutable known =
@@ -11717,6 +11730,22 @@ let private compileStructuredNode (ctx: AllocCtx) (builtins: BuiltinRegistry)
             acc.Add(Frame.leave ())
             acc.Add(Js.Asm.StructuredAsm.Goto funcName)
 
+        | TailJump(target) ->
+            acc.Add(loadAtom ctx target)
+            if ctx.IsMainEntry then
+                acc.Add(Instr(Mc.callReg Reg.R0))
+                acc.Add(Instr(Mc.mov Reg.R1 Reg.R0))
+                acc.Add(restoreEntryExnChain ctx)
+                acc.Add((Context.syncAllocPtr ()))
+                acc.Add(Instr(Mc.mov (Js.Asm.Abi.ret ()) Reg.R1))
+                acc.Add((Frame.restoreManagedPreserved ()))
+                acc.Add((Frame.leave ()))
+                acc.Add(Ret)
+            else
+                acc.Add(restoreEntryExnChain ctx)
+                acc.Add(Frame.leave ())
+                acc.Add(Instr(Mc.jumpReg Reg.R0))
+
         | Switch(width, scrutinee, cases, defaultBranch) ->
             let sorted = cases |> List.sortBy fst |> List.toArray
             let defLbl = freshGuardLabel "sw_def"
@@ -12458,6 +12487,7 @@ let private computeThrowFreeFunctions (builtins: BuiltinRegistry) (prog: Program
             | Throw _ | ThrowWithUnwind _
             | CallIndirect _ | CallDirect _
             | JsCall _ | JsCallIndirect _
+            | TailJump _
             | LetICGet _ | LetICSet _ ->
                 ok <- false
             | LetJsNewArray(_, elems, _) when elems.Length >= smallArrayLengthSentinel ->
@@ -12619,6 +12649,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         RematFrameAddrs = System.Collections.Generic.Dictionary()
         EpilogueBlock = None
         TailCallTrampolines = ResizeArray()
+        TailJumpTrampolines = ResizeArray()
         GcStackMapCount = 0
         GcStackMapRootSlots = 0
         GcStackMapBitmapWords = 0
@@ -12878,6 +12909,9 @@ let private directRegCallSigsForProgram (jsCallConvention: bool) (functionEntry:
                         hasReturnOrTail <- true
                         if eligibleSet.Contains g then tcs.Add g
                         else allReturnsDouble <- false
+                    | TailJump _ ->
+                        hasReturnOrTail <- true
+                        allReturnsDouble <- false
                     | _ -> iterExprSteps work.Push node
             retFloat.[f.Name] <- allReturnsDouble && hasReturnOrTail
             tailCallees.[f.Name] <- tcs
@@ -12978,6 +13012,8 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 | TailCall(fn, _) ->
                     refs.Add(fn) |> ignore
                     linear <- false
+                | TailJump _ ->
+                    linear <- false
                 | Label(_, b) ->
                     cur <- b
                 | CaseTaggedBool(_, thn, els)
@@ -12997,7 +13033,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 | PushCatchFrame(_, _, body, afterBody) ->
                     work.Push(afterBody)
                     cur <- body
-                | LowIR.Return _ | LowIR.Goto _ | LowIR.GotoArgs _ | LowIR.Throw _ | LowIR.ThrowWithUnwind _ ->
+                | LowIR.Return _ | TailJump _ | LowIR.Goto _ | LowIR.GotoArgs _ | LowIR.Throw _ | LowIR.ThrowWithUnwind _ ->
                     linear <- false
         refs |> Seq.toList |> Set.ofList
 
@@ -13083,6 +13119,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 RematFrameAddrs = System.Collections.Generic.Dictionary()
                 EpilogueBlock = None
                 TailCallTrampolines = ResizeArray()
+                TailJumpTrampolines = ResizeArray()
                 GcStackMapCount = 0
                 GcStackMapRootSlots = 0
                 GcStackMapBitmapWords = 0
@@ -13207,6 +13244,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         RematFrameAddrs = System.Collections.Generic.Dictionary()
         EpilogueBlock = None
         TailCallTrampolines = ResizeArray()
+        TailJumpTrampolines = ResizeArray()
         GcStackMapCount = 0
         GcStackMapRootSlots = 0
         GcStackMapBitmapWords = 0
@@ -13279,6 +13317,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                         work.Push(b)
                     | TailCall(fn, _) ->
                         if fn = target then sources.Add(sprintf "%s:TailCall" owner)
+                    | TailJump _ -> ()
                     | JsCall(_, fn, _, _, b) ->
                         if fn = target then sources.Add(sprintf "%s:JsCall" owner)
                         work.Push(b)
@@ -13294,7 +13333,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                         work.Push(body); work.Push(after)
                     | PushCatchFrame(_, _, body, afterBody) ->
                         work.Push(body); work.Push(afterBody)
-                    | LowIR.Return _ | LowIR.Goto _ | LowIR.GotoArgs _ | LowIR.Throw _ | LowIR.ThrowWithUnwind _ -> ()
+                    | LowIR.Return _ | TailJump _ | LowIR.Goto _ | LowIR.GotoArgs _ | LowIR.Throw _ | LowIR.ThrowWithUnwind _ -> ()
             scan "<main>" prog.Main
             for f in prog.Functions do scan f.Name f.Body
             sources |> Seq.distinct |> Seq.truncate 10 |> Seq.toList
@@ -15442,6 +15481,24 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     deliver itemCont (jitNewBlock cfg)
                     iterating <- false
 
+                | TerminalExpr(TailJump(target)) ->
+                    jitFlattenS cfg curBlock (loadAtom ctx target) |> ignore
+                    if ctx.IsMainEntry then
+                        jitEmit cfg curBlock (CRaw (Mc.callReg Reg.R0))
+                        jitEmit cfg curBlock (CRaw (Mc.mov Reg.R1 Reg.R0))
+                        jitFlattenS cfg curBlock (restoreEntryExnChain ctx) |> ignore
+                        jitFlattenS cfg curBlock ((Context.syncAllocPtr ())) |> ignore
+                        jitEmit cfg curBlock (CRaw (Mc.mov (Js.Asm.Abi.ret ()) Reg.R1))
+                        jitFlattenS cfg curBlock (Frame.restoreManagedPreservedFrom framePtr) |> ignore
+                        jitFlattenS cfg curBlock (Frame.leave ()) |> ignore
+                        jitTerm cfg curBlock CRet
+                    else
+                        let trampBlock = jitNewBlock cfg
+                        jitTerm cfg curBlock (CJmp trampBlock)
+                        ctx.TailJumpTrampolines.Add(trampBlock)
+                    deliver itemCont (jitNewBlock cfg)
+                    iterating <- false
+
                 | TerminalExpr(Switch(width, scrutinee, cases, defaultBranch)) ->
                     let sorted = cases |> List.sortBy fst |> List.toArray
                     let defaultBlock = jitNewBlock cfg
@@ -16052,6 +16109,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             RematFrameAddrs = System.Collections.Generic.Dictionary()
             EpilogueBlock = None
             TailCallTrampolines = ResizeArray()
+            TailJumpTrampolines = ResizeArray()
             GcStackMapCount = 0
             GcStackMapRootSlots = 0
             GcStackMapBitmapWords = 0
@@ -16216,6 +16274,13 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
             jitFlattenS cfg trampBlock restoreCalleeRegs |> ignore
             jitFlattenS cfg trampBlock (Frame.leave ()) |> ignore
             jitTerm cfg trampBlock (CJmp calleeBlock)
+        // Populate indirect sibling tail-jump trampolines (target addr arrives in Reg.R0)
+        for trampBlock in ctx.TailJumpTrampolines do
+            jitFlattenS cfg trampBlock (restoreEntryExnChain ctx) |> ignore
+            jitFlattenS cfg trampBlock restoreCalleeRegs |> ignore
+            jitFlattenS cfg trampBlock (Frame.leave ()) |> ignore
+            jitEmit cfg trampBlock (CRaw (Mc.jumpReg Reg.R0))
+            jitTerm cfg trampBlock CRet
         // Step 5: emit prologue + loadParams to entry block, connect to body
         let funcEntryBlock = cfg.Labels.[func.Name]
         let afterPrologue = jitFlattenS cfg funcEntryBlock prologue
@@ -16340,6 +16405,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         RematFrameAddrs = System.Collections.Generic.Dictionary()
         EpilogueBlock = None
         TailCallTrampolines = ResizeArray()
+        TailJumpTrampolines = ResizeArray()
         GcStackMapCount = 0
         GcStackMapRootSlots = 0
         GcStackMapBitmapWords = 0
@@ -16407,6 +16473,11 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
 /// Emit only native functions, with the selected definition first.
 let compileFunctionsToBytesWithSites backend builtins prog entry =
     compileProgramToCfg builtins prog true ValueNone (Some entry) false
+    |> Js.Asm.StructuredAsm.emitWithSites backend
+
+/// Emit only native functions with an explicit calling convention, with the selected definition first.
+let compileFunctionsToBytesWithSitesWithConv backend builtins prog jsCallConvention entry =
+    compileProgramToCfg builtins prog jsCallConvention ValueNone (Some entry) false
     |> Js.Asm.StructuredAsm.emitWithSites backend
 
 /// Observe each fixed native frame before emitting its prologue. A caller can

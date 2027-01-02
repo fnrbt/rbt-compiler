@@ -1130,6 +1130,7 @@ let rec private cpsHasSemanticBuiltin domain name expr =
     | CPS.CpsLetICGet(_, _, _, _, body)
     | CPS.CpsPushCatch(_, body)
     | CPS.CpsPopCatch body
+    | CPS.CpsGuard(_, _, _, body)
     | CPS.CpsTry(body, _, None) -> cpsHasSemanticBuiltin domain name body
     | CPS.CpsLetCont(_, _, _, contBody, body) ->
         cpsHasSemanticBuiltin domain name contBody || cpsHasSemanticBuiltin domain name body
@@ -1150,6 +1151,7 @@ let rec private cpsHasSemanticBuiltin domain name expr =
     | CPS.CpsAppJsClosure _
     | CPS.CpsAppInternalClosure _
     | CPS.CpsThrow _
+    | CPS.CpsTransfer _
     | CPS.CpsHalt _ -> false
 
 let rec private cpsHasLegacyBuiltin name expr =
@@ -1174,6 +1176,7 @@ let rec private cpsHasLegacyBuiltin name expr =
     | CPS.CpsLetICGet(_, _, _, _, body)
     | CPS.CpsPushCatch(_, body)
     | CPS.CpsPopCatch body
+    | CPS.CpsGuard(_, _, _, body)
     | CPS.CpsTry(body, _, None) -> cpsHasLegacyBuiltin name body
     | CPS.CpsLetCont(_, _, _, contBody, body) ->
         cpsHasLegacyBuiltin name contBody || cpsHasLegacyBuiltin name body
@@ -1194,6 +1197,7 @@ let rec private cpsHasLegacyBuiltin name expr =
     | CPS.CpsAppJsClosure _
     | CPS.CpsAppInternalClosure _
     | CPS.CpsThrow _
+    | CPS.CpsTransfer _
     | CPS.CpsHalt _ -> false
 
 let rec private linearHasSemanticBuiltin domain name expr =
@@ -1218,6 +1222,7 @@ let rec private linearHasSemanticBuiltin domain name expr =
     | L.LLetICGet(_, _, _, _, body)
     | L.LPushCatch(_, body)
     | L.LPopCatch body
+    | L.LGuard(_, _, _, body)
     | L.LTry(body, _, None)
     | L.LCall(_, _, _, body)
     | L.LCallIndirect(_, _, _, body)
@@ -1235,6 +1240,7 @@ let rec private linearHasSemanticBuiltin domain name expr =
         || (catchAll |> Option.exists (linearHasSemanticBuiltin domain name))
     | L.LAppCont _
     | L.LThrow _
+    | L.LTransfer _
     | L.LHalt _ -> false
 
 let rec private lowExprHasSemanticBuiltin domain name expr =
@@ -1701,6 +1707,7 @@ let rec private cpsHasDirectJsCall func expr =
     | CPS.CpsLetICGet(_, _, _, _, body)
     | CPS.CpsPushCatch(_, body)
     | CPS.CpsPopCatch body
+    | CPS.CpsGuard(_, _, _, body)
     | CPS.CpsTry(body, _, None) -> cpsHasDirectJsCall func body
     | CPS.CpsLetCont(_, _, _, contBody, body) ->
         cpsHasDirectJsCall func contBody || cpsHasDirectJsCall func body
@@ -1720,6 +1727,7 @@ let rec private cpsHasDirectJsCall func expr =
     | CPS.CpsAppJsClosure _
     | CPS.CpsAppInternalClosure _
     | CPS.CpsThrow _
+    | CPS.CpsTransfer _
     | CPS.CpsHalt _ -> false
 
 let rec private cpsHasJsClosureCall expr =
@@ -1743,6 +1751,7 @@ let rec private cpsHasJsClosureCall expr =
     | CPS.CpsLetICGet(_, _, _, _, body)
     | CPS.CpsPushCatch(_, body)
     | CPS.CpsPopCatch body
+    | CPS.CpsGuard(_, _, _, body)
     | CPS.CpsTry(body, _, None) -> cpsHasJsClosureCall body
     | CPS.CpsLetCont(_, _, _, contBody, body) ->
         cpsHasJsClosureCall contBody || cpsHasJsClosureCall body
@@ -1762,6 +1771,7 @@ let rec private cpsHasJsClosureCall expr =
     | CPS.CpsAppJsFunIndirect _
     | CPS.CpsAppInternalClosure _
     | CPS.CpsThrow _
+    | CPS.CpsTransfer _
     | CPS.CpsHalt _ -> false
 
 let rec private linearHasDirectJsCall func expr =
@@ -1786,6 +1796,7 @@ let rec private linearHasDirectJsCall func expr =
     | L.LLetICGet(_, _, _, _, body)
     | L.LPushCatch(_, body)
     | L.LPopCatch body
+    | L.LGuard(_, _, _, body)
     | L.LTry(body, _, None)
     | L.LCall(_, _, _, body)
     | L.LCallIndirect(_, _, _, body)
@@ -1802,6 +1813,7 @@ let rec private linearHasDirectJsCall func expr =
         || (catchAll |> Option.exists (linearHasDirectJsCall func))
     | L.LAppCont _
     | L.LThrow _
+    | L.LTransfer _
     | L.LHalt _ -> false
 
 let rec private linearHasJsClosureCall expr =
@@ -1825,6 +1837,7 @@ let rec private linearHasJsClosureCall expr =
     | L.LLetICGet(_, _, _, _, body)
     | L.LPushCatch(_, body)
     | L.LPopCatch body
+    | L.LGuard(_, _, _, body)
     | L.LTry(body, _, None)
     | L.LCall(_, _, _, body)
     | L.LCallIndirect(_, _, _, body)
@@ -1841,6 +1854,7 @@ let rec private linearHasJsClosureCall expr =
         || (catchAll |> Option.exists linearHasJsClosureCall)
     | L.LAppCont _
     | L.LThrow _
+    | L.LTransfer _
     | L.LHalt _ -> false
 
 let rec private lowExprHasDirectJsCall funcLabel expr =

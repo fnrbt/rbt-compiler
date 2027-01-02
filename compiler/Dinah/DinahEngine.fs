@@ -1187,7 +1187,7 @@ let private rewriteLowCalls (renameMap: Map<string, string>) (expr: LowIR.Expr) 
         | LowIR.PushCatch(n, b) -> LowIR.PushCatch(n, go b)
         | LowIR.PushCatchFrame(ctx, n, body, after) -> LowIR.PushCatchFrame(ctx, n, go body, go after)
         | LowIR.PopCatch b -> LowIR.PopCatch(go b)
-        | LowIR.Goto _ | LowIR.GotoArgs _ | LowIR.Return _ | LowIR.Throw _ | LowIR.ThrowWithUnwind _ -> e
+        | LowIR.Goto _ | LowIR.GotoArgs _ | LowIR.Return _ | LowIR.TailCall _ | LowIR.TailJump _ | LowIR.Throw _ | LowIR.ThrowWithUnwind _ -> e
     go expr
 
 /// Compile the standalone Dinah runtime (`DinahRuntime.rbo`):

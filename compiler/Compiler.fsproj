@@ -31,6 +31,7 @@
     <Compile Include="IR\CpsEmit.fs" />
     <Compile Include="IR\CpsPasses.fs" />
     <Compile Include="IR\CpsOptimize.fs" />
+    <Compile Include="IR\TierTransferCore.fs" />
     <Compile Include="IR\Pipeline.fs" />
     <Compile Include="IR\Linearity.fs" />
     <Compile Include="IR\LowIR.fs" />
@@ -54,6 +55,7 @@
     <Compile Include="Runtime\NativeFuncTable.fs" />
     <Compile Include="Runtime\NativeHostLayout.fs" />
     <Compile Include="Runtime\SemispaceRuntime.fs" />
+    <Compile Include="Runtime\TierTransferRuntime.fs" />
 
     <!-- QuoteLang: F# quotations support -->
     <Compile Include="QuoteLang\QuoteLang.fs" />

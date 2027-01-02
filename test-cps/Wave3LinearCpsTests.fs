@@ -66,7 +66,7 @@ let private countCpsNodes (pred: CpsExpr -> bool) (expr: CpsExpr) =
         | CpsLetJsPropGet(_, _, _, b) | CpsJsPropSet(_, _, _, b)
         | CpsLetJsPropGetDyn(_, _, _, b) | CpsJsPropSetDyn(_, _, _, b)
         | CpsLetJsNewArray(_, _, b) | CpsLetFuncAddr(_, _, b) | CpsLetICGet(_, _, _, _, b)
-        | CpsPushCatch(_, b) | CpsPopCatch b -> st.Push b
+        | CpsPushCatch(_, b) | CpsPopCatch b | CpsGuard(_, _, _, b) -> st.Push b
         | CpsLetCont(_, _, _, cb, b) -> st.Push b; st.Push cb
         | CpsIfTaggedBool(_, t, e) | CpsIfRawBool(_, t, e) -> st.Push e; st.Push t
         | CpsTry(b, cs, ca) ->
@@ -77,7 +77,7 @@ let private countCpsNodes (pred: CpsExpr -> bool) (expr: CpsExpr) =
             st.Push b
             for f in fs do st.Push f.Body
         | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _
-        | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppCont _ | CpsThrow _ | CpsHalt _ -> ()
+        | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppCont _ | CpsThrow _ | CpsTransfer _ | CpsHalt _ -> ()
     n
 
 let private countLowNodes (pred: Low.Expr -> bool) (expr: Low.Expr) =
@@ -105,7 +105,7 @@ let private countLowNodes (pred: Low.Expr -> bool) (expr: Low.Expr) =
             for _, _, b in labels do st.Push b
         | Low.PushCatchFrame(_, _, b, h) -> st.Push h; st.Push b
         | Low.Loop(_, _, _, b, cont) -> st.Push cont; st.Push b
-        | Low.Goto _ | Low.GotoArgs _ | Low.Return _ | Low.Throw _ | Low.ThrowWithUnwind _ | Low.TailCall _ -> ()
+        | Low.Goto _ | Low.GotoArgs _ | Low.Return _ | Low.Throw _ | Low.ThrowWithUnwind _ | Low.TailCall _ | Low.TailJump _ -> ()
     n
 
 let private fullWave3CpsOptions =

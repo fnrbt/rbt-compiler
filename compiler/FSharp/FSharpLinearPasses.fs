@@ -48,8 +48,9 @@ let private tryChainBody (e: LExpr) : LExpr option =
     | LJsClosureCall(_, _, _, body)
     | LInternalClosureCall(_, _, _, body)
     | LPushCatch(_, body)
-    | LPopCatch body -> Some body
-    | LAppCont _ | LIfTaggedBool _ | LIfRawBool _ | LTry _ | LThrow _ | LHalt _ -> None
+    | LPopCatch body
+    | LGuard(_, _, _, body) -> Some body
+    | LAppCont _ | LIfTaggedBool _ | LIfRawBool _ | LTry _ | LThrow _ | LTransfer _ | LHalt _ -> None
 
 /// The same node with the rest of its chain replaced (see tryChainBody).
 let private withChainBody (node: LExpr) (body: LExpr) : LExpr =
@@ -79,7 +80,8 @@ let private withChainBody (node: LExpr) (body: LExpr) : LExpr =
     | LInternalClosureCall(v, closure, args, _) -> LInternalClosureCall(v, closure, args, body)
     | LPushCatch(handler, _) -> LPushCatch(handler, body)
     | LPopCatch _ -> LPopCatch body
-    | LAppCont _ | LIfTaggedBool _ | LIfRawBool _ | LTry _ | LThrow _ | LHalt _ ->
+    | LGuard(cond, siteId, liveArgs, _) -> LGuard(cond, siteId, liveArgs, body)
+    | LAppCont _ | LIfTaggedBool _ | LIfRawBool _ | LTry _ | LThrow _ | LTransfer _ | LHalt _ ->
         failwith "withChainBody: not a chain node"
 
 type private LinearFSharpAggregateStats = {
@@ -204,6 +206,8 @@ let private tryChainInspect (node: LExpr) : (Ident option * ((Ident -> bool) -> 
     | LLetICGet(v, obj, _, _, body) -> Some(Some v, (fun a -> valueUsesAny a obj), body)
     | LPushCatch(handler, body) -> Some(None, (fun a -> a handler), body)
     | LPopCatch body -> Some(None, (fun _ -> false), body)
+    | LGuard(cond, _, liveArgs, body) ->
+        Some(None, (fun a -> valueUsesAny a cond || valuesUseAny a liveArgs), body)
     | LCall(v, func, args, body)
     | LJsCall(v, func, args, body) ->
         Some(Some v, (fun a -> a func || valuesUseAny a args), body)
@@ -212,7 +216,7 @@ let private tryChainInspect (node: LExpr) : (Ident option * ((Ident -> bool) -> 
     | LJsClosureCall(v, addr, args, body)
     | LInternalClosureCall(v, addr, args, body) ->
         Some(Some v, (fun a -> valueUsesAny a addr || valuesUseAny a args), body)
-    | LLetCont _ | LAppCont _ | LIfTaggedBool _ | LIfRawBool _ | LTry _ | LThrow _ | LHalt _ -> None
+    | LLetCont _ | LAppCont _ | LIfTaggedBool _ | LIfRawBool _ | LTry _ | LThrow _ | LTransfer _ | LHalt _ -> None
 
 /// Does `expr` use any of `aliases` (a binding of the same name hides it below)? An explicit work
 /// list, not recursion: a function body nests as deep as it is long.
@@ -259,6 +263,8 @@ let private exprMentionsAliases (aliases: Set<_>) (expr: LExpr) : bool =
                         false
                     | LThrow(_, payload) ->
                         many payload
+                    | LTransfer(_, liveArgs) ->
+                        many liveArgs
                     | LHalt value ->
                         valueUsesAny aliases.Contains value
                     | _ -> false
@@ -427,6 +433,7 @@ let private indexOccurrences (expr: LExpr) =
                     work.Push h
                 work.Push body
             | LThrow(_, payload) -> List.iter addVal payload
+            | LTransfer(_, liveArgs) -> List.iter addVal liveArgs
             | LHalt value -> addVal value
             | _ -> failwith "unexpected non-chain expression"
     index
@@ -848,11 +855,12 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                             for _, pars, handler in List.rev catches do
                                 visit handler (removeAliases pars env)
                             visit body env
-                        | LAppCont _ | LThrow _ | LHalt _ ->
+                        | LAppCont _ | LThrow _ | LTransfer _ | LHalt _ ->
                             let escapes =
                                 match cur with
                                 | LAppCont(cont, args) -> isAlias cont || valuesUseAny isAlias args
                                 | LThrow(_, payload) -> valuesUseAny isAlias payload
+                                | LTransfer(_, liveArgs) -> valuesUseAny isAlias liveArgs
                                 | LHalt v -> valueUsesAny isAlias v
                                 | _ -> false
                             if escapes then
@@ -1057,7 +1065,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                         let hArities = pars |> List.fold (fun acc p -> Map.remove p acc) contArities
                         work.Push(h, hArities)
                     work.Push(tBody, contArities)
-                | LThrow _ | LHalt _ -> ()
+                | LThrow _ | LTransfer _ | LHalt _ -> ()
                 | n ->
                     match tryChainInspect n with
                     | Some(boundOpt, _, body) ->
@@ -1297,6 +1305,9 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                         walking <- false
                     | LThrow(_, payload) ->
                         for v in payload do markValUnsafe ctors boxes v
+                        walking <- false
+                    | LTransfer(_, liveArgs) ->
+                        for v in liveArgs do markValUnsafe ctors boxes v
                         walking <- false
                     | LHalt value ->
                         markValUnsafe ctors boxes value
@@ -1864,6 +1875,11 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                             markNonSafeVal ctors v
                             match v with LVar id -> nonAppContMentions.Add id |> ignore | LConst _ -> ()
                         walking <- false
+                    | LTransfer(_, liveArgs) ->
+                        for v in liveArgs do
+                            markNonSafeVal ctors v
+                            match v with LVar id -> nonAppContMentions.Add id |> ignore | LConst _ -> ()
+                        walking <- false
                     | LHalt value ->
                         markNonSafeVal ctors value
                         match value with LVar id -> nonAppContMentions.Add id |> ignore | LConst _ -> ()
@@ -1901,6 +1917,9 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                             | LLetFuncAddr(_, fn, _) -> nonAppContMentions.Add fn |> ignore
                             | LPushCatch(h, _) -> nonAppContMentions.Add h |> ignore
                             | LPopCatch _ -> ()
+                            | LGuard(cond, _, liveArgs, _) ->
+                                match cond with LVar id -> nonAppContMentions.Add id |> ignore | LConst _ -> ()
+                                for a in liveArgs do match a with LVar id -> nonAppContMentions.Add id |> ignore | LConst _ -> ()
                             | LCall(_, fn, args, _)
                             | LJsCall(_, fn, args, _) ->
                                 nonAppContMentions.Add fn |> ignore
@@ -1942,7 +1961,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                                 Option.iter s.Push ca
                                 for (_, _, h) in cs do s.Push h
                                 s.Push b
-                            | LAppCont _ | LThrow _ | LHalt _ -> ()
+                            | LAppCont _ | LThrow _ | LTransfer _ | LHalt _ -> ()
                             | _ -> ()
                 found
 

@@ -868,7 +868,7 @@ let private tryEvalLiteralLowOp op args =
 // not in the operands used to compute the new value.
 let private anyOperand test = function
     | LetAtom(_, a, _) | LetLoad(_, _, a, _) | LetHeapLoad(_, _, a, _, _)
-    | SetAllocPtr(a, _) | LetICGet(_, a, _, _, _) | Return a | Throw(_, a)
+    | SetAllocPtr(a, _) | LetICGet(_, a, _, _, _) | Return a | TailJump a | Throw(_, a)
     | CaseRawBool(a, _, _) | CaseTaggedBool(a, _, _) | Switch(_, a, _, _) | PushCatchFrame(a, _, _, _) -> test a
     | Store(_, a, b, _) | HeapStore(_, a, _, b, _) | LetPtrAdd(_, a, b, _) | ThrowWithUnwind(a, b) ->
         test a || test b
@@ -904,7 +904,7 @@ let private successors = function
     | Switch(_, _, cases, def) ->
         BlockBodies ((cases |> List.map (fun (_, b) -> "", [], b)) @ [ ("", [], def) ])
     | MultiLabel blocks -> BlockBodies blocks
-    | Return _ | TailCall _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> NoBodies
+    | Return _ | TailCall _ | TailJump _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> NoBodies
 
 [<Struct>]
 type private ScanWork =
@@ -1520,6 +1520,8 @@ let private cseExpr (cseBuiltinRules: CseBuiltinRule list) foldSignClean (devirt
             | TailCall(fn, args) ->
                 let args' = substList args
                 finish (TailCall(fn, args'))
+            | TailJump target ->
+                finish (TailJump(subst target))
 
             | Label(name, body) ->
                 work.Push(fun () -> finish (Label(name, results.Pop())))
@@ -1667,6 +1669,7 @@ let private collectReferencedLabels includeJumps expr =
         | Goto name | GotoArgs(name, _) when includeJumps -> labels.Add name |> ignore
         | Return _
         | TailCall _
+        | TailJump _
         | Goto _
         | GotoArgs _
         | ThrowWithUnwind _ ->
@@ -1840,6 +1843,7 @@ let private rebuildLiteralNode facts (children: ResizeArray<Expr>) node =
     | LetICSet(v, o, k, valAtom, h, ic, isStrict, _) -> LetICSet(v, atom o, atom k, atom valAtom, h, ic, isStrict, child())
     | Call(v, f, args, _) -> Call(v, f, atoms args, child())
     | TailCall(f, args) -> TailCall(f, atoms args)
+    | TailJump target -> TailJump(atom target)
     | CallDirect(v, addr, args, _) -> CallDirect(v, addr, atoms args, child())
     | CallIndirect(v, a, args, _) -> CallIndirect(v, atom a, atoms args, child())
     | JsCall(v, f, t, args, _) -> JsCall(v, f, atom t, atoms args, child())
@@ -2566,6 +2570,7 @@ let private collectProtectedVRegs expr =
             work.Push body
         | Return _
         | TailCall _
+        | TailJump _
         | Goto _
         | GotoArgs _
         | Throw _
@@ -2878,6 +2883,9 @@ let private optimizeExpr foldBranches purePrimDce forwardLiteralAtoms expr =
         | TailCall(fn, args) ->
             let args' = substList args
             finish (TailCall(fn, args'), addAtomsFree args' Set.empty)
+        | TailJump target ->
+            let target' = subst target
+            finish (TailJump target', atomUses target')
         | Switch(width, scrut, cases, def) ->
             let scrut' = subst scrut
             let revCases = List.rev cases
@@ -3052,6 +3060,7 @@ let private exprReferencesLabel (target: string) (expr: Expr) : bool =
             work.Push body
         | Return _
         | TailCall _
+        | TailJump _
         | ThrowWithUnwind _ ->
             ()
     found
@@ -3348,7 +3357,7 @@ let private hoistLoopInvariants (pars: VReg list) expr =
                 | Switch(w, s, cases, def) -> Switch(w, s, cases |> List.map (fun (k, arm) -> k, go arm), go def)
                 | Loop(vars, inits, cond, b, after) -> Loop(vars, inits, cond, go b, go after)
                 | PushCatchFrame(ctx, h, b, after) -> PushCatchFrame(ctx, h, go b, go after)
-                | Return _ | TailCall _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> e
+                | Return _ | TailCall _ | TailJump _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> e
             go body
         let checkHeaderJumps (target: string) (expectedArity: int) (body: Expr) : bool =
             let st = System.Collections.Generic.Stack<struct (Expr * Set<string>)>()
@@ -3429,7 +3438,7 @@ let private hoistLoopInvariants (pars: VReg list) expr =
                 | Switch(w, s, cases, def) -> Switch(w, s, cases |> List.map (fun (k, arm) -> k, go arm), go def)
                 | Loop(vars, inits, cond, b, after) -> Loop(vars, inits, cond, go b, go after)
                 | PushCatchFrame(ctx, h, b, after) -> PushCatchFrame(ctx, h, go b, go after)
-                | Return _ | TailCall _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> e
+                | Return _ | TailCall _ | TailJump _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ -> e
             go body
         let renameVRegs (subst: System.Collections.Generic.Dictionary<VReg, VReg>) (body: Expr) : Expr =
             let rAtom a =
@@ -3456,6 +3465,7 @@ let private hoistLoopInvariants (pars: VReg list) expr =
                 | Switch(w, s, cases, def) -> Switch(w, rAtom s, cases |> List.map (fun (k, arm) -> k, go arm), go def)
                 | Return a -> Return(rAtom a)
                 | TailCall(fn, args) -> TailCall(fn, rAtoms args)
+                | TailJump target -> TailJump(rAtom target)
                 | Label(n, b) -> Label(n, go b)
                 | Goto _ -> e
                 | GotoArgs(t, args) -> GotoArgs(t, rAtoms args)

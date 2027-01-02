@@ -367,6 +367,10 @@ let private recExprUsesContOrValue (name: Ident) (expr: CpsExpr) =
             handler = name || go body
         | CpsPopCatch body ->
             go body
+        | CpsGuard(cond, _, liveArgs, body) ->
+            valueUses name cond || valuesUse name liveArgs || go body
+        | CpsTransfer(_, liveArgs) ->
+            valuesUse name liveArgs
         | CpsLetCont(k, pars, _, contBody, body) ->
             if k = name then false
             else
@@ -434,7 +438,8 @@ let inline private pushChildren ([<InlineIfLambda>] push: CpsExpr -> unit) expr 
     | CpsLetFuncAddr(_, _, body)
     | CpsLetICGet(_, _, _, _, body)
     | CpsPushCatch(_, body)
-    | CpsPopCatch body -> push body
+    | CpsPopCatch body
+    | CpsGuard(_, _, _, body) -> push body
     | CpsIfTaggedBool(_, thn, els)
     | CpsIfRawBool(_, thn, els) ->
         push els
@@ -447,7 +452,7 @@ let inline private pushChildren ([<InlineIfLambda>] push: CpsExpr -> unit) expr 
         push body
         (funs, ()) ||> List.foldBack (fun f () -> push f.Body)
     | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _
-    | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppCont _ | CpsThrow _ | CpsHalt _ -> ()
+    | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppCont _ | CpsThrow _ | CpsTransfer _ | CpsHalt _ -> ()
 
 // Stop at the first match. Inlining uses this to reject an oversized
 // continuation after its budget, not to recount every nested subtree.
@@ -601,6 +606,12 @@ let private collectContinuationSelfUses (expr: CpsExpr) =
             go body
         | CpsPopCatch body ->
             go body
+        | CpsGuard(cond, _, liveArgs, body) ->
+            markValue cond
+            markValues liveArgs
+            go body
+        | CpsTransfer(_, liveArgs) ->
+            markValues liveArgs
         | CpsLetCont(name, pars, _, contBody, body) ->
             defer body active
             active <- shadowMany pars (Set.add name active)
@@ -700,6 +711,7 @@ let private rebuildChildren pop expr =
     | CpsLetICGet(v, obj, propHash, ic, _) -> CpsLetICGet(v, obj, propHash, ic, pop ())
     | CpsPushCatch(handler, _) -> CpsPushCatch(handler, pop ())
     | CpsPopCatch _ -> CpsPopCatch(pop ())
+    | CpsGuard(cond, siteId, liveArgs, _) -> CpsGuard(cond, siteId, liveArgs, pop ())
     | CpsLetCont(name, pars, kind, _, _) -> CpsLetCont(name, pars, kind, pop (), pop ())
     | CpsIfTaggedBool(cond, _, _) -> CpsIfTaggedBool(cond, pop (), pop ())
     | CpsIfRawBool(cond, _, _) -> CpsIfRawBool(cond, pop (), pop ())
@@ -708,7 +720,7 @@ let private rebuildChildren pop expr =
     | CpsLetRec(funs, _) ->
         CpsLetRec(funs |> List.map (fun f -> { f with Body = pop () }), pop ())
     | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _
-    | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppCont _ | CpsThrow _ | CpsHalt _ -> expr
+    | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppCont _ | CpsThrow _ | CpsTransfer _ | CpsHalt _ -> expr
 
 // Frames and child results live on two flat stacks. A frame saves the
 // rewrite count at entry: when it hasn't changed the original node already
@@ -811,7 +823,8 @@ let inline private visitOperands ([<InlineIfLambda>] value: CpsValue -> unit) ([
     | CpsJsPropSet(a, _, b, _) | CpsLetJsPropGetDyn(_, a, b, _) -> value a; value b
     | CpsJsPropSetDyn(a, b, c, _) -> value a; value b; value c
     | CpsLetPrim(_, _, args, _) | CpsLetJsNewArray(_, args, _)
-    | CpsAppCont(_, args) | CpsThrow(_, args) -> values args
+    | CpsAppCont(_, args) | CpsThrow(_, args) | CpsTransfer(_, args) -> values args
+    | CpsGuard(cond, _, args, _) -> value cond; values args
     | CpsLetMakeClosure(_, fn, args, _) -> name fn; values args
     | CpsLetFuncAddr(_, fn, _) | CpsPushCatch(fn, _) -> name fn
     | CpsAppFun(fn, args, k) | CpsAppJsFun(fn, args, k) -> name fn; values args; name k
@@ -1008,6 +1021,13 @@ let private parameterFacts facts name (def: ContinuationDef) =
                 current <- body
             | CpsPopCatch body ->
                 current <- body
+            | CpsGuard(cond, _, liveArgs, body) ->
+                useValue cond
+                useValues liveArgs
+                current <- body
+            | CpsTransfer(_, liveArgs) ->
+                useValues liveArgs
+                running <- false
             | CpsLetCont(k, contPars, _, contBody, body) ->
                 // k is bound over both, the parameters over the continuation's body.
                 active <- active &&& ~~~(bitOf k)
@@ -1335,6 +1355,9 @@ let private rewriteValues purePrimDce foldBranches substitutionOnly initialSubst
             | CpsPopCatch body ->
                 enter e subst
                 visit body subst
+            | CpsGuard(_, _, _, body) ->
+                enter e subst
+                visit body subst
             | CpsLetCont(_, pars, _, contBody, body) ->
                 enter e subst
                 visit body subst
@@ -1394,6 +1417,9 @@ let private rewriteValues purePrimDce foldBranches substitutionOnly initialSubst
             | CpsThrow(tag, payload) ->
                 let payload' = svs payload
                 results.Push(if eq payload' payload then e else CpsThrow(tag, payload'))
+            | CpsTransfer(siteId, liveArgs) ->
+                let liveArgs' = svs liveArgs
+                results.Push(if eq liveArgs' liveArgs then e else CpsTransfer(siteId, liveArgs'))
             | CpsHalt value ->
                 let value' = sv value
                 results.Push(if eq value' value then e else CpsHalt value')
@@ -1464,6 +1490,10 @@ let private rewriteValues purePrimDce foldBranches substitutionOnly initialSubst
                 one true body (fun b -> CpsPushCatch(handler, b))
             | CpsPopCatch body ->
                 one true body CpsPopCatch
+            | CpsGuard(cond, siteId, liveArgs, body) ->
+                let cond' = sv cond
+                let liveArgs' = svs liveArgs
+                one (eq cond' cond && eq liveArgs' liveArgs) body (fun b -> CpsGuard(cond', siteId, liveArgs', b))
             | CpsLetCont(name, pars, kind, contBody, body) ->
                 let c, b = child 0, child 1
                 if eq c contBody && eq b body then e else CpsLetCont(name, pars, kind, c, b)
@@ -1501,7 +1531,7 @@ let private rewriteValues purePrimDce foldBranches substitutionOnly initialSubst
                 let body' = child funs.Length
                 if same && eq body' body then e else CpsLetRec(funs', body')
             | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _
-            | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppCont _ | CpsThrow _ | CpsHalt _ ->
+            | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppCont _ | CpsThrow _ | CpsTransfer _ | CpsHalt _ ->
                 invalidOp "CPS rewrite: a leaf has no frame"
         if not (eq result (child 0)) then recordUses result
         results.Truncate first
@@ -1584,7 +1614,7 @@ let private continuationBodyCanDuplicate expr =
     not (existsNode (function
         | CpsIfTaggedBool _ | CpsIfRawBool _ | CpsAppFun _ | CpsAppFunIndirect _
         | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _
-        | CpsAppCont _ | CpsThrow _ | CpsHalt _ -> false
+        | CpsAppCont _ | CpsThrow _ | CpsTransfer _ | CpsHalt _ -> false
         | _ -> true) expr)
 
 let private inlineSmallMultiUseContinuations factsFor maxInlineNodes maxTotalNodes maxUses (program: CpsProgram) =
@@ -1744,6 +1774,13 @@ let verifyCpsExpr (checkValueScope: bool) (initialValues: Set<Ident>) (context: 
                 cur <- body
             | CpsPopCatch body ->
                 cur <- body
+            | CpsGuard(cond, _, liveArgs, body) ->
+                checkVal curVals cond
+                checkVals curVals liveArgs
+                cur <- body
+            | CpsTransfer(_, liveArgs) ->
+                checkVals curVals liveArgs
+                looping <- false
             | CpsLetCont(name, pars, _, contBody, body) ->
                 let conts' = Map.add name pars.Length curConts
                 let valsForCont = pars |> List.fold (fun s p -> Set.add p s) curVals
@@ -1903,6 +1940,8 @@ let private alphaRenameExpr (initialValMap: Map<Ident, Ident>) (initialContMap: 
                 pushSingle (CpsPushCatch(rCont cm h, body)) body vm cm
             | CpsPopCatch body ->
                 pushSingle (CpsPopCatch body) body vm cm
+            | CpsGuard(cond, siteId, liveArgs, body) ->
+                pushSingle (CpsGuard(rVal vm cond, siteId, rVals vm liveArgs, body)) body vm cm
             | CpsLetCont(k, pars, kind, contBody, body) ->
                 let k' = freshIdentLike k tag
                 let cm' = Map.add k k' cm
@@ -1963,6 +2002,8 @@ let private alphaRenameExpr (initialValMap: Map<Ident, Ident>) (initialContMap: 
                 results.Push(CpsAppInternalClosure(rVal vm clo, rVals vm args, rCont cm k))
             | CpsThrow(t, payload) ->
                 results.Push(CpsThrow(t, rVals vm payload))
+            | CpsTransfer(siteId, liveArgs) ->
+                results.Push(CpsTransfer(siteId, rVals vm liveArgs))
             | CpsHalt v ->
                 results.Push(CpsHalt(rVal vm v))
         else
@@ -1985,7 +2026,7 @@ let private alphaRenameExpr (initialValMap: Map<Ident, Ident>) (initialContMap: 
 /// Check whether `expr` contains any exception handling, env-get, or nested LetRec.
 let private hasContifyBlockingForm (expr: CpsExpr) : bool =
     existsNode (function
-        | CpsTry _ | CpsPushCatch _ | CpsPopCatch _ | CpsLetEnvGet _ | CpsLetRec _ -> true
+        | CpsTry _ | CpsPushCatch _ | CpsPopCatch _ | CpsLetEnvGet _ | CpsLetRec _ | CpsGuard _ | CpsTransfer _ -> true
         | _ -> false) expr
 
 /// Find all OneShot continuations in `expr` whose body is trivially `CpsHalt(CpsVar p)` for its sole parameter `p`.
@@ -2818,6 +2859,11 @@ let private foldCpsConstructors (program: CpsProgram) : CpsProgram * int64 =
                     for a in args do markMutatedVal a
                 | CpsThrow(_, payload) ->
                     for a in payload do markMutatedVal a
+                | CpsGuard(cond, _, liveArgs, _) ->
+                    markMutatedVal cond
+                    for a in liveArgs do markMutatedVal a
+                | CpsTransfer(_, liveArgs) ->
+                    for a in liveArgs do markMutatedVal a
                 | CpsLetCont(_, pars, _, _, _) ->
                     for p in pars do noteBinder p
                 | CpsTry(_, catches, _) ->
@@ -2967,7 +3013,8 @@ let private foldCpsConstructors (program: CpsProgram) : CpsProgram * int64 =
                         work.Push(struct (node, env, cenv, f0))
                         work.Push(struct (body, Map.remove v env, Map.remove v cenv, -1))
                     | CpsStore(_, _, _, body) | CpsStoreBox(_, _, body) | CpsJsPropSet(_, _, _, body)
-                    | CpsJsPropSetDyn(_, _, _, body) | CpsPushCatch(_, body) | CpsPopCatch body ->
+                    | CpsJsPropSetDyn(_, _, _, body) | CpsPushCatch(_, body) | CpsPopCatch body
+                    | CpsGuard(_, _, _, body) ->
                         heads.Push node
                         work.Push(struct (node, env, cenv, f0))
                         work.Push(struct (body, env, cenv, -1))
@@ -3020,7 +3067,7 @@ let private foldCpsConstructors (program: CpsProgram) : CpsProgram * int64 =
                         for f in List.rev funs do
                             work.Push(struct (f.Body, Map.empty, Map.empty, -1))
                     | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _
-                    | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppCont _ | CpsThrow _ | CpsHalt _ ->
+                    | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppCont _ | CpsThrow _ | CpsTransfer _ | CpsHalt _ ->
                         results.Push node
                 else
                     let head = heads.Pop()

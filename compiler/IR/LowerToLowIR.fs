@@ -370,6 +370,7 @@ let private indexOneShotContinuationUses (root: LExpr) =
             | LLetJsNewArray(_, _, body)
             | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
             | LPushCatch(_, body) | LPopCatch body
+            | LGuard(_, _, _, body)
             | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
             | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
             | LJsClosureCall(_, _, _, body)
@@ -383,7 +384,7 @@ let private indexOneShotContinuationUses (root: LExpr) =
                 match catchAll with Some h -> work.Push(VisitContNode(h, owner)) | None -> ()
                 for (_, _, h) in catches do work.Push(VisitContNode(h, owner))
                 work.Push(VisitContNode(body, owner))
-            | LThrow _ | LHalt _ -> ()
+            | LThrow _ | LTransfer _ | LHalt _ -> ()
 
     let lowerBound (occurrences: ResizeArray<ContSite>) bound =
         let mutable lo = 0
@@ -773,6 +774,30 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
             Low.Goto labelName
         else
             Low.GotoArgs(labelName, argAtoms)
+
+    let lowerTransferStub (ctx: LowerCtx) (siteId: int) (liveArgs: LValue list) : Low.Expr =
+        let pktAddr = TierTransferCore.packetBufferAddress ()
+        let trampAddr = TierTransferCore.trampolineAddress ()
+        let argAtoms = liveArgs |> List.map (lowerValue ctx)
+        let ctxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+        let allocReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+        let targetAddrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
+        let ctxReg2 = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+        let newAllocReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+        let tail =
+            Low.LetPrim(ctxReg, Low.LowBuiltin "CtxPtr", [],
+                Low.LetAllocPtr(allocReg,
+                    Low.Store(W64, Low.Vreg ctxReg, Low.Vreg allocReg,
+                        Low.CallDirect(targetAddrReg, trampAddr, [Low.Lit (int64 siteId); Low.Lit pktAddr],
+                            Low.LetPrim(ctxReg2, Low.LowBuiltin "CtxPtr", [],
+                                Low.LetLoad(newAllocReg, W64, Low.Vreg ctxReg2,
+                                    Low.SetAllocPtr(Low.Vreg newAllocReg,
+                                        Low.TailJump(Low.Vreg targetAddrReg))))))))
+        let arr = List.toArray argAtoms
+        let mutable acc = tail
+        for i = arr.Length - 1 downto 0 do
+            acc <- Low.Store(W64, Low.Lit (pktAddr + int64 (i * 8)), arr.[i], acc)
+        acc
 
     pushWithClosures ctx (copyKnownClosures ctx.KnownClosures) e (fun low -> result <- Some low)
 
@@ -1263,7 +1288,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     cur <- body
                 | LIfTaggedBool _ | LIfRawBool _ | LHalt _ ->
                     keepGoing <- false
-                | LLetCont _ | LAppCont _ | LTry _ | LThrow _ ->
+                | LLetCont _ | LAppCont _ | LTry _ | LThrow _ | LGuard _ | LTransfer _ ->
                     clearLinearPrimCse cse
                     keepGoing <- false
 
@@ -1470,6 +1495,18 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     | v :: _ -> lowerValue ctx v
                     | [] -> Low.Lit 0L
                 deliver itemCont (applyFrames (Low.ThrowWithUnwind(Low.Lit 0L, payloadAtom)) frames)
+            | LTransfer(siteId, liveArgs) ->
+                let stub = lowerTransferStub ctx siteId liveArgs
+                deliver itemCont (applyFrames stub frames)
+            | LGuard(cond, siteId, liveArgs, body) ->
+                let condAtom = lowerValue ctx cond
+                let stub = lowerTransferStub ctx siteId liveArgs
+                let branchClosures = copyKnownClosures ctx.KnownClosures
+                pushWithCse ctx cse branchClosures body (fun lowBody ->
+                    deliver itemCont (
+                        applyFrames
+                            (Low.CaseRawBool(condAtom, lowBody, stub))
+                            frames))
             | LHalt v ->
                 let atom = lowerValue ctx v
                 deliver itemCont (applyFrames (Low.Return(atom)) frames)
@@ -1714,6 +1751,7 @@ let lowerProgramWithBudget
             | Linearity.LLetJsPropGetDyn(_, _, _, body) | Linearity.LJsPropSetDyn(_, _, _, body)
             | Linearity.LLetJsNewArray(_, _, body)
             | Linearity.LLetFuncAddr(_, _, body) | Linearity.LLetICGet(_, _, _, _, body)
+            | Linearity.LGuard(_, _, _, body)
             | Linearity.LCall(_, _, _, body) | Linearity.LCallIndirect(_, _, _, body)
             | Linearity.LJsCall(_, _, _, body) | Linearity.LJsCallIndirect(_, _, _, body)
             | Linearity.LJsClosureCall(_, _, _, body)

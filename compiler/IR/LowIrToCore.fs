@@ -94,6 +94,7 @@ type LowCoreOp =
     | LowCallIndirect
     | LowCallDirect of addr: int64
     | LowTailCall of func: string
+    | LowTailJump
     | LowThrowWithUnwind
 
 let private widthBytes (w: Width) : int =
@@ -166,7 +167,7 @@ let private effectOfLowCoreOp (op: LowCoreOp) : EffectKind =
     | LowHeapLoad _ -> ReadMemory
     | LowHeapStore _ -> WriteMemory
     | LowHeapRecord _ -> Barrier
-    | LowCall _ | LowCallIndirect | LowCallDirect _ | LowTailCall _ | LowThrowWithUnwind -> Barrier
+    | LowCall _ | LowCallIndirect | LowCallDirect _ | LowTailCall _ | LowTailJump | LowThrowWithUnwind -> Barrier
 
 let private opTagOfLowCoreOp (op: LowCoreOp) : int =
     match op with
@@ -182,6 +183,7 @@ let private opTagOfLowCoreOp (op: LowCoreOp) : int =
     | LowCallIndirect -> 2700
     | LowCallDirect a -> 2800 + int (a &&& 0xFFFFL)
     | LowTailCall fn -> 2900 + (hash fn &&& 0xFFFF)
+    | LowTailJump -> 2925
     | LowThrowWithUnwind -> 2950
 
 let private lowCoreOpTraits : OpTraits<LowCoreOp> =
@@ -524,7 +526,7 @@ let private checkEligibility (pars: VReg list) (body: Expr) : bool * bool * bool
         | CaseRawBool(_, t, f) ->
             work.Push f
             work.Push t
-        | Return _ | TailCall _ | ThrowWithUnwind _ -> ()
+        | Return _ | TailCall _ | TailJump _ | ThrowWithUnwind _ -> ()
         | Goto tgt | GotoArgs(tgt, _) ->
             if definedLabels.Contains tgt then hasLoop <- true
         | Label(name, b) ->
@@ -831,6 +833,10 @@ let tryLowerToCore (pars: VReg list) (body: Expr) : SsaFunc<LowCoreOp> option =
                 | TailCall(fnName, args) ->
                     let argVs, _ = lowerAtoms curBid 0 args
                     emitInstr curBid (Custom (LowTailCall fnName)) VRegId.invalid argVs Barrier 0
+                    blocks.[curBid].Term <- Some (SsaTerm.Return ValueNone)
+                | TailJump target ->
+                    let tgtV, _ = lowerAtom curBid 0 target
+                    emitInstr curBid (Custom LowTailJump) VRegId.invalid [| tgtV |] Barrier 0
                     blocks.[curBid].Term <- Some (SsaTerm.Return ValueNone)
 
                 | CaseRawBool(cond, thn, els) ->
@@ -1159,6 +1165,10 @@ let private tryCoreToLowIr (pars: VReg list) (fn: SsaFunc<LowCoreOp>) : Expr opt
                     nIns > 0
                     && blk.Term = SsaTerm.Return ValueNone
                     && match blk.Instrs.[nIns - 1].Op with Custom (LowTailCall _) -> true | _ -> false
+                let lastIsTailJump =
+                    nIns > 0
+                    && blk.Term = SsaTerm.Return ValueNone
+                    && match blk.Instrs.[nIns - 1].Op with Custom LowTailJump -> true | _ -> false
                 let lastIsThrowUnwind =
                     nIns > 0
                     && blk.Term = Unreachable
@@ -1170,6 +1180,13 @@ let private tryCoreToLowIr (pars: VReg list) (fn: SsaFunc<LowCoreOp>) : Expr opt
                         | Custom (LowTailCall fnName) ->
                             nIns - 1, TailCall(fnName, tc.Args |> Array.map atomOf |> Array.toList)
                         | _ -> failwith "unreachable"
+                    elif lastIsTailJump then
+                        let tj = blk.Instrs.[nIns - 1]
+                        if tj.Args.Length = 1 then
+                            nIns - 1, TailJump(atomOf tj.Args.[0])
+                        else
+                            unsupported <- true
+                            nIns - 1, Return (Lit 0L)
                     elif lastIsThrowUnwind then
                         let tw = blk.Instrs.[nIns - 1]
                         if tw.Args.Length = 2 then

@@ -191,6 +191,7 @@ type SemispaceRuntime(semispaceBytes: int, ?poisonOldSpace: bool, ?literals: byt
         rewriteRoot64 (ctxAddr + 192L) // ExceptionValue
         rewriteRoot64 (ctxAddr + EmbedderStateRoot)
         rewriteRoot64 (ctxAddr + EmbedderModuleRoot)
+        Js.IR.TierTransferCore.visitActiveRoots rewriteRoot64
 
         // 3. Walk linked JIT safepoint root frames (exact bitmap -1 and args-area -2 frames).
         let mutable node = readCtx Context.GcRootSpillBase

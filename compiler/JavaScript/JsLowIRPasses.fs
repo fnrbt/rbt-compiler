@@ -948,7 +948,7 @@ let private foldJsExpr (expr: Expr) : Expr * OptimizeStats =
                 work.Push(FoldEnterPlain afterBody)
                 work.Push(FoldEnterPlain body)
 
-            | Return _ | Goto _ | Throw _ | ThrowWithUnwind _ ->
+            | Return _ | TailCall _ | TailJump _ | Goto _ | Throw _ | ThrowWithUnwind _ ->
                 results.Add e
 
             | _ ->
@@ -1086,9 +1086,9 @@ let private envWrites (expr: Expr) =
             work.Push body
         | MultiLabel blocks ->
             for (_, _, body) in blocks do work.Push body
-        | Return _ | Goto _ | GotoArgs _ -> ()
+        | Return _ | TailCall _ | TailJump _ | Goto _ | GotoArgs _ -> ()
         // Calls, ICs, other stores, allocs, and catch/throw are barriers.
-        | Call _ | TailCall _ | CallIndirect _ | CallDirect _
+        | Call _ | TailCall _ | TailJump _ | CallIndirect _ | CallDirect _
         | JsCall _ | JsCallIndirect _
         | LetICGet _ | LetICSet _
         | Store _ | HeapStore _
@@ -1498,7 +1498,7 @@ let private licmJsExpr (expr: Expr) : Expr * OptimizeStats =
                     for _, _, body in List.rev blocks do work.Push(LicmEnterBranch body)
                     work.Push enter
 
-            | Return _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
+            | Return _ | TailCall _ | TailJump _ | Goto _ | GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
                 results.Add e
 
     results.[0], { emptyStats with PrimitiveCseReuses = cseReuses; PrimitiveBindingsRemoved = removedSets }
