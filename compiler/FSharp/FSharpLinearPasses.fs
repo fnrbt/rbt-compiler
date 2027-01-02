@@ -2866,8 +2866,865 @@ let private runFreshAggregateElimination (prog: LProgram) : LProgram =
             aggregateStats.JoinContsScalarized
     optimized
 
+let private fbipInPlaceReuseEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_FBIP") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+
+let private fbipTraceEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_FBIP_STATS") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
+type private FbipStats = {
+    mutable LocalReuses: int64
+    mutable ContReuses: int64
+    mutable FnReuses: int64
+    mutable SetsSkipped: int64
+}
+
+let private isFbipCtor (ctor: string) (slotCount: int) : bool =
+    slotCount >= 1
+    && slotCount <= 8
+    && (isRecordOrTupleConstructorName ctor || isUnionConstructorName ctor)
+    && Js.IR.LowIR.isHeapRecordConstructorName ctor
+    && (let r = Js.IR.LowIR.heapRecord ctor
+        r.Kind = Js.IR.BuiltinMetadata.RecordSlots && r.RootMask = Some 0L)
+
+let private tryFbipSlotRead (prim: LPrim) (args: LValue list) : (Ident * int64) option =
+    match lprimBuiltinName prim, args with
+    | Some name, [LVar agg; LConst slot] when slot >= 0L ->
+        match Js.FSharpBackend.BuiltinNames.tryFreshAggregateProjectionShape name with
+        | Some Js.FSharpBackend.BuiltinNames.IndexedSlotProjection -> Some(agg, slot)
+        | _ ->
+            match name with
+            | "fsharp_compact_field_get"
+            | "fsharp_compact_field_get_smi"
+            | "fsharp_private_field_get_smi"
+            | "fsharp_private_field_get_smi_unchecked"
+            | "fsharp_private_immutable_field_get"
+            | "fsharp_private_immutable_field_get_raw"
+            | "fsharp_private_immutable_field_get_unchecked"
+            | "fsharp_private_immutable_field_get_smi" -> Some(agg, slot)
+            | _ -> None
+    | Some name, [LVar agg] ->
+        match name with
+        | "fsharp_union_tag" | "fsharp_private_union_tag" -> Some(agg, 0L)
+        | _ -> None
+    | _ -> None
+
+let private isFbipReadBuiltin (prim: LPrim) (args: LValue list) : Ident option =
+    tryFbipSlotRead prim args |> Option.map fst
+
+let private fbipSetBuiltin : LPrim =
+    LSemanticBuiltin { Domain = Js.IR.SemanticDomains.FSharpSemantics; Name = "fsharp_private_field_set_smi_unchecked" }
+
+let private fbipValueMentions (target: Ident) (v: LValue) : bool =
+    match v with
+    | LVar x -> x = target
+    | LConst _ -> false
+
+let private fbipValuesMention (target: Ident) (vs: LValue list) : bool =
+    vs |> List.exists (fbipValueMentions target)
+
+/// True iff `target` has any free occurrence in `expr` (respects shadowing).
+let private fbipExprMentions (target: Ident) (expr: LExpr) : bool =
+    let mutable found = false
+    let st = System.Collections.Generic.Stack<LExpr>()
+    st.Push expr
+    while not found && st.Count > 0 do
+        match st.Pop() with
+        | LLetVal(v, value, body) ->
+            if fbipValueMentions target value then found <- true
+            elif v <> target then st.Push body
+        | LLetPrim(v, _, args, body) ->
+            if fbipValuesMention target args then found <- true
+            elif v <> target then st.Push body
+        | LLetLoad(v, _, _, ptr, body) ->
+            if fbipValueMentions target ptr then found <- true
+            elif v <> target then st.Push body
+        | LStore(_, ptr, value, body) ->
+            if fbipValueMentions target ptr || fbipValueMentions target value then found <- true
+            else st.Push body
+        | LLetAllocBox(v, init, body) ->
+            if fbipValueMentions target init then found <- true
+            elif v <> target then st.Push body
+        | LLetLoadBox(v, bx, body) ->
+            if fbipValueMentions target bx then found <- true
+            elif v <> target then st.Push body
+        | LStoreBox(bx, value, body) ->
+            if fbipValueMentions target bx || fbipValueMentions target value then found <- true
+            else st.Push body
+        | LLetMakeClosure(v, _, caps, body) ->
+            if fbipValuesMention target caps then found <- true
+            elif v <> target then st.Push body
+        | LLetEnvGet(v, env, _, body) ->
+            if env = target then found <- true
+            elif v <> target then st.Push body
+        | LLetJsPropGet(v, obj, _, body) ->
+            if fbipValueMentions target obj then found <- true
+            elif v <> target then st.Push body
+        | LJsPropSet(obj, _, value, body) ->
+            if fbipValueMentions target obj || fbipValueMentions target value then found <- true
+            else st.Push body
+        | LLetJsPropGetDyn(v, obj, key, body) ->
+            if fbipValueMentions target obj || fbipValueMentions target key then found <- true
+            elif v <> target then st.Push body
+        | LJsPropSetDyn(obj, key, value, body) ->
+            if fbipValueMentions target obj || fbipValueMentions target key || fbipValueMentions target value then found <- true
+            else st.Push body
+        | LLetJsNewArray(v, elems, body) ->
+            if fbipValuesMention target elems then found <- true
+            elif v <> target then st.Push body
+        | LLetFuncAddr(v, _, body) ->
+            if v <> target then st.Push body
+        | LLetICGet(v, obj, _, _, body) ->
+            if fbipValueMentions target obj then found <- true
+            elif v <> target then st.Push body
+        | LLetCont(_, pars, _, cb, b) ->
+            if not (List.contains target pars) then st.Push cb
+            st.Push b
+        | LAppCont(_, args) ->
+            if fbipValuesMention target args then found <- true
+        | LIfTaggedBool(c, t, f) | LIfRawBool(c, t, f) ->
+            if fbipValueMentions target c then found <- true
+            else st.Push f; st.Push t
+        | LCall(v, _, args, body) | LJsCall(v, _, args, body) ->
+            if fbipValuesMention target args then found <- true
+            elif v <> target then st.Push body
+        | LCallIndirect(v, addr, args, body) | LJsCallIndirect(v, addr, args, body) ->
+            if fbipValueMentions target addr || fbipValuesMention target args then found <- true
+            elif v <> target then st.Push body
+        | LJsClosureCall(v, cl, args, body) | LInternalClosureCall(v, cl, args, body) ->
+            if fbipValueMentions target cl || fbipValuesMention target args then found <- true
+            elif v <> target then st.Push body
+        | LPushCatch(_, body) | LPopCatch body -> st.Push body
+        | LTry(b, catches, catchAll) ->
+            st.Push b
+            for _, pars, h in catches do
+                if not (List.contains target pars) then st.Push h
+            catchAll |> Option.iter st.Push
+        | LThrow(_, payload) ->
+            if fbipValuesMention target payload then found <- true
+        | LGuard(c, _, liveArgs, body) ->
+            if fbipValueMentions target c || fbipValuesMention target liveArgs then found <- true
+            else st.Push body
+        | LTransfer(_, liveArgs) ->
+            if fbipValuesMention target liveArgs then found <- true
+        | LHalt v ->
+            if fbipValueMentions target v then found <- true
+    found
+
+type private FbipCtorDef = {
+    CtorName: string
+    SlotCount: int
+    ScopeId: int
+}
+
+/// Collect non-duplicated fresh `gc=0` RecordSlots constructors, their defining scope ID,
+/// and total variable use counts across an expression.
+let private analyzeFbipExpr (expr: LExpr) =
+    let seenBinders = System.Collections.Generic.HashSet<Ident>()
+    let dupBinders = System.Collections.Generic.HashSet<Ident>()
+    let useCounts = System.Collections.Generic.Dictionary<Ident, int>()
+    let ctorDefs = System.Collections.Generic.Dictionary<Ident, FbipCtorDef>()
+    let noteBinder v =
+        if not (seenBinders.Add v) then dupBinders.Add v |> ignore
+    let noteVal = function
+        | LVar v ->
+            let cur = match useCounts.TryGetValue v with true, c -> c | false, _ -> 0
+            useCounts.[v] <- cur + 1
+        | LConst _ -> ()
+    let noteVals vs = for a in vs do noteVal a
+    let mutable nextScope = 1
+    let st = System.Collections.Generic.Stack<struct (LExpr * int)>()
+    st.Push(struct (expr, 0))
+    while st.Count > 0 do
+        let struct (node, scopeId) = st.Pop()
+        match node with
+        | LLetVal(v, value, body) -> noteBinder v; noteVal value; st.Push(struct (body, scopeId))
+        | LLetPrim(v, prim, args, body) ->
+            noteBinder v
+            noteVals args
+            match lprimBuiltinName prim with
+            | Some name when isFbipCtor name args.Length ->
+                ctorDefs.[v] <- { CtorName = name; SlotCount = args.Length; ScopeId = scopeId }
+            | _ -> ()
+            st.Push(struct (body, scopeId))
+        | LLetLoad(v, _, _, ptr, body) -> noteBinder v; noteVal ptr; st.Push(struct (body, scopeId))
+        | LStore(_, ptr, value, body) -> noteVal ptr; noteVal value; st.Push(struct (body, scopeId))
+        | LLetAllocBox(v, init, body) -> noteBinder v; noteVal init; st.Push(struct (body, scopeId))
+        | LLetLoadBox(v, bx, body) -> noteBinder v; noteVal bx; st.Push(struct (body, scopeId))
+        | LStoreBox(bx, value, body) -> noteVal bx; noteVal value; st.Push(struct (body, scopeId))
+        | LLetMakeClosure(v, _, caps, body) -> noteBinder v; noteVals caps; st.Push(struct (body, scopeId))
+        | LLetEnvGet(v, env, _, body) -> noteBinder v; noteVal (LVar env); st.Push(struct (body, scopeId))
+        | LLetJsPropGet(v, obj, _, body) -> noteBinder v; noteVal obj; st.Push(struct (body, scopeId))
+        | LJsPropSet(obj, _, value, body) -> noteVal obj; noteVal value; st.Push(struct (body, scopeId))
+        | LLetJsPropGetDyn(v, obj, key, body) -> noteBinder v; noteVal obj; noteVal key; st.Push(struct (body, scopeId))
+        | LJsPropSetDyn(obj, key, value, body) -> noteVal obj; noteVal key; noteVal value; st.Push(struct (body, scopeId))
+        | LLetJsNewArray(v, elems, body) -> noteBinder v; noteVals elems; st.Push(struct (body, scopeId))
+        | LLetFuncAddr(v, _, body) -> noteBinder v; st.Push(struct (body, scopeId))
+        | LLetICGet(v, obj, _, _, body) -> noteBinder v; noteVal obj; st.Push(struct (body, scopeId))
+        | LLetCont(_, pars, _, cb, b) ->
+            for p in pars do noteBinder p
+            let contScope = nextScope
+            nextScope <- nextScope + 1
+            st.Push(struct (b, scopeId))
+            st.Push(struct (cb, contScope))
+        | LAppCont(_, args) -> noteVals args
+        | LIfTaggedBool(c, t, f) | LIfRawBool(c, t, f) ->
+            noteVal c; st.Push(struct (f, scopeId)); st.Push(struct (t, scopeId))
+        | LCall(v, _, args, body) | LJsCall(v, _, args, body) ->
+            noteBinder v; noteVals args; st.Push(struct (body, scopeId))
+        | LCallIndirect(v, addr, args, body) | LJsCallIndirect(v, addr, args, body) ->
+            noteBinder v; noteVal addr; noteVals args; st.Push(struct (body, scopeId))
+        | LJsClosureCall(v, cl, args, body) | LInternalClosureCall(v, cl, args, body) ->
+            noteBinder v; noteVal cl; noteVals args; st.Push(struct (body, scopeId))
+        | LPushCatch(_, body) | LPopCatch body -> st.Push(struct (body, scopeId))
+        | LTry(b, catches, catchAll) ->
+            catchAll |> Option.iter (fun ca -> st.Push(struct (ca, scopeId)))
+            for _, pars, h in catches do
+                for p in pars do noteBinder p
+                st.Push(struct (h, scopeId))
+            st.Push(struct (b, scopeId))
+        | LThrow(_, payload) -> noteVals payload
+        | LGuard(c, _, liveArgs, body) -> noteVal c; noteVals liveArgs; st.Push(struct (body, scopeId))
+        | LTransfer(_, liveArgs) -> noteVals liveArgs
+        | LHalt v -> noteVal v
+    dupBinders, useCounts, ctorDefs
+
+/// Check whether `expr` uses `param` only in non-escaping slot reads, or passes it unchanged
+/// to a non-escaping reuse point (never aliasing it to another binding or escaping on a step).
+/// Note: used conservatively for validating loop/function params before rewriting.
+let private isFreshUniqueCtorArg (dupBinders: System.Collections.Generic.HashSet<Ident>) (useCounts: System.Collections.Generic.Dictionary<Ident, int>) (ctorDefs: System.Collections.Generic.Dictionary<Ident, FbipCtorDef>) (callScopeId: int) (arg: LValue) : FbipCtorDef option =
+    match arg with
+    | LVar v when not (dupBinders.Contains v) ->
+        match ctorDefs.TryGetValue v, useCounts.TryGetValue v with
+        | (true, def), (true, 1) when def.ScopeId = callScopeId -> Some def
+        | _ -> None
+    | _ -> None
+
+let private rewriteFbipBody
+    (stats: FbipStats)
+    (dupBinders: System.Collections.Generic.HashSet<Ident>)
+    (initialAvail: Map<Ident, string * int * bool>) // var -> (ctor, nSlots, isParam)
+    (expr: LExpr)
+    : LExpr * Set<Ident> = // rewritten expr, set of newAgg vars that reused a cell
+    let reusedVars = System.Collections.Generic.HashSet<Ident>()
+    let emitReuseWrites (oldAgg: Ident) (newArgs: LValue list) (reads: Map<Ident * int64, Ident>) (rest: LExpr) (newAgg: Ident) =
+        let revReads =
+            reads
+            |> Map.toSeq
+            |> Seq.choose (fun ((a, s), v) -> if a = oldAgg then Some(v, s) else None)
+            |> Map.ofSeq
+        let mutable body = LLetVal(newAgg, LVar oldAgg, rest)
+        let argsArr = List.toArray newArgs
+        for slot = argsArr.Length - 1 downto 0 do
+            let arg = argsArr.[slot]
+            let unchanged =
+                match arg with
+                | LVar v ->
+                    match Map.tryFind v revReads with
+                    | Some readSlot -> readSlot = int64 slot && not (dupBinders.Contains v)
+                    | None -> false
+                | LConst _ -> false
+            if unchanged then
+                stats.SetsSkipped <- stats.SetsSkipped + 1L
+            else
+                let ign = Ident.genStated "fbip_set" ValueKind.Value
+                body <- LLetPrim(ign, fbipSetBuiltin, [LVar oldAgg; LConst (int64 slot); arg], body)
+        body
+
+    let killVars (vs: LValue list) (avail: Map<Ident, string * int * bool>) =
+        vs |> List.fold (fun m a -> match a with LVar v -> Map.remove v m | LConst _ -> m) avail
+
+    let rebuildFrames (frames: ResizeArray<LExpr -> LExpr>) (terminal: LExpr) : LExpr =
+        let mutable acc = terminal
+        for i = frames.Count - 1 downto 0 do
+            acc <- frames.[i] acc
+        acc
+
+    // Iterative postorder walker: handles arbitrarily deep linear LExpr chains without overflowing.
+    let work = System.Collections.Generic.Stack<unit -> unit>()
+    let results = System.Collections.Generic.Stack<LExpr>()
+    let rec enqueue (avail0: Map<Ident, string * int * bool>) (reads0: Map<Ident * int64, Ident>) (node0: LExpr) =
+        work.Push(fun () ->
+            let frames = ResizeArray<LExpr -> LExpr>()
+            let mutable avail = avail0
+            let mutable reads = reads0
+            let mutable cur = node0
+            let mutable scanning = true
+            while scanning do
+                match cur with
+                | LLetVal(v, value, body) ->
+                    avail <-
+                        match value with
+                        | LVar s -> Map.remove s avail |> Map.remove v
+                        | LConst _ -> Map.remove v avail
+                    let v, value = v, value
+                    frames.Add(fun b -> LLetVal(v, value, b))
+                    cur <- body
+                | LLetPrim(v, prim, args, body) ->
+                    match lprimBuiltinName prim with
+                    | Some name when isFbipCtor name args.Length ->
+                        let availAfterArgs = killVars args avail
+                        let candidate =
+                            availAfterArgs
+                            |> Map.toSeq
+                            |> Seq.tryFind (fun (oldAgg, (oldCtor, oldN, _)) ->
+                                oldCtor = name
+                                && oldN = args.Length
+                                && oldAgg <> v
+                                && not (fbipExprMentions oldAgg body))
+                        match candidate with
+                        | Some(oldAgg, (_, _, isParam)) ->
+                            if isParam then stats.ContReuses <- stats.ContReuses + 1L
+                            else stats.LocalReuses <- stats.LocalReuses + 1L
+                            reusedVars.Add v |> ignore
+                            avail <- Map.remove oldAgg availAfterArgs |> Map.remove v
+                            let readsSnap = reads
+                            let argsSnap = args
+                            frames.Add(fun b -> emitReuseWrites oldAgg argsSnap readsSnap b v)
+                            cur <- body
+                        | None ->
+                            avail <-
+                                if not (dupBinders.Contains v) then Map.add v (name, args.Length, false) availAfterArgs
+                                else Map.remove v availAfterArgs
+                            frames.Add(fun b -> LLetPrim(v, prim, args, b))
+                            cur <- body
+                    | _ ->
+                        match tryFbipSlotRead prim args with
+                        | Some(agg, slot) when Map.containsKey agg avail ->
+                            if not (dupBinders.Contains v) then
+                                reads <- Map.add (agg, slot) v reads
+                            avail <- Map.remove v avail
+                            frames.Add(fun b -> LLetPrim(v, prim, args, b))
+                            cur <- body
+                        | _ ->
+                            avail <- killVars args avail |> Map.remove v
+                            frames.Add(fun b -> LLetPrim(v, prim, args, b))
+                            cur <- body
+                | LLetLoad(v, w, k, ptr, body) ->
+                    avail <- killVars [ptr] avail |> Map.remove v
+                    frames.Add(fun b -> LLetLoad(v, w, k, ptr, b))
+                    cur <- body
+                | LStore(w, ptr, value, body) ->
+                    avail <- killVars [ptr; value] avail
+                    frames.Add(fun b -> LStore(w, ptr, value, b))
+                    cur <- body
+                | LLetAllocBox(v, init, body) ->
+                    avail <- killVars [init] avail |> Map.remove v
+                    frames.Add(fun b -> LLetAllocBox(v, init, b))
+                    cur <- body
+                | LLetLoadBox(v, bx, body) ->
+                    avail <- killVars [bx] avail |> Map.remove v
+                    frames.Add(fun b -> LLetLoadBox(v, bx, b))
+                    cur <- body
+                | LStoreBox(bx, value, body) ->
+                    avail <- killVars [bx; value] avail
+                    frames.Add(fun b -> LStoreBox(bx, value, b))
+                    cur <- body
+                | LLetMakeClosure(v, fn, caps, body) ->
+                    avail <- killVars caps avail |> Map.remove v
+                    frames.Add(fun b -> LLetMakeClosure(v, fn, caps, b))
+                    cur <- body
+                | LLetEnvGet(v, env, slot, body) ->
+                    avail <- Map.remove env avail |> Map.remove v
+                    frames.Add(fun b -> LLetEnvGet(v, env, slot, b))
+                    cur <- body
+                | LLetJsPropGet(v, obj, prop, body) ->
+                    avail <- killVars [obj] avail |> Map.remove v
+                    frames.Add(fun b -> LLetJsPropGet(v, obj, prop, b))
+                    cur <- body
+                | LJsPropSet(obj, prop, value, body) ->
+                    avail <- killVars [obj; value] avail
+                    frames.Add(fun b -> LJsPropSet(obj, prop, value, b))
+                    cur <- body
+                | LLetJsPropGetDyn(v, obj, key, body) ->
+                    avail <- killVars [obj; key] avail |> Map.remove v
+                    frames.Add(fun b -> LLetJsPropGetDyn(v, obj, key, b))
+                    cur <- body
+                | LJsPropSetDyn(obj, key, value, body) ->
+                    avail <- killVars [obj; key; value] avail
+                    frames.Add(fun b -> LJsPropSetDyn(obj, key, value, b))
+                    cur <- body
+                | LLetJsNewArray(v, elems, body) ->
+                    avail <- killVars elems avail |> Map.remove v
+                    frames.Add(fun b -> LLetJsNewArray(v, elems, b))
+                    cur <- body
+                | LLetFuncAddr(v, fn, body) ->
+                    avail <- Map.remove v avail
+                    frames.Add(fun b -> LLetFuncAddr(v, fn, b))
+                    cur <- body
+                | LLetICGet(v, obj, h, a, body) ->
+                    avail <- killVars [obj] avail |> Map.remove v
+                    frames.Add(fun b -> LLetICGet(v, obj, h, a, b))
+                    cur <- body
+                | LCall(v, fn, args, body) ->
+                    avail <- killVars args avail |> Map.remove v
+                    frames.Add(fun b -> LCall(v, fn, args, b))
+                    cur <- body
+                | LCallIndirect(v, addr, args, body) ->
+                    avail <- killVars (addr :: args) avail |> Map.remove v
+                    frames.Add(fun b -> LCallIndirect(v, addr, args, b))
+                    cur <- body
+                | LJsCall(v, fn, args, body) ->
+                    avail <- killVars args avail |> Map.remove v
+                    frames.Add(fun b -> LJsCall(v, fn, args, b))
+                    cur <- body
+                | LJsCallIndirect(v, addr, args, body) ->
+                    avail <- killVars (addr :: args) avail |> Map.remove v
+                    frames.Add(fun b -> LJsCallIndirect(v, addr, args, b))
+                    cur <- body
+                | LJsClosureCall(v, cl, args, body) ->
+                    avail <- killVars (cl :: args) avail |> Map.remove v
+                    frames.Add(fun b -> LJsClosureCall(v, cl, args, b))
+                    cur <- body
+                | LInternalClosureCall(v, cl, args, body) ->
+                    avail <- killVars (cl :: args) avail |> Map.remove v
+                    frames.Add(fun b -> LInternalClosureCall(v, cl, args, b))
+                    cur <- body
+                | LPushCatch(h, body) ->
+                    frames.Add(fun b -> LPushCatch(h, b))
+                    cur <- body
+                | LPopCatch body ->
+                    frames.Add(fun b -> LPopCatch b)
+                    cur <- body
+                | LGuard(c, site, liveArgs, body) ->
+                    avail <- killVars (c :: liveArgs) avail
+                    frames.Add(fun b -> LGuard(c, site, liveArgs, b))
+                    cur <- body
+                | _ ->
+                    scanning <- false
+
+            match cur with
+            | LLetCont(k, pars, kind, cb, b) ->
+                let availForBody =
+                    avail |> Map.filter (fun agg _ -> not (fbipExprMentions agg cb))
+                work.Push(fun () ->
+                    let b' = results.Pop()
+                    let cb' = results.Pop()
+                    results.Push(rebuildFrames frames (LLetCont(k, pars, kind, cb', b'))))
+                enqueue availForBody reads b
+                enqueue Map.empty Map.empty cb
+            | LIfTaggedBool(c, t, f) ->
+                let avail' = killVars [c] avail
+                work.Push(fun () ->
+                    let f' = results.Pop()
+                    let t' = results.Pop()
+                    results.Push(rebuildFrames frames (LIfTaggedBool(c, t', f'))))
+                enqueue avail' reads f
+                enqueue avail' reads t
+            | LIfRawBool(c, t, f) ->
+                let avail' = killVars [c] avail
+                work.Push(fun () ->
+                    let f' = results.Pop()
+                    let t' = results.Pop()
+                    results.Push(rebuildFrames frames (LIfRawBool(c, t', f'))))
+                enqueue avail' reads f
+                enqueue avail' reads t
+            | LTry(b, catches, catchAll) ->
+                let hasCa = catchAll.IsSome
+                let nCatches = catches.Length
+                work.Push(fun () ->
+                    let ca' = if hasCa then Some(results.Pop()) else None
+                    let mutable cs' = []
+                    for i = nCatches - 1 downto 0 do
+                        let t, ps, _ = catches.[i]
+                        cs' <- (t, ps, results.Pop()) :: cs'
+                    let b' = results.Pop()
+                    results.Push(rebuildFrames frames (LTry(b', cs', ca'))))
+                match catchAll with
+                | Some ca -> enqueue Map.empty Map.empty ca
+                | None -> ()
+                for i = nCatches - 1 downto 0 do
+                    let _, _, h = catches.[i]
+                    enqueue Map.empty Map.empty h
+                enqueue Map.empty Map.empty b
+            | terminal ->
+                results.Push(rebuildFrames frames terminal))
+
+    enqueue initialAvail Map.empty expr
+    while work.Count > 0 do (work.Pop())()
+    let rewritten = results.Pop()
+    rewritten, (Set.ofSeq reusedVars)
+
+/// Rewrite unique loop-carried `LLetCont` parameters where every non-self incoming edge
+/// passes a fresh dead `gc=0` `RecordSlots(N)` of identical ctor & scope, and every self
+/// backedge passes either `p` or a rewritten cell that reused `p`.
+let private rewriteFbipContParams (stats: FbipStats) (rootExpr: LExpr) : LExpr =
+    let hasCont =
+        let mutable found = false
+        let st = System.Collections.Generic.Stack<LExpr>()
+        st.Push rootExpr
+        while not found && st.Count > 0 do
+            match st.Pop() with
+            | LLetCont _ -> found <- true
+            | LIfTaggedBool(_, t, f) | LIfRawBool(_, t, f) -> st.Push f; st.Push t
+            | LTry(tb, cs, ca) ->
+                ca |> Option.iter st.Push
+                for _, _, h in cs do st.Push h
+                st.Push tb
+            | LLetVal(_, _, bb) | LLetPrim(_, _, _, bb) | LLetLoad(_, _, _, _, bb)
+            | LStore(_, _, _, bb) | LLetAllocBox(_, _, bb) | LLetLoadBox(_, _, bb)
+            | LStoreBox(_, _, bb) | LLetMakeClosure(_, _, _, bb) | LLetEnvGet(_, _, _, bb)
+            | LLetJsPropGet(_, _, _, bb) | LJsPropSet(_, _, _, bb)
+            | LLetJsPropGetDyn(_, _, _, bb) | LJsPropSetDyn(_, _, _, bb)
+            | LLetJsNewArray(_, _, bb) | LLetFuncAddr(_, _, bb) | LLetICGet(_, _, _, _, bb)
+            | LCall(_, _, _, bb) | LCallIndirect(_, _, _, bb) | LJsCall(_, _, _, bb)
+            | LJsCallIndirect(_, _, _, bb) | LJsClosureCall(_, _, _, bb)
+            | LInternalClosureCall(_, _, _, bb) | LPushCatch(_, bb) | LPopCatch bb
+            | LGuard(_, _, _, bb) -> st.Push bb
+            | LAppCont _ | LThrow _ | LTransfer _ | LHalt _ -> ()
+        found
+    if not hasCont then rootExpr
+    else
+    let dupBinders, useCounts, ctorDefs = analyzeFbipExpr rootExpr
+    let nextScopeRef = ref 1
+    let rebuildFrames (frames: ResizeArray<LExpr -> LExpr>) (terminal: LExpr) : LExpr =
+        let mutable acc = terminal
+        for i = frames.Count - 1 downto 0 do
+            acc <- frames.[i] acc
+        acc
+    let finalizeLetCont (scopeId: int) (k: Ident) (pars: Ident list) (kind: LambdaKind) (cb1: LExpr) (body1: LExpr) =
+        let mutable chosenAvail = Map.empty<Ident, string * int * bool>
+        let entryCalls = ResizeArray<LValue list>()
+        let backCalls = ResizeArray<LValue list>()
+        let mutable badArity = false
+        let scanApps (target: ResizeArray<LValue list>) (e: LExpr) =
+            let st = System.Collections.Generic.Stack<LExpr>()
+            st.Push e
+            while st.Count > 0 do
+                match st.Pop() with
+                | LAppCont(c, args) when c = k ->
+                    if args.Length <> pars.Length then badArity <- true
+                    else target.Add args
+                | LLetCont(_, _, _, ccb, bb) -> st.Push bb; st.Push ccb
+                | LIfTaggedBool(_, t, f) | LIfRawBool(_, t, f) -> st.Push f; st.Push t
+                | LTry(tb, cs, ca) ->
+                    ca |> Option.iter st.Push
+                    for _, _, h in cs do st.Push h
+                    st.Push tb
+                | LLetVal(_, _, bb) | LLetPrim(_, _, _, bb) | LLetLoad(_, _, _, _, bb)
+                | LStore(_, _, _, bb) | LLetAllocBox(_, _, bb) | LLetLoadBox(_, _, bb)
+                | LStoreBox(_, _, bb) | LLetMakeClosure(_, _, _, bb) | LLetEnvGet(_, _, _, bb)
+                | LLetJsPropGet(_, _, _, bb) | LJsPropSet(_, _, _, bb)
+                | LLetJsPropGetDyn(_, _, _, bb) | LJsPropSetDyn(_, _, _, bb)
+                | LLetJsNewArray(_, _, bb) | LLetFuncAddr(_, _, bb) | LLetICGet(_, _, _, _, bb)
+                | LCall(_, _, _, bb) | LCallIndirect(_, _, _, bb) | LJsCall(_, _, _, bb)
+                | LJsCallIndirect(_, _, _, bb) | LJsClosureCall(_, _, _, bb)
+                | LInternalClosureCall(_, _, _, bb) | LPushCatch(_, bb) | LPopCatch bb
+                | LGuard(_, _, _, bb) -> st.Push bb
+                | LAppCont _ | LThrow _ | LTransfer _ | LHalt _ -> ()
+        scanApps entryCalls body1
+        scanApps backCalls cb1
+        let mutable kIsCatchHandler = false
+        let checkCatch (e: LExpr) =
+            let st = System.Collections.Generic.Stack<LExpr>()
+            st.Push e
+            while not kIsCatchHandler && st.Count > 0 do
+                match st.Pop() with
+                | LPushCatch(h, bb) ->
+                    if h = k then kIsCatchHandler <- true
+                    else st.Push bb
+                | LLetCont(_, _, _, ccb, bb) -> st.Push bb; st.Push ccb
+                | LIfTaggedBool(_, t, f) | LIfRawBool(_, t, f) -> st.Push f; st.Push t
+                | LTry(tb, cs, ca) ->
+                    ca |> Option.iter st.Push
+                    for _, _, h in cs do st.Push h
+                    st.Push tb
+                | LLetVal(_, _, bb) | LLetPrim(_, _, _, bb) | LLetLoad(_, _, _, _, bb)
+                | LStore(_, _, _, bb) | LLetAllocBox(_, _, bb) | LLetLoadBox(_, _, bb)
+                | LStoreBox(_, _, bb) | LLetMakeClosure(_, _, _, bb) | LLetEnvGet(_, _, _, bb)
+                | LLetJsPropGet(_, _, _, bb) | LJsPropSet(_, _, _, bb)
+                | LLetJsPropGetDyn(_, _, _, bb) | LJsPropSetDyn(_, _, _, bb)
+                | LLetJsNewArray(_, _, bb) | LLetFuncAddr(_, _, bb) | LLetICGet(_, _, _, _, bb)
+                | LCall(_, _, _, bb) | LCallIndirect(_, _, _, bb) | LJsCall(_, _, _, bb)
+                | LJsCallIndirect(_, _, _, bb) | LJsClosureCall(_, _, _, bb)
+                | LInternalClosureCall(_, _, _, bb) | LPopCatch bb
+                | LGuard(_, _, _, bb) -> st.Push bb
+                | LAppCont _ | LThrow _ | LTransfer _ | LHalt _ -> ()
+        checkCatch body1
+        checkCatch cb1
+        if not badArity && not kIsCatchHandler && entryCalls.Count > 0 then
+            let entryArgsWithScope = ResizeArray<int * LValue list>()
+            let scanEntryScopes curScope e =
+                let st = System.Collections.Generic.Stack<struct (LExpr * int)>()
+                st.Push(struct (e, curScope))
+                while st.Count > 0 do
+                    let struct (node, sc) = st.Pop()
+                    match node with
+                    | LAppCont(c, args) when c = k -> entryArgsWithScope.Add(sc, args)
+                    | LLetCont(_, _, _, ccb, bb) ->
+                        st.Push(struct (bb, sc))
+                        st.Push(struct (ccb, -1))
+                    | LIfTaggedBool(_, t, f) | LIfRawBool(_, t, f) ->
+                        st.Push(struct (f, sc)); st.Push(struct (t, sc))
+                    | LTry(tb, cs, ca) ->
+                        ca |> Option.iter (fun c -> st.Push(struct (c, sc)))
+                        for _, _, h in cs do st.Push(struct (h, sc))
+                        st.Push(struct (tb, sc))
+                    | LLetVal(_, _, bb) | LLetPrim(_, _, _, bb) | LLetLoad(_, _, _, _, bb)
+                    | LStore(_, _, _, bb) | LLetAllocBox(_, _, bb) | LLetLoadBox(_, _, bb)
+                    | LStoreBox(_, _, bb) | LLetMakeClosure(_, _, _, bb) | LLetEnvGet(_, _, _, bb)
+                    | LLetJsPropGet(_, _, _, bb) | LJsPropSet(_, _, _, bb)
+                    | LLetJsPropGetDyn(_, _, _, bb) | LJsPropSetDyn(_, _, _, bb)
+                    | LLetJsNewArray(_, _, bb) | LLetFuncAddr(_, _, bb) | LLetICGet(_, _, _, _, bb)
+                    | LCall(_, _, _, bb) | LCallIndirect(_, _, _, bb) | LJsCall(_, _, _, bb)
+                    | LJsCallIndirect(_, _, _, bb) | LJsClosureCall(_, _, _, bb)
+                    | LInternalClosureCall(_, _, _, bb) | LPushCatch(_, bb) | LPopCatch bb
+                    | LGuard(_, _, _, bb) -> st.Push(struct (bb, sc))
+                    | LAppCont _ | LThrow _ | LTransfer _ | LHalt _ -> ()
+            scanEntryScopes scopeId body1
+            pars |> List.iteri (fun pIdx p ->
+                if not (dupBinders.Contains p) then
+                    let mutable commonCtor : (string * int) option = Some("", -1)
+                    let mutable ok = true
+                    for sc, args in entryArgsWithScope do
+                        if sc < 0 then ok <- false
+                        else
+                            match isFreshUniqueCtorArg dupBinders useCounts ctorDefs sc args.[pIdx] with
+                            | Some def ->
+                                match commonCtor with
+                                | Some("", -1) -> commonCtor <- Some(def.CtorName, def.SlotCount)
+                                | Some(c, n) when c = def.CtorName && n = def.SlotCount -> ()
+                                | _ -> ok <- false
+                            | None -> ok <- false
+                    if ok then
+                        match commonCtor with
+                        | Some(ctor, nSlots) when nSlots >= 1 ->
+                            let _, reusedSet = rewriteFbipBody { LocalReuses = 0L; ContReuses = 0L; FnReuses = 0L; SetsSkipped = 0L } dupBinders (Map.ofList [p, (ctor, nSlots, true)]) cb1
+                            let backOk =
+                                backCalls |> Seq.forall (fun args ->
+                                    let selfArgOk =
+                                        match args.[pIdx] with
+                                        | LVar v -> v = p || reusedSet.Contains v
+                                        | LConst _ -> false
+                                    let noOtherAlias =
+                                        args |> List.mapi (fun j a ->
+                                            j = pIdx || match a with LVar v -> v <> p && not (reusedSet.Contains v) | LConst _ -> true)
+                                             |> List.forall id
+                                    selfArgOk && noOtherAlias)
+                            if backOk && not reusedSet.IsEmpty then
+                                chosenAvail <- Map.add p (ctor, nSlots, true) chosenAvail
+                        | _ -> ())
+        let cbFinal =
+            if Map.isEmpty chosenAvail then cb1
+            else
+                let rewritten, _ = rewriteFbipBody stats dupBinders chosenAvail cb1
+                rewritten
+        LLetCont(k, pars, kind, cbFinal, body1)
+
+    let work = System.Collections.Generic.Stack<unit -> unit>()
+    let results = System.Collections.Generic.Stack<LExpr>()
+    let rec enqueue (scopeId: int) (node0: LExpr) =
+        work.Push(fun () ->
+            let frames = ResizeArray<LExpr -> LExpr>()
+            let mutable cur = node0
+            let mutable scanning = true
+            while scanning do
+                match cur with
+                | LLetVal(v, value, b) -> frames.Add(fun x -> LLetVal(v, value, x)); cur <- b
+                | LLetPrim(v, p, args, b) -> frames.Add(fun x -> LLetPrim(v, p, args, x)); cur <- b
+                | LLetLoad(v, w, k, ptr, b) -> frames.Add(fun x -> LLetLoad(v, w, k, ptr, x)); cur <- b
+                | LStore(w, ptr, v, b) -> frames.Add(fun x -> LStore(w, ptr, v, x)); cur <- b
+                | LLetAllocBox(v, init, b) -> frames.Add(fun x -> LLetAllocBox(v, init, x)); cur <- b
+                | LLetLoadBox(v, bx, b) -> frames.Add(fun x -> LLetLoadBox(v, bx, x)); cur <- b
+                | LStoreBox(bx, v, b) -> frames.Add(fun x -> LStoreBox(bx, v, x)); cur <- b
+                | LLetMakeClosure(v, fn, caps, b) -> frames.Add(fun x -> LLetMakeClosure(v, fn, caps, x)); cur <- b
+                | LLetEnvGet(v, env, slot, b) -> frames.Add(fun x -> LLetEnvGet(v, env, slot, x)); cur <- b
+                | LLetJsPropGet(v, obj, prop, b) -> frames.Add(fun x -> LLetJsPropGet(v, obj, prop, x)); cur <- b
+                | LJsPropSet(obj, prop, v, b) -> frames.Add(fun x -> LJsPropSet(obj, prop, v, x)); cur <- b
+                | LLetJsPropGetDyn(v, obj, key, b) -> frames.Add(fun x -> LLetJsPropGetDyn(v, obj, key, x)); cur <- b
+                | LJsPropSetDyn(obj, key, v, b) -> frames.Add(fun x -> LJsPropSetDyn(obj, key, v, x)); cur <- b
+                | LLetJsNewArray(v, elems, b) -> frames.Add(fun x -> LLetJsNewArray(v, elems, x)); cur <- b
+                | LLetFuncAddr(v, fn, b) -> frames.Add(fun x -> LLetFuncAddr(v, fn, x)); cur <- b
+                | LLetICGet(v, obj, h, a, b) -> frames.Add(fun x -> LLetICGet(v, obj, h, a, x)); cur <- b
+                | LCall(v, fn, args, b) -> frames.Add(fun x -> LCall(v, fn, args, x)); cur <- b
+                | LCallIndirect(v, addr, args, b) -> frames.Add(fun x -> LCallIndirect(v, addr, args, x)); cur <- b
+                | LJsCall(v, fn, args, b) -> frames.Add(fun x -> LJsCall(v, fn, args, x)); cur <- b
+                | LJsCallIndirect(v, addr, args, b) -> frames.Add(fun x -> LJsCallIndirect(v, addr, args, x)); cur <- b
+                | LJsClosureCall(v, cl, args, b) -> frames.Add(fun x -> LJsClosureCall(v, cl, args, x)); cur <- b
+                | LInternalClosureCall(v, cl, args, b) -> frames.Add(fun x -> LInternalClosureCall(v, cl, args, x)); cur <- b
+                | LPushCatch(h, b) -> frames.Add(fun x -> LPushCatch(h, x)); cur <- b
+                | LPopCatch b -> frames.Add(fun x -> LPopCatch x); cur <- b
+                | LGuard(c, site, liveArgs, b) -> frames.Add(fun x -> LGuard(c, site, liveArgs, x)); cur <- b
+                | _ -> scanning <- false
+
+            match cur with
+            | LLetCont(k, pars, kind, cb, body) ->
+                let contScope = nextScopeRef.Value
+                nextScopeRef.Value <- contScope + 1
+                work.Push(fun () ->
+                    let body1 = results.Pop()
+                    let cb1 = results.Pop()
+                    results.Push(rebuildFrames frames (finalizeLetCont scopeId k pars kind cb1 body1)))
+                enqueue scopeId body
+                enqueue contScope cb
+            | LIfTaggedBool(c, t, f) ->
+                work.Push(fun () ->
+                    let f' = results.Pop()
+                    let t' = results.Pop()
+                    results.Push(rebuildFrames frames (LIfTaggedBool(c, t', f'))))
+                enqueue scopeId f
+                enqueue scopeId t
+            | LIfRawBool(c, t, f) ->
+                work.Push(fun () ->
+                    let f' = results.Pop()
+                    let t' = results.Pop()
+                    results.Push(rebuildFrames frames (LIfRawBool(c, t', f'))))
+                enqueue scopeId f
+                enqueue scopeId t
+            | LTry(b, catches, catchAll) ->
+                let hasCa = catchAll.IsSome
+                let nCatches = catches.Length
+                work.Push(fun () ->
+                    let ca' = if hasCa then Some(results.Pop()) else None
+                    let mutable cs' = []
+                    for i = nCatches - 1 downto 0 do
+                        let t, ps, _ = catches.[i]
+                        cs' <- (t, ps, results.Pop()) :: cs'
+                    let b' = results.Pop()
+                    results.Push(rebuildFrames frames (LTry(b', cs', ca'))))
+                match catchAll with
+                | Some ca -> enqueue scopeId ca
+                | None -> ()
+                for i = nCatches - 1 downto 0 do
+                    let _, _, h = catches.[i]
+                    enqueue scopeId h
+                enqueue scopeId b
+            | terminal ->
+                results.Push(rebuildFrames frames terminal))
+
+    enqueue 0 rootExpr
+    while work.Count > 0 do (work.Pop())()
+    results.Pop()
+
+let private runFbipInPlaceReuse (prog: LProgram) : LProgram =
+    if not (fbipInPlaceReuseEnabled ()) then prog
+    else
+        let stats = { LocalReuses = 0L; ContReuses = 0L; FnReuses = 0L; SetsSkipped = 0L }
+        let analysis = Linearity.analyzeProgram prog
+        let funsArr = List.toArray prog.Functions
+        let funByName = System.Collections.Generic.Dictionary<Ident, int>(funsArr.Length)
+        let dupFunNames = System.Collections.Generic.HashSet<Ident>()
+        for i = 0 to funsArr.Length - 1 do
+            if not (funByName.TryAdd(funsArr.[i].Name, i)) then
+                dupFunNames.Add funsArr.[i].Name |> ignore
+
+        // Collect all direct LCall sites for case (b2): unique closed-world non-escaping fn params.
+        let extCallArgs = Array.init funsArr.Length (fun _ -> ResizeArray<int * int * LValue list>()) // (callerIdx, scopeId, args)
+        let selfCallArgs = Array.init funsArr.Length (fun _ -> ResizeArray<LValue list * LExpr>()) // (args, afterCall)
+        let badArity = Array.create funsArr.Length false
+        let scanCalls callerIdx expr =
+            let st = System.Collections.Generic.Stack<struct (LExpr * int)>()
+            st.Push(struct (expr, 0))
+            while st.Count > 0 do
+                let struct (node, sc) = st.Pop()
+                match node with
+                | LCall(_, fn, args, body) ->
+                    match funByName.TryGetValue fn with
+                    | true, fi ->
+                        if args.Length <> funsArr.[fi].Params.Length then badArity.[fi] <- true
+                        elif fi = callerIdx then selfCallArgs.[fi].Add(args, body)
+                        else extCallArgs.[fi].Add(callerIdx, sc, args)
+                    | false, _ -> ()
+                    st.Push(struct (body, sc))
+                | LLetCont(_, _, _, cb, b) ->
+                    st.Push(struct (b, sc))
+                    st.Push(struct (cb, -1))
+                | LIfTaggedBool(_, t, f) | LIfRawBool(_, t, f) ->
+                    st.Push(struct (f, sc)); st.Push(struct (t, sc))
+                | LTry(tb, cs, ca) ->
+                    ca |> Option.iter (fun c -> st.Push(struct (c, sc)))
+                    for _, _, h in cs do st.Push(struct (h, sc))
+                    st.Push(struct (tb, sc))
+                | LLetVal(_, _, bb) | LLetPrim(_, _, _, bb) | LLetLoad(_, _, _, _, bb)
+                | LStore(_, _, _, bb) | LLetAllocBox(_, _, bb) | LLetLoadBox(_, _, bb)
+                | LStoreBox(_, _, bb) | LLetMakeClosure(_, _, _, bb) | LLetEnvGet(_, _, _, bb)
+                | LLetJsPropGet(_, _, _, bb) | LJsPropSet(_, _, _, bb)
+                | LLetJsPropGetDyn(_, _, _, bb) | LJsPropSetDyn(_, _, _, bb)
+                | LLetJsNewArray(_, _, bb) | LLetFuncAddr(_, _, bb) | LLetICGet(_, _, _, _, bb)
+                | LCallIndirect(_, _, _, bb) | LJsCall(_, _, _, bb)
+                | LJsCallIndirect(_, _, _, bb) | LJsClosureCall(_, _, _, bb)
+                | LInternalClosureCall(_, _, _, bb) | LPushCatch(_, bb) | LPopCatch bb
+                | LGuard(_, _, _, bb) -> st.Push(struct (bb, sc))
+                | LAppCont _ | LThrow _ | LTransfer _ | LHalt _ -> ()
+        scanCalls -1 prog.Main
+        for i = 0 to funsArr.Length - 1 do scanCalls i funsArr.[i].Body
+
+        let mainDup, mainUses, mainCtors = analyzeFbipExpr prog.Main
+        let fnAnalyses = Array.init funsArr.Length (fun i -> analyzeFbipExpr funsArr.[i].Body)
+
+        // Rewrite functions: (a) local, (b) LLetCont loop params, (b2) unique closed-world fn params.
+        let newFuns =
+            funsArr
+            |> Array.mapi (fun i f ->
+                let dupB, _, _ = fnAnalyses.[i]
+                let mutable paramAvail = Map.empty<Ident, string * int * bool>
+                if not badArity.[i]
+                   && extCallArgs.[i].Count > 0
+                   && not (dupFunNames.Contains f.Name)
+                   && not (analysis.FuncEscapes.Contains f.Name)
+                   && not f.Conv.HasThis && not f.Conv.HasEnv
+                   && not (Js.IR.CpsOptimize.keepOutOfLine f.Name) then
+                    f.Params |> List.iteri (fun pIdx p ->
+                        if not (dupB.Contains p) then
+                            let mutable common : (string * int) option = Some("", -1)
+                            let mutable ok = true
+                            for callerIdx, sc, args in extCallArgs.[i] do
+                                if sc < 0 then ok <- false
+                                else
+                                    let cDup, cUses, cCtors =
+                                        if callerIdx = -1 then mainDup, mainUses, mainCtors
+                                        else fnAnalyses.[callerIdx]
+                                    match isFreshUniqueCtorArg cDup cUses cCtors sc args.[pIdx] with
+                                    | Some def ->
+                                        match common with
+                                        | Some("", -1) -> common <- Some(def.CtorName, def.SlotCount)
+                                        | Some(c, n) when c = def.CtorName && n = def.SlotCount -> ()
+                                        | _ -> ok <- false
+                                    | None -> ok <- false
+                            if ok then
+                                match common with
+                                | Some(ctor, nSlots) when nSlots >= 1 ->
+                                    let dummyStats = { LocalReuses = 0L; ContReuses = 0L; FnReuses = 0L; SetsSkipped = 0L }
+                                    let _, reusedSet = rewriteFbipBody dummyStats dupB (Map.ofList [p, (ctor, nSlots, true)]) f.Body
+                                    let selfOk =
+                                        selfCallArgs.[i] |> Seq.forall (fun (args, afterCall) ->
+                                            let selfArgOk =
+                                                match args.[pIdx] with
+                                                | LVar v -> v = p || reusedSet.Contains v
+                                                | LConst _ -> false
+                                            let noOtherAlias =
+                                                args |> List.mapi (fun j a ->
+                                                    j = pIdx || match a with LVar v -> v <> p && not (reusedSet.Contains v) | LConst _ -> true)
+                                                     |> List.forall id
+                                            not (fbipExprMentions p afterCall) && selfArgOk && noOtherAlias)
+                                    if selfOk && not reusedSet.IsEmpty then
+                                        paramAvail <- Map.add p (ctor, nSlots, true) paramAvail
+                                | _ -> ())
+                let body1 =
+                    let b, _ = rewriteFbipBody stats dupB paramAvail f.Body
+                    if not (Map.isEmpty paramAvail) then
+                        stats.FnReuses <- stats.FnReuses + int64 (Map.count paramAvail)
+                    b
+                let body2 = rewriteFbipContParams stats body1
+                { f with Body = body2 })
+            |> Array.toList
+
+        let main1, _ = rewriteFbipBody stats mainDup Map.empty prog.Main
+        let main2 = rewriteFbipContParams stats main1
+        if fbipTraceEnabled ()
+           && (stats.LocalReuses > 0L || stats.ContReuses > 0L || stats.FnReuses > 0L) then
+            eprintfn "[linear-fbip] local=%d cont=%d fn=%d setsSkipped=%d"
+                stats.LocalReuses stats.ContReuses stats.FnReuses stats.SetsSkipped
+        { Functions = newFuns; Main = main2 }
+
 let programPasses : ProgramPass list =
     [ { Name = "fsharp-worker-wrapper-unboxing"
         Run = runWorkerWrapperUnboxing }
       { Name = "fsharp-fresh-aggregate-elimination"
-        Run = runFreshAggregateElimination } ]
+        Run = runFreshAggregateElimination }
+      { Name = "fsharp-fbip-inplace-reuse"
+        Run = runFbipInPlaceReuse } ]

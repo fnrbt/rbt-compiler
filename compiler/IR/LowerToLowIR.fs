@@ -252,6 +252,8 @@ type LowerCtx = {
     ReadOnlyBoxValues: System.Collections.Generic.Dictionary<Ident, Low.Atom>
     /// Wave 3: LocalNonEscaping mutable non-root boxes lowered to `Low.LetStackAlloc(8)`.
     StackBoxes: System.Collections.Generic.HashSet<Ident>
+    /// Wave 31H: LocalNonEscaping gc=0 RecordSlots small aggregates lowered to `Low.LetStackAlloc(n*8)`.
+    StackAggregates: System.Collections.Generic.Dictionary<Ident, int>
     /// Cold guard-failure transfer stubs sunk out of hot loops to the tail of the function.
     ColdGuardBlocks: ResizeArray<string * Low.VReg list * Low.Expr>
 }
@@ -735,6 +737,169 @@ let private analyzeNonEscapingBoxes (pars: Ident list) (expr: LExpr) : System.Co
                 | _ -> ()
         roBoxes, stackBoxes
 
+let private stackAggregatesEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_STACK_AGG") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+
+let private isStackAggSignedGet = function
+    | "fsharp_compact_field_get_smi"
+    | "fsharp_private_field_get_smi"
+    | "fsharp_private_immutable_field_get_smi"
+    | "fsharp_private_field_get_smi_unchecked" -> true
+    | _ -> false
+
+let private isStackAggUnsignedGet = function
+    | "fsharp_compact_field_get"
+    | "fsharp_private_immutable_field_get"
+    | "fsharp_private_immutable_field_get_raw"
+    | "fsharp_private_immutable_field_get_unchecked" -> true
+    | _ -> false
+
+let private isStackAggUnionTag = function
+    | "fsharp_union_tag"
+    | "fsharp_private_union_tag" -> true
+    | _ -> false
+
+let private isStackAggSet = function
+    | "fsharp_compact_field_set_smi"
+    | "fsharp_private_field_set_smi"
+    | "fsharp_private_field_set_smi_unchecked"
+    | "fsharp_private_field_set_unchecked" -> true
+    | _ -> false
+
+let private isStackAggCtor (name: string) (slotCount: int) : bool =
+    slotCount >= 1
+    && slotCount <= 8
+    && Low.isHeapRecordConstructorName name
+    && (let recInfo = Low.heapRecord name
+        recInfo.Kind = BuiltinMetadata.RecordSlots && recInfo.RootMask = Some 0L)
+
+let private analyzeNonEscapingStackAggregates (pars: Ident list) (expr: LExpr) : System.Collections.Generic.Dictionary<Ident, int> =
+    let result = System.Collections.Generic.Dictionary<Ident, int>()
+    if not (stackAggregatesEnabled ()) then result
+    else
+        let hasCandidateCtor =
+            existsLExpr true (function
+                | LLetPrim(_, LinearBuiltinName name, args, _) -> isStackAggCtor name args.Length
+                | _ -> false) expr
+        if not hasCandidateCtor then result
+        else
+            let analysis = Linearity.analyzeExpr pars expr
+            let candidates = System.Collections.Generic.Dictionary<Ident, int>()
+            // Pass 1: find candidate gc=0 RecordSlots constructors outside any LLetCont body.
+            let scanWork = System.Collections.Generic.Stack<struct (LExpr * bool)>()
+            scanWork.Push(struct (expr, false))
+            while scanWork.Count > 0 do
+                let struct (node, inCont) = scanWork.Pop()
+                match node with
+                | LLetPrim(v, LinearBuiltinName name, args, body) ->
+                    if not inCont
+                       && isStackAggCtor name args.Length
+                       && not (analysis.DuplicateBinders.Contains v) then
+                        match analysis.Bindings.TryGetValue v with
+                        | true, info when info.Escape = EscapeState.LocalNonEscaping ->
+                            candidates.[v] <- args.Length
+                        | _ -> ()
+                    scanWork.Push(struct (body, inCont))
+                | LLetCont(_, _, _, contBody, body) ->
+                    scanWork.Push(struct (body, inCont))
+                    scanWork.Push(struct (contBody, true))
+                | LLetVal(_, _, b) | LLetPrim(_, _, _, b) | LLetLoad(_, _, _, _, b)
+                | LStore(_, _, _, b) | LLetAllocBox(_, _, b) | LLetLoadBox(_, _, b)
+                | LStoreBox(_, _, b) | LLetMakeClosure(_, _, _, b) | LLetEnvGet(_, _, _, b)
+                | LLetJsPropGet(_, _, _, b) | LJsPropSet(_, _, _, b)
+                | LLetJsPropGetDyn(_, _, _, b) | LJsPropSetDyn(_, _, _, b)
+                | LLetJsNewArray(_, _, b) | LLetFuncAddr(_, _, b) | LLetICGet(_, _, _, _, b)
+                | LCall(_, _, _, b) | LCallIndirect(_, _, _, b) | LJsCall(_, _, _, b)
+                | LJsCallIndirect(_, _, _, b) | LJsClosureCall(_, _, _, b)
+                | LInternalClosureCall(_, _, _, b) | LPushCatch(_, b) | LPopCatch b
+                | LGuard(_, _, _, b) ->
+                    scanWork.Push(struct (b, inCont))
+                | LIfTaggedBool(_, t, f) | LIfRawBool(_, t, f) ->
+                    scanWork.Push(struct (f, inCont))
+                    scanWork.Push(struct (t, inCont))
+                | LTry(b, catches, catchAll) ->
+                    catchAll |> Option.iter (fun ca -> scanWork.Push(struct (ca, inCont)))
+                    for _, _, h in catches do scanWork.Push(struct (h, inCont))
+                    scanWork.Push(struct (b, inCont))
+                | LAppCont _ | LThrow _ | LTransfer _ | LHalt _ -> ()
+            if candidates.Count = 0 then result
+            else
+                // Pass 2: reject any candidate used outside supported fixed-slot builtins.
+                let rejected = System.Collections.Generic.HashSet<Ident>()
+                let rejectVal = function
+                    | LVar v when candidates.ContainsKey v -> rejected.Add v |> ignore
+                    | _ -> ()
+                let rejectVals vals = for a in vals do rejectVal a
+                let checkSlot agg slot =
+                    match candidates.TryGetValue agg with
+                    | true, nSlots ->
+                        if slot < 0L || slot >= int64 nSlots then
+                            rejected.Add agg |> ignore
+                    | false, _ -> ()
+                let useWork = System.Collections.Generic.Stack<LExpr>()
+                useWork.Push expr
+                while useWork.Count > 0 do
+                    match useWork.Pop() with
+                    | LLetPrim(_, LinearBuiltinName bname, args, body)
+                        when (isStackAggSignedGet bname || isStackAggUnsignedGet bname) ->
+                        match args with
+                        | [LVar agg; LConst slot] -> checkSlot agg slot
+                        | _ -> rejectVals args
+                        useWork.Push body
+                    | LLetPrim(_, LinearBuiltinName bname, args, body) when isStackAggUnionTag bname ->
+                        match args with
+                        | [LVar agg] -> checkSlot agg 0L
+                        | _ -> rejectVals args
+                        useWork.Push body
+                    | LLetPrim(_, LinearBuiltinName bname, args, body) when isStackAggSet bname ->
+                        match args with
+                        | [LVar agg; LConst slot; newVal] ->
+                            checkSlot agg slot
+                            rejectVal newVal
+                        | _ -> rejectVals args
+                        useWork.Push body
+                    | LLetVal(_, v, b) -> rejectVal v; useWork.Push b
+                    | LLetPrim(_, _, args, b) -> rejectVals args; useWork.Push b
+                    | LLetLoad(_, _, _, ptr, b) -> rejectVal ptr; useWork.Push b
+                    | LStore(_, ptr, v, b) -> rejectVal ptr; rejectVal v; useWork.Push b
+                    | LLetAllocBox(_, init, b) -> rejectVal init; useWork.Push b
+                    | LLetLoadBox(_, bx, b) -> rejectVal bx; useWork.Push b
+                    | LStoreBox(bx, v, b) -> rejectVal bx; rejectVal v; useWork.Push b
+                    | LLetMakeClosure(_, _, caps, b) -> rejectVals caps; useWork.Push b
+                    | LLetEnvGet(_, env, _, b) ->
+                        if candidates.ContainsKey env then rejected.Add env |> ignore
+                        useWork.Push b
+                    | LLetJsPropGet(_, obj, _, b) -> rejectVal obj; useWork.Push b
+                    | LJsPropSet(obj, _, v, b) -> rejectVal obj; rejectVal v; useWork.Push b
+                    | LLetJsPropGetDyn(_, obj, k, b) -> rejectVal obj; rejectVal k; useWork.Push b
+                    | LJsPropSetDyn(obj, k, v, b) -> rejectVal obj; rejectVal k; rejectVal v; useWork.Push b
+                    | LLetJsNewArray(_, elems, b) -> rejectVals elems; useWork.Push b
+                    | LLetFuncAddr(_, _, b) -> useWork.Push b
+                    | LLetICGet(_, obj, _, _, b) -> rejectVal obj; useWork.Push b
+                    | LLetCont(_, _, _, cb, b) -> useWork.Push b; useWork.Push cb
+                    | LAppCont(_, args) -> rejectVals args
+                    | LIfTaggedBool(c, t, f) | LIfRawBool(c, t, f) -> rejectVal c; useWork.Push f; useWork.Push t
+                    | LCall(_, _, args, b) | LJsCall(_, _, args, b) -> rejectVals args; useWork.Push b
+                    | LCallIndirect(_, addr, args, b) | LJsCallIndirect(_, addr, args, b) ->
+                        rejectVal addr; rejectVals args; useWork.Push b
+                    | LJsClosureCall(_, cl, args, b) | LInternalClosureCall(_, cl, args, b) ->
+                        rejectVal cl; rejectVals args; useWork.Push b
+                    | LPushCatch(_, b) | LPopCatch b -> useWork.Push b
+                    | LTry(b, catches, catchAll) ->
+                        catchAll |> Option.iter useWork.Push
+                        for _, _, h in catches do useWork.Push h
+                        useWork.Push b
+                    | LThrow(_, payload) -> rejectVals payload
+                    | LGuard(c, _, liveArgs, b) -> rejectVal c; rejectVals liveArgs; useWork.Push b
+                    | LTransfer(_, liveArgs) -> rejectVals liveArgs
+                    | LHalt v -> rejectVal v
+                for kv in candidates do
+                    if not (rejected.Contains kv.Key) then
+                        result.[kv.Key] <- kv.Value
+                result
+
 let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
     let linearCse = linearPrimCseEnabled()
     let inlineOneShot = inlineSingleUseOneShotContsEnabled()
@@ -881,6 +1046,74 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     // An empty array is the inline allocation of the array literal `[]` (room for
                     // four elements), not a runtime call per ResizeArray.
                     frames.Add(fun b -> Low.LetJsNewArray(vreg, [], b))
+                    cur <- body
+                | LLetPrim(var, LinearBuiltinName name, args, body) when ctx.StackAggregates.ContainsKey var && isStackAggCtor name args.Length ->
+                    clearLinearPrimCse cse
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+                    let elemAtoms = lowerValues ctx args
+                    let nBytes = args.Length * 8
+                    let buildStores (tail: Low.Expr) : Low.Expr =
+                        let arr = List.toArray elemAtoms
+                        let mutable acc = tail
+                        for i = arr.Length - 1 downto 0 do
+                            if i = 0 then
+                                acc <- Low.Store(W32, Low.Vreg vreg, arr.[0], acc)
+                            else
+                                let ptrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+                                acc <- Low.LetPtrAdd(ptrReg, Low.Vreg vreg, Low.Lit (int64 i * 8L),
+                                           Low.Store(W32, Low.Vreg ptrReg, arr.[i], acc))
+                        acc
+                    frames.Add(fun b -> Low.LetStackAlloc(vreg, nBytes, buildStores b))
+                    cur <- body
+                | LLetPrim(var, (LinearBuiltinName bname as prim), [LVar agg; LConst slot], body)
+                    when ctx.StackAggregates.ContainsKey agg && (isStackAggSignedGet bname || isStackAggUnsignedGet bname) ->
+                    let aggReg = lowerValue ctx (LVar agg)
+                    let vreg =
+                        bindVar ctx var (fun id ->
+                            match Ident.kind var with
+                            | ValueSome k -> Low.VReg.stated id k
+                            | ValueNone -> Low.primResult id (lowerPrim prim))
+                    let wrapSlotPtr (build: Low.Atom -> Low.Expr) (b: Low.Expr) =
+                        if slot = 0L then build aggReg
+                        else
+                            let ptrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+                            Low.LetPtrAdd(ptrReg, aggReg, Low.Lit (slot * 8L), build (Low.Vreg ptrReg))
+                    if isStackAggSignedGet bname then
+                        let tmpRaw = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
+                        let tmpShl = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
+                        frames.Add(fun b ->
+                            wrapSlotPtr (fun slotPtr ->
+                                Low.LetLoad(tmpRaw, W32, slotPtr,
+                                    Low.LetPrim(tmpShl, Low.LowOp(IShl W64), [Low.Vreg tmpRaw; Low.Lit 32L],
+                                        Low.LetPrim(vreg, Low.LowOp(IShr W64), [Low.Vreg tmpShl; Low.Lit 32L], b)))) b)
+                    else
+                        frames.Add(fun b ->
+                            wrapSlotPtr (fun slotPtr -> Low.LetLoad(vreg, W32, slotPtr, b)) b)
+                    cur <- body
+                | LLetPrim(var, (LinearBuiltinName bname as prim), [LVar agg], body)
+                    when ctx.StackAggregates.ContainsKey agg && isStackAggUnionTag bname ->
+                    let aggReg = lowerValue ctx (LVar agg)
+                    let vreg =
+                        bindVar ctx var (fun id ->
+                            match Ident.kind var with
+                            | ValueSome k -> Low.VReg.stated id k
+                            | ValueNone -> Low.primResult id (lowerPrim prim))
+                    frames.Add(fun b -> Low.LetLoad(vreg, W32, aggReg, b))
+                    cur <- body
+                | LLetPrim(var, LinearBuiltinName bname, [LVar agg; LConst slot; newVal], body)
+                    when ctx.StackAggregates.ContainsKey agg && isStackAggSet bname ->
+                    clearLinearPrimCse cse
+                    let aggReg = lowerValue ctx (LVar agg)
+                    let valAtom = lowerValue ctx newVal
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Value)
+                    let wrapSlotPtr (build: Low.Atom -> Low.Expr) =
+                        if slot = 0L then build aggReg
+                        else
+                            let ptrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+                            Low.LetPtrAdd(ptrReg, aggReg, Low.Lit (slot * 8L), build (Low.Vreg ptrReg))
+                    frames.Add(fun b ->
+                        wrapSlotPtr (fun slotPtr ->
+                            Low.Store(W32, slotPtr, valAtom, Low.LetAtom(vreg, Low.Lit 3L, b))))
                     cur <- body
                 | LLetPrim(var, LinearBuiltinName name, args, body) when Low.isHeapRecordConstructorName name ->
                     clearLinearPrimCse cse
@@ -1392,6 +1625,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         ReadOnlyBoxes = System.Collections.Generic.HashSet<Ident>()
                         ReadOnlyBoxValues = System.Collections.Generic.Dictionary<Ident, Low.Atom>()
                         StackBoxes = System.Collections.Generic.HashSet<Ident>()
+                        StackAggregates = System.Collections.Generic.Dictionary<Ident, int>()
                         ColdGuardBlocks = ResizeArray<string * Low.VReg list * Low.Expr>()
                     }
                     // The closure env of an escaping continuation is its closure; the others
@@ -1658,6 +1892,7 @@ let lowerProgramWithBudget
     let lowerFun (f: LFunDef) : Low.FunDef =
         let fNameLabel = Ident.toLabel f.Name
         let roBoxes, stackBoxes = analyzeNonEscapingBoxes f.Params f.Body
+        let stackAggregates = analyzeNonEscapingStackAggregates f.Params f.Body
         let ctx = {
             FuncName = fNameLabel
             Vars = System.Collections.Generic.Dictionary<Ident, Low.VReg>()
@@ -1686,6 +1921,7 @@ let lowerProgramWithBudget
             ReadOnlyBoxes = roBoxes
             ReadOnlyBoxValues = System.Collections.Generic.Dictionary<Ident, Low.Atom>()
             StackBoxes = stackBoxes
+            StackAggregates = stackAggregates
             ColdGuardBlocks = ResizeArray<string * Low.VReg list * Low.Expr>()
         }
         let callConvention = ctx.JsCallConvention
@@ -1727,6 +1963,7 @@ let lowerProgramWithBudget
           Low.Body = appendColdGuardBlocks ctx body |> prependUninitInits ctx }
 
     let mainRoBoxes, mainStackBoxes = analyzeNonEscapingBoxes [] prog.Main
+    let mainStackAggregates = analyzeNonEscapingStackAggregates [] prog.Main
     let mainCtx = {
         FuncName = "<main>"
         Vars = System.Collections.Generic.Dictionary<Ident, Low.VReg>()
@@ -1755,6 +1992,7 @@ let lowerProgramWithBudget
         ReadOnlyBoxes = mainRoBoxes
         ReadOnlyBoxValues = System.Collections.Generic.Dictionary<Ident, Low.Atom>()
         StackBoxes = mainStackBoxes
+        StackAggregates = mainStackAggregates
         ColdGuardBlocks = ResizeArray<string * Low.VReg list * Low.Expr>()
     }
 

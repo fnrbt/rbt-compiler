@@ -388,18 +388,19 @@ let private testWp3bReturnUnboxingAndGcSafety () =
     let kg, rg, tg, rbox, p0, klp, li, prev, lcmp, junk, lnext, lastVal, ldiff, loaded, gcSum, finalRes =
         genK "kg", genR "rg", genI "tg", genR "rbox", genR "p0", genK "klp", genI "li", genR "prev", genI "lcmp", genR "junk", genI "lnext", genI "lastVal", genI "ldiff", genI "loaded", genI "gcSum", genI "finalRes"
     // Force real Cheney collections inside a 4096B semispace by allocating 1000 live-chained
-    // heap tuples (>16 KB total) while `rbox` is live across the loop!
+    // GC-root-bearing tuples (>16 KB total, intentionally gc=2 so FBIP does not reuse them
+    // in place) while `rbox` is live across the loop!
     let gcProg : CpsProgram =
         { Functions = [ makeBoxRes ]
           Main =
             CpsLetCont(kg, [ rg ], OneShot,
                 CpsLetPrim(tg, fsharpPrim "fsharp_union_tag", [ CpsVar rg ],
                     CpsLetPrim(rbox, fsharpPrim "fsharp_compact_field_get", [ CpsVar rg; CpsConst 1L ],
-                        CpsLetPrim(p0, fsharpPrim "fsharp_tuple_new:gc=0", [ CpsConst 0L; CpsConst 1L ],
+                        CpsLetPrim(p0, fsharpPrim "fsharp_tuple_new:gc=2", [ CpsConst 0L; CpsVar rbox ],
                             CpsLetCont(klp, [ li; prev ], OneShot,
                                 CpsLetPrim(lcmp, CpsOp (ICmp (W64, Lt)), [ CpsVar li; CpsConst 1000L ],
                                     CpsIfRawBool(CpsVar lcmp,
-                                        CpsLetPrim(junk, fsharpPrim "fsharp_tuple_new:gc=0", [ CpsVar li; CpsConst 1L ],
+                                        CpsLetPrim(junk, fsharpPrim "fsharp_tuple_new:gc=2", [ CpsVar li; CpsVar rbox ],
                                             CpsLetPrim(lnext, CpsOp (IAdd W64), [ CpsVar li; CpsConst 1L ],
                                                 CpsAppCont(klp, [ CpsVar lnext; CpsVar junk ]))),
                                         CpsLetPrim(lastVal, fsharpPrim "fsharp_compact_field_get_smi", [ CpsVar prev; CpsConst 0L ],

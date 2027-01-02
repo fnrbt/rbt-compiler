@@ -53,6 +53,7 @@
     <Compile Include="Wave5CoreIselTests.fs" />
     <Compile Include="Wave31FWholeProgramTests.fs" />
     <Compile Include="Wave31GTightLoopTests.fs" />
+    <Compile Include="Wave31HLinearCpsTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

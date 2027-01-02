@@ -44,7 +44,8 @@ let private runTests () =
     let wave5Failures = guard "Wave5CoreIselTests" TestCps.Wave5CoreIselTests.runAll
     let wave31fFailures = guard "Wave31FWholeProgramTests" TestCps.Wave31FWholeProgramTests.runAll
     let wave31gFailures = guard "Wave31GTightLoopTests" TestCps.Wave31GTightLoopTests.runAll
-    if cpsEmitFailures = 0 && cfgAssemblyFailures = 0 && structuredAsmFailures = 0 && gcBitmapFailures = 0 && safepointPassFailures = 0 && stringBuiltinFailures = 0 && fsharpAggregateFailures = 0 && arrayBuiltinFailures = 0 && localRaFailures = 0 && highLangScopeFailures = 0 && highLangOptimizeFailures = 0 && lowIROptimizeFailures = 0 && cpsOptimizeFailures = 0 && cpsPassesFailures = 0 && tierTransferFailures = 0 && jsTierE2eFailures = 0 && linearCpsOptimizeFailures = 0 && ssaFailures = 0 && dominatorsFailures = 0 && coreOptFailures = 0 && rawFloatBoxFailures = 0 && funConvFailures = 0 && masmFailures = 0 && arm64EncodingFailures = 0 && ppcFailures = 0 && generalizationFailures = 0 && wave3Failures = 0 && wave4Failures = 0 && wave5Failures = 0 && wave31fFailures = 0 && wave31gFailures = 0 then 0 else 1
+    let wave31hFailures = guard "Wave31HLinearCpsTests" TestCps.Wave31HLinearCpsTests.runAll
+    if cpsEmitFailures = 0 && cfgAssemblyFailures = 0 && structuredAsmFailures = 0 && gcBitmapFailures = 0 && safepointPassFailures = 0 && stringBuiltinFailures = 0 && fsharpAggregateFailures = 0 && arrayBuiltinFailures = 0 && localRaFailures = 0 && highLangScopeFailures = 0 && highLangOptimizeFailures = 0 && lowIROptimizeFailures = 0 && cpsOptimizeFailures = 0 && cpsPassesFailures = 0 && tierTransferFailures = 0 && jsTierE2eFailures = 0 && linearCpsOptimizeFailures = 0 && ssaFailures = 0 && dominatorsFailures = 0 && coreOptFailures = 0 && rawFloatBoxFailures = 0 && funConvFailures = 0 && masmFailures = 0 && arm64EncodingFailures = 0 && ppcFailures = 0 && generalizationFailures = 0 && wave3Failures = 0 && wave4Failures = 0 && wave5Failures = 0 && wave31fFailures = 0 && wave31gFailures = 0 && wave31hFailures = 0 then 0 else 1
 
 [<EntryPoint>]
 let main args =
@@ -90,6 +91,10 @@ let main args =
         Js.Runtime.FSharpRuntimeBuiltins.install ()
         Js.IR.Backend.ensureInstalled ()
         TestCps.Wave31GTightLoopTests.runAll ()
+    elif args = [| "--wave31h-test" |] then
+        Js.Runtime.FSharpRuntimeBuiltins.install ()
+        Js.IR.Backend.ensureInstalled ()
+        TestCps.Wave31HLinearCpsTests.runAll ()
     elif args = [| "--tier-transfer-test" |] then
         Js.Runtime.FSharpRuntimeBuiltins.install ()
         Js.IR.Backend.ensureInstalled ()
