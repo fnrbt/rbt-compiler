@@ -68,6 +68,7 @@ let private testOptOpts : OptimizeOptions =
       GvnSccp = true
       Licm = true
       Lsr = true
+      Dse = true
       Sink = false
       VerifyAfterEveryPass = true
       MaxIterations = 4
@@ -781,7 +782,7 @@ let private callerPreservationAcrossInternalTierUpDown () =
 
         let res = compileAndRunCps runtime jit builtins prog
         // ((11 + 17 + 100) * 3) + (11 * 7) + (17 * 13) = 384 + 77 + 221 = 682
-        failures <- failures + expect "caller preserves t1,t2 across internal tier-up + tier-down (682)" (res = 682L)
+        failures <- failures + expect (sprintf "caller preserves t1,t2 across internal tier-up + tier-down (682, got %d)" res) (res = 682L)
         failures <- failures + expect "both internal tierUpSite and tierDownSite hit exactly once" (tuSite.HitCount = 1L && tdSite.HitCount = 1L))
     failures
 

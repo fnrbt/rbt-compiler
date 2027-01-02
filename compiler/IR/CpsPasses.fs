@@ -27,6 +27,7 @@ type GvnStats = {
     ExprsSimplified: int64
     GvnHits: int64
     MemGvnHits: int64
+    MemForwarded: int64
     BceFolded: int64
     BranchesFolded: int64
 }
@@ -41,15 +42,20 @@ type LsrStats = {
     LoopsTransformed: int64
 }
 
+type DseStats = {
+    StoresRemoved: int64
+}
+
 type SinkStats = {
     Sunk: int64
 }
 
 let emptyGvnStats =
-    { ConstantsFolded = 0L; ExprsSimplified = 0L; GvnHits = 0L; MemGvnHits = 0L; BceFolded = 0L; BranchesFolded = 0L }
+    { ConstantsFolded = 0L; ExprsSimplified = 0L; GvnHits = 0L; MemGvnHits = 0L; MemForwarded = 0L; BceFolded = 0L; BranchesFolded = 0L }
 
 let emptyLicmStats = { Hoisted = 0L; LoopsTransformed = 0L }
 let emptyLsrStats = { Reduced = 0L; LoopsTransformed = 0L }
+let emptyDseStats = { StoresRemoved = 0L }
 let emptySinkStats = { Sunk = 0L }
 
 // ============================================================================
@@ -317,15 +323,87 @@ let private toGvnValue = function
     | CpsConst c -> GConst c
     | CpsVar v -> GVar v
 
+let private widthBytes = function
+    | W8 -> 1L
+    | W16 -> 2L
+    | W32 -> 4L
+    | W64 -> 8L
+
+let private widthBits = function
+    | W8 -> 8L
+    | W16 -> 16L
+    | W32 -> 32L
+    | W64 -> 64L
+
+let private tryLog2Pow2 (k: int64) : int64 option =
+    if k > 1L && (k &&& (k - 1L)) = 0L then
+        let mutable s = 0L
+        let mutable v = k
+        while v > 1L do
+            v <- v >>> 1
+            s <- s + 1L
+        Some s
+    else None
+
+let private tryFoldFloatIntrinsic (intr: Intrinsic) (args: CpsValue list) : int64 option =
+    match intr, args with
+    | FloatFromInt, [CpsConst a] ->
+        Some (System.BitConverter.DoubleToInt64Bits(float a))
+    | FloatAdd, [CpsConst a; CpsConst b] ->
+        Some (System.BitConverter.DoubleToInt64Bits(System.BitConverter.Int64BitsToDouble a + System.BitConverter.Int64BitsToDouble b))
+    | FloatSub, [CpsConst a; CpsConst b] ->
+        Some (System.BitConverter.DoubleToInt64Bits(System.BitConverter.Int64BitsToDouble a - System.BitConverter.Int64BitsToDouble b))
+    | FloatMul, [CpsConst a; CpsConst b] ->
+        Some (System.BitConverter.DoubleToInt64Bits(System.BitConverter.Int64BitsToDouble a * System.BitConverter.Int64BitsToDouble b))
+    | FloatDiv, [CpsConst a; CpsConst b] ->
+        Some (System.BitConverter.DoubleToInt64Bits(System.BitConverter.Int64BitsToDouble a / System.BitConverter.Int64BitsToDouble b))
+    | _ -> None
+
+let private resolveOrigin (origins: Map<Ident, Ident * int64>) (id: Ident) : Ident * int64 =
+    match Map.tryFind id origins with
+    | Some pair -> pair
+    | None -> id, 0L
+
+/// Lightweight BasicAA: returns true when two accesses of widths `w1`/`w2` at `p1`/`p2`
+/// are guaranteed not to alias (disjoint offsets from same root OR distinct roots with at least one fresh).
+let private pointersNoAlias
+    (origins: Map<Ident, Ident * int64>)
+    (fresh: Set<Ident>)
+    (p1: CpsValue)
+    (w1: Width)
+    (p2: CpsValue)
+    (w2: Width)
+    : bool =
+    match p1, p2 with
+    | CpsVar v1, CpsVar v2 ->
+        let r1, o1 = resolveOrigin origins v1
+        let r2, o2 = resolveOrigin origins v2
+        if r1 = r2 then
+            let b1 = widthBytes w1
+            let b2 = widthBytes w2
+            // Guard against signed int64 overflow around huge offsets
+            (o1 >= System.Int64.MinValue / 2L && o1 <= System.Int64.MaxValue / 2L
+             && o2 >= System.Int64.MinValue / 2L && o2 <= System.Int64.MaxValue / 2L)
+            && (o1 + b1 <= o2 || o2 + b2 <= o1)
+        else
+            fresh.Contains r1 || fresh.Contains r2
+    | _ -> false
+
 type private PureGvnKey =
     | KOp of Op * GvnValue * GvnValue
     | KIntr of Intrinsic * GvnValue list
     | KBuiltin of string * GvnValue list
 
 type private MemGvnKey =
-    | KLoad of Width * LoadKind * GvnValue
+    | KLoad of Width * GvnValue
     | KLoadBox of GvnValue
     | KMemBuiltin of string * GvnValue list
+
+type private MemEntry = {
+    Value: CpsValue
+    IsStore: bool
+    FromWidth: Width
+}
 
 type private CmpFact = {
     Width: Width
@@ -356,22 +434,271 @@ type private RelFact =
 type private GvnEnv = {
     Aliases: Map<Ident, CpsValue>
     PureGvn: Map<PureGvnKey, Ident>
-    MemGvn: Map<MemGvnKey, Ident>
+    PureDef: Map<Ident, CpsPrim * CpsValue list>
+    MemGvn: Map<MemGvnKey, MemEntry>
+    PtrOrigin: Map<Ident, Ident * int64>
+    FreshAllocs: Set<Ident>
+    ZeroExt32: Set<Ident>
     CmpDefs: Map<Ident, CmpFact>
     Facts: Set<RelFact>
     TrueGuards: Set<Ident>
+    SmiProven: Set<Ident>
+    IntBounds: Map<Ident, int64 * int64>
 }
 
 let private emptyGvnEnv =
     { Aliases = Map.empty
       PureGvn = Map.empty
+      PureDef = Map.empty
       MemGvn = Map.empty
+      PtrOrigin = Map.empty
+      FreshAllocs = Set.empty
+      ZeroExt32 = Set.empty
       CmpDefs = Map.empty
       Facts = Set.empty
-      TrueGuards = Set.empty }
+      TrueGuards = Set.empty
+      SmiProven = Set.empty
+      IntBounds = Map.empty }
+
+let private intersectBound (bounds: Map<Ident, int64 * int64>) (id: Ident) (lo: int64) (hi: int64) : Map<Ident, int64 * int64> =
+    if lo > hi then bounds
+    else
+        match Map.tryFind id bounds with
+        | Some (oldLo, oldHi) ->
+            let nlo = max oldLo lo
+            let nhi = min oldHi hi
+            if nlo <= nhi then Map.add id (nlo, nhi) bounds else bounds
+        | None -> Map.add id (lo, hi) bounds
+
+let private tryGetBound (bounds: Map<Ident, int64 * int64>) (v: CpsValue) : (int64 * int64) option =
+    match v with
+    | CpsConst c -> Some (c, c)
+    | CpsVar id -> Map.tryFind id bounds
+
+let private boundAddSafe (lo1: int64, hi1: int64) (lo2: int64, hi2: int64) : (int64 * int64) option =
+    let halfMax = System.Int64.MaxValue / 2L
+    let halfMin = System.Int64.MinValue / 2L
+    if lo1 >= halfMin && hi1 <= halfMax && lo2 >= halfMin && hi2 <= halfMax then
+        Some (lo1 + lo2, hi1 + hi2)
+    else None
+
+let private boundSubSafe (lo1: int64, hi1: int64) (lo2: int64, hi2: int64) : (int64 * int64) option =
+    let halfMax = System.Int64.MaxValue / 2L
+    let halfMin = System.Int64.MinValue / 2L
+    if lo1 >= halfMin && hi1 <= halfMax && lo2 >= halfMin && hi2 <= halfMax then
+        Some (lo1 - hi2, hi1 - lo2)
+    else None
+
+let private recordBoundsFromCmp (bounds: Map<Ident, int64 * int64>) (cf: CmpFact) : Map<Ident, int64 * int64> =
+    let mutable b = bounds
+    let lhsB = tryGetBound b cf.Lhs
+    let rhsB = tryGetBound b cf.Rhs
+    let w = cf.Width
+    if w = W64 || w = W32 then
+        if not cf.Unsigned then
+            match cf.Lhs, cf.Cmp, rhsB with
+            | CpsVar x, Lt, Some (_, rhi) when rhi > System.Int64.MinValue -> b <- intersectBound b x System.Int64.MinValue (rhi - 1L)
+            | CpsVar x, Le, Some (_, rhi) -> b <- intersectBound b x System.Int64.MinValue rhi
+            | CpsVar x, Gt, Some (rlo, _) when rlo < System.Int64.MaxValue -> b <- intersectBound b x (rlo + 1L) System.Int64.MaxValue
+            | CpsVar x, Ge, Some (rlo, _) -> b <- intersectBound b x rlo System.Int64.MaxValue
+            | CpsVar x, Eq, Some (rlo, rhi) -> b <- intersectBound b x rlo rhi
+            | CpsVar x, Ne, Some (rlo, rhi) when rlo = rhi ->
+                match Map.tryFind x b with
+                | Some (xlo, xhi) when xhi = rhi && xlo < xhi -> b <- Map.add x (xlo, xhi - 1L) b
+                | Some (xlo, xhi) when xlo = rlo && xlo < xhi -> b <- Map.add x (xlo + 1L, xhi) b
+                | _ -> ()
+            | _ -> ()
+            match cf.Rhs, cf.Cmp, lhsB with
+            | CpsVar y, Lt, Some (llo, _) when llo < System.Int64.MaxValue -> b <- intersectBound b y (llo + 1L) System.Int64.MaxValue
+            | CpsVar y, Le, Some (llo, _) -> b <- intersectBound b y llo System.Int64.MaxValue
+            | CpsVar y, Gt, Some (_, lhi) when lhi > System.Int64.MinValue -> b <- intersectBound b y System.Int64.MinValue (lhi - 1L)
+            | CpsVar y, Ge, Some (_, lhi) -> b <- intersectBound b y System.Int64.MinValue lhi
+            | CpsVar y, Eq, Some (llo, lhi) -> b <- intersectBound b y llo lhi
+            | _ -> ()
+        else
+            match cf.Lhs, cf.Cmp, rhsB with
+            | CpsVar x, Lt, Some (_, rhi) when rhi >= 0L && rhi > 0L -> b <- intersectBound b x 0L (rhi - 1L)
+            | CpsVar x, Le, Some (_, rhi) when rhi >= 0L -> b <- intersectBound b x 0L rhi
+            | CpsVar x, Eq, Some (rlo, rhi) when rlo >= 0L -> b <- intersectBound b x rlo rhi
+            | CpsVar x, Ne, Some (rlo, rhi) when rlo = rhi ->
+                match Map.tryFind x b with
+                | Some (xlo, xhi) when xhi = rhi && xlo < xhi -> b <- Map.add x (xlo, xhi - 1L) b
+                | Some (xlo, xhi) when xlo = rlo && xlo < xhi -> b <- Map.add x (xlo + 1L, xhi) b
+                | _ -> ()
+            | _ -> ()
+    b
+
+let private tryFoldCmpWithBounds (bounds: Map<Ident, int64 * int64>) (op: Op) (a: CpsValue) (b: CpsValue) : int64 option =
+    if bounds.IsEmpty then None
+    else
+        match tryGetBound bounds a, tryGetBound bounds b with
+        | Some (alo, ahi), Some (blo, bhi) ->
+            match op with
+            | ICmp (W64, cmp) ->
+                match cmp with
+                | Lt -> if ahi < blo then Some 1L elif alo >= bhi then Some 0L else None
+                | Le -> if ahi <= blo then Some 1L elif alo > bhi then Some 0L else None
+                | Gt -> if alo > bhi then Some 1L elif ahi <= blo then Some 0L else None
+                | Ge -> if alo >= bhi then Some 1L elif ahi < blo then Some 0L else None
+                | Eq -> if alo = ahi && blo = bhi && alo = blo then Some 1L elif ahi < blo || bhi < alo then Some 0L else None
+                | Ne -> if ahi < blo || bhi < alo then Some 1L elif alo = ahi && blo = bhi && alo = blo then Some 0L else None
+            | ICmpU (W64, cmp) when alo >= 0L && blo >= 0L ->
+                match cmp with
+                | Lt -> if ahi < blo then Some 1L elif alo >= bhi then Some 0L else None
+                | Le -> if ahi <= blo then Some 1L elif alo > bhi then Some 0L else None
+                | Gt -> if alo > bhi then Some 1L elif ahi <= blo then Some 0L else None
+                | Ge -> if alo >= bhi then Some 1L elif ahi < blo then Some 0L else None
+                | Eq -> if alo = ahi && blo = bhi && alo = blo then Some 1L elif ahi < blo || bhi < alo then Some 0L else None
+                | Ne -> if ahi < blo || bhi < alo then Some 1L elif alo = ahi && blo = bhi && alo = blo then Some 0L else None
+            | _ -> None
+        | _ -> None
 
 let private clearMemGvn (env: GvnEnv) =
     if env.MemGvn.IsEmpty then env else { env with MemGvn = Map.empty }
+
+let private fromGvnValue = function
+    | GConst c -> CpsConst c
+    | GVar v -> CpsVar v
+
+let private isAllocBytesPrim = function
+    | CpsSemanticBuiltin { Name = "AllocBytes" }
+    | CpsBuiltin "AllocBytes" -> true
+    | _ -> false
+
+let private recordPtrOrigin (env: GvnEnv) (v: Ident) (op: Op) (args: CpsValue list) : Map<Ident, Ident * int64> =
+    match op, args with
+    | IAdd W64, [CpsVar b; CpsConst off] ->
+        let r, bo = resolveOrigin env.PtrOrigin b
+        Map.add v (r, bo + off) env.PtrOrigin
+    | IAdd W64, [CpsConst off; CpsVar b] ->
+        let r, bo = resolveOrigin env.PtrOrigin b
+        Map.add v (r, bo + off) env.PtrOrigin
+    | ISub W64, [CpsVar b; CpsConst off] ->
+        let r, bo = resolveOrigin env.PtrOrigin b
+        Map.add v (r, bo - off) env.PtrOrigin
+    | _ -> env.PtrOrigin
+
+let private isProvenInSmiRange (env: GvnEnv) (v: CpsValue) : bool =
+    match v with
+    | CpsConst c -> c >= -268435456L && c <= 268435455L
+    | CpsVar id ->
+        if env.SmiProven.Contains id then true
+        else
+            match Map.tryFind id env.IntBounds with
+            | Some (lo, hi) when lo >= -268435456L && hi <= 268435455L -> true
+            | _ ->
+                let checkVarBounded (x: Ident) (delta: int64) =
+                    match Map.tryFind x env.IntBounds with
+                    | Some (lo, hi) when lo + delta >= -268435456L && hi + delta <= 268435455L && delta >= -268435456L && delta <= 268435455L -> true
+                    | _ ->
+                        if not (Set.contains (RNonNeg(W64, x)) env.Facts) then false
+                        else
+                            env.Facts |> Set.exists (function
+                                | RLt(W64, GVar y, GConst hi) when y = x && hi <= 268435455L && delta >= 0L && delta <= (268435455L - hi) -> true
+                                | RLe(W64, GVar y, GConst hi) when y = x && hi <= 268435455L && delta >= 0L && delta <= (268435455L - hi) -> true
+                                | _ -> false)
+                if checkVarBounded id 0L then true
+                else
+                    match Map.tryFind id env.PureDef with
+                    | Some (CpsOp (IAdd W64), [CpsVar x; CpsConst c]) -> checkVarBounded x c
+                    | Some (CpsOp (IAdd W64), [CpsConst c; CpsVar x]) -> checkVarBounded x c
+                    | _ -> false
+
+/// Multi-instruction syntactic InstCombine: constant reassociation, shift chains,
+/// Smi/mask/zero-extension cleanup, impossible masked equality, and pow2 strength reduction.
+let private tryInstCombine (env: GvnEnv) (op: Op) (a: CpsValue) (b: CpsValue) : Choice<CpsValue, Op * CpsValue * CpsValue> option =
+    let lookupOp id =
+        match Map.tryFind id env.PureDef with
+        | Some (CpsOp innerOp, [ia; ib]) -> Some (innerOp, ia, ib)
+        | _ -> None
+    match op, a, b with
+    // Zero-extension mask elimination: (w32_load & 0xFFFFFFFF) -> w32_load
+    | IAnd W64, CpsVar x, CpsConst 0xFFFFFFFFL when env.ZeroExt32.Contains x -> Some (Choice1Of2 (CpsVar x))
+    | IAnd W64, CpsConst 0xFFFFFFFFL, CpsVar x when env.ZeroExt32.Contains x -> Some (Choice1Of2 (CpsVar x))
+    // Idempotent bitwise identities
+    | IAnd _, x, y when sameValue x y -> Some (Choice1Of2 x)
+    | IOr _, x, y when sameValue x y -> Some (Choice1Of2 x)
+    // Smi tag extraction on freshly tagged Smi: (((r << 3) | 1) & 7) -> 1
+    | IAnd _, CpsVar v, CpsConst 7L ->
+        match lookupOp v with
+        | Some (IOr _, CpsVar sh, CpsConst 1L) ->
+            match lookupOp sh with
+            | Some (IShl _, _, CpsConst 3L) -> Some (Choice1Of2 (CpsConst 1L))
+            | _ -> None
+        | _ -> None
+    // Smi box-then-unbox cancellation when proven in Smi range
+    | IShr W64, CpsVar v, CpsConst 35L ->
+        match lookupOp v with
+        | Some (IShl W64, CpsVar boxed, CpsConst 32L) ->
+            match lookupOp boxed with
+            | Some (IOr W32, CpsVar sh, CpsConst 1L) ->
+                match lookupOp sh with
+                | Some (IShl W32, raw, CpsConst 3L) when isProvenInSmiRange env raw ->
+                    Some (Choice1Of2 raw)
+                | _ -> None
+            | _ -> None
+        | _ -> None
+    // Impossible masked equality: ((x & m) == c) -> 0 when (c & ~m) != 0
+    | ICmp (_, Eq), CpsVar m, CpsConst c ->
+        match lookupOp m with
+        | Some (IAnd _, _, CpsConst mask) when (c &&& ~~~mask) <> 0L -> Some (Choice1Of2 (CpsConst 0L))
+        | _ -> None
+    | ICmp (_, Ne), CpsVar m, CpsConst c ->
+        match lookupOp m with
+        | Some (IAnd _, _, CpsConst mask) when (c &&& ~~~mask) <> 0L -> Some (Choice1Of2 (CpsConst 1L))
+        | _ -> None
+    // Bounded-int Smi overflow guard folding: (v - (-2^28)) <=u (2^29 - 1) -> 1
+    | ICmpU (W64, Le), CpsVar biased, CpsConst 536870911L ->
+        match lookupOp biased with
+        | Some (ISub W64, v, CpsConst -268435456L) when isProvenInSmiRange env v ->
+            Some (Choice1Of2 (CpsConst 1L))
+        | _ -> None
+    // Constant reassociation: (x op1 c1) op2 c2
+    | IAdd w, CpsVar t, CpsConst c2 ->
+        match lookupOp t with
+        | Some (IAdd w1, x, CpsConst c1) when w1 = w -> Some (Choice2Of2 (IAdd w, x, CpsConst (normalizeInt w (c1 + c2))))
+        | Some (ISub w1, x, CpsConst c1) when w1 = w -> Some (Choice2Of2 (IAdd w, x, CpsConst (normalizeInt w (c2 - c1))))
+        | _ -> None
+    | ISub w, CpsVar t, CpsConst c2 ->
+        match lookupOp t with
+        | Some (IAdd w1, x, CpsConst c1) when w1 = w -> Some (Choice2Of2 (IAdd w, x, CpsConst (normalizeInt w (c1 - c2))))
+        | Some (ISub w1, x, CpsConst c1) when w1 = w -> Some (Choice2Of2 (ISub w, x, CpsConst (normalizeInt w (c1 + c2))))
+        | _ -> None
+    | IMul w, CpsVar t, CpsConst c2 ->
+        match lookupOp t with
+        | Some (IMul w1, x, CpsConst c1) when w1 = w -> Some (Choice2Of2 (IMul w, x, CpsConst (normalizeInt w (c1 * c2))))
+        | _ ->
+            if w = W32 || w = W64 then
+                tryLog2Pow2 c2 |> Option.map (fun sh -> Choice2Of2 (IShl w, CpsVar t, CpsConst sh))
+            else None
+    | IAnd w, CpsVar t, CpsConst c2 ->
+        match lookupOp t with
+        | Some (IAnd w1, x, CpsConst c1) when w1 = w -> Some (Choice2Of2 (IAnd w, x, CpsConst (normalizeInt w (c1 &&& c2))))
+        | _ -> None
+    | IOr w, CpsVar t, CpsConst c2 ->
+        match lookupOp t with
+        | Some (IOr w1, x, CpsConst c1) when w1 = w -> Some (Choice2Of2 (IOr w, x, CpsConst (normalizeInt w (c1 ||| c2))))
+        | _ -> None
+    | IXor w, CpsVar t, CpsConst c2 ->
+        match lookupOp t with
+        | Some (IXor w1, x, CpsConst c1) when w1 = w -> Some (Choice2Of2 (IXor w, x, CpsConst (normalizeInt w (c1 ^^^ c2))))
+        | _ -> None
+    // Shift chain merging: (x sh c1) sh c2 -> x sh (c1 + c2)
+    | (IShl w | IShr w | IShrU w), CpsVar t, CpsConst c2 when c2 >= 0L ->
+        match lookupOp t with
+        | Some (innerOp, x, CpsConst c1) when innerOp = op && c1 >= 0L && (c1 + c2) < widthBits w ->
+            Some (Choice2Of2 (op, x, CpsConst (c1 + c2)))
+        | _ -> None
+    // Power-of-2 strength reduction
+    | IMul w, x, CpsConst k when w = W32 || w = W64 ->
+        tryLog2Pow2 k |> Option.map (fun sh -> Choice2Of2 (IShl w, x, CpsConst sh))
+    | IMul w, CpsConst k, x when w = W32 || w = W64 ->
+        tryLog2Pow2 k |> Option.map (fun sh -> Choice2Of2 (IShl w, x, CpsConst sh))
+    | IDivU w, x, CpsConst k when w = W32 || w = W64 ->
+        tryLog2Pow2 k |> Option.map (fun sh -> Choice2Of2 (IShrU w, x, CpsConst sh))
+    | IRemU w, x, CpsConst k when w = W32 || w = W64 ->
+        tryLog2Pow2 k |> Option.map (fun _ -> Choice2Of2 (IAnd w, x, CpsConst (k - 1L)))
+    | _ -> None
 
 let private resolveValue (aliases: Map<Ident, CpsValue>) (v: CpsValue) : CpsValue =
     match v with
@@ -446,6 +773,41 @@ let private recordCmpFact (facts: Set<RelFact>) (fact: CmpFact) : Set<RelFact> =
         | Eq -> s <- Set.add (REq(w, ga, gb)) s
         | Ne -> s <- Set.add (RNe(w, ga, gb)) s
     s
+
+let private isBoolDef (env: GvnEnv) (id: Ident) : bool =
+    if Map.containsKey id env.CmpDefs then true
+    else
+        match Map.tryFind id env.PureDef with
+        | Some (CpsOp (IAnd (W32 | W64)), [CpsVar a; CpsVar b]) ->
+            Map.containsKey a env.CmpDefs && Map.containsKey b env.CmpDefs
+        | _ -> false
+
+let rec private recordTrueCondition (env: GvnEnv) (v: Ident) : GvnEnv =
+    if env.TrueGuards.Contains v then env
+    else
+        let env1 = { env with TrueGuards = Set.add v env.TrueGuards }
+        match Map.tryFind v env1.CmpDefs with
+        | Some cf ->
+            let tAliases = Map.add v (CpsConst 1L) env1.Aliases
+            let tFacts = recordCmpFact env1.Facts cf
+            let tBounds = recordBoundsFromCmp env1.IntBounds cf
+            let smiProven' =
+                match cf.Cmp, cf.Unsigned, cf.Rhs, cf.Lhs with
+                | Le, true, CpsConst 536870911L, CpsVar biased ->
+                    match Map.tryFind biased env1.PureDef with
+                    | Some (CpsOp (ISub W64), [CpsVar rawV; CpsConst -268435456L]) -> Set.add rawV env1.SmiProven
+                    | _ -> env1.SmiProven
+                | _ -> env1.SmiProven
+            { env1 with Aliases = tAliases; Facts = tFacts; IntBounds = tBounds; SmiProven = smiProven' }
+        | None ->
+            match Map.tryFind v env1.PureDef with
+            | Some (CpsOp (IAnd (W32 | W64)), [CpsVar a; CpsVar b]) when isBoolDef env1 a && isBoolDef env1 b ->
+                let env2 = { env1 with Aliases = Map.add v (CpsConst 1L) env1.Aliases }
+                let env3 = recordTrueCondition env2 a
+                recordTrueCondition env3 b
+            | _ ->
+                let tFacts = Set.add (RNe(W64, GVar v, GConst 0L)) env1.Facts
+                { env1 with Facts = tFacts }
 
 let private tryFoldCmpWithFacts (facts: Set<RelFact>) (op: Op) (a: CpsValue) (b: CpsValue) : int64 option =
     if facts.IsEmpty then None
@@ -601,6 +963,7 @@ let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
     let mutable exprsSimplified = 0L
     let mutable gvnHits = 0L
     let mutable memGvnHits = 0L
+    let mutable memForwarded = 0L
     let mutable bceFolded = 0L
     let mutable branchesFolded = 0L
 
@@ -642,7 +1005,7 @@ let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
                         env <- { env with Aliases = Map.add v (CpsConst c) env.Aliases }
                         cur <- body
                     | None ->
-                        match tryFoldCmpWithFacts env.Facts op a b with
+                        match tryFoldCmpWithFacts env.Facts op a b |> Option.orElseWith (fun () -> tryFoldCmpWithBounds env.IntBounds op a b) with
                         | Some c ->
                             bceFolded <- bceFolded + 1L
                             frames.Add(struct (FLetVal(cur, v, CpsConst c), true))
@@ -661,39 +1024,116 @@ let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
                                 | _ -> ()
                                 cur <- body
                             | None ->
-                                let ka, kb = if isCommutativeOp op then canonicalPair a b else a, b
-                                let key = KOp(op, toGvnValue ka, toGvnValue kb)
-                                match Map.tryFind key env.PureGvn with
-                                | Some existing when kindsCompatibleForAlias v existing ->
-                                    gvnHits <- gvnHits + 1L
-                                    frames.Add(struct (FLetVal(cur, v, CpsVar existing), true))
-                                    env <- { env with Aliases = Map.add v (CpsVar existing) env.Aliases }
+                                let mutable curOp = op
+                                let mutable curA = a
+                                let mutable curB = b
+                                let mutable combinedDirect : CpsValue option = None
+                                let mutable rewrote = false
+                                match tryInstCombine env op a b with
+                                | Some (Choice1Of2 directVal) ->
+                                    exprsSimplified <- exprsSimplified + 1L
+                                    combinedDirect <- Some directVal
+                                | Some (Choice2Of2 (newOp, newA, newB)) ->
+                                    exprsSimplified <- exprsSimplified + 1L
+                                    curOp <- newOp
+                                    curA <- newA
+                                    curB <- newB
+                                    rewrote <- true
+                                | None -> ()
+                                match combinedDirect with
+                                | Some simp ->
+                                    frames.Add(struct (FLetVal(cur, v, simp), true))
+                                    match simp with
+                                    | CpsConst _ ->
+                                        env <- { env with Aliases = Map.add v simp env.Aliases }
+                                    | CpsVar u when u <> v && kindsCompatibleForAlias v u ->
+                                        env <- { env with Aliases = Map.add v simp env.Aliases }
+                                    | _ -> ()
                                     cur <- body
-                                | _ ->
-                                    frames.Add(struct (FLetPrim(cur, v, prim, args'), argsChanged))
-                                    let pure' = Map.add key v env.PureGvn
-                                    let cmp' =
-                                        match op with
-                                        | ICmp (w, cmp) ->
-                                            Map.add v { Width = w; Unsigned = false; Cmp = cmp; Lhs = a; Rhs = b } env.CmpDefs
-                                        | ICmpU (w, cmp) ->
-                                            Map.add v { Width = w; Unsigned = true; Cmp = cmp; Lhs = a; Rhs = b } env.CmpDefs
-                                        | _ -> env.CmpDefs
-                                    env <- { env with PureGvn = pure'; CmpDefs = cmp' }
-                                    cur <- body
+                                | None ->
+                                    let ka, kb = if isCommutativeOp curOp then canonicalPair curA curB else curA, curB
+                                    let key = KOp(curOp, toGvnValue ka, toGvnValue kb)
+                                    let newArgs = [curA; curB]
+                                    let newPrim = CpsOp curOp
+                                    match Map.tryFind key env.PureGvn with
+                                    | Some existing when kindsCompatibleForAlias v existing ->
+                                        gvnHits <- gvnHits + 1L
+                                        frames.Add(struct (FLetVal(cur, v, CpsVar existing), true))
+                                        env <- { env with Aliases = Map.add v (CpsVar existing) env.Aliases }
+                                        cur <- body
+                                    | _ ->
+                                        frames.Add(struct (FLetPrim(cur, v, newPrim, newArgs), argsChanged || rewrote))
+                                        let pure' = Map.add key v env.PureGvn
+                                        let pureDef' = Map.add v (newPrim, newArgs) env.PureDef
+                                        let ptrOrigin' = recordPtrOrigin env v curOp newArgs
+                                        let zeroExt' =
+                                            match curOp, newArgs with
+                                            | IAnd W64, [_; CpsConst m] when m >= 0L && m <= 0xFFFFFFFFL -> Set.add v env.ZeroExt32
+                                            | IAnd W64, [CpsConst m; _] when m >= 0L && m <= 0xFFFFFFFFL -> Set.add v env.ZeroExt32
+                                            | _ -> env.ZeroExt32
+                                        let cmp' =
+                                            match curOp with
+                                            | ICmp (w, cmp) ->
+                                                Map.add v { Width = w; Unsigned = false; Cmp = cmp; Lhs = curA; Rhs = curB } env.CmpDefs
+                                            | ICmpU (w, cmp) ->
+                                                Map.add v { Width = w; Unsigned = true; Cmp = cmp; Lhs = curA; Rhs = curB } env.CmpDefs
+                                            | _ -> env.CmpDefs
+                                        let isSmiUnbox =
+                                            match curOp, newArgs with
+                                            | IShr W64, [CpsVar shl; CpsConst 35L] ->
+                                                match Map.tryFind shl env.PureDef with
+                                                | Some (CpsOp (IShl W64), [_; CpsConst 32L]) -> true
+                                                | _ -> false
+                                            | _ -> false
+                                        let smiProven' = if isSmiUnbox then Set.add v env.SmiProven else env.SmiProven
+                                        let intBounds' =
+                                            if isSmiUnbox then
+                                                intersectBound env.IntBounds v -268435456L 268435455L
+                                            else
+                                                match curOp, newArgs with
+                                                | IAnd (W32 | W64), [_; CpsConst m] when m >= 0L ->
+                                                    Map.add v (0L, m) env.IntBounds
+                                                | IAnd (W32 | W64), [CpsConst m; _] when m >= 0L ->
+                                                    Map.add v (0L, m) env.IntBounds
+                                                | IShrU W32, [_; CpsConst sh] when sh >= 0L && sh < 32L ->
+                                                    Map.add v (0L, int64 (0xFFFFFFFFUL >>> int sh)) env.IntBounds
+                                                | IAdd W64, [la; lb] ->
+                                                    match tryGetBound env.IntBounds la, tryGetBound env.IntBounds lb with
+                                                    | Some ba, Some bb ->
+                                                        match boundAddSafe ba bb with
+                                                        | Some r -> Map.add v r env.IntBounds
+                                                        | None -> env.IntBounds
+                                                    | _ -> env.IntBounds
+                                                | ISub W64, [la; lb] ->
+                                                    match tryGetBound env.IntBounds la, tryGetBound env.IntBounds lb with
+                                                    | Some ba, Some bb ->
+                                                        match boundSubSafe ba bb with
+                                                        | Some r -> Map.add v r env.IntBounds
+                                                        | None -> env.IntBounds
+                                                    | _ -> env.IntBounds
+                                                | _ -> env.IntBounds
+                                        env <- { env with PureGvn = pure'; PureDef = pureDef'; PtrOrigin = ptrOrigin'; ZeroExt32 = zeroExt'; CmpDefs = cmp'; IntBounds = intBounds'; SmiProven = smiProven' }
+                                        cur <- body
                 | CpsIntrinsic intr, _ when isPureValueCsePrim prim ->
-                    let gargs = args' |> List.map toGvnValue
-                    let key = KIntr(intr, gargs)
-                    match Map.tryFind key env.PureGvn with
-                    | Some existing when kindsCompatibleForAlias v existing ->
-                        gvnHits <- gvnHits + 1L
-                        frames.Add(struct (FLetVal(cur, v, CpsVar existing), true))
-                        env <- { env with Aliases = Map.add v (CpsVar existing) env.Aliases }
+                    match tryFoldFloatIntrinsic intr args' with
+                    | Some fbits ->
+                        constantsFolded <- constantsFolded + 1L
+                        frames.Add(struct (FLetVal(cur, v, CpsConst fbits), true))
+                        env <- { env with Aliases = Map.add v (CpsConst fbits) env.Aliases }
                         cur <- body
-                    | _ ->
-                        frames.Add(struct (FLetPrim(cur, v, prim, args'), argsChanged))
-                        env <- { env with PureGvn = Map.add key v env.PureGvn }
-                        cur <- body
+                    | None ->
+                        let gargs = args' |> List.map toGvnValue
+                        let key = KIntr(intr, gargs)
+                        match Map.tryFind key env.PureGvn with
+                        | Some existing when kindsCompatibleForAlias v existing ->
+                            gvnHits <- gvnHits + 1L
+                            frames.Add(struct (FLetVal(cur, v, CpsVar existing), true))
+                            env <- { env with Aliases = Map.add v (CpsVar existing) env.Aliases }
+                            cur <- body
+                        | _ ->
+                            frames.Add(struct (FLetPrim(cur, v, prim, args'), argsChanged))
+                            env <- { env with PureGvn = Map.add key v env.PureGvn; PureDef = Map.add v (prim, args') env.PureDef }
+                            cur <- body
                 | _ when isPureValueCsePrim prim ->
                     match primName prim with
                     | Some name ->
@@ -721,7 +1161,7 @@ let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
                     | Some name ->
                         let key = KMemBuiltin(name, args' |> List.map toGvnValue)
                         match Map.tryFind key env.MemGvn with
-                        | Some existing when kindsCompatibleForAlias v existing ->
+                        | Some { Value = CpsVar existing } when kindsCompatibleForAlias v existing ->
                             memGvnHits <- memGvnHits + 1L
                             frames.Add(struct (FLetVal(cur, v, CpsVar existing), true))
                             env <- { env with Aliases = Map.add v (CpsVar existing) env.Aliases }
@@ -733,7 +1173,7 @@ let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
                                 | Some (BuiltinMetadata.UnsignedIntegerResult _) ->
                                     Set.add (RNonNeg(W64, v)) (Set.add (RNonNeg(W32, v)) env.Facts)
                                 | None -> env.Facts
-                            env <- { env with MemGvn = Map.add key v env.MemGvn; Facts = facts' }
+                            env <- { env with MemGvn = Map.add key { Value = CpsVar v; IsStore = false; FromWidth = W64 } env.MemGvn; Facts = facts' }
                             cur <- body
                     | None ->
                         frames.Add(struct (FLetPrim(cur, v, prim, args'), argsChanged))
@@ -743,30 +1183,49 @@ let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
                     // Impure / unknown primitive: invalidate memory GVN (keep pure GVN).
                     frames.Add(struct (FLetPrim(cur, v, prim, args'), argsChanged))
                     let env' = clearMemGvn env
+                    let fresh' = if isAllocBytesPrim prim then Set.add v env'.FreshAllocs else env'.FreshAllocs
                     let env'' =
                         match primName prim with
                         | Some name ->
                             match BuiltinMetadata.tryIntegerResultRange name with
                             | Some (BuiltinMetadata.UnsignedIntegerResult _) ->
-                                { env' with Facts = Set.add (RNonNeg(W64, v)) (Set.add (RNonNeg(W32, v)) env'.Facts) }
-                            | None -> env'
-                        | None -> env'
+                                { env' with FreshAllocs = fresh'; Facts = Set.add (RNonNeg(W64, v)) (Set.add (RNonNeg(W32, v)) env'.Facts) }
+                            | None -> { env' with FreshAllocs = fresh' }
+                        | None -> { env' with FreshAllocs = fresh' }
                     env <- env''
                     cur <- body
 
             | CpsLetLoad (v, w, kind, ptr, body) ->
                 let ptr' = resV ptr
                 let changed = not (sameValue ptr' ptr)
-                let key = KLoad(w, kind, toGvnValue ptr')
-                match Map.tryFind key env.MemGvn with
-                | Some existing when kindsCompatibleForAlias v existing ->
-                    memGvnHits <- memGvnHits + 1L
-                    frames.Add(struct (FLetVal(cur, v, CpsVar existing), true))
-                    env <- { env with Aliases = Map.add v (CpsVar existing) env.Aliases }
+                let key = KLoad(w, toGvnValue ptr')
+                let canForward (entry: MemEntry) =
+                    match entry.Value with
+                    | CpsConst c ->
+                        match v.Kind with
+                        | ValueSome ValueKind.RawAddr | ValueSome ValueKind.Ref -> None
+                        | _ -> Some (CpsConst (int64 (maskUnsigned w c)))
+                    | CpsVar existing ->
+                        if kindsCompatibleForAlias v existing then
+                            if not entry.IsStore || w = W64 || (w = W32 && env.ZeroExt32.Contains existing) then
+                                Some (CpsVar existing)
+                            else None
+                        else None
+                match Map.tryFind key env.MemGvn |> Option.bind canForward with
+                | Some fwd ->
+                    if (Map.find key env.MemGvn).IsStore then memForwarded <- memForwarded + 1L
+                    else memGvnHits <- memGvnHits + 1L
+                    frames.Add(struct (FLetVal(cur, v, fwd), true))
+                    env <- { env with Aliases = Map.add v fwd env.Aliases }
                 | _ ->
                     frames.Add(struct (FLetLoad(cur, v, w, kind, ptr'), changed))
-                    // Do not cache RawAddr loads across anything risky, though MemGvn clears on calls/stores.
-                    env <- { env with MemGvn = Map.add key v env.MemGvn }
+                    let zeroExt' = if w = W32 || w = W16 || w = W8 then Set.add v env.ZeroExt32 else env.ZeroExt32
+                    let bounds' =
+                        match w with
+                        | W8 -> Map.add v (0L, 255L) env.IntBounds
+                        | W16 -> Map.add v (0L, 65535L) env.IntBounds
+                        | _ -> env.IntBounds
+                    env <- { env with MemGvn = Map.add key { Value = CpsVar v; IsStore = false; FromWidth = w } env.MemGvn; ZeroExt32 = zeroExt'; IntBounds = bounds' }
                 cur <- body
 
             | CpsStore (w, ptr, value, body) ->
@@ -774,27 +1233,48 @@ let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
                 let value' = resV value
                 let changed = not (sameValue ptr' ptr) || not (sameValue value' value)
                 frames.Add(struct (FStore(cur, w, ptr', value'), changed))
-                env <- clearMemGvn env
+                // CpsStore does NOT allocate or trigger GC: preserve BasicAA-disjoint loads & all boxes!
+                let mem' =
+                    env.MemGvn
+                    |> Map.filter (fun k _ ->
+                        match k with
+                        | KLoad (lw, lptr) -> pointersNoAlias env.PtrOrigin env.FreshAllocs ptr' w (fromGvnValue lptr) lw
+                        | KLoadBox _ -> true
+                        | KMemBuiltin _ -> false)
+                    |> Map.add (KLoad(w, toGvnValue ptr')) { Value = value'; IsStore = true; FromWidth = w }
+                env <- { env with MemGvn = mem' }
                 cur <- body
 
             | CpsLetAllocBox (v, init, body) ->
                 let init' = resV init
                 frames.Add(struct (FLetAllocBox(cur, v, init'), not (sameValue init' init)))
-                env <- clearMemGvn env
+                // Allocation can trigger GC -> clearMemGvn FIRST, then seed fresh box value!
+                let cleared = clearMemGvn env
+                let fresh' = Set.add v cleared.FreshAllocs
+                env <- { cleared with FreshAllocs = fresh'; MemGvn = Map.add (KLoadBox(GVar v)) { Value = init'; IsStore = true; FromWidth = W64 } cleared.MemGvn }
                 cur <- body
 
             | CpsLetLoadBox (v, box, body) ->
                 let box' = resV box
                 let changed = not (sameValue box' box)
                 let key = KLoadBox(toGvnValue box')
-                match Map.tryFind key env.MemGvn with
-                | Some existing when kindsCompatibleForAlias v existing ->
-                    memGvnHits <- memGvnHits + 1L
-                    frames.Add(struct (FLetVal(cur, v, CpsVar existing), true))
-                    env <- { env with Aliases = Map.add v (CpsVar existing) env.Aliases }
+                let canFwd =
+                    match Map.tryFind key env.MemGvn with
+                    | Some { Value = CpsConst c } ->
+                        match v.Kind with
+                        | ValueSome ValueKind.RawAddr -> None
+                        | _ -> Some (CpsConst c)
+                    | Some { Value = CpsVar existing } when kindsCompatibleForAlias v existing -> Some (CpsVar existing)
+                    | _ -> None
+                match canFwd with
+                | Some fwd ->
+                    if (Map.find key env.MemGvn).IsStore then memForwarded <- memForwarded + 1L
+                    else memGvnHits <- memGvnHits + 1L
+                    frames.Add(struct (FLetVal(cur, v, fwd), true))
+                    env <- { env with Aliases = Map.add v fwd env.Aliases }
                 | _ ->
                     frames.Add(struct (FLetLoadBox(cur, v, box'), changed))
-                    env <- { env with MemGvn = Map.add key v env.MemGvn }
+                    env <- { env with MemGvn = Map.add key { Value = CpsVar v; IsStore = false; FromWidth = W64 } env.MemGvn }
                 cur <- body
 
             | CpsStoreBox (box, value, body) ->
@@ -802,7 +1282,25 @@ let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
                 let value' = resV value
                 let changed = not (sameValue box' box) || not (sameValue value' value)
                 frames.Add(struct (FStoreBox(cur, box', value'), changed))
-                env <- clearMemGvn env
+                let gbox = toGvnValue box'
+                let boxIsFresh =
+                    match gbox with
+                    | GVar bid -> env.FreshAllocs.Contains bid
+                    | GConst _ -> false
+                let mem' =
+                    env.MemGvn
+                    |> Map.filter (fun k _ ->
+                        match k with
+                        | KLoad _ -> true
+                        | KLoadBox other ->
+                            if other = gbox then false
+                            else
+                                match other with
+                                | GVar oid -> boxIsFresh || env.FreshAllocs.Contains oid
+                                | GConst _ -> false
+                        | KMemBuiltin _ -> false)
+                    |> Map.add (KLoadBox gbox) { Value = value'; IsStore = true; FromWidth = W64 }
+                env <- { env with MemGvn = mem' }
                 cur <- body
 
             | CpsLetMakeClosure (v, fn, caps, body) ->
@@ -889,15 +1387,7 @@ let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
                     frames.Add(struct (FGuard(cur, cond', siteId, liveArgs'), changed))
                     match cond' with
                     | CpsVar c ->
-                        let trueGuards' = Set.add c env.TrueGuards
-                        match Map.tryFind c env.CmpDefs with
-                        | Some cf ->
-                            let tAliases = Map.add c (CpsConst 1L) env.Aliases
-                            let tFacts = recordCmpFact env.Facts cf
-                            env <- { env with Aliases = tAliases; Facts = tFacts; TrueGuards = trueGuards' }
-                        | None ->
-                            let tFacts = Set.add (RNe(W64, GVar c, GConst 0L)) env.Facts
-                            env <- { env with Facts = tFacts; TrueGuards = trueGuards' }
+                        env <- recordTrueCondition env c
                     | CpsConst _ -> ()
                     cur <- body
 
@@ -909,7 +1399,155 @@ let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
             | CpsLetCont (name, pars, kind, contBody, body) ->
                 // Lexical nesting IS dominance: PureGvn, Aliases, CmpDefs, Facts flow into contBody.
                 // MemGvn is cleared because contBody may be reached after writes or via backedge.
-                let contEnv = clearMemGvn env
+                let contEnv0 = clearMemGvn env
+                let contEnv =
+                    if kind <> OneShot || pars.IsEmpty then contEnv0
+                    else
+                        // Monotone non-negative loop induction seeding for OneShot `CpsLetCont`:
+                        // If every entry arg >= 0 and every backedge is `p`, `c >= 0`, or `p + step`
+                        // (0 <= step <= 16) guarded by a dominating `p < bound` (bound <= Int64.MaxValue - 16),
+                        // then `p >= 0` holds on every iteration.
+                        let arity = pars.Length
+                        let entries = ResizeArray<CpsValue list>()
+                        let backedges = ResizeArray<CpsValue list>()
+                        let mutable safeTarget = true
+                        let scanApps (dest: ResizeArray<CpsValue list>) (root: CpsExpr) (checkCmp: bool) =
+                            let stepDefs = Dictionary<Ident, Ident * int64>()
+                            let cmpDefs = Dictionary<Ident, Ident * CpsValue>()
+                            let st = Stack<CpsExpr * Set<Ident>>()
+                            st.Push(root, Set.empty)
+                            while safeTarget && st.Count > 0 do
+                                let expr, guardedP = st.Pop()
+                                match expr with
+                                | CpsAppCont (k, args) ->
+                                    if k = name then
+                                        if args.Length <> arity then safeTarget <- false
+                                        else dest.Add args
+                                | CpsAppFun (_, _, k) | CpsAppFunIndirect (_, _, k)
+                                | CpsAppJsFun (_, _, k) | CpsAppJsFunIndirect (_, _, k)
+                                | CpsAppJsClosure (_, _, k) | CpsAppInternalClosure (_, _, k) ->
+                                    if k = name then safeTarget <- false
+                                | CpsPushCatch (h, b) ->
+                                    if h = name then safeTarget <- false
+                                    st.Push(b, guardedP)
+                                | CpsLetPrim (v, CpsOp (IAdd W64), [CpsVar x; CpsConst step], b) when checkCmp && step >= 0L && step <= 16L ->
+                                    stepDefs.[v] <- (x, step)
+                                    st.Push(b, guardedP)
+                                | CpsLetPrim (v, CpsOp (IAdd W64), [CpsConst step; CpsVar x], b) when checkCmp && step >= 0L && step <= 16L ->
+                                    stepDefs.[v] <- (x, step)
+                                    st.Push(b, guardedP)
+                                | CpsLetPrim (v, CpsOp (ICmp (W64, (Lt | Le))), [CpsVar x; bound], b) when checkCmp ->
+                                    let boundOk =
+                                        match tryGetBound env.IntBounds bound with
+                                        | Some (_, hi) -> hi <= System.Int64.MaxValue - 16L
+                                        | None ->
+                                            match bound with
+                                            | CpsVar bid -> env.SmiProven.Contains bid
+                                            | _ -> false
+                                    if boundOk then cmpDefs.[v] <- (x, bound)
+                                    st.Push(b, guardedP)
+                                | CpsIfRawBool (CpsVar c, t, f) ->
+                                    let tGuarded =
+                                        if checkCmp then
+                                            match cmpDefs.TryGetValue c with
+                                            | true, (x, _) -> Set.add x guardedP
+                                            | false, _ -> guardedP
+                                        else guardedP
+                                    st.Push(f, guardedP)
+                                    st.Push(t, tGuarded)
+                                | CpsLetVal (_, _, b) | CpsLetPrim (_, _, _, b) | CpsLetLoad (_, _, _, _, b)
+                                | CpsStore (_, _, _, b) | CpsLetAllocBox (_, _, b) | CpsLetLoadBox (_, _, b)
+                                | CpsStoreBox (_, _, b) | CpsLetMakeClosure (_, _, _, b) | CpsLetEnvGet (_, _, b)
+                                | CpsLetJsPropGet (_, _, _, b) | CpsJsPropSet (_, _, _, b)
+                                | CpsLetJsPropGetDyn (_, _, _, b) | CpsJsPropSetDyn (_, _, _, b)
+                                | CpsLetJsNewArray (_, _, b) | CpsLetFuncAddr (_, _, b) | CpsLetICGet (_, _, _, _, b)
+                                | CpsPopCatch b | CpsGuard (_, _, _, b) -> st.Push(b, guardedP)
+                                | CpsLetCont (_, _, _, cb, b) -> st.Push(b, guardedP); st.Push(cb, guardedP)
+                                | CpsIfRawBool (_, t, f) | CpsIfTaggedBool (_, t, f) -> st.Push(f, guardedP); st.Push(t, guardedP)
+                                | CpsTry (b, cs, ca) ->
+                                    st.Push(b, guardedP)
+                                    for _, _, cb in cs do st.Push(cb, guardedP)
+                                    ca |> Option.iter (fun h -> st.Push(h, guardedP))
+                                | CpsLetRec (fs, b) ->
+                                    st.Push(b, guardedP)
+                                    for f in fs do st.Push(f.Body, Set.empty)
+                                | _ -> ()
+                            stepDefs, cmpDefs
+                        let _, _ = scanApps entries body false
+                        if not safeTarget || entries.Count = 0 then contEnv0
+                        else
+                            let stepDefs, _ = scanApps backedges contBody true
+                            if not safeTarget || backedges.Count = 0 then contEnv0
+                            else
+                                // Also record which backedge CpsAppCont sites are strictly dominated by `p < bound`
+                                let backGuarded = HashSet<int * int>() // (backIdx, paramIdx)
+                                let mutable bi = 0
+                                let cmpDefs2 = Dictionary<Ident, Ident>()
+                                let st2 = Stack<CpsExpr * Set<Ident>>()
+                                st2.Push(contBody, Set.empty)
+                                while st2.Count > 0 do
+                                    let expr, guardedP = st2.Pop()
+                                    match expr with
+                                    | CpsAppCont (k, _) when k = name ->
+                                        pars |> List.iteri (fun pi p ->
+                                            if guardedP.Contains p then backGuarded.Add(bi, pi) |> ignore)
+                                        bi <- bi + 1
+                                    | CpsLetPrim (v, CpsOp (ICmp (W64, (Lt | Le))), [CpsVar x; bound], b) ->
+                                        let boundOk =
+                                            match tryGetBound env.IntBounds bound with
+                                            | Some (_, hi) -> hi <= System.Int64.MaxValue - 16L
+                                            | None ->
+                                                match bound with
+                                                | CpsVar bid -> env.SmiProven.Contains bid
+                                                | _ -> false
+                                        if boundOk then cmpDefs2.[v] <- x
+                                        st2.Push(b, guardedP)
+                                    | CpsIfRawBool (CpsVar c, t, f) ->
+                                        let tG =
+                                            match cmpDefs2.TryGetValue c with
+                                            | true, x -> Set.add x guardedP
+                                            | false, _ -> guardedP
+                                        st2.Push(f, guardedP)
+                                        st2.Push(t, tG)
+                                    | CpsLetVal (_, _, b) | CpsLetPrim (_, _, _, b) | CpsLetLoad (_, _, _, _, b)
+                                    | CpsStore (_, _, _, b) | CpsLetAllocBox (_, _, b) | CpsLetLoadBox (_, _, b)
+                                    | CpsStoreBox (_, _, b) | CpsLetMakeClosure (_, _, _, b) | CpsLetEnvGet (_, _, b)
+                                    | CpsLetJsPropGet (_, _, _, b) | CpsJsPropSet (_, _, _, b)
+                                    | CpsLetJsPropGetDyn (_, _, _, b) | CpsJsPropSetDyn (_, _, _, b)
+                                    | CpsLetJsNewArray (_, _, b) | CpsLetFuncAddr (_, _, b) | CpsLetICGet (_, _, _, _, b)
+                                    | CpsPushCatch (_, b) | CpsPopCatch b | CpsGuard (_, _, _, b) -> st2.Push(b, guardedP)
+                                    | CpsLetCont (_, _, _, cb, b) -> st2.Push(b, guardedP); st2.Push(cb, guardedP)
+                                    | CpsIfRawBool (_, t, f) | CpsIfTaggedBool (_, t, f) -> st2.Push(f, guardedP); st2.Push(t, guardedP)
+                                    | CpsTry (b, cs, ca) ->
+                                        st2.Push(b, guardedP)
+                                        for _, _, cb in cs do st2.Push(cb, guardedP)
+                                        ca |> Option.iter (fun h -> st2.Push(h, guardedP))
+                                    | CpsLetRec (fs, b) ->
+                                        st2.Push(b, guardedP)
+                                        for f in fs do st2.Push(f.Body, Set.empty)
+                                    | _ -> ()
+                                let mutable facts' = contEnv0.Facts
+                                let mutable bounds' = contEnv0.IntBounds
+                                pars |> List.iteri (fun pi p ->
+                                    let entriesNonNeg =
+                                        entries |> Seq.forall (fun args ->
+                                            match tryGetBound env.IntBounds args.[pi] with
+                                            | Some (lo, _) -> lo >= 0L
+                                            | None -> false)
+                                    if entriesNonNeg then
+                                        let backsOk =
+                                            backedges |> Seq.mapi (fun bIdx args -> bIdx, args.[pi]) |> Seq.forall (fun (bIdx, arg) ->
+                                                match arg with
+                                                | CpsConst c -> c >= 0L
+                                                | CpsVar vid when vid = p -> true
+                                                | CpsVar vid ->
+                                                    match stepDefs.TryGetValue vid with
+                                                    | true, (baseV, _step) -> baseV = p && backGuarded.Contains(bIdx, pi)
+                                                    | false, _ -> false)
+                                        if backsOk then
+                                            facts' <- Set.add (RNonNeg(W64, p)) facts'
+                                            bounds' <- intersectBound bounds' p 0L System.Int64.MaxValue)
+                                { contEnv0 with Facts = facts'; IntBounds = bounds' }
                 let contBody', cChanged = walk contEnv contBody
                 let body', bChanged = walk env body
                 if not cChanged && not bChanged then cur, false
@@ -935,14 +1573,13 @@ let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
                             let eAliases = Map.add c (CpsConst 0L) env.Aliases
                             match Map.tryFind c env.CmpDefs with
                             | Some cf ->
-                                let tAliases = Map.add c (CpsConst 1L) env.Aliases
-                                let tFacts = recordCmpFact env.Facts cf
+                                let tEnv = recordTrueCondition env c
                                 let eFacts = recordCmpFact env.Facts { cf with Cmp = negateCmp cf.Cmp }
-                                { env with Aliases = tAliases; Facts = tFacts },
-                                { env with Aliases = eAliases; Facts = eFacts }
+                                let eBounds = recordBoundsFromCmp env.IntBounds { cf with Cmp = negateCmp cf.Cmp }
+                                tEnv,
+                                { env with Aliases = eAliases; Facts = eFacts; IntBounds = eBounds }
                             | None ->
-                                let tFacts = Set.add (RNe(W64, GVar c, GConst 0L)) env.Facts
-                                { env with Facts = tFacts },
+                                recordTrueCondition env c,
                                 { env with Aliases = eAliases }
                         | CpsConst _ -> env, env
                     let thn', tc = walk thnEnv thn
@@ -1065,6 +1702,7 @@ let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
       ExprsSimplified = exprsSimplified
       GvnHits = gvnHits
       MemGvnHits = memGvnHits
+      MemForwarded = memForwarded
       BceFolded = bceFolded
       BranchesFolded = branchesFolded }
 
@@ -1321,6 +1959,285 @@ let private hoistFromLoop (loopK: Ident) (pars: Ident list) (contBody: CpsExpr) 
             let rebuilt, _ = rebuildSpineFlag kept cur true
             hoisted, rebuilt
 
+let private licmCounter = ref 0
+
+let private freshLicmIdent (prefix: string) : Ident =
+    let n = System.Threading.Interlocked.Increment(licmCounter)
+    Ident.gen (sprintf "__licm_%s_%d" prefix n)
+
+let private countContApps (target: Ident) (root: CpsExpr) : int =
+    let mutable count = 0
+    let st = Stack<CpsExpr>()
+    st.Push root
+    while st.Count > 0 do
+        match st.Pop() with
+        | CpsAppCont (k, _) -> if k = target then count <- count + 1
+        | CpsAppFun (_, _, k) | CpsAppFunIndirect (_, _, k)
+        | CpsAppJsFun (_, _, k) | CpsAppJsFunIndirect (_, _, k)
+        | CpsAppJsClosure (_, _, k) | CpsAppInternalClosure (_, _, k) -> if k = target then count <- count + 1
+        | CpsPushCatch (h, b) -> if h = target then count <- count + 1; st.Push b
+        | CpsLetVal (_, _, b) | CpsLetPrim (_, _, _, b) | CpsLetLoad (_, _, _, _, b)
+        | CpsStore (_, _, _, b) | CpsLetAllocBox (_, _, b) | CpsLetLoadBox (_, _, b)
+        | CpsStoreBox (_, _, b) | CpsLetMakeClosure (_, _, _, b) | CpsLetEnvGet (_, _, b)
+        | CpsLetJsPropGet (_, _, _, b) | CpsJsPropSet (_, _, _, b)
+        | CpsLetJsPropGetDyn (_, _, _, b) | CpsJsPropSetDyn (_, _, _, b)
+        | CpsLetJsNewArray (_, _, b) | CpsLetFuncAddr (_, _, b) | CpsLetICGet (_, _, _, _, b)
+        | CpsPopCatch b | CpsGuard (_, _, _, b) -> st.Push b
+        | CpsLetCont (_, _, _, cb, b) -> st.Push b; st.Push cb
+        | CpsIfRawBool (_, t, f) | CpsIfTaggedBool (_, t, f) -> st.Push f; st.Push t
+        | CpsTry (b, cs, ca) ->
+            st.Push b
+            for _, _, cb in cs do st.Push cb
+            ca |> Option.iter st.Push
+        | CpsLetRec (fs, b) ->
+            st.Push b
+            for f in fs do st.Push f.Body
+        | CpsThrow _ | CpsTransfer _ | CpsHalt _ -> ()
+    count
+
+let private exprCallsCont (target: Ident) (root: CpsExpr) : bool =
+    countContApps target root > 0
+
+let private collectUsedVarsInExpr (root: CpsExpr) : HashSet<Ident> =
+    let used = HashSet<Ident>()
+    let addV = iterValVar (fun id -> used.Add id |> ignore)
+    let addVs = iterValsVars (fun id -> used.Add id |> ignore)
+    let st = Stack<CpsExpr>()
+    st.Push root
+    while st.Count > 0 do
+        match st.Pop() with
+        | CpsLetVal (_, v, b) -> addV v; st.Push b
+        | CpsLetPrim (_, _, args, b) -> addVs args; st.Push b
+        | CpsLetLoad (_, _, _, ptr, b) -> addV ptr; st.Push b
+        | CpsStore (_, ptr, v, b) -> addV ptr; addV v; st.Push b
+        | CpsLetAllocBox (_, init, b) -> addV init; st.Push b
+        | CpsLetLoadBox (_, box, b) -> addV box; st.Push b
+        | CpsStoreBox (box, v, b) -> addV box; addV v; st.Push b
+        | CpsLetMakeClosure (_, _, caps, b) -> addVs caps; st.Push b
+        | CpsLetEnvGet (_, _, b) -> st.Push b
+        | CpsLetJsPropGet (_, o, _, b) -> addV o; st.Push b
+        | CpsJsPropSet (o, _, v, b) -> addV o; addV v; st.Push b
+        | CpsLetJsPropGetDyn (_, o, k, b) -> addV o; addV k; st.Push b
+        | CpsJsPropSetDyn (o, k, v, b) -> addV o; addV k; addV v; st.Push b
+        | CpsLetJsNewArray (_, es, b) -> addVs es; st.Push b
+        | CpsLetFuncAddr (_, _, b) -> st.Push b
+        | CpsLetICGet (_, o, _, _, b) -> addV o; st.Push b
+        | CpsPushCatch (_, b) | CpsPopCatch b -> st.Push b
+        | CpsGuard (c, _, la, b) -> addV c; addVs la; st.Push b
+        | CpsLetCont (_, _, _, cb, b) -> st.Push b; st.Push cb
+        | CpsAppCont (_, args) -> addVs args
+        | CpsIfRawBool (c, t, f) | CpsIfTaggedBool (c, t, f) -> addV c; st.Push f; st.Push t
+        | CpsAppFun (_, args, _) | CpsAppJsFun (_, args, _) -> addVs args
+        | CpsAppFunIndirect (a, args, _) | CpsAppJsFunIndirect (a, args, _) -> addV a; addVs args
+        | CpsAppJsClosure (cl, args, _) | CpsAppInternalClosure (cl, args, _) -> addV cl; addVs args
+        | CpsTry (b, cs, ca) ->
+            st.Push b
+            for _, _, cb in cs do st.Push cb
+            ca |> Option.iter st.Push
+        | CpsThrow (_, payload) -> addVs payload
+        | CpsTransfer (_, la) -> addVs la
+        | CpsLetRec (fs, b) ->
+            st.Push b
+            for f in fs do st.Push f.Body
+        | CpsHalt v -> addV v
+    used
+
+/// Try guarded-preheader LICM for `while (cond)`-shaped loops:
+///   let cont K_loop(pars) = <pure prefix>; if cond then <loopArm> else <exitArm>
+///   in <rest with single call K_loop(entryArgs)>
+/// Rewrites into:
+///   let cont K_exit(exitPars) = exitArm in
+///   <peeled pure prefix with pars->entryArgs & fresh temps>
+///   if cond_entry then
+///     <hoisted invariant loads/guards remapped to entryArgs>
+///     let cont K_loop(pars) = <pure prefix>; if cond then <loopArm - hoisted> else K_exit(exitLoopArgs)
+///     in <rest>
+///   else K_exit(exitEntryArgs)
+let private tryGuardedPreheaderLicm
+    (loopK: Ident)
+    (pars: Ident list)
+    (contBody: CpsExpr)
+    (rest: CpsExpr)
+    (hasMemWrite: bool)
+    (loopLocals: HashSet<Ident>)
+    (entryArgsOpt: CpsValue list option)
+    : (CpsExpr * int) option =
+    if hasMemWrite then None
+    else
+        match entryArgsOpt with
+        | None -> None
+        | Some entryArgs when countContApps loopK rest <> 1 -> None
+        | Some entryArgs ->
+            // Scan pure prefix before CpsIfRawBool
+            let headerPrefix = ResizeArray<CpsExpr>()
+            let headerDefs = HashSet<Ident>()
+            let mutable cur = contBody
+            let mutable ok = true
+            while ok do
+                match cur with
+                | CpsLetVal (v, _, b) ->
+                    headerPrefix.Add cur
+                    headerDefs.Add v |> ignore
+                    cur <- b
+                | CpsLetPrim (v, prim, _, b) when isPureTotalPrim prim ->
+                    headerPrefix.Add cur
+                    headerDefs.Add v |> ignore
+                    cur <- b
+                | _ -> ok <- false
+            match cur with
+            | CpsIfRawBool (cond, armA, armB) ->
+                let aLoops = exprCallsCont loopK armA
+                let bLoops = exprCallsCont loopK armB
+                if aLoops = bLoops then None
+                else
+                    let loopOnTrue = aLoops
+                    let loopArm = if loopOnTrue then armA else armB
+                    let exitArm = if loopOnTrue then armB else armA
+                    let paramToEntry = List.fold2 (fun m p a -> Map.add p a m) Map.empty pars entryArgs
+                    let hasSafept = lazy (hasSafepointOrAlloc contBody)
+                    let hoisted = ResizeArray<CpsExpr>()
+                    let hoistedVars = HashSet<Ident>()
+                    let isInvVal = function
+                        | CpsConst _ -> true
+                        | CpsVar id -> not (loopLocals.Contains id) || hoistedVars.Contains id
+                    let isInvVals (vs: CpsValue list) = vs |> List.forall isInvVal
+                    let isSafeHoistVar (v: Ident) = not (isRawAddrIdent v) || not hasSafept.Value
+                    let canHoistGuardArg = function
+                        | CpsConst _ -> true
+                        | CpsVar id -> not (loopLocals.Contains id) || hoistedVars.Contains id || Map.containsKey id paramToEntry
+                    let remapGuardArg = function
+                        | CpsVar id ->
+                            match Map.tryFind id paramToEntry with
+                            | Some initV -> initV
+                            | None -> CpsVar id
+                        | c -> c
+                    let kept = ResizeArray<struct (SpineFrame * bool)>()
+                    let mutable lc = loopArm
+                    let mutable spinning = true
+                    while spinning && hoisted.Count < maxHoistedPerLoop do
+                        match lc with
+                        | CpsLetVal (v, rhs, b) ->
+                            if isInvVal rhs && isSafeHoistVar v then
+                                hoisted.Add lc
+                                hoistedVars.Add v |> ignore
+                            else
+                                kept.Add(struct (FLetVal(lc, v, rhs), false))
+                            lc <- b
+                        | CpsLetPrim (v, prim, args, b) ->
+                            let isLen = match primName prim with Some n -> isImmutableLengthBuiltin n | None -> false
+                            if (isPureTotalPrim prim || isCsePurePrim prim || isLen) && isInvVals args && isSafeHoistVar v then
+                                hoisted.Add lc
+                                hoistedVars.Add v |> ignore
+                            else
+                                kept.Add(struct (FLetPrim(lc, v, prim, args), false))
+                            lc <- b
+                        | CpsLetLoad (v, w, kind, ptr, b) ->
+                            if isInvVal ptr && isSafeHoistVar v then
+                                hoisted.Add lc
+                                hoistedVars.Add v |> ignore
+                            else
+                                kept.Add(struct (FLetLoad(lc, v, w, kind, ptr), false))
+                            lc <- b
+                        | CpsLetLoadBox (v, box, b) ->
+                            if isInvVal box && isSafeHoistVar v then
+                                hoisted.Add lc
+                                hoistedVars.Add v |> ignore
+                            else
+                                kept.Add(struct (FLetLoadBox(lc, v, box), false))
+                            lc <- b
+                        | CpsGuard (gcond, siteId, liveArgs, b) ->
+                            if isInvVal gcond && List.forall canHoistGuardArg liveArgs then
+                                let liveArgs' = List.map remapGuardArg liveArgs
+                                hoisted.Add(CpsGuard(gcond, siteId, liveArgs', CpsHalt(CpsConst 0L)))
+                            else
+                                kept.Add(struct (FGuard(lc, gcond, siteId, liveArgs), false))
+                            lc <- b
+                        | _ -> spinning <- false
+                    if hoisted.Count = 0 then None
+                    else
+                        let newLoopArm, _ = rebuildSpineFlag kept lc true
+                        // Share exitArm via a single continuation K_exit(exitPars) so exit code is never duplicated.
+                        let exitUsed = collectUsedVarsInExpr exitArm
+                        let exitPairs =
+                            List.zip pars entryArgs
+                            |> List.filter (fun (p, _) -> exitUsed.Contains p)
+                        let exitPars = exitPairs |> List.map fst
+                        let exitEntryArgs = exitPairs |> List.map snd
+                        let exitLoopArgs = exitPars |> List.map CpsVar
+                        let kExit = freshLicmIdent "exit"
+                        // Safety: bail if exitArm references any variable bound inside the header prefix (other than loop pars).
+                        if headerDefs |> Seq.exists (fun hd -> exitUsed.Contains hd) then None
+                        else
+                            let exitApp = CpsAppCont(kExit, exitLoopArgs)
+                            let innerIf =
+                                if loopOnTrue then CpsIfRawBool(cond, newLoopArm, exitApp)
+                                else CpsIfRawBool(cond, exitApp, newLoopArm)
+                            let mutable newContBody = innerIf
+                            for i = headerPrefix.Count - 1 downto 0 do
+                                match headerPrefix.[i] with
+                                | CpsLetVal (v, rhs, _) -> newContBody <- CpsLetVal(v, rhs, newContBody)
+                                | CpsLetPrim (v, prim, args, _) -> newContBody <- CpsLetPrim(v, prim, args, newContBody)
+                                | _ -> ()
+                            // Peel pure header prefix with pars -> entryArgs and fresh temp binders
+                            let subst = Dictionary<Ident, CpsValue>()
+                            for (p, ea) in List.zip pars entryArgs do subst.[p] <- ea
+                            let substV = function
+                                | CpsVar id -> match subst.TryGetValue id with true, r -> r | _ -> CpsVar id
+                                | c -> c
+                            let peeledPrefix = ResizeArray<CpsExpr>()
+                            for i = 0 to headerPrefix.Count - 1 do
+                                match headerPrefix.[i] with
+                                | CpsLetVal (v, rhs, _) ->
+                                    let fv = Ident.renamed v (Ident.name v + "_ph") Ident.Gen
+                                    subst.[v] <- CpsVar fv
+                                    peeledPrefix.Add(CpsLetVal(fv, substV rhs, CpsHalt(CpsConst 0L)))
+                                | CpsLetPrim (v, prim, args, _) ->
+                                    let fv = Ident.renamed v (Ident.name v + "_ph") Ident.Gen
+                                    subst.[v] <- CpsVar fv
+                                    peeledPrefix.Add(CpsLetPrim(fv, prim, List.map substV args, CpsHalt(CpsConst 0L)))
+                                | _ -> ()
+                            let condEntry = substV cond
+                            let loopContNode = CpsLetCont(loopK, pars, OneShot, newContBody, rest)
+                            let hoistedLoop = rebuildHoistedPrefix hoisted loopContNode
+                            let exitEntryApp = CpsAppCont(kExit, exitEntryArgs)
+                            let guardedIf =
+                                if loopOnTrue then CpsIfRawBool(condEntry, hoistedLoop, exitEntryApp)
+                                else CpsIfRawBool(condEntry, exitEntryApp, hoistedLoop)
+                            let withPeeled = rebuildHoistedPrefix peeledPrefix guardedIf
+                            // Bind K_exit(exitPars) OUTSIDE the peeled check with fresh param idents so scopes are disjoint.
+                            let kExitPars = exitPars |> List.map (fun p -> Ident.renamed p (Ident.name p + "_ex") Ident.Gen)
+                            let exitSubst =
+                                List.zip exitPars kExitPars |> Map.ofList
+                            let rec renameExit e =
+                                let subV = function
+                                    | CpsVar id -> match Map.tryFind id exitSubst with Some np -> CpsVar np | None -> CpsVar id
+                                    | c -> c
+                                let subVs = List.map subV
+                                match e with
+                                | CpsLetVal (v, rhs, b) -> CpsLetVal(v, subV rhs, renameExit b)
+                                | CpsLetPrim (v, p, args, b) -> CpsLetPrim(v, p, subVs args, renameExit b)
+                                | CpsLetLoad (v, w, k, ptr, b) -> CpsLetLoad(v, w, k, subV ptr, renameExit b)
+                                | CpsStore (w, ptr, v, b) -> CpsStore(w, subV ptr, subV v, renameExit b)
+                                | CpsLetLoadBox (v, bx, b) -> CpsLetLoadBox(v, subV bx, renameExit b)
+                                | CpsStoreBox (bx, v, b) -> CpsStoreBox(subV bx, subV v, renameExit b)
+                                | CpsAppCont (k, args) -> CpsAppCont(k, subVs args)
+                                | CpsGuard (c, sid, la, b) -> CpsGuard(subV c, sid, subVs la, renameExit b)
+                                | CpsTransfer (sid, la) -> CpsTransfer(sid, subVs la)
+                                | CpsIfRawBool (c, t, f) -> CpsIfRawBool(subV c, renameExit t, renameExit f)
+                                | CpsIfTaggedBool (c, t, f) -> CpsIfTaggedBool(subV c, renameExit t, renameExit f)
+                                | CpsHalt v -> CpsHalt(subV v)
+                                | CpsThrow (t, ps) -> CpsThrow(t, subVs ps)
+                                | CpsLetCont (k, ps, kd, cb, b) -> CpsLetCont(k, ps, kd, renameExit cb, renameExit b)
+                                | other -> other
+                            // Only run guarded-preheader LICM when exitArm is simple & won't capture shadowed binders.
+                            let safeExit =
+                                not (exitUsed |> Seq.exists (fun id -> id = loopK))
+                            if not safeExit then None
+                            else
+                                let wrapped = CpsLetCont(kExit, kExitPars, OneShot, renameExit exitArm, withPeeled)
+                                Some (wrapped, hoisted.Count)
+            | _ -> None
+
 let licmPass (program: CpsProgram) : CpsProgram * LicmStats =
     let mutable totalHoisted = 0L
     let mutable loopsTransformed = 0L
@@ -1365,9 +2282,18 @@ let licmPass (program: CpsProgram) : CpsProgram * LicmStats =
                         loopsTransformed <- loopsTransformed + 1L
                         let letNode = CpsLetCont(name, pars, kind, contBody'', body')
                         rebuildHoistedPrefix hoisted letNode, true
-                    elif cChanged || bChanged then
-                        CpsLetCont(name, pars, kind, contBody', body'), true
-                    else cur, false
+                    else
+                        let callsLoop, hasMemWrite, loopLocals = scanLoopBody name pars contBody'
+                        let entryArgsOpt = if callsLoop then tryGetLoopEntryArgs name pars.Length body' else None
+                        match (if callsLoop then tryGuardedPreheaderLicm name pars contBody' body' hasMemWrite loopLocals entryArgsOpt else None) with
+                        | Some (rewritten, nHoisted) ->
+                            totalHoisted <- totalHoisted + int64 nHoisted
+                            loopsTransformed <- loopsTransformed + 1L
+                            rewritten, true
+                        | None ->
+                            if cChanged || bChanged then
+                                CpsLetCont(name, pars, kind, contBody', body'), true
+                            else cur, false
                 elif cChanged || bChanged then
                     CpsLetCont(name, pars, kind, contBody', body'), true
                 else cur, false
@@ -1593,6 +2519,7 @@ let lsrPass (program: CpsProgram) : CpsProgram * LsrStats =
                 | CpsLetICGet (v, o, ph, addr, b) -> frames.Add(struct (FLetICGet(cur, v, o, ph, addr), false)); cur <- b
                 | CpsPushCatch (h, b) -> frames.Add(struct (FPushCatch(cur, h), false)); cur <- b
                 | CpsPopCatch b -> frames.Add(struct (FPopCatch cur, false)); cur <- b
+                | CpsGuard (c, sid, la, b) -> frames.Add(struct (FGuard(cur, c, sid, la), false)); cur <- b
                 | _ -> spinning <- false
 
             let tail, tc =
@@ -1724,7 +2651,233 @@ let lsrPass (program: CpsProgram) : CpsProgram * LsrStats =
     result, { Reduced = reduced; LoopsTransformed = loopsTransformed }
 
 // ============================================================================
-// Pass 4: Lexical cold-branch sinking into adjacent `CpsIf*`
+// Pass 4: Backward Dead Store Elimination (`dsePass`)
+// ============================================================================
+
+[<Struct; StructuralEquality; StructuralComparison>]
+type private StoreKey =
+    | SMem of width: Width * ptr: GvnValue
+    | SBox of box: GvnValue
+
+/// Stack-safe bottom-up dead store elimination respecting BasicAA (`pointersNoAlias`).
+/// Conservatively clears must-overwrite sets at guards, calls, returns, throws, catches,
+/// allocations, and continuation boundaries so no observable store is ever dropped.
+let dsePass (program: CpsProgram) : CpsProgram * DseStats =
+    let mutable storesRemoved = 0L
+
+    let rec walk (origins0: Map<Ident, Ident * int64>) (fresh0: Set<Ident>) (root: CpsExpr) : CpsExpr * bool * Set<StoreKey> =
+        let frames = ResizeArray<struct (SpineFrame * bool)>()
+        let frameMeta = ResizeArray<struct (Map<Ident, Ident * int64> * Set<Ident>)>()
+        let mutable origins = origins0
+        let mutable fresh = fresh0
+        let mutable cur = root
+        let mutable spinning = true
+        while spinning do
+            match cur with
+            | CpsLetVal (v, rhs, b) ->
+                frameMeta.Add(struct (origins, fresh))
+                frames.Add(struct (FLetVal(cur, v, rhs), false))
+                cur <- b
+            | CpsLetPrim (v, prim, args, b) ->
+                frameMeta.Add(struct (origins, fresh))
+                frames.Add(struct (FLetPrim(cur, v, prim, args), false))
+                match prim with
+                | CpsOp op ->
+                    match op, args with
+                    | IAdd W64, [CpsVar baseId; CpsConst off]
+                    | IAdd W64, [CpsConst off; CpsVar baseId] ->
+                        let r, bo = resolveOrigin origins baseId
+                        origins <- Map.add v (r, bo + off) origins
+                    | ISub W64, [CpsVar baseId; CpsConst off] ->
+                        let r, bo = resolveOrigin origins baseId
+                        origins <- Map.add v (r, bo - off) origins
+                    | _ -> ()
+                | _ when isAllocBytesPrim prim ->
+                    fresh <- Set.add v fresh
+                | _ -> ()
+                cur <- b
+            | CpsLetLoad (v, w, k, ptr, b) ->
+                frameMeta.Add(struct (origins, fresh))
+                frames.Add(struct (FLetLoad(cur, v, w, k, ptr), false))
+                cur <- b
+            | CpsStore (w, ptr, value, b) ->
+                frameMeta.Add(struct (origins, fresh))
+                frames.Add(struct (FStore(cur, w, ptr, value), false))
+                cur <- b
+            | CpsLetAllocBox (v, init, b) ->
+                frameMeta.Add(struct (origins, fresh))
+                frames.Add(struct (FLetAllocBox(cur, v, init), false))
+                fresh <- Set.add v fresh
+                cur <- b
+            | CpsLetLoadBox (v, box, b) ->
+                frameMeta.Add(struct (origins, fresh))
+                frames.Add(struct (FLetLoadBox(cur, v, box), false))
+                cur <- b
+            | CpsStoreBox (box, value, b) ->
+                frameMeta.Add(struct (origins, fresh))
+                frames.Add(struct (FStoreBox(cur, box, value), false))
+                cur <- b
+            | CpsLetEnvGet (v, slot, b) ->
+                frameMeta.Add(struct (origins, fresh))
+                frames.Add(struct (FLetEnvGet(cur, v, slot), false))
+                cur <- b
+            | CpsLetFuncAddr (v, fn, b) ->
+                frameMeta.Add(struct (origins, fresh))
+                frames.Add(struct (FLetFuncAddr(cur, v, fn), false))
+                cur <- b
+            | CpsGuard (c, sid, la, b) ->
+                frameMeta.Add(struct (origins, fresh))
+                frames.Add(struct (FGuard(cur, c, sid, la), false))
+                cur <- b
+            | _ -> spinning <- false
+
+        let mutable tailChanged = false
+        let mutable mustAfter = Set.empty
+        let tail =
+            match cur with
+            | CpsIfRawBool (c, t, f) ->
+                let t', tc, mt = walk origins fresh t
+                let f', fc, mf = walk origins fresh f
+                mustAfter <- Set.intersect mt mf
+                if tc || fc then tailChanged <- true; CpsIfRawBool(c, t', f') else cur
+            | CpsIfTaggedBool (c, t, f) ->
+                let t', tc, mt = walk origins fresh t
+                let f', fc, mf = walk origins fresh f
+                mustAfter <- Set.intersect mt mf
+                if tc || fc then tailChanged <- true; CpsIfTaggedBool(c, t', f') else cur
+            | CpsLetCont (name, pars, kind, cb, b) ->
+                let cb', cc, _ = walk origins fresh cb
+                let b', bc, _ = walk origins fresh b
+                mustAfter <- Set.empty
+                if cc || bc then tailChanged <- true; CpsLetCont(name, pars, kind, cb', b') else cur
+            | CpsTry (b, cs, ca) ->
+                let b', bc, _ = walk origins fresh b
+                let mutable cc = false
+                let cs' = cs |> List.map (fun (t, ps, cb) -> let cb', ch, _ = walk origins fresh cb in if ch then cc <- true; (t, ps, cb') else (t, ps, cb))
+                let ca', ac =
+                    match ca with
+                    | None -> None, false
+                    | Some e -> let e', ch, _ = walk origins fresh e in if ch then Some e', true else ca, false
+                mustAfter <- Set.empty
+                if bc || cc || ac then tailChanged <- true; CpsTry(b', cs', ca') else cur
+            | CpsLetRec (fs, b) ->
+                let mutable fc = false
+                let fs' = fs |> List.map (fun f -> let fb', ch, _ = walk Map.empty Set.empty f.Body in if ch then fc <- true; { f with Body = fb' } else f)
+                let b', bc, _ = walk origins fresh b
+                mustAfter <- Set.empty
+                if fc || bc then tailChanged <- true; CpsLetRec(fs', b') else cur
+            | CpsLetMakeClosure (v, fn, caps, b) ->
+                let b', bc, _ = walk origins fresh b
+                mustAfter <- Set.empty
+                if bc then tailChanged <- true; CpsLetMakeClosure(v, fn, caps, b') else cur
+            | CpsLetJsPropGet (v, o, p, b) ->
+                let b', bc, _ = walk origins fresh b
+                mustAfter <- Set.empty
+                if bc then tailChanged <- true; CpsLetJsPropGet(v, o, p, b') else cur
+            | CpsJsPropSet (o, p, v, b) ->
+                let b', bc, _ = walk origins fresh b
+                mustAfter <- Set.empty
+                if bc then tailChanged <- true; CpsJsPropSet(o, p, v, b') else cur
+            | CpsLetJsPropGetDyn (v, o, k, b) ->
+                let b', bc, _ = walk origins fresh b
+                mustAfter <- Set.empty
+                if bc then tailChanged <- true; CpsLetJsPropGetDyn(v, o, k, b') else cur
+            | CpsJsPropSetDyn (o, k, v, b) ->
+                let b', bc, _ = walk origins fresh b
+                mustAfter <- Set.empty
+                if bc then tailChanged <- true; CpsJsPropSetDyn(o, k, v, b') else cur
+            | CpsLetJsNewArray (v, es, b) ->
+                let b', bc, _ = walk origins fresh b
+                mustAfter <- Set.empty
+                if bc then tailChanged <- true; CpsLetJsNewArray(v, es, b') else cur
+            | CpsLetICGet (v, o, ph, addr, b) ->
+                let b', bc, _ = walk origins fresh b
+                mustAfter <- Set.empty
+                if bc then tailChanged <- true; CpsLetICGet(v, o, ph, addr, b') else cur
+            | CpsPushCatch (h, b) ->
+                let b', bc, _ = walk origins fresh b
+                mustAfter <- Set.empty
+                if bc then tailChanged <- true; CpsPushCatch(h, b') else cur
+            | CpsPopCatch b ->
+                let b', bc, _ = walk origins fresh b
+                mustAfter <- Set.empty
+                if bc then tailChanged <- true; CpsPopCatch b' else cur
+            | _ -> cur
+
+        // Rebuild backward while applying DSE
+        let mutable acc = tail
+        let mutable anyChanged = tailChanged
+        let mutable i = frames.Count - 1
+        while i >= 0 do
+            let struct (fr, _) = frames.[i]
+            let struct (origAt, freshAt) = frameMeta.[i]
+            i <- i - 1
+            match fr with
+            | FStore (orig, w, ptr, value) ->
+                let sk = SMem(w, toGvnValue ptr)
+                if mustAfter.Contains sk then
+                    storesRemoved <- storesRemoved + 1L
+                    anyChanged <- true
+                else
+                    mustAfter <- Set.add sk mustAfter
+                    acc <- if anyChanged then CpsStore(w, ptr, value, acc) else orig
+            | FStoreBox (orig, box, value) ->
+                let sk = SBox(toGvnValue box)
+                if mustAfter.Contains sk then
+                    storesRemoved <- storesRemoved + 1L
+                    anyChanged <- true
+                else
+                    mustAfter <- Set.add sk mustAfter
+                    acc <- if anyChanged then CpsStoreBox(box, value, acc) else orig
+            | FLetLoad (orig, v, w, k, ptr) ->
+                if not mustAfter.IsEmpty then
+                    mustAfter <-
+                        mustAfter |> Set.filter (function
+                            | SMem (sw, sptr) -> pointersNoAlias origAt freshAt (fromGvnValue sptr) sw ptr w
+                            | SBox _ -> true)
+                acc <- if anyChanged then CpsLetLoad(v, w, k, ptr, acc) else orig
+            | FLetLoadBox (orig, v, box) ->
+                if not mustAfter.IsEmpty then
+                    let gb = toGvnValue box
+                    let bFresh = match gb with GVar id -> freshAt.Contains id | GConst _ -> false
+                    mustAfter <-
+                        mustAfter |> Set.filter (function
+                            | SMem _ -> true
+                            | SBox sb ->
+                                sb <> gb && (bFresh || (match sb with GVar sid -> freshAt.Contains sid | GConst _ -> false)))
+                acc <- if anyChanged then CpsLetLoadBox(v, box, acc) else orig
+            | FLetPrim (orig, v, prim, args) ->
+                if not (isPureTotalPrim prim || isPureValueCsePrim prim) then
+                    mustAfter <- Set.empty
+                acc <- if anyChanged then CpsLetPrim(v, prim, args, acc) else orig
+            | FLetAllocBox (orig, v, init) ->
+                mustAfter <- Set.empty
+                acc <- if anyChanged then CpsLetAllocBox(v, init, acc) else orig
+            | FGuard (orig, c, sid, la) ->
+                mustAfter <- Set.empty
+                acc <- if anyChanged then CpsGuard(c, sid, la, acc) else orig
+            | FLetVal (orig, v, rhs) ->
+                acc <- if anyChanged then CpsLetVal(v, rhs, acc) else orig
+            | FLetEnvGet (orig, v, slot) ->
+                acc <- if anyChanged then CpsLetEnvGet(v, slot, acc) else orig
+            | FLetFuncAddr (orig, v, fn) ->
+                acc <- if anyChanged then CpsLetFuncAddr(v, fn, acc) else orig
+            | _ -> ()
+        acc, anyChanged, mustAfter
+
+    let mutable anyFunChanged = false
+    let funs' =
+        program.Functions |> List.map (fun f ->
+            let body', ch, _ = walk Map.empty Set.empty f.Body
+            if ch then anyFunChanged <- true; { f with Body = body' } else f)
+    let main', mainChanged, _ = walk Map.empty Set.empty program.Main
+    let result =
+        if not anyFunChanged && not mainChanged then program
+        else { Functions = (if anyFunChanged then funs' else program.Functions); Main = main' }
+    result, { StoresRemoved = storesRemoved }
+
+// ============================================================================
+// Pass 5: Lexical cold-branch sinking into adjacent `CpsIf*`
 // ============================================================================
 
 let private tryCollectFreeVarsBudget (budget: int) (root: CpsExpr) : HashSet<Ident> option =
@@ -1768,7 +2921,6 @@ let private tryCollectFreeVarsBudget (budget: int) (root: CpsExpr) : HashSet<Ide
                 for (_, _, cb) in cs do stack.Push cb
                 match ca with Some e -> stack.Push e | None -> ()
             | CpsThrow (_, payload) -> addVs payload
-            | CpsGuard (c, _, la, b) -> addV c; addVs la; stack.Push b
             | CpsTransfer (_, la) -> addVs la
             | CpsLetRec (fs, b) ->
                 stack.Push b

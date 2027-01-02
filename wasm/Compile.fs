@@ -810,17 +810,6 @@ let private compileCpsUnit (unit: HL.Module) (entryLabel: string voption) (sideE
         ValueSome (fun bytes ->
             if bytes > TierUpFrameBytes then
                 invalidOp (sprintf "WebAssembly tier-up frame limit exceeded: %d bytes (limit %d)" bytes TierUpFrameBytes))
-    // WASM_CORE_OPT is default ON for hot tier-up/OSR products (opt-out via WASM_CORE_OPT=0).
-    // Calling optimizeBodyForce directly avoids mutating global env vars across worker threads.
-    let low =
-        if Environment.GetEnvironmentVariable "WASM_CORE_OPT" <> "0" then
-            { low with
-                Functions =
-                    low.Functions
-                    |> List.map (fun (f: LowIR.FunDef) ->
-                        { f with Body = Js.IR.LowIrToCore.optimizeBodyForce f.Name f.Params f.Body }) }
-        else
-            low
     let bytes, sites, labels =
         LowCodeGen.compileProgramToBytesWithSitesAndFrameSizesForEntry backend builtins low false frameObserver (Some root)
     checkAdapterSites "tier-up " bytes linkAddr importAddr sites

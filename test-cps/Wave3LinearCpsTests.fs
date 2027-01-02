@@ -126,6 +126,7 @@ let private fullWave3CpsOptions =
       GvnSccp = true
       Licm = true
       Lsr = true
+      Dse = true
       Sink = true
       VerifyAfterEveryPass = true
       MaxIterations = 8

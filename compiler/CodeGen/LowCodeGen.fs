@@ -4168,6 +4168,7 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
                         | _ -> ())
                 | _ -> ()
             | TailJump _ -> ()
+            | CallDirect(_, _, _, b) when globalHomes && (let rec isStub e = match e with TailJump _ -> true | LetPrim(_, _, _, nb) | LetLoad(_, _, _, nb) | LetAllocPtr(_, nb) | SetAllocPtr(_, nb) | Store(_, _, _, nb) -> isStub nb | _ -> false in isStub b) -> ()
             | CallDirect _ | CallIndirect _ | JsCall _ | JsCallIndirect _ when globalHomes ->
                 LiveBits.iter markPublished live
                 callPoints.Add (point + 1)

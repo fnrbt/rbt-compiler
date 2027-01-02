@@ -35,10 +35,12 @@ type OptimizeStats = {
     GvnExprsSimplified: int64
     GvnHits: int64
     GvnMemHits: int64
+    GvnMemForwarded: int64
     BceFolded: int64
     GvnBranchesFolded: int64
     LicmHoisted: int64
     LsrReduced: int64
+    DseStoresRemoved: int64
     BindingsSunk: int64
 }
 
@@ -60,6 +62,7 @@ type OptimizeOptions = {
     GvnSccp: bool
     Licm: bool
     Lsr: bool
+    Dse: bool
     Sink: bool
     VerifyAfterEveryPass: bool
     MaxIterations: int
@@ -97,10 +100,12 @@ type private PassStats = {
     GvnExprsSimplified: int64
     GvnHits: int64
     GvnMemHits: int64
+    GvnMemForwarded: int64
     BceFolded: int64
     GvnBranchesFolded: int64
     LicmHoisted: int64
     LsrReduced: int64
+    DseStoresRemoved: int64
     BindingsSunk: int64
 }
 
@@ -126,10 +131,12 @@ let private emptyPassStats = {
     GvnExprsSimplified = 0L
     GvnHits = 0L
     GvnMemHits = 0L
+    GvnMemForwarded = 0L
     BceFolded = 0L
     GvnBranchesFolded = 0L
     LicmHoisted = 0L
     LsrReduced = 0L
+    DseStoresRemoved = 0L
     BindingsSunk = 0L
 }
 
@@ -167,10 +174,12 @@ let private addPassStats a b = {
     GvnExprsSimplified = a.GvnExprsSimplified + b.GvnExprsSimplified
     GvnHits = a.GvnHits + b.GvnHits
     GvnMemHits = a.GvnMemHits + b.GvnMemHits
+    GvnMemForwarded = a.GvnMemForwarded + b.GvnMemForwarded
     BceFolded = a.BceFolded + b.BceFolded
     GvnBranchesFolded = a.GvnBranchesFolded + b.GvnBranchesFolded
     LicmHoisted = a.LicmHoisted + b.LicmHoisted
     LsrReduced = a.LsrReduced + b.LsrReduced
+    DseStoresRemoved = a.DseStoresRemoved + b.DseStoresRemoved
     BindingsSunk = a.BindingsSunk + b.BindingsSunk
 }
 
@@ -197,9 +206,11 @@ let private passStatsChanged s =
     || s.GvnHits <> 0L
     || s.GvnMemHits <> 0L
     || s.BceFolded <> 0L
+    || s.GvnMemForwarded <> 0L
     || s.GvnBranchesFolded <> 0L
     || s.LicmHoisted <> 0L
     || s.LsrReduced <> 0L
+    || s.DseStoresRemoved <> 0L
 
 let private continuationTopologyChanged s =
     s.AdminContinuationsRemoved <> 0L
@@ -214,9 +225,11 @@ let private continuationTopologyChanged s =
     || s.FunctionsInlined <> 0L
     || s.CommutingConversions <> 0L
     || s.ConstructorsFolded <> 0L
+    || s.GvnMemForwarded <> 0L
     || s.GvnBranchesFolded <> 0L
     || s.LicmHoisted <> 0L
     || s.LsrReduced <> 0L
+    || s.DseStoresRemoved <> 0L
 
 let private residualCleanupProgress s =
     s.ContinuationParamsRemoved
@@ -3110,6 +3123,7 @@ let optionsFromEnvironment () =
       GvnSccp = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_GVN") <> "0"
       Licm = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_LICM") <> "0"
       Lsr = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_LSR") <> "0"
+      Dse = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_DSE") <> "0"
       Sink = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_SINK") <> "0"
       VerifyAfterEveryPass = System.Environment.GetEnvironmentVariable("JS_CPS_VERIFY") = "1"
       MaxIterations =
@@ -3136,6 +3150,7 @@ let private anyPassEnabled options =
     || options.GvnSccp
     || options.Licm
     || options.Lsr
+    || options.Dse
     || options.Sink
 
 let private optTraceEnabled () =
@@ -3265,7 +3280,7 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
                 "sccp-gvn"
                 (fun () -> CpsPasses.sccpGvnPass current)
                 (fun (_, gs) ->
-                    $"const={gs.ConstantsFolded} simp={gs.ExprsSimplified} gvn={gs.GvnHits} memGvn={gs.MemGvnHits} bce={gs.BceFolded} br={gs.BranchesFolded}")
+                    $"const={gs.ConstantsFolded} simp={gs.ExprsSimplified} gvn={gs.GvnHits} memGvn={gs.MemGvnHits} fwd={gs.MemForwarded} bce={gs.BceFolded} br={gs.BranchesFolded}")
         current <- optimized
         verifyPass "sccp-gvn" current
         stats <- addPassStats stats {
@@ -3274,9 +3289,20 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
                 GvnExprsSimplified = gs.ExprsSimplified
                 GvnHits = gs.GvnHits
                 GvnMemHits = gs.MemGvnHits
+                GvnMemForwarded = gs.MemForwarded
                 BceFolded = gs.BceFolded
                 GvnBranchesFolded = gs.BranchesFolded
         }
+
+    if options.Dse then
+        let optimized, ds =
+            runPass
+                "dse"
+                (fun () -> CpsPasses.dsePass current)
+                (fun (_, ds) -> $"storesRemoved={ds.StoresRemoved}")
+        current <- optimized
+        verifyPass "dse" current
+        stats <- addPassStats stats { emptyPassStats with DseStoresRemoved = ds.StoresRemoved }
 
     if options.Licm then
         let optimized, ls =
@@ -3442,10 +3468,12 @@ let optimizeProgramWithOptions (options: OptimizeOptions) (program: CpsProgram) 
       GvnExprsSimplified = totalStats.GvnExprsSimplified
       GvnHits = totalStats.GvnHits
       GvnMemHits = totalStats.GvnMemHits
+      GvnMemForwarded = totalStats.GvnMemForwarded
       BceFolded = totalStats.BceFolded
       GvnBranchesFolded = totalStats.GvnBranchesFolded
       LicmHoisted = totalStats.LicmHoisted
       LsrReduced = totalStats.LsrReduced
+      DseStoresRemoved = totalStats.DseStoresRemoved
       BindingsSunk = totalStats.BindingsSunk }
 
 let optimizeProgramWithStats (program: CpsProgram) : CpsProgram * OptimizeStats =

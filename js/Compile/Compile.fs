@@ -3218,7 +3218,7 @@ let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
         let calls, backedges = Js.Compile.BaselineV4.pageTierThresholds ()
         if calls = 0 && backedges = 0 then None
         else
-            let useCpsTier = Environment.GetEnvironmentVariable "JS_CPS_TIER" = "1"
+            let useCpsTier = Environment.GetEnvironmentVariable "JS_CPS_TIER" <> "0"
             configureIndirectCallSafety jit
             preInternJsIrToHlFixedStrings ()
             Some { CallThreshold = calls; BackedgeThreshold = backedges

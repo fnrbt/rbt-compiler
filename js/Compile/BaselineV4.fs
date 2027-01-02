@@ -8094,12 +8094,13 @@ let private emitPropertyBinaryWord (emitter: ThreadedEmitter) word =
     if stackCacheActive emitter then emitter.StackCacheDepth <- 1
     else emitter.Buffer.Store(evalSp, -8, Reg.R0)
 
-let private emitNamedWriteIC (emitter: ThreadedEmitter) strict name =
+let private emitNamedWriteIC (emitter: ThreadedEmitter) strict name : int64 =
     let addr = allocNamedWriteICSlot name
     emitter.Buffer.MovImm32(Reg.R6, uint32 (getNameSymbol name))
     emitter.Buffer.MovImm(Reg.R9, addr)
     let word = if strict then getStrictNamedWriteICWord emitter.Jit else getSemanticNamedWriteICWord emitter.Jit
     emitPropertyBinaryWord emitter word
+    addr
 
 let private getSemanticGlobalNamedWriteICWord jit =
     if wordSemanticGlobalNamedWriteICAddr = 0L then wordSemanticGlobalNamedWriteICAddr <- compileGlobalNamedWriteICWord jit
@@ -10905,7 +10906,10 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
         match key with
         | Computed _ ->
             emitComputedWriteInlineStrictness jit emitter isStrict
-        | Named name -> emitNamedWriteIC emitter isStrict name
+        | Named name ->
+            let icSlotAddr = emitNamedWriteIC emitter isStrict name
+            if emitter.Layout.Tiering.IsSome then
+                JsIRToHL.Feedback.recordWriteSlot expr icSlotAddr 0L
         | _ ->
             emitPropertyBinaryWord emitter (if isStrict then getStrictWriteWord jit else getSemanticWriteWord jit)
     | EDelete(baseExpr, key) ->

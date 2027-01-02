@@ -33,6 +33,14 @@ module internal Feedback =
         | true, info -> ValueSome struct (info.Addr, info.Hash)
         | false, _ -> ValueNone
 
+    let writeSlots = System.Runtime.CompilerServices.ConditionalWeakTable<Expr, ReadIcSlotInfo>()
+    let recordWriteSlot (expr: Expr) (addr: int64) (hash: int64) =
+        writeSlots.AddOrUpdate(expr, ReadIcSlotInfo(addr, hash))
+    let tryGetWriteSlot (expr: Expr) =
+        match writeSlots.TryGetValue expr with
+        | true, info -> ValueSome struct (info.Addr, info.Hash)
+        | false, _ -> ValueNone
+
     // Compact unmanaged feedback slab for BaselineV4 value-type, array-kind, and call-target profiling.
     [<Literal>]
     let TypeBitSmi = 1uy

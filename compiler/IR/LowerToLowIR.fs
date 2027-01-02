@@ -252,6 +252,8 @@ type LowerCtx = {
     ReadOnlyBoxValues: System.Collections.Generic.Dictionary<Ident, Low.Atom>
     /// Wave 3: LocalNonEscaping mutable non-root boxes lowered to `Low.LetStackAlloc(8)`.
     StackBoxes: System.Collections.Generic.HashSet<Ident>
+    /// Cold guard-failure transfer stubs sunk out of hot loops to the tail of the function.
+    ColdGuardBlocks: ResizeArray<string * Low.VReg list * Low.Expr>
 }
 
 type private LinearPrimCseKey = {
@@ -775,10 +777,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
         else
             Low.GotoArgs(labelName, argAtoms)
 
-    let lowerTransferStub (ctx: LowerCtx) (siteId: int) (liveArgs: LValue list) : Low.Expr =
+    let lowerTransferStubAtoms (ctx: LowerCtx) (siteId: int) (argAtoms: Low.Atom list) : Low.Expr =
         let pktAddr = TierTransferCore.packetBufferAddress ()
         let trampAddr = TierTransferCore.trampolineAddress ()
-        let argAtoms = liveArgs |> List.map (lowerValue ctx)
         let ctxReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
         let allocReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.RawAddr)
         let targetAddrReg = fresh ctx (fun id -> Low.VReg.stated id ValueKind.Int)
@@ -798,6 +799,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
         for i = arr.Length - 1 downto 0 do
             acc <- Low.Store(W64, Low.Lit (pktAddr + int64 (i * 8)), arr.[i], acc)
         acc
+
+    let lowerTransferStub (ctx: LowerCtx) (siteId: int) (liveArgs: LValue list) : Low.Expr =
+        lowerTransferStubAtoms ctx siteId (liveArgs |> List.map (lowerValue ctx))
 
     pushWithClosures ctx (copyKnownClosures ctx.KnownClosures) e (fun low -> result <- Some low)
 
@@ -1382,6 +1386,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         ReadOnlyBoxes = System.Collections.Generic.HashSet<Ident>()
                         ReadOnlyBoxValues = System.Collections.Generic.Dictionary<Ident, Low.Atom>()
                         StackBoxes = System.Collections.Generic.HashSet<Ident>()
+                        ColdGuardBlocks = ResizeArray<string * Low.VReg list * Low.Expr>()
                     }
                     // The closure env of an escaping continuation is its closure; the others
                     // receive what the continuation is applied to.
@@ -1407,7 +1412,11 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             // (LAppCont -> CallIndirect), which uses the direct-call
                             // ABI.
                             DirectCallAbi = true
-                            Body = prependUninitInits contCtx lowContBody
+                            Body =
+                                let wrapped =
+                                    if contCtx.ColdGuardBlocks.Count = 0 then lowContBody
+                                    else Low.MultiLabel (("__guard_entry", [], lowContBody) :: Seq.toList contCtx.ColdGuardBlocks)
+                                prependUninitInits contCtx wrapped
                         }
                         ctx.LiftedConts.Add(contFun)
                         ctx.ClosureConts.[name] <- max 0 contUserParamCount
@@ -1500,12 +1509,30 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 deliver itemCont (applyFrames stub frames)
             | LGuard(cond, siteId, liveArgs, body) ->
                 let condAtom = lowerValue ctx cond
-                let stub = lowerTransferStub ctx siteId liveArgs
+                let argAtoms = liveArgs |> List.map (lowerValue ctx)
+                // Pass live Vreg args explicitly as MultiLabel block parameters so LowIROptimize
+                // sees their uses across the cold jump and never DCEs them! Keep Lit atoms inline.
+                let coldParams = ResizeArray<Low.VReg>()
+                let passAtoms = ResizeArray<Low.Atom>()
+                let stubAtoms =
+                    argAtoms |> List.map (function
+                        | Low.Vreg vr ->
+                            let p = fresh ctx (fun id -> Low.VReg.stated id vr.Kind)
+                            coldParams.Add p
+                            passAtoms.Add(Low.Vreg vr)
+                            Low.Vreg p
+                        | lit -> lit)
+                let stub = lowerTransferStubAtoms ctx siteId stubAtoms
+                let coldLabel = sprintf "__guard_fail_cold_%d" ctx.ColdGuardBlocks.Count
+                ctx.ColdGuardBlocks.Add(coldLabel, Seq.toList coldParams, stub)
+                let failJump =
+                    if passAtoms.Count = 0 then Low.Goto coldLabel
+                    else Low.GotoArgs(coldLabel, Seq.toList passAtoms)
                 let branchClosures = copyKnownClosures ctx.KnownClosures
                 pushWithCse ctx cse branchClosures body (fun lowBody ->
                     deliver itemCont (
                         applyFrames
-                            (Low.CaseRawBool(condAtom, lowBody, stub))
+                            (Low.CaseRawBool(condAtom, lowBody, failJump))
                             frames))
             | LHalt v ->
                 let atom = lowerValue ctx v
@@ -1616,6 +1643,12 @@ let lowerProgramWithBudget
     // Shared collection for lifted continuations across all functions
     let liftedConts = ResizeArray<Low.FunDef>()
 
+    let appendColdGuardBlocks (ctx: LowerCtx) (body: Low.Expr) : Low.Expr =
+        if ctx.ColdGuardBlocks.Count = 0 then body
+        else
+            let blocks = ("__guard_entry", [], body) :: Seq.toList ctx.ColdGuardBlocks
+            Low.MultiLabel blocks
+
     let lowerFun (f: LFunDef) : Low.FunDef =
         let fNameLabel = Ident.toLabel f.Name
         let roBoxes, stackBoxes = analyzeNonEscapingBoxes f.Params f.Body
@@ -1647,6 +1680,7 @@ let lowerProgramWithBudget
             ReadOnlyBoxes = roBoxes
             ReadOnlyBoxValues = System.Collections.Generic.Dictionary<Ident, Low.Atom>()
             StackBoxes = stackBoxes
+            ColdGuardBlocks = ResizeArray<string * Low.VReg list * Low.Expr>()
         }
         let callConvention = ctx.JsCallConvention
         let hasThisParam = callConvention && f.Conv.HasThis
@@ -1684,7 +1718,7 @@ let lowerProgramWithBudget
           Low.ThisParam = hasThisParam
           Low.EnvParam = hasEnvParam
           Low.DirectCallAbi = directCallAbi
-          Low.Body = prependUninitInits ctx body }
+          Low.Body = appendColdGuardBlocks ctx body |> prependUninitInits ctx }
 
     let mainRoBoxes, mainStackBoxes = analyzeNonEscapingBoxes [] prog.Main
     let mainCtx = {
@@ -1715,6 +1749,7 @@ let lowerProgramWithBudget
         ReadOnlyBoxes = mainRoBoxes
         ReadOnlyBoxValues = System.Collections.Generic.Dictionary<Ident, Low.Atom>()
         StackBoxes = mainStackBoxes
+        ColdGuardBlocks = ResizeArray<string * Low.VReg list * Low.Expr>()
     }
 
     let loweredFunctions =
@@ -1765,7 +1800,7 @@ let lowerProgramWithBudget
                 match catchAll with Some h -> countStack.Push(h) | None -> ()
             | _ -> ()
         eprintfn "[lower] lowering main (%d nodes, %d lifted conts so far)..." mainSize liftedConts.Count
-    let loweredMain = lower mainCtx prog.Main |> prependUninitInits mainCtx
+    let loweredMain = lower mainCtx prog.Main |> appendColdGuardBlocks mainCtx |> prependUninitInits mainCtx
 
     let allFuncs = loweredFunctions @ (liftedConts |> Seq.toList)
     // Combine original functions with lifted continuations

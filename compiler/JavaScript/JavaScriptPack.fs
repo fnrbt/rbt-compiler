@@ -271,8 +271,8 @@ let pack : Backend.LanguagePack =
         Name = "javascript"
         InlineBuiltins = [Guard.guard; Guard.field; Guard.nextField]
         SourceInputs = [ "compiler/JavaScript" ]
-        LowIrPassesBeforeCse = LowIRPasses.beforeCse
-        LowIrPassesAfterCse = LowIRPasses.afterCse
+        LowIrPassesBeforeCse = []
+        LowIrPassesAfterCse = []
         BuiltinFacts =
             // Shared-derived facts first: an explicit fact below replaces one.
             (javaScriptRuntimeBuiltinNames |> List.map sharedFactsAsJavaScript) @

@@ -108,9 +108,9 @@ let private testScopedGvn () =
     let p', stats = sccpGvnPass p
     checkVerify "scopedGvn" p'
     if stats.GvnHits <> 1L then failwithf "expected 1 pure GVN hit (commuted a+b), got %d" stats.GvnHits
-    if stats.MemGvnHits <> 1L then failwithf "expected 1 mem GVN hit (l3->l2, not l2->l1 across store/cont), got %d" stats.MemGvnHits
+    if stats.MemForwarded <> 2L then failwithf "expected 2 store-to-load forwards (l2,l3->99L, not l2->l1 across store/cont), got fwd=%d memGvn=%d" stats.MemForwarded stats.MemGvnHits
     let fBody = p'.Functions.Head.Body
-    if countLoads fBody <> 2 then failwithf "expected 2 loads remaining, got %d" (countLoads fBody)
+    if countLoads fBody <> 1 then failwithf "expected 1 load remaining (only l1), got %d" (countLoads fBody)
 
 let private testConstFoldAndIdentities () =
     let x = intId "x"

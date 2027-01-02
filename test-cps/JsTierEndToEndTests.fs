@@ -534,6 +534,94 @@ let private stage4_LiveJsTierUpDeoptAdjust () =
         printfn "    4F holey-skip fb     : %s" rH
         assertEq "stage4F.holey" "14" rH)
 
+    // 4G: Wave 31E (branch | 0 parity, large-sum PhiInt32+PhiFloat64, 3-shape poly IC + 4th miss,
+    //     guarded prop/array stores with GC card barrier, UTF-16 string .length/.charCodeAt + deopt)
+    withLiveCpsTier "4" "0" (fun () ->
+        let srcBranch = """
+            function br(n) {
+                var s = 0;
+                for (var i = 0; i < n; i++) {
+                    if ((i & 7) < 3) s = (s + i) | 0;
+                    else s = (s - i) | 0;
+                }
+                return s;
+            }
+            var ans = 0;
+            for (var k = 0; k < 8; k++) ans = br(200000);
+            ans;
+        """
+        let rBr = runJsSource "stage4G_branch" srcBranch
+        printfn "    4G branch | 0 parity : %s" rBr
+        assertEq "stage4G.branch" "-705382704" rBr
+
+        let srcLargeSum = """
+            function flarge() {
+                var s = 0;
+                for (var i = 0; i < 30000; i++) s += i;
+                return s;
+            }
+            var ans = 0;
+            for (var k = 0; k < 8; k++) ans = flarge();
+            ans;
+        """
+        let rLs = runJsSource "stage4G_large_sum" srcLargeSum
+        printfn "    4G large-sum phi     : %s" rLs
+        assertEq "stage4G.largeSum" "449985000" rLs
+
+        let srcPoly = """
+            function polyRead(o) { return o.a + o.b; }
+            var o1 = { a: 2, b: 5 };
+            var o2 = { b: 5, a: 2 };
+            var o3 = { c: 9, a: 2, b: 5 };
+            var o4 = { d: 1, b: 5, c: 9, a: 2 };
+            var s = 0;
+            for (var i = 0; i < 30; i++) {
+                s += polyRead(i % 3 === 0 ? o1 : (i % 3 === 1 ? o2 : o3));
+            }
+            for (var j = 0; j < 5; j++) s += polyRead(o4);
+            s;
+        """
+        let rPoly = runJsSource "stage4G_poly" srcPoly
+        printfn "    4G poly3 + 4th deopt : %s" rPoly
+        assertEq "stage4G.poly" "245" rPoly
+
+        let srcStoreGc = """
+            function storeStep(o, a, i, v) {
+                o.x = v;
+                a[i & 15] = v;
+            }
+            var box = { x: 0 };
+            var arr = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+            for (var i = 0; i < 500; i++) {
+                storeStep(box, arr, i, { v: i });
+                var junk = { j1: i, j2: [i, i + 1, i + 2], j3: { q: i } };
+                if (junk.j1 < 0) box.x = junk;
+            }
+            var tot = box.x.v;
+            for (var j = 0; j < 16; j++) tot += arr[j].v;
+            tot;
+        """
+        let rGc = runJsSource "stage4G_store_gc" srcStoreGc
+        printfn "    4G store + GC barrier: %s" rGc
+        assertEq "stage4G.storeGc" "8363" rGc
+
+        let srcStr = """
+            function sumCodes(s) {
+                var acc = 0;
+                for (var i = 0; i < s.length; i++) acc += s.charCodeAt(i);
+                return acc;
+            }
+            var r1 = 0;
+            for (var k = 0; k < 12; k++) r1 = sumCodes('hello world');
+            var rOob = isNaN('abc'.charCodeAt(99));
+            var fake = { length: 3, charCodeAt: function(i) { return i + 10; } };
+            var rNon = sumCodes(fake);
+            r1 + ':' + rOob + ':' + rNon;
+        """
+        let rStr = runJsSource "stage4G_string" srcStr
+        printfn "    4G string + deopt    : %s" rStr
+        assertEq "stage4G.string" "1116:true:33" rStr)
+
 // ============================================================================
 // Stage 5: Deopt disarming, invalidation, re-tier-up stability, MaxDeopts cap
 // ============================================================================
@@ -744,6 +832,89 @@ let runBenchmarks () : int =
             l5b(200);
           """
           Expected = "268435600" }
+        { Name = "L6_poly_prop"
+          Description = "3-shape polymorphic own-data property read loop"
+          CallThresh = "4"
+          BackedgeThresh = "0"
+          Source = """
+            function l6(o1, o2, o3, n) {
+                var s = 0;
+                for (var i = 0; i < n; i++) {
+                    var o = (i % 3 === 0) ? o1 : (i % 3 === 1 ? o2 : o3);
+                    s = (s + o.a + o.b) | 0;
+                }
+                return s;
+            }
+            var o1 = { a: 3, b: 11 };
+            var o2 = { b: 11, a: 3 };
+            var o3 = { c: 9, a: 3, b: 11 };
+            var ans = 0;
+            for (var k = 0; k < 12; k++) ans = l6(o1, o2, o3, 120000);
+            ans;
+          """
+          Expected = "1680000" }
+        { Name = "L7_prop_array_store"
+          Description = "Guarded own-property overwrite + dense array store loop (barrier elided for Smis)"
+          CallThresh = "4"
+          BackedgeThresh = "0"
+          Source = """
+            function l7(o, a, n) {
+                var s = 0;
+                for (var i = 0; i < n; i++) {
+                    var j = i & 7;
+                    o.x = i & 255;
+                    a[j] = o.x;
+                    s = (s + a[j]) | 0;
+                }
+                return s;
+            }
+            var obj = { x: 0 };
+            var arr = [0, 0, 0, 0, 0, 0, 0, 0];
+            var ans = 0;
+            for (var k = 0; k < 12; k++) ans = l7(obj, arr, 200000);
+            ans;
+          """
+          Expected = "25493856" }
+        { Name = "L8_redundant_guards"
+          Description = "Repeated property & array reads exercising dominated guard elimination + range analysis"
+          CallThresh = "4"
+          BackedgeThresh = "0"
+          Source = """
+            function l8(o, a, n) {
+                var s = 0;
+                for (var i = 0; i < n; i++) {
+                    var j = i & 7;
+                    s = (s + o.a + o.b + o.a + a[j] + a[j]) | 0;
+                }
+                return s;
+            }
+            var obj = { a: 3, b: 11 };
+            var arr = [2, 3, 5, 7, 11, 13, 17, 19];
+            var ans = 0;
+            for (var k = 0; k < 12; k++) ans = l8(obj, arr, 150000);
+            ans;
+          """
+          Expected = "5437500" }
+        { Name = "L9_string_scan"
+          Description = "Guarded UTF-16 string .length + .charCodeAt(i) checksum loop"
+          CallThresh = "4"
+          BackedgeThresh = "0"
+          Source = """
+            function l9(str, reps) {
+                var s = 0;
+                for (var r = 0; r < reps; r++) {
+                    for (var i = 0; i < str.length; i++) {
+                        s = (s + str.charCodeAt(i)) | 0;
+                    }
+                }
+                return s;
+            }
+            var txt = 'the quick brown fox jumps over the lazy dog 0123456789';
+            var ans = 0;
+            for (var k = 0; k < 12; k++) ans = l9(txt, 4000);
+            ans;
+          """
+          Expected = "18584000" }
     ]
     let mutable failures = 0
     for c in cases do

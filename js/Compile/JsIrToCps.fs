@@ -33,6 +33,8 @@ type LoweredJsCps = {
     TypeFeedback: Map<Ident, int64>
     /// Computed element-read result `Ident -> byte-cell addr` holding observed `ArrBit*` mask.
     ArrayFeedback: Map<Ident, int64>
+    /// Own-property write site `(objBaseName, propName) -> named write IC slot addr`.
+    WriteFeedback: Map<string * string, int64>
     /// JS local binding name -> initial `Ident` used in CFG/SSA.
     LocalVars: Map<string, Ident>
     /// True when the lowered function contains a `baseline_env_slot_get`/`set` reference.
@@ -69,9 +71,18 @@ type private CfgBuilder(funcName: string, allowedGlobals: Set<string>, localEnvs
     let mutable curStmts = ResizeArray<CfgIR.Stmt>()
     let mutable curClosed = false
     let loopHeaderBlocks = Dictionary<int, BlockId>()
-    let callFeedback = Dictionary<Ident, int * FuncDef>()
-    let typeFeedback = Dictionary<Ident, int64>()
-    let arrayFeedback = Dictionary<Ident, int64>()
+    let callFeedback = Dictionary<string, int * FuncDef>(StringComparer.Ordinal)
+    let typeFeedback = Dictionary<string, int64>(StringComparer.Ordinal)
+    let arrayFeedback = Dictionary<string, int64>(StringComparer.Ordinal)
+    let writeFeedback = Dictionary<string * string, int64>()
+    let stripSsaLocal (nm: string) : string =
+        let idx = nm.LastIndexOf('_')
+        if idx > 0 && idx + 1 < nm.Length then
+            let mutable allDigits = true
+            for i = idx + 1 to nm.Length - 1 do
+                if not (Char.IsDigit nm.[i]) then allDigits <- false
+            if allDigits then nm.Substring(0, idx) else nm
+        else nm
     let localVars = Dictionary<string, Ident>(StringComparer.Ordinal)
     let mutable usesEnv = false
     let mutable catchDepth = 0
@@ -288,13 +299,17 @@ type private CfgBuilder(funcName: string, allowedGlobals: Set<string>, localEnvs
             let r = freshVal "elem"
             emit (SLet([r], EJsPropGetDyn(obj, key)))
             match Js.Compile.JsIRToHL.Feedback.tryGetArraySlot expr with
-            | ValueSome addr -> arrayFeedback.[r] <- addr
+            | ValueSome addr -> arrayFeedback.[Ident.name r] <- addr
             | ValueNone -> ()
             AVar r
         | EWrite(baseExpr, Named prop, valExpr, _) ->
             let obj = lowerExpr baseExpr
             let v = lowerExpr valExpr
             emit (SJsPropSet(obj, prop, v))
+            match obj, Js.Compile.JsIRToHL.Feedback.tryGetWriteSlot expr with
+            | AVar objId, ValueSome struct (icAddr, _) ->
+                writeFeedback.[(stripSsaLocal (Ident.name objId), prop)] <- icAddr
+            | _ -> ()
             v
         | EWrite(baseExpr, Computed keyExpr, valExpr, _) ->
             let obj = lowerExpr baseExpr
@@ -386,7 +401,7 @@ type private CfgBuilder(funcName: string, allowedGlobals: Set<string>, localEnvs
             let rv = lowerExpr rhs
             let res = emitBinOp op lv rv
             match res, Js.Compile.JsIRToHL.Feedback.tryGetTypeSlot expr with
-            | AVar dst, ValueSome addr -> typeFeedback.[dst] <- addr
+            | AVar dst, ValueSome addr -> typeFeedback.[Ident.name dst] <- addr
             | _ -> ()
             res
         | EConditional(cond, thn, els) ->
@@ -417,7 +432,7 @@ type private CfgBuilder(funcName: string, allowedGlobals: Set<string>, localEnvs
             emit (SJsClosureCall(r, calleeAtom, thisAtom :: argAtoms))
             match Js.Compile.JsIRToHL.Feedback.lookup target
                   |> Option.orElseWith (fun () -> Js.Compile.JsIRToHL.Feedback.tryGetCallTarget target) with
-            | Some (ftIdx, calleeDef) -> callFeedback.[r] <- (ftIdx, calleeDef)
+            | Some (ftIdx, calleeDef) -> callFeedback.[Ident.name r] <- (ftIdx, calleeDef)
             | None -> ()
             AVar r
         | EBuiltinCall(name, args) ->
@@ -614,16 +629,75 @@ type private CfgBuilder(funcName: string, allowedGlobals: Set<string>, localEnvs
             loopHeaderBlocks
             |> Seq.map (fun kv -> kv.Key, Ident.gen ("K_B" + string kv.Value))
             |> Map.ofSeq
-        let callFb =
-            callFeedback
-            |> Seq.map (fun kv -> kv.Key, kv.Value)
-            |> Map.ofSeq
-        let typeFb =
-            typeFeedback
-            |> Seq.map (fun kv -> kv.Key, kv.Value)
-            |> Map.ofSeq
-        let arrayFb =
-            arrayFeedback
+        // Remap pre-SSA feedback keys to exact post-SSA CpsExpr binder Idents.
+        // SSA.freshSSA appends a single "_<counter>" suffix to Ident.name.
+        let stripSsaSuffix (name: string) : string option =
+            match name.LastIndexOf('_') with
+            | idx when idx > 0 ->
+                let tail = name.Substring(idx + 1)
+                if tail.Length > 0 && (tail |> Seq.forall Char.IsDigit) then
+                    Some (name.Substring(0, idx))
+                else None
+            | _ -> None
+        let tryFindByName (dict: Dictionary<string, 'T>) (id: Ident) : 'T option =
+            let nm = Ident.name id
+            match dict.TryGetValue nm with
+            | true, v -> Some v
+            | false, _ ->
+                match stripSsaSuffix nm with
+                | Some baseNm ->
+                    match dict.TryGetValue baseNm with
+                    | true, v -> Some v
+                    | false, _ -> None
+                | None -> None
+        let mutable callFb = Map.empty<Ident, int * FuncDef>
+        let mutable typeFb = Map.empty<Ident, int64>
+        let mutable arrayFb = Map.empty<Ident, int64>
+        if callFeedback.Count > 0 || typeFeedback.Count > 0 || arrayFeedback.Count > 0 then
+            let st = Stack<CpsExpr>()
+            st.Push cpsFun.Body
+            while st.Count > 0 do
+                match st.Pop() with
+                | CpsLetPrim (v, _, _, b) ->
+                    match tryFindByName typeFeedback v with
+                    | Some addr -> typeFb <- Map.add v addr typeFb
+                    | None -> ()
+                    st.Push b
+                | CpsLetJsPropGetDyn (v, _, _, b) ->
+                    match tryFindByName arrayFeedback v with
+                    | Some addr -> arrayFb <- Map.add v addr arrayFb
+                    | None -> ()
+                    st.Push b
+                | CpsLetCont (_, [resVar], _, cb, b) ->
+                    match tryFindByName callFeedback resVar with
+                    | Some entry -> callFb <- Map.add resVar entry callFb
+                    | None -> ()
+                    st.Push b
+                    st.Push cb
+                | CpsLetCont (_, _, _, cb, b) ->
+                    st.Push b; st.Push cb
+                | CpsLetVal (_, _, b) | CpsLetLoad (_, _, _, _, b) | CpsStore (_, _, _, b)
+                | CpsLetAllocBox (_, _, b) | CpsLetLoadBox (_, _, b) | CpsStoreBox (_, _, b)
+                | CpsLetMakeClosure (_, _, _, b) | CpsLetEnvGet (_, _, b)
+                | CpsLetJsPropGet (_, _, _, b) | CpsJsPropSet (_, _, _, b) | CpsJsPropSetDyn (_, _, _, b)
+                | CpsLetJsNewArray (_, _, b) | CpsLetFuncAddr (_, _, b) | CpsLetICGet (_, _, _, _, b)
+                | CpsPushCatch (_, b) | CpsPopCatch b | CpsGuard (_, _, _, b) ->
+                    st.Push b
+                | CpsIfRawBool (_, t, f) | CpsIfTaggedBool (_, t, f) ->
+                    st.Push f; st.Push t
+                | CpsTry (b, cs, ca) ->
+                    st.Push b
+                    for _, _, cb in cs do st.Push cb
+                    ca |> Option.iter st.Push
+                | CpsLetRec (fs, b) ->
+                    st.Push b
+                    for f in fs do st.Push f.Body
+                | CpsAppCont _ | CpsAppFun _ | CpsAppFunIndirect _
+                | CpsAppJsFun _ | CpsAppJsFunIndirect _
+                | CpsAppJsClosure _ | CpsAppInternalClosure _
+                | CpsThrow _ | CpsTransfer _ | CpsHalt _ -> ()
+        let writeFb =
+            writeFeedback
             |> Seq.map (fun kv -> kv.Key, kv.Value)
             |> Map.ofSeq
         let localsMap =
@@ -637,6 +711,7 @@ type private CfgBuilder(funcName: string, allowedGlobals: Set<string>, localEnvs
           CallFeedback = callFb
           TypeFeedback = typeFb
           ArrayFeedback = arrayFb
+          WriteFeedback = writeFb
           LocalVars = localsMap
           UsesBaselineEnv = usesEnv
           HasEnvParam = true }
