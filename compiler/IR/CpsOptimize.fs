@@ -31,6 +31,15 @@ type OptimizeStats = {
     FunctionsInlined: int64
     CommutingConversions: int64
     ConstructorsFolded: int64
+    GvnConstantsFolded: int64
+    GvnExprsSimplified: int64
+    GvnHits: int64
+    GvnMemHits: int64
+    BceFolded: int64
+    GvnBranchesFolded: int64
+    LicmHoisted: int64
+    LsrReduced: int64
+    BindingsSunk: int64
 }
 
 type OptimizeOptions = {
@@ -48,6 +57,10 @@ type OptimizeOptions = {
     DropDeadFunctions: bool
     CommuteContinuations: bool
     FoldConstructors: bool
+    GvnSccp: bool
+    Licm: bool
+    Lsr: bool
+    Sink: bool
     VerifyAfterEveryPass: bool
     MaxIterations: int
     MaxInlineNodes: int64
@@ -80,6 +93,15 @@ type private PassStats = {
     FunctionsInlined: int64
     CommutingConversions: int64
     ConstructorsFolded: int64
+    GvnConstantsFolded: int64
+    GvnExprsSimplified: int64
+    GvnHits: int64
+    GvnMemHits: int64
+    BceFolded: int64
+    GvnBranchesFolded: int64
+    LicmHoisted: int64
+    LsrReduced: int64
+    BindingsSunk: int64
 }
 
 let private emptyPassStats = {
@@ -100,6 +122,15 @@ let private emptyPassStats = {
     FunctionsInlined = 0L
     CommutingConversions = 0L
     ConstructorsFolded = 0L
+    GvnConstantsFolded = 0L
+    GvnExprsSimplified = 0L
+    GvnHits = 0L
+    GvnMemHits = 0L
+    BceFolded = 0L
+    GvnBranchesFolded = 0L
+    LicmHoisted = 0L
+    LsrReduced = 0L
+    BindingsSunk = 0L
 }
 
 let private tryRawBoolLiteral =
@@ -132,6 +163,15 @@ let private addPassStats a b = {
     FunctionsInlined = a.FunctionsInlined + b.FunctionsInlined
     CommutingConversions = a.CommutingConversions + b.CommutingConversions
     ConstructorsFolded = a.ConstructorsFolded + b.ConstructorsFolded
+    GvnConstantsFolded = a.GvnConstantsFolded + b.GvnConstantsFolded
+    GvnExprsSimplified = a.GvnExprsSimplified + b.GvnExprsSimplified
+    GvnHits = a.GvnHits + b.GvnHits
+    GvnMemHits = a.GvnMemHits + b.GvnMemHits
+    BceFolded = a.BceFolded + b.BceFolded
+    GvnBranchesFolded = a.GvnBranchesFolded + b.GvnBranchesFolded
+    LicmHoisted = a.LicmHoisted + b.LicmHoisted
+    LsrReduced = a.LsrReduced + b.LsrReduced
+    BindingsSunk = a.BindingsSunk + b.BindingsSunk
 }
 
 let private passStatsChanged s =
@@ -152,6 +192,14 @@ let private passStatsChanged s =
     || s.FunctionsInlined <> 0L
     || s.CommutingConversions <> 0L
     || s.ConstructorsFolded <> 0L
+    || s.GvnConstantsFolded <> 0L
+    || s.GvnExprsSimplified <> 0L
+    || s.GvnHits <> 0L
+    || s.GvnMemHits <> 0L
+    || s.BceFolded <> 0L
+    || s.GvnBranchesFolded <> 0L
+    || s.LicmHoisted <> 0L
+    || s.LsrReduced <> 0L
 
 let private continuationTopologyChanged s =
     s.AdminContinuationsRemoved <> 0L
@@ -166,6 +214,9 @@ let private continuationTopologyChanged s =
     || s.FunctionsInlined <> 0L
     || s.CommutingConversions <> 0L
     || s.ConstructorsFolded <> 0L
+    || s.GvnBranchesFolded <> 0L
+    || s.LicmHoisted <> 0L
+    || s.LsrReduced <> 0L
 
 let private residualCleanupProgress s =
     s.ContinuationParamsRemoved
@@ -3009,6 +3060,10 @@ let optionsFromEnvironment () =
       DropDeadFunctions = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_DROP_DEAD_FUNS") = "1"
       CommuteContinuations = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_COMMUTE") = "1"
       FoldConstructors = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_FOLD_CTORS") = "1"
+      GvnSccp = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_GVN") <> "0"
+      Licm = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_LICM") <> "0"
+      Lsr = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_LSR") <> "0"
+      Sink = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_SINK") <> "0"
       VerifyAfterEveryPass = System.Environment.GetEnvironmentVariable("JS_CPS_VERIFY") = "1"
       MaxIterations =
         match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("JS_CPS_OPT_MAX_ITERATIONS")) with
@@ -3031,6 +3086,10 @@ let private anyPassEnabled options =
     || options.InlineFunctions
     || options.CommuteContinuations
     || options.FoldConstructors
+    || options.GvnSccp
+    || options.Licm
+    || options.Lsr
+    || options.Sink
 
 let private optTraceEnabled () =
     System.Environment.GetEnvironmentVariable("JS_CPS_OPT_TRACE") = "1"
@@ -3153,6 +3212,45 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
         verifyPass "fold-ctors" current
         stats <- addPassStats stats { emptyPassStats with ConstructorsFolded = folded }
 
+    if options.GvnSccp then
+        let optimized, gs =
+            runPass
+                "sccp-gvn"
+                (fun () -> CpsPasses.sccpGvnPass current)
+                (fun (_, gs) ->
+                    $"const={gs.ConstantsFolded} simp={gs.ExprsSimplified} gvn={gs.GvnHits} memGvn={gs.MemGvnHits} bce={gs.BceFolded} br={gs.BranchesFolded}")
+        current <- optimized
+        verifyPass "sccp-gvn" current
+        stats <- addPassStats stats {
+            emptyPassStats with
+                GvnConstantsFolded = gs.ConstantsFolded
+                GvnExprsSimplified = gs.ExprsSimplified
+                GvnHits = gs.GvnHits
+                GvnMemHits = gs.MemGvnHits
+                BceFolded = gs.BceFolded
+                GvnBranchesFolded = gs.BranchesFolded
+        }
+
+    if options.Licm then
+        let optimized, ls =
+            runPass
+                "licm"
+                (fun () -> CpsPasses.licmPass current)
+                (fun (_, ls) -> $"hoisted={ls.Hoisted} loops={ls.LoopsTransformed}")
+        current <- optimized
+        verifyPass "licm" current
+        stats <- addPassStats stats { emptyPassStats with LicmHoisted = ls.Hoisted }
+
+    if options.Lsr then
+        let optimized, rs =
+            runPass
+                "lsr"
+                (fun () -> CpsPasses.lsrPass current)
+                (fun (_, rs) -> $"reduced={rs.Reduced} loops={rs.LoopsTransformed}")
+        current <- optimized
+        verifyPass "lsr" current
+        stats <- addPassStats stats { emptyPassStats with LsrReduced = rs.Reduced }
+
     if options.PruneContinuationParams then
         let optimized, prunedParams, prunedArgs =
             runPass
@@ -3248,6 +3346,22 @@ let private runPasses (options: OptimizeOptions) (program: CpsProgram) =
             if trace && passStatsChanged iterationStats && not keepGoing && iterations < maxIterations then
                 System.Console.Error.WriteLine($"[cps-opt] stopping after iter={iterations} residualProgress={residualCleanupProgress iterationStats} minResidualProgress={minResidualProgress}")
 
+        if options.Sink then
+            let sw = if trace then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+            let sunkProg, ss = CpsPasses.sinkPass current
+            current <- sunkProg
+            if options.VerifyAfterEveryPass then
+                match verifyCpsProgram false current with
+                | Ok () -> ()
+                | Error errs ->
+                    failwithf "CPS IR verification failed after pass 'sink':\n%s"
+                        (String.concat "\n" (errs |> List.truncate 16))
+            match sw with
+            | Some timer ->
+                System.Console.Error.WriteLine($"[cps-opt-pass] post pass=sink ms={timer.ElapsedMilliseconds} sunk={ss.Sunk}")
+            | None -> ()
+            totalStats <- addPassStats totalStats { emptyPassStats with BindingsSunk = ss.Sunk }
+
     if profile then
         eprintfn "[cps-opt-profile] visits=%d rewrites=%d rebuilds=%d reused=%d" cleanupVisits cleanupRewrites cleanupRebuilds cleanupReuses
     struct (current, iterations, totalStats)
@@ -3276,7 +3390,16 @@ let optimizeProgramWithOptions (options: OptimizeOptions) (program: CpsProgram) 
       FunctionsContified = totalStats.FunctionsContified
       FunctionsInlined = totalStats.FunctionsInlined
       CommutingConversions = totalStats.CommutingConversions
-      ConstructorsFolded = totalStats.ConstructorsFolded }
+      ConstructorsFolded = totalStats.ConstructorsFolded
+      GvnConstantsFolded = totalStats.GvnConstantsFolded
+      GvnExprsSimplified = totalStats.GvnExprsSimplified
+      GvnHits = totalStats.GvnHits
+      GvnMemHits = totalStats.GvnMemHits
+      BceFolded = totalStats.BceFolded
+      GvnBranchesFolded = totalStats.GvnBranchesFolded
+      LicmHoisted = totalStats.LicmHoisted
+      LsrReduced = totalStats.LsrReduced
+      BindingsSunk = totalStats.BindingsSunk }
 
 let optimizeProgramWithStats (program: CpsProgram) : CpsProgram * OptimizeStats =
     optimizeProgramWithOptions (optionsFromEnvironment()) program

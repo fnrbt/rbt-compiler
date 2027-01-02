@@ -12,6 +12,7 @@ let private runTests () =
     // These tests exercise the generic backend together with the F# language pack
     // (F# aggregates, F# LowIR passes, raw-f64 boxes), so install it up front.
     Js.Runtime.FSharpRuntimeBuiltins.install ()
+    Js.IR.Backend.ensureInstalled ()
     let cfgAssemblyFailures = guard "CfgAssemblyTests" TestCps.CfgAssemblyTests.runAll
     let cpsEmitFailures = guard "CpsEmitTests" TestCps.CpsEmitTests.runAll
     let structuredAsmFailures = guard "StructuredAsmTests" TestCps.StructuredAsmTests.runAll
@@ -25,6 +26,7 @@ let private runTests () =
     let highLangOptimizeFailures = guard "HighLangOptimizeTests" TestCps.HighLangOptimizeTests.runAll
     let lowIROptimizeFailures = guard "LowIROptimizeTests" TestCps.LowIROptimizeTests.runAll
     let cpsOptimizeFailures = guard "CpsOptimizeTests" TestCps.CpsOptimizeTests.runAll
+    let cpsPassesFailures = guard "CpsPassesTests" TestCps.CpsPassesTests.runAll
     let linearCpsOptimizeFailures = guard "LinearCpsOptimizeTests" TestCps.LinearCpsOptimizeTests.runAll
     let ssaFailures = guard "SsaDeadPhiTests" TestCps.SsaDeadPhiTests.runAll
     let dominatorsFailures = guard "DominatorsTests" TestCps.DominatorsTests.runAll
@@ -38,7 +40,7 @@ let private runTests () =
     let wave3Failures = guard "Wave3LinearCpsTests" TestCps.Wave3LinearCpsTests.runAll
     let wave4Failures = guard "Wave4RegAllocTests" TestCps.Wave4RegAllocTests.runAll
     let wave5Failures = guard "Wave5CoreIselTests" TestCps.Wave5CoreIselTests.runAll
-    if cpsEmitFailures = 0 && cfgAssemblyFailures = 0 && structuredAsmFailures = 0 && gcBitmapFailures = 0 && safepointPassFailures = 0 && stringBuiltinFailures = 0 && fsharpAggregateFailures = 0 && arrayBuiltinFailures = 0 && localRaFailures = 0 && highLangScopeFailures = 0 && highLangOptimizeFailures = 0 && lowIROptimizeFailures = 0 && cpsOptimizeFailures = 0 && linearCpsOptimizeFailures = 0 && ssaFailures = 0 && dominatorsFailures = 0 && coreOptFailures = 0 && rawFloatBoxFailures = 0 && funConvFailures = 0 && masmFailures = 0 && arm64EncodingFailures = 0 && ppcFailures = 0 && generalizationFailures = 0 && wave3Failures = 0 && wave4Failures = 0 && wave5Failures = 0 then 0 else 1
+    if cpsEmitFailures = 0 && cfgAssemblyFailures = 0 && structuredAsmFailures = 0 && gcBitmapFailures = 0 && safepointPassFailures = 0 && stringBuiltinFailures = 0 && fsharpAggregateFailures = 0 && arrayBuiltinFailures = 0 && localRaFailures = 0 && highLangScopeFailures = 0 && highLangOptimizeFailures = 0 && lowIROptimizeFailures = 0 && cpsOptimizeFailures = 0 && cpsPassesFailures = 0 && linearCpsOptimizeFailures = 0 && ssaFailures = 0 && dominatorsFailures = 0 && coreOptFailures = 0 && rawFloatBoxFailures = 0 && funConvFailures = 0 && masmFailures = 0 && arm64EncodingFailures = 0 && ppcFailures = 0 && generalizationFailures = 0 && wave3Failures = 0 && wave4Failures = 0 && wave5Failures = 0 then 0 else 1
 
 [<EntryPoint>]
 let main args =
@@ -56,20 +58,25 @@ let main args =
         TestCps.PpcTests.runAll ()
     elif args = [| "--low-codegen-test" |] then
         Js.Runtime.FSharpRuntimeBuiltins.install ()
+        Js.IR.Backend.ensureInstalled ()
         let safepoints = guard "LowCodeGenSafepointPassTests" TestCps.LowCodeGenSafepointPassTests.runAll
         let allocation = guard "LowCodeGenLocalRaTests" TestCps.LowCodeGenLocalRaTests.runAll
         if safepoints + allocation = 0 then 0 else 1
     elif args = [| "--lowir-optimize-test" |] then
         Js.Runtime.FSharpRuntimeBuiltins.install ()
+        Js.IR.Backend.ensureInstalled ()
         TestCps.LowIROptimizeTests.runAll ()
     elif args = [| "--wave3-test" |] then
         Js.Runtime.FSharpRuntimeBuiltins.install ()
+        Js.IR.Backend.ensureInstalled ()
         TestCps.Wave3LinearCpsTests.runAll ()
     elif args = [| "--wave4-test" |] then
         Js.Runtime.FSharpRuntimeBuiltins.install ()
+        Js.IR.Backend.ensureInstalled ()
         TestCps.Wave4RegAllocTests.runAll ()
     elif args = [| "--wave5-test" |] then
         Js.Runtime.FSharpRuntimeBuiltins.install ()
+        Js.IR.Backend.ensureInstalled ()
         TestCps.Wave5CoreIselTests.runAll ()
     elif args = [| "--current-stack-module-test" |] then
         TestCps.FunConvTests.runCurrentStackModuleEntry ()

@@ -20,6 +20,7 @@
     <Compile Include="HighLangOptimizeTests.fs" />
     <Compile Include="LowIROptimizeTests.fs" />
     <Compile Include="CpsOptimizeTests.fs" />
+    <Compile Include="CpsPassesTests.fs" />
     <Compile Include="LinearCpsOptimizeTests.fs" />
     <Compile Include="SsaDeadPhiTests.fs" />
     <Compile Include="DominatorsTests.fs" />
