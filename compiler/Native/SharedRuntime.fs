@@ -39,9 +39,561 @@ let stubs () : Js.Asm.AotObject.AotModule list =
         [ "rt_gc", Stubs.gcGlue (Stubs.Symbol "rt_gc_collect")
           "rt_oom", Stubs.oomStub () ] ]
 
+/// ARM64 (Windows ARM64 & Linux ARM64) shared-heap runtime.
+/// Preserves x18 (Windows ARM64 TEB / Apple platform register) and all callee-saved registers
+/// x19, x21, x23..x28, x29; updates x22 (R14 = heapBase) and x20 (R12 = allocPtr) as required.
+let private emitArm64 (windows: bool) (heapBytes: int) (literalBytes: int) : string =
+    if heapBytes <= 0 then invalidArg "heapBytes" "Expected a positive semispace size"
+    let tables = Stubs.KernelWindow.standard
+    let total =
+        NativeHeapWindow.totalBytes 4096L (int64 literalBytes) (int64 heapBytes)
+        + Stubs.KernelWindow.tableBytes tables
+    if total > int64 System.Int32.MaxValue then
+        invalidArg "heapBytes" "Shared library heap window exceeds 2 GiB"
+    let ctxSize = Js.IR.RuntimeContextLayout.ContextSize
+    let negOff (disp: int) =
+        if disp >= 0 || -disp > 4095 then failwithf "SharedRuntime(Arm64): unexpected Context.disp %d" disp
+        -disp
+    let allocOff = negOff (Context.disp Context.AllocPtr)
+    let entryOff = negOff (Context.disp Context.EntryRBP)
+    let exnOff = negOff (Context.disp Context.ExceptionValue)
+    let handlersOff = negOff (Context.disp Context.ExceptionHandlerChain)
+    let rootsOff = negOff (Context.disp Context.GcRootSpillBase)
+    let literals = SharedObject.symbol AotFrontDoor.HeapLiteralsSymbol
+    let heapLeave = SharedObject.symbol "__rbt_heap_leave"
+    let heapReenter = SharedObject.symbol "__rbt_heap_reenter"
+    let init = SharedObject.symbol "rt_heap_window_init"
+    let main = SharedObject.symbol AotFrontDoor.EntrySymbol
+    // Thread identity:
+    //   Windows ARM64: x18 IS the TEB pointer (aligned -> low bit 0).
+    //   Linux ARM64:   tpidr_el0 (aligned -> low bit 0).
+    //   Fallback when 0: unique OS TID tagged as (tid << 1) | 1.
+    let loadTid =
+        if windows then "mov x9, x18"
+        else "mrs x9, tpidr_el0"
+    let tidSlow =
+        if windows then
+            """    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl GetCurrentThreadId
+    ldp x29, x30, [sp], #16
+    mov w0, w0
+    cbz x0, .Lrbt_tid_fail
+    lsl x9, x0, #1
+    orr x9, x9, #1
+    b .Lrbt_acquire_with_tid
+.Lrbt_tid_fail:
+    brk #0x52"""
+        else
+            """    mov x8, #178
+    svc #0
+    cmp x0, #0
+    b.le .Lrbt_tid_fail
+    lsl x9, x0, #1
+    orr x9, x9, #1
+    b .Lrbt_acquire_with_tid
+.Lrbt_tid_fail:
+    brk #0x52"""
+    let acquireSlow =
+        if windows then
+            """    mov w10, #64
+    adrp x11, .Lrbt_lock_state
+    add x11, x11, :lo12:.Lrbt_lock_state
+.Lrbt_win_spin:
+    yield
+    ldar w12, [x11]
+    cbnz w12, .Lrbt_win_spin_next
+    ldaxr w12, [x11]
+    cbnz w12, .Lrbt_win_spin_clrex
+    mov w13, #1
+    stlxr w14, w13, [x11]
+    cbz w14, .Lrbt_acquired
+    b .Lrbt_win_spin_next
+.Lrbt_win_spin_clrex:
+    clrex
+.Lrbt_win_spin_next:
+    subs w10, w10, #1
+    b.ne .Lrbt_win_spin
+    // Phase 2: OS yield (SwitchToThread, escalating to Sleep(1))
+    stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    str x9, [sp, #16]
+    mov w10, #0
+    str w10, [sp, #24]
+.Lrbt_win_yield_loop:
+    ldr w10, [sp, #24]
+    cmp w10, #8
+    b.hs .Lrbt_win_sleep
+    bl SwitchToThread
+    cbnz w0, .Lrbt_win_yield_done
+.Lrbt_win_sleep:
+    mov w0, #1
+    bl Sleep
+.Lrbt_win_yield_done:
+    ldr w10, [sp, #24]
+    add w10, w10, #1
+    str w10, [sp, #24]
+    adrp x11, .Lrbt_lock_state
+    add x11, x11, :lo12:.Lrbt_lock_state
+    ldaxr w12, [x11]
+    cbnz w12, .Lrbt_win_yield_clrex
+    mov w13, #1
+    stlxr w14, w13, [x11]
+    cbnz w14, .Lrbt_win_yield_loop
+    ldr x9, [sp, #16]
+    ldp x29, x30, [sp], #32
+    b .Lrbt_acquired
+.Lrbt_win_yield_clrex:
+    clrex
+    b .Lrbt_win_yield_loop"""
+        else
+            """    mov w10, #64
+    adrp x11, .Lrbt_lock_state
+    add x11, x11, :lo12:.Lrbt_lock_state
+.Lrbt_spin:
+    yield
+    ldar w12, [x11]
+    cbnz w12, .Lrbt_spin_next
+    ldaxr w12, [x11]
+    cbnz w12, .Lrbt_spin_clrex
+    mov w13, #1
+    stlxr w14, w13, [x11]
+    cbz w14, .Lrbt_acquired
+    b .Lrbt_spin_next
+.Lrbt_spin_clrex:
+    clrex
+.Lrbt_spin_next:
+    subs w10, w10, #1
+    b.ne .Lrbt_spin
+.Lrbt_futex_loop:
+    adrp x11, .Lrbt_lock_state
+    add x11, x11, :lo12:.Lrbt_lock_state
+.Lrbt_xchg2:
+    ldaxr w12, [x11]
+    mov w13, #2
+    stlxr w14, w13, [x11]
+    cbnz w14, .Lrbt_xchg2
+    cbz w12, .Lrbt_acquired
+    // SYS_futex(98 on aarch64, &lock_state, FUTEX_WAIT_PRIVATE=128, 2, NULL)
+    mov x0, x11
+    mov w1, #128
+    mov w2, #2
+    mov x3, #0
+    mov x8, #98
+    svc #0
+    b .Lrbt_futex_loop"""
+    let releaseWake =
+        if windows then
+            "    ret"
+        else
+            """    cmp w12, #2
+    b.eq .Lrbt_wake
+    ret
+.Lrbt_wake:
+    mov x0, x11
+    mov w1, #129
+    mov w2, #1
+    mov x8, #98
+    svc #0
+    ret"""
+    $$"""
+.bss
+.p2align 6
+.Lrbt_lock_state:
+    .zero 4
+.p2align 3
+.Lrbt_lock_owner:
+    .zero 8
+.Lrbt_lock_depth:
+    .zero 8
+.Lrbt_init_state:
+    .zero 4
+.p2align 6
+.Lrbt_active:
+    .zero 8
+.p2align 12
+.Lrbt_window:
+    .zero {{total}}
+.text
+// Acquire shared-heap lock (re-entrant per OS thread).
+// Output: w0 = 0 on fresh acquire (depth = 1), 1 on re-entrant acquire (depth >= 2).
+// Preserves x18..x29.
+.p2align 4
+.Lrbt_acquire:
+    {{loadTid}}
+    cbz x9, .Lrbt_tid_slow
+.Lrbt_acquire_with_tid:
+    adrp x10, .Lrbt_lock_owner
+    add x10, x10, :lo12:.Lrbt_lock_owner
+    ldr x11, [x10]
+    cmp x11, x9
+    b.eq .Lrbt_acquire_reentrant
+    adrp x11, .Lrbt_lock_state
+    add x11, x11, :lo12:.Lrbt_lock_state
+    ldaxr w12, [x11]
+    cbnz w12, .Lrbt_acquire_clrex
+    mov w13, #1
+    stlxr w14, w13, [x11]
+    cbnz w14, .Lrbt_acquire_slow
+.Lrbt_acquired:
+    adrp x10, .Lrbt_lock_owner
+    add x10, x10, :lo12:.Lrbt_lock_owner
+    str x9, [x10]
+    adrp x10, .Lrbt_lock_depth
+    add x10, x10, :lo12:.Lrbt_lock_depth
+    mov x11, #1
+    str x11, [x10]
+    mov w0, #0
+    ret
+.Lrbt_acquire_clrex:
+    clrex
+    b .Lrbt_acquire_slow
+.Lrbt_acquire_reentrant:
+    adrp x10, .Lrbt_lock_depth
+    add x10, x10, :lo12:.Lrbt_lock_depth
+    ldr x11, [x10]
+    add x11, x11, #1
+    str x11, [x10]
+    mov w0, #1
+    ret
+.Lrbt_tid_slow:
+{{tidSlow}}
+.Lrbt_acquire_slow:
+{{acquireSlow}}
+
+// Release the shared-heap lock completely. Preserves x18..x29 and x9.
+.p2align 4
+.Lrbt_release_all:
+    adrp x10, .Lrbt_lock_depth
+    add x10, x10, :lo12:.Lrbt_lock_depth
+    str xzr, [x10]
+    adrp x10, .Lrbt_lock_owner
+    add x10, x10, :lo12:.Lrbt_lock_owner
+    str xzr, [x10]
+    adrp x11, .Lrbt_lock_state
+    add x11, x11, :lo12:.Lrbt_lock_state
+.Lrbt_rel_xchg:
+    ldaxr w12, [x11]
+    stlxr w13, wzr, [x11]
+    cbnz w13, .Lrbt_rel_xchg
+{{releaseWake}}
+
+// Enter a managed export. Input: x22 = address of entry's 16-aligned stack anchor.
+// Output: x22 = heap base, x20 = allocation pointer. Preserves x18, x19, x21, x23..x29.
+.p2align 4
+__rbt_enter:
+    stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    str x22, [sp, #16]
+    bl .Lrbt_acquire
+    ldr x9, [sp, #16]
+    mov w10, w0
+    adrp x22, .Lrbt_window
+    add x22, x22, :lo12:.Lrbt_window
+    add x22, x22, #1, lsl #12
+    adrp x11, .Lrbt_init_state
+    add x11, x11, :lo12:.Lrbt_init_state
+    ldar w12, [x11]
+    cmp w12, #2
+    b.eq .Lrbt_init_done
+.Lrbt_init_cas:
+    ldaxr w12, [x11]
+    cbnz w12, .Lrbt_init_cas_fail
+    mov w13, #1
+    stlxr w14, w13, [x11]
+    cbnz w14, .Lrbt_init_cas
+    b .Lrbt_do_init
+.Lrbt_init_cas_fail:
+    clrex
+    cmp w12, #2
+    b.eq .Lrbt_init_done
+    cbnz w10, .Lrbt_init_done
+.Lrbt_init_wait:
+    yield
+    ldar w12, [x11]
+    cmp w12, #2
+    b.ne .Lrbt_init_wait
+    b .Lrbt_init_done
+.Lrbt_do_init:
+    adrp x12, .Lrbt_active
+    add x12, x12, :lo12:.Lrbt_active
+    str x9, [x12]
+    // Call rt_heap_window_init(windowBase, total, literals, literalBytes, cleanerCap, rootCount)
+    sub sp, sp, #48
+    sub x12, x22, #1, lsl #12
+    str x12, [sp, #0]
+    ldr x12, ={{total}}
+    str x12, [sp, #8]
+    adrp x12, {{literals}}
+    add x12, x12, :lo12:{{literals}}
+    str x12, [sp, #16]
+    ldr x12, ={{literalBytes}}
+    str x12, [sp, #24]
+    ldr x12, ={{tables.CleanerCap}}
+    str x12, [sp, #32]
+    ldr x12, ={{tables.RootCount}}
+    str x12, [sp, #40]
+    bl {{init}}
+    add sp, sp, #48
+    // Link this entry's anchor before <main>.
+    adrp x12, .Lrbt_active
+    add x12, x12, :lo12:.Lrbt_active
+    ldr x9, [x12]
+    sub x11, x22, #{{rootsOff}}
+    ldr x12, [x11]
+    str x12, [x9, #{{Anchor.next}}]
+    mov x12, #-1
+    str x12, [x9, #{{Anchor.kind}}]
+    str x9, [x9, #{{Anchor.framePtr}}]
+    mov x12, #{{Anchor.exnValue}}
+    str x12, [x9, #{{Anchor.baseOffset}}]
+    mov x12, #1
+    str x12, [x9, #{{Anchor.slotCount}}]
+    str x12, [x9, #{{Anchor.wordCount}}]
+    str x12, [x9, #{{Anchor.bitmap}}]
+    str xzr, [x9, #{{Anchor.exnValue}}]
+    str xzr, [x9, #{{Anchor.handlers}}]
+    str xzr, [x9, #{{Anchor.prevActive}}]
+    str xzr, [x9, #{{Anchor.wasReentrant}}]
+    str x9, [x11]
+    // Call <main>(contextPtr in x0).
+    sub x0, x22, #{{ctxSize}}
+    bl {{main}}
+    sub x11, x22, #{{entryOff}}
+    str xzr, [x11]
+    adrp x11, .Lrbt_init_state
+    add x11, x11, :lo12:.Lrbt_init_state
+    mov w12, #2
+    stlr w12, [x11]
+    sub x11, x22, #{{allocOff}}
+    ldr x20, [x11]
+    ldp x29, x30, [sp], #32
+    ret
+.Lrbt_init_done:
+    // x9 = anchor, x22 = heapBase, w10 = reentrant (0 or 1).
+    sub x11, x22, #{{rootsOff}}
+    ldr x12, [x11]
+    str x12, [x9, #{{Anchor.next}}]
+    mov x13, #-1
+    str x13, [x9, #{{Anchor.kind}}]
+    str x9, [x9, #{{Anchor.framePtr}}]
+    mov x13, #{{Anchor.exnValue}}
+    str x13, [x9, #{{Anchor.baseOffset}}]
+    mov x13, #1
+    str x13, [x9, #{{Anchor.slotCount}}]
+    str x13, [x9, #{{Anchor.wordCount}}]
+    str x13, [x9, #{{Anchor.bitmap}}]
+    cbnz w10, .Lrbt_link_reentrant
+    str xzr, [x9, #{{Anchor.exnValue}}]
+    str xzr, [x9, #{{Anchor.handlers}}]
+    str xzr, [x9, #{{Anchor.prevActive}}]
+    str xzr, [x9, #{{Anchor.wasReentrant}}]
+    b .Lrbt_link_finish
+.Lrbt_link_reentrant:
+    adrp x13, .Lrbt_active
+    add x13, x13, :lo12:.Lrbt_active
+    ldr x14, [x13]
+    str x14, [x9, #{{Anchor.prevActive}}]
+    cbz x14, .Lrbt_reent_no_prev
+    str x12, [x14, #{{Anchor.rootHead}}]
+.Lrbt_reent_no_prev:
+    sub x13, x22, #{{exnOff}}
+    ldr x14, [x13]
+    str x14, [x9, #{{Anchor.exnValue}}]
+    str xzr, [x13]
+    sub x13, x22, #{{handlersOff}}
+    ldr x14, [x13]
+    str x14, [x9, #{{Anchor.handlers}}]
+    str xzr, [x13]
+    mov x14, #1
+    str x14, [x9, #{{Anchor.wasReentrant}}]
+.Lrbt_link_finish:
+    adrp x13, .Lrbt_active
+    add x13, x13, :lo12:.Lrbt_active
+    str x9, [x13]
+    str x9, [x11]
+    sub x11, x22, #{{allocOff}}
+    ldr x20, [x11]
+    ldp x29, x30, [sp], #32
+    ret
+
+// End the entry. Does nothing if x22 is not the library's heap base.
+.p2align 4
+__rbt_leave:
+    adrp x9, .Lrbt_window
+    add x9, x9, :lo12:.Lrbt_window
+    add x9, x9, #1, lsl #12
+    cmp x9, x22
+    b.ne .Lrbt_left
+    adrp x10, .Lrbt_active
+    add x10, x10, :lo12:.Lrbt_active
+    ldr x9, [x10]
+    ldr x11, [x9, #{{Anchor.next}}]
+    sub x12, x22, #{{rootsOff}}
+    str x11, [x12]
+    sub x12, x22, #{{allocOff}}
+    str x20, [x12]
+    ldr x11, [x9, #{{Anchor.wasReentrant}}]
+    cbnz x11, .Lrbt_leave_reentrant
+    sub x12, x22, #{{exnOff}}
+    str xzr, [x12]
+    sub x12, x22, #{{handlersOff}}
+    str xzr, [x12]
+    str xzr, [x10]
+    b .Lrbt_release_all
+.Lrbt_leave_reentrant:
+    ldr x11, [x9, #{{Anchor.exnValue}}]
+    sub x12, x22, #{{exnOff}}
+    str x11, [x12]
+    str xzr, [x9, #{{Anchor.exnValue}}]
+    ldr x11, [x9, #{{Anchor.handlers}}]
+    sub x12, x22, #{{handlersOff}}
+    str x11, [x12]
+    ldr x9, [x9, #{{Anchor.prevActive}}]
+    str x9, [x10]
+    cbz x9, .Lrbt_leave_reent_done
+    ldr x11, [x9, #{{Anchor.rootHead}}]
+    sub x12, x22, #{{rootsOff}}
+    ldr x13, [x12]
+    cmp x13, x11
+    b.eq .Lrbt_leave_reent_done
+.Lrbt_leave_find:
+    add x12, x13, #{{Anchor.next}}
+    ldr x13, [x12]
+    cmp x13, x11
+    b.ne .Lrbt_leave_find
+    ldr x13, [x9, #{{Anchor.next}}]
+    str x13, [x12]
+    sub x12, x22, #{{rootsOff}}
+    ldr x13, [x12]
+    str x13, [x9, #{{Anchor.next}}]
+    str x11, [x12]
+.Lrbt_leave_reent_done:
+    adrp x10, .Lrbt_lock_depth
+    add x10, x10, :lo12:.Lrbt_lock_depth
+    ldr x11, [x10]
+    sub x11, x11, #1
+    str x11, [x10]
+.Lrbt_left:
+    ret
+
+// Park the running entry and release the lock. Returns token in x0 (0 if not heap).
+.p2align 4
+__rbt_suspend:
+    adrp x9, .Lrbt_window
+    add x9, x9, :lo12:.Lrbt_window
+    add x9, x9, #1, lsl #12
+    cmp x9, x22
+    b.ne .Lrbt_no_heap
+    stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    adrp x10, .Lrbt_active
+    add x10, x10, :lo12:.Lrbt_active
+    ldr x9, [x10]
+    str x9, [sp, #16]
+    sub x11, x22, #{{allocOff}}
+    str x20, [x11]
+    sub x11, x22, #{{exnOff}}
+    ldr x12, [x11]
+    str x12, [x9, #{{Anchor.exnValue}}]
+    str xzr, [x11]
+    sub x11, x22, #{{rootsOff}}
+    ldr x12, [x11]
+    str x12, [x9, #{{Anchor.rootHead}}]
+    sub x11, x22, #{{handlersOff}}
+    ldr x12, [x11]
+    str x12, [x9, #{{Anchor.handlers}}]
+    str xzr, [x11]
+    adrp x11, .Lrbt_lock_depth
+    add x11, x11, :lo12:.Lrbt_lock_depth
+    ldr x12, [x11]
+    str x12, [x9, #{{Anchor.savedDepth}}]
+    str xzr, [x10]
+    bl .Lrbt_release_all
+    ldr x0, [sp, #16]
+    ldp x29, x30, [sp], #32
+    ret
+.Lrbt_no_heap:
+    mov x0, #0
+    ret
+
+// Retake the lock after foreign call or blocking wait. Input: x0 = token (0 = no-op).
+.p2align 4
+__rbt_resume:
+    cbz x0, .Lrbt_resumed
+    stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    str x0, [sp, #16]
+    bl .Lrbt_acquire
+    ldr x9, [sp, #16]
+    ldr x10, [x9, #{{Anchor.savedDepth}}]
+    adrp x11, .Lrbt_lock_depth
+    add x11, x11, :lo12:.Lrbt_lock_depth
+    str x10, [x11]
+    ldr x11, [x9, #{{Anchor.rootHead}}]
+    sub x12, x22, #{{rootsOff}}
+    ldr x13, [x12]
+    cmp x13, x11
+    b.eq .Lrbt_at_head
+.Lrbt_find:
+    add x12, x13, #{{Anchor.next}}
+    ldr x13, [x12]
+    cmp x13, x11
+    b.ne .Lrbt_find
+    ldr x13, [x9, #{{Anchor.next}}]
+    str x13, [x12]
+    sub x12, x22, #{{rootsOff}}
+    ldr x13, [x12]
+    str x13, [x9, #{{Anchor.next}}]
+    str x11, [x12]
+.Lrbt_at_head:
+    ldr x10, [x9, #{{Anchor.exnValue}}]
+    sub x11, x22, #{{exnOff}}
+    str x10, [x11]
+    str xzr, [x9, #{{Anchor.exnValue}}]
+    ldr x10, [x9, #{{Anchor.handlers}}]
+    sub x11, x22, #{{handlersOff}}
+    str x10, [x11]
+    adrp x11, .Lrbt_active
+    add x11, x11, :lo12:.Lrbt_active
+    str x9, [x11]
+    sub x11, x22, #{{allocOff}}
+    ldr x20, [x11]
+    ldp x29, x30, [sp], #32
+.Lrbt_resumed:
+    ret
+
+// Release the shared-heap gate while blocking (intrinsic rbt_heap_leave).
+// Returns opaque token in x0 (Abi.ret ()).
+.p2align 4
+{{heapLeave}}:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl __rbt_suspend
+    cbz x0, .Lrbt_heap_left
+    mov x22, x0
+    mov x20, #0
+.Lrbt_heap_left:
+    ldp x29, x30, [sp], #16
+    ret
+
+// Re-acquire the shared-heap gate after blocking (intrinsic rbt_heap_reenter).
+// Input: x8 (inlineResult) = token from __rbt_heap_leave (0 = no-op).
+.p2align 4
+{{heapReenter}}:
+    cbz x8, .Lrbt_heap_reentered
+    adrp x22, .Lrbt_window
+    add x22, x22, :lo12:.Lrbt_window
+    add x22, x22, #1, lsl #12
+    mov x0, x8
+    b __rbt_resume
+.Lrbt_heap_reentered:
+    ret
+"""
+
 /// heapBytes is the size of *each* semispace. The initializer reserves a header
 /// page before the heap and puts its cleaner and strong root tables at the end.
-let emit (windows: bool) (heapBytes: int) (literalBytes: int) : string =
+let private emitX64 (windows: bool) (heapBytes: int) (literalBytes: int) : string =
     if heapBytes <= 0 then invalidArg "heapBytes" "Expected a positive semispace size"
     let tables = Stubs.KernelWindow.standard
     let total =
@@ -524,3 +1076,12 @@ __rbt_resume:
 .Lrbt_heap_reentered:
     ret
 """
+
+let emitForArch (arch: Js.Asm.Target.Arch) (windows: bool) (heapBytes: int) (literalBytes: int) : string =
+    match arch with
+    | Js.Asm.Target.Arm64 -> emitArm64 windows heapBytes literalBytes
+    | Js.Asm.Target.X64 -> emitX64 windows heapBytes literalBytes
+    | other -> failwithf "SharedRuntime: unsupported target architecture %A" other
+
+let emit (windows: bool) (heapBytes: int) (literalBytes: int) : string =
+    emitForArch Js.Asm.Target.X64 windows heapBytes literalBytes

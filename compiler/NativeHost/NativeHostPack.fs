@@ -128,32 +128,44 @@ let private copyPacked (a: InlineEmitArgs) =
             zeroResult () ]
     | _ -> failwith "copy_packed takes source, byte offset, destination and byte count"
 
-/// call_rawN code a0 .. a(N-1): a native-ABI call of machine code at `code` with up to three
+/// call_rawN code a0 .. a(N-1): a native-ABI call of machine code at `code` with up to six
 /// integer arguments; the result is the native return register.
 let private callRaw (a: InlineEmitArgs) =
     let code, args =
         match a.Args with
-        | code :: args when args.Length <= 3 -> code, args
-        | _ -> failwith "call_raw takes a code address and at most three arguments"
-    if args |> List.mapi (fun i _ -> Abi.arg i) |> List.contains inlineResult then
+        | code :: args when args.Length <= 6 -> code, args
+        | _ -> failwith "call_raw takes a code address and at most six arguments"
+    let regCount = (Abi.current ()).Args.Length
+    let regArgCount = min args.Length regCount
+    if [ 0 .. regArgCount - 1 ] |> List.map Abi.arg |> List.contains inlineResult then
         failwith "call_raw: the target's argument registers overlap the inline result register"
     let saves = Reg.R3 :: savedRegs a
+    let stageBytes = 64 // 6 arg slots (0..40) + code slot (48) + pad (56), 16-byte aligned
+    let shadow = Abi.shadowSpace ()
+    let stackArgCount = max 0 (args.Length - regCount)
+    let outBytes = Abi.roundStack (shadow + stackArgCount * 8)
     seqList [
         yield Context.syncAllocPtr ()
         yield Instr(Mc.push saves)
-        yield Instr(Masm.adjustSp -32)
+        yield Instr(Masm.adjustSp -stageBytes)
         // Stage everything on the stack first BEFORE clobbering Reg.R3 with SP:
         // Reg.R3 is allocatable (Wave 19B), so an argument or code atom may live in Reg.R3.
         yield! args |> List.mapi (fun i x -> seqList [ loadAtomTo a.Ctx x inlineScratch1; Instr(Mc.st64 Reg.SP (8 * i) inlineScratch1) ])
         yield loadAtomTo a.Ctx code inlineScratch1
-        yield Instr(Mc.st64 Reg.SP 24 inlineScratch1)
+        yield Instr(Mc.st64 Reg.SP 48 inlineScratch1)
         yield Instr(Mc.mov Reg.R3 Reg.SP)
         yield Instr(Masm.alignSp ())
-        yield! args |> List.mapi (fun i _ -> Instr(Mc.ld64 (Abi.arg i) Reg.R3 (8 * i)))
-        yield Instr(Mc.ld64 inlineResult Reg.R3 24)
+        if outBytes > 0 then
+            yield Instr(Masm.adjustSp -outBytes)
+            for i = regCount to args.Length - 1 do
+                yield Instr(Mc.ld64 inlineScratch1 Reg.R3 (8 * i))
+                yield Instr(Mc.st64 Reg.SP (shadow + 8 * (i - regCount)) inlineScratch1)
+        for i = 0 to regArgCount - 1 do
+            yield Instr(Mc.ld64 (Abi.arg i) Reg.R3 (8 * i))
+        yield Instr(Mc.ld64 inlineResult Reg.R3 48)
         yield Instr(Masm.callReg inlineResult)
         yield Instr(Mc.mov Reg.SP Reg.R3)
-        yield Instr(Masm.adjustSp 32)
+        yield Instr(Masm.adjustSp stageBytes)
         yield Instr(Mc.mov inlineResult (Abi.ret ()))
         yield Instr(Mc.pop saves)
         yield Context.reloadAllocPtr () ]
@@ -382,6 +394,9 @@ let private builtins : InlineBuiltin list =
       inl "call_raw1" callRaw
       inl "call_raw2" callRaw
       inl "call_raw3" callRaw
+      inl "call_raw4" callRaw
+      inl "call_raw5" callRaw
+      inl "call_raw6" callRaw
       inl "process_switch" processSwitch
       inl "proc_entry_addr" (stubAddr "rt_proc_entry")
       inl "closure_entry_addr" (stubAddr "rt_closure_entry")

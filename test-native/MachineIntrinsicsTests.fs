@@ -324,7 +324,7 @@ let private targetChecks () =
                 try e.Emit Unchecked.defaultof<_> |> ignore; false
                 with ex -> ex.Message.Contains "x86-64 only")
         let portable = MI.entries |> List.filter _.Portable |> List.map _.Name
-        if refused && portable.Length = 14 then
+        if refused && portable.Length = 17 then
             printfn "  PASS: x86-64-only intrinsics refuse arm64 (%d portable)" portable.Length
             0
         else

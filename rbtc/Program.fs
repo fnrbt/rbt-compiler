@@ -42,8 +42,8 @@ open Js.Native
 let private usage () =
     eprintfn "usage: rbtc -o OUT.rbo [--target x64|arm64|ppc64|ppc64-be|ppc32|ppc32-be] [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--verify-spinlocks] [--dynamic-rbo] [--emit-fsharp-meta] [--export NAME]... [--sources-from LISTFILE] FILE..."
     eprintfn "       rbtc --run [--buffer BYTES] [--dump WORDS] [--entry NAME] [--arg N]... [--define SYM]... [--verify-spinlocks] FILE..."
-    eprintfn "       rbtc --shared [--no-heap] --target x86_64-linux|x86_64-windows [--abi sysv|win64] [--link-object FILE.obj|FILE.lib]... -o OUT.so|OUT.dll [--define SYM]... [--sources-from LISTFILE] FILE..."
-    eprintfn "       rbtc --shared [--no-heap] --target x86_64-windows --emit-obj [--abi sysv|win64] -o OUT.obj [--define SYM]... [--sources-from LISTFILE] FILE..."
+    eprintfn "       rbtc --shared [--no-heap] --target x86_64-linux|x86_64-windows|aarch64-linux|aarch64-windows [--abi sysv|win64|aapcs64] [--link-object FILE.obj|FILE.lib]... -o OUT.so|OUT.dll [--define SYM]... [--sources-from LISTFILE] FILE..."
+    eprintfn "       rbtc --shared [--no-heap] --target x86_64-windows|aarch64-windows --emit-obj [--abi sysv|win64|aapcs64] -o OUT.obj [--define SYM]... [--sources-from LISTFILE] FILE..."
     eprintfn "       rbtc --llvm-bc [-o OUT.rbo|--emit-obj -o OUT.o] [--target x64|arm64|ppc64|ppc64-be|ppc32|ppc32-be] [--no-opt] FILE.bc"
     eprintfn "       rbtc --llvm-bc --run [--entry NAME] [--arg N]... [--no-opt] FILE.bc"
     2
@@ -52,11 +52,11 @@ let private usage () =
 let private nonSharedOptions =
     set [ "--entry"; "--arg"; "--kernel"; "--preempt-poll"; "--dynamic-rbo"; "--emit-fsharp-meta"; "--export"; "--run"; "--buffer"; "--dump" ]
 
-let private compileShared (opts: AotFrontDoor.Options) (windows: bool) (noHeap: bool) (abi: string) (linkObjects: string list) (emitObj: bool) (outPath: string) =
+let private compileShared (arch: Js.Asm.Target.Arch) (opts: AotFrontDoor.Options) (windows: bool) (noHeap: bool) (abi: string) (linkObjects: string list) (emitObj: bool) (outPath: string) =
     try
         let sw = Diagnostics.Stopwatch.StartNew()
-        let exports = SharedLibrary.compile opts windows noHeap abi linkObjects emitObj outPath
-        printfn "rbtc: %s: exports=%s (%d ms)" outPath (String.concat "," exports) sw.ElapsedMilliseconds
+        let exports = SharedLibrary.compileForArch arch opts windows noHeap abi linkObjects emitObj outPath
+        printfn "rbtc: %s: arch=%A exports=%s (%d ms)" outPath arch (String.concat "," exports) sw.ElapsedMilliseconds
         0
     with ex ->
         eprintfn "rbtc: error: %s" ex.Message
@@ -199,15 +199,23 @@ let main argv =
     match out with
     | _ when bad || files.Count = 0 -> usage ()
     | _ when shared ->
-        let windows =
+        let sharedTarget =
             match target with
-            | Some "x86_64-linux" -> Some false
-            | Some "x86_64-windows" -> Some true
+            | Some "x86_64-linux" -> Some (Js.Asm.Target.X64, false)
+            | Some "x86_64-windows" -> Some (Js.Asm.Target.X64, true)
+            | Some "aarch64-linux" | Some "arm64-linux" -> Some (Js.Asm.Target.Arm64, false)
+            | Some "aarch64-windows" | Some "arm64-windows" -> Some (Js.Asm.Target.Arm64, true)
             | _ -> None
-        match out, windows, abi with
-        | Some outPath, Some windows, (None | Some ("sysv" | "win64")) when outPath <> "" && not nonShared && (windows || not (emitObj || linkObjects.Count > 0)) ->
+        match out, sharedTarget, abi with
+        | Some outPath, Some (arch, windows), (None | Some ("sysv" | "win64" | "aapcs64")) when outPath <> "" && not nonShared && (windows || not (emitObj || linkObjects.Count > 0)) ->
+            let defaultAbi =
+                match abi with
+                | Some a -> a
+                | None when arch = Js.Asm.Target.Arm64 -> "aapcs64"
+                | None when windows -> "win64"
+                | None -> "sysv"
             let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) "" with Defines = List.ofSeq defines }
-            compileShared opts windows noHeap (defaultArg abi (if windows then "win64" else "sysv")) (List.ofSeq linkObjects) emitObj outPath
+            compileShared arch opts windows noHeap defaultAbi (List.ofSeq linkObjects) emitObj outPath
         | _ -> usage ()
     | _ when abi.IsSome || noHeap || emitObj || linkObjects.Count > 0 -> usage ()
     | _ when run && (target.IsSome || kernel || dump * 8 > buffer) -> usage ()

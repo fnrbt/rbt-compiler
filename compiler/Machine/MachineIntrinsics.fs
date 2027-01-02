@@ -311,14 +311,32 @@ let entries : Entry list =
       simple "cpu_ud2" X64.ud2
       simple "cpu_sti" X64.sti
       simple "cpu_cli" X64.cli
-      simple "cpu_pause" X64.pause
-      simple "cpu_mfence" X64.mfence
+      portable "cpu_pause" (fun a ->
+          let code =
+              match Target.current with
+              | Target.X64 -> X64.pause
+              | Target.Arm64 -> Arm64Asm.word 0xD503203Fu // yield
+              | Target.Ppc64BE | Target.Ppc32BE -> [| 0x60uy; 0x00uy; 0x00uy; 0x00uy |] // ori 0,0,0 (nop)
+          seqList [ argsTo a []; bytes code ]) |> writes
+      portable "cpu_mfence" (fun a ->
+          let code =
+              match Target.current with
+              | Target.X64 -> X64.mfence
+              | Target.Arm64 -> Arm64Asm.word 0xD5033F9Fu // dsb sy
+              | Target.Ppc64BE | Target.Ppc32BE -> [| 0x7Cuy; 0x00uy; 0x04uy; 0xACuy |] // sync
+          seqList [ argsTo a []; bytes code ]) |> writes
       simple "cpu_sfence" X64.sfence
       simple "cpu_wbinvd" X64.wbinvd
       simple "cpu_swapgs" X64.swapgs
       onRax "cpu_clflush" X64.clflushRax
       onRax "cpu_clflushopt" X64.clflushoptRax
-      reads "cpu_rdtsc" (Array.append X64.rdtsc X64.combineEdxEax)
+      portable "cpu_rdtsc" (fun a ->
+          let code =
+              match Target.current with
+              | Target.X64 -> Array.append X64.rdtsc X64.combineEdxEax
+              | Target.Arm64 -> Arm64Asm.word 0xD53BE048u // mrs x8, cntvct_el0 (R0 = x8)
+              | other -> failwithf "machine intrinsic 'cpu_rdtsc' is not supported on %A" other
+          seqList [ argsTo a []; bytes code ])
       reads "cpu_read_rsp" X64.movRaxRsp
       reads "cpu_read_cs" X64.movRaxCs
       // RFLAGS, and the frame pointer of the calling compiled function (stack walks: [rbp] = the

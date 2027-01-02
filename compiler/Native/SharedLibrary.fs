@@ -120,14 +120,14 @@ let private compileModules (opts: AotFrontDoor.Options) (lowered: AotFrontDoor.L
         failwithf "shared library has undefined symbols: %s" (String.concat ", " missing)
     modules
 
-/// Compile `opts.Sources` to the library `output`. `defaultAbi` ("sysv" or "win64") applies to entries
-/// that do not state one. Entry, EntryArgs and ExtraExports are ignored. Returns the exported names.
+/// Compile `opts.Sources` to the library `output` for target `arch` (X64 or Arm64).
+/// `defaultAbi` ("sysv", "win64", or "aapcs64") applies to entries that do not state one.
+/// Entry, EntryArgs and ExtraExports are ignored. Returns the exported names.
 /// `noHeap` leaves out the heap and its runtime; a program that needs them is an error (`SharedNoHeap`).
 /// `linkObjects` (Windows only) are linked in; they define the C functions of `win64:` intrinsics.
-/// `emitObj` (Windows only) writes the unlinked COFF object instead (`SharedObject.emitObject`).
-/// The library is always x86_64, whatever the compiler's own architecture or RBT_TARGET_ARCH.
-let compile (opts: AotFrontDoor.Options) (windows: bool) (noHeap: bool) (defaultAbi: string) (linkObjects: string list) (emitObj: bool) (output: string) : string list =
-    Js.Asm.Target.withTarget Js.Asm.Target.X64 (fun () ->
+/// `emitObj` (Windows only) writes the unlinked COFF object instead (`SharedObject.emitObjectForArch`).
+let compileForArch (arch: Js.Asm.Target.Arch) (opts: AotFrontDoor.Options) (windows: bool) (noHeap: bool) (defaultAbi: string) (linkObjects: string list) (emitObj: bool) (output: string) : string list =
+    Js.Asm.Target.withTarget arch (fun () ->
         let lowered = lower opts noHeap
         let specs = resolveExports lowered.Program
         let modules =
@@ -141,18 +141,21 @@ let compile (opts: AotFrontDoor.Options) (windows: bool) (noHeap: bool) (default
             |> List.filter (fun s -> (TL.tryWin64Call s).IsSome)
             |> List.distinct
         if not windows && not win64Calls.IsEmpty then
-            failwith "win64: intrinsics need --target x86_64-windows"
+            failwith "win64: intrinsics need a Windows target (--target x86_64-windows or aarch64-windows)"
         let setup =
             if not noHeap then SharedExports.EntrySetup.Heap
             elif win64Calls.IsEmpty then SharedExports.EntrySetup.Bare
             else SharedExports.EntrySetup.ZeroContext
         let assembly =
-            [ SharedObject.emit windows modules
-              SharedObject.emitWin64Calls (not noHeap) win64Calls
-              if not noHeap then SharedRuntime.emit windows HeapBytesPerSemispace lowered.Literals.Length
-              SharedExports.emit windows setup defaultAbi specs ]
+            [ SharedObject.emitForArch arch windows modules
+              SharedObject.emitWin64CallsForArch arch (not noHeap) win64Calls
+              if not noHeap then SharedRuntime.emitForArch arch windows HeapBytesPerSemispace lowered.Literals.Length
+              SharedExports.emitForArch arch windows setup defaultAbi specs ]
             |> String.concat "\n"
         let exports = specs |> List.filter (fun spec -> spec.Public) |> List.map (fun spec -> spec.ExportName)
-        if emitObj then SharedObject.emitObject output exports assembly
-        else SharedObject.link windows linkObjects output exports assembly
+        if emitObj then SharedObject.emitObjectForArch arch output exports assembly
+        else SharedObject.linkForArch arch windows linkObjects output exports assembly
         exports)
+
+let compile (opts: AotFrontDoor.Options) (windows: bool) (noHeap: bool) (defaultAbi: string) (linkObjects: string list) (emitObj: bool) (output: string) : string list =
+    compileForArch Js.Asm.Target.X64 opts windows noHeap defaultAbi linkObjects emitObj output
