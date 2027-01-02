@@ -3334,6 +3334,113 @@ let testBackedgeFuelExhaustion () =
           "WASM_HOT_BACKEDGE", None; "WASM_TIER_TRACE", None ]
         backedgeFuelExhaustionBody
 
+/// Regression: under default JS_CODEGEN_DIRECT_CALL_REG_ARGS=1, Wasm root entries
+/// keep the stack-slot ABI [FP+16..] across (1) CPS cross-function direct calls
+/// with multiple arguments, (2) baseline->CPS hot-call promotion with multiple
+/// arguments, and (3) baseline->CPS loop OSR transfer with multiple live args.
+let private directCallRegArgsAbiBody () =
+    let calleeRef a b c d e = int64 (a * 10000 + b * 1000 + c * 100 + d * 10 + e)
+    let callerRef a b c d e = int64 (int (calleeRef e d c b a) + (a - e))
+    let multiArgBytes =
+        callModule "direct-call reg-args multi-arg"
+            [ ([ I32; I32; I32; I32; I32 ], [ I32 ]) ]
+            [ (0, [ LocalGet 0; I32Const 10000; I32Mul
+                    LocalGet 1; I32Const 1000; I32Mul; I32Add
+                    LocalGet 2; I32Const 100; I32Mul; I32Add
+                    LocalGet 3; I32Const 10; I32Mul; I32Add
+                    LocalGet 4; I32Add ])
+              (0, [ LocalGet 4; LocalGet 3; LocalGet 2; LocalGet 1; LocalGet 0; Call 0
+                    LocalGet 0; LocalGet 4; I32Sub; I32Add ]) ]
+            [ ("callee", 0); ("caller", 1) ]
+    let samples = [| (2, 3, 5, 7, 11); (-4, 9, -2, 6, 3) |]
+
+    // 1. CPS cross-function direct calls with multiple args.
+    use cpsMulti = withTier "cps" (fun () ->
+        new WasmCompile.CompiledModule(validatedOrFail "reg-args cps multi-arg" multiArgBytes))
+    assertEqual "reg-args cps tier" "cps" cpsMulti.CompilationTier
+    use cpsMultiInst = cpsMulti.Instantiate()
+    for a, b, c, d, e in samples do
+        let args = [| int64 a; int64 b; int64 c; int64 d; int64 e |]
+        assertEqual "cps multi-arg callee" (calleeRef a b c d e) (cpsMultiInst.Invoke(0, args))
+        assertEqual "cps multi-arg caller" (callerRef a b c d e) (cpsMultiInst.Invoke(1, args))
+
+    // 2. Baseline->CPS hot-call promotion with multiple args (both caller & callee promoted).
+    use hotCallMod = promotionCompile (Some "baseline") (Some "3") (Some "0") "reg-args hot call" multiArgBytes
+    assertEqual "reg-args hot-call mode" "call" hotCallMod.TierUpMode
+    use hotCallInst = hotCallMod.Instantiate()
+    let a0, b0, c0, d0, e0 = samples.[0]
+    let args0 = [| int64 a0; int64 b0; int64 c0; int64 d0; int64 e0 |]
+    let a1, b1, c1, d1, e1 = samples.[1]
+    let args1 = [| int64 a1; int64 b1; int64 c1; int64 d1; int64 e1 |]
+    for _ in 1 .. 3 do
+        assertEqual "hot-call pre-threshold caller" (callerRef a0 b0 c0 d0 e0) (hotCallInst.Invoke(1, args0))
+    assertEqual "hot-call caller still baseline" 0L (hotCallMod.TierCallEntryCount 1)
+    assertEqual "hot-call callee still baseline" 0L (hotCallMod.TierCallEntryCount 0)
+    // Entry 4 promotes caller and callee to CPS under JS_CODEGEN_DIRECT_CALL_REG_ARGS=1.
+    assertEqual "hot-call promoted caller sample 0" (callerRef a0 b0 c0 d0 e0) (hotCallInst.Invoke(1, args0))
+    assertEqual "hot-call promoted caller sample 1" (callerRef a1 b1 c1 d1 e1) (hotCallInst.Invoke(1, args1))
+    assertEqual "hot-call promoted callee sample 0" (calleeRef a0 b0 c0 d0 e0) (hotCallInst.Invoke(0, args0))
+    assertEqual "hot-call promoted callee sample 1" (calleeRef a1 b1 c1 d1 e1) (hotCallInst.Invoke(0, args1))
+    assertEqual "hot-call caller published" true (hotCallMod.TierCallPublished 1)
+    assertEqual "hot-call callee published" true (hotCallMod.TierCallPublished 0)
+    assertEqual "hot-call caller entered CPS" true (hotCallMod.TierCallEntryCount 1 >= 1L)
+    assertEqual "hot-call callee entered CPS" true (hotCallMod.TierCallEntryCount 0 >= 1L)
+
+    // 3. Baseline->CPS loop OSR transfer with multiple live args.
+    let osrRef (n0: int) (a: int) (b: int) (c: int) (d: int) : int64 =
+        let mutable n = n0
+        let mutable acc = 0
+        let mutable go = true
+        while go do
+            acc <- acc * 3 + n + a * 7 + b * 13 + c * 19 + d * 23
+            n <- n - 1
+            go <- n > 0
+        int64 acc
+    let osrBytes =
+        { emptyModule with
+            Types = [ { Params = [ I32; I32; I32; I32; I32 ]; Results = [ I32 ] } ]
+            Functions = [ 0 ]
+            Code =
+                [ { TypeIdx = 0
+                    Locals = [ { Count = 1; Type = I32 } ]
+                    Body =
+                        [ I32Const 0
+                          LocalSet 5
+                          Loop(BlockEmpty,
+                              [ LocalGet 5; I32Const 3; I32Mul
+                                LocalGet 0; I32Add
+                                LocalGet 1; I32Const 7; I32Mul; I32Add
+                                LocalGet 2; I32Const 13; I32Mul; I32Add
+                                LocalGet 3; I32Const 19; I32Mul; I32Add
+                                LocalGet 4; I32Const 23; I32Mul; I32Add
+                                LocalSet 5
+                                LocalGet 0; I32Const 1; I32Sub; LocalTee 0
+                                I32Const 0; I32GtS
+                                BrIf 0 ])
+                          LocalGet 5 ] } ]
+            Exports = [ { Name = "osr"; Desc = ExportFunc 0 } ] }
+        |> generate
+    use baseOsrMod = promotionCompile (Some "baseline") (Some "0") (Some "0") "reg-args osr baseline" osrBytes
+    use hotOsrMod = promotionCompile (Some "baseline") (Some "0") (Some "8") "reg-args osr hot" osrBytes
+    assertEqual "reg-args osr mode" "backedge" hotOsrMod.TierUpMode
+    use baseOsrInst = baseOsrMod.Instantiate()
+    use hotOsrInst = hotOsrMod.Instantiate()
+    for n, a, b, c, d in [ (64, 5, -3, 11, 7); (64, -7, 4, 13, -2) ] do
+        let args = [| int64 n; int64 a; int64 b; int64 c; int64 d |]
+        let expected = osrRef n a b c d
+        assertEqual "osr baseline matches reference" expected (baseOsrInst.Invoke(0, args))
+        assertEqual "osr hot matches reference" expected (hotOsrInst.Invoke(0, args))
+    assertEqual "osr backedge published" true (hotOsrMod.TierBackedgePublished 0)
+    assertEqual "osr backedge entered CPS" true (hotOsrMod.TierBackedgeEntryCount 0 >= 1L)
+    printfn "PASS direct-call reg-args ABI regression (cps multi-arg|hot-call promotion|loop OSR)"
+
+let testDirectCallRegArgsAbi () =
+    withEnvSettings
+        [ "JS_CODEGEN_DIRECT_CALL_REG_ARGS", Some "1"
+          "WASM_TIER", None; "WASM_HOT_CALL", None
+          "WASM_HOT_BACKEDGE", None; "WASM_TIER_TRACE", None ]
+        directCallRegArgsAbiBody
+
 let testTierContract () =
     // Validation and tier contract are both narrowed behind --tier-test; the
     // default suite reaches them once through testExecution's final call.
@@ -3450,6 +3557,7 @@ let testTierContract () =
     testPagePromotion()
     testBackedgeTransfer()
     testBackedgeFuelExhaustion()
+    testDirectCallRegArgsAbi()
     testImportDifferential()
     testColdArtifactTiers()
     printfn "PASS compiler tier contract (baseline|cps)"

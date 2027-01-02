@@ -126,6 +126,18 @@ let private isArrayWriteBuiltin (name: string) : bool =
 let private isByteArrayWriteBuiltin (name: string) : bool =
     name = "fsharp_byte_array_set_u8"
 
+let private isWasmPureBuiltin (name: string) : bool =
+    name = "wasm_checked_effective"
+    || name = "wasm_checked_in_bounds_cached"
+    || name = "wasm_checked_address_cached"
+
+let private isWasmCheckedReadBuiltin (name: string) : bool =
+    name = "wasm_checked_in_bounds"
+    || name = "wasm_checked_address"
+
+[<Literal>]
+let private tagWasmMemMeta = 5
+
 let private effectOfPrim (prim: Primop) : EffectKind =
     match prim with
     | LowOp op -> if Op.isTotal op then Pure else MayTrap
@@ -136,6 +148,8 @@ let private effectOfPrim (prim: Primop) : EffectKind =
     | LowJsOp _ -> Barrier
     | LowBuiltin _ | LowSemanticBuiltin _ ->
         match primopBuiltinName prim with
+        | Some name when isWasmPureBuiltin name -> Pure
+        | Some name when isWasmCheckedReadBuiltin name -> ReadMemory
         | Some name when isImmutableLengthBuiltin name -> ReadMemory
         | Some name when isArrayReadBuiltin name || isByteArrayReadBuiltin name -> ReadMemory
         | Some name when isArrayWriteBuiltin name || isByteArrayWriteBuiltin name -> WriteMemory
@@ -234,7 +248,28 @@ let private canonicalizeLowAddr (lookupDef: VRegId -> SsaInstr<LowCoreOp> voptio
         | ValueNone -> running <- false
     cur, off
 
-let private lowAliasConfig : AliasConfig<LowCoreOp> =
+let private fnMayGrowWasmMemory (fn: SsaFunc<LowCoreOp>) : bool =
+    let rpo = Cfg.rpo (SsaGraph.toCfgView fn)
+    let mutable found = false
+    let mutable bi = 0
+    while not found && bi < rpo.Length do
+        match DenseMap.tryGet fn.Blocks rpo.[bi] with
+        | ValueSome blk ->
+            let mutable ii = 0
+            while not found && ii < blk.Instrs.Length do
+                match blk.Instrs.[ii].Op with
+                | Custom (LowPrim p) ->
+                    match primopBuiltinName p with
+                    | Some ("wasm_memory_grow" | "wasm_link_call" | "wasm_import_call") -> found <- true
+                    | _ -> ()
+                | Custom (LowCall _ | LowCallIndirect | LowCallDirect _) -> found <- true
+                | _ -> ()
+                ii <- ii + 1
+        | ValueNone -> ()
+        bi <- bi + 1
+    found
+
+let private makeLowAliasConfig (wasmMemMayGrow: bool) : AliasConfig<LowCoreOp> =
     { ClassifyProvenance =
         ValueSome (fun ins ->
             match ins.Op with
@@ -268,6 +303,7 @@ let private lowAliasConfig : AliasConfig<LowCoreOp> =
                 match primopBuiltinName p with
                 | Some name when isImmutableLengthBuiltin name && ins.Args.Length = 1 ->
                     MemLoad { Base = ins.Args.[0]; Offset = 4L; Space = 2; Size = 4 }
+                | Some name when isWasmCheckedReadBuiltin name -> MemUnknownRead
                 | Some name when isArrayReadBuiltin name || isByteArrayReadBuiltin name -> MemUnknownRead
                 | Some name when isArrayWriteBuiltin name || isByteArrayWriteBuiltin name -> MemUnknownWrite
                 | _ ->
@@ -286,6 +322,9 @@ let private lowAliasConfig : AliasConfig<LowCoreOp> =
             | Custom (LowPrim p) ->
                 match primopBuiltinName p with
                 | Some name when isImmutableLengthBuiltin name -> TbaaTag.readOnly TbaaTag.TagArrayLength
+                | Some name when isWasmCheckedReadBuiltin name ->
+                    if wasmMemMayGrow then TbaaTag.typed tagWasmMemMeta
+                    else TbaaTag.readOnly tagWasmMemMeta
                 | Some name when isArrayReadBuiltin name || isArrayWriteBuiltin name -> TbaaTag.typed TbaaTag.TagArrayElement
                 | Some name when isByteArrayReadBuiltin name || isByteArrayWriteBuiltin name -> TbaaTag.typed TbaaTag.TagByteArrayElement
                 | _ -> TbaaTag.universal
@@ -992,7 +1031,8 @@ let mutable private nextCoreLabelUid : int64 = 0L
 
 let private tryCoreToLowIr (pars: VReg list) (fn: SsaFunc<LowCoreOp>) : Expr option =
     let cfg = SsaGraph.toCfgView fn
-    let rpo = Cfg.rpo cfg
+    let dom = Dominators.compute cfg
+    let rpo = dom.RpoOrder
     if rpo.Length = 0 then None
     else
         let nBlks = fn.BlockCount
@@ -1011,7 +1051,6 @@ let private tryCoreToLowIr (pars: VReg list) (fn: SsaFunc<LowCoreOp>) : Expr opt
 
         // Map Ssa VRegId -> base LowIR VReg, preserving original parameter VReg IDs!
         let vregOf = Array.zeroCreate<VReg> vCount
-        let isParamVReg = Array.zeroCreate<bool> vCount
         let maxParamId = pars |> List.fold (fun m p -> max m p.Id) 0
         let mutable nextLowId = maxParamId + 1
         let assigned = Array.zeroCreate<bool> vCount
@@ -1019,7 +1058,6 @@ let private tryCoreToLowIr (pars: VReg list) (fn: SsaFunc<LowCoreOp>) : Expr opt
         for i = 0 to fn.Params.Length - 1 do
             let vi = VRegId.index fn.Params.[i]
             vregOf.[vi] <- pars.[i]
-            isParamVReg.[vi] <- true
             assigned.[vi] <- true
 
         for vi = 0 to vCount - 1 do
@@ -1027,11 +1065,6 @@ let private tryCoreToLowIr (pars: VReg list) (fn: SsaFunc<LowCoreOp>) : Expr opt
                 let rc = DenseMap.getOr regClasses (VRegId.ofIndex vi) 0
                 vregOf.[vi] <- VReg.stated nextLowId (regClassToKind rc)
                 nextLowId <- nextLowId + 1
-
-        let allocFreshLowVReg (rc: int) : VReg =
-            let v = VReg.stated nextLowId (regClassToKind rc)
-            nextLowId <- nextLowId + 1
-            v
 
         // Collect all pure constant VRegs (inlined at use sites) and reachable predecessor counts.
         let constAtomOf = Dictionary<int, Atom>()
@@ -1062,123 +1095,45 @@ let private tryCoreToLowIr (pars: VReg list) (fn: SsaFunc<LowCoreOp>) : Expr opt
         // Single-predecessor zero-phi blocks (other than entry) are INLINED directly into
         // their unique predecessor's Jump/CaseRawBool arm so emitted LowIR keeps canonical
         // tree structure (enabling diamond CMOV/CSEL and eliminating empty trampolines!).
-        // All remaining blocks become MultiLabel blocks.
+        // All remaining reachable blocks become MultiLabel blocks nested directly under their
+        // immediate dominator `D` — since `idom(v)` dominates every predecessor of `v` AND
+        // every dominating definition encloses `v` in lexical scope, only real SSA `Phis`
+        // become `MultiLabel` parameters (zero synthetic `extraLiveIns`!).
         let isMultiLabel = Array.zeroCreate<bool> nBlks
         isMultiLabel.[entryIdx] <- true
-        let multiLabelBlocks = ResizeArray<BlockId>()
         for bid in rpo do
             let bi = BlockId.index bid
             match DenseMap.tryGet fn.Blocks bid with
             | ValueSome blk ->
                 if bi = entryIdx || predCount.[bi] > 1 || blk.Phis.Length > 0 then
                     isMultiLabel.[bi] <- true
-                    multiLabelBlocks.Add bid
             | ValueNone -> ()
 
-        // Closed Lexical Live-In Lifting:
-        // For every non-entry MultiLabel block M, collect all SSA VRegs used in M's inlined
-        // tree (including arguments passed to outgoing MultiLabel jumps) that are NOT constants,
-        // NOT function parameters, NOT M's phi results, and NOT defined in M's inlined tree.
-        // Propagate backwards across MultiLabel jump edges to a fixpoint, then lift each extra
-        // live-in VReg to a fresh VReg parameter of M!
-        let treeDefs = Array.init nBlks (fun _ -> HashSet<int>())
-        let treeUses = Array.init nBlks (fun _ -> HashSet<int>())
-        let treeOutML = Array.init nBlks (fun _ -> HashSet<int>())
-
-        let recordUse (uses: HashSet<int>) (defs: HashSet<int>) (v: VRegId) =
-            let vi = VRegId.index v
-            if vi >= 0 && vi < vCount && not isParamVReg.[vi] && not (constAtomOf.ContainsKey vi) && not (defs.Contains vi) then
-                uses.Add vi |> ignore
-
-        let rec scanInlineTree (rootBi: int) (bid: BlockId) =
-            let defs = treeDefs.[rootBi]
-            let uses = treeUses.[rootBi]
-            let outs = treeOutML.[rootBi]
-            match DenseMap.tryGet fn.Blocks bid with
-            | ValueNone -> ()
-            | ValueSome blk ->
-                if BlockId.index bid = rootBi then
-                    for phi in blk.Phis do
-                        if VRegId.isValid phi.Result then defs.Add(VRegId.index phi.Result) |> ignore
-                for ins in blk.Instrs do
-                    match ins.Op with
-                    | Const _ -> ()
-                    | _ ->
-                        for a in ins.Args do recordUse uses defs a
-                        if VRegId.isValid ins.Dst then defs.Add(VRegId.index ins.Dst) |> ignore
-                let handleTarget (tgtBid: BlockId) =
-                    let ti = BlockId.index tgtBid
-                    if isMultiLabel.[ti] then
-                        outs.Add ti |> ignore
-                        // Record phi incoming values from `bid` into `tgtBid`!
-                        match DenseMap.tryGet fn.Blocks tgtBid with
-                        | ValueSome tBlk ->
-                            let fromIdx = BlockId.index bid
-                            for phi in tBlk.Phis do
-                                for inc in phi.Incoming do
-                                    if BlockId.index inc.Pred = fromIdx then
-                                        recordUse uses defs inc.Value
-                        | ValueNone -> ()
-                    else
-                        scanInlineTree rootBi tgtBid
-                match blk.Term with
-                | Jump t -> handleTarget t
-                | Branch(c, t, f) ->
-                    recordUse uses defs c
-                    handleTarget t
-                    handleTarget f
-                | SsaTerm.Return (ValueSome r) -> recordUse uses defs r
-                | SsaTerm.Return ValueNone | Unreachable -> ()
-
-        for bid in multiLabelBlocks do
-            scanInlineTree (BlockId.index bid) bid
-
-        // Fixpoint: liveIn[M] = treeUses[M] U (U_{S in treeOutML[M]} (liveIn[S] \ treeDefs[M]))
-        let extraLiveInSet = Array.init nBlks (fun bi -> HashSet<int>(treeUses.[bi]))
-        let mutable fpChanged = true
-        while fpChanged do
-            fpChanged <- false
-            for i = multiLabelBlocks.Count - 1 downto 0 do
-                let mi = BlockId.index multiLabelBlocks.[i]
-                if mi <> entryIdx then
-                    let defsM = treeDefs.[mi]
-                    let liveM = extraLiveInSet.[mi]
-                    for si in treeOutML.[mi] do
-                        if si <> entryIdx then
-                            for v in extraLiveInSet.[si] do
-                                if not (defsM.Contains v) && liveM.Add v then
-                                    fpChanged <- true
-
-        // Materialize deterministic sorted extra live-in arrays + fresh LowIR VReg bindings per MultiLabel block!
-        let extraLiveIns = Array.init nBlks (fun _ -> [||] : int[])
-        let extraParamMap = Array.init nBlks (fun _ -> Dictionary<int, VReg>())
-        for bid in multiLabelBlocks do
+        let mlChildren = Array.init nBlks (fun _ -> ResizeArray<BlockId>())
+        for bid in rpo do
             let bi = BlockId.index bid
-            if bi <> entryIdx && extraLiveInSet.[bi].Count > 0 then
-                let arr = extraLiveInSet.[bi] |> Seq.toArray
-                Array.Sort arr
-                extraLiveIns.[bi] <- arr
-                let pm = extraParamMap.[bi]
-                for vi in arr do
-                    let rc = DenseMap.getOr regClasses (VRegId.ofIndex vi) 0
-                    pm.[vi] <- allocFreshLowVReg rc
+            if bi <> entryIdx && isMultiLabel.[bi] then
+                match DenseMap.tryGet dom.Idom bid with
+                | ValueSome parentBid ->
+                    let pi = BlockId.index parentBid
+                    if pi >= 0 && pi < nBlks then
+                        mlChildren.[pi].Add bid
+                | ValueNone -> ()
 
-        let atomIn (env: Dictionary<int, VReg>) (v: VRegId) : Atom =
+        let atomOf (v: VRegId) : Atom =
             let vi = VRegId.index v
             match constAtomOf.TryGetValue vi with
             | true, lit -> lit
-            | false, _ ->
-                match env.TryGetValue vi with
-                | true, lifted -> Vreg lifted
-                | false, _ -> Vreg vregOf.[vi]
+            | false, _ -> Vreg vregOf.[vi]
 
+        let lowVReg (v: VRegId) = vregOf.[VRegId.index v]
         let mutable unsupported = false
 
-        let rec emitEdge (env: Dictionary<int, VReg>) (fromBid: BlockId) (tgtBid: BlockId) : Expr =
+        let rec emitEdge (fromBid: BlockId) (tgtBid: BlockId) : Expr =
             let ti = BlockId.index tgtBid
             if not isMultiLabel.[ti] then
                 // Inline single-predecessor zero-phi block directly!
-                buildTreeExpr env tgtBid
+                emitDomTree tgtBid
             else
                 match DenseMap.tryGet fn.Blocks tgtBid with
                 | ValueSome tBlk ->
@@ -1188,22 +1143,17 @@ let private tryCoreToLowIr (pars: VReg list) (fn: SsaFunc<LowCoreOp>) : Expr opt
                             let mutable found = Lit 0L
                             for inc in phi.Incoming do
                                 if BlockId.index inc.Pred = fromIdx then
-                                    found <- atomIn env inc.Value
+                                    found <- atomOf inc.Value
                             yield found ]
-                    let extraArgs =
-                        [ for vi in extraLiveIns.[ti] do
-                            yield atomIn env (VRegId.ofIndex vi) ]
-                    let allArgs = phiArgs @ extraArgs
-                    if List.isEmpty allArgs then Goto (lblName tgtBid)
-                    else GotoArgs(lblName tgtBid, allArgs)
+                    if List.isEmpty phiArgs then Goto (lblName tgtBid)
+                    else GotoArgs(lblName tgtBid, phiArgs)
                 | ValueNone -> Goto (lblName tgtBid)
 
-        and buildTreeExpr (env: Dictionary<int, VReg>) (bid: BlockId) : Expr =
+        and emitDomTree (bid: BlockId) : Expr =
+            let bi = BlockId.index bid
             match DenseMap.tryGet fn.Blocks bid with
             | ValueNone -> Return (Lit 0L)
             | ValueSome blk ->
-                let atomOf v = atomIn env v
-                let lowVReg (v: VRegId) = vregOf.[VRegId.index v]
                 let nIns = blk.Instrs.Length
                 let lastIsTailCall =
                     nIns > 0
@@ -1213,7 +1163,7 @@ let private tryCoreToLowIr (pars: VReg list) (fn: SsaFunc<LowCoreOp>) : Expr opt
                     nIns > 0
                     && blk.Term = Unreachable
                     && match blk.Instrs.[nIns - 1].Op with Custom LowThrowWithUnwind -> true | _ -> false
-                let instrCount, initAcc =
+                let instrCount, termExpr =
                     if lastIsTailCall then
                         let tc = blk.Instrs.[nIns - 1]
                         match tc.Op with
@@ -1228,15 +1178,31 @@ let private tryCoreToLowIr (pars: VReg list) (fn: SsaFunc<LowCoreOp>) : Expr opt
                             unsupported <- true
                             nIns - 1, Return (Lit 0L)
                     else
-                        let termExpr =
+                        let te =
                             match blk.Term with
-                            | Jump t -> emitEdge env bid t
-                            | Branch (c, t, f) -> CaseRawBool(atomOf c, emitEdge env bid t, emitEdge env bid f)
+                            | Jump t -> emitEdge bid t
+                            | Branch (c, t, f) -> CaseRawBool(atomOf c, emitEdge bid t, emitEdge bid f)
                             | SsaTerm.Return (ValueSome r) -> Return (atomOf r)
                             | SsaTerm.Return ValueNone -> Return (Lit 0L)
                             | Unreachable -> Return (Lit 0L)
-                        nIns, termExpr
-                let mutable acc = initAcc
+                        nIns, te
+
+                let children = mlChildren.[bi]
+                let mutable acc =
+                    if children.Count = 0 then
+                        termExpr
+                    else
+                        let childBlocks =
+                            [ for cBid in children do
+                                match DenseMap.tryGet fn.Blocks cBid with
+                                | ValueSome cBlk ->
+                                    let phiParams =
+                                        cBlk.Phis
+                                        |> Array.map (fun p -> vregOf.[VRegId.index p.Result])
+                                        |> Array.toList
+                                    yield (lblName cBid, phiParams, emitDomTree cBid)
+                                | ValueNone -> () ]
+                        MultiLabel ((lblName bid + "t", [], termExpr) :: childBlocks)
 
                 for ii = instrCount - 1 downto 0 do
                     let ins = blk.Instrs.[ii]
@@ -1295,20 +1261,13 @@ let private tryCoreToLowIr (pars: VReg list) (fn: SsaFunc<LowCoreOp>) : Expr opt
                         | _ -> unsupported <- true
                 acc
 
-        if multiLabelBlocks.Count = 1 then
-            let e = buildTreeExpr extraParamMap.[entryIdx] fn.Entry
-            if unsupported then None else Some e
+        let rootExpr = emitDomTree fn.Entry
+        if unsupported then None
+        elif predCount.[entryIdx] > 1 then
+            // Backedge targets the entry block itself; wrap it in a named MultiLabel header.
+            Some (MultiLabel [ (lblName fn.Entry, [], rootExpr) ])
         else
-            let mlBlocks =
-                [ for bid in multiLabelBlocks do
-                    let bi = BlockId.index bid
-                    match DenseMap.tryGet fn.Blocks bid with
-                    | ValueSome blk ->
-                        let phiParams = blk.Phis |> Array.map (fun p -> vregOf.[VRegId.index p.Result]) |> Array.toList
-                        let extraParams = extraLiveIns.[bi] |> Array.map (fun vi -> extraParamMap.[bi].[vi]) |> Array.toList
-                        yield (lblName bid, phiParams @ extraParams, buildTreeExpr extraParamMap.[bi] bid)
-                    | ValueNone -> () ]
-            if unsupported then None else Some (MultiLabel mlBlocks)
+            Some rootExpr
 
 // ============================================================================
 // Step 3: Public Entry Point — Optimize LowIR Function via Rbt.Compiler.Core!
@@ -1343,89 +1302,94 @@ let private countLoopReads (fn: SsaFunc<LowCoreOp>) : int =
 
 /// Run `Rbt.Compiler.Core` Batch 1+2 + Wave 5 passes (`SCCP`, `InstCombine`, `GVN`,
 /// `LICM` + BasicAA/TBAA, `BCE`, `MemOpt` + BasicAA/TBAA, `LSR`, `DCE+CFG`) with
-/// `VerifyAfterEveryPass` gated on `JS_CPS_VERIFY=1` / `JS_LOWIR_CORE_VERIFY=1` on an eligible `LowIR` function body!
+/// `VerifyAfterEveryPass` gated on `JS_CPS_VERIFY=1` / `JS_LOWIR_CORE_VERIFY=1` on an eligible `LowIR` function body,
+/// bypassing `JS_LOWIR_CORE_OPT` (still respecting size caps, `improved` check, and `LowIR.verifyKinds`).
 /// Returns the optimized `LowIR.Expr` (or the original unchanged if ineligible or no win).
+let optimizeBodyForce (funcName: string) (pars: VReg list) (body: Expr) : Expr =
+    match tryLowerToCore pars body with
+    | None -> body
+    | Some ssaIn ->
+        let instrBefore = countInstrs ssaIn
+        let loopReadsBefore = countLoopReads ssaIn
+        let bceCounter = ref 0
+        let aliasCfg = makeLowAliasConfig (fnMayGrowWasmMemory ssaIn)
+        let cfg : OptPipelineConfig<LowCoreOp> =
+            { Pipeline.defaultOptConfig lowCoreOpTraits with
+                LicmConfig =
+                    { MaxHoistPressure = ValueSome 8
+                      HoistInvariantLoads = true
+                      MaxLoopPasses = 4 }
+                MemOptConfig =
+                    MemOpt.withAliasAnalysis aliasCfg { MemOpt.defaultConfig<LowCoreOp> with MaxIters = 2 }
+                BceConfig = makeLowBceConfig bceCounter
+                LsrConfig =
+                    { Lsr.defaultConfig with
+                        MaxNewPhisPerLoop = 3
+                        ReduceStandaloneMul = false
+                        ReduceShifts = false
+                        MaxPasses = 1 }
+                AliasConfig = ValueSome aliasCfg
+                DceCfgConfig =
+                    { DceCfg.defaultConfig with
+                        CoalesceCrossClass = false
+                        MaxIters = 2 }
+                EnableInstCombine = true
+                EnableMemOpt = true
+                EnableBce = true
+                EnableLsr = coreOptLsrEnabled ()
+                VerifyAfterEveryPass = coreOptVerifyStrict ()
+                MaxFixpointIters = 2 }
+        let ssaOut = Pipeline.standardOptPipeline cfg ssaIn
+        let instrAfter = countInstrs ssaOut
+        let loopReadsAfter = countLoopReads ssaOut
+        match Environment.GetEnvironmentVariable("JS_LOWIR_CORE_TRACE") with
+        | null | "" | "0" -> ()
+        | filter when filter = "1" || funcName.Contains(filter) ->
+            let dumpSsa (tag: string) (f: SsaFunc<LowCoreOp>) =
+                eprintfn "  %s (entry=B%d, params=%A):" tag (BlockId.index f.Entry) (f.Params |> Array.map VRegId.index)
+                for bid in Cfg.rpo (SsaGraph.toCfgView f) do
+                    match DenseMap.tryGet f.Blocks bid with
+                    | ValueSome blk ->
+                        eprintfn "    B%d:" (BlockId.index bid)
+                        for p in blk.Phis do
+                            let incs = p.Incoming |> Array.map (fun x -> sprintf "B%d:v%d" (BlockId.index x.Pred) (VRegId.index x.Value))
+                            eprintfn "      v%d = phi(%s)" (VRegId.index p.Result) (String.concat ", " incs)
+                        for ins in blk.Instrs do
+                            let args = ins.Args |> Array.map (fun a -> sprintf "v%d" (VRegId.index a))
+                            eprintfn "      v%d:rc%d = %A (%s) [%A]" (VRegId.index ins.Dst) ins.RegClass ins.Op (String.concat ", " args) ins.Effect
+                        eprintfn "      term: %A" blk.Term
+                    | ValueNone -> ()
+            eprintfn "[LowIrToCore] %s: instrs %d->%d loopReads %d->%d bce=%d blocks %d->%d"
+                funcName instrBefore instrAfter loopReadsBefore loopReadsAfter bceCounter.Value ssaIn.BlockCount ssaOut.BlockCount
+            dumpSsa "IN" ssaIn
+            dumpSsa "OUT" ssaOut
+        | _ -> ()
+        // Only rebuild LowIR if Core actually improved or simplified the function!
+        let improved =
+            bceCounter.Value > 0
+            || instrAfter < instrBefore
+            || loopReadsAfter < loopReadsBefore
+        if not improved then body
+        else
+            match tryCoreToLowIr pars ssaOut with
+            | None -> body
+            | Some outExpr ->
+                let kindErrs = LowIR.verifyKinds funcName pars outExpr
+                if not (List.isEmpty kindErrs) then
+                    if coreOptVerifyStrict () then
+                        failwithf "LowIrToCore: kind verification failed in %s: %s" funcName (String.concat "; " kindErrs)
+                    else body
+                else
+                    System.Threading.Interlocked.Increment(&diagCoreOptFuncs) |> ignore
+                    if bceCounter.Value > 0 then
+                        System.Threading.Interlocked.Add(&diagCoreBceRewrites, int64 bceCounter.Value) |> ignore
+                    if loopReadsAfter < loopReadsBefore then
+                        System.Threading.Interlocked.Add(&diagCoreLicmLoadsHoisted, int64 (loopReadsBefore - loopReadsAfter)) |> ignore
+                    System.Threading.Interlocked.Add(&diagCoreInstrBefore, int64 instrBefore) |> ignore
+                    System.Threading.Interlocked.Add(&diagCoreInstrAfter, int64 instrAfter) |> ignore
+                    outExpr
+
+/// Gated entry point: runs `optimizeBodyForce` only when `JS_LOWIR_CORE_OPT=1` / `true`.
 let optimizeBody (funcName: string) (pars: VReg list) (body: Expr) : Expr =
     if not (coreOptEnabled ()) then body
-    else
-        match tryLowerToCore pars body with
-        | None -> body
-        | Some ssaIn ->
-            let instrBefore = countInstrs ssaIn
-            let loopReadsBefore = countLoopReads ssaIn
-            let bceCounter = ref 0
-            let cfg : OptPipelineConfig<LowCoreOp> =
-                { Pipeline.defaultOptConfig lowCoreOpTraits with
-                    LicmConfig =
-                        { MaxHoistPressure = ValueSome 8
-                          HoistInvariantLoads = true
-                          MaxLoopPasses = 4 }
-                    MemOptConfig =
-                        MemOpt.withAliasAnalysis lowAliasConfig { MemOpt.defaultConfig<LowCoreOp> with MaxIters = 2 }
-                    BceConfig = makeLowBceConfig bceCounter
-                    LsrConfig =
-                        { Lsr.defaultConfig with
-                            MaxNewPhisPerLoop = 3
-                            ReduceStandaloneMul = false
-                            ReduceShifts = false
-                            MaxPasses = 1 }
-                    AliasConfig = ValueSome lowAliasConfig
-                    DceCfgConfig =
-                        { DceCfg.defaultConfig with
-                            CoalesceCrossClass = false
-                            MaxIters = 2 }
-                    EnableInstCombine = true
-                    EnableMemOpt = true
-                    EnableBce = true
-                    EnableLsr = coreOptLsrEnabled ()
-                    VerifyAfterEveryPass = coreOptVerifyStrict ()
-                    MaxFixpointIters = 2 }
-            let ssaOut = Pipeline.standardOptPipeline cfg ssaIn
-            let instrAfter = countInstrs ssaOut
-            let loopReadsAfter = countLoopReads ssaOut
-            match Environment.GetEnvironmentVariable("JS_LOWIR_CORE_TRACE") with
-            | null | "" | "0" -> ()
-            | filter when filter = "1" || funcName.Contains(filter) ->
-                let dumpSsa (tag: string) (f: SsaFunc<LowCoreOp>) =
-                    eprintfn "  %s (entry=B%d, params=%A):" tag (BlockId.index f.Entry) (f.Params |> Array.map VRegId.index)
-                    for bid in Cfg.rpo (SsaGraph.toCfgView f) do
-                        match DenseMap.tryGet f.Blocks bid with
-                        | ValueSome blk ->
-                            eprintfn "    B%d:" (BlockId.index bid)
-                            for p in blk.Phis do
-                                let incs = p.Incoming |> Array.map (fun x -> sprintf "B%d:v%d" (BlockId.index x.Pred) (VRegId.index x.Value))
-                                eprintfn "      v%d = phi(%s)" (VRegId.index p.Result) (String.concat ", " incs)
-                            for ins in blk.Instrs do
-                                let args = ins.Args |> Array.map (fun a -> sprintf "v%d" (VRegId.index a))
-                                eprintfn "      v%d:rc%d = %A (%s) [%A]" (VRegId.index ins.Dst) ins.RegClass ins.Op (String.concat ", " args) ins.Effect
-                            eprintfn "      term: %A" blk.Term
-                        | ValueNone -> ()
-                eprintfn "[LowIrToCore] %s: instrs %d->%d loopReads %d->%d bce=%d blocks %d->%d"
-                    funcName instrBefore instrAfter loopReadsBefore loopReadsAfter bceCounter.Value ssaIn.BlockCount ssaOut.BlockCount
-                dumpSsa "IN" ssaIn
-                dumpSsa "OUT" ssaOut
-            | _ -> ()
-            // Only rebuild LowIR if Core actually improved or simplified the function!
-            let improved =
-                bceCounter.Value > 0
-                || instrAfter < instrBefore
-                || loopReadsAfter < loopReadsBefore
-            if not improved then body
-            else
-                match tryCoreToLowIr pars ssaOut with
-                | None -> body
-                | Some outExpr ->
-                    let kindErrs = LowIR.verifyKinds funcName pars outExpr
-                    if not (List.isEmpty kindErrs) then
-                        if coreOptVerifyStrict () then
-                            failwithf "LowIrToCore: kind verification failed in %s: %s" funcName (String.concat "; " kindErrs)
-                        else body
-                    else
-                        System.Threading.Interlocked.Increment(&diagCoreOptFuncs) |> ignore
-                        if bceCounter.Value > 0 then
-                            System.Threading.Interlocked.Add(&diagCoreBceRewrites, int64 bceCounter.Value) |> ignore
-                        if loopReadsAfter < loopReadsBefore then
-                            System.Threading.Interlocked.Add(&diagCoreLicmLoadsHoisted, int64 (loopReadsBefore - loopReadsAfter)) |> ignore
-                        System.Threading.Interlocked.Add(&diagCoreInstrBefore, int64 instrBefore) |> ignore
-                        System.Threading.Interlocked.Add(&diagCoreInstrAfter, int64 instrAfter) |> ignore
-                        outExpr
+    else optimizeBodyForce funcName pars body

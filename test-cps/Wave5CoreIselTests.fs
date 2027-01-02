@@ -743,6 +743,103 @@ let private testDbtHotLoopPipeline () : int =
          && armOpt.Length <= 4
          && AP.totalFusions armStats >= 4)
 
+// ============================================================================
+// 8. LowIrToCore Dom-Tree Nested MultiLabel & WASM Builtin LICM/GVN Tests
+// ============================================================================
+
+let private testLowIrToCoreDomTreeAndWasmBuiltins () : int =
+    let mutable fails = 0
+    // Build a nested loop with outer live bindings (`inst`, `baseIdx`, `n`, `outerBias`)
+    // and duplicate/loop-invariant `wasm_checked_effective(baseIdx, 16)` inside the inner loop!
+    let inst = VReg.stated 0 ValueKind.RawAddr
+    let baseIdx = VReg.stated 1 ValueKind.Int
+    let n = VReg.stated 2 ValueKind.Int
+    let outerBias = VReg.stated 3 ValueKind.Int
+    let i = VReg.stated 4 ValueKind.Int
+    let accOuter = VReg.stated 5 ValueKind.Int
+    let j = VReg.stated 6 ValueKind.Int
+    let accInner = VReg.stated 7 ValueKind.Int
+    let cOuter = VReg.stated 8 ValueKind.Int
+    let cInner = VReg.stated 9 ValueKind.Int
+    let eff1 = VReg.stated 10 ValueKind.Int
+    let eff2 = VReg.stated 11 ValueKind.Int
+    let tSum = VReg.stated 12 ValueKind.Int
+    let tBias = VReg.stated 13 ValueKind.Int
+    let accInnerNext = VReg.stated 14 ValueKind.Int
+    let jNext = VReg.stated 15 ValueKind.Int
+    let iNext = VReg.stated 16 ValueKind.Int
+    let inBounds = VReg.stated 17 ValueKind.Int
+    let addr = VReg.stated 18 ValueKind.RawAddr
+    let body =
+        LetPrim(outerBias, LowOp(IAdd W64), [ Vreg n; Lit 7L ],
+        MultiLabel [
+            ("outer_entry", [], GotoArgs("outer_hdr", [ Lit 0L; Lit 0L ]))
+            ("outer_hdr", [ i; accOuter ],
+                LetPrim(cOuter, LowOp(ICmp(W64, Lt)), [ Vreg i; Vreg n ],
+                CaseRawBool(Vreg cOuter,
+                    GotoArgs("inner_hdr", [ Lit 0L; Vreg accOuter ]),
+                    Return (Vreg accOuter))))
+            ("inner_hdr", [ j; accInner ],
+                LetPrim(cInner, LowOp(ICmp(W64, Lt)), [ Vreg j; Vreg n ],
+                CaseRawBool(Vreg cInner,
+                    LetPrim(eff1, LowBuiltin "wasm_checked_effective", [ Vreg baseIdx; Lit 16L ],
+                    LetPrim(eff2, LowBuiltin "wasm_checked_effective", [ Vreg baseIdx; Lit 16L ],
+                    LetPrim(inBounds, LowBuiltin "wasm_checked_in_bounds", [ Vreg inst; Vreg eff1; Lit 4L; Lit 8L ],
+                    CaseRawBool(Vreg inBounds,
+                        LetPrim(addr, LowBuiltin "wasm_checked_address", [ Vreg inst; Vreg eff2; Lit 4L; Lit 0L ],
+                        Store(W32, Vreg addr, Vreg j,
+                        LetPrim(tSum, LowOp(IAdd W64), [ Vreg eff1; Vreg eff2 ],
+                        LetPrim(tBias, LowOp(IAdd W64), [ Vreg tSum; Vreg outerBias ],
+                        LetPrim(accInnerNext, LowOp(IAdd W64), [ Vreg accInner; Vreg tBias ],
+                        LetPrim(jNext, LowOp(IAdd W64), [ Vreg j; Lit 1L ],
+                        GotoArgs("inner_hdr", [ Vreg jNext; Vreg accInnerNext ]))))))),
+                        Return (Lit -1L))))),
+                    LetPrim(iNext, LowOp(IAdd W64), [ Vreg i; Lit 1L ],
+                    GotoArgs("outer_hdr", [ Vreg iNext; Vreg accInner ])))))
+        ])
+    let pars = [ inst; baseIdx; n ]
+    let opt = Js.IR.LowIrToCore.optimizeBodyForce "wasm_nested_loop_test" pars body
+    let kindErrs = Js.IR.LowIR.verifyKinds "wasm_nested_loop_test" pars opt
+
+    // Inspect reconstructed MultiLabel structure:
+    //  - must contain nested MultiLabel (dominator-tree nesting)
+    //  - every non-entry MultiLabel block must have <= 2 params (only real SSA phis, NO synthetic extraLiveIns!)
+    //  - `wasm_checked_effective` must appear at most once (GVN CSE + LICM hoist!)
+    let mutable maxMlDepth = 0
+    let mutable maxBlockParams = 0
+    let mutable effectiveCalls = 0
+    let rec walk (depth: int) (e: Expr) =
+        match e with
+        | MultiLabel blocks ->
+            let d = depth + 1
+            if d > maxMlDepth then maxMlDepth <- d
+            for (_, ps, b) in blocks do
+                if ps.Length > maxBlockParams then maxBlockParams <- ps.Length
+                walk d b
+        | LetPrim(_, prim, _, rest) ->
+            match primopBuiltinName prim with
+            | Some "wasm_checked_effective" -> effectiveCalls <- effectiveCalls + 1
+            | _ -> ()
+            walk depth rest
+        | LetAtom(_, _, rest) | LetLoad(_, _, _, rest) | LetPtrAdd(_, _, _, rest)
+        | LetStackAlloc(_, _, rest) | LetHeapLoad(_, _, _, _, rest) | LetHeapRecord(_, _, _, rest)
+        | Store(_, _, _, rest) | HeapStore(_, _, _, _, rest)
+        | Call(_, _, _, rest) | CallIndirect(_, _, _, rest) | CallDirect(_, _, _, rest)
+        | Label(_, rest) -> walk depth rest
+        | CaseRawBool(_, t, f) | CaseTaggedBool(_, t, f) -> walk depth t; walk depth f
+        | _ -> ()
+    walk 0 opt
+
+    fails <- fails + expect
+        (sprintf "LowIrToCore.optimizeBodyForce: nested MultiLabel depth=%d, maxParams=%d (<=2, 0 extraLiveIns), effective=%d (<=1), verifyKinds=[]"
+            maxMlDepth maxBlockParams effectiveCalls)
+        (not (obj.ReferenceEquals(opt, body))
+         && List.isEmpty kindErrs
+         && maxMlDepth >= 2
+         && maxBlockParams <= 2
+         && effectiveCalls = 1)
+    fails
+
 let runAll () : int =
     printfn "=== Wave 5 Core SSA (AliasAnalysis / BCE / LSR / DBT) + Backend ISel + Arm64Peephole + Hot/Cold Layout Tests ==="
     let mutable failures = 0
@@ -753,6 +850,7 @@ let runAll () : int =
     failures <- failures + testX64IselAndBmi ()
     failures <- failures + testHotColdLayout ()
     failures <- failures + testDbtHotLoopPipeline ()
+    failures <- failures + testLowIrToCoreDomTreeAndWasmBuiltins ()
     if failures = 0 then
         printfn "=== Wave5CoreIselTests: ALL PASSED (0 failures) ==="
     else

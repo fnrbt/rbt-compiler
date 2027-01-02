@@ -12316,11 +12316,56 @@ let private isInlinePureIntrinsic = function
     | IClz _ | ICtz _ | IPopcnt _ | IRotl _ | IRotr _ -> true
     | _ -> false
 
+/// True when an inline builtin is explicitly audited not to allocate, safepoint,
+/// call out to native/host code, or read/clobber `R12`/`R14`.
+let private isHeapFreeInlineBuiltin (builtins: BuiltinRegistry) (name: string) (args: Atom list) : bool =
+    let isAuditedWasmInline =
+        match name with
+        | "wasm_checked_effective"
+        | "wasm_checked_in_bounds"
+        | "wasm_checked_in_bounds_base"
+        | "wasm_checked_in_bounds_shared"
+        | "wasm_checked_in_bounds_base_shared"
+        | "wasm_checked_in_bounds_cached"
+        | "wasm_checked_in_bounds_base_cached"
+        | "wasm_checked_address"
+        | "wasm_checked_address_base"
+        | "wasm_checked_address_cached"
+        | "wasm_checked_address_base_cached"
+        | "wasm_charge_fuel"
+        | "wasm_shared_memory_length"
+        | "wasm_shared_memory_grow"
+        | "wasm_atomic_aligned"
+        | "wasm_atomic_fence" -> true
+        | _ when name.StartsWith("wasm_tagged_load_", System.StringComparison.Ordinal)
+              || name.StartsWith("wasm_tagged_store_", System.StringComparison.Ordinal)
+              || name.StartsWith("wasm_atomic_load_", System.StringComparison.Ordinal)
+              || name.StartsWith("wasm_atomic_store_", System.StringComparison.Ordinal)
+              || name.StartsWith("wasm_atomic_rmw_", System.StringComparison.Ordinal)
+              || name.StartsWith("wasm_atomic_cmpxchg_", System.StringComparison.Ordinal) -> true
+        | _ -> false
+    isAuditedWasmInline
+    && lowBuiltinIsInlineOnlyCodegen name args
+    && not (lowBuiltinEmitsCallSafepoint builtins name args)
+    && (match tryPackInlineBuiltin name with
+        | Some entry -> not entry.Allocates && entry.NeverSafepoints
+        | None -> false)
+
+/// True when an inline builtin is explicitly audited never to touch `Reg.R2`.
+let private isR2FreeInlineBuiltin (name: string) : bool =
+    match name with
+    | "wasm_checked_effective"
+    | "wasm_shared_memory_length"
+    | "wasm_atomic_aligned"
+    | "wasm_atomic_fence" -> true
+    | _ when name.StartsWith("wasm_atomic_load_", System.StringComparison.Ordinal) -> true
+    | _ -> false
+
 /// Fixpoint analysis of functions that transitively never touch the GC heap,
 /// RuntimeContext (`R12`/`R14`), exceptions, JS ops, indirect calls, or runtime builtins,
 /// and have zero GC-root VRegs. Such functions can safely unlock `R12`/`R14` as
 /// callee-saved GPRs (preserving caller's heap regs via prologue/epilogue saves!).
-let private computeHeapFreeFunctions (prog: Program) : Set<string> =
+let private computeHeapFreeFunctions (builtins: BuiltinRegistry) (prog: Program) : Set<string> =
     let funcsByName = System.Collections.Generic.Dictionary<string, FunDef>(System.StringComparer.Ordinal)
     for f in prog.Functions do funcsByName.[f.Name] <- f
     let locallyPure = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
@@ -12340,13 +12385,15 @@ let private computeHeapFreeFunctions (prog: Program) : Set<string> =
                 match node with
                 | Store((W32 | W64), Vreg _, Vreg _, _) when hasCardBarrier ->
                     // Generational CardTable write barriers read Context.CardTableBase via heapBase (R14)
-                    // and clobber R2, so this function depends on R14.
+                    // and clobber R2, so this function depends on R14. `storeBarrierAfter` checks
+                    // NonReferenceWords (only for W32), not `not (isRootReg v)`, so keep conservative.
                     ok <- false
                 | LetAtom _ | LetLoad _ | Store _ | LetPtrAdd _ | LetStackAlloc _
                 | CaseRawBool _ | Switch _ | LowIR.Return _
                 | Label _ | LowIR.Goto _ | GotoArgs _ | MultiLabel _ -> ()
                 | LetPrim(_, LowOp _, _, _) -> ()
                 | LetPrim(_, LowIntrinsic intr, _, _) when isInlinePureIntrinsic intr -> ()
+                | LetPrim(_, LowBuiltin name, args, _) when isHeapFreeInlineBuiltin builtins name args -> ()
                 | Call(_, target, _, _)
                 | TailCall(target, _) ->
                     if funcsByName.ContainsKey target then callees.Add target
@@ -12386,6 +12433,7 @@ let private canAllocateR2InFunc (isHeapFree: bool) (body: Expr) : bool =
             | Switch _ -> ok <- false
             | LetPrim(_, LowOp(IDiv _ | IDivU _ | IRem _ | IRemU _), _, _) -> ok <- false
             | LetPrim(_, LowIntrinsic(FloatCmp | Float32Cmp), _, _) -> ok <- false
+            | LetPrim(_, LowBuiltin name, _, _) when not (isR2FreeInlineBuiltin name) -> ok <- false
             | _ -> ()
             if ok then iterExprSteps work.Push node
         ok
@@ -12420,6 +12468,7 @@ let private computeThrowFreeFunctions (builtins: BuiltinRegistry) (prog: Program
             | LetPrim(_, LowJsOp _, _, _) -> ok <- false
             | LetPrim(_, LowBuiltin name, args, _) ->
                 if lowBuiltinIsInlineOnlyCodegen name args && name <> "__rbt_preempt_poll" && name <> "HeapExhausted" then ()
+                elif name = "wasm_link_call" || name = "wasm_import_call" then ()
                 elif isHeapRecordConstructorName name then ()
                 elif not (lowBuiltinEmitsCallSafepoint builtins name args)
                      && not (BuiltinRegistry.isRegistered builtins name)
@@ -14398,21 +14447,26 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             if forward then bindForwardedRax ctx v2 else jitStoreResult cfg block loc
             advance body [src]
         // Wave 5 ISel: Fuse `base + (idx << 1|2|3) [+ disp]` or `base + (idx * 2|4|8) [+ disp]`
-        // into a SINGLE 3-operand LEA (`lea dst, [base + idx*scale + disp]`)!
-        | LetPrim(vScaled, LowOp(IShl W64 | IMul W64 as scaleOp), [idxAtom; Lit scaleLit],
-                  LetPrim(vAddr, LowOp(IAdd W64), addArgs, afterAdd))
+        // into a SINGLE 3-operand LEA (`lea dst, [base + idx*scale + disp]`) for W64 (and W32 with zero-extend)!
+        | LetPrim(vScaled, LowOp((IShl W64 | IMul W64 | IShl W32 | IMul W32) as scaleOp), [idxAtom; Lit scaleLit],
+                  LetPrim(vAddr, LowOp((IAdd W64 | IAdd W32) as addOp), addArgs, afterAdd))
             when wave5IselEnabled ()
+                 && (match scaleOp, addOp with
+                     | (IShl W64 | IMul W64), IAdd W64 -> true
+                     | (IShl W32 | IMul W32), IAdd W32 -> true
+                     | _ -> false)
                  && not (isRootReg vScaled)
                  && not (ctx.ReleaseProtected.Contains vScaled)
                  && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx afterAdd) vScaled)
                  && (match scaleOp, scaleLit with
-                     | IShl W64, (1L | 2L | 3L) -> true
-                     | IMul W64, (2L | 4L | 8L) -> true
+                     | (IShl W64 | IShl W32), (1L | 2L | 3L) -> true
+                     | (IMul W64 | IMul W32), (2L | 4L | 8L) -> true
                      | _ -> false)
                  && (match addArgs with
                      | [b; Vreg s] when s = vScaled -> not (b = Vreg vScaled)
                      | [Vreg s; b] when s = vScaled -> not (b = Vreg vScaled)
                      | _ -> false) ->
+            let isW32 = match addOp with IAdd W32 -> true | _ -> false
             let scale =
                 match scaleOp with
                 | IShl _ -> 1 <<< int scaleLit
@@ -14425,14 +14479,16 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             // Optionally absorb trailing `+ disp` into the SAME single LEA!
             let finalVr, disp, finalBody =
                 match afterAdd with
-                | LetPrim(vDisp, LowOp(IAdd W64), [Vreg a; Lit d], body2)
-                | LetPrim(vDisp, LowOp(IAdd W64), [Lit d; Vreg a], body2)
-                    when a = vAddr && d >= int64 System.Int32.MinValue && d <= int64 System.Int32.MaxValue
+                | LetPrim(vDisp, LowOp(IAdd dw), [Vreg a; Lit d], body2)
+                | LetPrim(vDisp, LowOp(IAdd dw), [Lit d; Vreg a], body2)
+                    when dw = (if isW32 then W32 else W64)
+                         && a = vAddr && d >= int64 System.Int32.MinValue && d <= int64 System.Int32.MaxValue
                          && not (isRootReg vAddr) && not (ctx.ReleaseProtected.Contains vAddr)
                          && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx body2) vAddr) ->
                     vDisp, int d, body2
-                | LetPrim(vDisp, LowOp(ISub W64), [Vreg a; Lit d], body2)
-                    when a = vAddr && d > int64 System.Int32.MinValue && d <= int64 System.Int32.MaxValue
+                | LetPrim(vDisp, LowOp(ISub dw), [Vreg a; Lit d], body2)
+                    when dw = (if isW32 then W32 else W64)
+                         && a = vAddr && d > int64 System.Int32.MinValue && d <= int64 System.Int32.MaxValue
                          && not (isRootReg vAddr) && not (ctx.ReleaseProtected.Contains vAddr)
                          && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx body2) vAddr) ->
                     vDisp, int (-d), body2
@@ -14448,6 +14504,8 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 else idxReg0
             let dst = match loc with InReg r -> r | _ -> Reg.R0
             jitWriteReg cfg block dst (Masm.lea dst (Mem.idx baseReg idxReg scale disp))
+            if isW32 then
+                jitWriteReg cfg block dst (Masm.mov Machine.W32 dst dst)
             System.Threading.Interlocked.Increment(&diagWave5LeaFused) |> ignore
             if forward then bindForwardedRax ctx finalVr
             elif dst = Reg.R0 then jitStoreResult cfg block loc
@@ -15073,32 +15131,63 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                                         match ctx.VRegLoc.TryGetValue vr with
                                         | true, InFReg _ -> false
                                         | _ -> true
-                            let rec matchDiamond (tE: Expr) (eE: Expr) =
-                                match tE, eE with
-                                | Return ta, Return ea when not ctx.ReturnsFloat && isNonFloatGprAtom ta && isNonFloatGprAtom ea ->
-                                    Some([], None, ta, ea, None)
-                                | LetAtom(p1, ta, tail1), LetAtom(p2, ea, tail2)
-                                    when p1 = p2 && ta = ea && not (ctx.DoubleFloatVRegs.Contains p1) ->
-                                    match matchDiamond tail1 tail2 with
-                                    | Some(prefix, dstOpt, tSel, eSel, tailOpt) ->
-                                        Some((p1, ta) :: prefix, dstOpt, tSel, eSel, tailOpt)
-                                    | None -> None
-                                | LetAtom(p1, ta, tail1), LetAtom(p2, ea, tail2)
-                                    when p1 = p2 && tail1 = tail2 && not (ctx.DoubleFloatVRegs.Contains p1)
-                                         && isNonFloatGprAtom ta && isNonFloatGprAtom ea ->
-                                    match tail1 with
-                                    | LowIR.Goto _ -> Some([], Some p1, ta, ea, Some tail1)
-                                    | LetAtom _ ->
-                                        // Only accept short pure LetAtom tail ending in Goto (e.g. multi-param join!)
-                                        let rec isSimpleGotoTail d = function
-                                            | LowIR.Goto _ -> true
-                                            | LetAtom(p, a, rest) when d < 16 && not (ctx.DoubleFloatVRegs.Contains p) && isNonFloatGprAtom a ->
-                                                isSimpleGotoTail (d + 1) rest
-                                            | _ -> false
-                                        if isSimpleGotoTail 0 tail1 then Some([], Some p1, ta, ea, Some tail1)
-                                        else None
-                                    | _ -> None
+                            let tryPureSelectOp (op: Op) =
+                                match op with
+                                | IAdd (W32 | W64 as w) -> Some (Machine.AluOp.Add, (if w = W32 then Machine.W32 else Machine.W64))
+                                | ISub (W32 | W64 as w) -> Some (Machine.AluOp.Sub, (if w = W32 then Machine.W32 else Machine.W64))
+                                | IAnd (W32 | W64 as w) -> Some (Machine.AluOp.And, (if w = W32 then Machine.W32 else Machine.W64))
+                                | IOr  (W32 | W64 as w) -> Some (Machine.AluOp.Or,  (if w = W32 then Machine.W32 else Machine.W64))
+                                | IXor (W32 | W64 as w) -> Some (Machine.AluOp.Xor, (if w = W32 then Machine.W32 else Machine.W64))
                                 | _ -> None
+                            let isSimpleTail e =
+                                match e with
+                                | LowIR.Goto _ -> true
+                                | LetAtom _ ->
+                                    let rec go d = function
+                                        | LowIR.Goto _ -> true
+                                        | LetAtom(p, a, rest) when d < 16 && not (ctx.DoubleFloatVRegs.Contains p) && isNonFloatGprAtom a ->
+                                            go (d + 1) rest
+                                        | _ -> false
+                                    go 0 e
+                                | _ -> false
+                            let unwrapArmReturn = function
+                                | Return ta when not ctx.ReturnsFloat && isNonFloatGprAtom ta ->
+                                    Some (Choice1Of2 ta)
+                                | LetPrim(tv, LowOp op, [a; b], Return (Vreg tr))
+                                    when not ctx.ReturnsFloat && tr = tv
+                                         && not (isRootReg tv)
+                                         && not (ctx.DoubleFloatVRegs.Contains tv)
+                                         && not (ctx.ReleaseProtected.Contains tv)
+                                         && isNonFloatGprAtom a && isNonFloatGprAtom b ->
+                                    match tryPureSelectOp op with
+                                    | Some (aluOp, mw) -> Some (Choice2Of2 (aluOp, mw, a, b))
+                                    | None -> None
+                                | _ -> None
+                            let unwrapArmJoin = function
+                                | LetAtom(p, ta, tail)
+                                    when not (ctx.DoubleFloatVRegs.Contains p) && isNonFloatGprAtom ta && isSimpleTail tail ->
+                                    Some (p, Choice1Of2 ta, tail)
+                                | LetPrim(tv, LowOp op, [a; b], LetAtom(p, Vreg tr, tail))
+                                    when tr = tv
+                                         && not (isRootReg tv)
+                                         && not (ctx.DoubleFloatVRegs.Contains tv)
+                                         && not (ctx.ReleaseProtected.Contains tv)
+                                         && not (ctx.DoubleFloatVRegs.Contains p)
+                                         && isNonFloatGprAtom a && isNonFloatGprAtom b
+                                         && isSimpleTail tail
+                                         && not (liveHasReg ctx.LiveRegisters (freeVRegsCached ctx tail) tv) ->
+                                    match tryPureSelectOp op with
+                                    | Some (aluOp, mw) -> Some (p, Choice2Of2 (aluOp, mw, a, b), tail)
+                                    | None -> None
+                                | _ -> None
+                            let matchDiamond (tE: Expr) (eE: Expr) =
+                                match unwrapArmReturn tE, unwrapArmReturn eE with
+                                | Some tArm, Some eArm -> Some (None, tArm, eArm, None)
+                                | _ ->
+                                    match unwrapArmJoin tE, unwrapArmJoin eE with
+                                    | Some (p1, tArm, tail1), Some (p2, eArm, tail2) when p1 = p2 && tail1 = tail2 ->
+                                        Some (Some p1, tArm, eArm, Some tail1)
+                                    | _ -> None
                             let condPlanOpt =
                                 match test with
                                 | BranchIntCmp(w, cc, lhs, rhs) ->
@@ -15110,9 +15199,18 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                                         match tryAtomInOtherReg ctx condAtom with
                                         | Some r -> Some (struct (ValueNone, ValueNone, CTest(false, Machine.W64, r, Rg r)))
                                         | None -> Some (struct (ValueSome condAtom, ValueNone, CTest(false, Machine.W64, Reg.R0, Rg Reg.R0)))
+                                | BranchTaggedBool condAtom ->
+                                    // BranchTaggedBool branches to elseBlock iff cond == Tag.False (4),
+                                    // so the true-arm condition for `Masm.select` is Ne Tag.False.
+                                    match condAtom with
+                                    | Lit _ -> None
+                                    | Vreg _ ->
+                                        match tryAtomInOtherReg ctx condAtom with
+                                        | Some r -> Some (struct (ValueNone, ValueNone, CCmp(Machine.Ne, Machine.W64, r, Imm Tag.False)))
+                                        | None -> Some (struct (ValueSome condAtom, ValueNone, CCmp(Machine.Ne, Machine.W64, Reg.R0, Imm Tag.False)))
                                 | _ -> None
                             match condPlanOpt, matchDiamond thenBranch elseBranch with
-                            | Some (struct (lOpt, rOpt, cond)), Some(prefixCopies, dstVOpt, tAtom, eAtom, tailOpt) ->
+                            | Some (struct (lOpt, rOpt, cond)), Some(dstVOpt, tArm, eArm, tailOpt) ->
                                 let dstLocOk =
                                     match dstVOpt with
                                     | None -> true
@@ -15120,9 +15218,15 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                                         match ctx.VRegLoc.TryGetValue p with
                                         | true, (InFReg _ | RematConst _ | RematFrameAddr _) -> false
                                         | _ -> true
+                                let hasArmOp =
+                                    (match tArm with Choice2Of2 _ -> true | _ -> false)
+                                    || (match eArm with Choice2Of2 _ -> true | _ -> false)
                                 if not dstLocOk then false
+                                elif hasArmOp && (lOpt.IsSome || rOpt.IsSome) then
+                                    // Keep register disjointness airtight: when computing an arm op
+                                    // into scratch regs, require condition operands to already live in regs/imms.
+                                    false
                                 else
-                                    // Determine which scratch registers are free for loading tAtom / eAtom
                                     let condUsesReg (r: Reg) =
                                         match cond with
                                         | CCmp(_, _, a, Rg b) -> a = r || b = r
@@ -15140,39 +15244,52 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                                             | true, InReg r when r <> Reg.R0 && r <> Reg.R1 && (not r2Free || r <> Reg.R2) -> Some r
                                             | _ -> None
                                         | Lit _ -> None
-                                    let tRegOpt = tryAllocatedReg tAtom
-                                    let eRegOpt = tryAllocatedReg eAtom
+                                    let isR0Atom = function
+                                        | Vreg vr -> match ctx.VRegLoc.TryGetValue vr with true, InReg r -> r = Reg.R0 | _ -> false
+                                        | Lit _ -> false
+                                    let armUsesR0 = function
+                                        | Choice1Of2 a -> isR0Atom a
+                                        | Choice2Of2 (_, _, a, b) -> isR0Atom a || isR0Atom b
+                                    let armOpRhsOk mw (b: Atom) =
+                                        match b with
+                                        | Lit n -> mw = Machine.W32 || (n >= int64 System.Int32.MinValue && n <= int64 System.Int32.MaxValue)
+                                        | Vreg _ -> (tryAllocatedReg b).IsSome
+                                    let armOk = function
+                                        | Choice1Of2 _ -> true
+                                        | Choice2Of2 (_, mw, _, b) -> armOpRhsOk mw b
                                     let freeScratches =
                                         [ if r2Free then yield Reg.R2
                                           if r0Free then yield Reg.R0
                                           if r1Free then yield Reg.R1 ]
-                                    let isR0Atom = function
-                                        | Vreg vr -> match ctx.VRegLoc.TryGetValue vr with true, InReg r -> r = Reg.R0 | _ -> false
-                                        | Lit _ -> false
                                     let anyR0Clobber =
-                                        isR0Atom tAtom || isR0Atom eAtom
+                                        armUsesR0 tArm || armUsesR0 eArm
                                         || (match rOpt with ValueSome a -> isR0Atom a | ValueNone -> false)
                                         || (match lOpt with ValueSome a -> isR0Atom a | ValueNone -> false)
+                                    let tRegOpt = match tArm with Choice1Of2 a -> tryAllocatedReg a | Choice2Of2 _ -> None
+                                    let eRegOpt = match eArm with Choice1Of2 a -> tryAllocatedReg a | Choice2Of2 _ -> None
                                     let needed = (if tRegOpt.IsNone then 1 else 0) + (if eRegOpt.IsNone then 1 else 0)
-                                    if anyR0Clobber || needed > freeScratches.Length || not (List.isEmpty prefixCopies) then
+                                    if anyR0Clobber || not (armOk tArm) || not (armOk eArm) || needed > freeScratches.Length then
                                         false
                                     else
                                         let mutable si = 0
-                                        let tReg, tLoad =
-                                            match tRegOpt with
-                                            | Some r -> r, Nil
-                                            | None ->
+                                        let emitArmEval (arm: Choice<Atom, Machine.AluOp * Machine.Width * Atom * Atom>) (regOpt: Reg option) =
+                                            match arm, regOpt with
+                                            | Choice1Of2 _, Some r -> r, Nil
+                                            | Choice1Of2 a, None ->
                                                 let sr = freeScratches.[si]
                                                 si <- si + 1
-                                                sr, loadAtomTo ctx tAtom sr
-                                        let eReg, eLoad =
-                                            match eRegOpt with
-                                            | Some r -> r, Nil
-                                            | None ->
+                                                sr, loadAtomTo ctx a sr
+                                            | Choice2Of2 (aluOp, mw, a, b), _ ->
                                                 let sr = freeScratches.[si]
                                                 si <- si + 1
-                                                sr, loadAtomTo ctx eAtom sr
-                                        // Load condition operands (uses at most R0 / R1, disjoint from tReg / eReg!)
+                                                let rhsOp =
+                                                    match b with
+                                                    | Lit n -> Imm (if mw = Machine.W32 then int64 (int32 n) else n)
+                                                    | Vreg _ -> Rg (tryAllocatedReg b).Value
+                                                sr, seqList [ loadAtomTo ctx a sr; Instr(Masm.alu aluOp mw sr sr rhsOp) ]
+                                        let tReg, tLoad = emitArmEval tArm tRegOpt
+                                        let eReg, eLoad = emitArmEval eArm eRegOpt
+                                        // Load condition operands (only for pure atom arms; uses at most R0/R1, disjoint from tReg/eReg!)
                                         match lOpt with
                                         | ValueSome a -> jitFlattenS cfg curBlock (loadAtomTo ctx a Reg.R0) |> ignore
                                         | ValueNone -> ()
@@ -15737,7 +15854,7 @@ let private computeVRegsLiveAcrossCalls (builtins: BuiltinRegistry) (ctx: AllocC
         | _ -> ()
         iterExprSteps work.Push node
 
-let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) frameObserver (functionEntry: string option) : CFunc =
+let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) frameObserver (functionEntry: string option) (compileMain: bool) : CFunc =
     let directPrimBranch = directPrimBranchEnabled()
     let prog = LowIR.normalizeSemanticBuiltinProgram prog
     // Self tail calls become jumps (a join block with GotoArgs), before the passes that read joins.
@@ -15776,7 +15893,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         | true, value when value >= 0L -> value
         | _ -> 500L
     let directRegCallSigs = directRegCallSigsForProgram jsCallConvention functionEntry prog
-    let heapFreeFunctions = computeHeapFreeFunctions prog
+    let heapFreeFunctions = computeHeapFreeFunctions builtins prog
     let throwFreeFunctions = computeThrowFreeFunctions builtins prog
     let cfg =
         { Blocks = ResizeArray<CBlock>()
@@ -15795,7 +15912,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
 
     // The module expression still participates in escape analysis, but a
     // caller entering a function directly needs no managed entry trampoline.
-    let entryBlock = jitRootLabel cfg (defaultArg functionEntry "<main>")
+    let entryBlock = jitRootLabel cfg (if compileMain then "<main>" else defaultArg functionEntry "<main>")
 
     // Deduplicate functions (keep last definition)
     let dedupedFuncs =
@@ -16142,7 +16259,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
           Entry = entryBlock
           LabelMap = cfg.Labels
           PlacementRoots = placementRoots }
-    if functionEntry.IsSome then finish () else
+    if not compileMain then finish () else
 
     // Compile main
     let mainInitialStackOffset = Frame.firstSpillSlot ()
@@ -16289,16 +16406,23 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
 
 /// Emit only native functions, with the selected definition first.
 let compileFunctionsToBytesWithSites backend builtins prog entry =
-    compileProgramToCfg builtins prog true ValueNone (Some entry)
+    compileProgramToCfg builtins prog true ValueNone (Some entry) false
     |> Js.Asm.StructuredAsm.emitWithSites backend
 
 /// Observe each fixed native frame before emitting its prologue. A caller can
 /// reject a frame here without allocating executable memory or emitting bytes.
 /// Returns the code, its external sites (write it with
 /// `JitCompiler.WriteCodeWithSites`; every target) and the label offsets.
-let compileProgramToBytesWithSitesAndFrameSizes (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) frameObserver : byte[] * Js.Asm.Masm.ExternalSite list * Map<string, int> =
+let compileProgramToBytesWithSitesAndFrameSizesForEntry
+    (backend: IBackend)
+    (builtins: BuiltinRegistry)
+    (prog: Program)
+    (jsCallConvention: bool)
+    frameObserver
+    (functionEntry: string option)
+    : byte[] * Js.Asm.Masm.ExternalSite list * Map<string, int> =
     let swTotal = System.Diagnostics.Stopwatch.StartNew()
-    let cfunc = compileProgramToCfg builtins prog jsCallConvention frameObserver None
+    let cfunc = compileProgramToCfg builtins prog jsCallConvention frameObserver functionEntry true
     let tBuild = swTotal.ElapsedMilliseconds
     let (code, sites, labelOffsets) = Js.Asm.StructuredAsm.emitWithSites backend cfunc
     let tTotal = swTotal.ElapsedMilliseconds
@@ -16307,6 +16431,9 @@ let compileProgramToBytesWithSitesAndFrameSizes (backend: IBackend) (builtins: B
             + string tBuild + "ms emit=" + string (tTotal-tBuild) + "ms) blocks="
             + string cfunc.Blocks.Length + " codeSize=" + string code.Length)
     (code, sites, labelOffsets)
+
+let compileProgramToBytesWithSitesAndFrameSizes (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) frameObserver : byte[] * Js.Asm.Masm.ExternalSite list * Map<string, int> =
+    compileProgramToBytesWithSitesAndFrameSizesForEntry backend builtins prog jsCallConvention frameObserver None
 
 let compileProgramToBytesWithSites (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] * Js.Asm.Masm.ExternalSite list * Map<string, int> =
     compileProgramToBytesWithSitesAndFrameSizes backend builtins prog jsCallConvention ValueNone
@@ -16325,7 +16452,7 @@ let compileProgramToBytesWithStackMaps
     let saved = CodegenThread.JitSafepoints
     CodegenThread.JitSafepoints <- Some state
     try
-        let cfunc = compileProgramToCfg builtins prog jsCallConvention ValueNone None
+        let cfunc = compileProgramToCfg builtins prog jsCallConvention ValueNone None true
         let (code, sites, labelOffsets, safepointPcOffsets) =
             Js.Asm.StructuredAsm.emitWithSitesAndSafepoints backend cfunc
         let records = ResizeArray<JitSafepointRecord>(state.Safepoints.Count)
@@ -16410,7 +16537,7 @@ let compileProgramToAotModule
         let saved = CodegenThread.AotState
         CodegenThread.AotState <- Some aotState
         try
-            let cfunc : Js.Asm.StructuredAsm.CFunc = compileProgramToCfg builtins prog jsCallConvention ValueNone None
+            let cfunc : Js.Asm.StructuredAsm.CFunc = compileProgramToCfg builtins prog jsCallConvention ValueNone None true
             let code, _sites, relocs, labelOffsets, safepointPcOffsets =
                 Js.Asm.StructuredAsm.emitWithRelocations backend cfunc
 

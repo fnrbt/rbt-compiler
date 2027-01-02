@@ -1908,27 +1908,31 @@ let private leaveFrame result depth ctx =
     | Some slot -> HL.Seq(HL.Set(slot, peek ctx), leave)
     | None -> leave
 
-let private branchTo (labels: CheckedLabel list) depth ctx =
-    match labels.[depth] with
+let private branchToLabel (label: CheckedLabel) depth ctx =
+    match label with
     | Restart -> HL.Continue depth
     | Exit result -> leaveFrame result depth ctx
     | Function hasResult -> returnFromFunction hasResult ctx
 
+let private branchTo (labels: CheckedLabel list) depth ctx =
+    branchToLabel labels.[depth] depth ctx
+
 let private i32Condition value = HL.Op(ICmp(W32, Ne), [value; HL.Const 0L])
 
 let private checkedTable labels ctx depths fallback =
+    let labelArr = List.toArray labels
     let index, operands = pop ctx
     let selector = Ident.genStated (fresh ctx "selector") ValueKind.Int
     let table operands =
         let targets = Array.ofList depths
-        let mutable chain = branchTo labels fallback operands
+        let mutable chain = branchToLabel labelArr.[fallback] fallback operands
         for i = targets.Length - 1 downto 0 do
             let test = HL.Op(ICmp(W32, Eq), [HL.Var selector; HL.Const (int64 i)])
-            chain <- HL.IfRawBool(test, branchTo labels targets.[i] operands, chain)
+            chain <- HL.IfRawBool(test, branchToLabel labelArr.[targets.[i]] targets.[i] operands, chain)
         chain
     // Bind a carried operand once, rather than copying it into every arm.
     let dispatch =
-        match labels.[fallback] with
+        match labelArr.[fallback] with
         | Function true | Exit (Some _) ->
             let value, lower = pop operands
             let wrap, captured = pushEvaluated lower value
@@ -2461,12 +2465,15 @@ let private translateOsrEntry (validated: WasmEngine.WasmIR.Module) (types: Modu
                             match ancestor.Result with
                             | ValueSome _ -> Some (Ident.genStated (sprintf "resume_result_%d" i) ValueKind.Int)
                             | ValueNone -> None)
-                    let labelAt i =
-                        if ancestors.[i].IsLoop then Restart else Exit resultSlots.[i]
+                    let length = ancestors.Length
+                    let labelsAt = Array.zeroCreate<CheckedLabel list> (length + 1)
+                    labelsAt.[0] <- [ Function hasResult ]
+                    for i = 0 to length - 1 do
+                        let label = if ancestors.[i].IsLoop then Restart else Exit resultSlots.[i]
+                        labelsAt.[i + 1] <- label :: labelsAt.[i]
                     // Labels for code in the function body or in the body of
                     // ancestor i, innermost first: the function label is last.
-                    let labelsBelow count =
-                        [ for i in count - 1 .. -1 .. 0 -> labelAt i ] @ [ Function hasResult ]
+                    let labelsBelow count = labelsAt.[count]
                     let finishBelow count =
                         if count = 0 then returnFromFunction hasResult
                         else leaveFrame resultSlots.[count - 1] 0
@@ -2475,7 +2482,6 @@ let private translateOsrEntry (validated: WasmEngine.WasmIR.Module) (types: Modu
                     let fullStack (lo: int) (hi: int) =
                         // Bottom-to-top words become a top-first expression list.
                         stackRange lo hi
-                    let length = ancestors.Length
                     let innerLo = if length = 0 then 0 else ancestors.[length - 1].Floor
                     // The resumed target executes inside one scope per
                     // reconstructed ancestor, before the shared exit block.
@@ -2491,19 +2497,16 @@ let private translateOsrEntry (validated: WasmEngine.WasmIR.Module) (types: Modu
                     // one, its full body sits inside every outer loop wrapper
                     // and may continue an outer loop, so propagate outward.
                     let needsRestart = Array.zeroCreate<bool> length
-                    let targetBodyTargets = branchTargets targetBody
-                    let targetRestTargets = branchTargets targetRest
-                    let innerRestTargets =
-                        ancestors |> Array.map (fun inner -> branchTargets inner.Rest)
-                    for j = 0 to length - 1 do
-                        if ancestors.[j].IsLoop then
-                            let here = length - 1 - j
-                            let inBody = targetBodyTargets.Contains(1 + here)
-                            let mutable restTarget = targetRestTargets.Contains(here)
-                            for offset in 0 .. length - j - 2 do
-                                if not restTarget && innerRestTargets.[j + 1 + offset].Contains(offset) then
-                                    restTarget <- true
-                            needsRestart.[j] <- inBody || restTarget
+                    let markAncestor idx =
+                        if idx >= 0 && idx < length && ancestors.[idx].IsLoop then
+                            needsRestart.[idx] <- true
+                    for d in branchTargets targetBody do
+                        markAncestor (length - d)
+                    for d in branchTargets targetRest do
+                        markAncestor (length - 1 - d)
+                    for k = 1 to length - 1 do
+                        for d in branchTargets ancestors.[k].Rest do
+                            markAncestor (k - 1 - d)
                     let mutable innerRestart = false
                     for j = length - 1 downto 0 do
                         if ancestors.[j].IsLoop then

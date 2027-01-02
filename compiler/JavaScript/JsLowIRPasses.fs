@@ -2200,6 +2200,135 @@ let private specializeJsCounters expr =
     result, { emptyStats with PrimitiveBindingsRemoved = removed; BranchesFolded = branches }
 
 // ============================================================================
+// Pass 4: JS SMI strict-equality chain -> guarded Switch (PIC jump table)
+// ============================================================================
+
+/// Collapse maximal chains of >= 4 `LetPrim(c, LowJsOp (JsStrictEq|JsStrictNe), [Vreg x; Lit smiLit],
+/// CaseTaggedBool(Vreg c, arm, rest))` against distinct canonical JS SMI literals
+/// (`(smiLit &&& Tag.Mask) = Tag.Smi && isCanonicalTagged32 smiLit`) into a single SMI-tag
+/// guard feeding `Switch(W32, Vreg x, smiCases, def)`. Non-SMI values (including `-0`,
+/// HeapNumbers, strings, objects, booleans, null, undefined) fall back to the original
+/// strict-equality chain via shared `MultiLabel` targets (zero arm/label duplication).
+let private recognizeJsSmiSwitches (expr: Expr) : Expr * OptimizeStats =
+    let useCounts = Dictionary<int, int>()
+    iterRegisters (fun v ->
+        match useCounts.TryGetValue v.Id with
+        | true, n -> useCounts.[v.Id] <- n + 1
+        | false, _ -> useCounts.[v.Id] <- 1) expr
+    let tryExtractSmiEq (e: Expr) : (VReg * VReg * JsOp * int64 * int64 * Expr * Expr) option =
+        match e with
+        | LetPrim(c, LowJsOp((JsStrictEq | JsStrictNe) as op), [Vreg x; Lit k], CaseTaggedBool(Vreg c2, thn, els))
+        | LetPrim(c, LowJsOp((JsStrictEq | JsStrictNe) as op), [Lit k; Vreg x], CaseTaggedBool(Vreg c2, thn, els))
+            when c = c2 && c <> x && useCounts.[c.Id] = 2 && (tryDecodeSmi k).IsSome ->
+            if op = JsStrictEq then Some(c, x, op, int64 (int32 k), k, thn, els)
+            else Some(c, x, op, int64 (int32 k), k, els, thn)
+        | _ -> None
+    // Mark non-head links of strict-eq chains by compare VReg id so `rewriteBottomUp`
+    // only collapses at the maximal chain head.
+    let chainTails = HashSet<int>()
+    let scanWork = Stack<Expr>()
+    scanWork.Push expr
+    while scanWork.Count > 0 do
+        let node = scanWork.Pop()
+        match tryExtractSmiEq node with
+        | Some(_, x, _, _, _, _, fallthrough) ->
+            match tryExtractSmiEq fallthrough with
+            | Some(cNext, xNext, _, _, _, _, _) when xNext = x ->
+                chainTails.Add cNext.Id |> ignore
+            | _ -> ()
+        | None -> ()
+        iterExprSteps (fun ch -> scanWork.Push ch) node
+    let mutable nextId = -1
+    let freshId () =
+        if nextId < 0 then nextId <- exprMaxVReg expr + 1
+        let id = nextId
+        nextId <- nextId + 1
+        id
+    let freshInt () = VReg.stated (freshId()) ValueKind.Int
+    let existingLabels = lazy (
+        let names = HashSet<string>(System.StringComparer.Ordinal)
+        let work = Stack<Expr>()
+        work.Push expr
+        while work.Count > 0 do
+            let node = work.Pop()
+            match node with
+            | Label(n, _) | Goto n | GotoArgs(n, _) | Throw(n, _) | PushCatch(n, _)
+            | PushCatchFrame(_, n, _, _) | Call(_, n, _, _) | JsCall(_, n, _, _, _) | LetFuncAddr(_, n, _) ->
+                names.Add n |> ignore
+            | MultiLabel blocks -> for n, _, _ in blocks do names.Add n |> ignore
+            | _ -> ()
+            iterExprSteps (fun ch -> work.Push ch) node
+        names)
+    let mutable labelSeq = 0
+    let freshLabel prefix =
+        let mutable name = sprintf "%s$jssw%d" prefix labelSeq
+        labelSeq <- labelSeq + 1
+        while not (existingLabels.Value.Add name) do
+            name <- sprintf "%s$jssw%d" prefix labelSeq
+            labelSeq <- labelSeq + 1
+        name
+    let mutable folded = 0L
+    let result =
+        expr |> rewriteBottomUp (fun changed child e ->
+            let e' = if changed then mapChildren child e else e
+            match tryExtractSmiEq e' with
+            | Some(c0, x, _, _, _, _, _) when not (chainTails.Contains c0.Id) ->
+                let seen = HashSet<int64>()
+                let steps = ResizeArray<VReg * JsOp * int64 * int64 * Expr>()
+                let mutable cur = e'
+                let mutable collecting = true
+                while collecting do
+                    match tryExtractSmiEq cur with
+                    | Some(c, x2, op, kNorm, kOrig, matchedArm, fallthrough) when x2 = x && seen.Add kNorm ->
+                        steps.Add(c, op, kNorm, kOrig, matchedArm)
+                        cur <- fallthrough
+                    | _ ->
+                        collecting <- false
+                if steps.Count >= 4 then
+                    folded <- folded + int64 (steps.Count - 1)
+                    let entryLbl = freshLabel "entry"
+                    let defLbl = freshLabel "def"
+                    let armLbls = Array.init steps.Count (fun i -> freshLabel (sprintf "arm%d" i))
+                    let switchCases =
+                        [ for i = 0 to steps.Count - 1 do
+                            let (_, _, kNorm, _, _) = steps.[i]
+                            yield kNorm, Goto armLbls.[i] ]
+                    let fallbackChain =
+                        let mutable fb = Goto defLbl
+                        for i = steps.Count - 1 downto 0 do
+                            let (c, op, _, kOrig, _) = steps.[i]
+                            let armJump = Goto armLbls.[i]
+                            let condExpr =
+                                if op = JsStrictEq then CaseTaggedBool(Vreg c, armJump, fb)
+                                else CaseTaggedBool(Vreg c, fb, armJump)
+                            fb <- LetPrim(c, LowJsOp op, [Vreg x; Lit kOrig], condExpr)
+                        fb
+                    let mask, tagOk, biased, fits, isSmi =
+                        freshInt(), freshInt(), freshInt(), freshInt(), freshInt()
+                    let lo = int64 System.Int32.MinValue
+                    let hi = int64 System.UInt32.MaxValue
+                    let guarded =
+                        LetPrim(mask, LowOp(IAnd W64), [Vreg x; Lit Tag.Mask],
+                            LetPrim(tagOk, LowOp(ICmp(W64, Eq)), [Vreg mask; Lit Tag.Smi],
+                                LetPrim(biased, LowOp(ISub W64), [Vreg x; Lit lo],
+                                    LetPrim(fits, LowOp(ICmpU(W64, Le)), [Vreg biased; Lit(hi - lo)],
+                                        LetPrim(isSmi, LowOp(IAnd W64), [Vreg tagOk; Vreg fits],
+                                            CaseRawBool(Vreg isSmi,
+                                                Switch(W32, Vreg x, switchCases, Goto defLbl),
+                                                fallbackChain))))))
+                    let blocks =
+                        [ yield entryLbl, [], guarded
+                          for i = 0 to steps.Count - 1 do
+                            let (_, _, _, _, arm) = steps.[i]
+                            yield armLbls.[i], [], arm
+                          yield defLbl, [], cur ]
+                    MultiLabel blocks
+                else
+                    e'
+            | _ -> e')
+    result, { emptyStats with BranchesFolded = folded }
+
+// ============================================================================
 // Pack registration
 // ============================================================================
 
@@ -2215,4 +2344,8 @@ let afterCse : FunctionPass list =
       { Name = "js-iv"
         Run = fun body ->
             if System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_JS_IV") <> "0" then specializeJsCounters body
+            else body, emptyStats }
+      { Name = "js-switch"
+        Run = fun body ->
+            if System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_JS_SWITCH") <> "0" then recognizeJsSmiSwitches body
             else body, emptyStats } ]
