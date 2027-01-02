@@ -70,6 +70,7 @@ let private testOptOpts : OptimizeOptions =
       Lsr = true
       Dse = true
       Sink = false
+      WholeProgram = false
       VerifyAfterEveryPass = true
       MaxIterations = 4
       MaxInlineNodes = 80L

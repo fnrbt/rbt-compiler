@@ -30,6 +30,7 @@
     <Compile Include="IR\SSA.fs" />
     <Compile Include="IR\CpsEmit.fs" />
     <Compile Include="IR\CpsPasses.fs" />
+    <Compile Include="IR\CpsWholeProgram.fs" />
     <Compile Include="IR\CpsOptimize.fs" />
     <Compile Include="IR\TierTransferCore.fs" />
     <Compile Include="IR\Pipeline.fs" />

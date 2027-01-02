@@ -128,6 +128,7 @@ let private fullWave3CpsOptions =
       Lsr = true
       Dse = true
       Sink = true
+      WholeProgram = false
       VerifyAfterEveryPass = true
       MaxIterations = 8
       MaxInlineNodes = 80L
@@ -428,7 +429,7 @@ let private testCommutingConversionAndCtorFusion () =
                             CpsAppCont(kMatch, [CpsVar noneBox])))) } ]
           Main = CpsHalt(CpsConst 0L) }
 
-    let opt, stats = optimizeProgramWithOptions fullWave3CpsOptions prog
+    let opt, stats = optimizeProgramWithOptions { fullWave3CpsOptions with DropDeadFunctions = false } prog
     let fnBody = opt.Functions.Head.Body
     let ctorsLeft = countCpsNodes (function CpsLetPrim(_, CpsSemanticBuiltin sb, _, _) when sb.Name.StartsWith("fsharp_union_new:") -> true | _ -> false) fnBody
     let tagsLeft = countCpsNodes (function CpsLetPrim(_, CpsSemanticBuiltin sb, _, _) when sb.Name = "fsharp_private_union_tag" -> true | _ -> false) fnBody

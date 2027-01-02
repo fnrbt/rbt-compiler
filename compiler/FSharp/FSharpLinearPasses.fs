@@ -2374,7 +2374,12 @@ let mutable lastWorkerWrapperStats : WorkerWrapperStats =
     { WorkersCreated = 0L; CallSitesUnboxed = 0L; ParamsUnboxed = 0L }
 
 let private workerWrapperEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_LINEAR_WORKER_WRAPPER") = "1"
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_WORKER_WRAPPER") with
+    | "0" -> false
+    | "1" -> true
+    | _ ->
+        Js.IR.CpsOptimize.wholeProgramActive
+        || System.Environment.GetEnvironmentVariable("JS_CPS_WHOLE_PROGRAM") = "1"
 
 type private WwSlotSpec = {
     Slot: int64

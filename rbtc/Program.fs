@@ -40,8 +40,8 @@ open System.IO
 open Js.Native
 
 let private usage () =
-    eprintfn "usage: rbtc -o OUT.rbo [--target x64|arm64|ppc64|ppc64-be|ppc32|ppc32-be] [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--verify-spinlocks] [--dynamic-rbo] [--emit-fsharp-meta] [--export NAME]... [--sources-from LISTFILE] FILE..."
-    eprintfn "       rbtc --run [--buffer BYTES] [--dump WORDS] [--entry NAME] [--arg N]... [--define SYM]... [--verify-spinlocks] FILE..."
+    eprintfn "usage: rbtc -o OUT.rbo [--target x64|arm64|ppc64|ppc64-be|ppc32|ppc32-be] [--entry NAME] [--arg N]... [--define SYM]... [--kernel] [--verify-spinlocks] [--whole-program] [--dynamic-rbo] [--emit-fsharp-meta] [--export NAME]... [--sources-from LISTFILE] FILE..."
+    eprintfn "       rbtc --run [--buffer BYTES] [--dump WORDS] [--entry NAME] [--arg N]... [--define SYM]... [--verify-spinlocks] [--whole-program] FILE..."
     eprintfn "       rbtc --shared [--no-heap] --target x86_64-linux|x86_64-windows|aarch64-linux|aarch64-windows [--abi sysv|win64|aapcs64] [--link-object FILE.obj|FILE.lib]... -o OUT.so|OUT.dll [--define SYM]... [--sources-from LISTFILE] FILE..."
     eprintfn "       rbtc --shared [--no-heap] --target x86_64-windows|aarch64-windows --emit-obj [--abi sysv|win64|aapcs64] -o OUT.obj [--define SYM]... [--sources-from LISTFILE] FILE..."
     eprintfn "       rbtc --llvm-bc [-o OUT.rbo|--emit-obj -o OUT.o] [--target x64|arm64|ppc64|ppc64-be|ppc32|ppc32-be] [--no-opt] FILE.bc"
@@ -73,6 +73,7 @@ let main argv =
     let mutable kernel = false
     let mutable preemptPoll = false
     let mutable verifySpinLocks = false
+    let mutable wholeProgram = false
     let mutable dynamicRbo = false
     let mutable emitFSharpMeta = false
     let extraExports = ResizeArray<string>()
@@ -105,6 +106,7 @@ let main argv =
         | "--kernel" -> kernel <- true
         | "--preempt-poll" -> preemptPoll <- true
         | "--verify-spinlocks" -> verifySpinLocks <- true
+        | "--whole-program" -> wholeProgram <- true
         | "--dynamic-rbo" -> dynamicRbo <- true
         | "--emit-fsharp-meta" -> emitFSharpMeta <- true
         | "--export" -> extraExports.Add(next ())
@@ -214,7 +216,7 @@ let main argv =
                 | None when arch = Js.Asm.Target.Arm64 -> "aapcs64"
                 | None when windows -> "win64"
                 | None -> "sysv"
-            let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) "" with Defines = List.ofSeq defines }
+            let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) "" with Defines = List.ofSeq defines; WholeProgram = wholeProgram }
             compileShared arch opts windows noHeap defaultAbi (List.ofSeq linkObjects) emitObj outPath
         | _ -> usage ()
     | _ when abi.IsSome || noHeap || emitObj || linkObjects.Count > 0 -> usage ()
@@ -223,7 +225,7 @@ let main argv =
         let mem = if buffer > 0 then Runtime.InteropServices.NativeMemory.AllocZeroed(unativeint buffer) else NativeInterop.NativePtr.nullPtr<byte> |> NativeInterop.NativePtr.toVoidPtr
         try
             try
-                let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines; PreemptPoll = preemptPoll; DynamicRbo = dynamicRbo; EmitFSharpMeta = emitFSharpMeta; ExtraExports = List.ofSeq extraExports; VerifySpinLocks = verifySpinLocks }
+                let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines; PreemptPoll = preemptPoll; DynamicRbo = dynamicRbo; EmitFSharpMeta = emitFSharpMeta; ExtraExports = List.ofSeq extraExports; VerifySpinLocks = verifySpinLocks; WholeProgram = wholeProgram }
                 let p = int64 (NativeInterop.NativePtr.toNativeInt (NativeInterop.NativePtr.ofVoidPtr<byte> mem))
                 let r = AotFrontDoor.runNative opts (if buffer > 0 then [ p ] else [])
                 printfn "result %d" r
@@ -249,7 +251,7 @@ let main argv =
             Js.Asm.Target.withTarget arch (fun () ->
                 try
                     let sw = Diagnostics.Stopwatch.StartNew()
-                    let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines; PreemptPoll = preemptPoll; DynamicRbo = dynamicRbo; EmitFSharpMeta = emitFSharpMeta; ExtraExports = List.ofSeq extraExports; VerifySpinLocks = verifySpinLocks }
+                    let opts = { AotFrontDoor.defaultOptions (List.ofSeq files) entry with EntryArgs = List.ofSeq args; Defines = List.ofSeq defines; PreemptPoll = preemptPoll; DynamicRbo = dynamicRbo; EmitFSharpMeta = emitFSharpMeta; ExtraExports = List.ofSeq extraExports; VerifySpinLocks = verifySpinLocks; WholeProgram = wholeProgram }
                     let m = AotFrontDoor.compile opts
                     File.WriteAllBytes(outPath, Js.Asm.AotObject.writeModule m)
                     printfn "rbtc: %s: arch=%A text=%d rodata=%d data=%d symbols=%d relocs=%d datarelocs=%d got=%d (%d ms)"

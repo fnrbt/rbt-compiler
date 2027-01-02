@@ -905,6 +905,12 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let valAtom = lowerValue ctx value
                     let coercible = coercibleReadWrapper ctx objAtom
                     frames.Add(fun b -> coercible (Low.LetPrim(vreg, setPrim, [objAtom; keyAtom; valAtom], b))); cur <- body
+                | LLetPrim(var, LinearBuiltinName "__stack_alloc_bytes", [LConst nBytes], body)
+                    when nBytes > 0L && nBytes <= 4096L ->
+                    clearLinearPrimCse cse
+                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.RawAddr)
+                    frames.Add(fun b -> Low.LetStackAlloc(vreg, int nBytes, b))
+                    cur <- body
                 | LLetPrim(var, prim, args, body) ->
                     let prim' = lowerPrim prim
                     let largs = lowerValues ctx args

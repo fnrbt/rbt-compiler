@@ -64,6 +64,7 @@ type OptimizeOptions = {
     Lsr: bool
     Dse: bool
     Sink: bool
+    WholeProgram: bool
     VerifyAfterEveryPass: bool
     MaxIterations: int
     MaxInlineNodes: int64
@@ -77,6 +78,9 @@ let mutable keepOutOfLine : Ident -> bool = fun _ -> false
 
 /// Functions a front-end requires kept alive even when all internal calls are contified/inlined.
 let mutable keepLive : Ident -> bool = fun _ -> false
+
+/// Wave 31F: Active when `--whole-program` / `JS_CPS_WHOLE_PROGRAM=1` is enabled.
+let mutable wholeProgramActive : bool = false
 
 type private PassStats = {
     AdminContinuationsRemoved: int64
@@ -1453,6 +1457,12 @@ let private rewriteValues purePrimDce foldBranches substitutionOnly initialSubst
             | CpsLetPrim(v, prim, _, _) when purePrimDce && purePrimitiveCanDrop prim && not (demand.Contains v) ->
                 primsRemoved <- primsRemoved + 1L
                 child 0
+            | CpsLetMakeClosure(v, _, _, _) when not substitutionOnly && purePrimDce && not (demand.Contains v) ->
+                primsRemoved <- primsRemoved + 1L
+                child 0
+            | CpsLetFuncAddr(v, _, _) when not substitutionOnly && purePrimDce && not (demand.Contains v) ->
+                primsRemoved <- primsRemoved + 1L
+                child 0
             | CpsLetVal(v, value, body) ->
                 let value' = sv value
                 one (eq value' value) body (fun b -> CpsLetVal(v, value', b))
@@ -1573,6 +1583,7 @@ let private cleanupExprs profile foldBranches purePrimDce (program: CpsProgram) 
     let candidate = function
         | CpsLetVal(v, value, _) -> not (valueUses v value)
         | CpsLetPrim(_, prim, _, _) -> purePrimDce && purePrimitiveCanDrop prim
+        | CpsLetMakeClosure _ | CpsLetFuncAddr _ -> purePrimDce
         | CpsIfTaggedBool(CpsConst n, _, _) -> foldBranches && (tryTaggedBoolLiteral n).IsSome
         | CpsIfRawBool(CpsConst n, _, _) -> foldBranches && (tryRawBoolLiteral n).IsSome
         | _ -> false
@@ -2084,6 +2095,7 @@ let private isLibraryBatchProgram (program: CpsProgram) : bool =
     program.Functions.Length > 1
     && match program.Main with
        | CpsHalt(CpsConst _) -> true
+       | CpsLetVal(v, CpsConst _, CpsHalt(CpsVar v')) when v = v' -> true
        | _ -> false
 
 type private ContifyTarget =
@@ -3106,31 +3118,39 @@ let private foldCpsConstructors (program: CpsProgram) : CpsProgram * int64 =
     { Functions = newFuns; Main = newMain }, folded
 
 let optionsFromEnvironment () =
-    { AdminContinuations = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_ADMIN") <> "0"
-      ForwardContinuations = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_FORWARD") <> "0"
-      InlineSingleUseContinuations = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_INLINE") <> "0"
-      InlineSmallMultiUseContinuations = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_MULTI_INLINE") <> "0"
-      PruneContinuationParams = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_PRUNE_PARAMS") <> "0"
-      Cleanup = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_CLEANUP") <> "0"
-      FoldConstantBranches = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_FOLD_BRANCHES") <> "0"
-      PurePrimitiveDce = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_PRIM_DCE") <> "0"
-      RemoveUnusedContinuations = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_UNUSED_CONTS") <> "0"
-      ContifyFunctions = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_CONTIFY") = "1"
-      InlineFunctions = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_INLINE_FUNS") = "1"
-      DropDeadFunctions = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_DROP_DEAD_FUNS") = "1"
-      CommuteContinuations = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_COMMUTE") = "1"
-      FoldConstructors = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_FOLD_CTORS") = "1"
-      GvnSccp = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_GVN") <> "0"
-      Licm = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_LICM") <> "0"
-      Lsr = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_LSR") <> "0"
-      Dse = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_DSE") <> "0"
-      Sink = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_SINK") <> "0"
+    let wholeProgram =
+        wholeProgramActive || System.Environment.GetEnvironmentVariable("JS_CPS_WHOLE_PROGRAM") = "1"
+    let envOpt name defaultOn =
+        match System.Environment.GetEnvironmentVariable(name) with
+        | "0" -> false
+        | "1" -> true
+        | _ -> defaultOn
+    { AdminContinuations = envOpt "JS_CPS_OPT_ADMIN" true
+      ForwardContinuations = envOpt "JS_CPS_OPT_FORWARD" true
+      InlineSingleUseContinuations = envOpt "JS_CPS_OPT_INLINE" true
+      InlineSmallMultiUseContinuations = envOpt "JS_CPS_OPT_MULTI_INLINE" true
+      PruneContinuationParams = envOpt "JS_CPS_OPT_PRUNE_PARAMS" true
+      Cleanup = envOpt "JS_CPS_OPT_CLEANUP" true
+      FoldConstantBranches = envOpt "JS_CPS_OPT_FOLD_BRANCHES" true
+      PurePrimitiveDce = envOpt "JS_CPS_OPT_PRIM_DCE" true
+      RemoveUnusedContinuations = envOpt "JS_CPS_OPT_UNUSED_CONTS" true
+      ContifyFunctions = envOpt "JS_CPS_OPT_CONTIFY" wholeProgram
+      InlineFunctions = envOpt "JS_CPS_OPT_INLINE_FUNS" wholeProgram
+      DropDeadFunctions = envOpt "JS_CPS_OPT_DROP_DEAD_FUNS" wholeProgram
+      CommuteContinuations = envOpt "JS_CPS_OPT_COMMUTE" false
+      FoldConstructors = envOpt "JS_CPS_OPT_FOLD_CTORS" false
+      GvnSccp = envOpt "JS_CPS_OPT_GVN" true
+      Licm = envOpt "JS_CPS_OPT_LICM" true
+      Lsr = envOpt "JS_CPS_OPT_LSR" true
+      Dse = envOpt "JS_CPS_OPT_DSE" true
+      Sink = envOpt "JS_CPS_OPT_SINK" true
+      WholeProgram = wholeProgram
       VerifyAfterEveryPass = System.Environment.GetEnvironmentVariable("JS_CPS_VERIFY") = "1"
       MaxIterations =
         match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("JS_CPS_OPT_MAX_ITERATIONS")) with
         | true, n when n > 0 -> n
         | _ -> 6
-      MaxInlineNodes = 80L
+      MaxInlineNodes = if wholeProgram then 120L else 80L
       MaxMultiInlineNodes = 1L
       MaxMultiInlineTotalNodes = 24L
       MaxMultiInlineUses = 8 }
@@ -3188,6 +3208,16 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
             | Error errs ->
                 failwithf "CPS IR verification failed after pass '%s' (iter %d):\n%s"
                     passName iteration (String.concat "\n" (errs |> List.truncate 16))
+
+    if options.WholeProgram then
+        let optimized, wp =
+            runPass
+                "whole-program"
+                (fun () -> CpsWholeProgram.runWholeProgramPasses keepLive keepOutOfLine current)
+                (fun (_, wp) ->
+                    $"devirt={wp.Devirtualized} hof={wp.HofsSpecialized} wwP={wp.ParamsUnboxed} wwR={wp.ReturnsUnboxed} const={wp.ConstantsPropagated}")
+        current <- optimized
+        verifyPass "whole-program" current
 
     if options.ContifyFunctions then
         let optimized, contified =
@@ -3359,6 +3389,16 @@ let private optimizeOneIteration factsFor cleanupFor trace iteration options pro
         current <- optimized
         verifyPass "unused" current
         stats <- addPassStats stats { emptyPassStats with ContinuationsRemoved = removed }
+
+    if options.DropDeadFunctions && not (isLibraryBatchProgram current) then
+        let optimized, droppedFuns =
+            runPass
+                "drop-dead-funs"
+                (fun () -> CpsWholeProgram.dropUnreachableFunctions keepLive current)
+                (fun (_, dropped) -> sprintf "dropped=%d" dropped)
+        current <- optimized
+        verifyPass "drop-dead-funs" current
+        ignore droppedFuns
 
     current, stats
 

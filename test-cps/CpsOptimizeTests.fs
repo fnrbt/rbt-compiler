@@ -33,6 +33,7 @@ let private cleanupOnlyOptions =
       Lsr = false
       Dse = false
       Sink = false
+      WholeProgram = false
       VerifyAfterEveryPass = true
       MaxIterations = 1
       MaxInlineNodes = 80L

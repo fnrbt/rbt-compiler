@@ -162,7 +162,11 @@ type Options =
       /// Run `IrVerify.noAllocUnderSpinLock` even for unattributed conventional kernel lock names
       /// (`--verify-spinlocks`). When false, the pass still runs automatically whenever
       /// `[<SpinLockAcquire>]` or `[<SpinLockRelease>]` attributes are used in the program.
-      VerifySpinLocks: bool }
+      VerifySpinLocks: bool
+      /// Wave 31F: Opt-in closed-world whole-program CPS optimizations (`--whole-program`):
+      /// devirtualization, HOF specialization, tuple/DU param & return unboxing, cross-module
+      /// inlining/contification/dead-function stripping, and constant-thunk propagation.
+      WholeProgram: bool }
 
 let defaultOptions sources entry =
     { Sources = sources
@@ -178,7 +182,8 @@ let defaultOptions sources entry =
       DynamicRbo = false
       EmitFSharpMeta = false
       ExtraExports = []
-      VerifySpinLocks = false }
+      VerifySpinLocks = false
+      WholeProgram = false }
 
 /// A lowered program: LowIR, the function table (function name per index) and the heap-literal blob.
 type Lowered =
@@ -430,7 +435,20 @@ let private partitionInitializers main =
 /// Front end -> HighLang -> CPS -> LowIR, with the symbolic function table and the literal pool.
 /// `buildMain` builds the entry program from the entry name and arguments (`TL.buildEntryMain`, or
 /// `TL.buildSharedEntryMain` for a shared library).
+let private withWholeProgramMode (enabled: bool) (f: unit -> 'T) : 'T =
+    if not enabled then f ()
+    else
+        let savedCps = CpsOptimize.wholeProgramActive
+        let savedDevirt = TL.wholeProgramDevirt
+        CpsOptimize.wholeProgramActive <- true
+        TL.wholeProgramDevirt <- true
+        try f ()
+        finally
+            CpsOptimize.wholeProgramActive <- savedCps
+            TL.wholeProgramDevirt <- savedDevirt
+
 let lowerSourcesWith (buildMain: string -> HL.Expr list -> HL.Expr) (opts: Options) : Lowered =
+    withWholeProgramMode opts.WholeProgram (fun () ->
     installPacks ()
     TL.setSourcePaths opts.Sources
     let savedDefines = Rbt.Compiler.FSharpFrontend.TypedFrontend.defines
@@ -517,7 +535,7 @@ let lowerSourcesWith (buildMain: string -> HL.Expr list -> HL.Expr) (opts: Optio
       Statics = statics
       Roots = roots
       FSharpMeta = fsharpMeta
-      FSharpMetaLabels = fsharpMetaLabels }
+      FSharpMetaLabels = fsharpMetaLabels })
 
 /// `lowerSourcesWith` the ordinary entry program.
 let lowerSources (opts: Options) : Lowered =
@@ -810,6 +828,7 @@ let kernelRuntime () : AotModule =
 /// not the kernel runtime.
 /// Returns the entry's result.
 let runNative (opts: Options) (extraArgs: int64 list) : int64 =
+    withWholeProgramMode opts.WholeProgram (fun () ->
     installPacks ()
     TL.setSourcePaths opts.Sources
     let savedDefines = Rbt.Compiler.FSharpFrontend.TypedFrontend.defines
@@ -843,7 +862,7 @@ let runNative (opts: Options) (extraArgs: int64 list) : int64 =
             | _ -> invalidArg "RBTC_RUN_HEAP_MB" "Expected a positive semispace size in MiB fitting the native heap window"
     let result, _, _ =
         Js.Runtime.SemispaceRuntime.compileAndRunNativeWithLiterals semispace true None BuiltinRegistry.empty runtimeBuiltins literals table low
-    result
+    result)
 
 /// Measured native execution metrics for benchmarks and allocation-collapse verification.
 type NativeRunMetrics = {
@@ -858,6 +877,7 @@ type NativeRunMetrics = {
 /// execution inside an isolated `SemispaceRuntime`, and measure average execution time (ms)
 /// across `timedRuns` invocations after `warmupRuns` warmups.
 let runNativeWithMetrics (opts: Options) (extraArgs: int64 list) (warmupRuns: int) (timedRuns: int) : NativeRunMetrics =
+    withWholeProgramMode opts.WholeProgram (fun () ->
     installPacks ()
     TL.setSourcePaths opts.Sources
     let savedDefines = Rbt.Compiler.FSharpFrontend.TypedFrontend.defines
@@ -933,4 +953,4 @@ let runNativeWithMetrics (opts: Options) (extraArgs: int64 list) (warmupRuns: in
               CodeBytes = code.Length }
         finally
             LowCodeGen.setGcTrampoline savedGc
-            LowCodeGen.setHeapExhaustedHandler savedExhausted)
+            LowCodeGen.setHeapExhaustedHandler savedExhausted))

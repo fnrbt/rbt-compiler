@@ -12706,12 +12706,19 @@ let private expandInterfaceCalls (env: Env) (methods: Dictionary<string, ResizeA
             if slot.Targets.Count = before && (ty.AllInterfaces |> Seq.exists (fun t -> typeKey t = slot.Interface)) then
                 failwithf "typed-lower: unable to resolve '%s' on '%s'" slot.Method.FullName (typeKey ty)
 
+/// Wave 31F: When enabled (`--whole-program`), emit single-target interface dispatch wrappers
+/// directly without the tag load/compare/throw check.
+let mutable wholeProgramDevirt = false
+
 let private interfaceDispatch (slot: InterfaceCall) =
-    let tag = compactRecordFieldGet UnknownValue false (HL.Var slot.Args.Head) 0L
-    let invalid = throwExn NotSupportedChain (stringLit "Invalid interface receiver")
     let body =
-        (List.ofSeq slot.Targets, invalid)
-        ||> List.foldBack (fun (key, invoke) next -> HL.IfRawBool(rawEq tag (intLit key), invoke, next))
+        if wholeProgramDevirt && slot.Targets.Count = 1 then
+            snd slot.Targets.[0]
+        else
+            let tag = compactRecordFieldGet UnknownValue false (HL.Var slot.Args.Head) 0L
+            let invalid = throwExn NotSupportedChain (stringLit "Invalid interface receiver")
+            (List.ofSeq slot.Targets, invalid)
+            ||> List.foldBack (fun (key, invoke) next -> HL.IfRawBool(rawEq tag (intLit key), invoke, next))
     slot.Name, HL.Params.plain slot.Args, None, body
 
 let private buildEntryMainCore shared stateless (persistentModule: bool) (entryName: string) (args: HL.Expr list) : HL.Expr =
