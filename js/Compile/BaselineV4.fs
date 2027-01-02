@@ -689,6 +689,7 @@ let private committedCallFtIdxs = HashSet<int>()
 let private inFlightBackedgeFtIdxs = HashSet<int>()
 let private committedBackedgeFtIdxs = HashSet<int>()
 let private committedTierSites = ResizeArray<struct (int * int * int64)>()
+let private committedSiteDetails = Dictionary<int, PendingTierSite * int64>()
 let private tierWitnesses = ResizeArray<struct (int * int * int * int option)>()
 let private asyncPendingQueue = Queue<AsyncTierJob>()
 // A worker emits against the VM's next free addresses. Until its result
@@ -767,6 +768,7 @@ let private commitPublishedTier (pending: PendingTierSite) (addr: int64) : int64
     let oldEntry = if Option.isNone pending.LoopSite then Js.Runtime.FuncTable.lookup pending.FtIdx else 0L
     lock asyncQueueLock (fun () ->
         committedTierSites.Add(struct (pending.Site, pending.FtIdx, oldEntry))
+        committedSiteDetails.[pending.Site] <- (pending, oldEntry)
         if pending.Trace then
             tierWitnesses.Add(struct (pending.Site, pending.FuncId, pending.FtIdx, pending.LoopSite))
         if Option.isNone pending.LoopSite then
@@ -1080,7 +1082,54 @@ let invalidatePageTiers () =
 #endif
                     if oldEntry <> 0L then Js.Runtime.FuncTable.patch ftIdx oldEntry
                 committedTierSites.Clear()
+                committedSiteDetails.Clear()
                 tierWitnesses.Clear())))
+
+/// Invalidate all committed optimized tier sites belonging to `funcId` after a deopt.
+/// When `allowReTier` is true, re-arms each site with `reTierThreshold` so the function
+/// can re-tier up with the failed assumption disarmed; otherwise permanently disables tiering.
+let invalidateTierSitesForFunc (funcId: int) (allowReTier: bool) (reTierThreshold: int64) : unit =
+    lock asyncQueueLock (fun () ->
+        let matched =
+            committedSiteDetails
+            |> Seq.filter (fun kv -> (fst kv.Value).FuncId = funcId)
+            |> Seq.map (fun kv -> kv.Key, fst kv.Value, snd kv.Value)
+            |> Seq.toArray
+        if matched.Length > 0 then
+            let matchedSites = matched |> Array.map (fun (s, _, _) -> s) |> HashSet<int>
+            let remaining = committedTierSites |> Seq.filter (fun struct (s, _, _) -> not (matchedSites.Contains s)) |> Seq.toArray
+            committedTierSites.Clear()
+            committedTierSites.AddRange remaining
+            for (site, pending, oldEntry) in matched do
+                committedSiteDetails.Remove site |> ignore
+                if Option.isNone pending.LoopSite then
+                    if oldEntry <> 0L then Js.Runtime.FuncTable.patch pending.FtIdx oldEntry
+                    committedCallFtIdxs.Remove pending.FtIdx |> ignore
+                else
+                    committedBackedgeFtIdxs.Remove pending.FtIdx |> ignore
+#if !RJS_COMPILER_WORKER
+                Marshal.WriteInt64(nativeint (tierCellAddress site) + 8n, 0L)
+                System.Threading.Thread.MemoryBarrier()
+#endif
+                if readTierCell (tierCellAddress site) = -1L then
+                    for wi = tierWitnesses.Count - 1 downto 0 do
+                        let struct (ws, id, ftIdx, loopSite) = tierWitnesses.[wi]
+                        if ws = site then
+                            match loopSite with
+                            | Some loop -> eprintfn "[tier-enter] backedge FuncId=%d siteId=%d ftIdx=%d" id loop ftIdx
+                            | None -> eprintfn "[tier-enter] call FuncId=%d ftIdx=%d" id ftIdx
+                            tierWitnesses.RemoveAt wi
+                if allowReTier then
+                    pendingTierSites.[site] <- pending
+                    writeTierCell (tierCellAddress site) reTierThreshold
+                else
+                    writeTierCell (tierCellAddress site) -1L)
+
+let getCommittedTierCountForFunc (funcId: int) : int =
+    lock asyncQueueLock (fun () ->
+        committedSiteDetails.Values
+        |> Seq.filter (fun (pending, _) -> pending.FuncId = funcId)
+        |> Seq.length)
 
 let private tierCompileDelegate = TierCompileDelegate(fun site ->
     drainCompletedPageTiers ()
@@ -1366,6 +1415,10 @@ let private inheritedCellMask = int32 Js.Runtime.Context.ICGuardSentinel.Inherit
 let mutable private wordPushGlobalThisAddr = 0L
 let mutable private wordLoadEnvSlotAddr = 0L
 let mutable private wordDropAddr = 0L
+let mutable private wordRecordTypeFbAddr = 0L
+let mutable private wordRecordArrayFbAddr = 0L
+let mutable private wordRecordArrayHoleFbAddr = 0L
+let mutable private wordRecordCallTargetFbAddr = 0L
 let mutable private wordDropPushUndefinedAddr = 0L
 let mutable private wordBuiltinCall1RaxAddr = 0L
 let mutable private wordBuiltinCall3RdiRsiRdxAddr = 0L
@@ -7770,9 +7823,176 @@ let private getLoadEnvSlotWord jit =
     if wordLoadEnvSlotAddr = 0L then wordLoadEnvSlotAddr <- compileLoadEnvSlotWord jit
     wordLoadEnvSlotAddr
 
+let private compileRecordTypeFbWord (jit: JitCompiler) =
+    // In: R0 = JS value, R9 = byte-cell address. Clobbers R1, R10. Preserves R0, R2, R9, evalSp, heapBase.
+    let buf = B4Asm.Word(false)
+    buf.Mov(Reg.R1, Reg.R0)
+    buf.And(Reg.R1, 7)
+    let isSmi = buf.Branch(C.cmpI Eq Reg.R1 1)
+    let notHeap = buf.Branch(C.notZero Reg.R1)
+    let isNull = buf.Branch(C.isZero Reg.R0)
+    buf.Mov32(Reg.R1, Reg.R0)
+    buf.AddR(Reg.R1, heapBase)
+    buf.Load8(Reg.R10, Reg.R1, 0)
+    let isNum = buf.Branch(C.cmpI Eq Reg.R10 (int Js.IR.Types.HeapTag.Number))
+    let isStr = buf.Branch(C.cmpI Eq Reg.R10 (int Js.IR.Types.HeapTag.String))
+    let jmpOther = buf.Jump()
+    buf.PatchHere(isSmi)
+    buf.MovImm32(Reg.R10, 1u)
+    let jmpWrite1 = buf.Jump()
+    buf.PatchHere(isNum)
+    buf.MovImm32(Reg.R10, 2u)
+    let jmpWrite2 = buf.Jump()
+    buf.PatchHere(isStr)
+    buf.MovImm32(Reg.R10, 4u)
+    let jmpWrite3 = buf.Jump()
+    buf.PatchHere(notHeap)
+    buf.PatchHere(isNull)
+    buf.PatchHere(jmpOther)
+    buf.MovImm32(Reg.R10, 8u)
+    buf.PatchHere(jmpWrite1)
+    buf.PatchHere(jmpWrite2)
+    buf.PatchHere(jmpWrite3)
+    buf.Load8(Reg.R1, Reg.R9, 0)
+    buf.OrR32(Reg.R1, Reg.R10)
+    buf.Store8(Reg.R9, 0, Reg.R1)
+    buf.Return()
+    writePerfMappedBuffer jit "b4_recordTypeFb" buf
+
+let private compileRecordArrayFbWord (jit: JitCompiler) =
+    // In: R2 = base object, R0 = key, R9 = byte-cell address. Clobbers R1, R10. Preserves R0, R2, R9, evalSp, heapBase.
+    let buf = B4Asm.Word(false)
+    buf.Mov(Reg.R1, Reg.R0)
+    buf.And(Reg.R1, 7)
+    let keyNotSmi = buf.Branch(C.cmpI Ne Reg.R1 1)
+    let baseNull = buf.Branch(C.isZero Reg.R2)
+    buf.Mov(Reg.R1, Reg.R2)
+    buf.And(Reg.R1, 7)
+    let baseNotHeap = buf.Branch(C.notZero Reg.R1)
+    buf.Mov32(Reg.R1, Reg.R2)
+    buf.AddR(Reg.R1, heapBase)
+    buf.Load32(Reg.R10, Reg.R1, 0)
+    buf.Mov(Reg.R1, Reg.R10)
+    buf.And(Reg.R1, 0xFF)
+    let notArr = buf.Branch(C.cmpI Ne Reg.R1 (int Js.IR.Types.HeapTag.Array))
+    buf.Shr32(Reg.R10, 16)
+    buf.And32(Reg.R10, 0xFFFF)
+    let isLarge = buf.Branch(C.cmpI Eq Reg.R10 0xFFFF)
+    buf.MovImm32(Reg.R10, 1u)
+    let jmpWrite = buf.Jump()
+    buf.PatchHere(keyNotSmi)
+    buf.PatchHere(baseNull)
+    buf.PatchHere(baseNotHeap)
+    buf.PatchHere(notArr)
+    buf.PatchHere(isLarge)
+    buf.MovImm32(Reg.R10, 2u)
+    buf.PatchHere(jmpWrite)
+    buf.Load8(Reg.R1, Reg.R9, 0)
+    buf.OrR32(Reg.R1, Reg.R10)
+    buf.Store8(Reg.R9, 0, Reg.R1)
+    buf.Return()
+    writePerfMappedBuffer jit "b4_recordArrayFb" buf
+
+let private compileRecordArrayHoleFbWord (jit: JitCompiler) =
+    // In: R0 = loaded element, R9 = byte-cell address. Clobbers R1, R10. Preserves R0, R2, R9.
+    let buf = B4Asm.Word(false)
+    let notUndef = buf.Branch(C.cmpI Ne Reg.R0 (int Js.IR.Types.Tag.Undefined))
+    buf.Load8(Reg.R1, Reg.R9, 0)
+    buf.Or32(Reg.R1, 4)
+    buf.Store8(Reg.R9, 0, Reg.R1)
+    buf.PatchHere(notUndef)
+    buf.Return()
+    writePerfMappedBuffer jit "b4_recordArrayHoleFb" buf
+
+let private compileRecordCallTargetFbWord (jit: JitCompiler) =
+    // In: R0 = callee JS value, R9 = int64-cell address. Clobbers R1, R10. Preserves R0, R2, R9.
+    let buf = B4Asm.Word(false)
+    let isNull = buf.Branch(C.isZero Reg.R0)
+    buf.Mov(Reg.R1, Reg.R0)
+    buf.And(Reg.R1, 7)
+    let notHeap = buf.Branch(C.notZero Reg.R1)
+    buf.Mov32(Reg.R1, Reg.R0)
+    buf.AddR(Reg.R1, heapBase)
+    buf.Load8(Reg.R10, Reg.R1, 0)
+    let notFn = buf.Branch(C.cmpI Ne Reg.R10 (int Js.IR.Types.HeapTag.Function))
+    buf.Load32(Reg.R10, Reg.R1, 4)
+    buf.Shr32(Reg.R10, 3)
+    let zeroFt = buf.Branch(C.isZero Reg.R10)
+    buf.Load(Reg.R1, Reg.R9, 0)
+    let firstSeen = buf.Branch(C.isZero Reg.R1)
+    let sameTarget = buf.Branch(C.cmpR Eq Reg.R1 Reg.R10)
+    // Megamorphic: store -1L
+    buf.MovImm(Reg.R10, -1L)
+    buf.Store(Reg.R9, 0, Reg.R10)
+    let jmpDone1 = buf.Jump()
+    buf.PatchHere(firstSeen)
+    buf.Store(Reg.R9, 0, Reg.R10)
+    buf.PatchHere(isNull)
+    buf.PatchHere(notHeap)
+    buf.PatchHere(notFn)
+    buf.PatchHere(zeroFt)
+    buf.PatchHere(sameTarget)
+    buf.PatchHere(jmpDone1)
+    buf.Return()
+    writePerfMappedBuffer jit "b4_recordCallTargetFb" buf
+
 let private getDropWord jit =
     if wordDropAddr = 0L then wordDropAddr <- compileDropWord jit
     wordDropAddr
+
+let private getRecordTypeFbWord jit =
+    if wordRecordTypeFbAddr = 0L then wordRecordTypeFbAddr <- compileRecordTypeFbWord jit
+    wordRecordTypeFbAddr
+
+let private getRecordArrayFbWord jit =
+    if wordRecordArrayFbAddr = 0L then wordRecordArrayFbAddr <- compileRecordArrayFbWord jit
+    wordRecordArrayFbAddr
+
+let private getRecordArrayHoleFbWord jit =
+    if wordRecordArrayHoleFbAddr = 0L then wordRecordArrayHoleFbAddr <- compileRecordArrayHoleFbWord jit
+    wordRecordArrayHoleFbAddr
+
+let private getRecordCallTargetFbWord jit =
+    if wordRecordCallTargetFbAddr = 0L then wordRecordCallTargetFbAddr <- compileRecordCallTargetFbWord jit
+    wordRecordCallTargetFbAddr
+
+let private emitRecordTypeFbIfTiering (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) =
+    if emitter.Layout.Tiering.IsSome then
+        let cell = JsIRToHL.Feedback.allocByteSlot ()
+        if cell <> 0L then
+            JsIRToHL.Feedback.recordTypeSlot expr cell
+            if emitter.StackCacheDepth = 0 then
+                emitter.Buffer.Load(Reg.R0, evalSp, -8)
+            emitter.Buffer.MovImm(Reg.R9, cell)
+            emitter.Buffer.CallWord(getRecordTypeFbWord jit)
+
+let private emitRecordTypeFbOperandsIfTiering (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) =
+    if emitter.Layout.Tiering.IsSome then
+        let cell = JsIRToHL.Feedback.allocByteSlot ()
+        if cell <> 0L then
+            JsIRToHL.Feedback.recordTypeSlot expr cell
+            let buf = emitter.Buffer
+            if emitter.StackCacheDepth = 0 then
+                buf.Load(Reg.R0, evalSp, -8)
+            buf.MovImm(Reg.R9, cell)
+            buf.CallWord(getRecordTypeFbWord jit)
+            buf.Mov(Reg.R1, Reg.R0)
+            if emitter.StackCacheDepth >= 2 then
+                buf.Mov(Reg.R0, Reg.R2)
+            else
+                buf.Load(Reg.R0, evalSp, -16)
+            buf.CallWord(getRecordTypeFbWord jit)
+            buf.Mov(Reg.R0, Reg.R1)
+
+let private emitRecordCallTargetFbIfTiering (jit: JitCompiler) (emitter: ThreadedEmitter) (target: Expr) =
+    if emitter.Layout.Tiering.IsSome then
+        let cell = JsIRToHL.Feedback.allocInt64Slot ()
+        if cell <> 0L then
+            JsIRToHL.Feedback.recordCallTargetSlot target cell
+            if emitter.StackCacheDepth = 0 then
+                emitter.Buffer.Load(Reg.R0, evalSp, -8)
+            emitter.Buffer.MovImm(Reg.R9, cell)
+            emitter.Buffer.CallWord(getRecordCallTargetFbWord jit)
 
 let private getDropPushUndefinedWord jit =
     if wordDropPushUndefinedAddr = 0L then wordDropPushUndefinedAddr <- compileDropPushUndefinedWord jit
@@ -9859,7 +10079,7 @@ and private compileFunctionBodyIntoSlot
             analyzeFunctionTree (Some concrete) layout.Locals concrete.Body
             |> buildFunctionLayouts layout.Tiering layout.GlobalLexicals layout.ParentEnvs
     let fn = concrete
-    if JsIRToHL.Feedback.enabled && layout.Tiering.IsSome then
+    if layout.Tiering.IsSome then
         JsIRToHL.Feedback.targets.[funcIdx] <- fn
     let usesNewTarget = fnUsesNewTarget fn
     let slowConstruct = fn.Kind <> Ordinary || fn.IsArrow || fn.IsMethod || usesNewTarget
@@ -10649,7 +10869,27 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
                 emitNamedReadIC jit emitter (getNameSymbol name) icSlotAddr
             | Computed keyExpr ->
                 yield emitExpr jit emitter keyExpr
-                emitComputedReadInline jit emitter
+                if emitter.Layout.Tiering.IsSome then
+                    let cell = JsIRToHL.Feedback.allocByteSlot ()
+                    if cell <> 0L then
+                        JsIRToHL.Feedback.recordArraySlot expr cell
+                        let buf = emitter.Buffer
+                        if emitter.StackCacheDepth = 0 then
+                            buf.Load(Reg.R2, evalSp, -16)
+                            buf.Load(Reg.R0, evalSp, -8)
+                        elif emitter.StackCacheDepth = 1 then
+                            buf.Load(Reg.R2, evalSp, -16)
+                        buf.MovImm(Reg.R9, cell)
+                        buf.CallWord(getRecordArrayFbWord jit)
+                        emitComputedReadInline jit emitter
+                        if emitter.StackCacheDepth = 0 then
+                            buf.Load(Reg.R0, evalSp, -8)
+                        buf.MovImm(Reg.R9, cell)
+                        buf.CallWord(getRecordArrayHoleFbWord jit)
+                    else
+                        emitComputedReadInline jit emitter
+                else
+                    emitComputedReadInline jit emitter
             | _ ->
                 emitPushBits jit emitter (propertyKeyBits key)
                 emitComputedReadInline jit emitter
@@ -10712,7 +10952,10 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
             yield emitFunctionExpressionObject jit emitter fn false
         | ERead(EGlobalThis, Named name, false) ->
             emitGlobalBindingReadInline jit emitter name
-        | _ -> yield emitExpr jit emitter target
+        | _ ->
+            yield emitExpr jit emitter target
+            if args.Length <= 4 then
+                emitRecordCallTargetFbIfTiering jit emitter target
         match thisArg with
         | Some thisExpr ->
             yield emitExpr jit emitter thisExpr
@@ -10808,29 +11051,47 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
             yield emitExpr jit emitter (EBinary(innerOp, a, b))
             emitSmiBinaryConstRhs jit emitter Js.Lang.Ast.BitOr SmiBitOr 1
     | EBinary(rawOp, a, b) ->
+        let isArithFb =
+            match rawOp with
+            | Js.Lang.Ast.Add | Js.Lang.Ast.Sub | Js.Lang.Ast.Mul | Js.Lang.Ast.Div -> true
+            | _ -> false
+        let isCmpFb =
+            match rawOp with
+            | Js.Lang.Ast.Lt | Js.Lang.Ast.Le | Js.Lang.Ast.Gt | Js.Lang.Ast.Ge
+            | Js.Lang.Ast.Eq | Js.Lang.Ast.Ne | Js.Lang.Ast.StrictEq | Js.Lang.Ast.StrictNe -> true
+            | _ -> false
         match tryInlineSmiOp rawOp, trySmiLiteralBits b with
         | Some smiOp, Some rhsSmi when (smiOp <> SmiSub || rhsSmi <> Int32.MinValue + 1) && (not effectCheckEnabledLazy.Value) ->
             yield emitExpr jit emitter a
+            if isCmpFb then emitRecordTypeFbIfTiering jit emitter expr
             emitSmiBinaryConstRhs jit emitter rawOp smiOp rhsSmi
+            if isArithFb then emitRecordTypeFbIfTiering jit emitter expr
         | Some smiOp, _ when not effectCheckEnabledLazy.Value ->
             yield emitExpr jit emitter a
             yield emitExpr jit emitter b
+            if isCmpFb then emitRecordTypeFbOperandsIfTiering jit emitter expr
             emitSmiBinary2Arg jit emitter rawOp smiOp
+            if isArithFb then emitRecordTypeFbIfTiering jit emitter expr
         | _ when rawOp = Js.Lang.Ast.Add ->
             yield emitExpr jit emitter a
             yield emitExpr jit emitter b
             emitAddInline emitter
+            emitRecordTypeFbIfTiering jit emitter expr
         | _ ->
             match tryGetBinaryBuiltinSpec rawOp with
             | Some(builtinName, invertBool, swapOperands) ->
                 yield emitExpr jit emitter a
                 yield emitExpr jit emitter b
+                if isCmpFb then emitRecordTypeFbOperandsIfTiering jit emitter expr
                 emitBinaryBuiltinInline emitter builtinName invertBool swapOperands
+                if isArithFb then emitRecordTypeFbIfTiering jit emitter expr
             | None ->
                 yield emitExpr jit emitter a
                 yield emitExpr jit emitter b
                 match tryGetBinaryWordForOp jit rawOp with
-                | Some word -> emitThreadedCall emitter word
+                | Some word ->
+                    emitThreadedCall emitter word
+                    if isArithFb then emitRecordTypeFbIfTiering jit emitter expr
                 | None ->
                     emitFlushStackCache emitter
                     emitter.Buffer.Sub(evalSp, 16)

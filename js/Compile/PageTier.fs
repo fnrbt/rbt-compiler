@@ -407,6 +407,177 @@ let preparePageTierCode
                                             addr + int64 offset)
                             | None -> Error (sprintf "%s: missing escaping tier entry in %d slots" sourceLabel slots.Count))
 
+let private finalizeCpsTierEntry (allocSlot: Low.Atom) (witness: int64 option) (f: Low.FunDef) : Low.FunDef =
+    let maxReg, returns = scanMaxRegAndReturns f
+    let body = wrapReturnAllocPtr (maxReg + returns) allocSlot f.Body
+    let witnessed =
+        match witness with
+        | Some address -> Low.Store(Js.IR.Types.W64, Low.Lit address, Low.Lit -1L, body)
+        | None -> body
+    { f with Body = witnessed }
+
+#if !RJS_COMPILER_WORKER
+let private installJsTierTransferRuntime (runtime: Runtime) (jit: JitCompiler) (heapBase: int64) : unit =
+    Js.Compile.JsCpsSpeculate.installJsRootHook ()
+    Js.IR.TierTransferCore.defaultHeapBaseProvider <- Some (fun () -> int64 (Js.Runtime.Heap.get().HeapBase))
+    Js.IR.TierTransferCore.defaultFloatBoxer <- Some (fun bits ->
+        let ctxBase = runtime.ContextBase heapBase
+        let allocPtrAddr = nativeint (ctxBase + int64 ContextOffsets.AllocPtr)
+        let allocEndAddr = nativeint (ctxBase + int64 ContextOffsets.AllocEnd)
+        let allocPtr = System.Runtime.InteropServices.Marshal.ReadInt64 allocPtrAddr
+        let allocEnd = System.Runtime.InteropServices.Marshal.ReadInt64 allocEndAddr
+        if allocPtr <> 0L && allocEnd <> 0L && allocPtr + 16L <= allocEnd then
+            let ptr = nativeint allocPtr
+            System.Runtime.InteropServices.Marshal.WriteInt32(ptr, int32 Js.QuoteLang.TypedPtr.HeapHeader.numberHeader)
+            System.Runtime.InteropServices.Marshal.WriteInt64(ptr + nativeint Js.QuoteLang.TypedPtr.Offsets.NumberBits, bits)
+            System.Runtime.InteropServices.Marshal.WriteInt64(allocPtrAddr, allocPtr + 16L)
+            int64 (Js.Value.Tagged.ofPointer ptr).Bits
+        else
+            int64 (Js.Runtime.Heap.get().AllocPermanentNumberValueBits(bits).Bits))
+    Js.Compile.JsCpsSpeculate.onDeoptInvalidate <- Some (fun funcId allowReTier ->
+        let callThresh, _ = Js.Compile.BaselineV4.pageTierThresholds ()
+        let thresh = max 4L (int64 callThresh)
+        Js.Compile.BaselineV4.invalidateTierSitesForFunc funcId allowReTier thresh)
+    Js.IR.TierTransferCore.defaultResidualCompiler <- Some (fun residualFn ->
+        lock Js.Compile.BaselineV4.hlCompileLock (fun () ->
+            Js.IR.Backend.ensureInstalled ()
+            let trace = Js.Compile.JsCpsSpeculate.traceEnabled ()
+            if trace then
+                eprintfn "[cps-residual] start %s" (Js.IR.Ident.toLabel residualFn.Name)
+            let resProg : Js.IR.CpsConvert.CpsProgram =
+                { Functions = [ residualFn ]
+                  Main = Js.IR.CpsConvert.CpsHalt(Js.IR.CpsConvert.CpsConst Tag.Undefined) }
+            let optProg = Js.IR.CpsOptimize.optimizeProgram resProg
+            let contract = ProgramOptimizationContract.openWorld
+            let linear = Linearity.linearizeProgramWithOptimizationContract contract optProg
+            let low =
+                LowerToLowIR.isolatedProgramTables (fun () ->
+                    LowerToLowIR.lowerProgramWithBudget Js.IR.LowIROptimize.SingleSweep contract linear true false)
+            let entryLabel = Js.IR.Ident.toLabel residualFn.Name
+            let allocSlot = Low.Lit (runtime.ContextBase heapBase + int64 ContextOffsets.AllocPtr)
+            let functions =
+                low.Functions |> List.map (fun f ->
+                    let maxReg, returns = scanMaxRegAndReturns f
+                    { f with Body = wrapReturnAllocPtr (maxReg + returns) allocSlot f.Body })
+            let program = { low with Functions = functions }
+            let bytes, patches, labels =
+                withSharedRoutines (internPageRoutine runtime jit false) (fun () ->
+                    compileFunctionsToBytesWithSites (Js.Asm.Backend.current ()) (runtime.GetBuiltins()) program entryLabel)
+            let offset = Map.find entryLabel labels
+            let addr = int64 (runtime.WriteCode jit bytes patches)
+            runtime.RegisterBlock addr bytes.Length labels entryLabel offset
+            if trace then
+                eprintfn "[cps-residual] compiled %s bytes=%d addr=0x%X" entryLabel bytes.Length (addr + int64 offset)
+            addr + int64 offset))
+#endif
+
+/// Wave 31C CPS-native optimizing tier entry point:
+///   `JsIR -> [CFG -> Dom -> SSA -> CpsEmit] -> JsCpsSpeculate -> CpsOptimize (CpsPasses)`
+///   `-> Linearity -> LowerToLowIR -> finalizeCpsTierEntry -> LowCodeGen`.
+/// Emits `JS_CPS_TIER_TRACE=1` before/after-spec/after-opt telemetry when enabled.
+let prepareCpsTierCode
+    (runtime: Runtime)
+    (jit: JitCompiler)
+    (heapBase: int64)
+    (funcId: int)
+    (arity: int)
+    (witness: int64 option)
+    (checkGeneration: unit -> bool)
+    (produce: unit -> Result<Js.Compile.JsIrToCps.LoweredJsCps, string>)
+    (lowerCallee: Js.Compile.JsIR.FuncDef -> Result<Js.IR.CpsConvert.CpsFunDef, string>)
+    : Result<Js.Compile.BaselineV4.PreparedTierPublish, string> =
+#if RJS_COMPILER_WORKER
+    ignore (runtime, jit, heapBase, funcId, arity, witness, checkGeneration, produce, lowerCallee)
+    Error "CPS tier not yet enabled in external compiler worker"
+#else
+    lock Js.Compile.BaselineV4.hlCompileLock (fun () ->
+        Js.IR.Backend.ensureInstalled ()
+        if not (checkGeneration ()) then
+            Error "stale tier generation"
+        else
+            match produce () with
+            | Error reason -> Error reason
+            | Ok lowered ->
+                if not (checkGeneration ()) then
+                    Error "stale tier generation"
+                else
+                    try
+                        let stamp () = if witness.IsSome then System.Diagnostics.Stopwatch.GetTimestamp() else 0L
+                        let jitStart = if witness.IsSome then System.Runtime.JitInfo.GetCompilationTime(true) else TimeSpan.Zero
+                        let allocStart = if witness.IsSome then GC.GetAllocatedBytesForCurrentThread() else 0L
+                        let start = stamp ()
+                        Js.Compile.JsIRToHL.ensureTierEnvBuiltinFacts ()
+                        configureJsLoweringForPageTier runtime heapBase
+                        installJsTierTransferRuntime runtime jit heapBase
+                        let trace = Js.Compile.JsCpsSpeculate.traceEnabled ()
+                        let beforeCounts = if trace then Some (Js.Compile.JsCpsSpeculate.countCpsNodes lowered.Program) else None
+                        let specProg, specStats =
+                            Js.Compile.JsCpsSpeculate.speculateProgramWithFeedback funcId lowered.CallFeedback lowered.TypeFeedback lowered.ArrayFeedback lowerCallee lowered.Program
+                        let afterSpecCounts = if trace then Some (Js.Compile.JsCpsSpeculate.countCpsNodes specProg) else None
+                        let optProg = Js.IR.CpsOptimize.optimizeProgram specProg
+                        let afterOptCounts = if trace then Some (Js.Compile.JsCpsSpeculate.countCpsNodes optProg) else None
+                        let contract = ProgramOptimizationContract.openWorld
+                        let linear = Linearity.linearizeProgramWithOptimizationContract contract optProg
+                        let low =
+                            LowerToLowIR.isolatedProgramTables (fun () ->
+                                LowerToLowIR.lowerProgramWithBudget Js.IR.LowIROptimize.SingleSweep contract linear true false)
+                        if not (checkGeneration ()) then
+                            Error "stale tier generation"
+                        else
+                            let entryLabel = Js.IR.Ident.toLabel lowered.EntryName
+                            match low.Functions |> List.tryFind (fun f -> f.Name = entryLabel) with
+                            | None ->
+                                Error (sprintf "prepareCpsTierCode: missing entry '%s' in lowered LowIR" entryLabel)
+                            | Some entry ->
+                                if not entry.ThisParam || not entry.EnvParam || entry.Params.Length <> arity + 2 then
+                                    Error (sprintf "prepareCpsTierCode: incompatible frame for '%s' (this=%b env=%b params=%d expected=%d)"
+                                        entryLabel entry.ThisParam entry.EnvParam entry.Params.Length (arity + 2))
+                                else
+                                    let allocSlot = Low.Lit (runtime.ContextBase heapBase + int64 ContextOffsets.AllocPtr)
+                                    let functions =
+                                        low.Functions |> List.map (fun f ->
+                                            if f.Name = entryLabel then finalizeCpsTierEntry allocSlot witness f
+                                            else f)
+                                    let program = { low with Functions = functions }
+                                    let bytes, patches, labels =
+                                        withSharedRoutines (internPageRoutine runtime jit witness.IsSome) (fun () ->
+                                            compileFunctionsToBytesWithSites (Js.Asm.Backend.current ()) (runtime.GetBuiltins()) program entryLabel)
+                                    if not (checkGeneration ()) then
+                                        Error "stale tier generation"
+                                    else
+                                        let offset = Map.find entryLabel labels
+                                        if witness.IsSome then
+                                            let finished = stamp ()
+                                            let us a b = (b - a) * 1000000L / System.Diagnostics.Stopwatch.Frequency
+                                            let allocated = GC.GetAllocatedBytesForCurrentThread() - allocStart
+                                            let clrUs = (System.Runtime.JitInfo.GetCompilationTime(true) - jitStart).Ticks / 10L
+                                            let tag = if entryLabel.StartsWith("tier_call_", StringComparison.Ordinal) then $"tier_call_{funcId}$1" else entryLabel
+                                            Console.Error.WriteLine(
+                                                $"[tier-compile] {tag} total={us start finished}us bytes={bytes.Length} clr={clrUs}us alloc={allocated}")
+                                        if trace then
+                                            match beforeCounts, afterSpecCounts, afterOptCounts with
+                                            | Some b, Some s, Some o ->
+                                                eprintfn "[cps-tier] funcId=%d %s jsOps=%d->%d->%d ic=%d->%d->%d dyn=%d->%d->%d calls=%d->%d->%d guards=%d->%d->%d loopG=%d->%d->%d loopL=%d->%d->%d rawIf=%d->%d->%d bytes=%d spec(in=%d,p=%d,a=%d,n=%d,f=%d,skip=%d,sites=%d)"
+                                                    funcId entryLabel
+                                                    b.JsOps s.JsOps o.JsOps
+                                                    b.IcGets s.IcGets o.IcGets
+                                                    b.DynPropGets s.DynPropGets o.DynPropGets
+                                                    b.JsClosureCalls s.JsClosureCalls o.JsClosureCalls
+                                                    b.Guards s.Guards o.Guards
+                                                    b.LoopGuards s.LoopGuards o.LoopGuards
+                                                    b.LoopLoads s.LoopLoads o.LoopLoads
+                                                    b.RawIfs s.RawIfs o.RawIfs
+                                                    bytes.Length
+                                                    specStats.InlinedCalls specStats.PropsSpecialized specStats.ArraysSpecialized specStats.NumbersSpecialized specStats.FloatsSpecialized specStats.SkippedByFeedback specStats.SitesRegistered
+                                            | _ -> ()
+                                        Ok (fun () ->
+                                            let addr = int64 (runtime.WriteCode jit bytes patches)
+                                            runtime.RegisterBlock addr bytes.Length labels entryLabel offset
+                                            addr + int64 offset)
+                    with ex ->
+                        Error (sprintf "prepareCpsTierCode: %s" ex.Message))
+#endif
+
 #if RJS_COMPILER_WORKER
 // Only remember identities between compilations. Addresses returned by a
 // speculative compile are usable only once the VM sends them back installed.

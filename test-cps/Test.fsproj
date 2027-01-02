@@ -22,6 +22,7 @@
     <Compile Include="CpsOptimizeTests.fs" />
     <Compile Include="CpsPassesTests.fs" />
     <Compile Include="TierTransferTests.fs" />
+    <Compile Include="JsTierEndToEndTests.fs" />
     <Compile Include="LinearCpsOptimizeTests.fs" />
     <Compile Include="SsaDeadPhiTests.fs" />
     <Compile Include="DominatorsTests.fs" />

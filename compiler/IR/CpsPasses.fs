@@ -95,6 +95,8 @@ let isPureValueCsePrim (prim: CpsPrim) : bool =
     if isPureTotalPrim prim then true
     else
         match prim with
+        | CpsSemanticBuiltin { Name = "HeapBase" }
+        | CpsBuiltin "HeapBase" -> true
         | CpsOp (IDiv _ | IDivU _ | IRem _ | IRemU _) -> true
         | CpsIntrinsic (FloatDiv | FloatSqrt | Float32Div | Float32Sqrt | FloatToInt | Float32ToInt) -> true
         | CpsSemanticBuiltin b -> isImmutableLengthBuiltin b.Name
@@ -357,6 +359,7 @@ type private GvnEnv = {
     MemGvn: Map<MemGvnKey, Ident>
     CmpDefs: Map<Ident, CmpFact>
     Facts: Set<RelFact>
+    TrueGuards: Set<Ident>
 }
 
 let private emptyGvnEnv =
@@ -364,7 +367,8 @@ let private emptyGvnEnv =
       PureGvn = Map.empty
       MemGvn = Map.empty
       CmpDefs = Map.empty
-      Facts = Set.empty }
+      Facts = Set.empty
+      TrueGuards = Set.empty }
 
 let private clearMemGvn (env: GvnEnv) =
     if env.MemGvn.IsEmpty then env else { env with MemGvn = Map.empty }
@@ -876,19 +880,24 @@ let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
                     // Handled in the tail match so constant guards fold with tailChanged=true
                     // and their remaining body is still walked under env.
                     spinning <- false
+                | CpsVar c when env.TrueGuards.Contains c ->
+                    // Guard condition already proven true by a dominating CpsGuard — drop it!
+                    branchesFolded <- branchesFolded + 1L
+                    spinning <- false
                 | _ ->
                     let changed = not (sameValue cond' cond) || argsCh
                     frames.Add(struct (FGuard(cur, cond', siteId, liveArgs'), changed))
                     match cond' with
                     | CpsVar c ->
+                        let trueGuards' = Set.add c env.TrueGuards
                         match Map.tryFind c env.CmpDefs with
                         | Some cf ->
                             let tAliases = Map.add c (CpsConst 1L) env.Aliases
                             let tFacts = recordCmpFact env.Facts cf
-                            env <- { env with Aliases = tAliases; Facts = tFacts }
+                            env <- { env with Aliases = tAliases; Facts = tFacts; TrueGuards = trueGuards' }
                         | None ->
                             let tFacts = Set.add (RNe(W64, GVar c, GConst 0L)) env.Facts
-                            env <- { env with Facts = tFacts }
+                            env <- { env with Facts = tFacts; TrueGuards = trueGuards' }
                     | CpsConst _ -> ()
                     cur <- body
 
@@ -1015,6 +1024,10 @@ let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
                     branchesFolded <- branchesFolded + 1L
                     let body', _ = walk env body
                     body', true
+                | CpsVar c when env.TrueGuards.Contains c ->
+                    branchesFolded <- branchesFolded + 1L
+                    let body', _ = walk env body
+                    body', true
                 | _ ->
                     cur, false
             | CpsThrow (tag, payload) ->
@@ -1060,7 +1073,7 @@ let sccpGvnPass (program: CpsProgram) : CpsProgram * GvnStats =
 // ============================================================================
 
 [<Literal>]
-let private maxHoistedPerLoop = 12
+let private maxHoistedPerLoop = 32
 
 let private rebuildHoistedPrefix (hoisted: ResizeArray<CpsExpr>) (inner: CpsExpr) : CpsExpr =
     let mutable acc = inner
@@ -1070,6 +1083,7 @@ let private rebuildHoistedPrefix (hoisted: ResizeArray<CpsExpr>) (inner: CpsExpr
         | CpsLetPrim (v, prim, args, _) -> acc <- CpsLetPrim(v, prim, args, acc)
         | CpsLetLoad (v, w, k, ptr, _) -> acc <- CpsLetLoad(v, w, k, ptr, acc)
         | CpsLetLoadBox (v, box, _) -> acc <- CpsLetLoadBox(v, box, acc)
+        | CpsGuard (cond, siteId, liveArgs, _) -> acc <- CpsGuard(cond, siteId, liveArgs, acc)
         | _ -> ()
     acc
 
@@ -1105,9 +1119,9 @@ let private hasSafepointOrAlloc (e: CpsExpr) : bool =
         | CpsAppJsClosure _
         | CpsAppInternalClosure _
         | CpsThrow _
-        | CpsGuard _
         | CpsTransfer _
         | CpsTry _ -> found <- true
+        | CpsGuard (_, _, _, b) -> stack.Push b
         | CpsIfRawBool (_, t, f)
         | CpsIfTaggedBool (_, t, f) ->
             stack.Push f; stack.Push t
@@ -1168,7 +1182,7 @@ let private scanLoopBody (loopK: Ident) (pars: Ident list) (body: CpsExpr) =
         | CpsThrow _
         | CpsTransfer _ -> hasMemWrite <- true
         | CpsGuard (_, _, _, b) ->
-            hasMemWrite <- true
+            // A passing guard does no memory write; a failing guard exits the loop via TailJump.
             stack.Push b
         | CpsTry (b, cs, ca) ->
             hasMemWrite <- true
@@ -1205,12 +1219,36 @@ let private alwaysEntersLoop (loopK: Ident) (rest: CpsExpr) : bool =
         | _ -> keepGoing <- false
     result
 
+let private tryGetLoopEntryArgs (loopK: Ident) (expectedArity: int) (rest: CpsExpr) : CpsValue list option =
+    let mutable cur = rest
+    let mutable keepGoing = true
+    let mutable result : CpsValue list option = None
+    while keepGoing do
+        match cur with
+        | CpsAppCont (k, args) ->
+            if k = loopK && args.Length = expectedArity then result <- Some args
+            keepGoing <- false
+        | CpsLetVal (_, _, b)
+        | CpsLetEnvGet (_, _, b)
+        | CpsLetFuncAddr (_, _, b)
+        | CpsLetLoad (_, _, _, _, b)
+        | CpsLetLoadBox (_, _, b) -> cur <- b
+        | CpsLetPrim (_, prim, _, b) when isPureTotalPrim prim -> cur <- b
+        | CpsLetCont (_, _, _, _, b) -> cur <- b
+        | _ -> keepGoing <- false
+    result
+
 let private hoistFromLoop (loopK: Ident) (pars: Ident list) (contBody: CpsExpr) (rest: CpsExpr) : ResizeArray<CpsExpr> * CpsExpr =
     let hoisted = ResizeArray<CpsExpr>()
     let callsLoop, hasMemWrite, loopLocals = scanLoopBody loopK pars contBody
     if not callsLoop then hoisted, contBody
     else
-        let enters = alwaysEntersLoop loopK rest
+        let entryArgsOpt = tryGetLoopEntryArgs loopK pars.Length rest
+        let enters = entryArgsOpt.IsSome || alwaysEntersLoop loopK rest
+        let paramToEntry =
+            match entryArgsOpt with
+            | Some args -> List.fold2 (fun m p a -> Map.add p a m) Map.empty pars args
+            | None -> Map.empty
         let hasSafept = lazy (hasSafepointOrAlloc contBody)
         let hoistedVars = HashSet<Ident>()
         let isInvVal = function
@@ -1219,6 +1257,15 @@ let private hoistFromLoop (loopK: Ident) (pars: Ident list) (contBody: CpsExpr) 
         let isInvVals (vs: CpsValue list) = vs |> List.forall isInvVal
         let isSafeHoistVar (v: Ident) =
             not (isRawAddrIdent v) || not hasSafept.Value
+        let canHoistGuardArg = function
+            | CpsConst _ -> true
+            | CpsVar id -> not (loopLocals.Contains id) || hoistedVars.Contains id || Map.containsKey id paramToEntry
+        let remapGuardArg = function
+            | CpsVar id ->
+                match Map.tryFind id paramToEntry with
+                | Some initV -> initV
+                | None -> CpsVar id
+            | c -> c
 
         let kept = ResizeArray<struct (SpineFrame * bool)>()
         let mutable cur = contBody
@@ -1259,6 +1306,13 @@ let private hoistFromLoop (loopK: Ident) (pars: Ident list) (contBody: CpsExpr) 
                     hoistedVars.Add v |> ignore
                 else
                     kept.Add(struct (FLetLoadBox(cur, v, box), false))
+                cur <- b
+            | CpsGuard (cond, siteId, liveArgs, b) ->
+                if enters && not hasMemWrite && isInvVal cond && entryArgsOpt.IsSome && List.forall canHoistGuardArg liveArgs then
+                    let liveArgs' = List.map remapGuardArg liveArgs
+                    hoisted.Add(CpsGuard(cond, siteId, liveArgs', CpsHalt(CpsConst 0L)))
+                else
+                    kept.Add(struct (FGuard(cur, cond, siteId, liveArgs), false))
                 cur <- b
             | _ -> spinning <- false
 

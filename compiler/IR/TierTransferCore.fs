@@ -136,6 +136,10 @@ let mutable defaultFloatBoxer : (int64 -> int64) option = None
 /// Default heap-base provider installed by the host (required to inspect HeapNumber payloads during Unbox*).
 let mutable defaultHeapBaseProvider : (unit -> int64) option = None
 
+/// Optional host hook invoked around `rbtTierTransfer` body to pin/rewrite active packet roots
+/// in a non-SemispaceRuntime collector (e.g. `Js.Runtime.Roots.pushTemporaryRoots` in the JS VM).
+let mutable hostRootScopeHook : (int64 -> ValueKind[] -> (unit -> unit) -> unit) option = None
+
 // ============================================================================
 // GC-safe active transfer-packet root stack
 // ============================================================================
@@ -184,12 +188,24 @@ let private tryExactIntFromFloatBits (bits: int64) : int64 voption =
     elif Math.Truncate f <> f then ValueNone
     else ValueSome (int64 f)
 
+/// Helper to run a potentially-allocating action with current `Value`/`Ref` packet slots rooted
+/// by the host collector (e.g. JS VM `Js.Runtime.Roots`). Because `slotKinds` is invariant across
+/// `body ()`, `Unbox*` slots are never clobbered back to tagged values and newly boxed `HeapNumber`s
+/// are rooted across subsequent allocations and residual compilation.
+let private withHostRoots (pktPtr: int64) (slotKinds: ValueKind[]) (body: unit -> 'T) : 'T =
+    match hostRootScopeHook with
+    | None -> body ()
+    | Some hook ->
+        let mutable out = Unchecked.defaultof<'T>
+        hook pktPtr slotKinds (fun () -> out <- body ())
+        out
+
 /// Two-phase validate-then-mutate packet adapter:
 ///   Phase 1 validates every `Unbox*` slot read-only. If any fails, returns `false`
 ///           without modifying a single byte in `pktPtr`.
 ///   Phase 2 applies all boxing/unboxing adjustments in place, updating `slotKinds.[i]`
 ///           immediately after each slot so any GC triggered while boxing subsequent
-///           slots sees accurate rootness.
+///           slots (via `withHostRoots`) sees accurate rootness and never clobbers `Unbox*` slots.
 let private defaultAdaptPacket (slots: PacketSlot[]) (pktPtr: int64) (slotKinds: ValueKind[]) : bool =
     // Phase 1: read-only validation of all Unbox* slots
     let mutable valid = true
@@ -229,7 +245,11 @@ let private defaultAdaptPacket (slots: PacketSlot[]) (pktPtr: int64) (slotKinds:
                 else
                     let boxed =
                         match defaultFloatBoxer with
-                        | Some boxer -> boxer (BitConverter.DoubleToInt64Bits(float raw))
+                        | Some boxer ->
+                            let bits = BitConverter.DoubleToInt64Bits(float raw)
+                            // slotKinds.[j] is still Int here; already-boxed slots 0..j-1 and
+                            // unadapted Value slots j+1..n-1 are rooted across boxer allocation.
+                            withHostRoots pktPtr slotKinds (fun () -> boxer bits)
                         | None -> failwith "TierTransferCore: defaultFloatBoxer is not installed for BoxJsInt overflow"
                     Marshal.WriteInt64(addr, boxed)
                 slotKinds.[j] <- ValueKind.Value
@@ -237,7 +257,7 @@ let private defaultAdaptPacket (slots: PacketSlot[]) (pktPtr: int64) (slotKinds:
                 let rawBits = Marshal.ReadInt64 addr
                 let boxed =
                     match defaultFloatBoxer with
-                    | Some boxer -> boxer rawBits
+                    | Some boxer -> withHostRoots pktPtr slotKinds (fun () -> boxer rawBits)
                     | None -> failwith "TierTransferCore: defaultFloatBoxer is not installed for BoxFloat64 slot"
                 Marshal.WriteInt64(addr, boxed)
                 // Update kind immediately so any GC triggered while boxing subsequent slots roots this slot.
@@ -307,24 +327,27 @@ let rec rbtTierTransfer (siteId: int64) (packetPtr: int64) : int64 =
             if existing <> 0L then
                 targetAddr <- existing
             else
-                let lk = getCompileLock sid
-                targetAddr <- lock lk (fun () ->
-                    let again = Volatile.Read(&site.CompiledAddr)
-                    if again <> 0L then again
-                    else
-                        let funDef = site.ResidualBuilder ()
-                        let compiler =
-                            match site.CompileResidual with
-                            | Some c -> c
-                            | None ->
-                                match defaultResidualCompiler with
+                // Only post-adapt Value/Ref slots are in slotKinds now; Unbox* slots are Int
+                // and will never be clobbered by hostRootScopeHook writeback.
+                targetAddr <- withHostRoots packetPtr slotKinds (fun () ->
+                    let lk = getCompileLock sid
+                    lock lk (fun () ->
+                        let again = Volatile.Read(&site.CompiledAddr)
+                        if again <> 0L then again
+                        else
+                            let funDef = site.ResidualBuilder ()
+                            let compiler =
+                                match site.CompileResidual with
                                 | Some c -> c
-                                | None -> failwithf "TierTransferCore: no residual compiler registered for site #%d" sid
-                        let addr = compiler funDef
-                        if addr = 0L then
-                            failwithf "TierTransferCore: residual compiler returned 0 for site #%d" sid
-                        Volatile.Write(&site.CompiledAddr, addr)
-                        addr)
+                                | None ->
+                                    match defaultResidualCompiler with
+                                    | Some c -> c
+                                    | None -> failwithf "TierTransferCore: no residual compiler registered for site #%d" sid
+                            let addr = compiler funDef
+                            if addr = 0L then
+                                failwithf "TierTransferCore: residual compiler returned 0 for site #%d" sid
+                            Volatile.Write(&site.CompiledAddr, addr)
+                            addr))
     finally
         roots.Pop() |> ignore
     match fallbackTarget with
@@ -526,6 +549,180 @@ let prependSmiUnboxGuardPrologue
 
 /// Build a 0-param Γ = ∅ residual `CpsFunDef` that unpacks `slots` from the transfer packet buffer
 /// and runs `residualBody`.
+/// Stack-safe scope-respecting substitution of free variables in a CPS expression.
+/// Prevents `prependPacketUnpack` binders in a residual from colliding with enclosing
+/// `CpsLetCont` phi parameters inside `LowerToLowIR`'s flat `ctx.Vars` dictionary.
+let private substFreeVarsCps (subst0: Map<Ident, Ident>) (root: CpsExpr) : CpsExpr =
+    if Map.isEmpty subst0 then root
+    else
+        let subVal (s: Map<Ident, Ident>) = function
+            | CpsVar id ->
+                match Map.tryFind id s with
+                | Some id' -> CpsVar id'
+                | None -> CpsVar id
+            | c -> c
+        let subVals s vs = vs |> List.map (subVal s)
+        let rmKey k s = if Map.containsKey k s then Map.remove k s else s
+        let rmKeys ks s = ks |> List.fold (fun m k -> rmKey k m) s
+        let work = Stack<struct (CpsExpr * Map<Ident, Ident> * int)>()
+        let finish = Stack<struct (CpsExpr * int)>()
+        let results = ResizeArray<CpsExpr>()
+        let truncate n = if results.Count > n then results.RemoveRange(n, results.Count - n)
+
+        let pushNode e s =
+            let f0 = results.Count
+            work.Push(struct (e, s, f0))
+
+        // Explicit 2-tag stack avoids creating closures per node.
+        let ops = Stack<Choice<struct (CpsExpr * Map<Ident, Ident>), struct (CpsExpr * int)>>()
+        ignore work; ignore finish; ignore pushNode
+        ops.Push(Choice1Of2(struct (root, subst0)))
+        while ops.Count > 0 do
+            match ops.Pop() with
+            | Choice1Of2(struct (e, s)) ->
+                let f0 = results.Count
+                match e with
+                | CpsLetVal(v, rhs, b) ->
+                    ops.Push(Choice2Of2(struct (CpsLetVal(v, subVal s rhs, b), f0)))
+                    ops.Push(Choice1Of2(struct (b, rmKey v s)))
+                | CpsLetPrim(v, p, args, b) ->
+                    ops.Push(Choice2Of2(struct (CpsLetPrim(v, p, subVals s args, b), f0)))
+                    ops.Push(Choice1Of2(struct (b, rmKey v s)))
+                | CpsLetLoad(v, w, k, ptr, b) ->
+                    ops.Push(Choice2Of2(struct (CpsLetLoad(v, w, k, subVal s ptr, b), f0)))
+                    ops.Push(Choice1Of2(struct (b, rmKey v s)))
+                | CpsStore(w, ptr, v, b) ->
+                    ops.Push(Choice2Of2(struct (CpsStore(w, subVal s ptr, subVal s v, b), f0)))
+                    ops.Push(Choice1Of2(struct (b, s)))
+                | CpsLetAllocBox(v, init, b) ->
+                    ops.Push(Choice2Of2(struct (CpsLetAllocBox(v, subVal s init, b), f0)))
+                    ops.Push(Choice1Of2(struct (b, rmKey v s)))
+                | CpsLetLoadBox(v, bx, b) ->
+                    ops.Push(Choice2Of2(struct (CpsLetLoadBox(v, subVal s bx, b), f0)))
+                    ops.Push(Choice1Of2(struct (b, rmKey v s)))
+                | CpsStoreBox(bx, v, b) ->
+                    ops.Push(Choice2Of2(struct (CpsStoreBox(subVal s bx, subVal s v, b), f0)))
+                    ops.Push(Choice1Of2(struct (b, s)))
+                | CpsLetMakeClosure(v, fn, caps, b) ->
+                    ops.Push(Choice2Of2(struct (CpsLetMakeClosure(v, fn, subVals s caps, b), f0)))
+                    ops.Push(Choice1Of2(struct (b, rmKey v s)))
+                | CpsLetEnvGet(v, slot, b) ->
+                    ops.Push(Choice2Of2(struct (e, f0)))
+                    ops.Push(Choice1Of2(struct (b, rmKey v s)))
+                | CpsLetJsPropGet(v, o, prop, b) ->
+                    ops.Push(Choice2Of2(struct (CpsLetJsPropGet(v, subVal s o, prop, b), f0)))
+                    ops.Push(Choice1Of2(struct (b, rmKey v s)))
+                | CpsJsPropSet(o, prop, v, b) ->
+                    ops.Push(Choice2Of2(struct (CpsJsPropSet(subVal s o, prop, subVal s v, b), f0)))
+                    ops.Push(Choice1Of2(struct (b, s)))
+                | CpsLetJsPropGetDyn(v, o, k, b) ->
+                    ops.Push(Choice2Of2(struct (CpsLetJsPropGetDyn(v, subVal s o, subVal s k, b), f0)))
+                    ops.Push(Choice1Of2(struct (b, rmKey v s)))
+                | CpsJsPropSetDyn(o, k, v, b) ->
+                    ops.Push(Choice2Of2(struct (CpsJsPropSetDyn(subVal s o, subVal s k, subVal s v, b), f0)))
+                    ops.Push(Choice1Of2(struct (b, s)))
+                | CpsLetJsNewArray(v, elems, b) ->
+                    ops.Push(Choice2Of2(struct (CpsLetJsNewArray(v, subVals s elems, b), f0)))
+                    ops.Push(Choice1Of2(struct (b, rmKey v s)))
+                | CpsLetFuncAddr(v, fn, b) ->
+                    ops.Push(Choice2Of2(struct (e, f0)))
+                    ops.Push(Choice1Of2(struct (b, rmKey v s)))
+                | CpsLetICGet(v, o, ph, addr, b) ->
+                    ops.Push(Choice2Of2(struct (CpsLetICGet(v, subVal s o, ph, addr, b), f0)))
+                    ops.Push(Choice1Of2(struct (b, rmKey v s)))
+                | CpsPushCatch(_, b) ->
+                    ops.Push(Choice2Of2(struct (e, f0)))
+                    ops.Push(Choice1Of2(struct (b, s)))
+                | CpsPopCatch b ->
+                    ops.Push(Choice2Of2(struct (e, f0)))
+                    ops.Push(Choice1Of2(struct (b, s)))
+                | CpsGuard(c, sid, la, b) ->
+                    ops.Push(Choice2Of2(struct (CpsGuard(subVal s c, sid, subVals s la, b), f0)))
+                    ops.Push(Choice1Of2(struct (b, s)))
+                | CpsLetCont(nm, ps, kind, cb, b) ->
+                    ops.Push(Choice2Of2(struct (CpsLetCont(nm, ps, kind, cb, b), f0)))
+                    ops.Push(Choice1Of2(struct (b, s)))
+                    ops.Push(Choice1Of2(struct (cb, rmKeys ps s)))
+                | CpsIfTaggedBool(c, t, f) ->
+                    ops.Push(Choice2Of2(struct (CpsIfTaggedBool(subVal s c, t, f), f0)))
+                    ops.Push(Choice1Of2(struct (f, s)))
+                    ops.Push(Choice1Of2(struct (t, s)))
+                | CpsIfRawBool(c, t, f) ->
+                    ops.Push(Choice2Of2(struct (CpsIfRawBool(subVal s c, t, f), f0)))
+                    ops.Push(Choice1Of2(struct (f, s)))
+                    ops.Push(Choice1Of2(struct (t, s)))
+                | CpsTry(b, cs, ca) ->
+                    ops.Push(Choice2Of2(struct (e, f0)))
+                    ca |> Option.iter (fun h -> ops.Push(Choice1Of2(struct (h, s))))
+                    for _, ps, h in List.rev cs do ops.Push(Choice1Of2(struct (h, rmKeys ps s)))
+                    ops.Push(Choice1Of2(struct (b, s)))
+                | CpsLetRec(fs, b) ->
+                    let fnNames = fs |> List.map (fun f -> f.Name)
+                    let sAfter = rmKeys fnNames s
+                    ops.Push(Choice2Of2(struct (e, f0)))
+                    ops.Push(Choice1Of2(struct (b, sAfter)))
+                    for f in List.rev fs do
+                        ops.Push(Choice1Of2(struct (f.Body, rmKeys f.Params sAfter)))
+                | CpsAppCont(k, args) -> results.Add(CpsAppCont(k, subVals s args))
+                | CpsAppFun(fn, args, k) -> results.Add(CpsAppFun(fn, subVals s args, k))
+                | CpsAppFunIndirect(addr, args, k) -> results.Add(CpsAppFunIndirect(subVal s addr, subVals s args, k))
+                | CpsAppJsFun(fn, args, k) -> results.Add(CpsAppJsFun(fn, subVals s args, k))
+                | CpsAppJsFunIndirect(addr, args, k) -> results.Add(CpsAppJsFunIndirect(subVal s addr, subVals s args, k))
+                | CpsAppJsClosure(cl, args, k) -> results.Add(CpsAppJsClosure(subVal s cl, subVals s args, k))
+                | CpsAppInternalClosure(cl, args, k) -> results.Add(CpsAppInternalClosure(subVal s cl, subVals s args, k))
+                | CpsThrow(tag, payload) -> results.Add(CpsThrow(tag, subVals s payload))
+                | CpsTransfer(sid, la) -> results.Add(CpsTransfer(sid, subVals s la))
+                | CpsHalt v -> results.Add(CpsHalt(subVal s v))
+            | Choice2Of2(struct (head, first)) ->
+                let mutable c = first
+                let next () = let v = results.[c] in c <- c + 1; v
+                let rebuilt =
+                    match head with
+                    | CpsLetVal(v, rhs, _) -> CpsLetVal(v, rhs, next ())
+                    | CpsLetPrim(v, p, args, _) -> CpsLetPrim(v, p, args, next ())
+                    | CpsLetLoad(v, w, k, ptr, _) -> CpsLetLoad(v, w, k, ptr, next ())
+                    | CpsStore(w, ptr, v, _) -> CpsStore(w, ptr, v, next ())
+                    | CpsLetAllocBox(v, init, _) -> CpsLetAllocBox(v, init, next ())
+                    | CpsLetLoadBox(v, bx, _) -> CpsLetLoadBox(v, bx, next ())
+                    | CpsStoreBox(bx, v, _) -> CpsStoreBox(bx, v, next ())
+                    | CpsLetMakeClosure(v, fn, caps, _) -> CpsLetMakeClosure(v, fn, caps, next ())
+                    | CpsLetEnvGet(v, slot, _) -> CpsLetEnvGet(v, slot, next ())
+                    | CpsLetJsPropGet(v, o, prop, _) -> CpsLetJsPropGet(v, o, prop, next ())
+                    | CpsJsPropSet(o, prop, v, _) -> CpsJsPropSet(o, prop, v, next ())
+                    | CpsLetJsPropGetDyn(v, o, k, _) -> CpsLetJsPropGetDyn(v, o, k, next ())
+                    | CpsJsPropSetDyn(o, k, v, _) -> CpsJsPropSetDyn(o, k, v, next ())
+                    | CpsLetJsNewArray(v, elems, _) -> CpsLetJsNewArray(v, elems, next ())
+                    | CpsLetFuncAddr(v, fn, _) -> CpsLetFuncAddr(v, fn, next ())
+                    | CpsLetICGet(v, o, ph, addr, _) -> CpsLetICGet(v, o, ph, addr, next ())
+                    | CpsPushCatch(h, _) -> CpsPushCatch(h, next ())
+                    | CpsPopCatch _ -> CpsPopCatch(next ())
+                    | CpsGuard(cd, sid, la, _) -> CpsGuard(cd, sid, la, next ())
+                    | CpsLetCont(nm, ps, kind, _, _) ->
+                        let cb = next ()
+                        let b = next ()
+                        CpsLetCont(nm, ps, kind, cb, b)
+                    | CpsIfTaggedBool(cd, _, _) ->
+                        let t = next ()
+                        let f = next ()
+                        CpsIfTaggedBool(cd, t, f)
+                    | CpsIfRawBool(cd, _, _) ->
+                        let t = next ()
+                        let f = next ()
+                        CpsIfRawBool(cd, t, f)
+                    | CpsTry(_, cs, ca) ->
+                        let b = next ()
+                        let cs' = cs |> List.map (fun (t, ps, _) -> t, ps, next ())
+                        let ca' = ca |> Option.map (fun _ -> next ())
+                        CpsTry(b, cs', ca')
+                    | CpsLetRec(fs, _) ->
+                        let fs' = fs |> List.map (fun f -> { f with Body = next () })
+                        let b = next ()
+                        CpsLetRec(fs', b)
+                    | other -> other
+                truncate first
+                results.Add rebuilt
+        results.[0]
+
 let makeResidualFunDef
     (siteId: int)
     (resultKind: ValueKind)
@@ -534,10 +731,98 @@ let makeResidualFunDef
     : CpsFunDef =
     let fnName = Ident.genStated (sprintf "__tier_residual_%d" siteId) resultKind
     let pktAddr = packetBufferAddress ()
+    let freshSlots =
+        slots |> List.map (fun (v, kind) ->
+            let v' = Ident.genStated (sprintf "_res_%d_%s" siteId (Ident.name v)) kind
+            v, v', kind)
+    let subst = freshSlots |> List.fold (fun m (v, v', _) -> Map.add v v' m) Map.empty
+    let unpackSlots = freshSlots |> List.map (fun (_, v', kind) -> v', kind)
+    // α-uniquify any continuation labels & value binders duplicated between enclosing
+    // `CpsLetCont` bodies and the residual entry tail (prevents LowerToLowIR flat label collisions).
+    let seenConts = HashSet<Ident>()
+    let seenVars = HashSet<Ident>()
+    let freshFor (tag: string) (id: Ident) =
+        let kind = match id.Kind with ValueSome k -> k | ValueNone -> ValueKind.Value
+        Ident.genStated (sprintf "_rf_%d_%s_%s" siteId tag (Ident.name id)) kind
+    let rec uniquify (e: CpsExpr) (vMap: Map<Ident, Ident>) (kMap: Map<Ident, Ident>) : CpsExpr =
+        let sv = function
+            | CpsVar id -> match Map.tryFind id vMap with Some id' -> CpsVar id' | None -> CpsVar id
+            | c -> c
+        let svs vs = vs |> List.map sv
+        let sk k = match Map.tryFind k kMap with Some k' -> k' | None -> k
+        let bindV (v: Ident) =
+            if seenVars.Add v then v, vMap
+            else
+                let v' = freshFor "v" v
+                v', Map.add v v' vMap
+        let bindVs (vs: Ident list) =
+            let mutable m = vMap
+            let out =
+                vs |> List.map (fun v ->
+                    if seenVars.Add v then v
+                    else
+                        let v' = freshFor "v" v
+                        m <- Map.add v v' m
+                        v')
+            out, m
+        let bindK (k: Ident) =
+            if seenConts.Add k then k, kMap
+            else
+                let k' = freshFor "k" k
+                k', Map.add k k' kMap
+        match e with
+        | CpsLetVal(v, rhs, b) -> let v', m = bindV v in CpsLetVal(v', sv rhs, uniquify b m kMap)
+        | CpsLetPrim(v, p, args, b) -> let v', m = bindV v in CpsLetPrim(v', p, svs args, uniquify b m kMap)
+        | CpsLetLoad(v, w, k, ptr, b) -> let v', m = bindV v in CpsLetLoad(v', w, k, sv ptr, uniquify b m kMap)
+        | CpsStore(w, ptr, v, b) -> CpsStore(w, sv ptr, sv v, uniquify b vMap kMap)
+        | CpsLetAllocBox(v, init, b) -> let v', m = bindV v in CpsLetAllocBox(v', sv init, uniquify b m kMap)
+        | CpsLetLoadBox(v, bx, b) -> let v', m = bindV v in CpsLetLoadBox(v', sv bx, uniquify b m kMap)
+        | CpsStoreBox(bx, v, b) -> CpsStoreBox(sv bx, sv v, uniquify b vMap kMap)
+        | CpsLetMakeClosure(v, fn, caps, b) -> let v', m = bindV v in CpsLetMakeClosure(v', fn, svs caps, uniquify b m kMap)
+        | CpsLetEnvGet(v, slot, b) -> let v', m = bindV v in CpsLetEnvGet(v', slot, uniquify b m kMap)
+        | CpsLetJsPropGet(v, o, prop, b) -> let v', m = bindV v in CpsLetJsPropGet(v', sv o, prop, uniquify b m kMap)
+        | CpsJsPropSet(o, prop, v, b) -> CpsJsPropSet(sv o, prop, sv v, uniquify b vMap kMap)
+        | CpsLetJsPropGetDyn(v, o, k, b) -> let v', m = bindV v in CpsLetJsPropGetDyn(v', sv o, sv k, uniquify b m kMap)
+        | CpsJsPropSetDyn(o, k, v, b) -> CpsJsPropSetDyn(sv o, sv k, sv v, uniquify b vMap kMap)
+        | CpsLetJsNewArray(v, es, b) -> let v', m = bindV v in CpsLetJsNewArray(v', svs es, uniquify b m kMap)
+        | CpsLetFuncAddr(v, fn, b) -> let v', m = bindV v in CpsLetFuncAddr(v', fn, uniquify b m kMap)
+        | CpsLetICGet(v, o, ph, addr, b) -> let v', m = bindV v in CpsLetICGet(v', sv o, ph, addr, uniquify b m kMap)
+        | CpsPushCatch(h, b) -> CpsPushCatch(sk h, uniquify b vMap kMap)
+        | CpsPopCatch b -> CpsPopCatch(uniquify b vMap kMap)
+        | CpsGuard(c, sid, la, b) -> CpsGuard(sv c, sid, svs la, uniquify b vMap kMap)
+        | CpsLetCont(nm, ps, kind, cb, b) ->
+            let nm', km = bindK nm
+            let ps', vmCb = bindVs ps
+            let cb' = uniquify cb vmCb km
+            let b' = uniquify b vMap km
+            CpsLetCont(nm', ps', kind, cb', b')
+        | CpsIfTaggedBool(c, t, f) -> CpsIfTaggedBool(sv c, uniquify t vMap kMap, uniquify f vMap kMap)
+        | CpsIfRawBool(c, t, f) -> CpsIfRawBool(sv c, uniquify t vMap kMap, uniquify f vMap kMap)
+        | CpsTry(b, cs, ca) ->
+            let b' = uniquify b vMap kMap
+            let cs' = cs |> List.map (fun (t, ps, h) -> let ps', vmH = bindVs ps in t, ps', uniquify h vmH kMap)
+            let ca' = ca |> Option.map (fun h -> uniquify h vMap kMap)
+            CpsTry(b', cs', ca')
+        | CpsLetRec(fs, b) ->
+            let names = fs |> List.map (fun f -> f.Name)
+            let names', vmAfter = bindVs names
+            let fs' = List.map2 (fun f n' -> let ps', vmF = bindVs f.Params in { f with Name = n'; Params = ps'; Body = uniquify f.Body vmF Map.empty }) fs names'
+            CpsLetRec(fs', uniquify b vmAfter kMap)
+        | CpsAppCont(k, args) -> CpsAppCont(sk k, svs args)
+        | CpsAppFun(fn, args, k) -> CpsAppFun(fn, svs args, sk k)
+        | CpsAppFunIndirect(addr, args, k) -> CpsAppFunIndirect(sv addr, svs args, sk k)
+        | CpsAppJsFun(fn, args, k) -> CpsAppJsFun(fn, svs args, sk k)
+        | CpsAppJsFunIndirect(addr, args, k) -> CpsAppJsFunIndirect(sv addr, svs args, sk k)
+        | CpsAppJsClosure(cl, args, k) -> CpsAppJsClosure(sv cl, svs args, sk k)
+        | CpsAppInternalClosure(cl, args, k) -> CpsAppInternalClosure(sv cl, svs args, sk k)
+        | CpsThrow(tag, payload) -> CpsThrow(tag, svs payload)
+        | CpsTransfer(sid, la) -> CpsTransfer(sid, svs la)
+        | CpsHalt v -> CpsHalt(sv v)
+    let renamedBody = uniquify (substFreeVarsCps subst residualBody) Map.empty Map.empty
     { Name = fnName
       Params = []
       Conv = FunConv.plain
-      Body = prependPacketUnpack pktAddr slots residualBody }
+      Body = prependPacketUnpack pktAddr unpackSlots renamedBody }
 
 /// Syntactic FV-based OSR-in lift of a recursive `OneShot` `CpsLetCont(loopName, loopParams, OneShot, loopBody, _)`
 /// found inside `sourceBody` into a standalone 0-param `CpsFunDef` unpacking `allParams` from the packet buffer.

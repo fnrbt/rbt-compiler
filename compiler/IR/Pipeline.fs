@@ -184,7 +184,7 @@ let prepareCFG name parameters conv entry blocks =
 // ============================================================================
 
 /// Compile a single function's Core blocks through CFG → SSA → CPS
-let private compileFunctionBlocks (name: Ident) (params: Var list) (conv: FunConv) (entry: BlockId)
+let compileFunctionBlocks (name: Ident) (params: Var list) (conv: FunConv) (entry: BlockId)
                                   (blocks: CoreBlock list) : CpsFunDef =
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let mark () = sw.ElapsedMilliseconds

@@ -32,12 +32,104 @@ module internal Feedback =
         match readSlots.TryGetValue expr with
         | true, info -> ValueSome struct (info.Addr, info.Hash)
         | false, _ -> ValueNone
-    let clearReadSlots () = readSlots.Clear()
+
+    // Compact unmanaged feedback slab for BaselineV4 value-type, array-kind, and call-target profiling.
+    [<Literal>]
+    let TypeBitSmi = 1uy
+    [<Literal>]
+    let TypeBitFloat = 2uy
+    [<Literal>]
+    let TypeBitString = 4uy
+    [<Literal>]
+    let TypeBitOther = 8uy
+    [<Literal>]
+    let ArrBitDenseSmall = 1uy
+    [<Literal>]
+    let ArrBitNonDense = 2uy
+    [<Literal>]
+    let ArrBitHoleOrUndef = 4uy
+
+    let private feedbackSlabSize = 131072
+    let private feedbackSlabLock = obj ()
+    let private feedbackSlabPtr = System.Runtime.InteropServices.Marshal.AllocHGlobal(feedbackSlabSize)
+    let mutable private feedbackSlabOffset = 0
+    do
+        System.Span<byte>(feedbackSlabPtr.ToPointer(), feedbackSlabSize).Clear()
+
+    let private clearFeedbackSlab () =
+        lock feedbackSlabLock (fun () ->
+            if feedbackSlabOffset > 0 then
+                System.Span<byte>(feedbackSlabPtr.ToPointer(), min feedbackSlabOffset feedbackSlabSize).Clear()
+                feedbackSlabOffset <- 0)
+
+    let allocByteSlot () : int64 =
+        lock feedbackSlabLock (fun () ->
+            if feedbackSlabOffset + 1 > feedbackSlabSize then 0L
+            else
+                let addr = int64 (feedbackSlabPtr + nativeint feedbackSlabOffset)
+                System.Runtime.InteropServices.Marshal.WriteByte(nativeint addr, 0uy)
+                feedbackSlabOffset <- feedbackSlabOffset + 1
+                addr)
+
+    let allocInt64Slot () : int64 =
+        lock feedbackSlabLock (fun () ->
+            let aligned = (feedbackSlabOffset + 7) &&& ~~~7
+            if aligned + 8 > feedbackSlabSize then 0L
+            else
+                let addr = int64 (feedbackSlabPtr + nativeint aligned)
+                System.Runtime.InteropServices.Marshal.WriteInt64(nativeint addr, 0L)
+                feedbackSlabOffset <- aligned + 8
+                addr)
+
+    type private CellAddrBox(addr: int64) =
+        member _.Addr = addr
+
+    let private typeSlots = System.Runtime.CompilerServices.ConditionalWeakTable<Expr, CellAddrBox>()
+    let private arraySlots = System.Runtime.CompilerServices.ConditionalWeakTable<Expr, CellAddrBox>()
+    let private callTargetSlots = System.Runtime.CompilerServices.ConditionalWeakTable<Expr, CellAddrBox>()
+
+    let recordTypeSlot (expr: Expr) (addr: int64) =
+        if addr <> 0L then typeSlots.AddOrUpdate(expr, CellAddrBox(addr))
+    let tryGetTypeSlot (expr: Expr) : int64 voption =
+        match typeSlots.TryGetValue expr with
+        | true, box -> ValueSome box.Addr
+        | false, _ -> ValueNone
+
+    let recordArraySlot (expr: Expr) (addr: int64) =
+        if addr <> 0L then arraySlots.AddOrUpdate(expr, CellAddrBox(addr))
+    let tryGetArraySlot (expr: Expr) : int64 voption =
+        match arraySlots.TryGetValue expr with
+        | true, box -> ValueSome box.Addr
+        | false, _ -> ValueNone
+
+    let recordCallTargetSlot (target: Expr) (addr: int64) =
+        if addr <> 0L then callTargetSlots.AddOrUpdate(target, CellAddrBox(addr))
+    let tryGetCallTarget (target: Expr) : (int * FuncDef) option =
+        match callTargetSlots.TryGetValue target with
+        | false, _ -> None
+        | true, box ->
+            let ftIdx = System.Runtime.InteropServices.Marshal.ReadInt64(nativeint box.Addr)
+            if ftIdx > 0L then
+                match targets.TryGetValue(int ftIdx) with
+                | true, fn -> Some (int ftIdx, fn)
+                | false, _ -> None
+            else None
+
+    let clearReadSlots () =
+        readSlots.Clear()
+        typeSlots.Clear()
+        arraySlots.Clear()
+        callTargetSlots.Clear()
+        clearFeedbackSlab ()
     let reset supported =
         enabled <- supported && (mode = "calls" || shareFields)
         targets.Clear()
         fields.Clear()
         readSlots.Clear()
+        typeSlots.Clear()
+        arraySlots.Clear()
+        callTargetSlots.Clear()
+        clearFeedbackSlab ()
         captures.Clear()
         sites.Clear()
         snapshot.Clear()

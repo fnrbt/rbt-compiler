@@ -3218,15 +3218,45 @@ let private pageTiering jit : Js.Compile.BaselineV4.TieringOptions option =
         let calls, backedges = Js.Compile.BaselineV4.pageTierThresholds ()
         if calls = 0 && backedges = 0 then None
         else
+            let useCpsTier = Environment.GetEnvironmentVariable "JS_CPS_TIER" = "1"
             configureIndirectCallSafety jit
             preInternJsIrToHlFixedStrings ()
             Some { CallThreshold = calls; BackedgeThreshold = backedges
                    Trace = Environment.GetEnvironmentVariable "JS_TIER_TRACE" = "1"
                    PrepareFunction = fun heapBase fn allowedGlobals localEnvs parentEnvs witness checkGen ->
-                        Js.Compile.PageTier.preparePageTierCode pageRuntimeLazy.Value jit heapBase fn.Parameters.Length witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunctionWithEnvs allowedGlobals localEnvs parentEnvs fn)
+                        let legacy () =
+                            Js.Compile.PageTier.preparePageTierCode pageRuntimeLazy.Value jit heapBase fn.Parameters.Length witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierFunctionWithEnvs allowedGlobals localEnvs parentEnvs fn)
+                        if useCpsTier then
+                            let lowerCallee calleeDef =
+                                Js.Compile.JsIrToCps.tryLowerFunctionToCps allowedGlobals Map.empty Map.empty calleeDef
+                                |> Result.map (fun l -> l.Program.Functions.Head)
+                            match Js.Compile.PageTier.prepareCpsTierCode pageRuntimeLazy.Value jit heapBase fn.FuncId fn.Parameters.Length witness checkGen (fun () -> Js.Compile.JsIrToCps.tryLowerFunctionToCps allowedGlobals localEnvs parentEnvs fn) lowerCallee with
+                            | Ok publish -> Ok publish
+                            | Error reason ->
+                                if Js.Compile.JsCpsSpeculate.traceEnabled () then
+                                    eprintfn "[cps-tier-fallback] funcId=%d call: %s" fn.FuncId reason
+                                legacy ()
+                        else
+                            legacy ()
                    PrepareLoop = fun (heapBase, fn, loop, locals, allowedGlobals, localEnvs, parentEnvs, witness, checkGen) ->
                         let arity = locals.Length + (if Map.isEmpty localEnvs then 0 else 1)
-                        Js.Compile.PageTier.preparePageTierCode pageRuntimeLazy.Value jit heapBase arity witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoopWithEnvs allowedGlobals localEnvs parentEnvs fn loop locals) }
+                        let legacy () =
+                            Js.Compile.PageTier.preparePageTierCode pageRuntimeLazy.Value jit heapBase arity witness checkGen (fun () -> Js.Compile.JsIRToHL.tryCompileTierLoopWithEnvs allowedGlobals localEnvs parentEnvs fn loop locals)
+                        if useCpsTier then
+                            match loop with
+                            | Js.Compile.JsIR.SLoop(sid, _, _, _, _, _) ->
+                                let lowerCallee calleeDef =
+                                    Js.Compile.JsIrToCps.tryLowerFunctionToCps allowedGlobals Map.empty Map.empty calleeDef
+                                    |> Result.map (fun l -> l.Program.Functions.Head)
+                                match Js.Compile.PageTier.prepareCpsTierCode pageRuntimeLazy.Value jit heapBase fn.FuncId arity witness checkGen (fun () -> Js.Compile.JsIrToCps.tryLowerOsrLoopToCps allowedGlobals localEnvs parentEnvs fn sid locals) lowerCallee with
+                                | Ok publish -> Ok publish
+                                | Error reason ->
+                                    if Js.Compile.JsCpsSpeculate.traceEnabled () then
+                                        eprintfn "[cps-tier-fallback] funcId=%d loop=%d: %s" fn.FuncId sid reason
+                                    legacy ()
+                            | _ -> legacy ()
+                        else
+                            legacy () }
 
 let private compileBaselineV4
     (jit: JitCompiler)
