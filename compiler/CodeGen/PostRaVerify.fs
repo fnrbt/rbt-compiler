@@ -123,14 +123,83 @@ let private intervalsOverlap (a: struct (int * int)[]) (b: struct (int * int)[])
             j <- j + 1
     hit
 
-/// Verify post-RA home assignment invariants:
-/// - Zero overlapping live ranges assigned to the same physical register or stack slot
-///   (cross-checked with `Rbt.Compiler.Core.RegAlloc.verifyNoInterference` for single-interval
-///   register ranges AND exact multi-interval overlap checking for all ranges).
-/// - Zero root/non-root overlap on stack slots.
-/// - All callee-saved registers used in `vregHomes` are tracked in `usedCalleeSaved` (unless `isMainEntry`).
-/// - All call-crossing VRegs in caller-saved registers are tracked in `allocatedCallerSaved`.
-/// - All `usedCalleeSaved` registers have distinct, non-overlapping FP-relative save slots in `calleeSaveSlots`.
+[<Struct>]
+type private SweepSpan =
+    { Start: int
+      End: int
+      VRegId: int
+      IsRoot: bool }
+
+let private sweepSpanComparer =
+    Comparison<SweepSpan>(fun a b ->
+        let c = compare a.Start b.Start
+        if c <> 0 then c
+        else
+            let c2 = compare a.End b.End
+            if c2 <> 0 then c2
+            else compare a.VRegId b.VRegId)
+
+/// O(S log S) sort-by-Start sweep-line over all spans assigned to a single physical home
+/// (GPR, FPR, or stack slot). Inclusive endpoints: [a0, a1] and [b0, b1] overlap iff
+/// a0 <= b1 && b0 <= a1. In the common non-overlapping case this performs only a single
+/// sort plus a linear maxEnd scan with zero extra heap allocations; if an overlap is
+/// detected, it lazily collects active spans to report every distinct overlapping VReg pair.
+let private sweepHomeOverlaps
+    (items: ResizeArray<VRegLifetimeSpec>)
+    (onDistinctOverlap: int -> bool -> int -> bool -> unit)
+    (onAnySpanOverlap: unit -> unit) : unit =
+    let mutable totalSpans = 0
+    for i = 0 to items.Count - 1 do
+        let rs = items.[i].Ranges
+        for r = 0 to rs.Length - 1 do
+            let struct (s, e) = rs.[r]
+            if s <= e then totalSpans <- totalSpans + 1
+    if totalSpans > 1 then
+        let spans = Array.zeroCreate<SweepSpan> totalSpans
+        let mutable idx = 0
+        for i = 0 to items.Count - 1 do
+            let lt = items.[i]
+            let rs = lt.Ranges
+            for r = 0 to rs.Length - 1 do
+                let struct (s, e) = rs.[r]
+                if s <= e then
+                    spans.[idx] <- { Start = s; End = e; VRegId = lt.VReg.Id; IsRoot = lt.IsRoot }
+                    idx <- idx + 1
+        Array.Sort(spans, sweepSpanComparer)
+        let mutable maxEnd = spans.[0].End
+        let mutable reported = Unchecked.defaultof<HashSet<struct (int * int)>>
+        let mutable active = Unchecked.defaultof<ResizeArray<SweepSpan>>
+        for i = 1 to spans.Length - 1 do
+            let cur = spans.[i]
+            if cur.Start <= maxEnd then
+                onAnySpanOverlap ()
+                if isNull reported then
+                    reported <- HashSet<struct (int * int)>()
+                if isNull active then
+                    active <- ResizeArray<SweepSpan>()
+                    for j = 0 to i - 1 do
+                        if spans.[j].End >= cur.Start then
+                            active.Add spans.[j]
+                let mutable w = 0
+                for j = 0 to active.Count - 1 do
+                    let prev = active.[j]
+                    if prev.End >= cur.Start then
+                        if prev.VRegId <> cur.VRegId then
+                            let a, aRoot, b, bRoot =
+                                if prev.VRegId < cur.VRegId then prev.VRegId, prev.IsRoot, cur.VRegId, cur.IsRoot
+                                else cur.VRegId, cur.IsRoot, prev.VRegId, prev.IsRoot
+                            if reported.Add(struct (a, b)) then
+                                onDistinctOverlap a aRoot b bRoot
+                        active.[w] <- prev
+                        w <- w + 1
+                if w < active.Count then
+                    active.RemoveRange(w, active.Count - w)
+                active.Add cur
+            elif not (isNull active) then
+                active.Clear()
+            if cur.End > maxEnd then
+                maxEnd <- cur.End
+
 /// Verify post-RA home assignment invariants across both GPR (`RegClass = 0`) and
 /// FP (`RegClass = 1`) register files, plus stack slots and callee-saved preservation.
 let verifyRegAllocWithFP
@@ -154,6 +223,7 @@ let verifyRegAllocWithFP
     let errs = ResizeArray<PostRaError>()
 
     // 1. Group lifetimes by assigned home (RegHome / FRegHome / StackHome) and verify zero overlap
+    //    via O(S log S) sort-by-Start sweep-line per physical register / FPR / stack slot.
     let byReg = Dictionary<Reg, ResizeArray<VRegLifetimeSpec>>()
     let byFReg = Dictionary<FReg, ResizeArray<VRegLifetimeSpec>>()
     let bySlot = Dictionary<int, ResizeArray<VRegLifetimeSpec>>()
@@ -190,68 +260,30 @@ let verifyRegAllocWithFP
         | true, RematHome
         | false, _ -> ()
 
+    let mutable regOverlapDetected = false
+
     for KeyValue(reg, items) in byReg do
-        for i = 0 to items.Count - 1 do
-            for j = i + 1 to items.Count - 1 do
-                if items.[i].VReg <> items.[j].VReg && intervalsOverlap items.[i].Ranges items.[j].Ranges then
-                    errs.Add(RegisterInterference(funcName, items.[i].VReg.Id, items.[j].VReg.Id, reg))
+        sweepHomeOverlaps items
+            (fun a _ b _ -> errs.Add(RegisterInterference(funcName, a, b, reg)))
+            (fun () -> regOverlapDetected <- true)
 
     for KeyValue(freg, items) in byFReg do
-        for i = 0 to items.Count - 1 do
-            for j = i + 1 to items.Count - 1 do
-                if items.[i].VReg <> items.[j].VReg && intervalsOverlap items.[i].Ranges items.[j].Ranges then
-                    errs.Add(FRegInterference(funcName, items.[i].VReg.Id, items.[j].VReg.Id, freg))
+        sweepHomeOverlaps items
+            (fun a _ b _ -> errs.Add(FRegInterference(funcName, a, b, freg)))
+            (fun () -> regOverlapDetected <- true)
 
     for KeyValue(off, items) in bySlot do
-        for i = 0 to items.Count - 1 do
-            for j = i + 1 to items.Count - 1 do
-                if items.[i].VReg <> items.[j].VReg && intervalsOverlap items.[i].Ranges items.[j].Ranges then
-                    if items.[i].IsRoot <> items.[j].IsRoot then
-                        let rootV, rawV =
-                            if items.[i].IsRoot then items.[i].VReg.Id, items.[j].VReg.Id
-                            else items.[j].VReg.Id, items.[i].VReg.Id
-                        errs.Add(RootNonRootSlotOverlap(funcName, rootV, rawV, off))
-                    else
-                        errs.Add(StackSlotInterference(funcName, items.[i].VReg.Id, items.[j].VReg.Id, off))
+        sweepHomeOverlaps items
+            (fun a aRoot b bRoot ->
+                if aRoot <> bRoot then
+                    let rootV, rawV = if aRoot then a, b else b, a
+                    errs.Add(RootNonRootSlotOverlap(funcName, rootV, rawV, off))
+                else
+                    errs.Add(StackSlotInterference(funcName, a, b, off)))
+            (fun () -> ())
 
-    // Cross-check single-span register lifetimes (both GPR RegClass=0 and FP RegClass=1)
-    // using Rbt.Compiler.Core.RegAlloc.verifyNoInterference
-    let mutable spanCount = 0
-    for lt in lifetimes do
-        match vregHomes.TryGetValue lt.VReg with
-        | true, (RegHome _ | FRegHome _) -> spanCount <- spanCount + lt.Ranges.Length
-        | _ -> ()
-
-    if spanCount > 0 then
-        let coreRanges = DenseMap.createForVRegs spanCount
-        let coreAllocs = DenseMap.createForVRegs spanCount
-        let coreSpills = DenseMap.createForVRegs spanCount
-        let mutable idx = 0
-        for lt in lifetimes do
-            match vregHomes.TryGetValue lt.VReg with
-            | true, RegHome reg ->
-                for struct (s, e) in lt.Ranges do
-                    let vr = VRegId.ofIndex idx
-                    DenseMap.set coreRanges vr
-                        { VReg = vr
-                          Start = InstrId.ofIndex s
-                          End = InstrId.ofIndex e
-                          RegClass = 0 }
-                    DenseMap.set coreAllocs vr (Allocation.Reg (PhysReg.ofIndex (int reg)))
-                    idx <- idx + 1
-            | true, FRegHome freg ->
-                for struct (s, e) in lt.Ranges do
-                    let vr = VRegId.ofIndex idx
-                    DenseMap.set coreRanges vr
-                        { VReg = vr
-                          Start = InstrId.ofIndex s
-                          End = InstrId.ofIndex e
-                          RegClass = 1 }
-                    DenseMap.set coreAllocs vr (Allocation.Reg (PhysReg.ofIndex (int freg)))
-                    idx <- idx + 1
-            | _ -> ()
-        if not (RegAlloc.verifyNoInterference true spanCount coreRanges coreAllocs coreSpills) then
-            errs.Add(CoreRegAllocInterference(funcName, "Rbt.Compiler.Core.RegAlloc.verifyNoInterference reported GPR/FP register overlap"))
+    if regOverlapDetected then
+        errs.Add(CoreRegAllocInterference(funcName, "GPR/FP register span overlap detected by sweep-line verifier"))
 
     // 2. Callee-saved tracking & call-crossing caller-saved tracking across all assigned homes
     let usedVRegSlots = Dictionary<int, int>()

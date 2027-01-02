@@ -2427,20 +2427,64 @@ let private inlineCpsFunctions (dropDeadFunctions: bool) (program: CpsProgram) :
     for i = 0 to funsArr.Length - 1 do
         if reachable.[i] then scanCalls i funsArr.[i].Body
 
-    // Detect whether function `fi` can reach itself in the call graph (avoid inlining recursive/mutual cycles).
-    let isInCycle (start: int) : bool =
-        let visited = System.Collections.Generic.HashSet<int>()
-        let st = System.Collections.Generic.Stack<int>()
-        for nxt in adj.[start] do
-            if visited.Add nxt then st.Push nxt
-        let mutable cyc = false
-        while not cyc && st.Count > 0 do
-            let u = st.Pop()
-            if u = start then cyc <- true
-            else
-                for nxt in adj.[u] do
-                    if visited.Add nxt then st.Push nxt
-        cyc
+    // Detect whether each function belongs to a cycle in the call graph via iterative Tarjan SCC
+    // (O(V+E), no recursion so large call graphs cannot stack-overflow).
+    let inCycle =
+        let n = funsArr.Length
+        let index = Array.create n -1
+        let lowlink = Array.zeroCreate<int> n
+        let onStack = Array.zeroCreate<bool> n
+        let sccStack = System.Collections.Generic.Stack<int>()
+        let sccId = Array.create n -1
+        let sccSizes = ResizeArray<int>()
+        let mutable nextIndex = 0
+        let callNode = System.Collections.Generic.Stack<int>()
+        let callEdge = System.Collections.Generic.Stack<int>()
+        for start = 0 to n - 1 do
+            if index.[start] = -1 then
+                index.[start] <- nextIndex
+                lowlink.[start] <- nextIndex
+                nextIndex <- nextIndex + 1
+                sccStack.Push start
+                onStack.[start] <- true
+                callNode.Push start
+                callEdge.Push 0
+                while callNode.Count > 0 do
+                    let u = callNode.Peek()
+                    let ei = callEdge.Pop()
+                    let edges = adj.[u]
+                    if ei < edges.Count then
+                        callEdge.Push(ei + 1)
+                        let w = edges.[ei]
+                        if index.[w] = -1 then
+                            index.[w] <- nextIndex
+                            lowlink.[w] <- nextIndex
+                            nextIndex <- nextIndex + 1
+                            sccStack.Push w
+                            onStack.[w] <- true
+                            callNode.Push w
+                            callEdge.Push 0
+                        elif onStack.[w] then
+                            if index.[w] < lowlink.[u] then
+                                lowlink.[u] <- index.[w]
+                    else
+                        callNode.Pop() |> ignore
+                        if lowlink.[u] = index.[u] then
+                            let id = sccSizes.Count
+                            let mutable sz = 0
+                            let mutable donePop = false
+                            while not donePop do
+                                let w = sccStack.Pop()
+                                onStack.[w] <- false
+                                sccId.[w] <- id
+                                sz <- sz + 1
+                                if w = u then donePop <- true
+                            sccSizes.Add sz
+                        if callNode.Count > 0 then
+                            let parent = callNode.Peek()
+                            if lowlink.[u] < lowlink.[parent] then
+                                lowlink.[parent] <- lowlink.[u]
+        Array.init n (fun i -> sccSizes.[sccId.[i]] > 1 || adj.[i].Contains i)
 
     let inlineable = System.Collections.Generic.Dictionary<Ident, int>()
     for i = 0 to funsArr.Length - 1 do
@@ -2451,7 +2495,7 @@ let private inlineCpsFunctions (dropDeadFunctions: bool) (program: CpsProgram) :
            && not (keepOutOfLine f.Name)
            && not f.Conv.HasThis && not f.Conv.HasEnv
            && not (hasContifyBlockingForm f.Body)
-           && not (isInCycle i) then
+           && not inCycle.[i] then
             let singleUse = cc = 1 && not (escaped.Contains f.Name)
             let budget = if singleUse then 96L elif cc <= 6 then 28L else 0L
             if budget > 0L && withinNodeBudget budget f.Body then
@@ -2623,7 +2667,7 @@ let private isCpsMutatingBuiltin (name: string) =
 /// constant branch folding, this cancels intermediate Option/Result/tuple/record allocations!
 let private foldCpsConstructors (program: CpsProgram) : CpsProgram * int64 =
     let mutable folded = 0L
-    let foldBody (expr: CpsExpr) : CpsExpr =
+    let foldBody (initialParams: Ident list) (expr: CpsExpr) : CpsExpr =
         let hasCtor =
             existsNode (function
                 | CpsLetPrim(_, CpsSemanticBuiltin sb, _, _) -> isCpsAggregateCtorName sb.Name
@@ -2632,23 +2676,31 @@ let private foldCpsConstructors (program: CpsProgram) : CpsProgram * int64 =
         else
             // Find any duplicate binders (shadowed variables) and any potentially-mutated
             // aggregate roots. Tuples/unions/list_cons are always immutable in F#; records
-            // may contain `mutable` fields, so any record passed to a mutating op, call,
-            // store, closure, or unknown builtin is conservatively marked mutated.
+            // may contain `mutable` fields, so any record passed to a constructor, box,
+            // array, load, mutating op, call, store, closure, or unknown builtin is
+            // conservatively marked mutated, and mutation propagates across all aliases.
             let seenBinders = System.Collections.Generic.HashSet<Ident>()
             let dupBinders = System.Collections.Generic.HashSet<Ident>()
             let mutatedVars = System.Collections.Generic.HashSet<Ident>()
-            let aliasToRoot = System.Collections.Generic.Dictionary<Ident, Ident>()
-            let rec resolveRoot v =
-                match aliasToRoot.TryGetValue v with
-                | true, r when r <> v -> resolveRoot r
-                | _ -> v
+            let aliasAdj = System.Collections.Generic.Dictionary<Ident, ResizeArray<Ident>>()
+            let addAliasEdge a b =
+                if a <> b then
+                    let link x y =
+                        match aliasAdj.TryGetValue x with
+                        | true, list -> list.Add y
+                        | false, _ ->
+                            let list = ResizeArray<Ident>(2)
+                            list.Add y
+                            aliasAdj.[x] <- list
+                    link a b
+                    link b a
             let markMutatedVal = function
-                | CpsVar v ->
-                    mutatedVars.Add v |> ignore
-                    mutatedVars.Add (resolveRoot v) |> ignore
+                | CpsVar v -> mutatedVars.Add v |> ignore
                 | CpsConst _ -> ()
             let noteBinder v =
                 if not (seenBinders.Add v) then dupBinders.Add v |> ignore
+            for p in initialParams do
+                noteBinder p
             let wScan = ExprStack.Rent()
             wScan.Push expr
             while wScan.Count > 0 do
@@ -2656,12 +2708,29 @@ let private foldCpsConstructors (program: CpsProgram) : CpsProgram * int64 =
                 match node with
                 | CpsLetVal(v, CpsVar src, _) ->
                     noteBinder v
-                    if not (aliasToRoot.ContainsKey v) then aliasToRoot.[v] <- resolveRoot src
-                | CpsLetVal(v, _, _) | CpsLetLoad(v, _, _, _, _) | CpsLetAllocBox(v, _, _)
-                | CpsLetLoadBox(v, _, _) | CpsLetEnvGet(v, _, _)
-                | CpsLetJsPropGet(v, _, _, _) | CpsLetJsPropGetDyn(v, _, _, _) | CpsLetJsNewArray(v, _, _)
-                | CpsLetFuncAddr(v, _, _) | CpsLetICGet(v, _, _, _, _) ->
+                    addAliasEdge v src
+                | CpsLetVal(v, _, _)
+                | CpsLetEnvGet(v, _, _)
+                | CpsLetFuncAddr(v, _, _) ->
                     noteBinder v
+                | CpsLetLoad(v, _, _, ptr, _) ->
+                    noteBinder v
+                    markMutatedVal ptr
+                | CpsLetAllocBox(v, initial, _) ->
+                    noteBinder v
+                    markMutatedVal initial
+                | CpsLetLoadBox(v, _, _) ->
+                    noteBinder v
+                | CpsLetJsPropGet(v, obj, _, _) | CpsLetICGet(v, obj, _, _, _) ->
+                    noteBinder v
+                    markMutatedVal obj
+                | CpsLetJsPropGetDyn(v, obj, key, _) ->
+                    noteBinder v
+                    markMutatedVal obj
+                    markMutatedVal key
+                | CpsLetJsNewArray(v, elems, _) ->
+                    noteBinder v
+                    for e in elems do markMutatedVal e
                 | CpsLetMakeClosure(v, _, caps, _) ->
                     noteBinder v
                     for c in caps do markMutatedVal c
@@ -2669,14 +2738,13 @@ let private foldCpsConstructors (program: CpsProgram) : CpsProgram * int64 =
                     noteBinder v
                     match prim with
                     | CpsSemanticBuiltin sb ->
-                        if isCpsMutatingBuiltin sb.Name then
-                            for a in args do markMutatedVal a
-                        elif not (isCpsAggregateCtorName sb.Name)
-                             && (tryCpsProjectionSlot "fsharp_record_new:" sb.Name args).IsNone
-                             && sb.Name <> "fsharp_union_tag"
-                             && sb.Name <> "fsharp_private_union_tag"
-                             && sb.Name <> "fsharp_list_head"
-                             && sb.Name <> "fsharp_list_tail" then
+                        let isPureProjection =
+                            (tryCpsProjectionSlot "fsharp_record_new:" sb.Name args).IsSome
+                            || sb.Name = "fsharp_union_tag"
+                            || sb.Name = "fsharp_private_union_tag"
+                            || sb.Name = "fsharp_list_head"
+                            || sb.Name = "fsharp_list_tail"
+                        if not isPureProjection then
                             for a in args do markMutatedVal a
                     | CpsOp _ -> ()
                     | _ ->
@@ -2711,6 +2779,19 @@ let private foldCpsConstructors (program: CpsProgram) : CpsProgram * int64 =
                 | _ -> ()
                 pushChildren wScan.Push node
             ExprStack.Return wScan
+
+            // Propagate mutatedVars to a fixpoint across all undirected alias edges.
+            if mutatedVars.Count > 0 && aliasAdj.Count > 0 then
+                let mutStack = System.Collections.Generic.Stack<Ident>()
+                for v in mutatedVars do mutStack.Push v
+                while mutStack.Count > 0 do
+                    let u = mutStack.Pop()
+                    match aliasAdj.TryGetValue u with
+                    | true, neighbors ->
+                        for w in neighbors do
+                            if mutatedVars.Add w then
+                                mutStack.Push w
+                    | false, _ -> ()
 
             // Scoped top-down rewrite with explicit stack.
             // Tracks both fresh aggregate constructors (`env`) and known constants (`constEnv`)
@@ -2905,8 +2986,13 @@ let private foldCpsConstructors (program: CpsProgram) : CpsProgram * int64 =
             ExprStack.Return results
             Pooled<_>.Return work
             out
-    let result = mapProgramBodies foldBody program
-    result, folded
+    let newFuns =
+        program.Functions
+        |> List.map (fun f ->
+            let b' = foldBody f.Params f.Body
+            if obj.ReferenceEquals(b', f.Body) then f else { f with Body = b' })
+    let newMain = foldBody [] program.Main
+    { Functions = newFuns; Main = newMain }, folded
 
 let optionsFromEnvironment () =
     { AdminContinuations = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_ADMIN") <> "0"
@@ -2918,11 +3004,11 @@ let optionsFromEnvironment () =
       FoldConstantBranches = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_FOLD_BRANCHES") <> "0"
       PurePrimitiveDce = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_PRIM_DCE") <> "0"
       RemoveUnusedContinuations = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_UNUSED_CONTS") <> "0"
-      ContifyFunctions = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_CONTIFY") <> "0"
-      InlineFunctions = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_INLINE_FUNS") <> "0"
+      ContifyFunctions = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_CONTIFY") = "1"
+      InlineFunctions = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_INLINE_FUNS") = "1"
       DropDeadFunctions = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_DROP_DEAD_FUNS") = "1"
-      CommuteContinuations = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_COMMUTE") <> "0"
-      FoldConstructors = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_FOLD_CTORS") <> "0"
+      CommuteContinuations = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_COMMUTE") = "1"
+      FoldConstructors = System.Environment.GetEnvironmentVariable("JS_CPS_OPT_FOLD_CTORS") = "1"
       VerifyAfterEveryPass = System.Environment.GetEnvironmentVariable("JS_CPS_VERIFY") = "1"
       MaxIterations =
         match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("JS_CPS_OPT_MAX_ITERATIONS")) with

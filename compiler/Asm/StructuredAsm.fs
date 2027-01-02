@@ -585,6 +585,10 @@ let private isColdName (name: string) : bool =
     || containsAsciiCI name "err_"
     || containsAsciiCI name "_err"
     || containsAsciiCI name "bad"
+    || containsAsciiCI name "miss"
+    || containsAsciiCI name "fallback"
+    || containsAsciiCI name "gc_trampoline"
+    || containsAsciiCI name "heap_exhausted"
 
 let private isNegatableCond (c: Cond) : bool =
     match Cond.normalize c with
@@ -611,11 +615,14 @@ let private blockPlacement (func: CFunc) (isRoot: bool[]) : BlockOrder =
 
     // Classify cold blocks (rt_gc, rt_oom, panic, bounds-fail, throw, slow paths)
     let isCold = Array.zeroCreate<bool> n
+    let isColdTarget = Array.zeroCreate<bool> n
     if hotColdLayoutEnabled then
         for kv in func.LabelMap do
             let bi = kv.Value
-            if bi >= 0 && bi < n && not isRoot.[bi] && isColdName kv.Key then
-                isCold.[bi] <- true
+            if bi >= 0 && bi < n && isColdName kv.Key then
+                isColdTarget.[bi] <- true
+                if not isRoot.[bi] then
+                    isCold.[bi] <- true
         for bi = 0 to n - 1 do
             if not isRoot.[bi] && not isCold.[bi] then
                 let insns = func.Blocks.[bi].Insns
@@ -624,39 +631,9 @@ let private blockPlacement (func: CFunc) (isRoot: bool[]) : BlockOrder =
                     match insns.[i] with
                     | CCallExternalSym sym when isColdName sym -> isCold.[bi] <- true
                     | CCallSym sym when isColdName sym -> isCold.[bi] <- true
-                    | CSafepointMark _ ->
-                        // Only treat safepoint-only slow paths (not loop headers/normal call blocks)
-                        // as cold if their label already suggested cold OR they have no back-edges;
-                        // handled below via sibling branch call asymmetry!
-                        ()
+                    | CCallLabel target when target >= 0 && target < n && isColdTarget.[target] -> isCold.[bi] <- true
                     | _ -> ()
                     i <- i + 1
-        // Also identify sibling-call cold arms: if a conditional branch has one arm that calls
-        // (or has a safepoint) and the other arm does NOT call, and the calling arm doesn't jump
-        // to itself, mark the calling arm cold ONLY if it's a single-predecessor slow path
-        // (e.g., inline GC trigger / bounds-fail / IC miss).
-        let inDeg = Array.zeroCreate<int> n
-        for bi = 0 to n - 1 do
-            match func.Blocks.[bi].Term with
-            | Some (CJmp t) when t >= 0 && t < n -> inDeg.[t] <- inDeg.[t] + 1
-            | Some (CJcc(_, t, f)) ->
-                if t >= 0 && t < n then inDeg.[t] <- inDeg.[t] + 1
-                if f >= 0 && f < n then inDeg.[f] <- inDeg.[f] + 1
-            | Some (CJumpTable(_, _, _, tgts)) ->
-                for k = 0 to tgts.Length - 1 do
-                    let t = tgts.[k]
-                    if t >= 0 && t < n then inDeg.[t] <- inDeg.[t] + 1
-            | _ -> ()
-        for bi = 0 to n - 1 do
-            match func.Blocks.[bi].Term with
-            | Some (CJcc(_, t, f)) when t >= 0 && t < n && f >= 0 && f < n && t <> f ->
-                let tc = calls t
-                let fc = calls f
-                if fc && not tc && not isRoot.[f] && inDeg.[f] = 1 then
-                    isCold.[f] <- true
-                elif tc && not fc && not isRoot.[t] && inDeg.[t] = 1 then
-                    isCold.[t] <- true
-            | _ -> ()
 
     // Iterative Hot-First / Cold-Tail DFS ordering per placement root!
     // Keeping hot blocks contiguous per root (including hot loop bodies) and
@@ -703,7 +680,7 @@ let private blockPlacement (func: CFunc) (isRoot: bool[]) : BlockOrder =
                     | Some (CJcc(cond, t, f))
                         when hotColdLayoutEnabled && not visited.[t] && not isRoot.[t]
                              && isNegatableCond cond
-                             && ((isCold.[f] && not isCold.[t]) || (calls f && not (calls t))) ->
+                             && (isCold.[f] && not isCold.[t]) ->
                         // Invert branch so the HOT arm `t` becomes the fall-through (`f` slot)!
                         func.Blocks.[idx].Term <- Some(CJcc(Cond.negate cond, f, t))
                         diagHotFallthroughInversions <- diagHotFallthroughInversions + 1L

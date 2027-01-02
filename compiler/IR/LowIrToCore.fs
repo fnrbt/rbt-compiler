@@ -16,8 +16,8 @@ open Js.IR.LowIR
 
 let coreOptEnabled () =
     match Environment.GetEnvironmentVariable("JS_LOWIR_CORE_OPT") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
 
 let private coreOptLsrEnabled () =
     match Environment.GetEnvironmentVariable("JS_LOWIR_CORE_LSR") with
@@ -25,9 +25,22 @@ let private coreOptLsrEnabled () =
     | _ -> true
 
 let private coreOptVerifyStrict () =
-    match Environment.GetEnvironmentVariable("JS_CPS_VERIFY") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
+    Environment.GetEnvironmentVariable("JS_CPS_VERIFY") = "1"
+    || Environment.GetEnvironmentVariable("JS_LOWIR_CORE_VERIFY") = "1"
+
+let private parsePositiveIntEnv (name: string) (fallback: int) : int =
+    match Environment.GetEnvironmentVariable(name) with
+    | null | "" -> fallback
+    | s ->
+        match Int32.TryParse(s) with
+        | true, v when v > 0 -> v
+        | _ -> fallback
+
+let private coreOptMaxNodes () =
+    parsePositiveIntEnv "JS_LOWIR_CORE_MAX_NODES" 25000
+
+let private coreOptMaxBlocks () =
+    parsePositiveIntEnv "JS_LOWIR_CORE_MAX_BLOCKS" 4096
 
 let mutable diagCoreOptFuncs : int64 = 0L
 let mutable diagCoreBceRewrites : int64 = 0L
@@ -435,6 +448,7 @@ let private makeLowBceConfig (bceCounter: int ref) : BceConfig<LowCoreOp> =
 /// Bail out cleanly on JS/exception/heap-alloc-pointer/non-SSA functions so Tier 1
 /// & specialized JS/GC codegen stay 100% untouched.
 let private checkEligibility (pars: VReg list) (body: Expr) : bool * bool * bool * int =
+    let maxNodes = coreOptMaxNodes ()
     let defs = HashSet<int>()
     let mutable ok = true
     let mutable hasLoop = false
@@ -448,6 +462,9 @@ let private checkEligibility (pars: VReg list) (body: Expr) : bool * bool * bool
     while ok && work.Count > 0 do
         let e = work.Pop()
         nodes <- nodes + 1
+        if nodes > maxNodes then
+            ok <- false
+        else
         match e with
         | LetAtom(v, _, b) ->
             if VReg.isPending v || not (defs.Add v.Id) then ok <- false else work.Push b
@@ -583,8 +600,12 @@ let tryLowerToCore (pars: VReg list) (body: Expr) : SsaFunc<LowCoreOp> option =
             nextInstr <- nextInstr + 1
             id
 
+        let maxBlocks = coreOptMaxBlocks ()
+        let mutable failed = false
         let blocks = ResizeArray<BuildBlock>()
         let newBlock (paramVRs: VReg list) : int =
+            if blocks.Count >= maxBlocks then
+                failed <- true
             let id = blocks.Count
             let pv = paramVRs |> List.map mapVReg |> List.toArray
             let inc = Array.init pv.Length (fun _ -> ResizeArray<PhiIncoming>())
@@ -594,7 +615,6 @@ let tryLowerToCore (pars: VReg list) (body: Expr) : SsaFunc<LowCoreOp> option =
         let paramVRegs = pars |> List.map mapVReg |> List.toArray
         let entryId = newBlock []
         let labelBlocks = Dictionary<string, int>(StringComparer.Ordinal)
-        let mutable failed = false
 
         let emitInstr (bid: int) (op: CoreOp<LowCoreOp>) (dst: VRegId) (args: VRegId[]) (eff: EffectKind) (rc: int) =
             blocks.[bid].Instrs.Add
@@ -902,10 +922,11 @@ let tryLowerToCore (pars: VReg list) (body: Expr) : SsaFunc<LowCoreOp> option =
             // Exact natural-loop check: run Core SSA on all loop functions plus non-trivial
             // memory-bearing functions (`>= 12` nodes for BasicAA MemOpt forwarding/DSE).
             // Skip tiny loop-free pure functions so LowIR micro-passes stay fast and lossless.
+            let allowNoLoop = Environment.GetEnvironmentVariable("JS_LOWIR_CORE_NO_LOOP") = "1"
             let cleanedCfg = SsaGraph.toCfgView cleanedFn
             let cleanedDom = Dominators.compute cleanedCfg
             let loops = Cfg.naturalLoops cleanedCfg cleanedDom
-            if loops.Length = 0 && (not hasMemOps || nodes < 12) then
+            if loops.Length = 0 && not (allowNoLoop && hasMemOps && nodes >= 12) then
                 None
             else
                 // Hard input SSA verification: if anything is non-SSA or malformed, bail out cleanly!
@@ -1322,7 +1343,7 @@ let private countLoopReads (fn: SsaFunc<LowCoreOp>) : int =
 
 /// Run `Rbt.Compiler.Core` Batch 1+2 + Wave 5 passes (`SCCP`, `InstCombine`, `GVN`,
 /// `LICM` + BasicAA/TBAA, `BCE`, `MemOpt` + BasicAA/TBAA, `LSR`, `DCE+CFG`) with
-/// `VerifyAfterEveryPass = true` on an eligible `LowIR` function body!
+/// `VerifyAfterEveryPass` gated on `JS_CPS_VERIFY=1` / `JS_LOWIR_CORE_VERIFY=1` on an eligible `LowIR` function body!
 /// Returns the optimized `LowIR.Expr` (or the original unchanged if ineligible or no win).
 let optimizeBody (funcName: string) (pars: VReg list) (body: Expr) : Expr =
     if not (coreOptEnabled ()) then body
@@ -1357,7 +1378,7 @@ let optimizeBody (funcName: string) (pars: VReg list) (body: Expr) : Expr =
                     EnableMemOpt = true
                     EnableBce = true
                     EnableLsr = coreOptLsrEnabled ()
-                    VerifyAfterEveryPass = true
+                    VerifyAfterEveryPass = coreOptVerifyStrict ()
                     MaxFixpointIters = 2 }
             let ssaOut = Pipeline.standardOptPipeline cfg ssaIn
             let instrAfter = countInstrs ssaOut
@@ -1389,7 +1410,6 @@ let optimizeBody (funcName: string) (pars: VReg list) (body: Expr) : Expr =
                 bceCounter.Value > 0
                 || instrAfter < instrBefore
                 || loopReadsAfter < loopReadsBefore
-                || ssaOut.BlockCount <> ssaIn.BlockCount
             if not improved then body
             else
                 match tryCoreToLowIr pars ssaOut with

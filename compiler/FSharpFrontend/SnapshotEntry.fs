@@ -149,5 +149,14 @@ let compileEntryForSnapshot (inputs: string[]) (entryName: string) : int64 =
     let addr =
         withFSharpWholeProgramGate (fun wholeProgram ->
             let optimizationContract = fsharpOptimizationContract wholeProgram
-            Js.Compile.Compile.compileIRToMachineCodeWithOptimizationContractAndConvention optimizationContract backend jit true guarded)
+            if wholeProgram then
+                let prevKeepLive = CpsOptimize.keepLive
+                try
+                    CpsOptimize.keepLive <- (fun (id: Js.IR.Ident.Ident) ->
+                        (not (isNull id.Name) && isPinnedFSharpEntry id.Name) || prevKeepLive id)
+                    Js.Compile.Compile.compileIRToMachineCodeWithOptimizationContractAndConvention optimizationContract backend jit true guarded
+                finally
+                    CpsOptimize.keepLive <- prevKeepLive
+            else
+                Js.Compile.Compile.compileIRToMachineCodeWithOptimizationContractAndConvention optimizationContract backend jit true guarded)
     int64 addr

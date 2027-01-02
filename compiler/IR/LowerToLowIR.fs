@@ -667,6 +667,11 @@ let private computeDirectCallAbiCandidates (prog: LProgram) =
             | _ -> ()
     result
 
+let private stackBoxesEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_LOWIR_STACK_BOXES") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+
 let private analyzeNonEscapingBoxes (pars: Ident list) (expr: LExpr) : System.Collections.Generic.HashSet<Ident> * System.Collections.Generic.HashSet<Ident> =
     let roBoxes = System.Collections.Generic.HashSet<Ident>()
     let stackBoxes = System.Collections.Generic.HashSet<Ident>()
@@ -679,25 +684,35 @@ let private analyzeNonEscapingBoxes (pars: Ident list) (expr: LExpr) : System.Co
     if not hasBox || touchesAllocPtr then roBoxes, stackBoxes
     else
         let analysis = Linearity.analyzeExpr pars expr
+        let isRawKind = function
+            | ValueSome (ValueKind.Int | ValueKind.Float | ValueKind.RawAddr) -> true
+            | _ -> false
+        let isRawValue = function
+            | LVar x -> isRawKind (Ident.kind x)
+            | LConst _ -> false
         let isNonRootValue = function
             | LConst c -> c = 0L || (c &&& 7L) <> 0L
-            | LVar x ->
-                match Ident.kind x with
-                | ValueSome (ValueKind.Int | ValueKind.Float | ValueKind.RawAddr) -> true
-                | _ -> false
+            | LVar x -> isRawKind (Ident.kind x)
         let aliased = System.Collections.Generic.HashSet<Ident>()
         let hasRootStore = System.Collections.Generic.HashSet<Ident>()
+        let hasRawStore = System.Collections.Generic.HashSet<Ident>()
+        let hasNonRawLoad = System.Collections.Generic.HashSet<Ident>()
         let initByBox = System.Collections.Generic.Dictionary<Ident, LValue>()
         iterLExpr (fun node ->
             match node with
             | LLetAllocBox(v, init, _) ->
                 initByBox.[v] <- init
                 if not (isNonRootValue init) then hasRootStore.Add v |> ignore
+                if isRawValue init then hasRawStore.Add v |> ignore
             | LLetVal(_, LVar src, _) ->
                 aliased.Add src |> ignore
             | LStoreBox(LVar bx, v, _) ->
                 if not (isNonRootValue v) then hasRootStore.Add bx |> ignore
+                if isRawValue v then hasRawStore.Add bx |> ignore
+            | LLetLoadBox(var, LVar bx, _) ->
+                if not (isRawKind (Ident.kind var)) then hasNonRawLoad.Add bx |> ignore
             | _ -> ()) expr
+        let allowStackBoxes = stackBoxesEnabled ()
         for kv in initByBox do
             let bx = kv.Key
             let initVal = kv.Value
@@ -710,7 +725,9 @@ let private analyzeNonEscapingBoxes (pars: Ident list) (expr: LExpr) : System.Co
                         | LVar iv -> not (analysis.DuplicateBinders.Contains iv)
                     if info.IsReadOnly && initSafe then
                         roBoxes.Add bx |> ignore
-                    elif not (hasRootStore.Contains bx) then
+                    elif allowStackBoxes
+                         && not (hasRootStore.Contains bx)
+                         && not (hasRawStore.Contains bx && hasNonRawLoad.Contains bx) then
                         stackBoxes.Add bx |> ignore
                 | _ -> ()
         roBoxes, stackBoxes
@@ -910,17 +927,23 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                                 Low.HeapStore(W32, Low.Vreg vreg, BoxLayout.ValueOffset, initAtom, b)))))))
                         cur <- body
                 | LLetLoadBox(var, box, body) ->
-                    let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Value)
                     match box with
                     | LVar bx when ctx.ReadOnlyBoxValues.ContainsKey bx ->
+                        let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Value)
                         let initAtom = ctx.ReadOnlyBoxValues.[bx]
                         frames.Add(fun b -> Low.LetAtom(vreg, initAtom, b))
                         cur <- body
                     | LVar bx when ctx.StackBoxes.Contains bx ->
+                        let vreg =
+                            bindVar ctx var (fun id ->
+                                match Ident.kind var with
+                                | ValueSome k -> Low.VReg.stated id k
+                                | ValueNone -> Low.VReg.stated id ValueKind.Value)
                         let boxAtom = lowerValue ctx box
                         frames.Add(fun b -> Low.LetLoad(vreg, W64, boxAtom, b))
                         cur <- body
                     | _ ->
+                        let vreg = bindVar ctx var (fun id -> Low.VReg.stated id ValueKind.Value)
                         let boxAtom = lowerValue ctx box
                         frames.Add(fun b -> Low.LetHeapLoad(vreg, W32, boxAtom, BoxLayout.ValueOffset, b))
                         cur <- body

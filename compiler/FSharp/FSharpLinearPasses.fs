@@ -2355,9 +2355,7 @@ let mutable lastWorkerWrapperStats : WorkerWrapperStats =
     { WorkersCreated = 0L; CallSitesUnboxed = 0L; ParamsUnboxed = 0L }
 
 let private workerWrapperEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_LINEAR_WORKER_WRAPPER") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
+    System.Environment.GetEnvironmentVariable("JS_LINEAR_WORKER_WRAPPER") = "1"
 
 type private WwSlotSpec = {
     Slot: int64

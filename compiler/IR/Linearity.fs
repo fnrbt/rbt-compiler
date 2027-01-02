@@ -1178,33 +1178,80 @@ let analyzeProgram (prog: LProgram) : ProgramLinearityAnalysis =
     for f in prog.Functions do scanFuncEscapes f.Body
     scanFuncEscapes prog.Main
 
+    // Build reverse call graph (callee -> callers) so the bounded fixpoint only re-analyzes
+    // functions whose callee summaries actually changed.
+    let funsArr = List.toArray prog.Functions
+    let funIdx = Dictionary<Ident, int>(funsArr.Length)
+    for fi = 0 to funsArr.Length - 1 do
+        funIdx.[funsArr.[fi].Name] <- fi
+    let callers = Array.init funsArr.Length (fun _ -> ResizeArray<int>())
+    for fi = 0 to funsArr.Length - 1 do
+        let seen = HashSet<int>()
+        iterLExpr (function
+            | LCall(_, callee, _, _) ->
+                match funIdx.TryGetValue callee with
+                | true, ci ->
+                    if seen.Add ci then callers.[ci].Add fi
+                | false, _ -> ()
+            | _ -> ()) funsArr.[fi].Body
+
     // Seed parameter escape summaries optimistically as LocalNonEscaping (monotone upward!).
-    let paramEscapes = Dictionary<Ident, EscapeState[]>()
-    for f in prog.Functions do
+    let paramEscapes = Dictionary<Ident, EscapeState[]>(funsArr.Length)
+    for f in funsArr do
         let initial =
             if f.Conv.HasThis || f.Conv.HasEnv then Array.create f.Params.Length EscapeState.Escaping
             else Array.create f.Params.Length EscapeState.LocalNonEscaping
         paramEscapes.[f.Name] <- initial
 
-    let funcAnalyses = Dictionary<Ident, LinearityAnalysis>()
+    let funcAnalyses = Dictionary<Ident, LinearityAnalysis>(funsArr.Length)
+    let mutable dirty = Array.create funsArr.Length true
     let mutable changed = true
     let mutable round = 0
     while changed && round < 8 do
         changed <- false
         round <- round + 1
-        for f in prog.Functions do
-            let an = analyzeExprCore (Some paramEscapes) f.Params f.Body
-            funcAnalyses.[f.Name] <- an
-            let summary = paramEscapes.[f.Name]
-            f.Params |> List.iteri (fun i p ->
-                let pEsc =
-                    match an.Bindings.TryGetValue p with
-                    | true, info -> info.Escape
-                    | false, _ -> EscapeState.Escaping
-                let joined = joinEscape summary.[i] pEsc
-                if joined <> summary.[i] then
-                    summary.[i] <- joined
-                    changed <- true)
+        let nextDirty = Array.create funsArr.Length false
+        for fi = 0 to funsArr.Length - 1 do
+            if dirty.[fi] then
+                let f = funsArr.[fi]
+                let an = analyzeExprCore (Some paramEscapes) f.Params f.Body
+                funcAnalyses.[f.Name] <- an
+                let summary = paramEscapes.[f.Name]
+                let mutable summaryChanged = false
+                f.Params |> List.iteri (fun i p ->
+                    let pEsc =
+                        match an.Bindings.TryGetValue p with
+                        | true, info -> info.Escape
+                        | false, _ -> EscapeState.Escaping
+                    let joined = joinEscape summary.[i] pEsc
+                    if joined <> summary.[i] then
+                        summary.[i] <- joined
+                        summaryChanged <- true)
+                if summaryChanged then
+                    for callerIdx in callers.[fi] do
+                        if not nextDirty.[callerIdx] then
+                            nextDirty.[callerIdx] <- true
+                            changed <- true
+        dirty <- nextDirty
+    // If the bounded fixpoint did not converge, conservatively promote all remaining
+    // parameter summaries to Escaping and refresh only callers whose callees changed
+    // so deep (>= 9-hop) call chains can never under-approximate escape.
+    if changed then
+        let refreshDirty = Array.create funsArr.Length false
+        for fi = 0 to funsArr.Length - 1 do
+            let summary = paramEscapes.[funsArr.[fi].Name]
+            let mutable promoted = false
+            for i = 0 to summary.Length - 1 do
+                if summary.[i] <> EscapeState.Escaping then
+                    summary.[i] <- EscapeState.Escaping
+                    promoted <- true
+            if promoted then
+                for callerIdx in callers.[fi] do
+                    refreshDirty.[callerIdx] <- true
+        for fi = 0 to funsArr.Length - 1 do
+            if refreshDirty.[fi] then
+                let f = funsArr.[fi]
+                funcAnalyses.[f.Name] <- analyzeExprCore (Some paramEscapes) f.Params f.Body
     let mainAnalysis = analyzeExprCore (Some paramEscapes) [] prog.Main
     { Functions = funcAnalyses
       Main = mainAnalysis

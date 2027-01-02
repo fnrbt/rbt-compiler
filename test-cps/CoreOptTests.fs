@@ -2673,6 +2673,51 @@ let private testWave2DceCfgTwoBlockSelfLoopPhiPreservation () =
          && rDce.RetVal = Some (ConstVal.CInt 88L)
          && rOpt.RetVal = Some (ConstVal.CInt 88L))
 
+let private testDceCfgBatchedScaleLinear () =
+    // Build 3,000-block straight-line merge chain + 3,000 empty forwarding blocks fanning into a join block.
+    // The old O(B^2) cleanupCfg ran one block per full RPO+coalesce/substitute round and took tens of seconds.
+    // Layout:
+    //   0 .. (fanLen - 1): decision spine, each branches to (fanLen + k) or (k + 1) [last falls to join]
+    //   fanLen .. (2 * fanLen - 1): empty forwarding blocks, each Jumps to `join`
+    //   join = 2 * fanLen: jumps to `cStart`
+    //   cStart .. (cStart + chainLen - 1): straight-line chain of `acc = acc + 1` blocks
+    //   finalExit = cStart + chainLen: returns acc
+    let chainLen = 3000
+    let fanLen = 3000
+    let join = 2 * fanLen
+    let cStart = join + 1
+    let finalExit = cStart + chainLen
+    let b = FuncBuilder(mockTraits, finalExit + 1)
+    let p0 = b.Param()
+    let one = b.Emit(0, Const (ConstVal.CInt 1L), [||])
+    let cmpOne = b.Emit(0, CmpEq, [| p0; one |])
+    for k = 0 to fanLen - 1 do
+        let fwd = fanLen + k
+        let nextSpine = if k + 1 < fanLen then k + 1 else join
+        if k > 0 then
+            let _ = b.Emit(k, Add, [| p0; one |])
+            ()
+        b.Term(k, Branch(cmpOne, BlockId.ofIndex fwd, BlockId.ofIndex nextSpine))
+        b.Term(fwd, Jump (BlockId.ofIndex join))
+    b.Term(join, Jump (BlockId.ofIndex cStart))
+    let mutable sumV = p0
+    for j = 0 to chainLen - 1 do
+        let blkIdx = cStart + j
+        let nextBlk = blkIdx + 1
+        sumV <- b.Emit(blkIdx, Add, [| sumV; one |])
+        b.Term(blkIdx, Jump (BlockId.ofIndex nextBlk))
+    b.Term(finalExit, Return (ValueSome sumV))
+
+    let scaleFn = b.Build(0)
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let opt = DceCfg.cleanupCfg DceCfg.defaultConfig scaleFn
+    sw.Stop()
+    let liveBlocks = Cfg.rpo (SsaGraph.toCfgView opt)
+    let verifyOk = SsaGraph.verifyDetailed opt |> List.isEmpty
+    let r = evalSsaFunc mockTraits opt [| ConstVal.CInt 42L |] [||]
+    expect (sprintf "Scale Regression: DceCfg batched cleanupCfg collapses %d-chain + %d-fan in %dms (live=%d)" chainLen fanLen sw.ElapsedMilliseconds liveBlocks.Length)
+        (verifyOk && liveBlocks.Length <= fanLen + 2 && sw.ElapsedMilliseconds < 2000L && r.RetVal = Some (ConstVal.CInt (42L + int64 chainLen)))
+
 let runAll () : int =
     printfn "\n  Rbt.Compiler.Core SSA Opt / Schedule / RegAlloc Tests"
     testSccpBranchAndPhiFolding ()
@@ -2708,3 +2753,4 @@ let runAll () : int =
     + testWave1Bug5ExactFloatHashSignedZeroAndFma ()
     + testWave1SsaVerifierDetailedAndPipelineEnforcement ()
     + testWave2DceCfgTwoBlockSelfLoopPhiPreservation ()
+    + testDceCfgBatchedScaleLinear ()

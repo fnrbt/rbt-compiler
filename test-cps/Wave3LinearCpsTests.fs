@@ -443,14 +443,54 @@ let private testCommutingConversionAndCtorFusion () =
     let optMut, _ = optimizeProgramWithOptions fullWave3CpsOptions mutRecProg
     let mutReadLeft = countCpsNodes (function CpsLetPrim(_, CpsSemanticBuiltin sb, _, _) when sb.Name = "fsharp_private_immutable_field_get_raw" -> true | _ -> false) optMut.Main
 
+    // Regression 1: mutable record wrapped in an immutable tuple and passed to a call MUST NOT fold!
+    let recWrap = genR "recWrap"
+    let pairVar = genR "pairVar"
+    let mutatePairFn = genI "mutate_pair"
+    let kAfterCall = genI "kAfterCall"
+    let callIgnored = genI "callIgnored"
+    let wrapRead = genI "wrapRead"
+    let mutWrapProg : CpsProgram =
+        { Functions = []
+          Main =
+            CpsLetPrim(recWrap, fsharpCpsBuiltin "fsharp_record_new:MutBox:gc=0", [CpsConst 10L],
+            CpsLetPrim(pairVar, fsharpCpsBuiltin "fsharp_tuple_new:gc=1", [CpsVar recWrap; CpsConst 0L],
+            CpsLetCont(kAfterCall, [callIgnored], CpsConvert.OneShot,
+                CpsLetPrim(wrapRead, fsharpCpsBuiltin "fsharp_compact_field_get", [CpsVar recWrap; CpsConst 0L],
+                CpsHalt(CpsVar wrapRead)),
+                CpsAppFun(mutatePairFn, [CpsVar pairVar], kAfterCall)))) }
+    let optMutWrap, _ = optimizeProgramWithOptions fullWave3CpsOptions mutWrapProg
+    let mutWrapReadLeft = countCpsNodes (function CpsLetPrim(_, CpsSemanticBuiltin sb, _, _) when sb.Name = "fsharp_compact_field_get" -> true | _ -> false) optMutWrap.Main
+
+    // Regression 2: mutable record aliased and mutated in a CpsLetCont visited before its alias binding MUST NOT fold!
+    let recAlias = genR "recAlias"
+    let aliasVar = genR "aliasVar"
+    let kMut = genI "kMut"
+    let aliasSetRes = genI "aliasSetRes"
+    let aliasRead = genI "aliasRead"
+    let mutAliasProg : CpsProgram =
+        { Functions = []
+          Main =
+            CpsLetPrim(recAlias, fsharpCpsBuiltin "fsharp_record_new:MutBox:gc=0", [CpsConst 10L],
+            CpsLetCont(kMut, [], CpsConvert.OneShot,
+                CpsLetPrim(aliasSetRes, fsharpCpsBuiltin "fsharp_private_field_set_unchecked", [CpsVar aliasVar; CpsConst 0L; CpsConst 99L],
+                CpsLetPrim(aliasRead, fsharpCpsBuiltin "fsharp_compact_field_get", [CpsVar recAlias; CpsConst 0L],
+                CpsHalt(CpsVar aliasRead))),
+                CpsLetVal(aliasVar, CpsVar recAlias,
+                CpsAppCont(kMut, [])))) }
+    let optMutAlias, _ = optimizeProgramWithOptions fullWave3CpsOptions mutAliasProg
+    let mutAliasReadLeft = countCpsNodes (function CpsLetPrim(_, CpsSemanticBuiltin sb, _, _) when sb.Name = "fsharp_compact_field_get" -> true | _ -> false) optMutAlias.Main
+
     let ok =
         stats.CommutingConversions >= 1L
         && stats.ConstructorsFolded >= 2L
         && ctorsLeft = 0 && tagsLeft = 0 && getsLeft = 0
         && mutReadLeft = 1
+        && mutWrapReadLeft = 1
+        && mutAliasReadLeft = 1
     if not ok then
-        printfn "  [diag-commute] commute=%d folded=%d ctors=%d tags=%d gets=%d mutRead=%d"
-            stats.CommutingConversions stats.ConstructorsFolded ctorsLeft tagsLeft getsLeft mutReadLeft
+        printfn "  [diag-commute] commute=%d folded=%d ctors=%d tags=%d gets=%d mutRead=%d mutWrap=%d mutAlias=%d"
+            stats.CommutingConversions stats.ConstructorsFolded ctorsLeft tagsLeft getsLeft mutReadLeft mutWrapReadLeft mutAliasReadLeft
     expect "Commuting conversion + ctor fusion eliminates 100% of Option allocs/tags/gets while keeping mutable records sound" ok
 
 // ============================================================================
@@ -458,6 +498,9 @@ let private testCommutingConversionAndCtorFusion () =
 // ============================================================================
 
 let private testWorkerWrapperUnboxing () =
+    let prevWw = System.Environment.GetEnvironmentVariable("JS_LINEAR_WORKER_WRAPPER")
+    System.Environment.SetEnvironmentVariable("JS_LINEAR_WORKER_WRAPPER", "1")
+    try
     let wwPass =
         Js.FSharpBackend.LinearPasses.programPasses
         |> List.find (fun p -> p.Name = "fsharp-worker-wrapper-unboxing")
@@ -512,6 +555,8 @@ let private testWorkerWrapperUnboxing () =
     expect "Worker/Wrapper unboxes non-escaping tuple params into scalar worker args and preserves escaping params"
         (statsPos.WorkersCreated >= 1L && statsPos.CallSitesUnboxed = 2L && statsPos.ParamsUnboxed >= 1L && workerExists
          && statsNeg.WorkersCreated = 0L)
+    finally
+        System.Environment.SetEnvironmentVariable("JS_LINEAR_WORKER_WRAPPER", prevWw)
 
 // ============================================================================
 // 5. Non-Escaping Stack Allocation (LetStackAlloc) & Read-Only Box Forwarding

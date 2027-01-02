@@ -365,21 +365,25 @@ module DceCfg =
             let mutable threadedAny = true
             while threadedAny do
                 threadedAny <- false
+                let mutable touchedPhi = false
                 let curCfg = SsaGraph.toCfgView cur
                 let preds = Cfg.computePreds curCfg
                 let order = Cfg.rpo curCfg
                 let entryIdx = BlockId.index cur.Entry
+                let removed = Array.zeroCreate<byte> n
+                let dirtyPreds = Array.zeroCreate<byte> n
                 let mutable idx = 0
-                while not threadedAny && idx < order.Length do
+                while idx < order.Length do
                     let bId = order.[idx]
                     let bi = BlockId.index bId
-                    if bi <> entryIdx then
+                    if bi <> entryIdx && removed.[bi] = 0uy && dirtyPreds.[bi] = 0uy then
                         match DenseMap.tryGet cur.Blocks bId with
                         | ValueSome bBlk when bBlk.Phis.Length = 0 && bBlk.Instrs.Length = 0 ->
                             match bBlk.Term with
-                            | Jump tId when BlockId.index tId <> bi ->
+                            | Jump tId when BlockId.index tId <> bi && removed.[BlockId.index tId] = 0uy ->
+                                let ti = BlockId.index tId
                                 match DenseMap.tryGet cur.Blocks tId with
-                                | ValueSome tBlk ->
+                                | ValueSome tBlk when not (tBlk.Phis.Length > 0 && dirtyPreds.[ti] <> 0uy) ->
                                     let bPreds = DenseMap.getOr preds bId emptyBlocks
                                     let tPreds = DenseMap.getOr preds tId emptyBlocks
                                     // Verify every pred P of B can be safely redirected to T
@@ -388,7 +392,7 @@ module DceCfg =
                                     while canBypassAll && pi < bPreds.Length do
                                         let p = bPreds.[pi]
                                         let pIdx = BlockId.index p
-                                        if pIdx = bi then canBypassAll <- false
+                                        if pIdx = bi || removed.[pIdx] <> 0uy then canBypassAll <- false
                                         else
                                             // Check if P is already a predecessor of T
                                             let mutable pAlreadyPredOfT = false
@@ -473,16 +477,20 @@ module DceCfg =
                                                 | ValueSome blk -> blk
                                                 | ValueNone -> tBlk
                                             DenseMap.set cur.Blocks tId { updatedTBlk with Phis = newTPhis }
+                                            touchedPhi <- true
 
                                         DenseMap.remove cur.Blocks bId
-                                        cur <- coalesceCopies config.CoalesceCrossClass cur
+                                        removed.[bi] <- 1uy
+                                        dirtyPreds.[ti] <- 1uy
                                         threadedAny <- true
-                                | ValueNone -> ()
+                                | _ -> ()
                             | _ -> ()
                         | _ -> ()
                     idx <- idx + 1
+                if touchedPhi then
+                    cur <- coalesceCopies config.CoalesceCrossClass cur
 
-        // 3. Straight-line block merging: A -> Jump B where B <> Entry, B <> A, and preds(B) = [A]
+        // 3. Straight-line block merging: A -> Jump B1 -> ... -> Jump Bk where each Bj <> Entry, Bj <> A, and preds(Bj) = [prev]
         if config.EnableBlockMerging then
             let mutable mergedAny = true
             while mergedAny do
@@ -491,77 +499,117 @@ module DceCfg =
                 let preds = Cfg.computePreds curCfg
                 let order = Cfg.rpo curCfg
                 let entryIdx = BlockId.index cur.Entry
+                let removed = Array.zeroCreate<byte> n
+                let mergeRepl = DenseMap.createForVRegs cur.VRegCount
+                let chain = ResizeArray<SsaBlock<'CustomOp>>()
                 let mutable idx = 0
-                while not mergedAny && idx < order.Length do
+                while idx < order.Length do
                     let aId = order.[idx]
-                    match DenseMap.tryGet cur.Blocks aId with
-                    | ValueSome aBlk ->
-                        match aBlk.Term with
-                        | Jump bId when BlockId.index bId <> BlockId.index aId && BlockId.index bId <> entryIdx ->
-                            let bPreds = DenseMap.getOr preds bId emptyBlocks
-                            if bPreds.Length = 1 && BlockId.index bPreds.[0] = BlockId.index aId then
-                                match DenseMap.tryGet cur.Blocks bId with
-                                | ValueSome bBlk ->
-                                    // Resolve single-pred phis in B
-                                    let mergeRepl = DenseMap.createForVRegs cur.VRegCount
+                    let aIdx = BlockId.index aId
+                    if removed.[aIdx] = 0uy then
+                        match DenseMap.tryGet cur.Blocks aId with
+                        | ValueSome aBlk ->
+                            chain.Clear()
+                            let mutable curEndId = aId
+                            let mutable curEndBlk = aBlk
+                            let mutable extending = true
+                            while extending do
+                                extending <- false
+                                let curEndIdx = BlockId.index curEndId
+                                match curEndBlk.Term with
+                                | Jump nextId ->
+                                    let nextIdx = BlockId.index nextId
+                                    if nextIdx <> aIdx && nextIdx <> curEndIdx && nextIdx <> entryIdx && removed.[nextIdx] = 0uy then
+                                        let nextPreds = DenseMap.getOr preds nextId emptyBlocks
+                                        if nextPreds.Length = 1 && BlockId.index nextPreds.[0] = curEndIdx then
+                                            match DenseMap.tryGet cur.Blocks nextId with
+                                            | ValueSome nextBlk ->
+                                                removed.[nextIdx] <- 1uy
+                                                chain.Add nextBlk
+                                                curEndId <- nextId
+                                                curEndBlk <- nextBlk
+                                                extending <- true
+                                            | ValueNone -> ()
+                                | _ -> ()
+
+                            if chain.Count > 0 then
+                                // Resolve single-pred phis across all merged blocks and compute combined instr length
+                                let mutable totalInstrs = aBlk.Instrs.Length
+                                let mutable ci = 0
+                                while ci < chain.Count do
+                                    let bBlk = chain.[ci]
+                                    totalInstrs <- totalInstrs + bBlk.Instrs.Length
                                     let mutable pk = 0
                                     while pk < bBlk.Phis.Length do
                                         let phi = bBlk.Phis.[pk]
                                         if phi.Incoming.Length >= 1 && VRegId.isValid phi.Result then
                                             DenseMap.set mergeRepl phi.Result phi.Incoming.[0].Value
                                         pk <- pk + 1
+                                    ci <- ci + 1
 
-                                    let combined = Array.zeroCreate<SsaInstr<'CustomOp>> (aBlk.Instrs.Length + bBlk.Instrs.Length)
-                                    let mutable i = 0
-                                    while i < aBlk.Instrs.Length do
-                                        combined.[i] <- aBlk.Instrs.[i]
-                                        i <- i + 1
+                                let combined = Array.zeroCreate<SsaInstr<'CustomOp>> totalInstrs
+                                let mutable pos = 0
+                                let mutable i = 0
+                                while i < aBlk.Instrs.Length do
+                                    combined.[pos] <- aBlk.Instrs.[i]
+                                    pos <- pos + 1
+                                    i <- i + 1
+                                ci <- 0
+                                while ci < chain.Count do
+                                    let bInstrs = chain.[ci].Instrs
                                     i <- 0
-                                    while i < bBlk.Instrs.Length do
-                                        combined.[aBlk.Instrs.Length + i] <- bBlk.Instrs.[i]
+                                    while i < bInstrs.Length do
+                                        combined.[pos] <- bInstrs.[i]
+                                        pos <- pos + 1
                                         i <- i + 1
+                                    ci <- ci + 1
 
-                                    // Update successor phis referencing Pred = B to Pred = A
-                                    let bSuccs = SsaGraph.termSuccs bBlk.Term
-                                    let mutable si = 0
-                                    while si < bSuccs.Length do
-                                        let sId = bSuccs.[si]
-                                        match DenseMap.tryGet cur.Blocks sId with
-                                        | ValueSome sBlk when sBlk.Phis.Length > 0 ->
-                                            let newSPhis = Array.zeroCreate<SsaPhi> sBlk.Phis.Length
-                                            let mutable spk = 0
-                                            while spk < sBlk.Phis.Length do
-                                                let sphi = sBlk.Phis.[spk]
-                                                let newInc = Array.zeroCreate<PhiIncoming> sphi.Incoming.Length
-                                                let mutable k = 0
-                                                while k < sphi.Incoming.Length do
-                                                    let inc = sphi.Incoming.[k]
-                                                    if BlockId.index inc.Pred = BlockId.index bId then
-                                                        newInc.[k] <- { Pred = aId; Value = inc.Value }
-                                                    else
-                                                        newInc.[k] <- inc
-                                                    k <- k + 1
-                                                newSPhis.[spk] <- { sphi with Incoming = newInc }
-                                                spk <- spk + 1
-                                            DenseMap.set cur.Blocks sId { sBlk with Phis = newSPhis }
-                                        | _ -> ()
-                                        si <- si + 1
+                                // Update successor phis referencing Pred = lastId to Pred = aId
+                                let lastBlk = chain.[chain.Count - 1]
+                                let lastId = lastBlk.Id
+                                let lastIdx = BlockId.index lastId
+                                let bSuccs = SsaGraph.termSuccs lastBlk.Term
+                                let mutable si = 0
+                                while si < bSuccs.Length do
+                                    let sId = bSuccs.[si]
+                                    match DenseMap.tryGet cur.Blocks sId with
+                                    | ValueSome sBlk when sBlk.Phis.Length > 0 ->
+                                        let newSPhis = Array.zeroCreate<SsaPhi> sBlk.Phis.Length
+                                        let mutable spk = 0
+                                        while spk < sBlk.Phis.Length do
+                                            let sphi = sBlk.Phis.[spk]
+                                            let newInc = Array.zeroCreate<PhiIncoming> sphi.Incoming.Length
+                                            let mutable k = 0
+                                            while k < sphi.Incoming.Length do
+                                                let inc = sphi.Incoming.[k]
+                                                if BlockId.index inc.Pred = lastIdx then
+                                                    newInc.[k] <- { Pred = aId; Value = inc.Value }
+                                                else
+                                                    newInc.[k] <- inc
+                                                k <- k + 1
+                                            newSPhis.[spk] <- { sphi with Incoming = newInc }
+                                            spk <- spk + 1
+                                        DenseMap.set cur.Blocks sId { sBlk with Phis = newSPhis }
+                                    | _ -> ()
+                                    si <- si + 1
 
-                                    // Re-fetch `aId` because the successor phi loop above may have
-                                    // updated `aId`'s own phis when `bBlk` jumped/branched back to `aId`
-                                    // (a 2-block loop A -> B -> A merging into self-loop A -> A)!
-                                    let updatedABlk =
-                                        match DenseMap.tryGet cur.Blocks aId with
-                                        | ValueSome blk -> blk
-                                        | ValueNone -> aBlk
-                                    DenseMap.set cur.Blocks aId { updatedABlk with Instrs = combined; Term = bBlk.Term }
-                                    DenseMap.remove cur.Blocks bId
-                                    cur <- SsaGraph.substituteVRegs mergeRepl cur
-                                    mergedAny <- true
-                                | ValueNone -> ()
-                        | _ -> ()
-                    | ValueNone -> ()
+                                // Re-fetch `aId` because the successor phi loop above may have
+                                // updated `aId`'s own phis when `lastBlk` jumped/branched back to `aId`
+                                // (a 2-block loop A -> B -> A merging into self-loop A -> A)!
+                                let updatedABlk =
+                                    match DenseMap.tryGet cur.Blocks aId with
+                                    | ValueSome blk -> blk
+                                    | ValueNone -> aBlk
+                                DenseMap.set cur.Blocks aId { updatedABlk with Instrs = combined; Term = lastBlk.Term }
+                                ci <- 0
+                                while ci < chain.Count do
+                                    DenseMap.remove cur.Blocks chain.[ci].Id
+                                    ci <- ci + 1
+                                mergedAny <- true
+                        | ValueNone -> ()
                     idx <- idx + 1
+                if mergedAny then
+                    cur <- SsaGraph.substituteVRegs mergeRepl cur
         cur
 
     /// Run combined Copy Coalescing + Aggressive Mark-Sweep DCE + CFG Cleanup to a local fixpoint.

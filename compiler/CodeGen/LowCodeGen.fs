@@ -1390,7 +1390,8 @@ let private allocateHome (ctx: AllocCtx) (vr: VReg) stackOnly : Location =
                         ctx.FreeFRegs |> List.tryFind (fun f -> ctx.CallerSavedFRegSet.Contains f)
                 match preferred with
                 | Some f -> Some(f, ctx.FreeFRegs |> List.filter ((<>) f))
-                | None -> Some(ctx.FreeFRegs.Head, ctx.FreeFRegs.Tail)
+                | None when not wantCallee -> Some(ctx.FreeFRegs.Head, ctx.FreeFRegs.Tail)
+                | None -> None
         match pickedFP with
         | Some(freg, rest) ->
             ctx.FreeFRegs <- rest
@@ -4267,8 +4268,12 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
                 let gprRegs = List.toArray ctx.AllocatableRegs
                 let fprRegs = List.toArray ctx.AllocatableFRegs
                 let hasFpr = fprRegs.Length > 0
-                let isFpCandidate (v: SpillLifetime) =
-                    hasFpr && ctx.DoubleFloatVRegs.Contains v.VReg && not (ctx.ForceStackVRegs.Contains v.VReg)
+                let fpClassOf (v: SpillLifetime) =
+                    if not hasFpr || not (ctx.DoubleFloatVRegs.Contains v.VReg) || ctx.ForceStackVRegs.Contains v.VReg then 0
+                    elif ctx.VRegsLiveAcrossCalls.Contains v.VReg then
+                        if ctx.CalleeSavedFRegs.IsEmpty then 0 else 2
+                    else 1
+                let isFpCandidate (v: SpillLifetime) = fpClassOf v <> 0
                 let isColorCandidate (includeSinglePoint: bool) (v: SpillLifetime) =
                     not (isRootReg v.VReg)
                     && not (ctx.ForceStackVRegs.Contains v.VReg)
@@ -4310,7 +4315,7 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
                             let vrId = Rbt.Compiler.Core.VRegId.ofIndex idx
                             let struct (minS, _) = sl.Ranges.[0]
                             let struct (_, maxE) = sl.Ranges.[sl.Ranges.Count - 1]
-                            let regCls = if isFpCandidate sl then 1 else 0
+                            let regCls = fpClassOf sl
                             let lr : Rbt.Compiler.Core.LiveRange =
                                 { VReg = vrId
                                   Start = Rbt.Compiler.Core.InstrId.ofIndex minS
@@ -4328,7 +4333,7 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
                             // Constant / frame-address rematerialization metadata
                             match rematConstCandidates.TryGetValue sl.VReg with
                             | true, k ->
-                                let kind = if regCls = 1 then Rbt.Compiler.Core.RematKind.RematConstFloat else Rbt.Compiler.Core.RematKind.RematConstInt
+                                let kind = if regCls <> 0 then Rbt.Compiler.Core.RematKind.RematConstFloat else Rbt.Compiler.Core.RematKind.RematConstInt
                                 let spec : Rbt.Compiler.Core.RematSpec = { Kind = kind; Payload = k; Cost = 1L }
                                 Rbt.Compiler.Core.DenseMap.set coreRemat vrId spec
                             | false, _ ->
@@ -4344,9 +4349,6 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
                                 if regCls = 0 then
                                     for r in ctx.CalleeSavedRegs do
                                         regHintList.Add { VReg = vrId; Preferred = Rbt.Compiler.Core.PhysReg.ofIndex (int r); Weight = w }
-                                else
-                                    for f in ctx.CalleeSavedFRegs do
-                                        regHintList.Add { VReg = vrId; Preferred = Rbt.Compiler.Core.PhysReg.ofIndex (int f); Weight = w }
 
                         // Incoming direct-register-call parameter hints
                         match Map.tryFind CodegenThread.CurrentCompileFuncName ctx.DirectRegCallSigs with
@@ -4360,7 +4362,7 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
                                         let pref = if r = Reg.R1 then Reg.R11 else r
                                         if List.contains pref ctx.AllocatableRegs then
                                             regHintList.Add { VReg = vrId; Preferred = Rbt.Compiler.Core.PhysReg.ofIndex (int pref); Weight = 12L }
-                                    | ArgFpr f when isFpCandidate cands.[idx] ->
+                                    | ArgFpr f when fpClassOf cands.[idx] = 1 ->
                                         regHintList.Add { VReg = vrId; Preferred = Rbt.Compiler.Core.PhysReg.ofIndex (int f); Weight = 12L }
                                     | _ -> ()
                                 | false, _ -> ())
@@ -4375,7 +4377,7 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
                                 match argLoc with
                                 | ArgGpr r when r <> Reg.R1 && not (isFpCandidate cands.[idx]) && List.contains r ctx.AllocatableRegs ->
                                     regHintList.Add { VReg = vrId; Preferred = Rbt.Compiler.Core.PhysReg.ofIndex (int r); Weight = w }
-                                | ArgFpr f when isFpCandidate cands.[idx] ->
+                                | ArgFpr f when fpClassOf cands.[idx] = 1 ->
                                     regHintList.Add { VReg = vrId; Preferred = Rbt.Compiler.Core.PhysReg.ofIndex (int f); Weight = w }
                                 | _ -> ()
                             | false, _ -> ()
@@ -4383,7 +4385,7 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
                         // Copy / Phi (loop back-edge) move-coalescing hints
                         for struct (src, dst) in copyPairs do
                             match candIdxByVReg.TryGetValue src, candIdxByVReg.TryGetValue dst with
-                            | (true, si), (true, di) when si <> di && isFpCandidate cands.[si] = isFpCandidate cands.[di] ->
+                            | (true, si), (true, di) when si <> di && fpClassOf cands.[si] = fpClassOf cands.[di] ->
                                 let d = max cands.[si].LoopDepth cands.[di].LoopDepth
                                 let w = 5L * pow10 d
                                 moveHintList.Add
@@ -4402,10 +4404,16 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
                                 splitHotSet.Add(Rbt.Compiler.Core.VRegId.index sp.OriginalVReg) |> ignore
 
                         let gprPhys = gprRegs |> Array.map (fun r -> Rbt.Compiler.Core.PhysReg.ofIndex (int r))
-                        let fprPhys = fprRegs |> Array.map (fun f -> Rbt.Compiler.Core.PhysReg.ofIndex (int f))
+                        let callerFprPhys = ctx.CallerSavedFRegs |> List.toArray |> Array.map (fun f -> Rbt.Compiler.Core.PhysReg.ofIndex (int f))
+                        let calleeFprPhys = ctx.CalleeSavedFRegs |> List.toArray |> Array.map (fun f -> Rbt.Compiler.Core.PhysReg.ofIndex (int f))
                         let classConfigs : Rbt.Compiler.Core.RegClassConfig[] =
-                            [| { ClassId = 0; Regs = gprPhys; OccupancyTiers = [| gprPhys.Length |]; OccupancySpillThreshold = 0L }
-                               { ClassId = 1; Regs = fprPhys; OccupancyTiers = [| fprPhys.Length |]; OccupancySpillThreshold = 0L } |]
+                            if calleeFprPhys.Length > 0 then
+                                [| { ClassId = 0; Regs = gprPhys; OccupancyTiers = [| gprPhys.Length |]; OccupancySpillThreshold = 0L }
+                                   { ClassId = 1; Regs = callerFprPhys; OccupancyTiers = [| callerFprPhys.Length |]; OccupancySpillThreshold = 0L }
+                                   { ClassId = 2; Regs = calleeFprPhys; OccupancyTiers = [| calleeFprPhys.Length |]; OccupancySpillThreshold = 0L } |]
+                            else
+                                [| { ClassId = 0; Regs = gprPhys; OccupancyTiers = [| gprPhys.Length |]; OccupancySpillThreshold = 0L }
+                                   { ClassId = 1; Regs = callerFprPhys; OccupancyTiers = [| callerFprPhys.Length |]; OccupancySpillThreshold = 0L } |]
 
                         let res =
                             Rbt.Compiler.Core.RegAlloc.colorCoalescingMultiInterval
@@ -4496,10 +4504,14 @@ let private planHomes globalRegisters (ctx: AllocCtx) (pars: VReg list) expr =
                     for i = values.Length - 1 downto 0 do
                         let v = values.[i]
                         if isFpCandidate v && (v.Points > 1 || v.Join) then
-                            let pref = if ctx.VRegsLiveAcrossCalls.Contains v.VReg then fpCallee else fpCaller
+                            let crossCall = ctx.VRegsLiveAcrossCalls.Contains v.VReg
+                            let pref = if crossCall then fpCallee else fpCaller
                             let c = fpConflictsAt v
                             let avail1 = pref &&& ~~~c
-                            let avail = if avail1 <> 0UL then avail1 else (fpCaller ||| fpCallee) &&& ~~~c
+                            let avail =
+                                if avail1 <> 0UL then avail1
+                                elif not crossCall then (fpCaller ||| fpCallee) &&& ~~~c
+                                else 0UL
                             if avail = 0UL then
                                 start <- start - 1
                                 values.[start] <- v
@@ -4952,7 +4964,7 @@ let private callRootFrameBytes (mapOpt: GcStackMap option) =
 // the read took. The frame is padded to a whole number of 16-byte units so the
 // calls inside the sequence see the stack parity they were written for.
 // ---------------------------------------------------------------------------
-type private JsSlowFrame = { Roots: GcStackMap option; Saves: Reg list }
+type private JsSlowFrame = { Roots: GcStackMap option; Saves: Reg list; FSaves: FReg list }
 
 /// Publishes only what is live after the operation. The miss path reads its
 /// operands before it can collect; the callee or a counted frame roots them.
@@ -4962,7 +4974,8 @@ let private jsSlowFrame ctx bound body kind =
     // caller saves need pushes; R2 is scratch padding for odd-sized lists.
     let saves = callerSavedRegsForCallWithRootFrame ctx roots.IsSome bound body
     let aligned = if alignPadFor (Js.Asm.Abi.pushSize saves.Length) = 0 then saves else Reg.R2 :: saves
-    { Roots = roots; Saves = aligned }
+    let fsaves = liveFRegsForCall ctx true bound body
+    { Roots = roots; Saves = aligned; FSaves = fsaves }
 
 /// Bytes that pad the root frame to a multiple of 16 (0 on AArch64).
 let private icGetRootFramePad (map: GcStackMap) = alignPadFor (gcBitmapFrameBytes map)
@@ -4979,7 +4992,7 @@ type private JsOpSlowPathThread =
     static member Current =
         match JsOpSlowPathThread.frame with
         | Some frame -> frame
-        | None -> { Roots = None; Saves = callerSavedAllocatableRegs }
+        | None -> { Roots = None; Saves = callerSavedAllocatableRegs; FSaves = [] }
 
 // The result proof excludes overflow and -0, so no fallback or call frame
 // is needed. Keep the payload scaled on the left of a multiply.
@@ -5200,14 +5213,17 @@ let private missCall (frame: JsSlowFrame) resultLoc key setup build finish =
             let bits = match frame.Roots with Some map -> callerBitmap map | None -> 0UL
             let addr = intern key (fun () -> sharedMissBody build)
             bits, seqList [Instr(movImmBestU64 Reg.R2 bits); CallRelative addr]
+    let fpSaveBytes, fpSaveS = saveFRegsToStack frame.FSaves
     seqList [
         match frame.Roots with
         | Some map when bitmap <> 0UL -> yield storeRootHomes map
         | _ -> yield enterJsOpSlowPathRootFrame frame.Roots
         yield Instr(Mc.push frame.Saves)
+        if fpSaveBytes > 0 then yield fpSaveS
         yield setup
         yield call
         yield finish
+        if fpSaveBytes > 0 then yield restoreFRegsFromStack fpSaveBytes frame.FSaves
         yield Instr(Mc.pop frame.Saves)
         match frame.Roots with
         | Some map when bitmap <> 0UL -> yield reloadRootHomesExcept resultLoc map
@@ -10576,7 +10592,11 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                         int Js.QuoteLang.TypedPtr.Offsets.LargeArrayData
                     else
                         int Js.QuoteLang.TypedPtr.Offsets.ArrayData
+                let savedFRegs = liveFRegsForCall ctx true vr body
+                let fpSaveBytes, fpSaveS = saveFRegsToStack savedFRegs
+                if fpSaveBytes > 0 then acc.Add(fpSaveS)
                 acc.Add(genPrimop ctx builtins (LowBuiltin "arr_alloc") [smiLit elems.Length])
+                if fpSaveBytes > 0 then acc.Add(restoreFRegsFromStack fpSaveBytes savedFRegs)
                 acc.Add(storeTo ctx loc)
                 acc.Add(seqList [
                     loadAtomTo ctx (Vreg vr) Reg.R0
@@ -12370,11 +12390,72 @@ let private canAllocateR2InFunc (isHeapFree: bool) (body: Expr) : bool =
             if ok then iterExprSteps work.Push node
         ok
 
+/// Fixpoint analysis of functions that transitively never throw or unwind across frames.
+/// Functions NOT in this set keep caller-saved FPRs (F2..F7) available, while withholding
+/// AllocCalleeSavedFP (F8..F15) and ARM64 ExtraAllocCalleeSaved (R21..R25) so ThrowWithUnwind
+/// cannot silently clobber live caller values in registers not saved by catchRootFrame.
+let private computeThrowFreeFunctions (builtins: BuiltinRegistry) (prog: Program) : System.Collections.Generic.HashSet<string> =
+    let funcsByName = System.Collections.Generic.Dictionary<string, FunDef>(System.StringComparer.Ordinal)
+    for f in prog.Functions do funcsByName.[f.Name] <- f
+    let locallyThrowFree = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+    let directCalls = System.Collections.Generic.Dictionary<string, ResizeArray<string>>(System.StringComparer.Ordinal)
+    for f in prog.Functions do
+        let mutable ok = true
+        let callees = ResizeArray<string>()
+        let work = System.Collections.Generic.Stack<Expr>()
+        work.Push f.Body
+        while ok && work.Count > 0 do
+            let node = work.Pop()
+            match node with
+            | Throw _ | ThrowWithUnwind _
+            | CallIndirect _ | CallDirect _
+            | JsCall _ | JsCallIndirect _
+            | LetICGet _ | LetICSet _ ->
+                ok <- false
+            | LetJsNewArray(_, elems, _) when elems.Length >= smallArrayLengthSentinel ->
+                ok <- false
+            | LetPrim(_, LowOp _, _, _) -> ()
+            | LetPrim(_, LowIntrinsic intr, _, _) when isInlinePureIntrinsic intr -> ()
+            | LetPrim(_, LowIntrinsic _, _, _) -> ok <- false
+            | LetPrim(_, LowJsOp _, _, _) -> ok <- false
+            | LetPrim(_, LowBuiltin name, args, _) ->
+                if lowBuiltinIsInlineOnlyCodegen name args && name <> "__rbt_preempt_poll" && name <> "HeapExhausted" then ()
+                elif isHeapRecordConstructorName name then ()
+                elif not (lowBuiltinEmitsCallSafepoint builtins name args)
+                     && not (BuiltinRegistry.isRegistered builtins name)
+                     && CodegenThread.AotState.IsNone then ()
+                else ok <- false
+            | Call(_, target, _, _)
+            | TailCall(target, _) ->
+                if funcsByName.ContainsKey target then callees.Add target
+                else ok <- false
+            | _ -> ()
+            if ok then iterExprSteps work.Push node
+        if ok then
+            locallyThrowFree.Add f.Name |> ignore
+            directCalls.[f.Name] <- callees
+    // Transitive closure: drop any function that calls a non-throw-free callee
+    let mutable changed = true
+    while changed do
+        changed <- false
+        let toRemove = ResizeArray<string>()
+        for fn in locallyThrowFree do
+            let callees = directCalls.[fn]
+            let mutable allOk = true
+            for c in callees do
+                if not (locallyThrowFree.Contains c) then allOk <- false
+            if not allOk then toRemove.Add fn
+        for fn in toRemove do
+            locallyThrowFree.Remove fn |> ignore
+            changed <- true
+    locallyThrowFree
+
 /// Compute target-aware per-function GPR and FP register pools.
 let private computeRegPools
     (isMainEntry: bool)
     (exnChainSlot: int option)
     (isHeapFree: bool)
+    (isThrowFree: bool)
     (allowR2: bool)
     (hasProcessSwitch: bool) =
     let unlock = unlockRegsEnabled ()
@@ -12382,7 +12463,7 @@ let private computeRegPools
         if not isMainEntry && exnChainSlot.IsNone && unlock then Js.Asm.Abi.extraAllocCallerSaved ()
         else []
     let extraCallee =
-        if not isMainEntry && exnChainSlot.IsNone && unlock then Js.Asm.Abi.extraAllocCalleeSaved ()
+        if not isMainEntry && exnChainSlot.IsNone && unlock && isThrowFree then Js.Asm.Abi.extraAllocCalleeSaved ()
         else []
     let r2Extra =
         if not isMainEntry && exnChainSlot.IsNone && allowR2 then [ Reg.R2 ]
@@ -12404,7 +12485,7 @@ let private computeRegPools
     let callerFRegs =
         if useFp then Js.Asm.Abi.allocCallerSavedFP () else []
     let calleeFRegs =
-        if useFp && not isMainEntry then Js.Asm.Abi.allocCalleeSavedFP () else []
+        if useFp && not isMainEntry && isThrowFree then Js.Asm.Abi.allocCalleeSavedFP () else []
     let allFRegs = callerFRegs @ calleeFRegs
     (callerRegs, calleeRegs, allRegs, callerSet, calleeSet, callerMask,
      callerFRegs, calleeFRegs, allFRegs, Set.ofList callerFRegs, Set.ofList calleeFRegs)
@@ -12687,6 +12768,8 @@ let private directRegCallSigsForProgram (jsCallConvention: bool) (functionEntry:
         scanExpr prog.Main
         for f in prog.Functions do
             scanExpr f.Body
+        for KeyValue(fn, _) in LowerToLowIR.getLinearityFuncTableIndices () do
+            indirectlyCallable.Add fn |> ignore
         let allowEnv = directCallRegisterEnvArgsEnabled()
         let aotExcluded =
             match CodegenThread.AotState with
@@ -14672,7 +14755,11 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                         int Js.QuoteLang.TypedPtr.Offsets.LargeArrayData
                     else
                         int Js.QuoteLang.TypedPtr.Offsets.ArrayData
+                let savedFRegs = liveFRegsForCall ctx true vr body
+                let fpSaveBytes, fpSaveS = saveFRegsToStack savedFRegs
+                if fpSaveBytes > 0 then block <- jitFlattenS cfg block fpSaveS
                 block <- jitFlattenS cfg block (genPrimop ctx builtins (LowBuiltin "arr_alloc") [smiLit elems.Length])
+                if fpSaveBytes > 0 then block <- jitFlattenS cfg block (restoreFRegsFromStack fpSaveBytes savedFRegs)
                 jitStoreResult cfg block loc
                 block <- jitFlattenS cfg block (seqList [
                     loadAtomTo ctx (Vreg vr) Reg.R0
@@ -15690,6 +15777,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         | _ -> 500L
     let directRegCallSigs = directRegCallSigsForProgram jsCallConvention functionEntry prog
     let heapFreeFunctions = computeHeapFreeFunctions prog
+    let throwFreeFunctions = computeThrowFreeFunctions builtins prog
     let cfg =
         { Blocks = ResizeArray<CBlock>()
           Leaves = LeafBlocks()
@@ -15768,11 +15856,12 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
         let tCallRoots = markFunc ()
         let zeroDeadRefSlots = (GcPolicy.current ()).ZeroDeadRefSlots
         let isHeapFree = Set.contains func.Name heapFreeFunctions
+        let isThrowFree = throwFreeFunctions.Contains func.Name
         let allowR2 = canAllocateR2InFunc isHeapFree func.Body
         let hasPSwitch = exprHasProcessSwitch func.Body
         let (callerRegs, calleeRegs, allRegs, callerSet, calleeSet, callerMask,
              callerFRegs, calleeFRegs, allFRegs, callerFSet, calleeFSet) =
-            computeRegPools false exnChainSlot isHeapFree allowR2 hasPSwitch
+            computeRegPools false exnChainSlot isHeapFree isThrowFree allowR2 hasPSwitch
         let doubleFloats =
             if allFRegs.IsEmpty then System.Collections.Generic.HashSet()
             else collectDoubleFloatVRegs func.Params func.Body
@@ -16065,7 +16154,7 @@ let private compileProgramToCfg (builtins: BuiltinRegistry) (prog: Program) (jsC
     let mainHasPSwitch = exprHasProcessSwitch prog.Main
     let (mainCallerRegs, mainCalleeRegs, mainAllRegs, mainCallerSet, mainCalleeSet, mainCallerMask,
          mainCallerFRegs, mainCalleeFRegs, mainAllFRegs, mainCallerFSet, mainCalleeFSet) =
-        computeRegPools true mainExnChainSlot false false mainHasPSwitch
+        computeRegPools true mainExnChainSlot false false false mainHasPSwitch
     let mainDoubleFloats =
         if mainAllFRegs.IsEmpty then System.Collections.Generic.HashSet()
         else collectDoubleFloatVRegs [] prog.Main
