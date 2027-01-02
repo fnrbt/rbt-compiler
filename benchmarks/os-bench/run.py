@@ -41,10 +41,10 @@ def git_head() -> str:
         return "unknown"
 
 
-def compile_rbo(rbtc: Path, target: str, tmpdir: Path) -> dict:
+def compile_rbo(rbtc: Path, target: str, tmpdir: Path, extra_flags: list[str]) -> dict:
     out_rbo = tmpdir / f"os_bench_{target}.rbo"
     p = subprocess.run(
-        [str(rbtc), "--target", target, "--entry", "benchMain", "-o", str(out_rbo), str(BENCH_FS)],
+        [str(rbtc), *extra_flags, "--target", target, "--entry", "benchMain", "-o", str(out_rbo), str(BENCH_FS)],
         capture_output=True, text=True, check=True,
     )
     line = (p.stdout + "\n" + p.stderr).strip()
@@ -60,9 +60,9 @@ def compile_rbo(rbtc: Path, target: str, tmpdir: Path) -> dict:
     }
 
 
-def run_once(rbtc: Path) -> dict:
+def run_once(rbtc: Path, extra_flags: list[str]) -> dict:
     p = subprocess.run(
-        [str(rbtc), "--run", "--buffer", "65536", "--dump", "28", "--entry", "benchMain", str(BENCH_FS)],
+        [str(rbtc), *extra_flags, "--run", "--buffer", "65536", "--dump", "28", "--entry", "benchMain", str(BENCH_FS)],
         capture_output=True, text=True, check=True,
     )
     words = {}
@@ -103,7 +103,9 @@ def main():
     ap.add_argument("--runs", type=int, default=3, help="Number of timed runs (takes median cycles/op)")
     ap.add_argument("--json", type=Path, default=None, help="Optional path to write JSON report")
     ap.add_argument("--compare", type=Path, default=None, help="Optional baseline JSON to compare against")
+    ap.add_argument("--whole-program", action="store_true", help="Pass --whole-program to rbtc (Wave 31F)")
     args = ap.parse_args()
+    extra_flags = ["--whole-program"] if args.whole_program else []
 
     if not args.rbtc.exists():
         sys.exit(f"ERROR: rbtc not found at {args.rbtc}")
@@ -112,10 +114,10 @@ def main():
     os.makedirs(tmp_base, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=tmp_base, prefix="os-bench-") as td:
         td_path = Path(td)
-        x64_info = compile_rbo(args.rbtc, "x64", td_path)
-        arm64_info = compile_rbo(args.rbtc, "arm64", td_path)
+        x64_info = compile_rbo(args.rbtc, "x64", td_path, extra_flags)
+        arm64_info = compile_rbo(args.rbtc, "arm64", td_path, extra_flags)
 
-    samples = [run_once(args.rbtc) for _ in range(max(1, args.runs))]
+    samples = [run_once(args.rbtc, extra_flags) for _ in range(max(1, args.runs))]
     merged = {}
     for name, _, _ in BENCHES:
         chks = {s[name]["checksum"] for s in samples}

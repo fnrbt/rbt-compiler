@@ -177,8 +177,15 @@ let lowerDefinitions (defs: Definition list) : LowIR.Program =
     // and the patching of that program's function-table slots (NativeFuncTable.patchFromLabels
     // reads the tables of the most recent lowering).
     LowerToLowIR.isolatedProgramTables (fun () ->
-        let cps = Pipeline.compile m
-        LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false)
+        // Runtime builtin packs expose every definition as an external entry point;
+        // never run closed-world whole-program dead-function stripping on them.
+        let savedWp = Js.IR.CpsOptimize.wholeProgramActive
+        Js.IR.CpsOptimize.wholeProgramActive <- false
+        try
+            let cps = Pipeline.compile m
+            LowerToLowIR.lowerProgram (Linearity.linearizeProgram cps) false false
+        finally
+            Js.IR.CpsOptimize.wholeProgramActive <- savedWp)
 
 /// The code label of builtin `name` in a lowered batch.
 let labelOf (name: string) = Ident.toLabel (Ident.gen name)
